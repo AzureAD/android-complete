@@ -41,6 +41,10 @@ State inclusions and exclusions. Preserve approved caller/platform boundaries.
 
 List known repository-relative source and test paths. Specify concrete behavior,
 failure, compatibility, and disabled-path cases plus appropriate build/test commands.
+For UI-touching PBIs, list Tier 2 hermetic `androidTest` Compose/Espresso UI test
+files (compile-verified via `./gradlew :[module]:compile[Variant]AndroidTestKotlin`
+or `assemble[Variant]AndroidTest`, never booting local AVDs) and, when applicable,
+Tier 3 Lab-API E2E UI automation targets or an explicit E2E automation gap.
 
 ## Acceptance Criteria
 
@@ -48,8 +52,14 @@ Use verifiable criteria tied to the approved requirement IDs. For runtime
 features, include actual `false` flag defaults and configuration-failure
 fallbacks, unchanged disabled-path behavior with zero new side effects, and
 tests covering default/missing/invalid/unavailable/expired configuration,
-disabled/enabled behavior, and active-attempt rollback. Include necessary test
-coverage and avoid unsupported quantitative targets.
+disabled/enabled behavior, and active-attempt rollback. Classify test criteria
+using [Required Tiered UI & Automation Test Contract](#required-tiered-ui--automation-test-contract):
+Tier 1 JVM/Robolectric unit tests (always required), Tier 2 hermetic in-process
+`androidTest` Compose/Espresso UI tests with fakes/mocks and local `androidTest`
+compilation verification (required whenever Android UI or navigation changes),
+and Tier 3 best-effort live Lab-API E2E UI automation targets or a structured
+E2E automation gap (reason, missing Lab/tenant/IdP fixture, owner, and
+manual/staging verification alternative). Avoid unsupported quantitative targets.
 
 ## Dependencies and Coordination
 
@@ -85,6 +95,35 @@ or activation permission. Non-runtime/documentation, regression-only and deferre
 work needs an explicit no-runtime-impact reason; size/convenience is not an exemption.
 Return missing/contradictory contracts to design/planning for approval rather than
 silently adding flags or changing an approved plan.
+
+## Required Tiered UI & Automation Test Contract
+
+Every implementation PBI that touches Android UI or E2E flows must explicitly
+classify its test deliverables and acceptance criteria into three tiers:
+
+1. **Tier 1 — JVM / Robolectric Unit Tests (Always Required):** Cover business
+   logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths,
+   configuration-failure defaults, and error/edge cases.
+2. **Tier 2 — Hermetic In-Process UI Tests (`androidTest` Compose / Espresso with
+   fakes/mocks — Required when Android UI or navigation changes):** Whenever a PBI
+   adds or modifies Android UI (Compose composables, Activities, Fragments, Dialogs,
+   Views, XML layouts, or navigation graphs), list concrete `androidTest` test file
+   paths in **Files and Tests** and require hermetic UI tests covering key
+   user flows, flight-on vs. flight-off UI states, and accessibility/interaction
+   semantics using local fakes/mocks (no Lab API or live tenant dependency). Verify
+   compilation locally (`./gradlew :[module]:compile[Variant]AndroidTestKotlin` or
+   `assemble[Variant]AndroidTest` — never boot local AVDs/emulators) and run on CI.
+3. **Tier 3 — Live E2E / Lab-API UI Automation (`msalautomationapp` /
+   `brokerautomationapp` / Authenticator E2E — Best-Effort with Structured Gap
+   Reporting):** Specify concrete E2E UI automation targets when existing Lab API
+   fixtures and test accounts support the scenario. When a scenario cannot be
+   automated with existing Lab API fixtures (for example: ephemeral tenant
+   unsupported by Lab API, external/non-rotatable IdP credentials, or missing
+   device/service fixture), do **not** silently omit E2E coverage or ask the coding
+   agent to fabricate non-working tests — record an explicit structured **E2E
+   automation gap** (reason, missing Lab/tenant/IdP fixture, accountable owner,
+   and manual/staging verification alternative) in the PBI acceptance criteria so
+   the coding agent carries it into `pr.testPlan`.
 
 ## Required Feature Pre-mortem PBI
 

@@ -171,3 +171,26 @@ and include a **Testing strategy** verification matrix referenced from **Rollout
 plan**. Missing applicable design coverage blocks readiness; planned runtime
 evidence remains explicitly `Unverified` during design, and design approval never
 establishes runtime accessibility acceptance or rollout approval.
+
+### Tiered UI & automation test strategy
+
+Whenever UI or E2E flows are in scope, structure **Testing strategy** (`testsAndEvals`)
+into three explicit tiers (aligned with `references/design-standards.md`):
+
+1. **Tier 1 — JVM / Robolectric Unit Tests (Mandatory):** Business logic, ViewModels,
+   state reducers, IPC contracts, flight-on + flight-off paths, configuration-failure
+   defaults, and failure/edge cases.
+2. **Tier 2 — Hermetic In-Process UI Tests (`androidTest` Compose / Espresso with
+   fakes/mocks — Mandatory for UI/navigation changes):** Concrete `androidTest` test
+   class/screen targets for any added or modified Android UI (Compose composables,
+   Activities, Fragments, Dialogs, Views, XML layouts, or navigation graphs) covering
+   key user flows, flight-on vs. flight-off UI states, and accessibility/interaction
+   semantics using local fakes/mocks (no Lab API / live tenant dependency; compile-verified
+   locally via `compile*AndroidTestKotlin` / `assemble*AndroidTest` and run in CI).
+3. **Tier 3 — Live E2E / Lab-API UI Automation (`msalautomationapp` /
+   `brokerautomationapp` / Authenticator E2E — Best-Effort with Structured Gap Reporting):**
+   Explicitly declare whether existing Lab API fixtures and test accounts support
+   automating each E2E scenario. When ephemeral tenants, external/non-rotatable IdP
+   credentials, or missing fixtures prevent automated E2E, do not silently omit it or
+   assume automation — record a structured **E2E automation gap** (reason, missing
+   Lab/tenant fixture, owner, and manual/staging verification alternative).
