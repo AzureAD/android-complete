@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { FactoryError, object, text, validateActor, type Actor } from "./contracts.ts";
 import {
-    deliverySettings, jsonValue, parseCodeReview, parseConfiguration, parsePlan, parseMonitor, sharedConfiguration, type Artifact, type Configuration, type DeliverySettings, type Execution, type ExecutionLimits,
+    deliverySettings, isDesignReadyRecommendation, jsonValue, parseCodeReview, parseConfiguration, parsePlan, parseMonitor, sharedConfiguration, type Artifact, type Configuration, type DeliverySettings, type Execution, type ExecutionLimits,
     type GatePreview, type Json, type LocalPublicationBinding, type MonitorReport, type Operation, type Plan,
     type PlannedItem, type PullRequest, type SessionBinding, type Stage, type WorkflowAdmission, type WorkflowKind, type WorkItem,
 } from "./lifecycle-contracts.ts";
@@ -276,7 +276,7 @@ export class Lifecycle {
             if (!artifact) throw new FactoryError("design_required", "Run the guarded design workflow first.", 409);
             targetId = artifact.id;
             const packet = object(artifact.content, "Design packet");
-            if (packet.recommendation !== "GO to Planning") blockers.push("The independent design gate has not recommended GO to Planning.");
+            if (!isDesignReadyRecommendation(packet.recommendation)) blockers.push("The independent design gate has not reached Ready for human review.");
             scope = { requirementsRevision: feature.current.id, designId: artifact.id, packet: artifact.content };
         } else if (stage === "plan") {
             const plan = this.plan(featureId);
@@ -453,7 +453,7 @@ export class Lifecycle {
                 }
             }
             const existingDesign = kind === "design" ? this.store.latest(featureId, "design") : null;
-            if (existingDesign && object(existingDesign.content, "Design packet").recommendation === "GO to Planning") {
+            if (existingDesign && isDesignReadyRecommendation(object(existingDesign.content, "Design packet").recommendation)) {
                 throw new FactoryError("revision_request_required", "A current design already exists. Request a reviewed revision rather than silently replacing it.", 409);
             }
             const timestamp = now();

@@ -289,6 +289,29 @@ export function buildFeatureContextPack(feature: FactoryFeature, workspace: stri
         if (openDecisions.length) {
             lines.push("### Open Design Decisions", ...openDecisions.map((d) => `- ${d}`));
         }
+        const evidenceObj = asRecord(content.availableEvidence) ?? asRecord(content.evidence);
+        const decisionRegister = asArray(content.decisionRegister).length
+            ? asArray(content.decisionRegister)
+            : [...asArray(evidenceObj?.decisionRegister), ...asArray(innerDesign.decisionRegister)];
+        if (decisionRegister.length) {
+            lines.push("### Decision Register");
+            for (const rawEntry of decisionRegister.slice(0, 30)) {
+                const entry = asRecord(rawEntry);
+                if (!entry) continue;
+                const id = typeof entry.id === "string" ? entry.id : "D";
+                const category = typeof entry.category === "string" ? entry.category : "decision";
+                const status = typeof entry.status === "string" ? entry.status : "open";
+                const owner = typeof entry.owner === "string" ? entry.owner : "unassigned";
+                const question = typeof entry.question === "string" ? truncateText(entry.question, 400) : "";
+                const recommendation = typeof entry.recommendation === "string" && entry.recommendation.trim()
+                    ? ` | Proposal: ${truncateText(entry.recommendation, 300)}`
+                    : "";
+                const resolution = typeof entry.resolution === "string" && entry.resolution.trim()
+                    ? ` | Resolution: ${truncateText(entry.resolution, 300)}`
+                    : "";
+                lines.push(`- **${id}** (\`${category}\`, status=\`${status}\`, owner=${owner}): ${question}${recommendation}${resolution}`);
+            }
+        }
         const assumptions = asArray(innerDesign.assumptions ?? content.assumptions).filter((v): v is string => typeof v === "string" && Boolean(v.trim()));
         if (assumptions.length) {
             lines.push("### Design Assumptions", ...assumptions.map((a) => `- ${a}`));
@@ -359,14 +382,21 @@ export function buildFeatureContextPack(feature: FactoryFeature, workspace: stri
                 const criteria = asArray(innerReview?.criteria).map(asRecord).filter((c): c is Record<string, unknown> => Boolean(c));
                 const failedCriteria = criteria.filter((c) => c.pass === false).map((c) => String(c.id ?? "criterion"));
                 const findings = asArray(innerReview?.findings);
-                const blockingUnknowns = asArray(innerReview?.blockingUnknowns).filter((v): v is string => typeof v === "string");
+                const legacyBlockingUnknowns = asArray(innerReview?.blockingUnknowns).filter((v): v is string => typeof v === "string");
+                const reviewDecisions = asArray(innerReview?.decisionRegister)
+                    .map(asRecord)
+                    .filter((d): d is Record<string, unknown> => Boolean(d));
+                const blockingReviewDecisions = reviewDecisions
+                    .filter((d) => d.status === "open" && (d.category === "missing-requirement" || d.category === "source-uncertainty"))
+                    .map((d) => `${String(d.id || "D")}: ${String(d.question || "")} (Owner: ${String(d.owner || "unassigned")})`);
+                const blockingUnknowns = [...legacyBlockingUnknowns, ...blockingReviewDecisions];
                 const changeChecks = asArray(innerReview?.changeChecks).map(asRecord).filter((c): c is Record<string, unknown> => Boolean(c));
                 const reviewerRefs = asArray(innerReview?.references).map(asRecord).filter((r): r is Record<string, unknown> => Boolean(r));
                 const rawStatus = typeof roundObj?.status === "string"
                     ? roundObj.status
                     : typeof innerReview?.status === "string"
                         ? innerReview.status
-                        : (validationErrors.length === 0 && findings.length === 0 && failedCriteria.length === 0 && blockingUnknowns.length === 0
+                        : (validationErrors.length === 0 && findings.length === 0 && failedCriteria.length === 0 && blockingUnknowns.length === 0 && reviewDecisions.length === 0
                             ? "approved"
                             : "changes-requested");
                 const criteriaLabel = criteria.length

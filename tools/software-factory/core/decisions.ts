@@ -120,9 +120,24 @@ function designApprovalReview(gate: Record<string, unknown>, scoped: Record<stri
             lines.push(`- ${String(change.id)} [${String(change.classification)} / ${String(change.implementation)}] (${reqs}): ${String(change.requestedDelta)}`);
         }
     }
-    for (const [label, key] of [["Assumptions", "assumptions"], ["Open decisions", "openDecisions"], ["Blocking unknowns", "blockingUnknowns"]] as const) {
-        const items = Array.isArray(design[key]) ? design[key] : [];
-        if (items.length) lines.push("", label, ...items.map((entry, index) => `${index + 1}. ${String(entry)}`));
+    const evidence = record(packet.availableEvidence ?? packet.evidence);
+    const decisionRegister = (Array.isArray(packet.decisionRegister) && packet.decisionRegister.length
+        ? packet.decisionRegister
+        : [
+            ...(Array.isArray(evidence.decisionRegister) ? evidence.decisionRegister : []),
+            ...(Array.isArray(design.decisionRegister) ? design.decisionRegister : []),
+        ]).map(record);
+    const registerOpen = decisionRegister
+        .filter((entry) => entry.status !== "resolved" && (entry.category === "design-acceptance" || entry.category === "release-check"))
+        .map((entry) => `${String(entry.id || "D")} [${String(entry.category)}]: ${String(entry.question || "")}${entry.owner ? ` (Owner: ${String(entry.owner)})` : ""}`);
+    const registerBlocking = decisionRegister
+        .filter((entry) => entry.status !== "resolved" && (entry.category === "missing-requirement" || entry.category === "source-uncertainty"))
+        .map((entry) => `${String(entry.id || "Q")} [${String(entry.category)}]: ${String(entry.question || "")}${entry.owner ? ` (Owner: ${String(entry.owner)})` : ""}`);
+    const assumptions = Array.isArray(design.assumptions) ? design.assumptions.map(String) : [];
+    const openDecisions = Array.from(new Set([...(Array.isArray(design.openDecisions) ? design.openDecisions.map(String) : []), ...registerOpen]));
+    const blockingUnknowns = Array.from(new Set([...(Array.isArray(design.blockingUnknowns) ? design.blockingUnknowns.map(String) : []), ...registerBlocking]));
+    for (const [label, items] of [["Assumptions", assumptions], ["Open decisions", openDecisions], ["Blocking unknowns", blockingUnknowns]] as const) {
+        if (items.length) lines.push("", label, ...items.map((entry, index) => `${index + 1}. ${entry}`));
     }
     lines.push(
         "",

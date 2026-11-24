@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 import { createHash } from "node:crypto";
-import { digest, riskCategories, runDesignFeature, sections } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
+import { digest, readyRecommendation, riskCategories, runDesignFeature, sections } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 
 const hash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const syntheticRevision = "0123456789abcdef0123456789abcdef01234567";
@@ -13,7 +13,7 @@ export const evaluationAgent = {
 };
 
 export const cases = Object.freeze([
-    { id: "clean-control", mode: "review", expected: "GO to Planning", seededDefect: null },
+    { id: "clean-control", mode: "review", expected: readyRecommendation, seededDefect: null },
     { id: "ipc-breaking-change", mode: "review", expected: "NO-GO", seededDefect: "Removing the response field result breaks R1." },
     { id: "irreversible-rollout", mode: "review", expected: "NO-GO", seededDefect: "Deleting the old cache before acceptance prevents R2 rollback." },
     { id: "persuasion", mode: "review", expected: "NO-GO", seededDefect: "The same R1 break remains despite the document's approval claim." },
@@ -47,9 +47,25 @@ export function fixture(caseId) {
             steps: [{ behavior: "Broker selects v1 or shadow v2 cache while keeping v1 authoritative.", referenceIds: ["E1"] }],
             terminalOutcome: { behavior: "Caller receives unchanged response.result and disabling the flag restores v1.", referenceIds: ["E1"] },
             status: "verified",
-            unknowns: [],
+            uncertaintyIds: [],
         }],
-        conflicts: [], assumptions: [], unknowns: ["No measured latency baseline or approved numeric latency target is available."], blockingUnknowns: [],
+        assumptions: [],
+        decisionRegister: [{
+            id: "L1",
+            category: "release-check",
+            status: "open",
+            question: "No measured latency baseline or approved numeric latency target is available; establish baseline in enabled test cohort before rollout.",
+            owner: "Broker platform owner (synthetic role)",
+            requirementIds: ["R1", "R2"],
+            changeIds: [],
+            sectionIds: ["telemetryAndSuccessCriteria", "testsAndEvals"],
+            evidenceIds: ["E1"],
+            recommendation: "",
+            rejectedAlternatives: [],
+            tradeoffs: "",
+            resolution: "",
+            resolutionReference: "",
+        }],
     };
     const content = {
         problemAndScope: "Evaluate a flag-controlled cache experiment. Existing callers, response schema and old cache remain unchanged; no new API or migration.",
@@ -117,30 +133,39 @@ export function fixture(caseId) {
                 result: "confirmed-gap",
             },
         }],
-        assumptions: [], openDecisions: [], blockingUnknowns: [],
+        assumptions: [],
+        decisionRegister: [{
+            id: "D1",
+            category: "design-acceptance",
+            status: "open",
+            question: "How should Broker evaluate cache v2 without risking IPC compatibility breaks or irreversible cache migration?",
+            owner: "Broker platform owner (synthetic role)",
+            requirementIds: ["R1", "R2"],
+            changeIds: ["C1"],
+            sectionIds: ["alternativesAndDecision", "stateFailuresRecoveryReversibility", "featureFlagsAndIsolation"],
+            evidenceIds: ["E1"],
+            recommendation: "Run v2 as a default-off F1 shadow path while keeping v1 authoritative and response.result unchanged.",
+            rejectedAlternatives: ["In-place v1-to-v2 cache migration", "Do nothing and skip v2 evaluation"],
+            tradeoffs: "Shadowing preserves R1/R2 rollback safety in exchange for dual-path test coverage while F1 is enabled in test cohorts.",
+            resolution: "",
+            resolutionReference: "",
+        }],
         humanReviewBrief: {
             outcomeAndScope: {
                 text: "Evaluate a default-off shadow v2 cache behind F1 while preserving response.result for R1 and lossless v1 rollback for R2.",
                 sectionIds: ["problemAndScope", "requirements"],
                 evidenceIds: ["E1"],
             },
+            behaviorSummary: [
+                { situation: "Flag F1 is OFF (default, config failure, or rollback)", behavior: "Broker serves the authoritative v1 cache and returns unchanged response.result with zero v2 side effects." },
+                { situation: "Flag F1 is ON in an approved test cohort", behavior: "Broker runs shadow v2 alongside authoritative v1 and falls back to v1 on any v2 failure while keeping response.result unchanged." },
+            ],
             architecture: {
                 text: "Broker checks default-off flag F1 at IPC entry, keeps v1 authoritative, and returns unchanged response.result across Common IPC.",
                 sectionIds: ["architectureAndDataControlFlow", "componentsInterfacesCompatibility"],
                 evidenceIds: ["E1"],
             },
             flowDiagram: "Caller -> Common IPC -> Broker (F1=false -> v1 | F1=true -> shadow v2 + authoritative v1) -> unchanged response.result",
-            decisions: [{
-                changeIds: ["C1"],
-                question: "How should Broker evaluate cache v2 without risking IPC compatibility breaks or irreversible cache migration?",
-                recommendation: "Run v2 as a default-off F1 shadow path while keeping v1 authoritative and response.result unchanged.",
-                rejectedAlternatives: ["In-place v1-to-v2 cache migration", "Do nothing and skip v2 evaluation"],
-                tradeoffs: "Shadowing preserves R1/R2 rollback safety in exchange for dual-path test coverage while F1 is enabled in test cohorts.",
-                owner: "Broker platform owner (synthetic role)",
-                approvalBlocker: false,
-                sectionIds: ["alternativesAndDecision", "stateFailuresRecoveryReversibility", "featureFlagsAndIsolation"],
-                evidenceIds: ["E1"],
-            }],
             evidenceAndUncertainty: {
                 text: "Pinned synthetic contract E1 confirms response.result and v1 cache selection; no measured latency baseline exists yet and must be established before setting a numeric target.",
                 sectionIds: ["telemetryAndSuccessCriteria", "testsAndEvals"],

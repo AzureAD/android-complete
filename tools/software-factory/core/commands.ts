@@ -5,7 +5,7 @@ import { existsSync, readFileSync, realpathSync, writeFileSync, mkdirSync } from
 import path from "node:path";
 import type { Application } from "./application.ts";
 import { exactKeys, FactoryError, MAX_COMMAND_BYTES, object, parseCommand, parseRequirements, text, validateActor, type Actor, type Consent } from "./contracts.ts";
-import { deliverySettings, jsonValue, parseConfiguration, parseMonitor, type ExecutionLimits, type Json, type Stage, type WorkflowKind } from "./lifecycle-contracts.ts";
+import { deliverySettings, isDesignReadyRecommendation, jsonValue, parseConfiguration, parseMonitor, type ExecutionLimits, type Json, type Stage, type WorkflowKind } from "./lifecycle-contracts.ts";
 import { hash, now } from "./lifecycle-store.ts";
 import { createBackup, inspectBackup, restoreClone } from "./backups.ts";
 import { runtimeFingerprint } from "./evidence.ts";
@@ -223,7 +223,7 @@ export function prepare(app: Application, input: unknown): PreparedCommand {
             const feature = app.registry.get(text(command.featureId, "Feature ID"));
             if (command.workflow !== "intake" && feature.status !== "ready_for_design") throw new FactoryError("approval_required", "Review and approve success criteria before starting design or delivery.", 409);
             const existingDesign = command.workflow === "design" ? app.lifecycle.store.latest(feature.id, "design") : null;
-            if (existingDesign && object(existingDesign.content, "Design packet").recommendation === "GO to Planning") {
+            if (existingDesign && isDesignReadyRecommendation(object(existingDesign.content, "Design packet").recommendation)) {
                 throw new FactoryError("revision_request_required", "A current design already exists. Request a reviewed revision rather than silently replacing it.", 409);
             }
             const hasDeliveryOptions = command.workflow === "implement" || command.mode !== undefined || command.maxReviewRounds !== undefined;

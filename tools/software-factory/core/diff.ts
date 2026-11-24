@@ -1024,14 +1024,37 @@ export function diffDesignSnapshots(
         asArray(beforeDesign.assumptions).map(String),
         asArray(afterDesign.assumptions).map(String),
     );
-    const openDecisions = diffStringSets(
-        asArray(beforeDesign.openDecisions).map(String),
-        asArray(afterDesign.openDecisions).map(String),
-    );
-    const blockingUnknowns = diffStringSets(
-        asArray(beforeDesign.blockingUnknowns).map(String),
-        asArray(afterDesign.blockingUnknowns).map(String),
-    );
+    const extractDecisionSets = (d: Record<string, Json>) => {
+        const legacyOpen = asArray(d.openDecisions).map(String).filter(Boolean);
+        const legacyBlocking = asArray(d.blockingUnknowns).map(String).filter(Boolean);
+        const registerOpen: string[] = [];
+        const registerBlocking: string[] = [];
+        for (const raw of asArray(d.decisionRegister)) {
+            if (!isRecord(raw)) continue;
+            const id = String(raw.id || "");
+            const category = String(raw.category || "");
+            const status = String(raw.status || "open");
+            const question = String(raw.question || "").trim();
+            const owner = String(raw.owner || "").trim();
+            const rec = String(raw.recommendation || "").trim();
+            const resolution = String(raw.resolution || "").trim();
+            if (!id && !question) continue;
+            const summary = `${id ? `${id} ` : ""}[${category}/${status}]: ${question}${owner ? ` (Owner: ${owner})` : ""}${rec ? ` — ${rec}` : ""}${resolution ? ` — Resolved: ${resolution}` : ""}`;
+            if (category === "missing-requirement" || category === "source-uncertainty") {
+                registerBlocking.push(summary);
+            } else {
+                registerOpen.push(summary);
+            }
+        }
+        return {
+            open: Array.from(new Set([...legacyOpen, ...registerOpen])),
+            blocking: Array.from(new Set([...legacyBlocking, ...registerBlocking])),
+        };
+    };
+    const beforeDecisionSets = extractDecisionSets(beforeDesign);
+    const afterDecisionSets = extractDecisionSets(afterDesign);
+    const openDecisions = diffStringSets(beforeDecisionSets.open, afterDecisionSets.open);
+    const blockingUnknowns = diffStringSets(beforeDecisionSets.blocking, afterDecisionSets.blocking);
 
     let reviewDelta: DesignReviewDelta | null = null;
     const bRev = isRecord(beforeReviewRaw) ? beforeReviewRaw : null;

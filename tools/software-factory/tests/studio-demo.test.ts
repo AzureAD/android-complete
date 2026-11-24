@@ -768,4 +768,26 @@ test("diffDesignSnapshots compares and exposes canonical change-record behaviora
     assert.equal(mandateChange.after?.implementation, "regression-only");
     assert.equal(mandateChange.before?.counterevidence?.result, "confirmed-gap");
     assert.equal(mandateChange.after?.counterevidence?.result, "already-handled");
+
+    // Changing canonical decisionRegister entries must be detected in openDecisions / blockingUnknowns diffs
+    const decisionDesign = structuredClone(baseDesign);
+    decisionDesign.decisionRegister.push({
+        id: "L2",
+        category: "release-check",
+        status: "open",
+        question: "Validate rollback in enabled E2E cohort.",
+        owner: "Release owner (unassigned)",
+        requirementIds: ["R1"],
+        changeIds: ["C1"],
+        sectionIds: ["featureFlagsAndIsolation"],
+        evidenceIds: ["E1"],
+        recommendation: "",
+        rejectedAlternatives: [],
+        tradeoffs: "",
+        resolution: "",
+        resolutionReference: "",
+    });
+    const decisionDiff = diffDesignSnapshots(baseDesign, decisionDesign);
+    assert.equal(decisionDiff.changed, true);
+    assert.ok(decisionDiff.openDecisions.added.some((entry) => entry.includes("L2 [release-check/open]")));
 });

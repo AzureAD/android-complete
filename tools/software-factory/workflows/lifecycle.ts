@@ -7,7 +7,7 @@ import type { WorkflowAgentOptions, WorkflowContext, WorkflowDefinition } from "
 import { Application } from "../core/application.ts";
 import { FactoryError, object, text } from "../core/contracts.ts";
 import {
-    analysisConfiguration, CODE_REVIEW_CATEGORIES, deliverySettings, formatReviewFeedback, jsonValue,
+    analysisConfiguration, CODE_REVIEW_CATEGORIES, deliverySettings, formatReviewFeedback, isDesignReadyRecommendation, jsonValue,
     parseCodeReview, parseCodeReviewFindings, parseIntakeProposal, parseMonitor, parsePlan, sourceRepositories, strings,
     type CodeImplementationFile, type CodeReviewRoundSummary, type Json, type PullRequest, type WorkflowKind,
 } from "../core/lifecycle-contracts.ts";
@@ -267,7 +267,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                 );
                 const candidateRaw = priorPacket.availableEvidence ?? priorPacket.evidence;
                 if (candidateRaw && typeof candidateRaw === "object" && !Array.isArray(candidateRaw)) {
-                    const { referenceDiscoveries: _omitted, ...candidateEvidence } = candidateRaw as Record<string, Json>;
+                    const { referenceDiscoveries: _omittedRefs, decisionDiscoveries: _omittedDecisions, ...candidateEvidence } = candidateRaw as Record<string, Json>;
                     if (validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
                         if (hasEvidenceFinding) {
                             priorEvidenceContext = { priorEvidence: candidateEvidence, priorReviewFindings: lastFindings };
@@ -339,7 +339,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
         const artifact = factory.store.artifact(featureId, "design", execution.requirementsRevision, packet, null, executionId);
         await app.shared.finishRun(featureId, executionId);
         const result = object(packet, "Guarded design packet");
-        if (result.recommendation !== "GO to Planning") return { outcome: "needs_clarification", artifactId: artifact.id, packet: artifact.content };
+        if (!isDesignReadyRecommendation(result.recommendation)) return { outcome: "needs_clarification", artifactId: artifact.id, packet: artifact.content };
         phase("Ready for human design review");
         return { outcome: "design_ready_for_review", artifactId: artifact.id, humanApproval: "pending" };
     } finally { app.close(); }
