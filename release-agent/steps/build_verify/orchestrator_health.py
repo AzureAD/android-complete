@@ -56,12 +56,19 @@ def build(context: StepContext):
     run = context.input("run", MISSING)
     if run is MISSING:
         finder = context.services.pipelines.find_orchestrator_run
+        checker_orch_id = (context.evidence.pipeline_runs.get("checker") or {}).get("orchestrator_run_id")
         try:
             ok, run, detail = finder(
-                cfg["org"], cfg["project"], cfg["def_id"], month, ccd=context.release.ccd
+                cfg["org"], cfg["project"], cfg["def_id"], month,
+                ccd=context.release.ccd, orchestrator_run_id=checker_orch_id,
             )
         except TypeError:
-            ok, run, detail = finder(cfg["org"], cfg["project"], cfg["def_id"], month)
+            try:
+                ok, run, detail = finder(
+                    cfg["org"], cfg["project"], cfg["def_id"], month, ccd=context.release.ccd
+                )
+            except TypeError:
+                ok, run, detail = finder(cfg["org"], cfg["project"], cfg["def_id"], month)
         if not ok:
             hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
             return Blocked(f"orchestrator_health: could not read orchestrator runs ({detail}){hint}.")

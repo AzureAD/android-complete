@@ -71,8 +71,11 @@ def build(context: StepContext):
             f"release may not have been kicked off. Check the checker's schedule.")
 
     # Scan newest-first: the trigger job is 'skipped' most days, 'succeeded' on the CCD.
+    # Also remember any non-skipped failed/canceled trigger attempt so we report the real
+    # failure + build link instead of claiming "not triggered yet".
     last = None
     read_err = None
+    failed_match = None
     for run in runs[:cfg["max_scan"]]:
         ok2, recs, detail2 = context.services.pipelines.get_timeline(cfg["org"], cfg["project"], run.get("id"))
         if not ok2:
@@ -82,9 +85,15 @@ def build(context: StepContext):
             read_err = f"malformed timeline for checker run {run['id']}"
             continue
         rec = P.named_record(recs, cfg["trigger_job_id"], aliases=(job,))
-        if rec is not None and rec.get("result") == "succeeded":
-            return _verdict(context, run, "succeeded", job)
+        if rec is not None:
+            res = rec.get("result")
+            if res == "succeeded":
+                return _verdict(context, run, "succeeded", job)
+            if failed_match is None and res not in (None, "skipped"):
+                failed_match = (run, res)
         last = run
+    if failed_match is not None:
+        return _verdict(context, failed_match[0], failed_match[1], job)
     # If we matched nothing AND some timeline read failed, don't misdiagnose as
     # "not triggered" — surface the read failure (with the az-login hint on auth).
     if read_err is not None:
@@ -110,9 +119,15 @@ def _verdict(context, run, result, job):
         return Blocked(
             f"Code Complete Checker '{job}' did not succeed (result={result}) in run "
             f"{bid} ({when}) — the orchestrator was not launched.{K.UNBLOCK_HELP}", links=links)
+    from tools import pipelines as P
+    raw_orch_id = P._tag_value(run.get("tags") or [], "ReleaseOrchestratorRunId")
+    orch_run_id = str(raw_orch_id).strip() if K.valid_id(raw_orch_id) else None
+    orch_note = f" (orchestrator run {orch_run_id})" if orch_run_id else ""
     return Done(
-        f"Code Complete Checker fired the release — run {bid} ({when}), '{job}' succeeded.",
-        links=links, updates=(K.stash_checker(context, bid, when),))
+        f"Code Complete Checker fired the release — run {bid} ({when}), '{job}' succeeded{orch_note}.",
+        links=links,
+        updates=(K.stash_checker(context, bid, when, orchestrator_run_id=orch_run_id),),
+    )
 
 KNOWLEDGE = {'summary': 'Confirm the Code Complete Calendar Checker fired the release on the CCD.',
  'what': "The checker (def 3155) runs daily; its 'Trigger Monthly Release' job is SKIPPED on "

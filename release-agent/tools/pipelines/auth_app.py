@@ -184,12 +184,17 @@ def find_final_auth_build(auth_branch, timeout=90, *, build_id=None):
     valid = [b for b in (builds or []) if _positive_build_id(b.get("id"))]
     if not valid:
         return (True, None, f"no final Authenticator build found on {ref} in def {AUTH_BUILD_DEF}")
-    newest = max(valid, key=lambda item: int(item["id"]))
+    non_canceled = [b for b in valid if str(b.get("result") or "").lower() != "canceled"]
+    newest = max(non_canceled or valid, key=lambda item: int(item["id"]))
     if str(newest.get("sourceBranch") or ref) != ref:
         return (False, None, f"final Authenticator build {newest.get('id')} belongs to "
                 f"{newest.get('sourceBranch') or 'an unknown branch'}, not {ref}")
     version = _build_number_version(newest.get("buildNumber"))
-    if not version:
+    completed_ok = (
+        str(newest.get("status") or "").lower() == "completed"
+        and str(newest.get("result") or "").lower() in ("succeeded", "partiallysucceeded")
+    )
+    if completed_ok and not version:
         return (False, None, f"final Authenticator build {newest.get('id')} has no numeric app "
                              f"version in buildNumber {newest.get('buildNumber')!r}")
     return (True, {

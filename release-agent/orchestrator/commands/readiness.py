@@ -27,11 +27,11 @@ def cmd_checklist(args):
             payload["display_before_prompt"] = runtime_report["handoff_ready"]
             if hint is not None:
                 payload["drainer_setup"] = hint
-            print(_json.dumps(payload))
+            print(_json.dumps(payload, indent=2))
         else:
             if hint is not None:
                 chk = {**chk, "drainer_setup": hint}
-            print(_json.dumps(chk))
+            print(_json.dumps(chk, indent=2))
         return code
     if attest:
         C.emit(args.runs_root, args.release,

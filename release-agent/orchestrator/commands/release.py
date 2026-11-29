@@ -106,6 +106,10 @@ def cmd_init(args):
     if getattr(args, "json", False):
         from orchestrator.commands.automation import drainer_setup_hint
         drainer_hint = drainer_setup_hint(args.runs_root, args.release, args.config, st)
+        followup = C.guided_followup(orch, initialized_report)
+        compact_wd = dict(followup.get("work_dispatch") or {})
+        compact_wd.pop("readiness_dispatch", None)
+        followup["work_dispatch"] = compact_wd
         init_payload = {
             "status": "done", "summary": "Release context initialized; no phase work or approval has run.",
             "initialized": True, "release_id": st.release_id, "state_path": sp,
@@ -117,11 +121,9 @@ def cmd_init(args):
             "phase0_open": schedule.anchor_date(elected, "CCD-7").isoformat() if elected else None,
             "readiness_signed": orch.gate.signed,
             "readiness_dispatch": orch.gate.checklist()["dispatch"],
-            "work_dispatch": initialized_report["work_dispatch"],
             "next_action": initialized_report["work_dispatch"]["next_action"],
-            "continue_automatically": initialized_report["work_dispatch"]["continue_automatically"],
             "checklist_command": checklist_command,
-            **C.guided_followup(orch, initialized_report),
+            **followup,
         }
         if drainer_hint is not None:
             init_payload["drainer_setup"] = drainer_hint
@@ -175,21 +177,23 @@ def cmd_list(args):
     return 0
 
 
-def _compact_signed_readiness(report: dict) -> dict:
-    """Drop 18 KB of already-signed static readiness item prose from phase JSON snapshots
-    so `status --handoff --json` and `next --deliver --json` stay under 20 KB inline tool limits."""
-    if not report.get("readiness_signed") or not isinstance(report.get("readiness"), dict):
-        return report
-    r = report["readiness"]
+def _compact_cli_report(report: dict) -> dict:
+    """Slim duplicate/static fields from CLI JSON snapshots (`status --json`, `next --json`)
+    and keep multi-line output comfortably below 20 KB inline tool limits."""
     out = dict(report)
-    out["readiness"] = {
-        "signed": True,
-        "signed_at": r.get("signed_at"),
-        "blocked": r.get("blocked", False),
-        "blocked_items": r.get("blocked_items", []),
-        "all_satisfied": r.get("all_satisfied", True),
-        "dispatch": r.get("dispatch"),
-    }
+    out.pop("active_phase", None)
+    if not out.get("blocked"):
+        out.pop("blocked_message", None)
+    if out.get("readiness_signed") and isinstance(out.get("readiness"), dict):
+        r = out["readiness"]
+        out["readiness"] = {
+            "signed": True,
+            "signed_at": r.get("signed_at"),
+            "blocked": r.get("blocked", False),
+            "blocked_items": r.get("blocked_items", []),
+            "all_satisfied": r.get("all_satisfied", True),
+            "dispatch": r.get("dispatch"),
+        }
     return out
 
 
@@ -205,7 +209,7 @@ def cmd_status(args):
     rep = decorate_handoff_contract(rep)
     code = 2 if getattr(args, "handoff", False) and not rep["work_dispatch"]["may_return_to_user"] else 0
     if getattr(args, "json", False):
-        print(_json.dumps(_compact_signed_readiness(rep)))
+        print(_json.dumps(_compact_cli_report(rep), indent=2))
         return code
     display = render.status_view(rep) if getattr(args, "details", False) else render.status_brief(rep)
     print(display)
@@ -239,10 +243,10 @@ def cmd_next(args):
     if getattr(args, "json", False):
         # Advance, then emit the same report as `status --json` (carries scout_pending) so a
         # caller can advance + read the pending scout steps in ONE call.
-        report = _compact_signed_readiness(decorate_handoff_contract(orch.status_report()))
+        report = _compact_cli_report(decorate_handoff_contract(orch.status_report()))
         if delivered:
             report["delivered_notifications"] = delivered
-        print(_json.dumps(report))
+        print(_json.dumps(report, indent=2))
         return 0
     C.emit(args.runs_root, args.release, C.advance_block(actions, orch), kind="advance",
            log_text=C.advance_log_summary(actions))
@@ -318,7 +322,7 @@ def cmd_done(args):
                            "phase": act.phase, "step": act.step,
                            "verification": "unverified" if act.kind == "recorded" else "owner_attested",
                            "permission_to_execute": False,
-                           **C.guided_followup(orch)}))
+                           **C.guided_followup(orch)}, indent=2))
     else:
         C.emit(args.runs_root, args.release, act.message, kind="record_result")
     return 0
@@ -334,7 +338,7 @@ def cmd_skip(args):
     if act.kind == "idle":            # rejected (no reason / bad step) — nothing changed
         if getattr(args, "json", False):
             print(_json.dumps({"status": "needs_input", "summary": act.message,
-                               "permission_to_execute": False, "permission_to_send": False}))
+                               "permission_to_execute": False, "permission_to_send": False}, indent=2))
         else:
             print(act.message)
         return 1
@@ -345,7 +349,7 @@ def cmd_skip(args):
     if getattr(args, "json", False):
         print(_json.dumps({"status": "done", "summary": act.message, "verification": "waived",
                            "permission_to_execute": False, "permission_to_send": False,
-                           **C.guided_followup(orch)}))
+                           **C.guided_followup(orch)}, indent=2))
     else:
         C.emit(args.runs_root, args.release, act.message, kind="override")
     return 0
@@ -378,7 +382,7 @@ def cmd_complete_manually(args):
                        "verification": "owner_attested", "machine_verified": False,
                        "phase": args.phase, "step": args.step, "links": links,
                        "permission_to_execute": False, "permission_to_send": False,
-                       **C.guided_followup(orch)}))
+                       **C.guided_followup(orch)}, indent=2))
     return 0
 
 

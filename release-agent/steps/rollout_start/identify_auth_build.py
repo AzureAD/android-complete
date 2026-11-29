@@ -41,19 +41,26 @@ def build(context: StepContext):
             "Investigate the release branch/build; the release digest will notify the owner "
             "by email and Scout."
         )
+    bid = info.get("build_id")
+    links = [{"name": "Final Authenticator build", "url": auth_build_url(bid)}] if bid else []
     if str(info.get("status") or "").lower() != "completed":
         return InProgress(
-            f"identify_auth_build: final Authenticator build {info.get('build_id')} is "
+            f"identify_auth_build: final Authenticator build {bid} is "
             f"{info.get('status') or 'not completed'}; Scout will keep checking.",
             poll_in_min=30,
+            links=links,
         )
     if str(info.get("result") or "").lower() not in ("succeeded", "partiallysucceeded"):
         return Blocked(
-            f"identify_auth_build: final Authenticator build {info.get('build_id')} completed "
-            f"with result={info.get('result') or 'unknown'}; investigate before rollout."
+            f"identify_auth_build: final Authenticator build {bid} completed "
+            f"with result={info.get('result') or 'unknown'}; investigate before rollout.",
+            links=links,
         )
-    if not info.get("build_id") or not info.get("version") or not info.get("commit"):
-        return Blocked("identify_auth_build: final Authenticator build evidence is incomplete.")
+    if not bid or not info.get("version") or not info.get("commit"):
+        return Blocked(
+            "identify_auth_build: final Authenticator build evidence is incomplete.",
+            links=links,
+        )
     runs = thaw(context.evidence.pipeline_runs)
     final_auth = dict(runs.get("final_auth") or {})
     final_auth.update(

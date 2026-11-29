@@ -245,6 +245,7 @@ class StatusViewMixin:
 
     def _hold_view(self, phase_name, step_name, selection=None) -> dict:
         """Detail of the current hold (gate or action-needed) — same shape for both."""
+        from orchestrator.outcomes import NeedsHuman
         current = (selection or self.scheduling()).focus_hold
         hold = {
             "phase": current.phase_id,
@@ -264,6 +265,19 @@ class StatusViewMixin:
             approval_command = definition.approval_command if definition else None
             if approval_command:
                 hold["approval_command"] = approval_command
+        elif current.kind == "action" and current.reason != "blocked" and not execution and current.step_id:
+            definition = self._workflow_definition().step(current.phase_id, current.step_id)
+            if definition is not None and definition.is_human_action:
+                try:
+                    outcome = self.handler(current.phase_id, current.step_id).build(
+                        self.context(current.phase_id, current.step_id)
+                    )
+                    if isinstance(outcome, NeedsHuman) and outcome.prompt:
+                        prompt_txt = outcome.prompt.strip()
+                        if prompt_txt and prompt_txt != (step_name or "").strip():
+                            hold["prompt"] = prompt_txt
+                except Exception:  # noqa: BLE001
+                    pass
         return hold
 
     def _scheduled_view(self, selection=None) -> Optional[dict]:

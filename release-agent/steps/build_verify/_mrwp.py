@@ -30,12 +30,19 @@ def verify_mrwp(context, provider):
     mid = context.input("mrwp_id", MISSING)
     if mid is MISSING:
         finder = context.services.pipelines.find_orchestrator_run
+        checker_orch_id = (context.evidence.pipeline_runs.get("checker") or {}).get("orchestrator_run_id")
         try:
             ok, run, detail = finder(
-                ORG, PROJECT, ORCHESTRATOR_DEF, context.release.release_id, ccd=context.release.ccd
+                ORG, PROJECT, ORCHESTRATOR_DEF, context.release.release_id,
+                ccd=context.release.ccd, orchestrator_run_id=checker_orch_id,
             )
         except TypeError:
-            ok, run, detail = finder(ORG, PROJECT, ORCHESTRATOR_DEF, context.release.release_id)
+            try:
+                ok, run, detail = finder(
+                    ORG, PROJECT, ORCHESTRATOR_DEF, context.release.release_id, ccd=context.release.ccd
+                )
+            except TypeError:
+                ok, run, detail = finder(ORG, PROJECT, ORCHESTRATOR_DEF, context.release.release_id)
         if not ok:
             hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
             return Blocked(f"{label}: could not read orchestrator run ({detail}){hint}.")

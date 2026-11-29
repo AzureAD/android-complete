@@ -214,10 +214,9 @@ def guided_followup(orch, report=None) -> dict:
         "handoff_ready", "display_before_prompt",
     )}
     result["continue_automatically"] = report["must_continue_automatic_work"]
-    if report.get("display_markdown") is not None:
-        result["display_markdown"] = report["display_markdown"]
-    if report.get("owner_prompt") is not None:
-        result["owner_prompt"] = report["owner_prompt"]
+    for optional_key in ("display_markdown", "render_instruction", "owner_prompt", "prompt_instruction"):
+        if report.get(optional_key) is not None:
+            result[optional_key] = report[optional_key]
     return result
 
 

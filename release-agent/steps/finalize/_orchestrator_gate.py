@@ -31,21 +31,37 @@ class ApprovalParameters:
 
 GATE_PARAMETERS = {"prepare_approval": ApprovalParameters}
 
+def _pinned_orchestrator_id(context):
+    orch = (getattr(context.evidence, "pipeline_runs", None) or {}).get("orchestrator") or {}
+    return orch.get("run_id")
+
+
 def pending_approval(context, config: Mapping = GATE_CONFIG):
     injected = context.input("approval", MISSING)
     if injected is not MISSING:
         return True, injected, ""
-    return context.services.pipelines.find_orchestrator_pending_approval(
-        config["org"], config["project"], context.release.release_id,
-    )
+    finder = context.services.pipelines.find_orchestrator_pending_approval
+    try:
+        return finder(
+            config["org"], config["project"], context.release.release_id,
+            ccd=context.release.ccd, pinned_run_id=_pinned_orchestrator_id(context),
+        )
+    except TypeError:
+        return finder(config["org"], config["project"], context.release.release_id)
+
 
 def stage_state(context, stage: str, config: Mapping = GATE_CONFIG):
     injected = context.input("stage_state", MISSING)
     if injected is not MISSING:
         return True, injected, ""
-    return context.services.pipelines.orchestrator_stage_state(
-        config["org"], config["project"], context.release.release_id, stage,
-    )
+    reader = context.services.pipelines.orchestrator_stage_state
+    try:
+        return reader(
+            config["org"], config["project"], context.release.release_id, stage,
+            ccd=context.release.ccd, pinned_run_id=_pinned_orchestrator_id(context),
+        )
+    except TypeError:
+        return reader(config["org"], config["project"], context.release.release_id, stage)
 
 def gate_links(info=None, config: Mapping = GATE_CONFIG) -> list[dict]:
     links = [{"name": "Release Orchestrator YAML", "url": config["pipeline_ref"]}]

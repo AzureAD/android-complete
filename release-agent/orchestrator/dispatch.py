@@ -417,15 +417,19 @@ def owner_prompt_payload(report: dict) -> dict | None:
         }
     if action.get("execution"):
         return None
-    return {
+    step_prompt = str(action.get("prompt") or "").strip()
+    question = (
+        f"{action.get('step_name')} (release {report.get('release_id')}):\n{step_prompt}"
+        if step_prompt
+        else f"Did you complete '{action.get('step_name')}' for release {report.get('release_id')}?"
+    )
+    payload = {
         "ready": True,
         "kind": "owner_action",
         "phase": action.get("phase"),
         "step": action.get("step"),
         "resume_on_resolve": True,
-        "question": (
-            f"Did you complete '{action.get('step_name')}' for release {report.get('release_id')}?"
-        ),
+        "question": question,
         "answers": [
             {
                 "title": "Completed",
@@ -450,6 +454,9 @@ def owner_prompt_payload(report: dict) -> dict | None:
         ],
         "recommendedIndex": 1,
     }
+    if step_prompt:
+        payload["prompt"] = step_prompt
+    return payload
 
 
 def decorate_handoff_contract(report: dict) -> dict:
@@ -463,8 +470,14 @@ def decorate_handoff_contract(report: dict) -> dict:
     if owner_prompt:
         owner_prompt["display_before_prompt"] = True
         report["owner_prompt"] = owner_prompt
+        report["prompt_instruction"] = (
+            "MANDATORY NEXT TOOL CALL: After pasting `display_markdown` raw in your reply, "
+            "call `m_ask_user` immediately in this same turn using `owner_prompt.question` and "
+            "`owner_prompt.answers` — NEVER end the turn without `m_ask_user` when `owner_prompt.ready` is true!"
+        )
     else:
         report.pop("owner_prompt", None)
+        report.pop("prompt_instruction", None)
     if report["handoff_ready"]:
         from orchestrator.render import status_view
         report["display_markdown"] = status_view(report)

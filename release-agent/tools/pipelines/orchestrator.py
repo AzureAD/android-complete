@@ -45,16 +45,70 @@ ORCH_REQUIRED_STAGES = [ORCH_STAGE_LABELS[sid] for sid in ORCH_REQUIRED_STAGE_ID
 ORCH_PARK_STAGE = ORCH_STAGE_LABELS[ORCH_PARK_STAGE_ID]
 
 
-def find_orchestrator_run(org, project, def_id, release_month, timeout=60, *, ccd=None):
+def _orchestrator_branch_date(build):
+    """Extract the release date from an orchestrator build's `AuthenticatorBranch` tag
+    or queue-time `templateParameters.authenticatorReleaseBranch` (excluding debug
+    `test-release-*` / `test/release/*` branches)."""
+    from orchestrator import schedule
+
+    for tag in (build.get("tags") or []):
+        if isinstance(tag, str) and tag.startswith("AuthenticatorBranch=release-"):
+            parsed = schedule.parse_date(tag[len("AuthenticatorBranch=release-"):])
+            if parsed is not None:
+                return parsed
+    tparams = build.get("templateParameters")
+    if isinstance(tparams, Mapping):
+        raw_branch = tparams.get("authenticatorReleaseBranch")
+        if isinstance(raw_branch, str):
+            val = raw_branch.strip()
+            if val.startswith("release/"):
+                parsed = schedule.parse_date(val[len("release/"):].replace("/", "-"))
+                if parsed is not None:
+                    return parsed
+            elif val.startswith("release-"):
+                parsed = schedule.parse_date(val[len("release-"):])
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def find_orchestrator_run(
+    org, project, def_id, release_month, timeout=60, *, ccd=None,
+    orchestrator_run_id=None, pinned_run_id=None,
+):
     """Find THE Release Orchestrator run for a release month (and optional elected CCD).
 
-    Matches the run's self-tag `AuthenticatorBranch=release-<YYYY>-<MM>-*` (debug
-    runs tag `test-release-*`, so they're excluded). When `ccd` ('YYYY-MM-DD') is
-    supplied, prefers exact `AuthenticatorBranch=release-<ccd>`, and otherwise ignores
-    earlier-in-month runs whose branch date precedes `ccd`.
+    When `pinned_run_id` is supplied (an already-verified Phase 2 orchestrator build),
+    returns that exact build directly so Phase 4 gates/finalization never drift onto
+    another build in the same month.
+
+    Otherwise makes a single `az pipelines build list` call (which returns `id`,
+    `queueTime`, `tags`, and `templateParameters`) and matches in memory via:
+      - `tags`: `AuthenticatorBranch=release-YYYY-MM-DD` (post-Stage-1/2 self-tag)
+      - `templateParameters.authenticatorReleaseBranch`: `release/YYYY/MM/DD` (present at queue
+        time even when a build fails in Stage 1 before tagging; debug `test/release/*` excluded)
+      - `orchestrator_run_id`: exact build ID handed off from `checker_fired`'s
+        `ReleaseOrchestratorRunId` tag.
+
+    Among matching builds, the newest by `queueTime` wins (so a manual re-run after a failure
+    automatically supersedes the original failed run). Only falls back to `az pipelines build show`
+    if `orchestrator_run_id` was not in the top-50 list.
     """
     from datetime import timedelta
     from orchestrator import schedule
+    pinned_num = _numeric_build_id(pinned_run_id)
+    if pinned_num is not None:
+        okp, shown, pdetail = _pp._az_json(
+            ["pipelines", "build", "show", "--id", str(pinned_num),
+             "--org", org, "--project", project], timeout)
+        if not okp:
+            return (False, None, pdetail)
+        if not isinstance(shown, Mapping) or _numeric_build_id(shown.get("id")) != pinned_num:
+            return (False, None, f"malformed orchestrator build {pinned_num}")
+        shown_def = (shown.get("definition") or {}).get("id") if isinstance(shown.get("definition"), Mapping) else None
+        if shown_def is not None and str(shown_def) != str(def_id):
+            return (False, None, f"build {pinned_num} is definition {shown_def}, expected {def_id}")
+        return (True, shown, "")
     ok, builds, detail = _pp._az_json(
         ["pipelines", "build", "list", "--definition-ids", str(def_id),
          "--org", org, "--project", project, "--top", "50"], timeout)
@@ -69,31 +123,50 @@ def find_orchestrator_run(org, project, def_id, release_month, timeout=60, *, cc
             or build.get("queueTime") is not None and not isinstance(build["queueTime"], str)
             for build in builds):
         return False, None, "malformed orchestrator run collection"
+
+    orch_id_num = _numeric_build_id(orchestrator_run_id)
     ccd_date = schedule.parse_date(ccd) if ccd else None
     if ccd_date is not None:
-        exact_tag = f"AuthenticatorBranch=release-{ccd_date.isoformat()}"
-        exact = [b for b in (builds or []) if exact_tag in (b.get("tags") or [])]
+        exact = [b for b in (builds or []) if _orchestrator_branch_date(b) == ccd_date]
         if exact:
             return (True, max(exact, key=lambda b: b.get("queueTime") or ""), "")
         candidates = []
         for b in (builds or []):
-            for t in (b.get("tags") or []):
-                if isinstance(t, str) and t.startswith("AuthenticatorBranch=release-"):
-                    bdate = schedule.parse_date(t[len("AuthenticatorBranch=release-"):])
-                    if bdate is not None and ccd_date <= bdate <= ccd_date + timedelta(days=14):
-                        candidates.append(b)
-                        break
-        if not candidates:
-            return (True, None, f"no orchestrator run tagged {exact_tag} found")
-        return (True, max(candidates, key=lambda b: b.get("queueTime") or ""), "")
+            bdate = _orchestrator_branch_date(b)
+            if bdate is not None and ccd_date <= bdate <= ccd_date + timedelta(days=14):
+                candidates.append(b)
+            elif orch_id_num is not None and _numeric_build_id(b.get("id")) == orch_id_num:
+                candidates.append(b)
+        if candidates:
+            return (True, max(candidates, key=lambda b: b.get("queueTime") or ""), "")
+    else:
+        month_prefix = f"{release_month}-"
+        matches = []
+        for b in (builds or []):
+            bdate = _orchestrator_branch_date(b)
+            if bdate is not None and bdate.isoformat().startswith(month_prefix):
+                matches.append(b)
+            elif orch_id_num is not None and _numeric_build_id(b.get("id")) == orch_id_num:
+                matches.append(b)
+        if matches:
+            return (True, max(matches, key=lambda b: b.get("queueTime") or ""), "")
 
-    prefix = f"AuthenticatorBranch=release-{release_month}-"     # release-2026-08-
-    matches = [b for b in (builds or [])
-               if any((t or "").startswith(prefix) for t in (b.get("tags") or []))]
-    if not matches:
-        return (True, None, f"no orchestrator run tagged {prefix}* found")
-    latest = max(matches, key=lambda b: b.get("queueTime") or "")
-    return (True, latest, "")
+    # Fallback: if the checker-linked build fell outside the top-50 window, fetch it directly.
+    if orch_id_num is not None:
+        ok2, shown, _ = _pp._az_json(
+            ["pipelines", "build", "show", "--id", str(orch_id_num),
+             "--org", org, "--project", project], timeout)
+        if ok2 and isinstance(shown, Mapping) and _numeric_build_id(shown.get("id")) == orch_id_num:
+            shown_def = (shown.get("definition") or {}).get("id") if isinstance(shown.get("definition"), Mapping) else None
+            if shown_def is None or str(shown_def) == str(def_id):
+                return (True, shown, "")
+
+    expected = (
+        f"AuthenticatorBranch=release-{ccd_date.isoformat()}"
+        if ccd_date is not None
+        else f"AuthenticatorBranch=release-{release_month}-*"
+    )
+    return (True, None, f"no orchestrator run matching {expected} found")
 
 
 def discover_versions(org, project, release_month, orch_def=None, timeout=60):
@@ -209,9 +282,9 @@ def mrwp_run_ids(org, project, orch_run, timeout=90):
             prov = "ECS" if m_pr.group(1).upper() == "ECS" else "Local"
             found[prov].append(m_id.group(1))
     ecs, local = _pp._newest_id(found["ECS"]), _pp._newest_id(found["Local"])
-    if ecs and local:
+    if ecs or local:
         return (True, {"ECS": ecs, "Local": local, "rc": None}, "", "logs")
-    return (False, None, f"could not resolve both MRWP ids (got {found or 'none'})", "logs")
+    return (False, None, f"could not resolve any MRWP ids (got {found or 'none'})", "logs")
 
 
 def get_timeline(org, project, build_id, timeout=60):
@@ -354,18 +427,34 @@ def _pending_checkpoint(records):
     return (True, (checkpoint["id"], cur["id"], stage, clean_stage_id), "")
 
 
-def find_orchestrator_pending_approval(org, project, release_month, timeout=90):
+def _call_find_orchestrator(org, project, release_month, timeout=90, *, ccd=None, pinned_run_id=None):
+    if ccd is None and pinned_run_id is None:
+        return _pp.find_orchestrator_run(org, project, ORCHESTRATOR_DEF, release_month, timeout)
+    try:
+        return _pp.find_orchestrator_run(
+            org, project, ORCHESTRATOR_DEF, release_month, timeout,
+            ccd=ccd, pinned_run_id=pinned_run_id,
+        )
+    except TypeError:
+        return _pp.find_orchestrator_run(org, project, ORCHESTRATOR_DEF, release_month, timeout)
+
+
+def find_orchestrator_pending_approval(
+    org, project, release_month, timeout=90, *, ccd=None, pinned_run_id=None,
+):
     """Find the Release Orchestrator run for `release_month` and, if it's parked at a manual
     approval, return that approval. Returns (ok, info, detail) where info is
     {approval_id, build_id, stage, build_url} — or None when nothing is parked.
 
-    Discovery: the orchestrator run (by AuthenticatorBranch tag) → its timeline for a Stage whose
+    Discovery: the pinned/CCD-matched orchestrator run → its timeline for a Stage whose
     Checkpoint.Approval record is still inProgress → the unique PENDING approval owned by
     this exact build. Both sides must be unique because the observed approvals payload
     does not identify a stage. Re-read the same build's timeline before returning to
     catch stage advancement during discovery. Concurrent/ambiguous gates fail closed;
     timeline record ids are NOT assumed to equal approval ids."""
-    ok, run, detail = _pp.find_orchestrator_run(org, project, ORCHESTRATOR_DEF, release_month, timeout)
+    ok, run, detail = _call_find_orchestrator(
+        org, project, release_month, timeout, ccd=ccd, pinned_run_id=pinned_run_id,
+    )
     if not ok:
         return (False, None, detail)
     if not run:
@@ -421,9 +510,13 @@ def _match_orchestrator_stage(records, stage_ref):
     return None
 
 
-def orchestrator_stage_state(org, project, release_month, stage_ref, timeout=90):
+def orchestrator_stage_state(
+    org, project, release_month, stage_ref, timeout=90, *, ccd=None, pinned_run_id=None,
+):
     """Return the timeline state of a Release Orchestrator stage by canonical YAML `identifier`."""
-    ok, run, detail = _pp.find_orchestrator_run(org, project, ORCHESTRATOR_DEF, release_month, timeout)
+    ok, run, detail = _call_find_orchestrator(
+        org, project, release_month, timeout, ccd=ccd, pinned_run_id=pinned_run_id,
+    )
     if not ok:
         return (False, None, detail)
     if not run:
@@ -438,14 +531,17 @@ def orchestrator_stage_state(org, project, release_month, stage_ref, timeout=90)
     return (True, None, f"stage '{stage_ref}' not in the orchestrator timeline")
 
 
-def orchestrator_finalization_status(org, project, release_month, stage_ref, timeout=90):
+def orchestrator_finalization_status(
+    org, project, release_month, stage_ref, timeout=90, *, ccd=None, pinned_run_id=None,
+):
     """Resolve the final publication-gate state and its final MRWP/Auth outputs.
 
     `Final1=<mrwp id>` is emitted on the orchestrator run. Authenticator build/version
     evidence is captured later by rollout_start.identify_auth_build from pipeline 475778.
     """
-    ok, run, detail = _pp.find_orchestrator_run(
-        org, project, ORCHESTRATOR_DEF, release_month, timeout)
+    ok, run, detail = _call_find_orchestrator(
+        org, project, release_month, timeout, ccd=ccd, pinned_run_id=pinned_run_id,
+    )
     if not ok:
         return (False, None, detail)
     if not run:

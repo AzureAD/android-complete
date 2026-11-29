@@ -43,12 +43,24 @@ def _stage_status(context):
             return "failed", f"injected stage={injected}", {}
         return "wait", f"injected stage={injected}", {}
 
-    ok, status, detail = context.services.pipelines.orchestrator_finalization_status(
-        P.ENGINEERING_ORG,
-        P.ENGINEERING_PROJECT,
-        context.release.release_id,
-        STAGE_ID,
-    )
+    reader = context.services.pipelines.orchestrator_finalization_status
+    pinned = ((context.evidence.pipeline_runs or {}).get("orchestrator") or {}).get("run_id")
+    try:
+        ok, status, detail = reader(
+            P.ENGINEERING_ORG,
+            P.ENGINEERING_PROJECT,
+            context.release.release_id,
+            STAGE_ID,
+            ccd=context.release.ccd,
+            pinned_run_id=pinned,
+        )
+    except TypeError:
+        ok, status, detail = reader(
+            P.ENGINEERING_ORG,
+            P.ENGINEERING_PROJECT,
+            context.release.release_id,
+            STAGE_ID,
+        )
     if not ok:
         return "unknown", detail, {}
     status = status or {}

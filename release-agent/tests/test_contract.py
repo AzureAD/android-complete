@@ -263,16 +263,31 @@ def test_worker_prompts_never_auto_resurrect_deleted_automations():
         assert "release-drainer" in text or "drain --release" in text
 
 
-def test_skill_and_handoff_json_fit_within_inline_tool_output_budget(tmp_path, capsys):
+def test_skill_and_handoff_json_fit_within_inline_tool_output_budget(tmp_path, monkeypatch, capsys):
     """Copilot CLI offloads tool outputs >20 KB to temp files (truncating `m_get_skill` and
     `status --handoff --json`, which hides table formatting rules). Keep both under budget."""
     import json
     from orchestrator import cli, cli_common as C
     from orchestrator.engine import Orchestrator
     from orchestrator.state import ReleaseState
+    from tools import checks
+
+    monkeypatch.setattr(checks, "read_pipeline_variable", lambda *_a, **_kw: (True, None, "offline fixture"))
 
     skill_bytes = len(open(os.path.join(ROOT, "skill", "SKILL.md"), encoding="utf-8").read().encode("utf-8"))
     assert skill_bytes <= 17_500, f"SKILL.md is {skill_bytes} bytes (>17.5 KB risks m_get_skill truncation)"
+
+    init_rc = cli.main([
+        "--runs-root", str(tmp_path),
+        "init", "--release", "2026-12", "--ccd", "2026-12-09",
+        "--owner-email", "owner@example.test", "--timezone", "America/Los_Angeles", "--json",
+    ])
+    assert init_rc == 0
+    init_raw = capsys.readouterr().out
+    init_bytes = len(init_raw.encode("utf-8"))
+    assert init_bytes < 16_000, f"init --json is {init_bytes} bytes (>20 KB offloads drainer_setup to temp file!)"
+    init_parsed = json.loads(init_raw)
+    assert init_parsed["drainer_setup"]["provider_spec"]["schedule"].startswith("cron: ")
 
     st = ReleaseState(release_id="2026-11", ccd="2026-11-18", ccd_source="manual", owner_email="owner@example.test")
     _active_phase(st, "preflight")

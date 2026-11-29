@@ -39,10 +39,13 @@ def _pipeline_runs(context) -> dict:
     return thaw(context.evidence.pipeline_runs)
 
 
-def stash_checker(context, run_id, when=None):
+def stash_checker(context, run_id, when=None, orchestrator_run_id=None):
     """Record the (single) Code Complete Checker run that fired the release."""
     pr = _pipeline_runs(context)
-    pr["checker"] = {"run_id": str(run_id), "when": when, "resolved_at": context.clock.iso()}
+    entry = {"run_id": str(run_id), "when": when, "resolved_at": context.clock.iso()}
+    if orchestrator_run_id is not None and str(orchestrator_run_id).strip():
+        entry["orchestrator_run_id"] = str(orchestrator_run_id).strip()
+    pr["checker"] = entry
     return PipelineEvidence(pr)
 
 

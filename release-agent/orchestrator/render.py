@@ -527,9 +527,13 @@ def status_view(r: dict) -> str:
                          "Fix and rerun the owning check, or review an explicit override; "
                          "a generic completion is not a passing result.")
         else:
-            lines.append(f"📌 **Action needed** — you need to: **{a['step_name']}** "
+            lines.append(f"📌 **Action needed** — **{a['step_name']}** "
                          f"(Phase {_phase_num(r, a['phase'])} · {a['phase_name']}). "
-                         "Tell the AI agent when complete so it can record the result.")
+                         "Confirm below once complete (or skip/hold).")
+            if a.get("prompt"):
+                for pline in str(a["prompt"]).strip().splitlines():
+                    if pline.strip():
+                        lines.append(f"  {pline.rstrip()}")
     elif r["gate"]:
         g = r["gate"]
         if g.get("kind") == "denied":

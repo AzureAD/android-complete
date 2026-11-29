@@ -433,9 +433,11 @@ def drainer_setup_hint(runs_root: str, release: str, config_path: str, state) ->
             "Integrated one-time setup (runs 7:00 AM–7:00 PM every 2h from Entry Gate until release completion): "
             "call `m_list_automations` — if an automation named "
             f"`{worker['name']}` already exists, record its ID with `record_command`; otherwise "
-            "call `m_create_automation` once with `provider_spec` and record the returned ID with "
-            "`record_command`. If `m_create_automation` is unavailable or fails, run `skip_command` "
-            "and continue immediately (non-blocking)."
+            "call `m_create_automation` passing EVERY field of `provider_spec` VERBATIM — especially "
+            f"`schedule: \"{worker['schedule']}\"` (MUST keep the exact `cron: ...` string; NEVER rewrite "
+            "into natural-language words like 'every 2 hours from 7am to 7pm', which `m_create_automation` "
+            "rejects!) and `prompt` verbatim — then record the returned ID with `record_command`. Only run "
+            "`skip_command` if `m_create_automation` itself is unavailable or denied (non-blocking)."
         ),
     }
 

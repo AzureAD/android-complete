@@ -544,12 +544,37 @@ def test_checkpoint_owner_prompts_preserve_seamless_auto_resume(tmp_path):
         "retry", "rerun", "complete-manually", "override", "hold",
     ]
 
-    # 2. Human confirm step surfaces owner_action prompt with [done, hold, skip, help] & resume_on_resolve=True
+    # 2. Human confirm step surfaces owner_action prompt with [done, hold, skip, help],
+    #    embedded step checklist instructions, prompt_instruction, & resume_on_resolve=True
     st.set_step("preflight", "cg", StepState(status="done", note="cleared"))
     human_report = decorate_handoff_contract(orch.status_report())
     hp = human_report["owner_prompt"]
     assert hp["kind"] == "owner_action" and hp["step"] == "vitals" and hp["resume_on_resolve"] is True
     assert [a["action"] for a in hp["answers"]] == ["done", "hold", "skip", "help"]
     assert "continue remaining release steps automatically" in hp["answers"][0]["description"]
+    assert "Open Google Play Console" in hp["question"] and "Open Google Play Console" in hp["prompt"]
+    assert "Open Google Play Console" in human_report["display_markdown"]
+    assert "Tell the AI agent when complete" not in human_report["display_markdown"]
+    assert "m_ask_user" in human_report["prompt_instruction"]
+
+
+def test_cli_status_and_next_json_are_multiline_compact_and_under_inline_cap(tmp_path, capsys):
+    st = seed_test6(tmp_path)
+    for sid in ("notice", "flight_reminder", "lockdown", "cg"):
+        st.set_step("preflight", sid, StepState(status="done", note="ok"))
+    C.save_state(st, str(tmp_path), st.release_id)
+
+    assert cli.main([
+        "--runs-root", str(tmp_path),
+        "status", "--release", st.release_id, "--as-of", "2026-12-02",
+        "--details", "--handoff", "--json", "--no-pipeline-check",
+    ]) == 0
+    raw = capsys.readouterr().out
+    assert "\n" in raw.strip() and len(raw) < 16000
+    parsed = json.loads(raw)
+    assert "active_phase" not in parsed
+    assert parsed["owner_prompt"]["step"] == "vitals"
+    assert "Open Google Play Console" in parsed["owner_prompt"]["question"]
+    assert "m_ask_user" in parsed["prompt_instruction"]
 
 

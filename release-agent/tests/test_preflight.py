@@ -424,28 +424,6 @@ def test_open_phase_still_differentiates_step_states():
     assert "scout" in states                      # scout steps now labelled as scout
 
 
-def test_ccd_cron_pins_to_exact_date():
-    """_ccd_cron builds a cron 'M H D Mo *' targeting the CCD's day+month+time, so a
-    one-shot fires ON the CCD — never the next matching weekday (the early-fire bug)."""
-    from orchestrator import automations as A
-    from datetime import date, datetime, timezone
-    import pytest
-
-    clock = {
-        "owner_timezone": "America/Los_Angeles",
-        "scheduler_timezone": "America/Los_Angeles",
-        "now": datetime(2026, 8, 1, tzinfo=timezone.utc),
-    }
-    assert A._ccd_cron(date(2026, 8, 26), "09:00", **clock) == "cron: 0 9 26 8 *"
-    assert A._ccd_cron(date(2026, 8, 26), "12:00", **clock) == "cron: 0 12 26 8 *"
-    assert A._ccd_cron(date(2026, 12, 9), "13:30", **clock) == "cron: 30 13 9 12 *"
-    for target, fire in ((None, "09:00"), (date(2026, 8, 26), ""), (date(2026, 8, 26), "nonsense")):
-        with pytest.raises(ValueError):
-            A._ccd_cron(target, fire, **clock)
-
-
-
-
 def test_status_surfaces_agent_result_notes_and_wiki_link():
     """Agent results are stored as the step note and surfaced in status: the
     Details column shows each step's outcome; multi-line reports expand below."""

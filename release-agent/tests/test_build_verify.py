@@ -1045,3 +1045,193 @@ def test_record_telemetry_pass_and_attention():
         step = s2.get_step("build_verify", "telemetry_verify")
         assert step.status == "blocked" and "Android Core Team" in step.note
         assert step.data["rows"] == 0 and step.data["source"]["build_id"] == A.build_id
+
+
+def test_find_orchestrator_run_discovers_stage1_failed_untagged_build_and_prefers_newer_rerun(monkeypatch):
+    """A Stage-1-failed Release Orchestrator build lacks `AuthenticatorBranch=*` tags, but
+    carries `templateParameters.authenticatorReleaseBranch` at queue time and is linked via
+    the checker's `ReleaseOrchestratorRunId` tag — resolved in ONE `build list` call."""
+    from tools import pipelines as P
+
+    az_calls = []
+    stage1_failed = {
+        "id": 1730431,
+        "queueTime": "2026-11-28T06:03:09Z",
+        "tags": [
+            "NextMsalVersion=0.045.3323",
+            "NextBrokerVersion=0.045.3323",
+            "NextCommonVersion=0.045.3323",
+        ],
+        "templateParameters": {
+            "authenticatorReleaseBranch": "release/2026/11/28",
+        },
+    }
+    debug_run = {
+        "id": 1730500,
+        "queueTime": "2026-11-28T08:00:00Z",
+        "tags": [],
+        "templateParameters": {"authenticatorReleaseBranch": "test/release/2026/11/28"},
+    }
+    earlier_release = {
+        "id": 1716068,
+        "queueTime": "2026-11-05T06:04:11Z",
+        "tags": ["AuthenticatorBranch=release-2026-11-05"],
+        "templateParameters": {"authenticatorReleaseBranch": "release/2026/11/05"},
+    }
+
+    def fake_az(args, timeout=60):
+        az_calls.append(args)
+        return (True, [debug_run, stage1_failed, earlier_release], "")
+
+    monkeypatch.setattr(P, "_az_json", fake_az)
+    ok, run, detail = P.find_orchestrator_run(
+        "ORG", "PROJ", 2828, "2026-11", ccd="2026-11-27", orchestrator_run_id="1730431",
+    )
+    assert ok and run is not None and run["id"] == 1730431 and detail == ""
+    assert len(az_calls) == 1  # single `build list` call — no extra `build show`
+
+    # Manual re-trigger after fixing Stage 1 supersedes the older failed run automatically.
+    manual_rerun = {
+        "id": 1730999,
+        "queueTime": "2026-11-28T15:00:00Z",
+        "tags": ["AuthenticatorBranch=release-2026-11-28"],
+        "templateParameters": {"authenticatorReleaseBranch": "release/2026/11/28"},
+    }
+    monkeypatch.setattr(P, "_az_json", lambda args, timeout=60: (True, [manual_rerun, stage1_failed], ""))
+    ok2, run2, _ = P.find_orchestrator_run(
+        "ORG", "PROJ", 2828, "2026-11", ccd="2026-11-27", orchestrator_run_id="1730431",
+    )
+    assert ok2 and run2 is not None and run2["id"] == 1730999
+
+
+def test_checker_stashes_orchestrator_run_id_and_orchestrator_health_reports_stage1_failure(monkeypatch):
+    """End-to-end: checker_fired captures `ReleaseOrchestratorRunId`, and orchestrator_health
+    surfaces the Stage 1 failure + build link rather than 'No Release Orchestrator run found'."""
+    from steps.build_verify import checker_fired as CF, orchestrator_health as OH
+    from tools import pipelines as P
+
+    st = ReleaseState(release_id="2026-11", ccd="2026-11-27", timezone="America/Los_Angeles")
+    checker_run = {
+        "id": 1730418,
+        "queueTime": "2026-11-28T06:00:11Z",
+        "tags": [
+            "ReleaseOrchestratorPipelineId=2828",
+            "ReleaseOrchestratorRunId=1730431",
+            "authenticatorReleaseBranch=release/2026/11/28",
+        ],
+    }
+    monkeypatch.setattr(P, "find_checker_runs", lambda *a, **kw: (True, [checker_run], ""))
+    monkeypatch.setattr(P, "get_timeline", lambda *a, **kw: (True, [
+        {"type": "Job", "identifier": "TriggerMonthlyRelease",
+         "name": "Trigger Monthly Release", "result": "succeeded"},
+    ], ""))
+    out_cf = _invoke(CF.build, st)
+    assert out_cf.kind == "done"
+    assert st.pipeline_runs["checker"]["run_id"] == "1730418"
+    assert st.pipeline_runs["checker"]["orchestrator_run_id"] == "1730431"
+
+    captured_kwargs = {}
+
+    def fake_find(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return (True, {
+            "id": 1730431,
+            "queueTime": "2026-11-28T06:03:09Z",
+            "tags": ["NextCommonVersion=0.045.3323"],
+            "templateParameters": {"authenticatorReleaseBranch": "release/2026/11/28"},
+        }, "")
+
+    monkeypatch.setattr(P, "find_orchestrator_run", fake_find)
+    monkeypatch.setattr(P, "get_stages", lambda *_a, **_kw: (True, [
+        {"identifier": "ValidateBranchesAndVersions",
+         "name": "Validate Branch and Versions availability",
+         "state": "completed", "result": "failed"},
+    ], ""))
+
+    out_oh = _invoke(OH.build, st)
+    assert captured_kwargs.get("orchestrator_run_id") == "1730431"
+    assert out_oh.kind == "blocked"
+    assert "Validate Branch and Versions availability" in out_oh.reason
+    assert "1730431" in out_oh.reason
+    assert any("buildId=1730431" in lnk.get("url", "") for lnk in out_oh.links)
+
+
+def test_checker_fired_surfaces_failed_trigger_job_with_link(monkeypatch):
+    """A failed TriggerMonthlyRelease job must surface the failed build + link instead of
+    misdiagnosing as 'not triggered yet'."""
+    from steps.build_verify import checker_fired as CF
+    from tools import pipelines as P
+
+    st = ReleaseState(release_id="2026-11", ccd="2026-11-27", timezone="America/Los_Angeles")
+    runs = [
+        {"id": 1730557, "queueTime": "2026-11-29T06:00:00Z", "tags": []},
+        {"id": 1730418, "queueTime": "2026-11-28T06:00:00Z", "tags": []},
+    ]
+    monkeypatch.setattr(P, "find_checker_runs", lambda *a, **kw: (True, runs, ""))
+    monkeypatch.setattr(P, "get_timeline", lambda _o, _p, bid: (
+        True,
+        [{"type": "Job", "identifier": "TriggerMonthlyRelease", "name": "Trigger Monthly Release",
+          "result": "skipped" if bid == 1730557 else "failed"}],
+        "",
+    ))
+    out = _invoke(CF.build, st)
+    assert out.kind == "blocked"
+    assert "did not succeed (result=failed)" in out.reason and "1730418" in out.reason
+    assert any("buildId=1730418" in lnk.get("url", "") for lnk in out.links)
+
+
+def test_phase4_pins_orchestrator_run_id_and_mrwp_log_fallback_handles_partial_launch(monkeypatch):
+    """1. Phase 4 `find_orchestrator_run(..., pinned_run_id=...)` reads the exact verified build
+    even when multiple builds exist in the same month.
+    2. `mrwp_run_ids` log fallback returns the surviving provider ID when only one launched."""
+    from tools import pipelines as P
+
+    monkeypatch.setattr(P, "_az_json", lambda args, timeout=60: (
+        True,
+        {"id": 1730431, "definition": {"id": 2828}, "tags": []}
+        if "show" in args else [{"id": 9999999}],
+        "",
+    ))
+    ok, run, _ = P.find_orchestrator_run(
+        "ORG", "PROJ", 2828, "2026-11", ccd="2026-11-27", pinned_run_id="1730431",
+    )
+    assert ok and run["id"] == 1730431
+
+    # Partial TriggerRC: only ECS launched in logs; Local is None (not a total lookup failure).
+    monkeypatch.setattr(P, "_az_json", lambda args, timeout=60: (
+        True,
+        {"records": [{"type": "Task", "name": "Trigger ADO Pipeline", "log": {"id": 11}}]},
+        "",
+    ))
+    monkeypatch.setattr(P, "_ado_rest_get_text", lambda url, timeout=60: (
+        True, "Flight Provider: ECS\nRun ID: 888001\n", "",
+    ))
+    ok_m, ids, _, src = P.mrwp_run_ids("ORG", "PROJ", {"id": 1730431, "tags": []})
+    assert ok_m and src == "logs" and ids["ECS"] == "888001" and ids["Local"] is None
+
+
+def test_identify_auth_build_ignores_canceled_over_succeeded_and_attaches_link_on_failure(monkeypatch):
+    """find_final_auth_build prefers non-canceled builds over canceled ones, and
+    identify_auth_build attaches the build link when blocking on a failed build."""
+    from steps.rollout_start import identify_auth_build as IAB
+    from tools import pipelines as P
+
+    # 1. Newer canceled build without numeric buildNumber does not hide a succeeded build.
+    monkeypatch.setattr(P, "_az_json", lambda args, timeout=60: (True, [
+        {"id": 200, "sourceBranch": "refs/heads/release/2026/11/28", "sourceVersion": "a" * 40,
+         "buildNumber": "20261128.2", "status": "completed", "result": "canceled"},
+        {"id": 199, "sourceBranch": "refs/heads/release/2026/11/28", "sourceVersion": "b" * 40,
+         "buildNumber": "6.2611.1234", "status": "completed", "result": "succeeded"},
+    ], ""))
+    ok, info, _ = P.find_final_auth_build("release/2026/11/28")
+    assert ok and info["build_id"] == 199 and info["version"] == "6.2611.1234"
+
+    # 2. Failed build without numeric buildNumber still surfaces build ID + clickable link.
+    monkeypatch.setattr(P, "_az_json", lambda args, timeout=60: (True, [
+        {"id": 201, "sourceBranch": "refs/heads/release/2026/11/28", "sourceVersion": "c" * 40,
+         "buildNumber": "20261128.3", "status": "completed", "result": "failed"},
+    ], ""))
+    st = ReleaseState(release_id="2026-11", versions={"authenticator": "release/2026/11/28"})
+    out = _invoke(IAB.build, st)
+    assert out.kind == "blocked" and "201" in out.reason and "result=failed" in out.reason
+    assert any("buildId=201" in lnk.get("url", "") for lnk in out.links)

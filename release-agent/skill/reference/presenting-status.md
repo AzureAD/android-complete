@@ -13,15 +13,15 @@
 ## Guarded handoff & mandatory full-table context
 
 At every owner-input or wait boundary, **always print the existing full status table before the question/wait explanation**:
-1. Run `status --release <id> --details --handoff --json` (or `checklist --release <id> --attest-prompt --handoff --json` while entry readiness is unsigned). Identify genuine host input/consent/recovery boundaries on queued Scout steps with `--hold-step "<phase.step>=<actual reason>"` after independent work is exhausted.
+1. `next --release <id> --deliver --json` already returns the complete handoff contract (`handoff_ready`, `work_dispatch`, `display_markdown`, `owner_prompt`, `prompt_instruction`). **Never chain `next ... --json` and `status ... --json` in the same PowerShell command** (avoiding oversized stdout). Only run `status --release <id> --details --handoff --json` after completing host-assisted `work_dispatch.pending_work` items (or with `--hold-step "<phase.step>=<actual reason>"` after independent work is exhausted).
 2. `ready:false` alone is not a user-input boundary: consult dispatch (`must_continue_automatic_work`) and finish executable checks before showing an actual input/repair/wait. Preserve actual host consent and ownership; do not replay an unchanged failed operation.
-3. Paste `display_markdown` verbatim as normal Markdown **first**, then state what happened (with links and provenance: `verified`, `owner_attested`, `waived`, or `manual-only` — note that `%` measures checklist completion, not rollout ring percentage) and present the focused `m_ask_user` card or wait explanation.
+3. Paste `display_markdown` verbatim as normal Markdown **first**, then state what happened (with links and provenance: `verified`, `owner_attested`, `waived`, or `manual-only` — note that `%` measures checklist completion, not rollout ring percentage) and **immediately call `m_ask_user` in the same turn whenever `owner_prompt.ready` is `true`**.
 
 ## Actionable `m_ask_user` cards for focused owner decisions
 
-Never end an actionable hold with prose-only `"please review/confirm"` — always follow the pasted table with an `m_ask_user` option card (using `owner_prompt` when provided, or the exact options below):
+Never end an actionable hold with the status table or prose alone — whenever `owner_prompt` (`ready: true`) is present, **always call `m_ask_user` in the same turn** after pasting `display_markdown`:
 
-- **Attestation / human action (`confirm` / `action`):** run `step-action --release <id> --phase <p> --step <s>` for the exact `prompt`, paste fresh `display_markdown`, and call `m_ask_user` with **Completed**, **Not yet**, **Skip (waive)**, **Need help** (`step-info`).
+- **Attestation / human action (`confirm` / `action`):** `owner_prompt` already embeds the step's checklist instructions (`prompt`) and options — paste `display_markdown` raw and pass `owner_prompt.question` & `owner_prompt.answers` (**Completed**, **Not yet**, **Skip (waive)**, **Need help**) directly to `m_ask_user`.
 - **Blocked step (`blocked`):** paste fresh `display_markdown` + the full block note, and pass `owner_prompt.question` & `owner_prompt.answers` **verbatim** to `m_ask_user` when present (preserving domain-specific guidance such as `preflight.lockdown` CCOA date review — if the owner chooses **Shift CCD outside lockdown**, collect the new `YYYY-MM-DD` date, apply `set-ccd`, and re-run `lockdown`). Fallback options when `owner_prompt` is absent:
   - **Fixed — retry** (`task --retry` to recheck/reconcile the same attempt after a real fix)
   - **New attempt / inputs** (`rerun` with `step-info --json` public parameters, keeping prior history)

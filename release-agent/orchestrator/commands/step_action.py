@@ -295,10 +295,10 @@ def cmd_step_action(args):
             "done": "done", "blocked": "failed", "in_progress": "waiting",
             "needs_human": "needs_input", "needs_skill": "waiting",
         }[out["kind"]]
-        print(_json.dumps(out))
+        print(_json.dumps(out, indent=2))
         return 0
     except ValueError as exc:
-        print(_json.dumps({"status": "failed", "error": str(exc), "permission_to_execute": False}))
+        print(_json.dumps({"status": "failed", "error": str(exc), "permission_to_execute": False}, indent=2))
         return 1
 
 
@@ -338,7 +338,7 @@ def cmd_task(args):
         "attempt_id": (state.task_attempts.get(definition.key) or {}).get("id"),
         "links": state.get_step(args.phase, args.step).links,
         **C.guided_followup(orch),
-    }))
+    }, indent=2))
     return 1 if status == "failed" else 0
 
 
