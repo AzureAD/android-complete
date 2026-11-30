@@ -845,3 +845,118 @@ test("studio explorers surface Builder vs Reviewer rounds, Traceability, Plan DA
     expect(savedConfiguration.configuration.value.referenceRepositories).toEqual(previousReferences);
     await page.screenshot({ path: test.info().outputPath("software-factory-studio-dark.png"), fullPage: true });
 });
+
+test("design revision diff renders canonical change-record field differences even when summary and sections are unchanged", async ({ page }) => {
+    const application = new URL("../../core/application.ts", import.meta.url).href;
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+        const { Application } = await import(process.argv[1]);
+        const app = new Application();
+        const actor = { channel: "chat", sessionId: "canonical-diff-fixture", reference: "canonical-diff-seed" };
+        try {
+            const feature = app.execute({ kind: "create_feature", requestId: "canonical-field-diff", input: {
+                title: "Canonical Design Field Diff Showcase",
+                description: "Verify non-summary canonical change-record edits render their before/after field diffs.",
+                requirements: [{ id: "R1", text: "Preserve retry compatibility when throttling is inactive." }],
+                blockingUnknowns: [],
+            } }, actor);
+            app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+                { granted: true, revisionId: feature.current.id, actor });
+            const sharedSections = {
+                problemAndScope: "Keep existing silent request handling unchanged unless cooldown applies.",
+            };
+            const baseChange = {
+                id: "CHG-1",
+                repository: "common",
+                path: "common/src/RetryPolicy.kt",
+                kind: "modify",
+                classification: "runtime-modification",
+                implementation: "required",
+                runtimeBehaviorChange: true,
+                flagIds: ["FF_RETRY_GUARD"],
+                noFlagReason: "",
+                baselineBehavior: "OLD_BASELINE_MARKER: always re-evaluates cooldown on interactive calls.",
+                requestedDelta: "Preserve existing interactive bypass semantics.",
+                necessity: "Required by R1.",
+                verification: "RetryPolicyTest",
+                requirementIds: ["R1"],
+                sectionIds: ["problemAndScope"],
+                traceIds: ["TR-1"],
+                evidenceIds: ["E1"],
+                counterevidence: {
+                    result: "absent",
+                    searchSummary: "Searched RetryPolicy call sites in common.",
+                    conclusion: "OLD_COUNTEREVIDENCE_CONCLUSION: no interactive bypass found.",
+                    referenceIds: ["E1"],
+                },
+            };
+            const revisedChange = {
+                ...baseChange,
+                classification: "existing-behavior",
+                implementation: "regression-only",
+                runtimeBehaviorChange: false,
+                flagIds: [],
+                noFlagReason: "Existing behavior verified; regression test only.",
+                baselineBehavior: "NEW_BASELINE_MARKER: interactive callers already bypass cooldown.",
+                counterevidence: {
+                    result: "present",
+                    searchSummary: "Verified interactive caller guard in InteractiveDispatcher.kt.",
+                    conclusion: "NEW_COUNTEREVIDENCE_CONCLUSION: bypass already implemented.",
+                    referenceIds: ["E1", "E2"],
+                },
+            };
+            app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+                recommendation: "GO to Planning",
+                design: {
+                    stage0Revision: feature.current.id,
+                    sections: sharedSections,
+                    changes: [baseChange],
+                },
+            });
+            app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+                recommendation: "GO to Planning",
+                design: {
+                    stage0Revision: feature.current.id,
+                    sections: sharedSections,
+                    changes: [revisedChange],
+                },
+            });
+        } finally { app.close(); }
+    `, application], {
+        env: { ...process.env, SOFTWARE_FACTORY_HOME: directory }, encoding: "utf8",
+    });
+
+    await page.goto(url);
+    await page.getByRole("navigation", { name: "Features" }).getByRole("button", { name: /Canonical Design Field Diff Showcase/ }).click();
+
+    // Reach Revision Diff directly inside Design Studio (2 generations, no review history)
+    const designReview = page.getByRole("region", { name: "Review design" });
+    await designReview.getByRole("button", { name: /Revision Diff \(2\)/ }).click();
+
+    const fieldDiffs = designReview.getByRole("definition").first();
+    await expect(fieldDiffs).toBeVisible();
+    const changeItem = designReview.locator(".diff-chg-item", { hasText: "CHG-1" });
+    await expect(changeItem).toContainText("MODIFIED");
+    await expect(changeItem).toContainText("Preserve existing interactive bypass semantics.");
+    await expect(changeItem).toContainText("Baseline behavior");
+    await expect(changeItem).toContainText("OLD_BASELINE_MARKER");
+    await expect(changeItem).toContainText("NEW_BASELINE_MARKER");
+    await expect(changeItem).toContainText("Implementation");
+    await expect(changeItem).toContainText("required");
+    await expect(changeItem).toContainText("regression-only");
+    await expect(changeItem).toContainText("Classification");
+    await expect(changeItem).toContainText("runtime-modification");
+    await expect(changeItem).toContainText("existing-behavior");
+    await expect(changeItem).toContainText("Runtime behavior change");
+    await expect(changeItem).toContainText("FF_RETRY_GUARD");
+    await expect(changeItem).toContainText("Existing behavior verified; regression test only.");
+    await expect(changeItem).toContainText("Counterevidence");
+    await expect(changeItem).toContainText("OLD_COUNTEREVIDENCE_CONCLUSION");
+    await expect(changeItem).toContainText("NEW_COUNTEREVIDENCE_CONCLUSION");
+
+    // Also verify the top-level Revision Diffs tab renders the same canonical field diffs cleanly on mobile
+    await page.getByRole("tab", { name: /Revision Diffs/ }).click();
+    const hub = page.getByRole("region", { name: "Stage 1, 2 and 3 Revision Diff Explorer" });
+    await expect(hub.locator(".diff-chg-item", { hasText: "CHG-1" })).toContainText("NEW_BASELINE_MARKER");
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});

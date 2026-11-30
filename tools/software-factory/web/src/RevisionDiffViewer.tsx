@@ -19,6 +19,32 @@ import { SparklesIcon, StageIcon } from "./Icons";
 
 export type DiffLayoutMode = "unified" | "split";
 
+const DESIGN_CHANGE_FIELD_LABELS: Record<string, string> = {
+    repository: "Repository",
+    path: "Path",
+    kind: "Kind",
+    summary: "Summary",
+    classification: "Classification",
+    implementation: "Implementation",
+    runtimeBehaviorChange: "Runtime behavior change",
+    flagIds: "Flag IDs",
+    noFlagReason: "No-flag reason",
+    baselineBehavior: "Baseline behavior",
+    requestedDelta: "Requested delta",
+    necessity: "Necessity",
+    verification: "Verification",
+    requirementIds: "Requirements",
+    sectionIds: "Sections",
+    traceIds: "Trace IDs",
+    evidenceIds: "Evidence IDs",
+    counterevidence: "Counterevidence",
+};
+
+function designChangeFieldLabel(field: string): string {
+    return DESIGN_CHANGE_FIELD_LABELS[field]
+        || field.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/^./, (c) => c.toUpperCase());
+}
+
 function isRecord(value: unknown): value is Record<string, Json> {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -701,23 +727,72 @@ export function DesignRevisionDiffExplorer({
                         <strong>Repository Change Units (`CHG-*`) Diff ({visibleChanges.length})</strong>
                     </div>
                     <ul className="diff-item-list">
-                        {visibleChanges.map((chg) => (
-                            <li key={chg.id} className={`diff-list-item ${chg.status}`}>
-                                <span className="mono-chip blue">{chg.id}</span>
-                                {chg.repository && <span className="mono-chip">{chg.repository}</span>}
-                                <span className={`diff-badge ${chg.status}`}>{chg.status.toUpperCase()}</span>
-                                <div className="diff-chg-body">
-                                    {chg.path && <code className="diff-chg-path">{chg.path}</code>}
-                                    <p>
-                                        {chg.summaryTokens ? (
-                                            <RenderWordTokens tokens={chg.summaryTokens} fallbackText={chg.afterSummary} side="both" />
-                                        ) : (
-                                            chg.afterSummary || chg.beforeSummary
+                        {visibleChanges.map((chg) => {
+                            const visibleFieldDiffs = (chg.fieldDiffs ?? []).filter(
+                                (fd) => chg.status === "modified" || (fd.field !== "repository" && fd.field !== "path"),
+                            );
+                            return (
+                                <li key={chg.id} className={`diff-list-item diff-chg-item ${chg.status}`}>
+                                    <div className="diff-chg-header">
+                                        <span className="mono-chip blue">{chg.id}</span>
+                                        {chg.repository && <span className="mono-chip">{chg.repository}</span>}
+                                        <span className={`diff-badge ${chg.status}`}>{chg.status.toUpperCase()}</span>
+                                        {chg.status === "modified" && chg.changedFields.length > 0 && (
+                                            <span className="muted diff-chg-changed-fields">
+                                                Changed: {chg.changedFields.map(designChangeFieldLabel).join(", ")}
+                                            </span>
                                         )}
-                                    </p>
-                                </div>
-                            </li>
-                        ))}
+                                    </div>
+                                    <div className="diff-chg-body">
+                                        {chg.path && <code className="diff-chg-path">{chg.path}</code>}
+                                        {(chg.afterSummary || chg.beforeSummary) && (
+                                            <p>
+                                                {chg.summaryTokens ? (
+                                                    <RenderWordTokens tokens={chg.summaryTokens} fallbackText={chg.afterSummary} side="both" />
+                                                ) : (
+                                                    chg.afterSummary || chg.beforeSummary
+                                                )}
+                                            </p>
+                                        )}
+                                        {visibleFieldDiffs.length > 0 && (
+                                            <dl className="diff-field-list" aria-label={`Canonical field differences for ${chg.id}`}>
+                                                {visibleFieldDiffs.map((fd) => (
+                                                    <div key={fd.field} className="diff-field-row">
+                                                        <dt className="diff-field-name">{designChangeFieldLabel(fd.field)}</dt>
+                                                        <dd className="diff-field-values">
+                                                            {fd.before !== "" && (
+                                                                <div className="diff-field-line diff-remove">
+                                                                    <span className="diff-field-sign" aria-label="Before">−</span>
+                                                                    <span className="diff-field-text">
+                                                                        <RenderWordTokens
+                                                                            tokens={fd.tokens}
+                                                                            fallbackText={fd.before}
+                                                                            side="remove"
+                                                                        />
+                                                                    </span>
+                                                                </div>
+                                                            )}
+                                                            {fd.after !== "" && (
+                                                                <div className="diff-field-line diff-add">
+                                                                    <span className="diff-field-sign" aria-label="After">+</span>
+                                                                    <span className="diff-field-text">
+                                                                        <RenderWordTokens
+                                                                            tokens={fd.tokens}
+                                                                            fallbackText={fd.after}
+                                                                            side="add"
+                                                                        />
+                                                                    </span>
+                                                                </div>
+                                                            )}
+                                                        </dd>
+                                                    </div>
+                                                ))}
+                                            </dl>
+                                        )}
+                                    </div>
+                                </li>
+                            );
+                        })}
                     </ul>
                 </section>
             )}

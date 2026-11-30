@@ -352,7 +352,7 @@ export function DesignStudioExplorer({
                         </span>
                     )}
                 </div>
-                {(reviews.length > 0 || traceability.length > 0 || references.length > 0) && (
+                {(reviews.length > 0 || traceability.length > 0 || references.length > 0 || designSnapshots.length > 1) && (
                     <div className="studio-subnav" role="tablist" aria-label="Design studio views">
                         <button
                             type="button"
