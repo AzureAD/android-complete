@@ -1,21 +1,29 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 """Read-only Google Play Console API client (Android Publisher v3 + Play Developer Reporting v1beta1).
 
-Uses a read-only GCP Service Account JSON key (resolved from explicit path ->
-$GOOGLE_PLAY_SA_FILE -> ~/.android-release-reports/play-console-sa.json) to mint a
-short-lived OAuth2 access token in memory and query:
+Supports two authentication modes (neither stores secrets in the repository):
+  1. Azure Key Vault remote RS256 signing (recommended — zero private key on disk):
+     Reads non-secret `client_email` + `key_vault_kid` from env vars
+     (`GOOGLE_PLAY_SA_EMAIL`, `GOOGLE_PLAY_KV_KEY_ID`, optional `GOOGLE_PLAY_KEY_ID`) or
+     `~/.android-release-reports/play-console-config.json` (`$GOOGLE_PLAY_CONFIG_FILE`),
+     and signs the Google OAuth JWT server-side inside Key Vault via `az login`.
+  2. Local GCP Service Account JSON fallback (`$GOOGLE_PLAY_SA_FILE` ->
+     `~/.android-release-reports/play-console-sa.json`).
+
+Queries:
   1. Android Publisher v3 (`tracks/{track}/releases`): review & publishing lifecycle state
      (IN_REVIEW, APPROVED_NOT_PUBLISHED, NOT_APPROVED, PUBLISHED).
   2. Play Developer Reporting v1beta1 (`anrRateMetricSet:query`, `crashRateMetricSet:query`):
      normalized user-perceived ANR rate and crash rate.
 
-Degrades gracefully when the local service-account file is not yet provisioned or
-Play Console admin permissions (OSGS #65536890) are still pending.
+Degrades gracefully when credentials are not yet provisioned or Play Console admin
+permissions (OSGS #65536890) are still pending.
 """
 from __future__ import annotations
 
 import base64
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
 import os
 import shutil
@@ -29,6 +37,8 @@ import urllib.request
 from tools.coordinates import coords
 
 DEFAULT_SA_REL_PATH = os.path.join(".android-release-reports", "play-console-sa.json")
+DEFAULT_KV_CONFIG_REL_PATH = os.path.join(".android-release-reports", "play-console-config.json")
+KEY_VAULT_RESOURCE = "https://vault.azure.net"
 PUBLISHER_BASE = "https://androidpublisher.googleapis.com/androidpublisher/v3"
 REPORTING_BASE = "https://playdeveloperreporting.googleapis.com/v1beta1"
 DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
@@ -47,6 +57,66 @@ def resolve_sa_path(explicit: str | None = None) -> str:
     if env_path:
         return os.path.expanduser(env_path)
     return os.path.join(os.path.expanduser("~"), DEFAULT_SA_REL_PATH)
+
+
+def resolve_kv_config_path(explicit: str | None = None) -> str:
+    """Resolve the non-secret Key Vault remote-signing config JSON path."""
+    if explicit and str(explicit).strip():
+        return os.path.expanduser(str(explicit).strip())
+    env_path = (os.environ.get("GOOGLE_PLAY_CONFIG_FILE") or "").strip()
+    if env_path:
+        return os.path.expanduser(env_path)
+    return os.path.join(os.path.expanduser("~"), DEFAULT_KV_CONFIG_REL_PATH)
+
+
+def load_kv_config(config_path: str | None = None) -> tuple[str, dict[str, Any] | None, str]:
+    """Load non-secret Key Vault remote-signing coordinates from env or local config JSON.
+
+    Returns `(status, cfg_or_none, detail)` where status is `'ok' | 'missing' | 'invalid'`.
+    """
+    env_email = (os.environ.get("GOOGLE_PLAY_SA_EMAIL") or "").strip()
+    env_kid = (os.environ.get("GOOGLE_PLAY_KV_KEY_ID") or "").strip()
+    if env_email and env_kid:
+        return (
+            "ok",
+            {
+                "mode": "key_vault",
+                "client_email": env_email,
+                "key_vault_kid": env_kid.rstrip("/"),
+                "private_key_id": (os.environ.get("GOOGLE_PLAY_KEY_ID") or "").strip() or None,
+                "token_uri": DEFAULT_TOKEN_URI,
+            },
+            "env",
+        )
+    path = resolve_kv_config_path(config_path)
+    if not os.path.isfile(path):
+        return ("missing", None, f"Google Play Key Vault config not found at {path}")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return ("invalid", None, f"Could not parse Google Play Key Vault config at {path}: {exc}")
+    if not isinstance(data, dict):
+        return ("invalid", None, f"Google Play Key Vault config at {path} is not a JSON object")
+    email = str(data.get("client_email") or "").strip()
+    kv_kid = str(data.get("key_vault_kid") or "").strip().rstrip("/")
+    if not email or not kv_kid:
+        return (
+            "invalid",
+            None,
+            f"Google Play Key Vault config at {path} is missing client_email or key_vault_kid",
+        )
+    return (
+        "ok",
+        {
+            "mode": "key_vault",
+            "client_email": email,
+            "key_vault_kid": kv_kid,
+            "private_key_id": str(data.get("private_key_id") or "").strip() or None,
+            "token_uri": str(data.get("token_uri") or DEFAULT_TOKEN_URI).strip(),
+        },
+        path,
+    )
 
 
 def load_service_account(sa_path: str | None = None) -> tuple[str, dict[str, Any] | None, str]:
@@ -156,18 +226,66 @@ def _http_json(
         return (0, None, f"Network error: {exc}")
 
 
+def _az_kv_token(timeout: int = 20) -> str:
+    az = shutil.which("az")
+    if not az:
+        raise RuntimeError("az CLI not found (required for Azure Key Vault remote signing)")
+    out = subprocess.run(
+        [az, "account", "get-access-token", "--resource", KEY_VAULT_RESOURCE, "--query", "accessToken", "-o", "tsv"],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        encoding="utf-8",
+    )
+    tok = (out.stdout or "").strip()
+    if out.returncode != 0 or not tok:
+        raise RuntimeError("AUTH: could not acquire Azure Key Vault token (run `az login`)")
+    return tok
+
+
+def _sign_rs256_key_vault(
+    signing_input: bytes,
+    key_vault_kid: str,
+    *,
+    timeout: int = 20,
+    http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
+    kv_token_fn: Callable[[], str] = _az_kv_token,
+) -> str:
+    """Sign `signing_input` remotely inside Azure Key Vault without exporting the private key."""
+    digest = hashlib.sha256(signing_input).digest()
+    kv_tok = kv_token_fn()
+    url = f"{key_vault_kid.rstrip('/')}/sign?api-version=7.4"
+    code, body, detail = http_fn(
+        url,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {kv_tok}",
+            "Content-Type": "application/json",
+        },
+        body=json.dumps({"alg": "RS256", "value": _b64url(digest)}).encode("utf-8"),
+        timeout=timeout,
+    )
+    if code == 200 and isinstance(body, dict) and body.get("value"):
+        return str(body["value"])
+    raise RuntimeError(f"Key Vault remote RS256 sign failed ({detail})")
+
+
 def mint_access_token(
     sa: dict[str, Any],
     *,
     scopes: str = DEFAULT_SCOPES,
     timeout: int = 20,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
-    signer: Callable[[bytes, str], str] = _sign_rs256,
+    signer: Callable[[bytes, str], str] | None = None,
+    kv_token_fn: Callable[[], str] = _az_kv_token,
 ) -> tuple[bool, str | None, str]:
-    """Exchange a GCP service account key for a short-lived OAuth2 bearer token."""
+    """Exchange a GCP service account (Key Vault remote-sign or local key) for an OAuth2 bearer token."""
     now = int(time.time())
     token_uri = str(sa.get("token_uri") or DEFAULT_TOKEN_URI).strip()
-    hdr = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("ascii"))
+    header_obj: dict[str, Any] = {"alg": "RS256", "typ": "JWT"}
+    if sa.get("private_key_id"):
+        header_obj["kid"] = str(sa["private_key_id"]).strip()
+    hdr = _b64url(json.dumps(header_obj, separators=(",", ":")).encode("ascii"))
     clm = _b64url(
         json.dumps(
             {
@@ -182,7 +300,16 @@ def mint_access_token(
     )
     signing_input = f"{hdr}.{clm}".encode("ascii")
     try:
-        sig = signer(signing_input, sa["private_key"])
+        if sa.get("mode") == "key_vault" or sa.get("key_vault_kid"):
+            sig = _sign_rs256_key_vault(
+                signing_input,
+                str(sa["key_vault_kid"]),
+                timeout=timeout,
+                http_fn=http_fn,
+                kv_token_fn=kv_token_fn,
+            )
+        else:
+            sig = (signer or _sign_rs256)(signing_input, sa["private_key"])
     except Exception as exc:  # noqa: BLE001
         return (False, None, str(exc))
     assertion = f"{hdr}.{clm}.{sig}"
@@ -350,20 +477,29 @@ def collect_play_signals(
     package_name: str | None = None,
     version_name: str | None = None,
     sa_path: str | None = None,
+    kv_config_path: str | None = None,
     timeout: int = 30,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
-    signer: Callable[[bytes, str], str] = _sign_rs256,
+    signer: Callable[[bytes, str], str] | None = None,
+    kv_token_fn: Callable[[], str] = _az_kv_token,
 ) -> dict[str, Any]:
     """Best-effort read-only Google Play Console signal bundle for Phase-6 `bake_*` steps.
 
+    Prefers Azure Key Vault remote signing (`play-console-config.json` / env vars) when
+    configured and `sa_path` is not explicitly forced; falls back to local `play-console-sa.json`.
+
     Returns a structured dict with `status` in:
       - `ok`                 : live Play APIs returned data
-      - `not_configured`     : local `play-console-sa.json` not present yet
+      - `not_configured`     : neither Key Vault config nor local SA key is present
       - `permission_pending` : token minted, but Play Console returned 403 (OSGS #65536890 pending)
-      - `error`              : invalid SA key or transient network error
+      - `error`              : invalid config/key or transient network error
     """
     pkg = package_name or coords.monitoring("package_name")
-    cred_status, sa, detail = load_service_account(sa_path)
+    cred_status, sa, detail = ("missing", None, "")
+    if sa_path is None:
+        cred_status, sa, detail = load_kv_config(kv_config_path)
+    if cred_status == "missing":
+        cred_status, sa, detail = load_service_account(sa_path)
     if cred_status == "missing":
         return {
             "status": "not_configured",
@@ -374,7 +510,9 @@ def collect_play_signals(
     if cred_status != "ok" or sa is None:
         return {"status": "error", "track": track, "detail": detail}
 
-    ok_tok, token, tok_detail = mint_access_token(sa, timeout=timeout, http_fn=http_fn, signer=signer)
+    ok_tok, token, tok_detail = mint_access_token(
+        sa, timeout=timeout, http_fn=http_fn, signer=signer, kv_token_fn=kv_token_fn
+    )
     if not ok_tok or not token:
         return {"status": "error", "track": track, "detail": tok_detail}
 

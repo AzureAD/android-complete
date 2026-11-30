@@ -419,6 +419,47 @@ def test_play_console_client_missing_403_and_live_200(tmp_path):
     assert live["user_perceived_crash_rate_pct"] == 0.31
 
 
+def test_play_console_key_vault_remote_signing(tmp_path):
+    """Verify Key Vault remote RS256 signing works with zero private key on disk."""
+    cfg_file = tmp_path / "play-console-config.json"
+    cfg_file.write_text(json.dumps({
+        "client_email": "monitor@example-project.iam.gserviceaccount.com",
+        "key_vault_kid": "https://example-vault.vault.azure.net/keys/play-monitor/ver1",
+        "private_key_id": "gcp-key-id-123",
+    }), encoding="utf-8")
+    seen_urls = []
+
+    def fake_kv_http(url, **kwargs):
+        seen_urls.append(url)
+        if "/sign?api-version=7.4" in url:
+            body = json.loads(kwargs["body"].decode("utf-8"))
+            assert body["alg"] == "RS256" and body["value"]
+            return (200, {"value": "kv-remote-sig"}, "")
+        if "oauth2.googleapis.com" in url:
+            return (200, {"access_token": "tok-kv-123"}, "")
+        if "tracks/production/releases" in url:
+            return (200, {
+                "releases": [{
+                    "releaseName": "6.2609.6000",
+                    "track": "production",
+                    "releaseLifecycleState": "RELEASE_LIFECYCLE_STATE_IN_REVIEW",
+                    "activeArtifacts": [{"versionCode": 202660004}],
+                }]
+            }, "")
+        return (200, {"rows": []}, "")
+
+    res = PC.collect_play_signals(
+        "production",
+        version_name="6.2609.6000",
+        kv_config_path=str(cfg_file),
+        http_fn=fake_kv_http,
+        kv_token_fn=lambda: "az-kv-token",
+    )
+    assert res["status"] == "ok"
+    assert res["lifecycle_state"] == "RELEASE_LIFECYCLE_STATE_IN_REVIEW"
+    assert any("example-vault.vault.azure.net/keys/play-monitor/ver1/sign?api-version=7.4" in u for u in seen_urls)
+
+
 def test_rollout_signals_adoption_and_icm_filtering():
     adoption = RS.query_adoption_ratio(
         "6.2609.6000", 5.0,
