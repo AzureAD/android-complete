@@ -503,7 +503,7 @@ export function FactoryPanel({
         if (index === 1) {
             if (designArtifact && typeof designArtifact.content === "object" && designArtifact.content && !Array.isArray(designArtifact.content)) {
                 const rec = typeof designArtifact.content.recommendation === "string" ? designArtifact.content.recommendation : "Ready";
-                return rec === "GO to Planning" ? "Approved Spec" : rec;
+                return (rec === "Ready for human review" || rec === "GO to Planning") ? "Approved Spec" : rec;
             }
             return progress.stage === 1 ? "Current Step" : "Pending";
         }

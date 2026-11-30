@@ -199,9 +199,10 @@ function harness(app: Application, execution: Execution) {
                     steps: [{ behavior: "A accepts the request.", referenceIds: ["E1"] }],
                     terminalOutcome: { behavior: "A returns compatible response.", referenceIds: ["E1"] },
                     status: "verified",
-                    unknowns: [],
+                    uncertaintyIds: [],
                 }],
-                conflicts: [], assumptions: [], unknowns: [], blockingUnknowns: [],
+                assumptions: [],
+                decisionRegister: [],
             });
             const mockDesign = (ev: ReturnType<typeof mockEvidence>) => ({
                 stage0Revision: stage0.revision,
@@ -253,22 +254,31 @@ function harness(app: Application, execution: Execution) {
                         result: "confirmed-gap",
                     },
                 }],
-                assumptions: [], openDecisions: [], blockingUnknowns: [],
+                assumptions: [],
+                decisionRegister: [{
+                    id: "D1",
+                    category: "design-acceptance",
+                    status: "open",
+                    question: "How should R1 compatibility be isolated during rollout?",
+                    owner: "Common owner",
+                    requirementIds: ["R1"],
+                    changeIds: ["C1"],
+                    sectionIds: ["alternativesAndDecision", "featureFlagsAndIsolation"],
+                    evidenceIds: ["E1"],
+                    recommendation: "Gate C1 behind default-off flag F1 at A.call.",
+                    rejectedAlternatives: ["Unflagged direct rollout"],
+                    tradeoffs: "Adds flag-state test matrix in exchange for instant rollback.",
+                    resolution: "",
+                    resolutionReference: "",
+                }],
                 humanReviewBrief: {
                     outcomeAndScope: { text: "Preserve R1 response compatibility behind default-off flag F1.", sectionIds: ["problemAndScope", "requirements"], evidenceIds: ["E1"] },
+                    behaviorSummary: [
+                        { situation: "Flag F1 is OFF (default or rollback)", behavior: "A.call preserves the existing baseline response shape without side effects." },
+                        { situation: "Flag F1 is ON for an approved test cohort", behavior: "A.call runs the R1 compatibility path." },
+                    ],
                     architecture: { text: "Guard A.call in common behind F1 while preserving baseline response contracts.", sectionIds: ["architectureAndDataControlFlow"], evidenceIds: ["E1"] },
                     flowDiagram: "Caller -> A.call (F1=false -> baseline | F1=true -> R1 path) -> compatible response",
-                    decisions: [{
-                        changeIds: ["C1"],
-                        question: "How should R1 compatibility be isolated during rollout?",
-                        recommendation: "Gate C1 behind default-off flag F1 at A.call.",
-                        rejectedAlternatives: ["Unflagged direct rollout"],
-                        tradeoffs: "Adds flag-state test matrix in exchange for instant rollback.",
-                        owner: "Common owner",
-                        approvalBlocker: false,
-                        sectionIds: ["alternativesAndDecision", "featureFlagsAndIsolation"],
-                        evidenceIds: ["E1"],
-                    }],
                     evidenceAndUncertainty: { text: "Pinned source E1 in A.kt verifies the baseline contract; no open blockers remain.", sectionIds: ["requirements", "testsAndEvals"], evidenceIds: ["E1"] },
                     risks: riskCategories.map((category: string) => ({
                         category,
@@ -314,7 +324,7 @@ function harness(app: Application, execution: Execution) {
                         rationale: "Independently verified brief against detailed design and evidence.",
                     },
                     findings: [],
-                    blockingUnknowns: [],
+                    decisionRegister: [],
                 };
             }
             if (label.includes(":planner:")) return plan();

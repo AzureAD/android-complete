@@ -296,14 +296,29 @@ export function DesignStudioExplorer({
     const fixIterations = typeof body.fixIterations === "number" ? body.fixIterations : 0;
     const approvalVerification = isRecord(evidence.approvalVerification) ? evidence.approvalVerification : null;
 
+    const decisionRegister = (asArray(body.decisionRegister).length
+        ? asArray(body.decisionRegister)
+        : [...asArray(evidence.decisionRegister), ...asArray(design.decisionRegister)]
+    ).filter(isRecord);
+    const registerOpenDecisions = decisionRegister
+        .filter((entry) => entry.status !== "resolved" && (entry.category === "design-acceptance" || entry.category === "release-check"))
+        .map((entry) => `${String(entry.id || "D")} [${String(entry.category)}]: ${String(entry.question || "")}${entry.owner ? ` (Owner: ${String(entry.owner)})` : ""}`);
+    const registerBlockingUnknowns = decisionRegister
+        .filter((entry) => entry.status !== "resolved" && (entry.category === "missing-requirement" || entry.category === "source-uncertainty"))
+        .map((entry) => `${String(entry.id || "Q")} [${String(entry.category)}]: ${String(entry.question || "")}${entry.owner ? ` (Owner: ${String(entry.owner)})` : ""}`);
+
     const assumptions = [
         ...asArray(design.assumptions).map(String),
         ...asArray(evidence.assumptions).map(String),
     ].filter((v, i, a) => v && a.indexOf(v) === i);
-    const openDecisions = asArray(design.openDecisions).map(String).filter(Boolean);
+    const openDecisions = [
+        ...asArray(design.openDecisions).map(String),
+        ...registerOpenDecisions,
+    ].filter((v, i, a) => v && a.indexOf(v) === i);
     const blockingUnknowns = [
         ...asArray(design.blockingUnknowns).map(String),
         ...asArray(evidence.blockingUnknowns).map(String),
+        ...registerBlockingUnknowns,
     ].filter((v, i, a) => v && a.indexOf(v) === i);
     const conflicts = asArray(evidence.conflicts).map(String).filter(Boolean);
 
@@ -324,7 +339,7 @@ export function DesignStudioExplorer({
     const reviewFindings = asArray(currentReview?.findings).filter(isRecord);
     const passedCriteriaCount = reviewCriteria.filter((c) => c.pass === true).length;
 
-    const isGo = recommendation === "GO to Planning";
+    const isGo = recommendation === "Ready for human review" || recommendation === "GO to Planning";
 
     return (
         <article className="design-document studio-explorer">

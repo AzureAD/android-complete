@@ -162,6 +162,39 @@ test("an unchanged approved scope is not re-confirmed and execution permission r
     } finally { f.cleanup(); }
 });
 
+test("design gate and review presentation accept Ready for human review and surface canonical decisionRegister entries", () => {
+    const f = fixture();
+    try {
+        const feature = f.app.execute({ kind: "create_feature", requestId: "ready-for-human-review", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        f.app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "Ready for human review",
+            decisionRegister: [
+                { id: "D1", category: "design-acceptance", status: "open", owner: "Platform owner", question: "Approve default-off isolation?" },
+                { id: "L1", category: "release-check", status: "open", owner: "Telemetry owner", question: "Validate KQL queries in enabled cohort." },
+            ],
+            design: {
+                sections: { overview: "Readable design summary." },
+                changes: [{ id: "C1", classification: "new-feature", implementation: "required", requirementIds: ["R1"], requestedDelta: "Add flag-gated path." }],
+                assumptions: [],
+                decisionRegister: [],
+            },
+        });
+        const gate = f.app.lifecycle.gate(feature.id, "design");
+        assert.equal(gate.ready, true);
+        assert.deepEqual(gate.blockers, []);
+        const prepared = f.app.prepare({ kind: "approve_stage", featureId: feature.id, stage: "design", approved: true, expectedScopeHash: gate.scopeHash });
+        assert.match(prepared.decision!.review, /Gate recommendation: Ready for human review/);
+        assert.match(prepared.decision!.review, /D1 \[design-acceptance\]: Approve default-off isolation\?/);
+        assert.match(prepared.decision!.review, /L1 \[release-check\]: Validate KQL queries in enabled cohort\./);
+        assert.throws(
+            () => f.app.prepare({ kind: "start_workflow", featureId: feature.id, workflow: "design" }),
+            /revision_request_required|current design already exists/,
+        );
+    } finally { f.cleanup(); }
+});
+
 test("repeating an approved design gate is a receipt read, not another confirmation or a new decision", async () => {
     const f = fixture();
     let confirmations = 0;

@@ -644,3 +644,6 @@ export function formatReviewFeedback(item: PlannedItem, round: number, maxRounds
         ] : []),
     ].join("\n");
 }
+
+export const isDesignReadyRecommendation = (recommendation: unknown): boolean =>
+    recommendation === "Ready for human review" || recommendation === "GO to Planning";

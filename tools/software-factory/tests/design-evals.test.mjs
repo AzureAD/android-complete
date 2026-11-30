@@ -39,7 +39,7 @@ test("seeded reviewer evaluations use the unchanged design algorithm without lea
                         revisionChangesAccurate: true,
                         rationale: "Synthetic harness verification.",
                     },
-                    blockingUnknowns: [],
+                    decisionRegister: [],
                     findings: definition.seededDefect ? [{ id: "F1", rubricId: "architectureAndCompatibility", severity: "major",
                         location: "componentsInterfacesCompatibility", evidence: "Synthetic finding for harness verification.", requiredChange: "Restore the stated contract." }] : [],
                 };
