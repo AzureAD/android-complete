@@ -6,12 +6,23 @@ import json
 from orchestrator import cli_common as C, schedule, write_review as W
 from orchestrator.outcomes import Blocked
 from orchestrator.step_context import thaw
+from steps.monitor import (
+    prod_5_play_store,
+    prod_25_play_store,
+    prod_50_play_store,
+    prod_100_play_store,
+)
 from steps.rollout_start import beta_play_store, signoff_start, upload_alpha, upload_whats_new
 from tools import pipelines as P
 from tools import checks
 
 PHASE = "rollout_start"
 S = signoff_start
+
+
+def _step_phase(step) -> str:
+    return str(getattr(step, "PHASE", PHASE) or PHASE)
+
 
 STAGE_SPECS = {
     signoff_start.WRITE_COMMAND: {
@@ -30,6 +41,22 @@ STAGE_SPECS = {
         "step": beta_play_store,
         "description": "Start the 100% Beta - Play Store stage after release-owner approval",
     },
+    prod_5_play_store.WRITE_COMMAND: {
+        "step": prod_5_play_store,
+        "description": "Start the 5% Production - Play Store stage after release-owner approval",
+    },
+    prod_25_play_store.WRITE_COMMAND: {
+        "step": prod_25_play_store,
+        "description": "Start the 25% Production - Play Store stage (skipping 10%) after release-owner approval",
+    },
+    prod_50_play_store.WRITE_COMMAND: {
+        "step": prod_50_play_store,
+        "description": "Start the 50% Production - Play Store stage after release-owner approval",
+    },
+    prod_100_play_store.WRITE_COMMAND: {
+        "step": prod_100_play_store,
+        "description": "Start the 100% Production - Play Store stage after release-owner approval",
+    },
 }
 
 
@@ -45,7 +72,7 @@ class VerifiedStageFailure(ValueError):
 
 def _record(orch, args, step, status, summary, *, url=None):
     link = {"name": f"{step.STAGE_NAME} run", "url": url} if url else None
-    W.record_step_write(orch, args, PHASE, step.ID, status, summary, link=link)
+    W.record_step_write(orch, args, _step_phase(step), step.ID, status, summary, link=link)
 
 
 def _plan_stage_start(
@@ -55,14 +82,15 @@ def _plan_stage_start(
     manager_approved_by=None,
     policy_now=None,
 ):
+    phase = _step_phase(step)
     manager_approved_by = (
         step.manager_approval(
-            orch.context(PHASE, step.ID), manager_approved_by,
+            orch.context(phase, step.ID), manager_approved_by,
             now=policy_now)
         if getattr(step, "REQUIRES_OWNER_APPROVAL", False)
         else None
     )
-    ok, info, detail = step.resolve_target(orch.context(PHASE, step.ID, inputs=W.step_defaults(orch, PHASE, step.ID)))
+    ok, info, detail = step.resolve_target(orch.context(phase, step.ID, inputs=W.step_defaults(orch, phase, step.ID)))
     if not ok:
         raise ValueError(f"Could not inspect pipeline 397224: {detail}")
     if not info:
@@ -163,8 +191,11 @@ def _validate_owner_execution_policy(state, step, plan):
         raise ValueError(
             f"{step.STAGE_NAME} owner-local date changed after review; preview and approve "
             "a fresh request")
-    if current.weekday() == 4 and not str(
-            plan.parameters.get("manager_approved_by") or "").strip():
+    if (
+        not getattr(step, "ALLOW_FRIDAY", False)
+        and current.weekday() == 4
+        and not str(plan.parameters.get("manager_approved_by") or "").strip()
+    ):
         raise ValueError(
             f"{step.STAGE_NAME} cannot start on Friday without manager approval")
 
@@ -204,11 +235,12 @@ def _cmd_start_stage(args, step):
         if args.execute:
             _validate_owner_execution_policy(state, step, plan)
         return plan
+    phase = _step_phase(step)
     try:
         if args.dry_run and args.execute:
             raise ValueError("--dry-run cannot be combined with --execute.")
         if not args.execute:
-            print(json.dumps(W.preview(orch, PHASE, step.ID, planner()), indent=2))
+            print(json.dumps(W.preview(orch, phase, step.ID, planner()), indent=2))
             return 0
         if getattr(step, "REQUIRES_OWNER_APPROVAL", False):
             if getattr(args, "auto_approve", False):
@@ -225,7 +257,7 @@ def _cmd_start_stage(args, step):
                     f"{step.STAGE_NAME} execution requires the release owner to be signed "
                     f"in to Azure CLI ({state.owner_email})")
         authorization = W.authorize(
-            args, orch, PHASE, step.ID, planner,
+            args, orch, phase, step.ID, planner,
             auto_approved_by=(None if getattr(step, "REQUIRES_OWNER_APPROVAL", False)
                               else f"{step.AUTOMATION_LABEL}-automation"))
         args.execution_id = authorization.execution_id
@@ -248,7 +280,7 @@ def _cmd_start_stage(args, step):
             return 1
         if not provider_attempted:
             orch.settle_execution(
-                PHASE,
+                phase,
                 step.ID,
                 authorization.execution_id,
                 Blocked(message + " No provider write was attempted; reopen for a fresh review."),

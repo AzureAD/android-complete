@@ -99,6 +99,13 @@ class _Coords:
         """A quality-gate value (threshold float or the auth suite-name list)."""
         return self._get("quality_gates", key)
 
+    # -- Phase-6 rollout monitoring --
+    def monitoring(self, key=None):
+        """Phase-6 rollout monitoring coordinates (full dict or one named key)."""
+        if key is None:
+            return dict(self._get("monitoring"))
+        return self._get("monitoring", key)
+
 
 # The process-wide singleton (loaded once at first import).
 coords = _Coords()

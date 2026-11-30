@@ -152,6 +152,17 @@ def _classify_external_fix(
                 "2-hour cadence, or run `task --retry` once all 8 PRs are merged.",
             )
         if step_id in (
+            "bake_beta", "bake_prod_5", "bake_prod_25", "bake_prod_50", "bake_prod_100",
+        ):
+            return (
+                f"Authenticator Rollout Monitoring ({PLAY_CONSOLE_URL})",
+                f"{clean_reason} Run `/release-monitoring-report` for a full Kusto + App Center "
+                f"deep-dive. If this is a real release regression, halt the rollout immediately in "
+                f"Google Play Console ({PLAY_CONSOLE_URL}) before notifying the team; if confirmed "
+                "safe/unrelated, resolve or mitigate the blocking signal and `release-drainer` will "
+                "re-check automatically (or override with `complete-manually`).",
+            )
+        if step_id in (
             "localization", "cron", "checker_fired", "orchestrator_health", "mrwp_ecs", "mrwp_local",
             "auth_ecs", "orchestrator_finalization", "verify_pub", "verify_release_notes",
             "identify_auth_build", "verify_alpha_uploaded",

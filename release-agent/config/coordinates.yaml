@@ -34,6 +34,25 @@ hosts:
 # User-facing portals (full URLs, including application paths).
 links:
   test_accounts: "https://labusermanagerapi.azurewebsites.net/api/WebApp"
+  play_console: "https://play.google.com/console/u/0/developers/6720847872553662727/app/4972501392087484764/app-dashboard"
+  play_console_vitals: "https://play.google.com/console/u/0/developers/6720847872553662727/app/4972501392087484764/vitals/crashes"
+  appcenter_crashes: "https://appcenter.ms/orgs/authapp-t7qc/apps/Microsoft-Authenticator-Android-Prod-App-Center/crashes/errors"
+  adx_auth_dashboard: "https://dataexplorer.azure.com/dashboards/ab7abd7e-c36f-4ff0-88a7-aaa3ec014bd7"
+  adx_broker_dashboard: "https://dataexplorer.azure.com/dashboards/3f6536b7-62e6-407d-8071-31575adb78bb"
+  crash_parent_feature: "https://identitydivision.visualstudio.com/Engineering/_workitems/edit/3380391"
+
+# Phase-6 rollout monitoring coordinates (Authenticator Google Play + ADX + IcM).
+monitoring:
+  package_name: "com.azure.authenticator"
+  adx_cluster: "https://idsharedeus2.eastus2.kusto.windows.net"
+  adx_database: "d496be22d62a46b0a3cf67ea2e736fd8"
+  icm_team_id: 78848
+  bake_business_days: 2
+  anr_bad_behavior_pct: 0.47
+  adoption_gates:
+    prod_5: 20.0
+    prod_25: 15.0
+    prod_50: 15.0
 
 # SharePoint locations used for release-owned report artifacts.
 sharepoint:

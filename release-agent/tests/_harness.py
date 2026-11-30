@@ -210,6 +210,16 @@ _SAFE_AGENTS = {
     "rollout_start.verify_alpha_uploaded": {"outcome": "done", "note": "Alpha APK upload verified (test)"},
     "rollout_start.upload_whats_new": {"outcome": "done", "note": "What's New upload started (test)"},
     "rollout_start.beta_play_store":  {"outcome": "done", "note": "Beta Play Store started (test)"},
+    # Phase-6 monitor steps — keep broad flow tests offline.
+    "monitor.bake_beta": {"outcome": "done", "note": "Beta 2-day bake cleared (test)"},
+    "monitor.prod_5_play_store": {"outcome": "done", "note": "Prod 5% Play Store started (test)"},
+    "monitor.bake_prod_5": {"outcome": "done", "note": "Prod 5% bake cleared (test)"},
+    "monitor.prod_25_play_store": {"outcome": "done", "note": "Prod 25% Play Store started (test)"},
+    "monitor.bake_prod_25": {"outcome": "done", "note": "Prod 25% bake cleared (test)"},
+    "monitor.prod_50_play_store": {"outcome": "done", "note": "Prod 50% Play Store started (test)"},
+    "monitor.bake_prod_50": {"outcome": "done", "note": "Prod 50% bake cleared (test)"},
+    "monitor.prod_100_play_store": {"outcome": "done", "note": "Prod 100% Play Store started (test)"},
+    "monitor.bake_prod_100": {"outcome": "done", "note": "Prod 100% bake cleared (test)"},
     # Phase-4 final_status_email — scout send (workiq). Short-circuit so flow tests never hit email.
     "finalize.final_status_email": {"outcome": "done", "note": "closing status email sent (test)"},
 

@@ -130,7 +130,7 @@ skip/manual completion cannot substitute for approval.
 ```powershell
 python -m orchestrator.cli step-info --phase bug_bash --step clone_plans_broker --json
 python -m orchestrator.cli rerun --release 2026-12 --phase bug_bash --step clone_plans_broker --reason "Build a separately named plan" --param "name=December Broker - second pass"
-python -m orchestrator.cli complete-manually --release 2026-12 --phase monitor --step health_report --note "Reviewed this release's crash report manually" --evidence https://example.test/release-review/123
+python -m orchestrator.cli complete-manually --release 2026-12 --phase monitor --step bake_beta --note "Reviewed this release's crash report manually" --evidence https://example.test/release-review/123
 python -m orchestrator.cli skip --release 2026-12 --phase partner --step samsung --reason "Not applicable to this release" --json
 python -m orchestrator.cli task-history --release 2026-12 --phase bug_bash --step clone_plans_broker
 ```

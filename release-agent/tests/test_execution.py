@@ -218,7 +218,7 @@ def test_broker_plan_rerun_accepts_a_new_name_and_preserves_old_binding(run, cap
 def test_owner_can_record_blocked_future_work_without_sibling_execution(run, capsys, command):
     state = ReleaseState.load(str(run[1]))
     state.owner_email = "owner@example.test"
-    state.set_step("monitor", "health_report", StepState(status="blocked", note="No connector"))
+    state.set_step("monitor", "bake_beta", StepState(status="blocked", note="No connector"))
     state.save(str(run[1]))
     options = ["--reason", "Owner will manage this outside the tool"] if command == "skip" else [
         "--note", "Owner completed the health review manually",
@@ -227,16 +227,16 @@ def test_owner_can_record_blocked_future_work_without_sibling_execution(run, cap
     prior_reminder = state.get_step("ccd", "final_reminder")
 
     assert cli.main(["--runs-root", str(run[0]), command, "--release", "2000-01",
-                     "--phase", "monitor", "--step", "health_report", *options,
+                     "--phase", "monitor", "--step", "bake_beta", *options,
                      *(["--json"] if command == "skip" else [])]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["status"] == "done"
     assert output["verification"] == ("waived" if command == "skip" else "owner_attested")
     assert not output["permission_to_execute"]
     state = ReleaseState.load(str(run[1]))
-    assert state.get_step("monitor", "health_report").status == ("skipped" if command == "skip" else "done")
+    assert state.get_step("monitor", "bake_beta").status == ("skipped" if command == "skip" else "done")
     assert state.get_step("ccd", "final_reminder") == prior_reminder
-    assert state.task_attempts["monitor.health_report"]["history"][0]["step"]["note"] == "No connector"
+    assert state.task_attempts["monitor.bake_beta"]["history"][0]["step"]["note"] == "No connector"
     assert not state.gate_decisions
 
 
@@ -265,18 +265,18 @@ def test_step_info_advertises_only_valid_public_plan_inputs(capsys):
 def test_attempt_history_externalizes_large_outputs_and_roundtrips(run, capsys):
     state = ReleaseState.load(str(run[1]))
     state.owner_email = "owner@example.test"
-    state.set_step("monitor", "health_report", StepState(
+    state.set_step("monitor", "bake_beta", StepState(
         status="blocked", note="Large prior result", data={"details": "x" * 100_000}))
     state.save(str(run[1]))
     assert cli.main(["--runs-root", str(run[0]), "complete-manually", "--release", "2000-01",
-                     "--phase", "monitor", "--step", "health_report", "--note", "Owner reviewed the report"]) == 0
+                     "--phase", "monitor", "--step", "bake_beta", "--note", "Owner reviewed the report"]) == 0
     capsys.readouterr()
     packed = json.loads(run[1].read_text(encoding="utf-8"))
-    history = packed["task_attempts"]["monitor.health_report"]["history"]
+    history = packed["task_attempts"]["monitor.bake_beta"]["history"]
     assert set(history[0]) == {"evidence_ref"}
     assert run[1].stat().st_size < 32_768
     loaded = ReleaseState.load(str(run[1]))
-    original = loaded.task_attempts["monitor.health_report"]["history"][0]["step"]["data"]
+    original = loaded.task_attempts["monitor.bake_beta"]["history"][0]["step"]["data"]
     assert original["details"] == "x" * 100_000
 
 

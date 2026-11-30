@@ -26,23 +26,39 @@ AUTH_SIGNOFF_STAGE_ID = "Sign_Off"
 AUTH_ALPHA_STAGE_ID = "Upload_To_Alpha_GPS"
 AUTH_WHATS_NEW_STAGE_ID = "Upload_Whats_New"
 AUTH_BETA_STAGE_ID = "Progress_Beta_100"
+AUTH_PROD_5_STAGE_ID = "Progress_Prod_5"
+AUTH_PROD_25_STAGE_ID = "Progress_Prod_25"
+AUTH_PROD_50_STAGE_ID = "Progress_Prod_50"
+AUTH_PROD_100_STAGE_ID = "Progress_Prod_100"
 
 AUTH_SIGNOFF_STAGE_NAME = "Release Sign Off"
 AUTH_ALPHA_STAGE_NAME = "Upload Alpha - Google Play"
 AUTH_WHATS_NEW_STAGE_NAME = "Upload What's New"
 AUTH_BETA_STAGE_NAME = "100% Beta - Play Store"
+AUTH_PROD_5_STAGE_NAME = "5% Production - Play Store"
+AUTH_PROD_25_STAGE_NAME = "25% Production - Play Store"
+AUTH_PROD_50_STAGE_NAME = "50% Production - Play Store"
+AUTH_PROD_100_STAGE_NAME = "100% Production - Play Store"
 
 AUTH_STAGE_LABELS = {
     AUTH_SIGNOFF_STAGE_ID: AUTH_SIGNOFF_STAGE_NAME,
     AUTH_ALPHA_STAGE_ID: AUTH_ALPHA_STAGE_NAME,
     AUTH_WHATS_NEW_STAGE_ID: AUTH_WHATS_NEW_STAGE_NAME,
     AUTH_BETA_STAGE_ID: AUTH_BETA_STAGE_NAME,
+    AUTH_PROD_5_STAGE_ID: AUTH_PROD_5_STAGE_NAME,
+    AUTH_PROD_25_STAGE_ID: AUTH_PROD_25_STAGE_NAME,
+    AUTH_PROD_50_STAGE_ID: AUTH_PROD_50_STAGE_NAME,
+    AUTH_PROD_100_STAGE_ID: AUTH_PROD_100_STAGE_NAME,
 }
 _AUTH_STAGE_ALIASES = {
     AUTH_SIGNOFF_STAGE_ID.casefold(): {AUTH_SIGNOFF_STAGE_NAME.casefold(), "releasesignoff"},
     AUTH_ALPHA_STAGE_ID.casefold(): {AUTH_ALPHA_STAGE_NAME.casefold(), "upload alpha", "uploadalpha"},
     AUTH_WHATS_NEW_STAGE_ID.casefold(): {AUTH_WHATS_NEW_STAGE_NAME.casefold(), "uploadwhatsnew"},
     AUTH_BETA_STAGE_ID.casefold(): {AUTH_BETA_STAGE_NAME.casefold(), "betaplaystore"},
+    AUTH_PROD_5_STAGE_ID.casefold(): {AUTH_PROD_5_STAGE_NAME.casefold(), "prod 5%", "5% production"},
+    AUTH_PROD_25_STAGE_ID.casefold(): {AUTH_PROD_25_STAGE_NAME.casefold(), "prod 25%", "25% production"},
+    AUTH_PROD_50_STAGE_ID.casefold(): {AUTH_PROD_50_STAGE_NAME.casefold(), "prod 50%", "50% production"},
+    AUTH_PROD_100_STAGE_ID.casefold(): {AUTH_PROD_100_STAGE_NAME.casefold(), "prod 100%", "100% production"},
 }
 for _sid, _lbl in list(AUTH_STAGE_LABELS.items()):
     _AUTH_STAGE_ALIASES[_lbl.casefold()] = {_sid.casefold(), *_AUTH_STAGE_ALIASES[_sid.casefold()]}
@@ -297,6 +313,8 @@ def _signoff_info(build, records, *, match_basis, stage_name=AUTH_SIGNOFF_STAGE_
         "stage_id": record.get("id"),
         "stage_state": record.get("state"),
         "stage_result": record.get("result"),
+        "stage_start_time": record.get("startTime"),
+        "stage_finish_time": record.get("finishTime"),
         "linked_auth_build_ids": linked_build_ids or [],
         "match_basis": match_basis,
         "url": _signoff_build_url(build.get("id")),
@@ -1037,4 +1055,4 @@ def create_lightweight_tag(org, project, repo, tag_name, commit, timeout=60):
     why = entry.get("customMessage") or d or "tag ref create rejected"
     return (False, None, why)
 
-__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_ORG', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_ui_suite_rates', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'parse_ecs_flights', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']
+__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_ui_suite_rates', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'parse_ecs_flights', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']

@@ -1,0 +1,421 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+"""Read-only Google Play Console API client (Android Publisher v3 + Play Developer Reporting v1beta1).
+
+Uses a read-only GCP Service Account JSON key (resolved from explicit path ->
+$GOOGLE_PLAY_SA_FILE -> ~/.android-release-reports/play-console-sa.json) to mint a
+short-lived OAuth2 access token in memory and query:
+  1. Android Publisher v3 (`tracks/{track}/releases`): review & publishing lifecycle state
+     (IN_REVIEW, APPROVED_NOT_PUBLISHED, NOT_APPROVED, PUBLISHED).
+  2. Play Developer Reporting v1beta1 (`anrRateMetricSet:query`, `crashRateMetricSet:query`):
+     normalized user-perceived ANR rate and crash rate.
+
+Degrades gracefully when the local service-account file is not yet provisioned or
+Play Console admin permissions (OSGS #65536890) are still pending.
+"""
+from __future__ import annotations
+
+import base64
+from datetime import date, datetime, timedelta, timezone
+import json
+import os
+import shutil
+import subprocess
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from tools.coordinates import coords
+
+DEFAULT_SA_REL_PATH = os.path.join(".android-release-reports", "play-console-sa.json")
+PUBLISHER_BASE = "https://androidpublisher.googleapis.com/androidpublisher/v3"
+REPORTING_BASE = "https://playdeveloperreporting.googleapis.com/v1beta1"
+DEFAULT_TOKEN_URI = "https://oauth2.googleapis.com/token"
+DEFAULT_SCOPES = (
+    "https://www.googleapis.com/auth/playdeveloperreporting "
+    "https://www.googleapis.com/auth/androidpublisher"
+)
+OSGS_TICKET_URL = "https://dev.azure.com/microsoft/OSGS/_workitems/edit/65536890"
+
+
+def resolve_sa_path(explicit: str | None = None) -> str:
+    """Resolve the Google Play service-account JSON file path."""
+    if explicit and str(explicit).strip():
+        return os.path.expanduser(str(explicit).strip())
+    env_path = (os.environ.get("GOOGLE_PLAY_SA_FILE") or "").strip()
+    if env_path:
+        return os.path.expanduser(env_path)
+    return os.path.join(os.path.expanduser("~"), DEFAULT_SA_REL_PATH)
+
+
+def load_service_account(sa_path: str | None = None) -> tuple[str, dict[str, Any] | None, str]:
+    """Load and validate a GCP service account JSON file without echoing private keys.
+
+    Returns `(status, sa_dict_or_none, detail)` where status is `'ok' | 'missing' | 'invalid'`.
+    """
+    path = resolve_sa_path(sa_path)
+    if not os.path.isfile(path):
+        return (
+            "missing",
+            None,
+            f"Google Play SA key not found at {path} (tracking OSGS #65536890)",
+        )
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return ("invalid", None, f"Could not parse Google Play SA JSON at {path}: {exc}")
+    if not isinstance(data, dict):
+        return ("invalid", None, f"Google Play SA JSON at {path} is not a JSON object")
+    email = str(data.get("client_email") or "").strip()
+    private_key = str(data.get("private_key") or "").strip()
+    if not email or not private_key:
+        return (
+            "invalid",
+            None,
+            f"Google Play SA JSON at {path} is missing client_email or private_key",
+        )
+    return ("ok", data, path)
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _sign_rs256(signing_input: bytes, private_key_pem: str) -> str:
+    """Sign `signing_input` using RSASSA-PKCS1-v1_5 + SHA-256.
+
+    Uses Python's `cryptography` package when installed, otherwise delegates the
+    in-memory RSA sign to Node's built-in `crypto` module (zero extra pip deps).
+    """
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
+        signature = key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+        return _b64url(signature)
+    except ImportError:
+        pass
+
+    node = shutil.which("node")
+    if not node:
+        raise RuntimeError(
+            "Cannot sign Google Play OAuth JWT: neither Python 'cryptography' nor 'node' is available."
+        )
+    script = (
+        "const crypto=require('crypto');"
+        "let s='';process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>{"
+        "const p=JSON.parse(s);"
+        "const sig=crypto.createSign('RSA-SHA256').update(p.input).sign(p.key,'base64url');"
+        "process.stdout.write(sig);});"
+    )
+    payload = json.dumps({"input": signing_input.decode("ascii"), "key": private_key_pem})
+    out = subprocess.run(
+        [node, "-e", script],
+        input=payload,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        encoding="utf-8",
+    )
+    if out.returncode != 0 or not out.stdout.strip():
+        err = (out.stderr or "").strip().splitlines()
+        raise RuntimeError(f"Node RS256 signing failed: {(err[-1] if err else 'unknown error')[:160]}")
+    return out.stdout.strip()
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: int = 30,
+) -> tuple[int, Any, str]:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return (resp.status, json.loads(raw) if raw.strip() else {}, "")
+    except urllib.error.HTTPError as exc:
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        parsed = None
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+        return (exc.code, parsed, f"HTTP {exc.code}")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return (0, None, f"Network error: {exc}")
+
+
+def mint_access_token(
+    sa: dict[str, Any],
+    *,
+    scopes: str = DEFAULT_SCOPES,
+    timeout: int = 20,
+    http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
+    signer: Callable[[bytes, str], str] = _sign_rs256,
+) -> tuple[bool, str | None, str]:
+    """Exchange a GCP service account key for a short-lived OAuth2 bearer token."""
+    now = int(time.time())
+    token_uri = str(sa.get("token_uri") or DEFAULT_TOKEN_URI).strip()
+    hdr = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("ascii"))
+    clm = _b64url(
+        json.dumps(
+            {
+                "iss": sa["client_email"],
+                "scope": scopes,
+                "aud": token_uri,
+                "iat": now,
+                "exp": now + 3600,
+            },
+            separators=(",", ":"),
+        ).encode("ascii")
+    )
+    signing_input = f"{hdr}.{clm}".encode("ascii")
+    try:
+        sig = signer(signing_input, sa["private_key"])
+    except Exception as exc:  # noqa: BLE001
+        return (False, None, str(exc))
+    assertion = f"{hdr}.{clm}.{sig}"
+    form = urllib.parse.urlencode(
+        {
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": assertion,
+        }
+    ).encode("utf-8")
+    code, body, detail = http_fn(
+        token_uri,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        body=form,
+        timeout=timeout,
+    )
+    if code == 200 and isinstance(body, dict) and body.get("access_token"):
+        return (True, str(body["access_token"]), "")
+    err_desc = ""
+    if isinstance(body, dict):
+        err_desc = str(body.get("error_description") or body.get("error") or "").strip()
+    return (False, None, f"OAuth token exchange failed ({detail}{': ' + err_desc if err_desc else ''})")
+
+
+def _decimal_to_pct(value: Any) -> float | None:
+    """Convert Google's `google.type.Decimal` ({'value': '0.0021'}) to percentage (0.21)."""
+    if isinstance(value, dict):
+        value = value.get("value")
+    if value is None or value == "":
+        return None
+    try:
+        return round(float(value) * 100.0, 3)
+    except (TypeError, ValueError):
+        return None
+
+
+def _match_release_summary(releases: list[dict[str, Any]], version_name: str | None) -> dict[str, Any] | None:
+    if not releases:
+        return None
+    if version_name:
+        needle = str(version_name).strip()
+        for rel in releases:
+            if needle and needle in str(rel.get("releaseName") or ""):
+                return rel
+    return releases[0]
+
+
+def fetch_track_release_status(
+    package_name: str,
+    track: str,
+    access_token: str,
+    *,
+    version_name: str | None = None,
+    timeout: int = 30,
+    http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
+) -> tuple[int, dict[str, Any] | None, str]:
+    """Query `androidpublisher/v3` for active release review/publishing state on `track`."""
+    pkg = urllib.parse.quote(package_name, safe="")
+    trk = urllib.parse.quote(track, safe="")
+    url = f"{PUBLISHER_BASE}/applications/{pkg}/tracks/{trk}/releases"
+    code, body, detail = http_fn(
+        url, method="GET", headers={"Authorization": f"Bearer {access_token}"}, timeout=timeout
+    )
+    if code != 200 or not isinstance(body, dict):
+        return (code, None, detail)
+    releases = [r for r in (body.get("releases") or []) if isinstance(r, dict)]
+    matched = _match_release_summary(releases, version_name)
+    if not matched:
+        return (200, {"track": track, "lifecycle_state": None, "release_name": None, "version_codes": []}, "")
+    codes = [
+        int(art["versionCode"])
+        for art in (matched.get("activeArtifacts") or [])
+        if isinstance(art, dict) and art.get("versionCode") is not None
+    ]
+    return (
+        200,
+        {
+            "track": matched.get("track") or track,
+            "release_name": matched.get("releaseName"),
+            "lifecycle_state": matched.get("releaseLifecycleState"),
+            "version_codes": codes,
+        },
+        "",
+    )
+
+
+def fetch_vitals_rates(
+    package_name: str,
+    access_token: str,
+    *,
+    version_codes: list[int] | None = None,
+    days: int = 7,
+    today_utc: date | None = None,
+    timeout: int = 30,
+    http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
+) -> tuple[int, dict[str, Any] | None, str]:
+    """Query `playdeveloperreporting/v1beta1` for user-perceived ANR & crash rates."""
+    pkg = urllib.parse.quote(package_name, safe="")
+    end_d = today_utc or datetime.now(timezone.utc).date()
+    start_d = end_d - timedelta(days=max(1, int(days)))
+    timeline = {
+        "aggregationPeriod": "DAILY",
+        "startTime": {"year": start_d.year, "month": start_d.month, "day": start_d.day},
+        "endTime": {"year": end_d.year, "month": end_d.month, "day": end_d.day},
+    }
+    flt = ""
+    if version_codes:
+        flt = " OR ".join(f"versionCode = {int(vc)}" for vc in version_codes[:8])
+
+    def _query_metric(metric_set: str, metrics: list[str]) -> tuple[int, dict[str, Any] | None, str]:
+        payload: dict[str, Any] = {"timelineSpec": timeline, "metrics": metrics}
+        if flt:
+            payload["filter"] = flt
+        url = f"{REPORTING_BASE}/apps/{pkg}/{metric_set}:query"
+        return http_fn(
+            url,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            body=json.dumps(payload).encode("utf-8"),
+            timeout=timeout,
+        )
+
+    anr_code, anr_body, anr_detail = _query_metric(
+        "anrRateMetricSet", ["anrRate", "userPerceivedAnrRate", "distinctUsers"]
+    )
+    if anr_code != 200 or not isinstance(anr_body, dict):
+        return (anr_code, None, anr_detail)
+
+    crash_code, crash_body, _ = _query_metric(
+        "crashRateMetricSet", ["crashRate", "userPerceivedCrashRate"]
+    )
+
+    def _latest_metrics(resp: dict[str, Any] | None) -> dict[str, Any]:
+        rows = (resp or {}).get("rows") or []
+        if not rows:
+            return {}
+        last = rows[-1] if isinstance(rows[-1], dict) else {}
+        out: dict[str, Any] = {}
+        for m in last.get("metrics") or []:
+            if isinstance(m, dict) and m.get("metric"):
+                out[m["metric"]] = m.get("decimalValue")
+        return out
+
+    anr_latest = _latest_metrics(anr_body)
+    crash_latest = _latest_metrics(crash_body if crash_code == 200 else None)
+    return (
+        200,
+        {
+            "anr_rate_pct": _decimal_to_pct(anr_latest.get("anrRate")),
+            "user_perceived_anr_rate_pct": _decimal_to_pct(anr_latest.get("userPerceivedAnrRate")),
+            "crash_rate_pct": _decimal_to_pct(crash_latest.get("crashRate")),
+            "user_perceived_crash_rate_pct": _decimal_to_pct(crash_latest.get("userPerceivedCrashRate")),
+            "version_codes": list(version_codes or ()),
+        },
+        "",
+    )
+
+
+def collect_play_signals(
+    track: str,
+    *,
+    package_name: str | None = None,
+    version_name: str | None = None,
+    sa_path: str | None = None,
+    timeout: int = 30,
+    http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
+    signer: Callable[[bytes, str], str] = _sign_rs256,
+) -> dict[str, Any]:
+    """Best-effort read-only Google Play Console signal bundle for Phase-6 `bake_*` steps.
+
+    Returns a structured dict with `status` in:
+      - `ok`                 : live Play APIs returned data
+      - `not_configured`     : local `play-console-sa.json` not present yet
+      - `permission_pending` : token minted, but Play Console returned 403 (OSGS #65536890 pending)
+      - `error`              : invalid SA key or transient network error
+    """
+    pkg = package_name or coords.monitoring("package_name")
+    cred_status, sa, detail = load_service_account(sa_path)
+    if cred_status == "missing":
+        return {
+            "status": "not_configured",
+            "track": track,
+            "detail": detail,
+            "ticket_url": OSGS_TICKET_URL,
+        }
+    if cred_status != "ok" or sa is None:
+        return {"status": "error", "track": track, "detail": detail}
+
+    ok_tok, token, tok_detail = mint_access_token(sa, timeout=timeout, http_fn=http_fn, signer=signer)
+    if not ok_tok or not token:
+        return {"status": "error", "track": track, "detail": tok_detail}
+
+    t_code, t_data, t_detail = fetch_track_release_status(
+        pkg, track, token, version_name=version_name, timeout=timeout, http_fn=http_fn
+    )
+    if t_code == 403:
+        return {
+            "status": "permission_pending",
+            "track": track,
+            "detail": f"Play Console API returned 403 PERMISSION_DENIED (awaiting OSGS #65536890 invite)",
+            "ticket_url": OSGS_TICKET_URL,
+        }
+
+    v_codes = (t_data or {}).get("version_codes") or None
+    v_code, v_data, v_detail = fetch_vitals_rates(
+        pkg, token, version_codes=v_codes, timeout=timeout, http_fn=http_fn
+    )
+    if v_code == 403 and t_code != 200:
+        return {
+            "status": "permission_pending",
+            "track": track,
+            "detail": f"Play Developer Reporting API returned 403 PERMISSION_DENIED (awaiting OSGS #65536890)",
+            "ticket_url": OSGS_TICKET_URL,
+        }
+    if t_code != 200 and v_code != 200:
+        return {
+            "status": "error",
+            "track": track,
+            "detail": f"Publisher API ({t_detail}); Reporting API ({v_detail})",
+        }
+
+    return {
+        "status": "ok",
+        "track": track,
+        "release_name": (t_data or {}).get("release_name"),
+        "lifecycle_state": (t_data or {}).get("lifecycle_state"),
+        "version_codes": v_codes or [],
+        "anr_rate_pct": (v_data or {}).get("anr_rate_pct"),
+        "user_perceived_anr_rate_pct": (v_data or {}).get("user_perceived_anr_rate_pct"),
+        "crash_rate_pct": (v_data or {}).get("crash_rate_pct"),
+        "user_perceived_crash_rate_pct": (v_data or {}).get("user_perceived_crash_rate_pct"),
+        "vitals_status": "ok" if v_code == 200 else ("permission_pending" if v_code == 403 else v_detail),
+    }

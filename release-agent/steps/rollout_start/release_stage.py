@@ -27,28 +27,104 @@ def resolve_target(context: StepContext, *, stage_name: str, stage_id: str | Non
     )
 
 _PRIOR_STAGE_FALLBACKS = {
-    "upload_alpha": ("signoff_start",),
-    "verify_alpha_uploaded": ("upload_alpha", "signoff_start"),
-    "upload_whats_new": ("verify_alpha_uploaded", "upload_alpha", "signoff_start"),
-    "beta_play_store": ("upload_whats_new", "verify_alpha_uploaded", "upload_alpha", "signoff_start"),
+    "upload_alpha": (("rollout_start", "signoff_start"),),
+    "verify_alpha_uploaded": (("rollout_start", "upload_alpha"), ("rollout_start", "signoff_start")),
+    "upload_whats_new": (
+        ("rollout_start", "verify_alpha_uploaded"),
+        ("rollout_start", "upload_alpha"),
+        ("rollout_start", "signoff_start"),
+    ),
+    "beta_play_store": (
+        ("rollout_start", "upload_whats_new"),
+        ("rollout_start", "verify_alpha_uploaded"),
+        ("rollout_start", "upload_alpha"),
+        ("rollout_start", "signoff_start"),
+    ),
+    "bake_beta": (
+        ("rollout_start", "beta_play_store"),
+        ("rollout_start", "upload_whats_new"),
+        ("rollout_start", "signoff_start"),
+    ),
+    "prod_5_play_store": (
+        ("monitor", "bake_beta"),
+        ("rollout_start", "beta_play_store"),
+        ("rollout_start", "signoff_start"),
+    ),
+    "bake_prod_5": (
+        ("monitor", "prod_5_play_store"),
+        ("monitor", "bake_beta"),
+        ("rollout_start", "beta_play_store"),
+    ),
+    "prod_25_play_store": (
+        ("monitor", "bake_prod_5"),
+        ("monitor", "prod_5_play_store"),
+        ("rollout_start", "beta_play_store"),
+    ),
+    "bake_prod_25": (
+        ("monitor", "prod_25_play_store"),
+        ("monitor", "bake_prod_5"),
+        ("rollout_start", "beta_play_store"),
+    ),
+    "prod_50_play_store": (
+        ("monitor", "bake_prod_25"),
+        ("monitor", "prod_25_play_store"),
+        ("rollout_start", "beta_play_store"),
+    ),
+    "bake_prod_50": (
+        ("monitor", "prod_50_play_store"),
+        ("monitor", "bake_prod_25"),
+        ("rollout_start", "beta_play_store"),
+    ),
+    "prod_100_play_store": (
+        ("monitor", "bake_prod_50"),
+        ("monitor", "prod_50_play_store"),
+        ("rollout_start", "beta_play_store"),
+    ),
+    "bake_prod_100": (
+        ("monitor", "prod_100_play_store"),
+        ("monitor", "bake_prod_50"),
+        ("rollout_start", "beta_play_store"),
+    ),
 }
 
-def completed_stage_build_id(context: StepContext, step_id: str, *, fallback_step_ids: tuple[str, ...] = ()):
-    """Read the already-durable pipeline-397224 build identity from a prerequisite's link."""
+
+def _step_ref(item, default_phase: str = "rollout_start"):
+    if isinstance(item, tuple) and len(item) == 2:
+        return item[0], item[1]
+    if isinstance(item, str) and "." in item:
+        p, _, s = item.partition(".")
+        return p, s
+    return default_phase, item
+
+
+def completed_stage_build_id(
+    context: StepContext,
+    step_id: str | tuple[str, str],
+    *,
+    fallback_step_ids: tuple = (),
+    default_phase: str = "rollout_start",
+):
+    """Read the already-durable pipeline-397224 build identity from a prerequisite's link or data."""
     candidates = (step_id, *fallback_step_ids)
     seen = set()
-    for sid in candidates:
-        if not sid or sid in seen:
+    for raw in candidates:
+        if not raw:
             continue
-        seen.add(sid)
+        pid, sid = _step_ref(raw, default_phase)
+        if not sid or (pid, sid) in seen:
+            continue
+        seen.add((pid, sid))
         try:
-            record = context.evidence.step("rollout_start", sid)
+            record = context.evidence.step(pid, sid)
         except Exception:  # noqa: BLE001
             continue
         for link in record.links or ():
             match = re.search(r"[?&]buildId=(\d+)(?:&|$)", str(link.get("url") or ""))
             if match:
                 return match.group(1)
+        data = record.data if isinstance(record.data, dict) else {}
+        if data.get("build_id") and str(data["build_id"]).isdigit():
+            return str(data["build_id"])
     return None
 
 def stage_started(info: dict) -> bool:

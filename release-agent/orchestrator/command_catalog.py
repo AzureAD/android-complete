@@ -38,7 +38,9 @@ COMMAND_MODULES = (
         "signoff_cmd",
         external_writes=(
             "start-release-signoff", "start-upload-whats-new", "start-upload-alpha",
-            "start-beta-play-store")),
+            "start-beta-play-store",
+            "start-prod-5-play-store", "start-prod-25-play-store",
+            "start-prod-50-play-store", "start-prod-100-play-store")),
     CommandModule("logs"),
     CommandModule("automation"),
     CommandModule("infra_cmd"),
