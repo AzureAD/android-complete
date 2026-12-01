@@ -54,13 +54,6 @@ monitoring:
     prod_25: 15.0
     prod_50: 15.0
 
-# SharePoint locations used for release-owned report artifacts.
-sharepoint:
-  rc_reports:
-    site_url: "https://microsoft.sharepoint-df.com/teams/MsalAndroidRelease"
-    library: "Documents"
-    folder: "ReleaseAgentReports"
-
 # Pipeline definition ids, each tagged with the org it lives in.
 pipelines:
   checker:      { org: engineering, def: 3155 }     # Code Complete Calendar Checker (fires the release on the CCD)

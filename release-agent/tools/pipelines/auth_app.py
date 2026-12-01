@@ -134,9 +134,9 @@ def _build_number_version(build_number):
     return match.group(0) if match else None
 
 
-def find_auth_ecs_build(auth_branch, timeout=90):
+def find_auth_ecs_build(auth_branch, timeout=90, *, build_id=None):
     """Discover the CURRENT-RC Authenticator ECS build (def 475778) on the release's auth
-    working-branch. Returns (ok, info, detail) where info is
+    working-branch, or read an explicitly pinned `build_id` live from ADO. Returns (ok, info, detail) where info is
       {build_id, rc, version, build_number, status, result}
       (or None when no ECS build exists yet). version is the broker library version;
       build_number carries the Authenticator APK version.
@@ -145,6 +145,31 @@ def find_auth_ecs_build(auth_branch, timeout=90):
     adAccountsVersion matches '-RC<N>-ecs', take the HIGHEST N (the current RC iteration,
     mirroring mrwp_run_ids), newest build id within it. `status`/`result` are returned raw
     so the caller can distinguish in-flight (status != 'completed') from a bad result."""
+    if build_id is not None:
+        if not _positive_build_id(build_id):
+            return (False, None, f"invalid Authenticator ECS build id: {build_id!r}")
+        ok, build, detail = _pp._ado_rest_get(
+            f"{AUTH_ORG}/{AUTH_PROJECT}/_apis/build/builds/{build_id}?api-version=7.1",
+            timeout,
+        )
+        if not ok or not isinstance(build, dict) or not _positive_build_id(build.get("id")):
+            hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
+            return (False, None, f"{detail or 'malformed build payload'}{hint}")
+        def_id = ((build.get("definition") or {}).get("id")
+                  if isinstance(build.get("definition"), dict) else None)
+        if def_id is not None and str(def_id) != str(AUTH_BUILD_DEF):
+            return (False, None, f"build {build_id} is definition {def_id}, expected {AUTH_BUILD_DEF}")
+        ver = ((build.get("templateParameters") or {}).get("adAccountsVersion")) or ""
+        m = _AUTH_RC_VERSION.search(ver)
+        rc_parsed = int(m.group(1)) if m else None
+        return (True, {
+            "build_id": build.get("id"),
+            "rc": rc_parsed,
+            "version": ver or _build_number_version(build.get("buildNumber")),
+            "build_number": build.get("buildNumber"),
+            "status": build.get("status"),
+            "result": build.get("result"),
+        }, "")
     ref = _pp._auth_build_ref(auth_branch)
     if not ref:
         return (False, None, "no authenticator branch known (run orchestrator_health first)")
@@ -178,7 +203,7 @@ def find_final_auth_build(auth_branch, timeout=90, *, build_id=None):
     Authenticator build id, numeric app version (from buildNumber), and built commit.
     """
     ref = _auth_release_ref(auth_branch)
-    if not ref:
+    if not ref and build_id is None:
         return (False, None, "no authenticator release branch known (run orchestrator_health first)")
     if build_id is not None:
         if not _positive_build_id(build_id):
@@ -199,10 +224,10 @@ def find_final_auth_build(auth_branch, timeout=90, *, build_id=None):
             return (False, None, detail)
     valid = [b for b in (builds or []) if _positive_build_id(b.get("id"))]
     if not valid:
-        return (True, None, f"no final Authenticator build found on {ref} in def {AUTH_BUILD_DEF}")
+        return (True, None, f"no final Authenticator build found on {ref or 'pinned build'} in def {AUTH_BUILD_DEF}")
     non_canceled = [b for b in valid if str(b.get("result") or "").lower() != "canceled"]
     newest = max(non_canceled or valid, key=lambda item: int(item["id"]))
-    if str(newest.get("sourceBranch") or ref) != ref:
+    if ref and str(newest.get("sourceBranch") or ref) != ref:
         return (False, None, f"final Authenticator build {newest.get('id')} belongs to "
                 f"{newest.get('sourceBranch') or 'an unknown branch'}, not {ref}")
     version = _build_number_version(newest.get("buildNumber"))

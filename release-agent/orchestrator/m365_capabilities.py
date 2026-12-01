@@ -27,12 +27,9 @@ def targets():
     from tools.coordinates import coords
     from tools.distribution import load_config
 
-    report = coords.sharepoint("rc_reports")
     return {
         "roster_group": load_config()["roster_group"],
         "representative_chat": coords.team("code_reviews")["chat"],
-        "report_site": report["site_url"], "report_library": report["library"],
-        "report_folder": report["folder"],
     }
 
 
@@ -53,76 +50,6 @@ def _rows(result, label):
     return result["value"]
 
 
-def site_path(site_url):
-    parsed = urlsplit(site_url)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
-            or parsed.query or parsed.fragment):
-        raise ValueError("Capability probe requires an exact HTTPS SharePoint site")
-    return f"/sites/{parsed.hostname}:{parsed.path.rstrip('/')}?$select=id,webUrl"
-
-
-def _site(observation, owner, *, now=None):
-    target = targets()
-    site = m365.validate_observation(
-        observation, tool=F.FETCH_TOOL, arguments={"entityUrls": [site_path(target["report_site"])]},
-        owner=owner, now=now)
-    if (not isinstance(site, dict) or not isinstance(site.get("id"), str) or not site["id"]
-            or str(site.get("webUrl", "")).rstrip("/").casefold()
-            != target["report_site"].rstrip("/").casefold()):
-        raise ValueError("SharePoint probe must read the exact configured site")
-    return site
-
-
-def _libraries(site, observations, owner, *, now=None):
-    from tools.distribution import ConnectorObservationRequired
-    envelopes = observations if isinstance(observations, list) else (
-        [] if observations is None else [observations])
-    root = f"/sites/{quote(site['id'], safe=',-')}/drives"
-    path, seen, rows, count = root, set(), [], None
-    index = 0
-    while path:
-        if path in seen or len(seen) >= 1000:
-            raise ValueError("Cyclic/excessive report-library pagination")
-        seen.add(path)
-        if index == len(envelopes):
-            raise ConnectorObservationRequired(
-                "Read the exact report-library page using the discovered structured fetch route",
-                tool=F.FETCH_TOOL, arguments={"entityUrls": [path]}, owner=owner)
-        result = m365.validate_observation(
-            envelopes[index], tool=F.FETCH_TOOL, arguments={"entityUrls": [path]}, owner=owner, now=now)
-        if (not isinstance(result, dict) or not isinstance(result.get("value"), list)
-                or any(result.get(key) for key in
-                       ("hasMoreResults", "nextLink", "nextSkipToken", "isPartial", "truncated"))
-                or result.get("complete") is False):
-            raise ValueError("Report libraries require complete structured collection pages")
-        rows.extend(result["value"])
-        if "@odata.count" in result:
-            observed_count = result["@odata.count"]
-            if (type(observed_count) is not int or observed_count < 0
-                    or count is not None and observed_count != count):
-                raise ValueError("Invalid/changing report-library collection count")
-            count = observed_count
-        index += 1
-        link = result.get("@odata.nextLink")
-        if not link:
-            path = None
-        else:
-            parsed = urlsplit(link)
-            if parsed.scheme:
-                if parsed.scheme != "https" or parsed.netloc != "graph.microsoft.com":
-                    raise ValueError("Invalid report-library pagination URL")
-                path = parsed.path.removeprefix("/v1.0") + ("?" + parsed.query if parsed.query else "")
-            else:
-                path = link
-            if path.split("?", 1)[0] != root or "#" in path:
-                raise ValueError("Report-library pagination changed site/entity")
-    if index != len(envelopes):
-        raise ValueError("Unexpected/unconsumed report-library observations")
-    if count is not None and len(rows) != count:
-        raise ValueError("Incomplete report-library collection count")
-    return rows
-
-
 def read_plan(owner, observations=None, *, now=None):
     from tools.distribution import roster_read_request, roster_observed, ConnectorObservationRequired
     target = targets()
@@ -136,7 +63,6 @@ def read_plan(owner, observations=None, *, now=None):
         "members": m365.observation_request(
             "microsoft_teams-ListChatMembers", {"chatId": target["representative_chat"]}, owner),
         "roster": roster_read_request(target["roster_group"], owner),
-        "sharepoint": F.request([site_path(target["report_site"])], owner),
     }
     if observations is not None and not isinstance(observations, dict):
         raise ValueError("Capability observations must be an object")
@@ -148,13 +74,6 @@ def read_plan(owner, observations=None, *, now=None):
                 requests["roster_next"] = exc.requests[0]
             else:
                 requests.pop("roster")
-        if "sharepoint" in observations:
-            site = _site(observations["sharepoint"], owner, now=now)
-            try:
-                _libraries(site, observations.get("report_library"), owner, now=now)
-            except ConnectorObservationRequired as exc:
-                key = "report_library_next" if "report_library" in observations else "report_library"
-                requests[key] = exc.requests[0]
     return {
         "required_tools": list(REQUIRED_TOOLS),
         "requests": requests,
@@ -162,14 +81,13 @@ def read_plan(owner, observations=None, *, now=None):
         "routing": (
             "Inspect actual MCP fetch tools, then this user's native WorkIQ fetch --help. "
             "A missing custom remote registration is not a missing structured-read capability."),
-        "permission_to_send": False, "permission_to_upload": False,
+        "permission_to_send": False,
         "limitations": (
-            "Read probes and discovered write tools do not prove permission to send/upload. "
+            "Read probes and discovered write tools do not prove permission to send. "
             "Check access and authorization at each owning write step, not through a blanket "
             "entry attestation. A future Bug Bash event/chat must be verified "
-            "when created. Exact group/member and site/library reads must succeed through "
-            "the current user's verified structured fetch route, not WorkIQ Ask or people search. "
-            "Immutable report creation uses a separately owned, approved SharePoint browser upload."
+            "when created. Exact group/member reads must succeed through "
+            "the current user's verified structured fetch route, not WorkIQ Ask or people search."
         ),
     }
 
@@ -241,7 +159,7 @@ def fetch_live_roster_bundle(owner: str, group_mail: str | None = None, *,
 
 def fetch_live_evidence(state, *, scout_root: str | None = None,
                         workiq_path: str | None = None) -> dict:
-    """Execute all 4 M365 readiness read checks directly in Python via `structured_fetch.read`
+    """Execute all 3 M365 readiness read checks directly in Python via `structured_fetch.read`
     (Agency `mcp workiq` primary over one persistent stdio pipe, WorkIQ CLI fallback)."""
     from . import infra
     from tools.distribution import roster_observed
@@ -390,18 +308,11 @@ def validate_reads(owner, observations, *, now=None):
     if not chat_members or not any(isinstance(row, dict) and row.get("userId") == profile["id"]
                                    for row in chat_members):
         raise ValueError("Teams membership does not include the verified release owner")
-    site = _site(observations.get("sharepoint"), owner, now=now)
-    libraries = _libraries(site, observations.get("report_library"), owner, now=now)
-    matches = [row for row in libraries if isinstance(row, dict)
-               and row.get("name") == target["report_library"] and row.get("id")]
-    if len(matches) != 1:
-        raise ValueError("Report library did not resolve uniquely in the configured site")
     return {
         "checks": [
             {"name": "owner/calendar", "ok": True, "detail": "owner identity and event read verified"},
             {"name": "distribution roster", "ok": True, "detail": "exact group and complete member read"},
             {"name": "Teams chat/members", "ok": True, "detail": "exact representative chat and owner membership"},
-            {"name": "SharePoint library", "ok": True, "detail": "exact report site and library read"},
         ],
         "limitations": expected["limitations"],
         "observation_hash": delivery.fingerprint(observations),

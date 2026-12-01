@@ -14,6 +14,7 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 - **No interactive `workiq_send_*` LLM calls for `requires_approval: false` notifications:** Python sends silently via `orchestrator/agency_mcp.py` (`agency.exe mcp mail|teams|calendar`), bypassing Scout's host send-confirmation prompt.
 - **No `node-runner.exe` wrapper or primary `workiq.cmd` CLI reads:** `orchestrator/structured_fetch.py` uses a persistent `agency.exe mcp workiq` (`AgencyMcpSession`) stdio pipe as primary and falls back to `node.exe + workiq-wrapper.cjs + workiq.exe` only if `agency.exe` is unavailable.
 - **No `hotfix` or `close` phases:** Removed from `config/phases.yaml`; the release concludes cleanly after Phase 6 (`monitor`) and Phase 7 (`partner`).
+- **No `reopen`, `rc-retriggered`, or `activate` CLI commands:** Unified onto a single owner/agent CLI command (`rerun --release <id> --phase <p> --step <s> --reason "..." [--param k=v]`), which invalidates declared downstream consumers and evicts stale cached `pipeline_runs`, `versions`, and `broker_test_plan` evidence automatically.
 
 ---
 
@@ -24,9 +25,10 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 - Every Python-backed step module co-locates its own `ID`, `NAME`, `KIND`, `REQUIRED_TOOLS`, `REQUIRES_APPROVAL`, `AVAILABLE`, `EFFECT_MODE`, `WRITE_COMMAND`, and `KNOWLEDGE`. `orchestrator/workflow.py` hydrates these fields automatically at compile time.
 
 ### Environment Profiles (`config/environment.yaml` + `orchestrator/environment.py`)
-- Controls all outbound recipients, Teams targets, artifact naming prefixes, and rehearsal `step_defaults`:
-  - **`active_profile: test` (safe default):** Prefixes subjects/plans/suites/wiki pages with `[TEST] `, redirects emails to `@owner`, routes Teams messages to `"self"` (`48:notes`), and disables `@`-mentions (`announcement_cc_mode: "off"`).
-  - **`active_profile: prod`:** Targets live distribution lists (`authsdkrelease@microsoft.com`, `androididentity@microsoft.com`), production Teams chats/channels, and real `@`-mentions.
+- Controls all outbound recipients, Teams targets, artifact naming prefixes, and optional local `step_defaults`:
+  - **`active_profile: test` (safe default):** Prefixes subjects/plans/suites/wiki pages with `[TEST] `, redirects emails to `@owner`, routes Teams messages to `"self"` (`48:notes`), and disables `@`-mentions (`announcement_cc_mode: "off"`). Tracked `step_defaults` is `{}` so test runs always perform live build discovery and use dynamic release/CCD `[TEST] ` plan & suite names (never stale/cached builds).
+  - **`active_profile: prod`:** Targets live distribution lists (`authsdkrelease@microsoft.com`, `androididentity@microsoft.com`), production Teams chats/channels, and real `@`-mentions, and strictly ignores any `step_defaults` even if `config/environment.local.yaml` exists.
+- One-off build pins (`run_id` / `build_id`) or custom plan/suite names (`name`) can be passed cleanly at runtime via `rerun --param key=value` across Phase 2/3/5 (`checker_fired`, `orchestrator_health`, `mrwp_ecs`, `mrwp_local`, `auth_ecs`, `clone_plans_broker`, `clone_plans_auth`, `identify_auth_build`).
 - Inspect or switch via CLI:
   - `python -m orchestrator.cli environment [--release <id>] [--json]`
   - `python -m orchestrator.cli set-profile --profile test|prod`

@@ -815,7 +815,7 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
         elif ov["ecs_only_count"] and not ov["local_only_count"]:
             actions.append("Compare failing ECS test cases against MRWP Local and verify recent ECS flight rollouts before approving.")
         else:
-            actions.append("Inspect the top exception cluster above against recent release-branch commits; cherry-pick + run `rc-retriggered` if a product regression is confirmed.")
+            actions.append("Inspect the top exception cluster above against recent release-branch commits; cherry-pick + run `rerun --phase build_verify --step orchestrator_health --reason \"...\"` if a product regression is confirmed.")
         actions.append("If failures are confirmed lab/infra noise and pass thresholds are acceptable, approve `rc_report_gate` with rationale.")
         return {
             "source": "deterministic",

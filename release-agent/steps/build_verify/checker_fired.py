@@ -10,6 +10,8 @@ Complete Day; investigate after); auth failures block with a `run az login` hint
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from orchestrator.step_context import StepContext
 
 from orchestrator.outcomes import Done, Blocked
@@ -27,6 +29,14 @@ REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
 
+
+@dataclass(frozen=True)
+class BuildParameters:
+    run_id: str | None = None
+
+
+PARAMETERS = {"build": BuildParameters}
+
 CONFIG = {
     "org": K.ORG, "project": K.PROJECT, "def_id": CHECKER_DEF,
     # Canonical YAML job identifier in code-complete-calendar-checker.yml; display label kept for messages.
@@ -41,8 +51,9 @@ def build(context: StepContext):
     job = cfg["trigger_job"]
     from tools import pipelines as P
 
+    param_run_id = getattr(context.parameters, "run_id", None)
     injected = context.input("triggering", MISSING)
-    if injected is not MISSING:
+    if param_run_id is None and injected is not MISSING:
         if not injected:
             return Blocked(
                 f"No Code Complete Checker run triggered the release in {month} "
@@ -56,9 +67,16 @@ def build(context: StepContext):
         ok, runs, detail = finder(
             cfg["org"], cfg["project"], cfg["def_id"], month,
             ccd=context.release.ccd, timezone_name=context.release.timezone,
+            pinned_run_id=param_run_id,
         )
     except TypeError:
-        ok, runs, detail = finder(cfg["org"], cfg["project"], cfg["def_id"], month)
+        try:
+            ok, runs, detail = finder(
+                cfg["org"], cfg["project"], cfg["def_id"], month,
+                ccd=context.release.ccd, timezone_name=context.release.timezone,
+            )
+        except TypeError:
+            ok, runs, detail = finder(cfg["org"], cfg["project"], cfg["def_id"], month)
     if not ok:
         hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
         return Blocked(f"checker_fired: could not read checker runs ({detail}){hint}.")

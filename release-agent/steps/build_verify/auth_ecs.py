@@ -139,46 +139,60 @@ def verify_auth_ecs(context):
     test_status, suites (the auth_ui_suite_rates map), rc (override the RC number)."""
     label = "Authenticator ECS"
 
-    # 1) resolve the current-RC ECS build (or take explicit parameter / configured input)
+    # 1) resolve the current-RC ECS build (explicit --param build_id wins over step_defaults & auto-discovery)
     param_bid = getattr(context.parameters, "build_id", None)
     param_tbid = getattr(context.parameters, "test_build_id", None)
-    ab = context.input("auth_build", MISSING)
-    if ab is MISSING:
-        auth_branch = (getattr(context.release, "versions", None) or {}).get("authenticator")
-        if not auth_branch and not param_bid:
-            return Blocked(f"{label}: no authenticator branch on state.versions yet — run "
-                           f"orchestrator_health first.")
-        ok, ab, detail = context.services.pipelines.find_auth_ecs_build(auth_branch or "")
-        if param_bid and (not ok or not ab or str(ab.get("build_id")) != str(param_bid)):
+    auth_branch = (getattr(context.release, "versions", None) or {}).get("authenticator")
+    if param_bid:
+        finder = context.services.pipelines.find_auth_ecs_build
+        try:
+            ok_p, ab_p, det_p = finder(auth_branch or "", build_id=param_bid)
+        except TypeError:
+            ok_p, ab_p, det_p = False, None, ""
+        if ok_p and isinstance(ab_p, dict) and str(ab_p.get("build_id")) == str(param_bid):
+            ab = dict(ab_p)
+            if not valid_id(ab.get("rc")):
+                ab["rc"] = latest_rc(context).get("rc") or 1
+        else:
             ok_b, bstat, bres, bdet = context.services.pipelines.get_build_status(
                 AUTH_ORG, AUTH_PROJECT, param_bid
             )
             if not ok_b:
-                return Blocked(f"{label}: could not read override build {param_bid} ({bdet}).")
+                return Blocked(f"{label}: could not read override build {param_bid} ({det_p or bdet}).")
             ab = {
                 "build_id": str(param_bid),
                 "rc": latest_rc(context).get("rc") or 1,
-                "version": (ab or {}).get("version"),
-                "build_number": (ab or {}).get("build_number"),
+                "version": None,
+                "build_number": None,
                 "status": bstat,
                 "result": bres,
             }
-        elif not ok:
-            hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
-            return Blocked(f"{label}: could not query the auth build ({detail}){hint}.")
-        elif not ab:
-            return Blocked(f"{label}: no ECS release-candidate auth build found for this "
-                           f"release ({detail}). Verify the auth working-branch was cut.")
+    else:
+        ab = context.input("auth_build", MISSING)
+        if ab is MISSING:
+            if not auth_branch:
+                return Blocked(f"{label}: no authenticator branch on state.versions yet — run "
+                               f"orchestrator_health first.")
+            ok, ab, detail = context.services.pipelines.find_auth_ecs_build(auth_branch)
+            if not ok:
+                hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
+                return Blocked(f"{label}: could not query the auth build ({detail}){hint}.")
+            if not ab:
+                return Blocked(f"{label}: no ECS release-candidate auth build found for this "
+                               f"release ({detail}). Verify the auth working-branch was cut.")
     build_id = ab.get("build_id")
-    rc_num = context.input("rc", MISSING)
-    rc_num = rc_num if rc_num is not MISSING else ab.get("rc")
+    rc_in = context.input("rc", MISSING)
+    if param_bid:
+        rc_num = latest_rc(context).get("rc") or ab.get("rc") or 1
+    else:
+        rc_num = rc_in if rc_in is not MISSING else ab.get("rc")
     links = [{"name": f"{label} build", "url": auth_build_url(build_id)}]
 
     # 1.5) the build must have run to completion (data availability). In-flight -> hold.
     status, result = ab.get("status"), ab.get("result")
     if not valid_id(build_id) or not valid_id(rc_num) or status is None:
         return Blocked(f"{label}: missing build id, RC iteration or build status.", links=links)
-    if int(rc_num) < int(latest_rc(context).get("rc") or 0):
+    if not param_bid and int(rc_num) < int(latest_rc(context).get("rc") or 0):
         return Blocked(f"{label}: build {build_id} belongs to older RC{rc_num}; waiting for "
                        "the current-RC auth build.", links=links)
     # A refreshed discovery invalidates the prior capture immediately, including while

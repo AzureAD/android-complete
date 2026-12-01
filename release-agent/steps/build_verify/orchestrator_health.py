@@ -13,6 +13,8 @@ reported explicitly without claiming that it is still awaiting approval.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from orchestrator.step_context import StepContext
 
 from orchestrator.outcomes import Done, Blocked, InProgress
@@ -40,6 +42,14 @@ REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
 
+
+@dataclass(frozen=True)
+class BuildParameters:
+    run_id: str | None = None
+
+
+PARAMETERS = {"build": BuildParameters}
+
 CONFIG = {
     "org": K.ORG, "project": K.PROJECT, "def_id": ORCHESTRATOR_DEF,
     "required_stage_ids": ORCH_REQUIRED_STAGE_IDS,
@@ -53,7 +63,8 @@ def build(context: StepContext):
     month = context.release.release_id
     from tools import pipelines as P
 
-    run = context.input("run", MISSING)
+    param_run_id = getattr(context.parameters, "run_id", None)
+    run = MISSING if param_run_id else context.input("run", MISSING)
     if run is MISSING:
         finder = context.services.pipelines.find_orchestrator_run
         checker_orch_id = (context.evidence.pipeline_runs.get("checker") or {}).get("orchestrator_run_id")
@@ -61,14 +72,21 @@ def build(context: StepContext):
             ok, run, detail = finder(
                 cfg["org"], cfg["project"], cfg["def_id"], month,
                 ccd=context.release.ccd, orchestrator_run_id=checker_orch_id,
+                pinned_run_id=param_run_id,
             )
         except TypeError:
             try:
                 ok, run, detail = finder(
-                    cfg["org"], cfg["project"], cfg["def_id"], month, ccd=context.release.ccd
+                    cfg["org"], cfg["project"], cfg["def_id"], month,
+                    ccd=context.release.ccd, orchestrator_run_id=checker_orch_id,
                 )
             except TypeError:
-                ok, run, detail = finder(cfg["org"], cfg["project"], cfg["def_id"], month)
+                try:
+                    ok, run, detail = finder(
+                        cfg["org"], cfg["project"], cfg["def_id"], month, ccd=context.release.ccd
+                    )
+                except TypeError:
+                    ok, run, detail = finder(cfg["org"], cfg["project"], cfg["def_id"], month)
         if not ok:
             hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
             return Blocked(f"orchestrator_health: could not read orchestrator runs ({detail}){hint}.")

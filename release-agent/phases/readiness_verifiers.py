@@ -79,9 +79,9 @@ def verify_mcp_servers(item: dict) -> VerifyResult:
 
 
 def verify_m365_capabilities(item: dict, state=None) -> VerifyResult:
-    """Verify owner profile/calendar, distribution roster, Teams chat/membership, and
-    SharePoint report site/library directly in Python via `structured_fetch.read`
-    (`shell=False`, full automatic pagination, no PowerShell `$filter`/`$select` mangling)."""
+    """Verify owner profile/calendar, distribution roster, and Teams chat/membership
+    directly in Python via `structured_fetch.read` (`shell=False`, full automatic
+    pagination, no PowerShell `$filter`/`$select` mangling)."""
     from orchestrator import m365_capabilities as M
 
     if state is None:

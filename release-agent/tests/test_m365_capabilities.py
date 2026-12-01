@@ -26,7 +26,6 @@ def evidence(state):
         "calendar": {"events": []},
         "chat": {"id": target["representative_chat"], "chatType": "meeting"},
         "members": [{"userId": "owner-guid", "displayName": "Owner"}],
-        "sharepoint": {"id": "site-guid", "webUrl": target["report_site"]},
     }
     probes = {
         key: observation(item["tool"], item["arguments"], results[key], state.owner_email)
@@ -36,9 +35,6 @@ def evidence(state):
     probes["roster"] = roster_bundle(
         [{"name": "Member", "upn": "member@example.test"}],
         group_mail=target["roster_group"], owner=state.owner_email)["observations"]
-    probes["report_library"] = observation("workiq.fetch", {"entityUrls": ["/sites/site-guid/drives"]},
-                                         {"value": [{"id": "drive-guid", "name": target["report_library"]}]},
-                                         state.owner_email)
     return {
         "binding": expected["binding"], "available_tools": {tool: tool for tool in M.REQUIRED_TOOLS},
         "observations": probes,
@@ -76,9 +72,9 @@ def test_capability_plan_is_read_only_and_uses_correct_tools(tmp_path, capsys):
     before = path.read_bytes()
     assert cli.main(["--runs-root", str(tmp_path), "m365-capabilities", "--release", st.release_id]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert not out["permission_to_send"] and not out["permission_to_upload"]
+    assert not out["permission_to_send"]
     assert "workiq.fetch" in out["required_tools"]
-    assert set(out["requests"]) == {"profile", "calendar", "chat", "members", "roster", "sharepoint"}
+    assert set(out["requests"]) == {"profile", "calendar", "chat", "members", "roster"}
     assert "unavailable_checks" not in out
     assert out["requests"]["members"]["tool"] == "microsoft_teams-ListChatMembers"
     assert "Azure" not in json.dumps(out["requests"])
@@ -112,9 +108,9 @@ def test_fresh_capabilities_store_read_proof_without_blanket_write_attestation()
         "play_console_access", "oncall_window", "saw_ame", "yubikey"}
     assert "do not prove permission" in stored["limitations"]
     assert "at each owning write step" in stored["limitations"]
-    assert not M.plan(st)["permission_to_send"] and not M.plan(st)["permission_to_upload"]
+    assert not M.plan(st)["permission_to_send"]
     assert {check["name"] for check in stored["checks"]} == {
-        "owner/calendar", "Teams chat/members", "distribution roster", "SharePoint library"}
+        "owner/calendar", "Teams chat/members", "distribution roster"}
     assert stored["structured_fetch"] == {"kind": "mcp", "tool": "workiq.fetch"}
 
 
@@ -125,7 +121,7 @@ def test_capabilities_reject_missing_tools_partial_wrong_targets_and_unreadable_
         ("missing_tool", None), ("wrong_alias", None), ("wrong_account", None),
         ("partial_members", None), ("wrong_member", None), ("wrong_chat", None),
         ("failed_read", None),
-        ("missing_roster", None), ("wrong_group", None), ("missing_library", None), ("wrong_site", None),
+        ("missing_roster", None), ("wrong_group", None),
     )
     for change, _ in changes:
         value = deepcopy(good)
@@ -146,10 +142,6 @@ def test_capabilities_reject_missing_tools_partial_wrong_targets_and_unreadable_
             probes.pop("roster")
         elif change == "wrong_group":
             probes["roster"][0]["result"]["value"][0]["mail"] = "other@example.test"
-        elif change == "missing_library":
-            probes["report_library"]["result"]["value"] = []
-        elif change == "wrong_site":
-            probes["sharepoint"]["result"]["webUrl"] = "https://example.test/other"
         else:
             probes["calendar"]["result"] = {"error": "403 Forbidden"}
         with pytest.raises(ValueError):
@@ -167,7 +159,7 @@ def test_owner_ccd_and_target_changes_invalidate_capability_reads(monkeypatch):
         assert not items["m365_access"]["satisfied"]
         setattr(st, field, old)
     old = M.targets()
-    monkeypatch.setattr(M, "targets", lambda: {**old, "report_folder": "changed-folder"})
+    monkeypatch.setattr(M, "targets", lambda: {**old, "representative_chat": "changed-chat"})
     assert not next(item for item in orch.gate.checklist()["items"] if item["id"] == "m365_access")["satisfied"]
 
 

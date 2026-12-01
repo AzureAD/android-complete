@@ -1387,10 +1387,8 @@ def test_stale_approval_refresh_skips_completed_step_and_preserves_record(tmp_pa
         assert "Already done" in capsys.readouterr().out
         assert path.read_bytes() == completed
 
-    # A deliberate reopen remains the established path for running a step again.
-    assert cli.main(base + ["reopen"] + target + ["--reason", "Explicit rerun requested"]) == 0
-    capsys.readouterr()
-    assert cli.main(base + ["step-action"] + target) == 0
+    # A deliberate rerun is the single unified path for running a step again.
+    assert cli.main(base + ["rerun"] + target + ["--reason", "Explicit rerun requested"]) == 0
     reopened = json.loads(capsys.readouterr().out)
     assert reopened["kind"] == "needs_skill"
     assert len(reopened["notifications"]) == 1

@@ -1,5 +1,5 @@
 """Release lifecycle + manual overrides: init, list, status, next, approve, deny,
-done, activate, skip, reopen, halt, resume."""
+done, skip, complete-manually, halt, resume."""
 from __future__ import annotations
 import json as _json
 import os
@@ -93,7 +93,8 @@ def cmd_init(args):
     # Release label directly matches the calendar month of the elected release date (no +1 offset).
     st.target_month = schedule.default_target_month(args.release, st.ccd)
     from orchestrator.engine import Orchestrator
-    orch = Orchestrator(args.config, st, step_defaults={})
+    # Load configured step_defaults (empty in shipped test & prod; populated only if local overrides exist).
+    orch = Orchestrator(args.config, st)
     st.save(sp)
     C.bind_automation_registry(orch, args.runs_root)
 
@@ -113,6 +114,8 @@ def cmd_init(args):
         init_payload = {
             "status": "done", "summary": "Release context initialized; no phase work or approval has run.",
             "initialized": True, "release_id": st.release_id, "state_path": sp,
+            "active_profile": initialized_report.get("active_profile"),
+            "step_defaults_keys": initialized_report.get("step_defaults_keys", []),
             "owner_email": st.owner_email, "owner_name": st.owner_name,
             "timezone": st.timezone or schedule.DEFAULT_TZ,
             "ccd": st.ccd, "ccd_source": st.ccd_source, "ccd_conflict": st.ccd_conflict,
@@ -386,64 +389,6 @@ def cmd_complete_manually(args):
     return 0
 
 
-def cmd_reopen(args):
-    st, orch = C.load_orch(args.runs_root, args.release, args.config)
-    act = orch.reopen_step(
-        args.phase,
-        args.step,
-        args.reason or "",
-        force_owner=bool(getattr(args, "force_owner", False)),
-        confirmed_by=getattr(args, "confirmed_by", None) or st.owner_email,
-        prior_writer_stopped=bool(getattr(args, "prior_writer_stopped", False)),
-    )
-    if act.kind == "idle":
-        print(act.message)
-        return 1
-    st.touch_owner_interaction()
-    C.save_state(st, args.runs_root, args.release)
-    C.elog(args.runs_root, args.release).log("step_reopened", phase=args.phase, step=args.step, driver=args.reason or None)
-    C.emit(args.runs_root, args.release, act.message, kind="override")
-    return 0
-
-
-_RC_RETRIGGER_ANCHORS = ("mrwp_ecs", "mrwp_local")
-
-
-def cmd_rc_retriggered(args):
-    """The human explicitly signals that a NEW RC has been triggered (a flaky-run
-    re-trigger, or the orchestrator re-running RC testing after a broker cherry-pick).
-
-    Reopens both parallel MRWP RC-testing roots (`mrwp_ecs` and `mrwp_local`) and their
-    downstream consumers so the engine re-resolves the NEWEST MRWP runs and re-applies
-    the gate. Holds cleanly while in-flight and re-evaluates on completion."""
-    st, orch = C.load_orch(args.runs_root, args.release, args.config)
-    reason = (args.reason or "RC re-triggered").strip()
-    affected: list[str] = []
-    last_message = ""
-    for anchor in _RC_RETRIGGER_ANCHORS:
-        if st.get_step("build_verify", anchor).status != "pending":
-            res = orch.reopen("build_verify", anchor, reason)
-            last_message = res.message
-            for item in res.affected:
-                if item not in affected:
-                    affected.append(item)
-    if not affected:
-        res = orch.reopen("build_verify", _RC_RETRIGGER_ANCHORS[0], reason)
-        print(last_message or res.message)
-        return 1
-    st.touch_owner_interaction()
-    C.save_state(st, args.runs_root, args.release)
-    C.elog(args.runs_root, args.release).log(
-        "rc_retriggered", driver=reason, steps=",".join(affected))
-    msg = (f"RC re-trigger acknowledged — invalidated {len(affected)} downstream step(s) "
-           f"from build_verify.mrwp_ecs + build_verify.mrwp_local. Scout will "
-           f"re-resolve the newest RC and re-apply the gate; it holds (no action needed) "
-           f"while the run is still in-flight. Reason: {reason}")
-    C.emit(args.runs_root, args.release, msg, kind="override")
-    print(msg)
-    return 0
-
-
 def cmd_halt(args):
     st, orch = C.load_orch(args.runs_root, args.release, args.config)
     act = orch.halt(args.reason or "")
@@ -469,17 +414,6 @@ def cmd_resume(args):
                 f"confirm which is correct (see status).")
     C.emit(args.runs_root, args.release,
            act.message + tail + "\n\n" + render.status_view(orch.status_report()), kind="override")
-    return 0
-
-
-def cmd_activate(args):
-    st, orch = C.load_orch(args.runs_root, args.release, args.config)
-    act = orch.activate_conditional(args.phase)
-    if act.kind == "idle":
-        print(act.message)
-        return 1
-    C.save_state(st, args.runs_root, args.release)
-    print(act.message)
     return 0
 
 
@@ -580,29 +514,6 @@ def register(sub):
     manual.add_argument("--prior-writer-stopped", action="store_true")
     manual.set_defaults(func=cmd_complete_manually)
 
-    ro = sub.add_parser("reopen", help="Reopen a done/skipped step so it runs again")
-    ro.add_argument("--release", required=True)
-    ro.add_argument("--phase", required=True)
-    ro.add_argument("--step", required=True)
-    ro.add_argument("--reason", default="", help="Why (optional)")
-    ro.add_argument(
-        "--force-owner",
-        action="store_true",
-        help="Start a fresh audited owner attempt; stopped-writer confirmation is required for owned work",
-    )
-    ro.add_argument("--confirmed-by")
-    ro.add_argument("--prior-writer-stopped", action="store_true")
-    ro.set_defaults(func=cmd_reopen)
-
-    rt = sub.add_parser("rc-retriggered",
-                        help="Signal a NEW RC was triggered — reopens the Phase-2 RC steps "
-                             "so Scout re-evaluates the newest RC (holds while in-flight)")
-    rt.add_argument("--release", required=True)
-    rt.add_argument("--reason", default="",
-                    help="Why it was re-triggered (e.g. 'flaky broker suite re-run' or "
-                         "'broker cherry-pick #123') — recorded for audit")
-    rt.set_defaults(func=cmd_rc_retriggered)
-
     ht = sub.add_parser("halt", help="Emergency hold — nothing advances until resume (reason REQUIRED)")
     ht.add_argument("--release", required=True)
     ht.add_argument("--reason", required=True, help="Why (audit — required)")
@@ -614,11 +525,6 @@ def register(sub):
     rs.add_argument("--no-pipeline-check", action="store_true", help="Skip CCD-drift check")
     rs.add_argument("--reason", default="", help="Why (optional)")
     rs.set_defaults(func=cmd_resume)
-
-    ac = sub.add_parser("activate", help="Turn on a conditional phase")
-    ac.add_argument("--release", required=True)
-    ac.add_argument("--phase", required=True)
-    ac.set_defaults(func=cmd_activate)
 
 
 def cmd_inspect_state(args):

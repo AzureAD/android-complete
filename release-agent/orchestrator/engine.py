@@ -805,8 +805,22 @@ class Orchestrator(StatusViewMixin):
         parsed = handler.parse_parameters(role, parameters, cli=cli, base=previous_values)
         values = {item.name: thaw(getattr(parsed, item.name)) for item in fields(parsed)}
         from .authority import WriteOperation
-        resources = (("broker_test_plan",)
-                     if WriteOperation.ENSURE_BROKER_PLAN in handler.writes.operations else ())
+        closure_keys = {
+            s.key for s in self._workflow_definition().invalidation_closure(phase_id, step_id)
+        }
+        broker_record = self.state.resources.get("broker_test_plan")
+        broker_partial = (
+            isinstance(broker_record, dict)
+            and broker_record.get("status") in ("creating", "created")
+        )
+        resources = (
+            ("broker_test_plan",)
+            if (
+                WriteOperation.ENSURE_BROKER_PLAN in handler.writes.operations
+                or ("bug_bash.clone_plans_broker" in closure_keys and not broker_partial)
+            )
+            else ()
+        )
         return self._transition_kernel().owner_control(
             phase_id, step_id, mode="rerun", reason=reason, confirmed_by=confirmed_by,
             parameters={role.value: values}, prior_writer_stopped=prior_writer_stopped,

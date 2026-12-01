@@ -429,6 +429,10 @@ def status_brief(r: dict) -> str:
         f"Checklist: {r['done']}/{r['total']} ({r['percent']}%). "
         + label,
     ]
+    if r.get("active_profile"):
+        sd = r.get("step_defaults_keys") or []
+        sd_tail = f" (step_defaults: {', '.join(sd)})" if sd else ""
+        lines.append(f"Profile: {r['active_profile']}{sd_tail}")
     if r.get("current_phase_name"):
         lines.append(f"Phase: {r['current_phase_name']}")
     if r.get("readiness") and not r["readiness_signed"]:
@@ -482,10 +486,14 @@ def status_view(r: dict) -> str:
         lines.append(f"**Owner:** {who}")
     try:
         from orchestrator import environment as _env
-        prof = _env.active_profile_name()
+        prof = r.get("active_profile") or _env.active_profile_name()
+        sd = r.get("step_defaults_keys")
+        if sd is None:
+            sd = sorted(_env.load_step_defaults().keys())
+        sd_warn = f"  ·  ⚠ **step_defaults active:** `{', '.join(sd)}`" if sd else ""
         if prof != "prod":
             lines.append(
-                f"**Profile:** 🧪 **{prof}** *(safe targets: emails → {r.get('owner_email') or 'owner'} · Teams → self-chat)*"
+                f"**Profile:** 🧪 **{prof}** *(safe targets: emails → {r.get('owner_email') or 'owner'} · Teams → self-chat)*{sd_warn}"
             )
     except Exception:  # noqa: BLE001
         pass

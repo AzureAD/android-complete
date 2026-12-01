@@ -196,23 +196,6 @@ def test_native_route_replaces_only_fetch_capability_not_other_required_tools(la
         M.missing_tools(proof["available_tools"], structured_fetch=changed)
 
 
-def test_library_followups_follow_only_actual_same_site_pages():
-    proof = evidence(state())["observations"]
-    first = proof["report_library"]
-    link = "/sites/site-guid/drives?$skiptoken=next"
-    first["result"]["@odata.nextLink"] = "https://graph.microsoft.com/v1.0" + link
-    result = M.read_plan("owner@example.test", proof)
-    assert result["requests"]["report_library_next"]["arguments"] == {"entityUrls": [link]}
-    tail = deepcopy(first)
-    tail["arguments"] = {"entityUrls": [link]}
-    tail["result"] = {"value": []}
-    proof["report_library"] = [first, tail]
-    assert len(M.validate_reads("owner@example.test", proof)["checks"]) == 4
-    first["result"]["@odata.nextLink"] = "/sites/wrong/drives?$skiptoken=next"
-    with pytest.raises(ValueError, match="changed site"):
-        M.read_plan("owner@example.test", proof)
-
-
 def test_roster_followup_uses_returned_group_id_and_never_changes_target():
     proof = evidence(state())["observations"]
     member = proof["roster"].pop()

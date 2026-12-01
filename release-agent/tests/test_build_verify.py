@@ -204,31 +204,134 @@ def test_phase2_audited_chain_persists_exact_source_outputs_without_framework(
 
 
 
-def test_rc_retriggered_reopens_phase2_rc_steps():
-    """`rc-retriggered` invalidates the RC source and every downstream result while
-    leaving checker_fired / orchestrator_health untouched."""
-    import tempfile, argparse
-    from orchestrator.commands import release as R
-    from orchestrator.state import StepState
+def test_rerun_orchestrator_health_purges_stale_rc_and_broker_plan_cache(monkeypatch):
+    """Unified `rerun` on `orchestrator_health` invalidates downstream RC + Phase 3 steps
+    AND evicts cached `pipeline_runs.orchestrator`, `pipeline_runs.rcs`, `versions`, and
+    `resources.broker_test_plan` so a fresh RC1 build never collides with a prior RC2 cache."""
+    import tempfile
+    from orchestrator import cli
     from orchestrator import cli_common as _C
-    st = ReleaseState(release_id="2026-08", ccd="2026-08-26", ccd_source="confirmed")
-    Orchestrator(CONFIG, st, step_defaults={})
-    for sid in ("checker_fired", "orchestrator_health", "mrwp_ecs", "mrwp_local"):
+    from orchestrator.state import StepState
+    from tools import pipelines as P
+
+    st = ReleaseState(
+        release_id="2026-08",
+        ccd="2026-08-26",
+        ccd_source="confirmed",
+        owner_email="owner@example.test",
+        versions={"common": "9.9.9", "msal": "9.9.9", "broker": "9.9.9", "authenticator": "release/2026/08/26"},
+        pipeline_runs={
+            "checker": {"run_id": "100"},
+            "orchestrator": {"run_id": "200", "parked": True},
+            "rcs": [
+                {"rc": 1, "ecs": {"run_id": "301"}},
+                {"rc": 2, "ecs": {"run_id": "302"}, "local": {"run_id": "303"}, "auth": {"build": {"run_id": "402", "rc": 2}}},
+            ],
+        },
+        resources={"broker_test_plan": {"status": "ready", "plan_id": 9001, "source": {"schema_version": 4}}},
+    )
+    orch_init = Orchestrator(CONFIG, st, step_defaults={})
+    for p in orch_init.config["phases"]:
+        if p["id"] in ("preflight", "ccd"):
+            for s in p["steps"]:
+                st.set_step(p["id"], s["id"], StepState(status="done"))
+    for item in orch_init.gate.config["items"]:
+        st.readiness_items[item["id"]] = {
+            "status": "pass" if item["verify"] == "auto" else "attested",
+            "at": "2026-08-20T00:00:00Z",
+        }
+    from orchestrator.m365_capabilities import binding
+    st.readiness_items["m365_access"]["capability_binding"] = binding(st)
+    for sid in ("checker_fired", "orchestrator_health", "mrwp_ecs", "mrwp_local", "auth_ecs"):
         st.set_step("build_verify", sid, StepState(status="done"))
-    st.set_step("build_verify", "rc_report_gate", StepState(status="blocked", note="UI 88%"))
+    st.set_step("bug_bash", "clone_plans_broker", StepState(status="done", data={"plan_id": 9001}))
+
+    # Pin a fresh orchestrator run 555 via `--param run_id=555`
+    monkeypatch.setattr(P, "find_orchestrator_run", lambda org, proj, def_id, month, **kw: (
+        True,
+        {
+            "id": int(kw["pinned_run_id"]),
+            "tags": [
+                "AuthenticatorBranch=release-2026-08-26",
+                "NextCommonVersion=1.1.0",
+                "NextMsalVersion=2.1.0",
+                "NextBrokerVersion=3.1.0",
+            ],
+        } if kw.get("pinned_run_id") else None,
+        "",
+    ))
+    monkeypatch.setattr(P, "get_stages", lambda *a, **kw: (True, [
+        {"identifier": "ValidateBranchesAndVersions", "state": "completed", "result": "succeeded"},
+        {"identifier": "BranchSetup", "state": "completed", "result": "succeeded"},
+        {"identifier": "TriggerRC", "state": "completed", "result": "succeeded"},
+        {"identifier": "RemoveRCTags", "state": "pending", "result": None},
+    ], ""))
+
     with tempfile.TemporaryDirectory() as d:
         _C.save_state(st, d, "2026-08")
-        ns = argparse.Namespace(runs_root=d, release="2026-08", config=CONFIG,
-                                reason="flaky broker suite re-run")
-        assert R.cmd_rc_retriggered(ns) == 0
+        rc = cli.main([
+            "--config", CONFIG, "--runs-root", d,
+            "rerun", "--release", "2026-08",
+            "--phase", "build_verify", "--step", "orchestrator_health",
+            "--reason", "fresh orchestrator build", "--param", "run_id=555",
+        ])
+        assert rc == 0
         again = _C.load_state(d, "2026-08")
+
+    assert again.is_done("build_verify", "checker_fired")                  # untouched
+    assert again.is_done("build_verify", "orchestrator_health")            # freshly re-evaluated!
+    assert again.pipeline_runs["orchestrator"]["run_id"] == "555"
+    assert "rcs" not in again.pipeline_runs                                # stale RC2 cache purged!
+    assert "broker_test_plan" not in again.resources                       # stale Broker plan resource purged!
+    assert again.versions["broker"] == "3.1.0"
     assert not again.is_done("build_verify", "mrwp_ecs")
     assert not again.is_done("build_verify", "mrwp_local")
-    assert again.get_step("build_verify", "rc_report_notify").status == "pending"
-    assert again.get_step("build_verify", "rc_report_gate").status == "pending"
-    assert again.is_done("build_verify", "checker_fired")        # untouched
-    assert again.is_done("build_verify", "orchestrator_health")  # untouched
+    assert not again.is_done("build_verify", "auth_ecs")
     assert again.get_step("bug_bash", "clone_plans_broker").status == "pending"
+
+
+def test_auth_ecs_param_build_id_overrides_step_defaults(monkeypatch):
+    """Explicit `--param build_id=<id>` on `auth_ecs` wins over `step_defaults` and reads live build status."""
+    from steps.build_verify import auth_ecs as AE
+    from tools import pipelines as P
+
+    st, orch = _bv_state({
+        "build_verify.auth_ecs": {
+            "auth_build": {
+                "build_id": 189571744, "rc": 1, "version": "6.2611.7401",
+                "status": "completed", "result": "partiallySucceeded",
+            },
+            "test_build": 190270697,
+            "suites": {name: {"present": True, "passed": 10, "failed": 0, "total": 10} for name in P.AUTH_UI_SUITES},
+        }
+    })
+    st.versions["authenticator"] = "release/2026/08/26"
+    monkeypatch.setattr(P, "find_auth_ecs_build", lambda branch, **kw: (
+        True,
+        {
+            "build_id": int(kw["build_id"]), "rc": 1, "version": "16.6.0-RC1-ecs",
+            "build_number": "6.2612.1000-rc199999", "status": "inProgress", "result": None,
+        },
+        "",
+    ))
+    ctx = orch.context("build_verify", "auth_ecs", parameters={"build_id": "199999"})
+    out = AE.build(ctx)
+    assert out.kind == "in_progress"
+    assert "199999" in out.note and "189571744" not in out.note
+
+
+def test_find_orchestrator_run_rejects_distant_builds_outside_3day_window(monkeypatch):
+    """`find_orchestrator_run` does not latch onto unrelated builds 4-14 days after `ccd`."""
+    from tools import pipelines as P
+
+    distant = {
+        "id": 999,
+        "queueTime": "2026-11-30T08:00:00Z",
+        "tags": ["AuthenticatorBranch=release-2026-11-30"],
+    }
+    monkeypatch.setattr(P, "_az_json", lambda *a, **kw: (True, [distant], ""))
+    ok, run, _ = P.find_orchestrator_run("ORG", "PROJ", 2828, "2026-11", ccd="2026-11-20")
+    assert ok and run is None
 
 
 
@@ -499,7 +602,7 @@ def test_rc_ui_gate_and_run_links():
     assert g2["verdict"] == "attention" and g2["blocking"] is True and g2["pass_pct"] == 80.0
     assert "BELOW" in g2["detail"] and "PROD MSAL - RC Broker (API 32)" in g2["detail"]
     # The third exit is an audited human decision, not skipping the report gate.
-    assert "rc-retriggered" in g2["detail"]
+    assert "rerun --release" in g2["detail"]
     assert "cherry-pick-process-for-broker-libraries" in g2["detail"]
     assert "Owner decision" in g2["detail"] and "rc_report_gate" in g2["detail"]
     assert "never skip the approval gate" in g2["detail"]

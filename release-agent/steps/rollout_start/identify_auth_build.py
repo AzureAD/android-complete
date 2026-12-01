@@ -1,6 +1,8 @@
 """Identify the final Authenticator build from pipeline 475778 on the release branch."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from orchestrator.authority import PipelineScope, PipelineSlot
 from orchestrator.evidence import PipelineEvidence
 from orchestrator.outcomes import Blocked, Done, InProgress
@@ -16,17 +18,30 @@ EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
 EVIDENCE = (PipelineScope(PipelineSlot.FINAL_AUTH),)
 
+
+@dataclass(frozen=True)
+class BuildParameters:
+    build_id: str | None = None
+
+
+PARAMETERS = {"build": BuildParameters}
+
 def _branch(context):
     return (getattr(context.release, "versions", None) or {}).get("authenticator")
 
 def _build_info(context):
+    param_bid = getattr(context.parameters, "build_id", None)
     injected = context.input("build", MISSING)
-    if injected is not MISSING:
+    if param_bid is None and injected is not MISSING:
         return injected, ""
     branch = _branch(context)
-    if not branch:
+    if not branch and param_bid is None:
         return None, "no Authenticator release branch on state.versions"
-    ok, info, detail = context.services.pipelines.find_final_auth_build(branch)
+    finder = context.services.pipelines.find_final_auth_build
+    if param_bid is not None:
+        ok, info, detail = finder(branch or "", build_id=param_bid)
+    else:
+        ok, info, detail = finder(branch)
     if not ok:
         return None, detail
     return info, detail

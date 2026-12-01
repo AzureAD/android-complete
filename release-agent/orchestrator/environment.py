@@ -393,13 +393,22 @@ def artifact_prefix(
     return str(artifacts.get(artifact_key) or "")
 
 
-def load_step_defaults(config_path: str | None = None, profile: str | None = None) -> dict[str, dict[str, Any]]:
-    """Return `step_defaults` map (`<phase>.<step>` -> dict) from the active environment profile."""
-    _, prof = load_profile(config_path, profile)
+def _real_load_step_defaults(config_path: str | None = None, profile: str | None = None) -> dict[str, dict[str, Any]]:
+    """Return `step_defaults` map (`<phase>.<step>` -> dict) from the active environment profile.
+
+    `prod` profile strictly ignores any `step_defaults` (including local overlays) so a live
+    production release can never accidentally reuse test/rehearsal build IDs or step overrides.
+    """
+    prof_name, prof = load_profile(config_path, profile)
+    if prof_name == "prod":
+        return {}
     raw = prof.get("step_defaults") or {}
     if not isinstance(raw, dict):
         return {}
     return {k: dict(v) for k, v in raw.items() if isinstance(v, dict)}
+
+
+load_step_defaults = _real_load_step_defaults
 
 
 def step_config(overrides: dict | None, phase_id: str, step_id: str) -> dict[str, Any]:
@@ -447,7 +456,7 @@ def environment_summary(owner_email: str | None = None, config_path: str | None 
     emails = prof.get("emails") or {}
     teams = prof.get("teams") or {}
     artifacts = prof.get("artifacts") or {}
-    step_defs = prof.get("step_defaults") or {}
+    step_defs = load_step_defaults(config_path, prof_name)
 
     def _preview_emails(key: str) -> list[str]:
         raw_list = emails.get(key) or []

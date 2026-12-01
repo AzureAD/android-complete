@@ -286,12 +286,12 @@ def rc_ui_gate(model) -> dict:
                 f"First decide whether this is automation flakiness or a real product bug, "
                 f"then take ONE of three exits:\n"
                 f"1) Re-trigger (flaky) \u2014 if these are flaky suites, re-run the failed RC "
-                f"test run, then signal `rc-retriggered --release <id> --reason \"...\"`. Scout "
+                f"test run, then run `rerun --release <id> --phase build_verify --step orchestrator_health --reason \"...\"`. Scout "
                 f"tracks the NEW RC: it holds (no action) while the run is in-flight, polls "
                 f"every 30 min, and re-applies this gate the moment it completes.\n"
                 f"2) Cherry-pick (real bug) \u2014 if a product bug is driving the failures, patch "
                 f"it via the broker cherry-pick process ({CHERRY_PICK_TSG}); the orchestrator "
-                f"then triggers a fresh RC. Signal `rc-retriggered --release <id>` so Scout "
+                f"then triggers a fresh RC. Run `rerun --release <id> --phase build_verify --step orchestrator_health --reason \"...\"` so Scout "
                 f"tracks the newest RC to completion.\n"
                 f"3) Owner decision \u2014 after team discussion, use `approve --release <id> "
                 f"--comment \"<why>\"` at rc_report_gate to accept the risk, or "
@@ -330,10 +330,10 @@ def _mrwp_next_steps(model) -> str:
             "Use the MRWP ECS/Local suite cards above to identify the failing suite(s), "
             "exact failing titles, and source run/result links.",
             "If the owner judges these failures flaky, re-run the failed RC test run(s), "
-            f"then signal `rc-retriggered --release {release} --reason \"...\"` so Scout tracks "
+            f"then run `rerun --release {release} --phase build_verify --step orchestrator_health --reason \"...\"` so Scout tracks "
             "the newest RC and re-applies the gate.",
             "If this is a product bug, patch/cherry-pick through the broker release process; "
-            f"after the orchestrator creates a fresh RC, run `rc-retriggered --release {release}`.",
+            f"after the orchestrator creates a fresh RC, run `rerun --release {release} --phase build_verify --step orchestrator_health --reason \"...\"`.",
             "After reviewing the delivered report and telemetry verification, the owner "
             "must approve or deny the separate HUMAN rc_report_gate with an audited comment. "
             "Approval can accept known quality risks; never skip the gate.",
@@ -377,16 +377,15 @@ def _auth_next_steps(model) -> str:
             "failed-scenario investigations; historical/v1 layouts remain report-only.",
             "If this is test flake or infrastructure, re-run the post-build Firebase UI "
             f"tests for Authenticator build {build_ref}. After the rerun completes, run "
-            f"`reopen --release {release} --phase build_verify --step auth_ecs "
-            "--reason \"Auth ECS UI tests reran\"`, then `next --release "
-            f"{release}`.",
+            f"`rerun --release {release} --phase build_verify --step auth_ecs "
+            "--reason \"Auth ECS UI tests reran\"`.",
             "When `auth_ecs` is recaptured, send the updated RC summary via "
             f"`step-action --release {release} --phase build_verify --step rc_report_notify` "
             "and record completion with `record-step`.",
             "If this is a real Authenticator product bug, follow the Android Authenticator "
             f"cherry-pick instructions ({AUTH_CHERRY_PICK_TSG}). After the cherry-pick "
             "produces a new Authenticator ECS build + UI-test run, use the same "
-            "reopen/next/report commands above to re-evaluate.",
+            "`rerun` + report commands above to re-evaluate.",
             "After reviewing the delivered report and telemetry verification, the owner "
             "must approve or deny the separate HUMAN rc_report_gate with an audited comment. "
             "Approval can accept known quality risks; never skip the gate.",

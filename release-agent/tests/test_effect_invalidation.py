@@ -300,23 +300,21 @@ def test_old_invalidated_owner_is_diagnosed_not_reset(tmp_path, invalidated_at):
     assert orch.state == before
 
 
-@pytest.mark.parametrize("operation", ["reopen", "activate", "retrigger"])
-def test_commands_report_protected_effect_without_saving_success(tmp_path, operation, monkeypatch, capsys):
-    from orchestrator.commands import release
+def test_rerun_command_reports_protected_effect_without_saving_success(tmp_path, monkeypatch):
+    from orchestrator.commands import step_action
 
     orch, _ = _orch(tmp_path, later=True, conditional=True)
-    monkeypatch.setattr(release.C, "load_orch", lambda *args: (orch.state, orch))
-    monkeypatch.setattr(release.C, "save_state", lambda *args: pytest.fail("rejection must not save"))
-    args = SimpleNamespace(runs_root=str(tmp_path), release="r", config="unused",
-                           phase="optional" if operation == "activate" else "p", step="source", reason="new input")
-    if operation == "retrigger":
-        original = orch.reopen
-        monkeypatch.setattr(orch, "reopen", lambda *args: original("p", "source", "new input"))
-    command = {"reopen": release.cmd_reopen, "activate": release.cmd_activate,
-               "retrigger": release.cmd_rc_retriggered}[operation]
+    orch.state.owner_email = "owner@example.test"
+    monkeypatch.setattr(step_action.C, "load_orch", lambda *args: (orch.state, orch))
+    monkeypatch.setattr(step_action.C, "save_state", lambda *args: pytest.fail("rejection must not save"))
+    args = SimpleNamespace(
+        cmd="rerun", runs_root=str(tmp_path), release="r", config="unused",
+        phase="p", step="source", reason="new input", rerun=True, retry=False,
+        confirmed_by="owner@example.test", param=[], prior_writer_stopped=False,
+    )
     before = deepcopy(orch.state)
-    assert command(args) == 1
-    assert "Cannot invalidate active engine-owned" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="Cannot invalidate active engine-owned"):
+        step_action.cmd_task(args)
     assert orch.state == before
 
 

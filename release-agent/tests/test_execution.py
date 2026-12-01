@@ -122,7 +122,7 @@ def test_interruption_stays_reserved_until_owner_review(run, capsys):
     assert report_result(run, capsys, execution_id, "uncertain")[0] == 0
     assert report_result(run, capsys, execution_id)[0] == 1
     assert invoke(run, capsys, "done")[0] == 1
-    assert invoke(run, capsys, "reopen")[0] == 1
+    assert invoke(run, capsys, "rerun", "--reason", "bypass")[0] == 1
     assert invoke(run, capsys, "skip", "--reason", "bypass")[0] == 1
     assert report_result(run, capsys, execution_id, "not_sent", review=True)[0] == 0
     # Late completion from the previous execution cannot finish a reopened step.
@@ -140,7 +140,7 @@ def test_owner_can_confirm_interrupted_work_done_without_repeating_it(run, capsy
     assert orch.step_execution("ccd", "final_reminder")["id"] == execution_id
 
 
-def test_owner_force_reopen_clears_interrupted_execution(run, capsys):
+def test_owner_force_rerun_clears_interrupted_execution(run, capsys):
     execution_id = reserve(run, capsys)
     st = ReleaseState.load(str(run[1]))
     st.steps["ccd.final_reminder"]["execution"]["started_at"] = "2000-01-01"
@@ -148,14 +148,14 @@ def test_owner_force_reopen_clears_interrupted_execution(run, capsys):
     st.save(str(run[1]))
     assert report_result(run, capsys, execution_id, "uncertain")[0] == 0
 
-    assert invoke(run, capsys, "reopen", "--force-owner", "--reason", "owner override")[0] == 1
-    rc, text = invoke(run, capsys, "reopen", "--force-owner", "--reason", "owner override",
+    assert invoke(run, capsys, "rerun", "--reason", "owner override")[0] == 1
+    rc, text = invoke(run, capsys, "rerun", "--reason", "owner override",
                       "--prior-writer-stopped")
     assert rc == 0
-    assert "New task attempt prepared" in text
+    payload = json.loads(text)
+    assert payload["phase"] == "ccd" and payload["step"] == "final_reminder"
     state = ReleaseState.load(str(run[1]))
     record = state.get_step("ccd", "final_reminder")
-    assert record.status == "pending"
     assert record.execution is None
     assert state.task_attempts["ccd.final_reminder"]["history"][0]["step"]["execution"]["id"] == execution_id
 

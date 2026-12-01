@@ -8,6 +8,8 @@ block — they're triaged in a later phase. All logic is shared in `_mrwp.verify
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from orchestrator.step_context import StepContext
 
 from steps.build_verify._mrwp import verify_mrwp
@@ -21,6 +23,15 @@ NAME = 'Verify MRWP (ECS) ran to completion + tests'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+
+
+@dataclass(frozen=True)
+class BuildParameters:
+    run_id: str | None = None
+    rc: int | None = None
+
+
+PARAMETERS = {"build": BuildParameters}
 
 def build(context: StepContext):
     return verify_mrwp(context, "ECS")

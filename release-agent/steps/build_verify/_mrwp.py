@@ -24,10 +24,12 @@ def verify_mrwp(context, provider):
     Returns a Done/Blocked outcome.
     """
     label = f"MRWP {provider}"
-    # 1) resolve the MRWP build id for this provider
-    rc_num = context.input("rc", MISSING)
-    rc_num = rc_num if rc_num is not MISSING else None
-    mid = context.input("mrwp_id", MISSING)
+    # 1) resolve the MRWP build id for this provider (explicit --param run_id wins over step_defaults)
+    param_mid = getattr(context.parameters, "run_id", None)
+    param_rc = getattr(context.parameters, "rc", None)
+    rc_in = context.input("rc", MISSING)
+    rc_num = param_rc if param_rc is not None else (rc_in if rc_in is not MISSING else None)
+    mid = str(param_mid) if param_mid is not None else context.input("mrwp_id", MISSING)
     if mid is MISSING:
         finder = context.services.pipelines.find_orchestrator_run
         checker_orch_id = (context.evidence.pipeline_runs.get("checker") or {}).get("orchestrator_run_id")

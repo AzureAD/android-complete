@@ -102,13 +102,13 @@ def test_report_prominent_consolidated_recommendation(
         assert "Open the Authenticator ECS UI-test run" in action
         assert "https://msazure.visualstudio.com/One/_build/results?buildId=" in action
         assert "Monthly UI failures are not mapped to ADO test-plan cases" in action
-        assert "reopen --release" in action and "--step auth_ecs" in action
+        assert "rerun --release" in action and "--step auth_ecs" in action
         assert "step-action --release" in action and "--step rc_report_notify" in action
         assert "Cherry%252DPick-to-Android-Release-Instructions.md" in action
         assert "href='https://msazure.visualstudio.com/One/_build/results?buildId=" in html
     if mrwp_failed >= 20:
         assert "MRWP UI action" in action
-        assert "rc-retriggered --release" in action
+        assert "rerun --release" in action and "--step orchestrator_health" in action
         assert "broker release process" in action
     if auth_failed or mrwp_failed >= 20:
         assert "approve or deny" in action

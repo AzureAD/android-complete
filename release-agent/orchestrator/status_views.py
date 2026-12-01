@@ -372,8 +372,16 @@ class StatusViewMixin:
         scout_pending = list(selection.scout_pending)
         from orchestrator.dispatch import phase_plan, decorate_handoff_contract
         work_dispatch = phase_plan(self, selection, chk)
+        from orchestrator import environment as _env_mod
+        try:
+            active_prof = _env_mod.active_profile_name(self.config_path)
+        except Exception:  # noqa: BLE001
+            active_prof = "prod"
+        active_step_defaults = sorted(self.step_defaults.keys()) if isinstance(self.step_defaults, dict) else []
         report = {
             "release_id": self.state.release_id,
+            "active_profile": active_prof,
+            "step_defaults_keys": active_step_defaults,
             "completion_provenance": self._completion_provenance(selection),
             "task_attempts": {
                 key: {"id": attempt["id"], "mode": attempt["mode"], "by": attempt["by"],

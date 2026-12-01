@@ -130,10 +130,19 @@ def find_orchestrator_run(
         exact = [b for b in (builds or []) if _orchestrator_branch_date(b) == ccd_date]
         if exact:
             return (True, max(exact, key=lambda b: b.get("queueTime") or ""), "")
+        linked = next(
+            (b for b in (builds or []) if orch_id_num is not None and _numeric_build_id(b.get("id")) == orch_id_num),
+            None,
+        )
+        linked_bdate = _orchestrator_branch_date(linked) if linked is not None else None
         candidates = []
         for b in (builds or []):
             bdate = _orchestrator_branch_date(b)
-            if bdate is not None and ccd_date <= bdate <= ccd_date + timedelta(days=14):
+            # Tight 3-day window covers UTC midnight (+1d) and immediate CCD+1..+3 manual reruns
+            # without ever latching onto an unrelated release or test run 1-2 weeks away.
+            if bdate is not None and ccd_date <= bdate <= ccd_date + timedelta(days=3):
+                candidates.append(b)
+            elif linked_bdate is not None and bdate == linked_bdate:
                 candidates.append(b)
             elif orch_id_num is not None and _numeric_build_id(b.get("id")) == orch_id_num:
                 candidates.append(b)
@@ -189,14 +198,30 @@ def discover_versions(org, project, release_month, orch_def=None, timeout=60):
     return (True, versions, "")
 
 
-def find_checker_runs(org, project, def_id, release_month, timeout=60, *, ccd=None, timezone_name=None):
+def find_checker_runs(
+    org, project, def_id, release_month, timeout=60, *, ccd=None, timezone_name=None, pinned_run_id=None,
+):
     """Return (ok, runs, detail) — the checker's builds queued for the release,
-    newest first. When `ccd` ('YYYY-MM-DD') is supplied, filters to runs queued on
+    newest first. When `pinned_run_id` is supplied, reads that exact build directly.
+    When `ccd` ('YYYY-MM-DD') is supplied, filters to runs queued on
     or after `ccd` (within 14 days, checking both owner-local and UTC dates so an
     end-of-month 11 PM PT run whose UTC timestamp rolls into the 1st of next month is
     still captured, while earlier-in-month runs before `ccd` are excluded)."""
     from datetime import timedelta
     from orchestrator import schedule
+    pinned_num = _numeric_build_id(pinned_run_id)
+    if pinned_num is not None:
+        okp, shown, pdetail = _pp._az_json(
+            ["pipelines", "build", "show", "--id", str(pinned_num),
+             "--org", org, "--project", project], timeout)
+        if not okp:
+            return (False, None, pdetail)
+        if not isinstance(shown, Mapping) or _numeric_build_id(shown.get("id")) != pinned_num:
+            return (False, None, f"malformed checker build {pinned_num}")
+        shown_def = (shown.get("definition") or {}).get("id") if isinstance(shown.get("definition"), Mapping) else None
+        if shown_def is not None and str(shown_def) != str(def_id):
+            return (False, None, f"build {pinned_num} is definition {shown_def}, expected {def_id}")
+        return (True, [dict(shown)], "")
     ok, builds, detail = _pp._az_json(
         ["pipelines", "build", "list", "--definition-ids", str(def_id),
          "--org", org, "--project", project, "--top", "60"], timeout)

@@ -41,7 +41,7 @@ No blanket write authority follows from readiness. Every owning write step needs
 
 ## Structured connector reads
 
-Discover actual tools and use the supported canonical-to-exposed mapping. Directory/roster and exact SharePoint resource reads use structured WorkIQ fetch via an exposed MCP fetch tool or the selected profile's verified native CLI:
+Discover actual tools and use the supported canonical-to-exposed mapping. Directory/roster reads use structured WorkIQ fetch via Agency MCP (`agency.exe mcp workiq`) or the selected profile's verified native CLI:
 
 ```powershell
 python -m orchestrator.cli workiq-read --scout-root <profile> --account <owner> --entity-url '<exact Graph-relative URL>'

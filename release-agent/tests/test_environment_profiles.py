@@ -18,12 +18,18 @@ from tests._context import context as _ctx, fresh_orchestrator
 from tools import testplans as T
 
 
-def test_committed_environment_yaml_defaults_to_safe_test_profile(monkeypatch):
-    """Out-of-the-box repository default MUST be `test` so unconfigured clones never hit live DLs."""
+def test_committed_environment_yaml_defaults_to_safe_test_profile_without_cached_builds(monkeypatch):
+    """Out-of-the-box repository default MUST be `test` so unconfigured clones never hit live DLs,
+    and tracked `step_defaults` MUST be empty (`{}`) so test runs never reuse stale/cached builds."""
+    monkeypatch.setattr(E, "load_step_defaults", E._real_load_step_defaults)
     monkeypatch.delenv("RELEASE_AGENT_PROFILE", raising=False)
+    monkeypatch.setenv("RELEASE_AGENT_LOCAL_ENVIRONMENT_FILE", "")
     raw = E.load_raw_environment()
     assert raw["active_profile"] == "test"
     assert E.active_profile_name() == "test"
+    assert raw["profiles"]["test"].get("step_defaults") == {}
+    assert raw["profiles"]["prod"].get("step_defaults") == {}
+    assert E.load_step_defaults() == {}
 
 
 def test_test_vs_prod_profiles_route_all_communications_and_artifact_names(monkeypatch):
@@ -154,3 +160,55 @@ def test_environment_and_set_profile_cli(tmp_path, monkeypatch, capsys):
     assert cli.main(["--runs-root", str(tmp_path), "set-profile", "--profile", "prod", "--json"]) == 0
     switched = json.loads(capsys.readouterr().out)
     assert switched["ok"] is True and switched["active_profile"] == "prod" and switched["is_production"] is True
+
+
+def test_prod_profile_ignores_local_step_defaults_and_status_surfaces_active_overrides(tmp_path, monkeypatch):
+    """`prod` never loads `step_defaults` even if `environment.local.yaml` defines them,
+    and `status` / `render` visibly warn whenever local `step_defaults` are active in `test`."""
+    env_copy = tmp_path / "environment.yaml"
+    copyfile(E.environment_path(), env_copy)
+    local_copy = tmp_path / "environment.local.yaml"
+    local_copy.write_text(
+        "profiles:\n"
+        "  test:\n"
+        "    step_defaults:\n"
+        "      build_verify.auth_ecs:\n"
+        "        test_build: 999999\n"
+        "  prod:\n"
+        "    step_defaults:\n"
+        "      build_verify.auth_ecs:\n"
+        "        test_build: 999999\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(E, "load_step_defaults", E._real_load_step_defaults)
+    monkeypatch.setenv("RELEASE_AGENT_ENVIRONMENT_FILE", str(env_copy))
+    monkeypatch.setenv("RELEASE_AGENT_LOCAL_ENVIRONMENT_FILE", str(local_copy))
+
+    # Test profile loads local step_defaults and surfaces warning in status_view / status_brief
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "test")
+    assert E.load_step_defaults() == {"build_verify.auth_ecs": {"test_build": 999999}}
+    st = ReleaseState(
+        release_id="2026-12",
+        ccd="2026-12-09",
+        ccd_source="confirmed",
+        owner_email="pedroro@microsoft.com",
+    )
+    orch = fresh_orchestrator(C.DEFAULT_CONFIG, st)
+    for item in orch.gate.config["items"]:
+        st.readiness_items[item["id"]] = {
+            "status": "pass" if item["verify"] == "auto" else "attested",
+            "at": "2026-12-02T00:00:00Z",
+        }
+    from orchestrator.m365_capabilities import binding
+    st.readiness_items["m365_access"]["capability_binding"] = binding(st)
+    rep = orch.status_report()
+    assert rep["active_profile"] == "test"
+    assert rep["step_defaults_keys"] == ["build_verify.auth_ecs"]
+    assert "step_defaults active" in render.status_view(rep)
+    assert "Profile: test (step_defaults: build_verify.auth_ecs)" in render.status_brief(rep)
+
+    # Prod profile strictly ignores step_defaults even when present in environment.local.yaml
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "prod")
+    assert E.load_step_defaults() == {}
+    assert E.environment_summary()["step_defaults_keys"] == []
+

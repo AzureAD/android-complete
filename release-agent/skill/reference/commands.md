@@ -117,8 +117,8 @@ manual result, verified stopped/unapplied push, or owner-attested completion of 
 remaining work. Use only options that the particular command supports. They do
 not approve another gate or certify uncertain provider effects as applied.
 
-`skip` records an explicit waiver with a reason, not a verified pass. `reopen`
-invalidates declared business consumers and retains gate history; it is not routine
+`skip` records an explicit waiver with a reason, not a verified pass. `rerun`
+invalidates declared business consumers, evicts stale cached build/RC evidence, and retains gate/attempt history; it is not routine
 partial-write recovery. Never force-clear an active effect or approval.
 
 ## Notifications (Direct Python Delivery)
