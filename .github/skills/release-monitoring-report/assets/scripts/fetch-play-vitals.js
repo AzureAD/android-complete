@@ -286,9 +286,29 @@ async function cmdTracks(args, pkg, token) {
   writeOut({ results: { items } }, args.out);
 }
 
+async function resolveDailyFreshnessEnd(pkg, token) {
+  try {
+    const resp = await fetch(`${REPORTING_BASE}/apps/${encodeURIComponent(pkg)}/anrRateMetricSet`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (resp.ok) {
+      const info = await resp.json();
+      const daily = ((info.freshnessInfo || {}).freshnesses || []).find(
+        (f) => f && f.aggregationPeriod === 'DAILY' && f.latestEndTime
+      );
+      if (daily && daily.latestEndTime.year && daily.latestEndTime.month && daily.latestEndTime.day) {
+        return new Date(Date.UTC(daily.latestEndTime.year, daily.latestEndTime.month - 1, daily.latestEndTime.day));
+      }
+    }
+  } catch (_) {
+    // Fall back to America/Los_Angeles calendar date (minus 8h from UTC).
+  }
+  return new Date(Date.now() - 8 * 3600 * 1000);
+}
+
 async function cmdVitals(args, pkg, token) {
   const days = parseInt(args.days || '14', 10);
-  const end = new Date();
+  const end = await resolveDailyFreshnessEnd(pkg, token);
   const start = new Date(end.getTime() - Math.max(1, days) * 86400 * 1000);
   const timeline = {
     aggregationPeriod: 'DAILY',

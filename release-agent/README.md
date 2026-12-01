@@ -165,7 +165,7 @@ an explicit reason/note. If the previous runner or notification remains owned or
 uncertain, obtain the owner's stopped-runner confirmation and add
 `--prior-writer-stopped`. This archives uncertainty; it does **not** certify that
 the old write succeeded or failed. Late results cannot complete the new attempt.
-`reopen --force-owner` and `step-action --owner-force-rerun` use this same audited
+`rerun --prior-writer-stopped` and `step-action --owner-force-rerun` use this same audited
 path, not an unchecked ownership reset.
 
 Manual completion is `owner_attested`; a skip is `waived`. Neither is a provider
@@ -196,22 +196,6 @@ own operation; they do not automatically execute sibling tasks.
 Automatic receipts and owner-selected results are separate paths. A selected
 artifact need not have the original automatic filename/bytes; its provenance and
 applicability remain explicit.
-
-### Existing RC report
-
-```powershell
-python -m orchestrator.cli publish-rc-report --release 2026-12 --adopt-file <report-observations.json> --confirmed-by owner@example.test --adoption-reason "Use the report I reviewed for this release and RC"
-```
-
-The agent prepares `release`, `rc`, actual `sha256`/`size`, `item_url`, and exact
-fresh resolve/download observations. The command verifies the selected provider
-bytes and configured destination. Applicability to the captured release/RC is
-owner-attested, not falsely certified against the original uploader's payload.
-
-The report's link notification and RC quality gate remain separate. Adoption
-uploads nothing and approves no gate. An owned prior uploader additionally requires
-`--prior-writer-stopped`; its execution and uncertainty remain in `prior_results`.
-The original handoff is never reused as authorization for another upload.
 
 ### Existing Bug Bash invitation
 

@@ -13,7 +13,7 @@ Each `bake_*` step is an automated read-only (`agent`, `LONG_RUNNING_IN_FLIGHT =
        without waiting for the 2-business-day timer.
      - Google Play Console API (`tools/play_console.py`): checks track review status
        (`NOT_APPROVED` -> immediate HOLD) and user-perceived ANR rate (`>= 0.47%` -> immediate
-       HOLD); degrades cleanly with a status note until OSGS #65536890 is granted.
+       HOLD) via Azure Key Vault remote RS256 signing (`mobilebuildvault`).
      - Ring Eligible-Pool Adoption % (Kusto MV via `tools/rollout_signals.py`): for Prod 5%
        (>= 20%), Prod 25% (>= 15%), and Prod 50% (>= 15%), holds in `InProgress` after 2
        business days if adoption is still below threshold (`wait_in_flight`; owner can
@@ -144,7 +144,7 @@ def _format_pulse_summary(
         anr_txt = f", ANR {anr}%" if anr is not None else ""
         parts.append(f"Play: {st}{anr_txt}")
     elif p_status in ("not_configured", "permission_pending"):
-        parts.append("Play API pending OSGS #65536890")
+        parts.append("Play API unavailable (check Key Vault access)")
     return " · ".join(parts)
 
 

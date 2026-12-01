@@ -16,8 +16,8 @@ Queries:
   2. Play Developer Reporting v1beta1 (`anrRateMetricSet:query`, `crashRateMetricSet:query`):
      normalized user-perceived ANR rate and crash rate.
 
-Degrades gracefully when credentials are not yet provisioned or Play Console admin
-permissions (OSGS #65536890) are still pending.
+Degrades gracefully when credentials are missing or Key Vault / Play Console
+permissions are unavailable for the current caller.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -33,6 +34,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tools.coordinates import coords
 
@@ -427,6 +429,36 @@ def fetch_track_release_status(
     )
 
 
+_FRESHNESS_DATE_RE = re.compile(r"freshness\s+(\d{4})-(\d{2})-(\d{2})\b")
+
+
+def _play_reporting_today() -> date:
+    """Google Play Developer Reporting evaluates `DAILY` freshness in `America/Los_Angeles`.
+
+    Using UTC directly causes `HTTP 400 INVALID_ARGUMENT` after midnight UTC (4 PM PT)
+    because `timeline_spec.end_date` exceeds Google's Pacific freshness boundary.
+    """
+    try:
+        tz = ZoneInfo("America/Los_Angeles")
+    except ZoneInfoNotFoundError:
+        tz = timezone(timedelta(hours=-8))
+    return datetime.now(tz).date()
+
+
+def _parse_freshness_cap(err_body: Any) -> date | None:
+    if not isinstance(err_body, dict):
+        return None
+    err = err_body.get("error")
+    msg = str((err.get("message") if isinstance(err, dict) else None) or "")
+    m = _FRESHNESS_DATE_RE.search(msg)
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
 def fetch_vitals_rates(
     package_name: str,
     access_token: str,
@@ -439,19 +471,24 @@ def fetch_vitals_rates(
 ) -> tuple[int, dict[str, Any] | None, str]:
     """Query `playdeveloperreporting/v1beta1` for user-perceived ANR & crash rates."""
     pkg = urllib.parse.quote(package_name, safe="")
-    end_d = today_utc or datetime.now(timezone.utc).date()
-    start_d = end_d - timedelta(days=max(1, int(days)))
-    timeline = {
-        "aggregationPeriod": "DAILY",
-        "startTime": {"year": start_d.year, "month": start_d.month, "day": start_d.day},
-        "endTime": {"year": end_d.year, "month": end_d.month, "day": end_d.day},
-    }
+    end_d = today_utc or _play_reporting_today()
+    span_days = max(1, int(days))
     flt = ""
     if version_codes:
         flt = " OR ".join(f"versionCode = {int(vc)}" for vc in version_codes[:8])
 
-    def _query_metric(metric_set: str, metrics: list[str]) -> tuple[int, dict[str, Any] | None, str]:
-        payload: dict[str, Any] = {"timelineSpec": timeline, "metrics": metrics}
+    def _timeline_for(target_end: date) -> dict[str, Any]:
+        start_d = target_end - timedelta(days=span_days)
+        return {
+            "aggregationPeriod": "DAILY",
+            "startTime": {"year": start_d.year, "month": start_d.month, "day": start_d.day},
+            "endTime": {"year": target_end.year, "month": target_end.month, "day": target_end.day},
+        }
+
+    def _query_metric(
+        metric_set: str, metrics: list[str], target_end: date
+    ) -> tuple[int, dict[str, Any] | None, str]:
+        payload: dict[str, Any] = {"timelineSpec": _timeline_for(target_end), "metrics": metrics}
         if flt:
             payload["filter"] = flt
         url = f"{REPORTING_BASE}/apps/{pkg}/{metric_set}:query"
@@ -467,13 +504,23 @@ def fetch_vitals_rates(
         )
 
     anr_code, anr_body, anr_detail = _query_metric(
-        "anrRateMetricSet", ["anrRate", "userPerceivedAnrRate", "distinctUsers"]
+        "anrRateMetricSet", ["anrRate", "userPerceivedAnrRate", "distinctUsers"], end_d
     )
+    if anr_code == 400 and today_utc is None:
+        # Early in the Pacific day before Google's daily rollup advances, `latestEndTime`
+        # can still lag behind `_play_reporting_today()` by ~1 day; clamp to Google's
+        # reported freshness date (or `end_d - 1 day`) and retry once.
+        capped = _parse_freshness_cap(anr_body) or (end_d - timedelta(days=1))
+        if capped < end_d:
+            end_d = capped
+            anr_code, anr_body, anr_detail = _query_metric(
+                "anrRateMetricSet", ["anrRate", "userPerceivedAnrRate", "distinctUsers"], end_d
+            )
     if anr_code != 200 or not isinstance(anr_body, dict):
         return (anr_code, None, anr_detail)
 
     crash_code, crash_body, _ = _query_metric(
-        "crashRateMetricSet", ["crashRate", "userPerceivedCrashRate"]
+        "crashRateMetricSet", ["crashRate", "userPerceivedCrashRate"], end_d
     )
 
     def _latest_metrics(resp: dict[str, Any] | None) -> dict[str, Any]:

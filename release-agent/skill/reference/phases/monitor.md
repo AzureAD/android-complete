@@ -19,11 +19,11 @@ Each `bake_*` step (`LONG_RUNNING_IN_FLIGHT = True`, `RECHECK_WHEN_BLOCKED = Tru
 2. Evaluates non-redundant rollout health signals (without duplicating `release-monitoring-report`):
    - **Active Release IcMs (team 78848):** any active Sev 0-2 or version-attributed IcM immediately
      transitions `bake_*` to `Blocked` (`HOLD`) with emergency halt guidance.
-   - **Google Play Console API (`tools/play_console.py`):** signs a short-lived Google OAuth JWT
-     remotely inside Azure Key Vault via `az login` using the non-secret `monitoring.play_console_kv`
+   - **Google Play Console API (`tools/play_console.py` — live via [OSGS #65536890](https://dev.azure.com/microsoft/OSGS/_workitems/edit/65536890)):** signs a short-lived Google OAuth JWT
+     remotely inside Azure Key Vault (`mobilebuildvault`) via `az login` using the non-secret `monitoring.play_console_kv`
      coordinates in `config/coordinates.yaml` (with optional env/local overrides), checking track
      review state (`NOT_APPROVED` -> immediate `HOLD`) and user-perceived ANR rate (`>= 0.47%` ->
-     immediate `HOLD`). Degrades cleanly while [OSGS #65536890](https://dev.azure.com/microsoft/OSGS/_workitems/edit/65536890) is pending.
+     immediate `HOLD`, clamped to Google's `America/Los_Angeles` daily Vitals freshness boundary).
    - **Eligible-Pool Adoption % (Kusto MV):** for `bake_prod_5` (`>= 20%`), `bake_prod_25` (`>= 15%`),
      and `bake_prod_50` (`>= 15%`), keeps the step `in_flight` after 2 business days until adoption
      reaches the threshold (owner can override via `complete-manually`).

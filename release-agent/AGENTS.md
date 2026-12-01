@@ -4,10 +4,27 @@
 
 ---
 
-## 1. Retired Concepts (Do NOT Reintroduce)
+## 1. Current Project Status & Live Integrations
+
+- **Production-Ready v2 Engine (`8 phases`, `63 steps`, `100%` `config/knowledge.yaml` SOP coverage):**
+  - Phases `0`–`6` (`preflight`, `ccd`, `build_verify`, `bug_bash`, `finalize`, `rollout_start`, `monitor`) have full provider-backed automation, owner-approved checked writes, and `rerun` / `skip` / `complete-manually` controls. Phase `7` (`partner`) has curated EngHub runbook coverage (`config/knowledge.yaml` + `skill/reference/phases/partner.md`) and a documented Tier 1 / Tier 2 automation roadmap (Section 4).
+  - **Uniform `--json` CLI surface** across all commands, packaged in `release-agent/pyproject.toml` and gated in CI via `.github/workflows/release-agent-ci.yml` (`python -m pytest --validation-suite=full -q`).
+- **Google Play Console Read-Only API is LIVE (`OSGS #65536890` Completed):**
+  - `tools/play_console.py` signs short-lived Google OAuth2 JWTs remotely inside Azure Key Vault (`mobilebuildvault` / `GooglePlay-ReleaseMonitor-ReadOnly-SA`, non-secret coordinates in `config/coordinates.yaml` → `monitoring.play_console_kv`) via `az login` with **zero private keys on disk**.
+  - Verified live `200 OK` against both `androidpublisher/v3` (`tracks/{alpha,beta,production}/releases`) and `playdeveloperreporting/v1beta1` (`anrRateMetricSet` & `crashRateMetricSet`).
+  - **Freshness boundary invariant:** Google Play Developer Reporting evaluates `DAILY` `timelineSpec.endTime` in `America/Los_Angeles` (`freshnessInfo.latestEndTime`); `fetch_vitals_rates` defaults to Pacific date and auto-clamps to Google's reported freshness date on `HTTP 400` lag.
+- **Host-Agnostic Entry Gate (`config/readiness.yaml` — `8 [auto]` + `4 [attest]` = `12` mandatory items):**
+  - **6 Python `[auto]` verifiers (`verify`):** `build_access` (`az`), `mcp_servers` (`agency.exe --version`, zero `~/.scout` file dependency), `m365_access` (`agency mcp workiq`), `adx_access` (`agency mcp kusto`), `oncall_now` (`agency mcp icm` team `78848`), and `play_console_api` (Key Vault RS256 sign + live Play Publisher & Vitals check).
+  - **2 host-assisted `[auto]` checks:** `ccd_confirmed` (`check-ccd` vs pipeline `3155`) and `teams_notify` (`m_relay_status`, `opt_out: true` email fallback while Teams Scout Bot notifications remain active).
+  - **4 human `[attest]` items:** `play_console_access` (browser dashboard sign-in for Policy status, What's New, and manual halts), `oncall_window` (`CCD-7` → `CCD+14`), `saw_ame`, and `yubikey`.
+
+---
+
+## 2. Retired Concepts (Do NOT Reintroduce)
 
 The following legacy mechanisms were **permanently removed** in clean-slate refactors:
 - **No `mocks.local.yaml` or `sim.py`:** Replaced completely by profile-based target routing in `config/environment.yaml` (`test` vs `prod` profiles).
+- **No SharePoint RC report uploads (`publish-rc-report` / `sharepoint.rc_reports`):** Purged completely; RC reports are delivered via Scout bot + email (`build_verify.rc_report_notify` → `rc_report_gate`).
 - **No workflow revision lock (`revision.py` / `workflow-adopt`):** Editing step modules or `phases.yaml` no longer freezes active runs behind hash-adoption ceremonies.
 - **No `execution_mode` split (`interactive` vs `unattended` / `set-mode`):** Unified into a single state-driven hybrid model serialized via `<runs-root>/<release>/.state.lock` and pre-IO claims (`delivery.claim` / `write_review.authorize`).
 - **No `morning-step-drain`, `push-reminders`, or dedicated CCD crons:** Consolidated into a single release-wide automation (`release-drainer`, running `07:00-19:00/2h` via `drain --deliver`).
@@ -18,7 +35,7 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 
 ---
 
-## 2. Core Engine & Configuration Contracts
+## 3. Core Engine & Configuration Contracts
 
 ### Single-Source Step Modules (`steps/<phase>/<step>.py`)
 - `config/phases.yaml` defines **only** workflow topology (`id`, `depends_on`, phase `available` anchors, and inline `name`/`kind` for pure YAML `human_action`/`approval_gate` steps).
@@ -47,7 +64,7 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 
 ---
 
-## 3. Current Phase & Step Topology (`config/phases.yaml`)
+## 4. Current Phase & Step Topology (`config/phases.yaml`)
 
 | Phase | Anchor | Steps & Key Dependencies |
 |---|---|---|
@@ -57,16 +74,31 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 | **3. `bug_bash`** | after P2 | `clone_plans_broker`, `clone_plans_auth` → `ui_test_status` → `distribute_tests` → `send_invite` → `activate_chat` → `bugbash_updates` & `notify_native_auth` → `native_auth_signoff` → `bugbash_complete` (`ui_failures` removed). |
 | **4. `finalize`** | after P3 | `remove_rc_tags_gate` → `orchestrator_finalization` → `integ_prs` → `integ_prs_merged` → `publish_notes_gate` (`verify_release_notes`), `verify_pub`, `oneauth_common_pr` → `release_announcement` → `final_status_email`. |
 | **5. `rollout_start`** | after P4 | `identify_auth_build` (def `475778`, depends on `finalize.integ_prs_merged`) → `tag_authenticator`, `wiki_payload`, `signoff_start` (def `397224`) → `upload_alpha` → `verify_alpha_uploaded` → `upload_whats_new` → `beta_play_store` (owner-approved; Friday requires `--manager-approved-by`). |
-| **6. `monitor`** | after P5 | Alternating 2-business-day automated ring bakes and owner-approved Play Store promotions (`397224`): `bake_beta` → `prod_5_play_store` → `bake_prod_5` (`>=20%` adoption) → `prod_25_play_store` → `bake_prod_25` (`>=15%`) → `prod_50_play_store` → `bake_prod_50` (`>=15%`) → `prod_100_play_store` → `bake_prod_100`.<br>• **Bake signals (`steps/monitor/_ring_bake.py`):** (1) ADO stage finish time + 2-business-day clock, (2) IcM team `78848` Sev 0–2 / version-attributed incident check, (3) Google Play Console API (`tools/play_console.py` with Azure Key Vault remote JWT signing) for review status + ANR `< 0.47%`, (4) Kusto MV adoption % (`tools/rollout_signals.py`).<br>• **Friday rule (`_ring_promote.py`):** Promotions below 25% (`prod_5`, `prod_25`) require `--manager-approved-by` on Fridays; `prod_50` and `prod_100` are allowed on Fridays. |
-| **7. `partner`** | after P6 | `china`, `samsung`, `ngms`, `teams_dev` → `approvals` → `review_times` (human actions; final phase of the release). |
+| **6. `monitor`** | after P5 | Alternating 2-business-day automated ring bakes and owner-approved Play Store promotions (`397224`): `bake_beta` → `prod_5_play_store` → `bake_prod_5` (`>=20%` adoption) → `prod_25_play_store` → `bake_prod_25` (`>=15%`) → `prod_50_play_store` → `bake_prod_50` (`>=15%`) → `prod_100_play_store` → `bake_prod_100`.<br>• **Bake signals (`steps/monitor/_ring_bake.py`):** (1) ADO stage finish time + 2-business-day clock, (2) IcM team `78848` Sev 0–2 / version-attributed incident check, (3) Live Google Play Console API (`tools/play_console.py` via `mobilebuildvault` remote RS256 signing) for review status + ANR `< 0.47%`, (4) Kusto MV adoption % (`tools/rollout_signals.py`).<br>• **Friday rule (`_ring_promote.py`):** Promotions below 25% (`prod_5`, `prod_25`) require `--manager-approved-by` on Fridays; `prod_50` and `prod_100` are allowed on Fridays. |
+| **7. `partner`** | after P6 | `china`, `samsung`, `ngms`, `teams_dev` → `approvals` → `review_times` (human actions today; final phase of the release). |
 
 ---
 
-## 4. Quick Verification Commands
+## 5. Phase 7 (`partner`) Next-Wave Automation Roadmap
+
+All 6 Phase 7 SOPs have been audited against `authenticator/.pipelines/AndroidRelease.yml` (`397224`) for future automation:
+- **Tier 1 (No new external infra needed):**
+  - `partner.ngms`: Auto-verify `Publish_To_nGMS` stage on `397224` + SemVer-normalized `com.azure.authenticator` package in `msazure/One` `AOSPManagement` feed via `az` REST.
+  - `partner.teams_dev`: Auto-compose & post `[AOSP] Authenticator App Release` + `N+1` build link to Teams Devices channel (`19:1c4033319ad246399756e4ea90a726ca@thread.tacv2`) via `agency.exe mcp teams`.
+  - `partner.approvals` *(email)*: Auto-render the final Release Progression HTML email (`To: MAuthenticatorRel@microsoft.com`, `Cc: windevxeng@microsoft.com`) from `release-state.json` timestamps + `agency.exe mcp mail`.
+  - `partner.review_times`: Auto-measure Alpha Play review duration (`play_approved_at - Upload_To_Alpha_GPS finish_time`) via `tools/play_console.py` and open a PR updating `table-of-google-play-console-review-times.md` in `IdentityWiki`.
+- **Tier 2 (Requires small pipeline/cloud additions in `AndroidRelease.yml`):**
+  - `partner.samsung`: Add `Publish_To_Samsung` stage using Samsung Galaxy Store Developer API (`devapi.samsungapps.com`) with Key Vault RS256 service-account JWT (eliminates shared `SAMGRAuthenticator@microsoft.com` 2FA login) + `release-agent` `FOR_SALE` poller.
+  - `partner.china`: Add `Stage_China_Drop` stage uploading `MicrosoftAuthenticatorAndroid` zip to Azure Blob Storage (90-day lifecycle rule) and minting a 14-day read-only User-Delegation SAS URL for CodeNGo (`jason@codengo.com`, `ray@codengo.com`, `jt@codengo.com`), retiring the manual `authapp@outlook.com` consumer OneDrive flow.
+
+---
+
+## 6. Quick Verification Commands
 
 ```powershell
 Set-Location C:\repos\android-complete\release-agent
 python -m orchestrator.cli environment
 python -m pytest tests/test_contract.py tests/test_workflow_projection.py tests/test_monitor.py -q --tb=short
 python -m pytest tests --validation-suite=core -q
+python -m pytest tests --validation-suite=full -q
 ```

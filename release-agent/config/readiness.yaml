@@ -100,9 +100,18 @@ items:
     team_id: 78848
     team_name: "Auth Client Android Shield"
 
+  - id: play_console_api
+    label: "Play Console API"
+    text: "Read-only Google Play Console APIs (Publisher + Vitals) are accessible via Azure Key Vault signing"
+    detail: "Python signs a short-lived Google OAuth JWT inside Azure Key Vault (`mobilebuildvault`) via `az login` and verifies live read access to `com.azure.authenticator` tracks and Android Vitals."
+    verify: auto
+    verifier: play_console_api
+    depends_on: []
+    required_tools: [az]
+
   - id: play_console_access
     label: "Play Console access"
-    text: "You can open the Play Console app dashboard (sign in and confirm it loads)"
+    text: "You can open the Play Console app dashboard (needed for Policy status, What's New, and emergency halts)"
     detail: "Open the [Play Console dashboard](https://play.google.com/console/u/0/developers/6720847872553662727/app/4972501392087484764/app-dashboard) and confirm it loads."
     verify: attest
     depends_on: []

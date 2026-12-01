@@ -492,6 +492,87 @@ def test_play_console_coordinates_yaml_fallback_works_without_local_files(tmp_pa
     assert any("mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA/" in u for u in seen_urls)
 
 
+def test_play_console_vitals_clamps_end_date_on_freshness_400(monkeypatch):
+    """When Google Play Developer Reporting rejects `endTime` with HTTP 400 freshness lag,
+    `fetch_vitals_rates` clamps to the reported freshness date and retries cleanly."""
+    from datetime import date
+
+    monkeypatch.setattr(PC, "_play_reporting_today", lambda: date(2026, 12, 1))
+    seen_end_times = []
+
+    def fake_http(url, **kwargs):
+        body = json.loads(kwargs["body"].decode("utf-8"))
+        end_t = body["timelineSpec"]["endTime"]
+        seen_end_times.append((url.rsplit("/", 1)[-1], end_t))
+        if end_t == {"year": 2026, "month": 12, "day": 1}:
+            return (
+                400,
+                {
+                    "error": {
+                        "code": 400,
+                        "message": "'timeline_spec.end_date' field should be at most the current freshness 2026-11-30 00:00",
+                        "status": "INVALID_ARGUMENT",
+                    }
+                },
+                "HTTP 400",
+            )
+        if "anrRateMetricSet:query" in url:
+            return (
+                200,
+                {"rows": [{"metrics": [{"metric": "userPerceivedAnrRate", "decimalValue": {"value": "0.0004"}}]}]},
+                "",
+            )
+        return (
+            200,
+            {"rows": [{"metrics": [{"metric": "userPerceivedCrashRate", "decimalValue": {"value": "0.0002"}}]}]},
+            "",
+        )
+
+    code, data, detail = PC.fetch_vitals_rates("com.azure.authenticator", "tok-123", http_fn=fake_http)
+    assert code == 200 and detail == ""
+    assert data["user_perceived_anr_rate_pct"] == 0.04
+    assert data["user_perceived_crash_rate_pct"] == 0.02
+    assert seen_end_times == [
+        ("anrRateMetricSet:query", {"year": 2026, "month": 12, "day": 1}),
+        ("anrRateMetricSet:query", {"year": 2026, "month": 11, "day": 30}),
+        ("crashRateMetricSet:query", {"year": 2026, "month": 11, "day": 30}),
+    ]
+
+
+def test_verify_play_console_api_readiness_verifier(monkeypatch):
+    """Entry Gate `play_console_api` verifier validates both Publisher and Vitals health."""
+    from phases.readiness_verifiers import verify_play_console_api
+
+    monkeypatch.setattr(
+        PC,
+        "collect_play_signals",
+        lambda track, **_kw: {
+            "status": "ok",
+            "track": track,
+            "release_name": "6.2611.7583",
+            "lifecycle_state": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+            "user_perceived_anr_rate_pct": 0.04,
+            "vitals_status": "ok",
+        },
+    )
+    ok_res = verify_play_console_api({})
+    assert ok_res.ok and "6.2611.7583" in ok_res.message and "0.04%" in ok_res.message
+
+    monkeypatch.setattr(
+        PC,
+        "collect_play_signals",
+        lambda track, **_kw: {
+            "status": "ok",
+            "track": track,
+            "release_name": "6.2611.7583",
+            "lifecycle_state": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+            "vitals_status": "HTTP 400",
+        },
+    )
+    vitals_fail = verify_play_console_api({})
+    assert not vitals_fail.ok and "Android Vitals Reporting API failed" in vitals_fail.message
+
+
 def test_rollout_signals_adoption_and_icm_filtering():
     adoption = RS.query_adoption_ratio(
         "6.2609.6000", 5.0,

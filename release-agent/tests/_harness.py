@@ -83,6 +83,7 @@ _rv.REGISTRY = {
     "m365_capabilities": _m365_verifier_result("pass"),
     "kusto_access": _bd_result("pass"),
     "oncall": _bd_result("pass"),
+    "play_console_api": _bd_result("pass"),
 }
 
 

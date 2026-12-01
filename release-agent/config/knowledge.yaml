@@ -203,14 +203,41 @@ readiness.oncall_now:
   - q: Why can't the primary on-call run the release?
     a: Primary on-call is expected to be responsive to incidents; combining it with release duty risks
       both. It's a required (non-opt-out) check.
-readiness.play_console_access:
-  summary: You can open the Google Play Console app dashboard.
-  what: 'You ATTEST (Scout can''t verify — Google auth wall) that you can sign into the Play Console and
-    load the Authenticator app dashboard. Needed later for the Play vitals / policy-status review (Phase
-    0 `vitals`) and rollout management.
+readiness.play_console_api:
+  summary: Read-only Google Play Console APIs (Publisher v3 + Android Vitals) are accessible via Azure Key Vault remote signing.
+  what: 'Python signs a short-lived Google OAuth2 JWT remotely inside Azure Key Vault (`mobilebuildvault` /
+    `GooglePlay-ReleaseMonitor-ReadOnly-SA`) using your `az login` identity—with zero private key on disk—and
+    verifies live `200 OK` access to both `androidpublisher/v3` (release review/lifecycle state) and
+    `playdeveloperreporting/v1beta1` (user-perceived ANR & crash rates) for `com.azure.authenticator`.
+    Used automatically in Phase 6 (`monitor.bake_*`) ring-bake scorecards.
 
     '
-  who: You confirm it — Scout cannot prove Google sign-in.
+  who: Automated — verified directly in Python (`tools/play_console.py`).
+  where:
+  - 'Key Vault key: https://mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA (configured in `config/coordinates.yaml` -> `monitoring.play_console_kv`)'
+  - 'Google Play Console app: `com.azure.authenticator`'
+  how: 'Runs automatically during `verify`. If it fails with `AUTH` or `Key Vault remote RS256 sign failed`,
+    ensure `az login` is signed into the corporate tenant with Key Vault Crypto User / `keys/sign` permission
+    on `mobilebuildvault`.
+
+    '
+  links:
+  - name: OSGS #65536890 (Play Console Read-Only SA)
+    url: https://dev.azure.com/microsoft/OSGS/_workitems/edit/65536890
+  faqs:
+  - q: Do I need a local JSON key file on disk?
+    a: No. Non-secret Key Vault coordinates live in `config/coordinates.yaml` (`monitoring.play_console_kv`), and signing happens server-side inside `mobilebuildvault`.
+  - q: Why is there still a separate 'Play Console access' attestation?
+    a: The API is read-only and Google exposes no API for Policy status (`preflight.vitals`). Browser access is still needed for Policy checks, What's New text (`upload_whats_new`), and emergency manual halts.
+readiness.play_console_access:
+  summary: You can open the Google Play Console app dashboard in a browser.
+  what: 'You ATTEST that you can sign into the Google Play Console web UI and load the Authenticator app
+    dashboard. While Phase 6 ring-bake telemetry uses the automated read-only Play Console API (`play_console_api`),
+    browser access is still required for Policy status review (Phase 0 `vitals`, which has no Google API),
+    What''s New notes (`rollout_start.upload_whats_new`), and emergency manual rollout halts.
+
+    '
+  who: You confirm browser UI sign-in (programmatic API access is verified separately by `play_console_api`).
   where:
   - 'Play Console app dashboard: https://play.google.com/console/u/0/developers/6720847872553662727/app/4972501392087484764/app-dashboard'
   how: 'Open the dashboard and confirm it loads (you''re signed into the right Google account with access

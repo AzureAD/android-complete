@@ -72,7 +72,9 @@ def test_test5_python_only_state_cannot_hide_scout_queue(
         if command != "verify":
             assert "| | Type | Item | Status |" in out
     saved = C.load_state(str(tmp_path), RID)
-    assert set(saved.readiness_items) == {"build_access", "mcp_servers", "m365_access", "adx_access", "oncall_now"}
+    assert set(saved.readiness_items) == {
+        "build_access", "mcp_servers", "m365_access", "adx_access", "oncall_now", "play_console_api"
+    }
     assert not saved.steps and not saved.notification_deliveries
     assert call(capsys, tmp_path, "checklist", "--release", RID,
                 "--attest-prompt", "--handoff", "--json")[0] == 2
@@ -140,7 +142,7 @@ def test_persisted_host_dispatch_exhausts_every_probe_before_handoff(
     saved = C.load_state(str(tmp_path), RID)
     assert not saved.steps and not saved.gate_decisions and not saved.notification_deliveries
     assert not C.load_orch(str(tmp_path), RID, CONFIG)[1].gate.signed
-    assert len([line for line in payload["display_markdown"].splitlines() if line.startswith("|")]) == 13
+    assert len([line for line in payload["display_markdown"].splitlines() if line.startswith("|")]) == 14
     if outcome == "pass":
         assert set(payload["confirm_items"]) == {
             "play_console_access", "oncall_window", "saw_ame", "yubikey"}

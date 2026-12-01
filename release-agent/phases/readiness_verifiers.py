@@ -169,12 +169,49 @@ def verify_oncall(item: dict, state=None) -> VerifyResult:
     )
 
 
+def verify_play_console_api(item: dict, state=None) -> VerifyResult:
+    """Verify Azure Key Vault remote JWT signing + Google Play Publisher & Vitals APIs."""
+    from tools import play_console as PC
+
+    res = PC.collect_play_signals("production")
+    status = res.get("status")
+    vitals_status = res.get("vitals_status")
+    if status != "ok":
+        detail = str(res.get("detail") or status or "unknown error")
+        return VerifyResult(
+            "fail",
+            f"Google Play Console API check failed ({status}): {detail}",
+            details=[{"name": "Play Console API (production)", "ok": False, "detail": detail}],
+        )
+    if vitals_status != "ok":
+        return VerifyResult(
+            "fail",
+            f"Google Play Publisher API ok, but Android Vitals Reporting API failed: {vitals_status}",
+            details=[
+                {"name": "Android Publisher v3", "ok": True, "detail": str(res.get("release_name") or "ok")},
+                {"name": "Play Developer Reporting v1beta1", "ok": False, "detail": str(vitals_status)},
+            ],
+        )
+    rel = res.get("release_name") or "production"
+    anr = res.get("user_perceived_anr_rate_pct")
+    anr_str = f", user-perceived ANR {anr}%" if anr is not None else ""
+    return VerifyResult(
+        "pass",
+        f"verified via Key Vault remote signing: prod={rel}{anr_str}",
+        details=[
+            {"name": "Android Publisher v3", "ok": True, "detail": f"production={rel} ({res.get('lifecycle_state')})"},
+            {"name": "Play Developer Reporting v1beta1", "ok": True, "detail": f"vitals=ok{anr_str}"},
+        ],
+    )
+
+
 REGISTRY = {
     "build_defs": verify_build_defs,
     "mcp_servers": verify_mcp_servers,
     "m365_capabilities": verify_m365_capabilities,
     "kusto_access": verify_kusto_access,
     "oncall": verify_oncall,
+    "play_console_api": verify_play_console_api,
 }
 
 
