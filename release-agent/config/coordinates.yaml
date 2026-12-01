@@ -53,6 +53,11 @@ monitoring:
     prod_5: 20.0
     prod_25: 15.0
     prod_50: 15.0
+  # Non-secret Azure Key Vault remote-signing coordinates for read-only Google Play APIs
+  # (private key never leaves Key Vault; signing requires `az login` + Key Vault Crypto User RBAC).
+  play_console_kv:
+    client_email: "authenticator-releasemonitor@api-project-233986630110.iam.gserviceaccount.com"
+    key_vault_kid: "https://mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA/84eab61f9e2a4050967a319b47211b29"
 
 # Pipeline definition ids, each tagged with the org it lives in.
 pipelines:

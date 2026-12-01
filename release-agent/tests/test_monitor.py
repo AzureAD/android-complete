@@ -459,6 +459,39 @@ def test_play_console_key_vault_remote_signing(tmp_path):
     assert any("example-vault.vault.azure.net/keys/play-monitor/ver1/sign?api-version=7.4" in u for u in seen_urls)
 
 
+def test_play_console_coordinates_yaml_fallback_works_without_local_files(tmp_path, monkeypatch):
+    """Any engineer cloning the repo resolves non-secret Key Vault coordinates from
+    `config/coordinates.yaml` (`monitoring.play_console_kv`) with zero local files or env vars."""
+    from tools.coordinates import _Coords
+
+    monkeypatch.delenv("GOOGLE_PLAY_SA_EMAIL", raising=False)
+    monkeypatch.delenv("GOOGLE_PLAY_KV_KEY_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_PLAY_CONFIG_FILE", raising=False)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(PC, "coords", _Coords())
+
+    status, cfg, source = PC.load_kv_config()
+    assert status == "ok" and source == "coordinates.yaml"
+    assert cfg["mode"] == "key_vault"
+    assert "mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA/" in cfg["key_vault_kid"]
+    assert cfg["client_email"].endswith(".iam.gserviceaccount.com")
+
+    seen_urls = []
+
+    def fake_kv_http(url, **kwargs):
+        seen_urls.append(url)
+        if "/sign?api-version=7.4" in url:
+            return (200, {"value": "kv-coord-sig"}, "")
+        if "oauth2.googleapis.com" in url:
+            return (200, {"access_token": "tok-coord-123"}, "")
+        return (403, {"error": {"message": "PERMISSION_DENIED"}}, "HTTP 403")
+
+    res = PC.collect_play_signals("production", http_fn=fake_kv_http, kv_token_fn=lambda: "az-tok")
+    assert res["status"] == "permission_pending"
+    assert any("mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA/" in u for u in seen_urls)
+
+
 def test_rollout_signals_adoption_and_icm_filtering():
     adoption = RS.query_adoption_ratio(
         "6.2609.6000", 5.0,

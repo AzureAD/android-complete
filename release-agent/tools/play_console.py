@@ -70,53 +70,84 @@ def resolve_kv_config_path(explicit: str | None = None) -> str:
 
 
 def load_kv_config(config_path: str | None = None) -> tuple[str, dict[str, Any] | None, str]:
-    """Load non-secret Key Vault remote-signing coordinates from env or local config JSON.
+    """Load non-secret Key Vault remote-signing coordinates.
+
+    Precedence when `config_path` is omitted:
+      1. Env vars (`GOOGLE_PLAY_SA_EMAIL` + `GOOGLE_PLAY_KV_KEY_ID`, or `GOOGLE_PLAY_CONFIG_FILE`)
+      2. Optional per-user file `~/.android-release-reports/play-console-config.json`
+      3. Shared non-secret repo coordinates (`monitoring.play_console_kv` in `config/coordinates.yaml`)
 
     Returns `(status, cfg_or_none, detail)` where status is `'ok' | 'missing' | 'invalid'`.
     """
-    env_email = (os.environ.get("GOOGLE_PLAY_SA_EMAIL") or "").strip()
-    env_kid = (os.environ.get("GOOGLE_PLAY_KV_KEY_ID") or "").strip()
-    if env_email and env_kid:
+    if config_path is None:
+        env_email = (os.environ.get("GOOGLE_PLAY_SA_EMAIL") or "").strip()
+        env_kid = (os.environ.get("GOOGLE_PLAY_KV_KEY_ID") or "").strip()
+        if env_email and env_kid:
+            return (
+                "ok",
+                {
+                    "mode": "key_vault",
+                    "client_email": env_email,
+                    "key_vault_kid": env_kid.rstrip("/"),
+                    "private_key_id": (os.environ.get("GOOGLE_PLAY_KEY_ID") or "").strip() or None,
+                    "token_uri": DEFAULT_TOKEN_URI,
+                },
+                "env",
+            )
+    explicit_env_file = bool((os.environ.get("GOOGLE_PLAY_CONFIG_FILE") or "").strip())
+    path = resolve_kv_config_path(config_path)
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            return ("invalid", None, f"Could not parse Google Play Key Vault config at {path}: {exc}")
+        if not isinstance(data, dict):
+            return ("invalid", None, f"Google Play Key Vault config at {path} is not a JSON object")
+        email = str(data.get("client_email") or "").strip()
+        kv_kid = str(data.get("key_vault_kid") or "").strip().rstrip("/")
+        if not email or not kv_kid:
+            return (
+                "invalid",
+                None,
+                f"Google Play Key Vault config at {path} is missing client_email or key_vault_kid",
+            )
         return (
             "ok",
             {
                 "mode": "key_vault",
-                "client_email": env_email,
-                "key_vault_kid": env_kid.rstrip("/"),
-                "private_key_id": (os.environ.get("GOOGLE_PLAY_KEY_ID") or "").strip() or None,
-                "token_uri": DEFAULT_TOKEN_URI,
+                "client_email": email,
+                "key_vault_kid": kv_kid,
+                "private_key_id": str(data.get("private_key_id") or "").strip() or None,
+                "token_uri": str(data.get("token_uri") or DEFAULT_TOKEN_URI).strip(),
             },
-            "env",
+            path,
         )
-    path = resolve_kv_config_path(config_path)
-    if not os.path.isfile(path):
+    if config_path is not None or explicit_env_file:
         return ("missing", None, f"Google Play Key Vault config not found at {path}")
+
+    # Fall back to shared non-secret coordinates in `config/coordinates.yaml`.
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError) as exc:
-        return ("invalid", None, f"Could not parse Google Play Key Vault config at {path}: {exc}")
-    if not isinstance(data, dict):
-        return ("invalid", None, f"Google Play Key Vault config at {path} is not a JSON object")
-    email = str(data.get("client_email") or "").strip()
-    kv_kid = str(data.get("key_vault_kid") or "").strip().rstrip("/")
-    if not email or not kv_kid:
-        return (
-            "invalid",
-            None,
-            f"Google Play Key Vault config at {path} is missing client_email or key_vault_kid",
-        )
-    return (
-        "ok",
-        {
-            "mode": "key_vault",
-            "client_email": email,
-            "key_vault_kid": kv_kid,
-            "private_key_id": str(data.get("private_key_id") or "").strip() or None,
-            "token_uri": str(data.get("token_uri") or DEFAULT_TOKEN_URI).strip(),
-        },
-        path,
-    )
+        mon = coords.monitoring()
+    except KeyError:
+        mon = {}
+    kv_coords = mon.get("play_console_kv") if isinstance(mon, dict) else None
+    if isinstance(kv_coords, dict):
+        email = str(kv_coords.get("client_email") or "").strip()
+        kv_kid = str(kv_coords.get("key_vault_kid") or "").strip().rstrip("/")
+        if email and kv_kid:
+            return (
+                "ok",
+                {
+                    "mode": "key_vault",
+                    "client_email": email,
+                    "key_vault_kid": kv_kid,
+                    "private_key_id": str(kv_coords.get("private_key_id") or "").strip() or None,
+                    "token_uri": str(kv_coords.get("token_uri") or DEFAULT_TOKEN_URI).strip(),
+                },
+                "coordinates.yaml",
+            )
+    return ("missing", None, f"Google Play Key Vault config not found at {path}")
 
 
 def load_service_account(sa_path: str | None = None) -> tuple[str, dict[str, Any] | None, str]:
