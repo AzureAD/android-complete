@@ -21,6 +21,20 @@ const pwsh = (() => {
         return "pwsh";
     }
 })();
+const winPowershell = (() => {
+    if (process.platform !== "win32") return null;
+    try {
+        const resolved = execFileSync("where.exe", ["powershell.exe"], { encoding: "utf8", stdio: "pipe" })
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .find((line) => line.length > 0 && existsSync(line));
+        if (resolved) return resolved;
+    } catch {
+        // Fall through to standard Windows PowerShell path.
+    }
+    const fallback = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    return existsSync(fallback) ? fallback : null;
+})();
 
 function normalizePowerShellError(text: string): string {
     return text
@@ -94,6 +108,7 @@ function createInstallFixture(
         includeProfileScript?: boolean;
         includeWebUi?: boolean;
         includeStubCli?: boolean;
+        binDir?: string;
     } = {},
 ): { root: string; env: NodeJS.ProcessEnv; script: string; npmLog: string } {
     mkdirSync(baseDir, { recursive: true });
@@ -123,9 +138,9 @@ function createInstallFixture(
         process.platform === "win32" ? "junction" : "dir",
     );
 
-    const fakeBin = path.join(baseDir, "bin");
+    const fakeBin = options.binDir ?? path.join(baseDir, "bin");
     mkdirSync(fakeBin, { recursive: true });
-    const npmLog = path.join(baseDir, "npm-calls.log");
+    const npmLog = path.join(fakeBin, "npm-calls.log");
     if (process.platform === "win32") {
         writeFileSync(path.join(fakeBin, "npm.cmd"), `@echo off\r\necho %*>>"${npmLog}"\r\nexit /b 0\r\n`);
     } else {
@@ -157,7 +172,9 @@ test("install.ps1 defaults to building Web UI and registering sf-dashboard/sf-do
         assert.match(npmCalls, /--prefix.*checkout-a[\\/]web.*ci/);
         assert.match(npmCalls, /--prefix.*checkout-a[\\/]web.*run build/);
 
-        const firstContent = readFileSync(isolatedProfile, "utf8");
+        const firstBytes = readFileSync(isolatedProfile);
+        assert.deepEqual(Array.from(firstBytes.subarray(0, 3)), [0xef, 0xbb, 0xbf], "New profile must be written with UTF-8 BOM");
+        const firstContent = firstBytes.toString("utf8").replace(/^\uFEFF/, "");
         assert.match(firstContent, /# >>> software-factory >>>/);
         assert.match(firstContent, /# <<< software-factory <<</);
         assert.match(firstContent, /if \(Test-Path -LiteralPath '.*checkout-a[\\/]profile\.ps1'\) \{ \. '.*checkout-a[\\/]profile\.ps1' \}/);
@@ -408,6 +425,108 @@ test("install.ps1 auto-installs Node 24+ via winget when missing and produces ac
         rmSync(tempBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
 });
+
+test(
+    "install.ps1 preserves Windows PowerShell 5.1-compatible profile encodings for non-ASCII checkout paths and existing Unicode/ANSI profiles",
+    { skip: process.platform !== "win32" || !winPowershell },
+    () => {
+        const tempBase = mkdtempSync(path.join(tmpdir(), "sf-install-winps51-encoding-"));
+        try {
+            const outsideDir = path.join(tempBase, "outside-cwd");
+            mkdirSync(outsideDir, { recursive: true });
+
+            const nonAsciiCheckout = path.join(tempBase, "caf\u00e9-checkout");
+            const fixture = createInstallFixture(nonAsciiCheckout, {
+                includeStubCli: true,
+                binDir: path.join(tempBase, "ascii-bin"),
+            });
+
+            const verifyInWinPs51 = (profilePath: string, expectMarker: boolean): { markerCodes: number[] | null; doctor: { product: string; stub: boolean } } => {
+                const escapedProfile = profilePath.replace(/'/g, "''");
+                const cmd = [
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+                    `$global:ExistingMarker = $null`,
+                    `. '${escapedProfile}'`,
+                    "if (-not (Get-Command sf-doctor -CommandType Function -ErrorAction SilentlyContinue)) { throw 'sf-doctor missing after dot-sourcing profile' }",
+                    "$doc = sf-doctor | ConvertFrom-Json",
+                    "$codes = if ($null -ne $global:ExistingMarker) { @([int[]][char[]]$global:ExistingMarker) } else { $null }",
+                    "@{ markerCodes = $codes; doctor = $doc } | ConvertTo-Json -Compress",
+                ].join("; ");
+
+                const out = execFileSync(
+                    winPowershell!,
+                    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                    { cwd: outsideDir, encoding: "utf8", stdio: "pipe" },
+                );
+                const parsed = JSON.parse(out.trim()) as { markerCodes: number[] | null; doctor: { product: string; stub: boolean } };
+                if (expectMarker) {
+                    assert.deepEqual(
+                        parsed.markerCodes,
+                        [0x63, 0x61, 0x66, 0x00e9],
+                        "Windows PowerShell 5.1 must interpret existing marker as exact U+00E9 (not mojibake U+00C3 U+00A9)",
+                    );
+                }
+                assert.equal(parsed.doctor.product, "Software Factory");
+                assert.equal(parsed.doctor.stub, true);
+                return parsed;
+            };
+
+            // 1. Existing UTF-16LE (with BOM) profile containing U+00E9 + non-ASCII checkout path, run under Windows PowerShell 5.1.
+            const utf16Profile = path.join(tempBase, "utf16le-profile.ps1");
+            writeFileSync(
+                utf16Profile,
+                Buffer.concat([
+                    Buffer.from([0xff, 0xfe]),
+                    Buffer.from("$global:ExistingMarker = 'caf\u00e9'\r\n", "utf16le"),
+                ]),
+            );
+            execFileSync(
+                winPowershell!,
+                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", fixture.script, "-NoWebUI", "-ProfilePath", utf16Profile],
+                { env: fixture.env, encoding: "utf8", stdio: "pipe" },
+            );
+            const utf16Bytes = readFileSync(utf16Profile);
+            assert.deepEqual(Array.from(utf16Bytes.subarray(0, 2)), [0xff, 0xfe], "Existing UTF-16LE BOM encoding must be preserved");
+            const utf16Decoded = utf16Bytes.subarray(2).toString("utf16le");
+            assert.equal(utf16Decoded.includes("\uFEFF"), false, "Decoded UTF-16LE content must not contain leaked U+FEFF");
+            verifyInWinPs51(utf16Profile, true);
+
+            // 2. Brand-new profile + non-ASCII checkout path -> written with UTF-8 BOM and works in Windows PowerShell 5.1.
+            const newProfile = path.join(tempBase, "new-utf8bom-profile.ps1");
+            execFileSync(
+                winPowershell!,
+                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", fixture.script, "-NoWebUI", "-ProfilePath", newProfile],
+                { env: fixture.env, encoding: "utf8", stdio: "pipe" },
+            );
+            const newBytes = readFileSync(newProfile);
+            assert.deepEqual(Array.from(newBytes.subarray(0, 3)), [0xef, 0xbb, 0xbf], "New profile must be written with UTF-8 BOM");
+            verifyInWinPs51(newProfile, false);
+
+            // 3. Existing BOM-less legacy Windows-1252 ANSI profile containing 0xE9 -> upgraded cleanly to UTF-8 with BOM (tested under both pwsh and WinPS 5.1).
+            for (const [label, shellExe, extraArgs] of [
+                ["pwsh", pwsh, [] as string[]],
+                ["winps51", winPowershell!, ["-ExecutionPolicy", "Bypass"]],
+            ] as const) {
+                const ansiProfile = path.join(tempBase, `ansi-${label}-profile.ps1`);
+                const prefix = Buffer.from("$global:ExistingMarker = 'caf", "ascii");
+                const suffix = Buffer.from("'\r\n", "ascii");
+                writeFileSync(ansiProfile, Buffer.concat([prefix, Buffer.from([0xe9]), suffix]));
+
+                execFileSync(
+                    shellExe,
+                    ["-NoProfile", ...extraArgs, "-File", fixture.script, "-NoWebUI", "-ProfilePath", ansiProfile],
+                    { env: fixture.env, encoding: "utf8", stdio: "pipe" },
+                );
+                const upgradedBytes = readFileSync(ansiProfile);
+                assert.deepEqual(Array.from(upgradedBytes.subarray(0, 3)), [0xef, 0xbb, 0xbf], `${label}: BOM-less profile must be written with UTF-8 BOM`);
+                assert.equal(upgradedBytes.toString("utf8").includes("\uFFFD"), false, `${label}: legacy ANSI byte must not turn into U+FFFD`);
+                verifyInWinPs51(ansiProfile, true);
+            }
+        } finally {
+            rmSync(tempBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        }
+    },
+);
 
 test("dot-sourcing profile.ps1 from another directory registers sf-dashboard and sf-doctor and runs doctor cleanly", () => {
     const outsideDir = mkdtempSync(path.join(tmpdir(), "sf-profile-cwd-test-"));

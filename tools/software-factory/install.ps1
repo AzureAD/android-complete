@@ -66,6 +66,74 @@ function Update-ProcessPathFromRegistry {
     $env:PATH = $entries -join ';'
 }
 
+function Get-WindowsAnsiEncoding {
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        return [System.Text.Encoding]::Default
+    }
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        try {
+            [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
+            return [System.Text.Encoding]::GetEncoding(0)
+        } catch {
+            # Fall back to UTF-8 if the Windows code page provider is unavailable.
+        }
+    }
+    return (New-Object System.Text.UTF8Encoding($false))
+}
+
+function Read-ProfileFile {
+    param([string]$Path)
+    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return [pscustomobject]@{
+            Content  = ''
+            Encoding = $utf8Bom
+        }
+    }
+
+    [byte[]]$bytes = [System.IO.File]::ReadAllBytes($Path)
+    $detectedEncoding = $null
+    $bomLength = 0
+
+    if ($bytes.Length -ge 4 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE -and $bytes[2] -eq 0x00 -and $bytes[3] -eq 0x00) {
+        $detectedEncoding = New-Object System.Text.UTF32Encoding($false, $true)
+        $bomLength = 4
+    } elseif ($bytes.Length -ge 4 -and $bytes[0] -eq 0x00 -and $bytes[1] -eq 0x00 -and $bytes[2] -eq 0xFE -and $bytes[3] -eq 0xFF) {
+        $detectedEncoding = New-Object System.Text.UTF32Encoding($true, $true)
+        $bomLength = 4
+    } elseif ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        $detectedEncoding = $utf8Bom
+        $bomLength = 3
+    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        $detectedEncoding = New-Object System.Text.UnicodeEncoding($false, $true)
+        $bomLength = 2
+    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+        $detectedEncoding = New-Object System.Text.UnicodeEncoding($true, $true)
+        $bomLength = 2
+    }
+
+    if ($null -ne $detectedEncoding) {
+        $content = $detectedEncoding.GetString($bytes, $bomLength, $bytes.Length - $bomLength)
+        return [pscustomobject]@{
+            Content  = $content
+            Encoding = $detectedEncoding
+        }
+    }
+
+    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    try {
+        $content = $strictUtf8.GetString($bytes)
+    } catch [System.Text.DecoderFallbackException] {
+        $ansiEncoding = Get-WindowsAnsiEncoding
+        $content = $ansiEncoding.GetString($bytes)
+    }
+
+    return [pscustomobject]@{
+        Content  = $content
+        Encoding = $utf8Bom
+    }
+}
+
 $isWindowsHost = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
 $factoryRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 $cli = Join-Path $factoryRoot 'cli.ts'
@@ -166,8 +234,9 @@ if ($shouldRegisterCommand) {
     if ([string]::IsNullOrWhiteSpace($targetProfile)) {
         throw 'Unable to resolve PowerShell profile path. Pass -ProfilePath explicitly.'
     }
+    $resolvedTargetProfile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($targetProfile)
 
-    $profileDir = Split-Path -Parent $targetProfile
+    $profileDir = Split-Path -Parent $resolvedTargetProfile
     if (-not [string]::IsNullOrWhiteSpace($profileDir) -and -not (Test-Path -LiteralPath $profileDir)) {
         $null = New-Item -ItemType Directory -Path $profileDir -Force
     }
@@ -176,7 +245,9 @@ if ($shouldRegisterCommand) {
     $escapedProfileScript = $resolvedProfileScript -replace "'", "''"
     $startMarker = '# >>> software-factory >>>'
     $endMarker = '# <<< software-factory <<<'
-    $existing = if (Test-Path -LiteralPath $targetProfile) { [System.IO.File]::ReadAllText($targetProfile) } else { '' }
+    $profileData = Read-ProfileFile -Path $resolvedTargetProfile
+    $existing = $profileData.Content
+    $profileEncoding = $profileData.Encoding
     $nl = if ($existing -match '\r\n') { "`r`n" } elseif ($existing -match '\n') { "`n" } else { [Environment]::NewLine }
     $block = @(
         $startMarker
@@ -208,8 +279,8 @@ if ($shouldRegisterCommand) {
         $updated = $existing + $separator + $block + $nl
     }
 
-    [System.IO.File]::WriteAllText($targetProfile, $updated, (New-Object System.Text.UTF8Encoding($false)))
-    Write-Host "Registered 'sf-dashboard' and 'sf-doctor' in: $targetProfile"
+    [System.IO.File]::WriteAllText($resolvedTargetProfile, $updated, $profileEncoding)
+    Write-Host "Registered 'sf-dashboard' and 'sf-doctor' in: $resolvedTargetProfile"
     Write-Host 'Open a new PowerShell window or run: . $PROFILE'
 }
 
