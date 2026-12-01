@@ -303,64 +303,20 @@ readiness.yubikey:
   faqs:
   - q: I don't have a YubiKey — where do I get one?
     a: Studio A 1909, the Bldg 34/35 cafe, or order a DSR USB-C thumbdrive (linked).
-bug_bash.ui_failures:
-  summary: Release-owner investigation of EVERY Phase-2 UI failure — Broker MRWP + Authenticator ECS.
-  what: 'A human-review checkpoint (owner: human, non-gate): before the bug bash proceeds, the release
-    owner investigates the Phase-2 UI-automation failures. The list covers BOTH apps — the Broker MRWP
-    UI suites (from the ECS + Local RC runs) AND the Authenticator ECS Firebase failures — and lists EVERY
-    failing test individually (never collapsed to a per-suite stat). The step has no logic of its own;
-    the earlier `ui_test_status` step forward-populates its Details with the full per-test list + run
-    links (it just filled both suites and knows the failures), so the owner sees everything in one place.
-    When nothing failed, the step shows its generic prompt and is a quick acknowledge.
-
-    '
-  who: 'The release owner investigates every failure and manually runs the tests. The owner does NOT touch
-    the engine — they tell Scout when everything is investigated and executed, and Scout marks the step
-    done (`done --step ui_failures`). It is a reminder, not a gate — it holds until the owner confirms
-    completion but doesn''t require a formal approval.
-
-    '
-  how: 'Read the Details — a structured summary (like the bug-bash progress update): a header + a bold
-    total-count line, then a **Broker (MRWP)** section and an **Authenticator (ECS)** section. EACH failing
-    test is its own 🔬 line with source-result links and, when mapped, its ADO test case — Broker and Authenticator
-    alike — and all are framed as investigations the RELEASE OWNER owns (flake vs real bug). Broker lines
-    also carry their flight + suite context. The owner follows the run links, rules on each failure, and
-    manually runs the affected tests. Once the owner tells Scout every failure has been investigated and
-    executed, Scout closes the step with `done --step ui_failures`. If a chat retry replaced the generated
-    Details with an invalidation note, read the completed fill''s investigation evidence via bugbash-progress
-    --release <id>; do not rerun plan creation or result filling merely to reconstruct the review list.
-    Missing source evidence is an error, never evidence that there are no failures.
-
-    '
-  faqs:
-  - q: Does this include the Authenticator app failures?
-    a: Yes. Every unresolved Broker MRWP UI and Authenticator ECS failure is included, including intentional
-      Monthly report-only coverage and unmapped tests. Only cases actually written Failed are submitted
-      for owner reassignment; check fill details for assignment errors.
-  - q: Why are Broker failures shown the same way as Authenticator ones?
-    a: All UI failures require release-owner investigation. Each retains a source-result link and a case
-      link when one exists; unmapped tests are not forced into a plan. Assignment success is separately
-      recorded.
-  - q: Where does the failure list come from if this step has no code?
-    a: From ui_test_status, which owns plan mapping/writes and publishes the full source failure list
-      plus links onto this existing reminder. It preserves human notes and completion while refreshing
-      generated evidence.
 bug_bash.bugbash_complete:
   summary: The release owner attests the Bug Bash is finished — the gate that closes the bash.
   what: 'A human sign-off gate: the owner confirms the assigned tests have been run (or explicitly triaged/blocked)
     and the team agrees the bash is done. This includes the Authenticator ECS automation failures surfaced
     by `ui_test_status` for owner investigation — the owner reviews those and any assignment errors alongside
-    manual results. Approving it advances the release out of Phase 3. It also STOPS the periodic updates.
+    manual results. Approving it advances the release out of Phase 3.
 
     '
-  who: 'The owner approves it (`approve` / `done --step bugbash_complete`). Until then — or until every
-    test auto-completes — the `bug-bash-update-poller` keeps posting every 3h.
+  who: 'The owner approves it (`approve --release <id> --comment "..." --json`).
 
     '
-  how: 'When the owner signs off, run `automation cleanup --release <id> --json`. For the returned bug-bash
-    poller, call `m_delete_automation` first and deregister only after deletion succeeds. If all tests
-    already completed, its `poll_complete` flag makes the same cleanup rule eligible only after the final
-    summary delivery is acknowledged.
+  how: 'Confirm all manual Broker, Native Auth, and Authenticator suites are executed or triaged, review any
+    automation failure triage items from `ui_test_status`, and run `approve --release <id> --comment "<sign-off note>" --json`
+    followed by `next --release <id> --deliver --json` to advance into Phase 4 (`finalize`).
 
     '
   faqs:
@@ -368,10 +324,117 @@ bug_bash.bugbash_complete:
     a: Yes — this is a judgement gate. If the remaining tests are triaged/blocked and the team agrees
       the bash is done, approve it. It doesn't require 100% pass; that's what the sign-off is for.
   - q: What about the failed Authenticator automation cases?
-    a: Those are surfaced in ui_failures for owner investigation; check ui_test_status for any assignment
-      errors. Review/triage them as part of sign-off — they don't block the gate, but you should have
-      ruled on them before approving.
-  - q: What stops the recurring chat updates?
-    a: 'Two things make cleanup eligible: confirmed final-summary delivery records poll_complete, or the
-      phase finishes. Initial bugbash_updates completion does not stop the phase-owned poller. Cleanup
-      deletes the Scout automation first and deregisters after success.'
+    a: Check `ui_test_status` and `bugbash-progress` for any failed automation or assignment items.
+      Review/triage them as part of sign-off — they don't block the gate, but you should have ruled
+      on them before approving.
+partner.china:
+  summary: Upload the final Microsoft Authenticator APKs to the China Android app stores.
+  what: 'Human-owned Phase 7 partner-store submission unlocked once `monitor.bake_prod_100` finishes (Prod
+    100% in Google Play + 2 clean business days with zero active Sev 0-2 / version-attributed IcMs).
+
+    '
+  who: 'The release owner uploads the final Authenticator APKs to the China stores and records completion
+    in Scout (`done --release <id> --phase partner --step china --note "..." --json`).
+
+    '
+  how: 'Follow the step-by-step China store upload guide linked below using the signed release APKs from
+    the final Authenticator release build (`state.pipeline_runs.final_auth`), then confirm completion
+    to Scout.
+
+    '
+  links:
+  - name: Publish to China Store
+    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/publish-to-china-store
+partner.samsung:
+  summary: Upload the final Microsoft Authenticator APKs to Samsung Galaxy Store.
+  what: 'Human-owned Phase 7 partner-store submission unlocked once `monitor.bake_prod_100` finishes.
+
+    '
+  who: 'The release owner uploads the final Authenticator APKs in the Samsung Seller Portal and records
+    completion (`done --release <id> --phase partner --step samsung --note "..." --json`).
+
+    '
+  how: 'Sign in to the Samsung Galaxy Store Seller Portal per the runbook below, upload the final signed
+    Authenticator APKs, submit for review, and confirm submission to Scout.
+
+    '
+  links:
+  - name: Publish to Samsung Galaxy Store
+    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/publish-to-samsung-galaxy-store
+partner.ngms:
+  summary: Verify the latest Microsoft Authenticator APKs published to the AOSP / nGMS feed.
+  what: 'Confirms the non-GMS (Intune AOSP) artifact feed received the latest Authenticator APKs. Completing
+    `Progress_Prod_100` in pipeline 397224 automatically triggers the `Publish_To_nGMS` stage; manual
+    intervention is only needed if that stage failed.
+
+    '
+  who: 'The release owner verifies the feed version and confirms completion (`done --release <id> --phase
+    partner --step ngms --note "..." --json`).
+
+    '
+  how: 'Open the AOSPManagement artifact feed in `msazure/One` and verify the new Authenticator version
+    from `state.pipeline_runs.final_auth` is published. If `Publish_To_nGMS` failed on pipeline 397224,
+    re-run or trigger manually following the nGMS instructions below.
+
+    '
+  links:
+  - name: AOSPManagement nGMS Artifact Feed
+    url: https://msazure.visualstudio.com/DefaultCollection/One/_artifacts/feed/AOSPManagement
+  - name: Publish to AOSP (nGMS) Instructions
+    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/publish-to-aosp-aka-ngms
+partner.teams_dev:
+  summary: Post the Authenticator release announcement in the Teams Devices Authenticator Release channel.
+  what: 'Notifies the Teams Devices partner group once Authenticator reaches 100% Production in Google
+    Play (`monitor.bake_prod_100` complete).
+
+    '
+  who: 'The release owner posts the announcement using the template below and records completion (`done
+    --release <id> --phase partner --step teams_dev --note "..." --json`).
+
+    '
+  how: 'Open the Teams Devices Authenticator Release channel, fill in the version and payload details
+    from the Announcement Template, publish the post, and confirm completion to Scout.
+
+    '
+  links:
+  - name: Teams Devices — Authenticator Release Channel
+    url: https://teams.microsoft.com/l/channel/19%3A1c4033319ad246399756e4ea90a726ca%40thread.tacv2/Authenticator%20Release?groupId=7b7c97d7-b302-4261-9f40-db48a1be4bfc&tenantId=72f988bf-86f1-41af-91ab-2d7cd011db47
+  - name: Teams Devices Announcement Template
+    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/teams-devices-authenticator-release-channel-announcement-template
+partner.approvals:
+  summary: Confirm third-party partner store approvals and send the final Authenticator release notice email.
+  what: 'Waits until China, Samsung Galaxy Store, and nGMS submissions are approved/live, then sends the
+    closing Authenticator release notice email (`To: MAuthenticatorRel@microsoft.com`, `Cc: windevxeng@microsoft.com`).
+
+    '
+  who: 'The release owner tracks partner store review completion, sends the final notice email, and confirms
+    completion (`done --release <id> --phase partner --step approvals --note "..." --json`).
+
+    '
+  how: 'Check approval status across China stores, Samsung Galaxy Store, and nGMS (store reviews may take
+    several days). Once all three are live, send the final Authenticator release notice email to `MAuthenticatorRel@microsoft.com`
+    (CC `windevxeng@microsoft.com` for Intune AOSP) using the template below.
+
+    '
+  links:
+  - name: Release Notice Email Template
+    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/release-notice-email-template
+partner.review_times:
+  summary: Record this release's Google Play Console and partner store review durations.
+  what: 'Final step of the monthly release: updates the historical review-times tracking table so future
+    release managers and hotfix planners have accurate store review turnaround data.
+
+    '
+  who: 'The release owner updates the EngHub review-times table and marks the step done (`done --release
+    <id> --phase partner --step review_times --note "..." --json`), completing the release and retiring
+    `release-drainer`.
+
+    '
+  how: 'Open the Table of Google Play Console Review Times doc via EngHub source edit PR, add a row for
+    this release''s Alpha/Beta/Production and partner store review turnaround times, and confirm completion
+    to Scout.
+
+    '
+  links:
+  - name: Table of Google Play Console Review Times
+    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/table-of-google-play-console-review-times

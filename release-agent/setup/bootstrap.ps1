@@ -586,7 +586,8 @@ if ($PyExe) {
   # Python is present. Ensure bootstrap-critical packages before running infra.
   $requiredPyPackages = @(
     @{ Name = "PyYAML"; PipName = "pyyaml"; ImportCheck = "import yaml" },
-    @{ Name = "tzdata"; PipName = "tzdata"; ImportCheck = "from zoneinfo import ZoneInfo; ZoneInfo('America/Los_Angeles')" }
+    @{ Name = "tzdata"; PipName = "tzdata"; ImportCheck = "from zoneinfo import ZoneInfo; ZoneInfo('America/Los_Angeles')" },
+    @{ Name = "tzlocal"; PipName = "tzlocal"; ImportCheck = "import tzlocal" }
   )
   $missingInfraPackages = @()
   foreach ($pkg in $requiredPyPackages) {
@@ -614,7 +615,7 @@ if (-not $haveInfra) {
     Write-Host "      Install Python 3.9+ ('winget install Python.Python.3.12' or https://aka.ms/python)," -ForegroundColor DarkYellow
     Write-Host "      reopen your terminal, then re-run setup." -ForegroundColor DarkYellow
   } else {
-    Write-Host "  [ ] Python bootstrap dependencies (PyYAML/tzdata) ... could not be installed automatically" -ForegroundColor Yellow
+    Write-Host "  [ ] Python bootstrap dependencies (PyYAML/tzdata/tzlocal) ... could not be installed automatically" -ForegroundColor Yellow
   }
   $ok = $false
 } else {

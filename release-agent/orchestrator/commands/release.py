@@ -264,20 +264,36 @@ def cmd_approve(args):
         definition = selection.step(hold.phase_id, hold.step_id).definition
         approval_command = definition.approval_command if definition else None
         if approval_command:
-            print(
+            msg = (
                 f"Gate {hold.phase_id}/{hold.step_id} requires external approval; "
                 "ask the AI agent to perform the approval flow."
             )
+            if getattr(args, "json", False):
+                print(_json.dumps({"status": "needs_input", "summary": msg,
+                                   "approval_command": approval_command,
+                                   "permission_to_execute": False, "permission_to_send": False}, indent=2))
+            else:
+                print(msg)
             return 1
     act = orch.approve_gate(args.comment or "")
     if act.kind == "idle":
-        print(act.message)
+        if getattr(args, "json", False):
+            print(_json.dumps({"status": "needs_input", "summary": act.message,
+                               "permission_to_execute": False, "permission_to_send": False}, indent=2))
+        else:
+            print(act.message)
         return 1
     st.touch_owner_interaction()
     C.save_state(st, args.runs_root, args.release)
     el = C.elog(args.runs_root, args.release)
     el.log("gate_approved", phase=act.phase, step=act.step, driver=args.comment or None)
-    C.emit(args.runs_root, args.release, act.message, kind="approval")
+    if getattr(args, "json", False):
+        print(_json.dumps({"status": "done", "summary": act.message, "approved": True,
+                           "phase": act.phase, "step": act.step,
+                           "permission_to_execute": False, "permission_to_send": False,
+                           **C.guided_followup(orch)}, indent=2))
+    else:
+        C.emit(args.runs_root, args.release, act.message, kind="approval")
     return 0
 
 
@@ -289,6 +305,16 @@ def cmd_deny(args):
         C.elog(args.runs_root, args.release).log(
             "gate_denied", phase=act.phase, step=act.step, driver=args.comment or None)
     C.save_state(st, args.runs_root, args.release)
+    if getattr(args, "json", False):
+        if act.kind == "idle":
+            print(_json.dumps({"status": "needs_input", "summary": act.message,
+                               "permission_to_execute": False, "permission_to_send": False}, indent=2))
+            return 1
+        print(_json.dumps({"status": "done", "summary": act.message, "denied": True,
+                           "phase": act.phase, "step": act.step,
+                           "permission_to_execute": False, "permission_to_send": False,
+                           **C.guided_followup(orch)}, indent=2))
+        return 0
     C.emit(args.runs_root, args.release,
            f"  {act.message}\n\n" + render.status_view(orch.status_report()), kind="deny",
            log_text=act.message)
@@ -393,21 +419,43 @@ def cmd_halt(args):
     st, orch = C.load_orch(args.runs_root, args.release, args.config)
     act = orch.halt(args.reason or "")
     if act.kind == "idle":
-        print(act.message)
+        if getattr(args, "json", False):
+            print(_json.dumps({"status": "needs_input", "summary": act.message,
+                               "permission_to_execute": False, "permission_to_send": False}, indent=2))
+        else:
+            print(act.message)
         return 1
     C.save_state(st, args.runs_root, args.release)
     C.elog(args.runs_root, args.release).log("release_halted", driver=args.reason)
+    if getattr(args, "json", False):
+        print(_json.dumps({"status": "done", "summary": act.message, "halted": True,
+                           "reason": args.reason,
+                           "permission_to_execute": False, "permission_to_send": False,
+                           **C.guided_followup(orch)}, indent=2))
+        return 0
     C.emit(args.runs_root, args.release, act.message, kind="override")
     return 0
 
 
 def cmd_resume(args):
     st, orch = C.load_orch(args.runs_root, args.release, args.config, C.parse_as_of(args))
+    was_halted = bool(st.halt)
     act = orch.resume(args.reason or "")
+    if not was_halted:
+        if getattr(args, "json", False):
+            print(_json.dumps({"status": "needs_input", "summary": act.message,
+                               "permission_to_execute": False, "permission_to_send": False}, indent=2))
+            return 1
     if not getattr(args, "no_pipeline_check", False):
         C.refresh_conflict(st)
     C.save_state(st, args.runs_root, args.release)
     C.elog(args.runs_root, args.release).log("release_resumed", driver=args.reason or None)
+    if getattr(args, "json", False):
+        print(_json.dumps({"status": "done", "summary": act.message, "halted": False,
+                           "ccd_conflict": st.ccd_conflict,
+                           "permission_to_execute": False, "permission_to_send": False,
+                           **C.guided_followup(orch)}, indent=2))
+        return 0
     tail = ""
     if st.ccd_conflict:
         tail = (f"\n  ⚠ Pipeline override {st.ccd_conflict} differs from CCD {st.ccd} — "
@@ -420,6 +468,7 @@ def cmd_resume(args):
 def register(sub):
     inspect = sub.add_parser("inspect-state", help="Inspect state/version metadata without loading or advancing it")
     inspect.add_argument("--release", required=True)
+    inspect.add_argument("--json", action="store_true")
     inspect.set_defaults(func=cmd_inspect_state)
 
     i = sub.add_parser("init", help="Start a new release run")
@@ -474,12 +523,14 @@ def register(sub):
     a.add_argument("--release", required=True)
     a.add_argument("--as-of", default=None, help="Simulated clock (YYYY-MM-DD); default today")
     a.add_argument("--comment", default="")
+    a.add_argument("--json", action="store_true")
     a.set_defaults(func=cmd_approve)
 
     d = sub.add_parser("deny", help="Deny the current holding gate")
     d.add_argument("--release", required=True)
     d.add_argument("--as-of", default=None, help="Simulated clock (YYYY-MM-DD); default today")
     d.add_argument("--comment", default="")
+    d.add_argument("--json", action="store_true")
     d.set_defaults(func=cmd_deny)
 
     dn = sub.add_parser("done", aliases=["record-fact"],
@@ -512,11 +563,13 @@ def register(sub):
     manual.add_argument("--evidence", action="append", default=[], help="Credential-free HTTPS evidence URL")
     manual.add_argument("--result-file", help="Optional owner-provided outputs and links JSON")
     manual.add_argument("--prior-writer-stopped", action="store_true")
+    manual.add_argument("--json", action="store_true")
     manual.set_defaults(func=cmd_complete_manually)
 
     ht = sub.add_parser("halt", help="Emergency hold — nothing advances until resume (reason REQUIRED)")
     ht.add_argument("--release", required=True)
     ht.add_argument("--reason", required=True, help="Why (audit — required)")
+    ht.add_argument("--json", action="store_true")
     ht.set_defaults(func=cmd_halt)
 
     rs = sub.add_parser("resume", help="Clear an emergency halt")
@@ -524,6 +577,7 @@ def register(sub):
     rs.add_argument("--as-of", default=None, help="Simulated clock (YYYY-MM-DD); default today")
     rs.add_argument("--no-pipeline-check", action="store_true", help="Skip CCD-drift check")
     rs.add_argument("--reason", default="", help="Why (optional)")
+    rs.add_argument("--json", action="store_true")
     rs.set_defaults(func=cmd_resume)
 
 

@@ -91,7 +91,7 @@ def test_fresh_tools_satisfy_setup_but_never_authorize_access(setup_manifest):
     checks = report["m365_connectors"]
     assert checks["status"] == "tools_available" and not checks["missing_tools"]
     assert checks["read_probes_required"]
-    assert not checks["permission_to_send"] and not checks["permission_to_upload"]
+    assert not checks["permission_to_send"]
     assert "not authenticated access proof" in checks["detail"]
     assert config.read_bytes() == before
 

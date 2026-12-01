@@ -1683,8 +1683,50 @@ def test_step_knowledge_base_answers_step_questions():
     _, orch = _orch()
     for step_def in orch.workflow.phase("preflight").steps:
         assert kb.get_knowledge("preflight", step_def.id), step_def.id
+    for step_id in ("china", "samsung", "ngms", "teams_dev", "approvals", "review_times"):
+        entry = kb.get_knowledge("partner", step_id)
+        assert entry and entry.get("summary") and entry.get("links"), step_id
     # a step with no entry → None (skill says "no knowledge yet", doesn't invent)
-    assert kb.get_knowledge("partner", "china") is None
+    assert kb.get_knowledge("nonexistent", "step") is None
+
+
+def test_release_commands_support_uniform_json_flags(tmp_path, monkeypatch, capsys):
+    """All lifecycle/override commands in `release.py` accept `--json` and emit valid JSON."""
+    import json
+    from orchestrator import cli
+    from tools import checks
+
+    monkeypatch.setattr(checks, "read_pipeline_variable", lambda *_a, **_kw: (True, None, "offline fixture"))
+    rid = "2026-12"
+    base = ["--runs-root", str(tmp_path)]
+    assert cli.main(base + ["init", "--release", rid, "--ccd", "2026-12-09", "--as-of", "2026-12-02", "--owner-email", "owner@example.com", "--json"]) == 0
+    init_out = json.loads(capsys.readouterr().out)
+    assert init_out["initialized"] is True
+
+    assert cli.main(base + ["inspect-state", "--release", rid, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["supported"] is True
+
+    assert cli.main(base + ["halt", "--release", rid, "--reason", "drill", "--json"]) == 0
+    halt_out = json.loads(capsys.readouterr().out)
+    assert halt_out["status"] == "done" and halt_out["halted"] is True
+
+    assert cli.main(base + ["resume", "--release", rid, "--no-pipeline-check", "--reason", "all clear", "--json"]) == 0
+    res_out = json.loads(capsys.readouterr().out)
+    assert res_out["status"] == "done" and res_out["halted"] is False
+
+    # Not at a gate -> approve/deny with --json return structured needs_input (exit 1) without crashing argparse
+    assert cli.main(base + ["approve", "--release", rid, "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "needs_input"
+    assert cli.main(base + ["deny", "--release", rid, "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "needs_input"
+
+    # complete-manually accepts --json cleanly
+    assert cli.main(base + [
+        "complete-manually", "--release", rid, "--phase", "partner", "--step", "china",
+        "--note", "Uploaded manually", "--json",
+    ]) == 0
+    cm_out = json.loads(capsys.readouterr().out)
+    assert cm_out["status"] == "done" and cm_out["verification"] == "owner_attested"
 
 
 

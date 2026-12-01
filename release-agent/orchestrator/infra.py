@@ -327,7 +327,7 @@ def check_m365_connectors(req: dict, tool_inventory=None, *, now=None, structure
             "available_tools": {"<canonical required tool>": "<actual exposed tool name>"},
         },
         "read_probes_required": True,
-        "permission_to_send": False, "permission_to_upload": False,
+        "permission_to_send": False,
     }
     if tool_inventory is None:
         return report
@@ -362,7 +362,7 @@ def check_m365_connectors(req: dict, tool_inventory=None, *, now=None, structure
         report["detail"] = (
             "Required tools were observed in Scout. This is not authenticated access proof: "
             "release entry still requires fresh owner/target-bound m365-capabilities reads. "
-            "Send/upload access and authorization are checked at each owning write step."
+            "Send access and authorization are checked at each owning write step."
         )
         report["next_action"] = "Setup prerequisites are ready. In Scout, run: /release-agent start a release."
     return report

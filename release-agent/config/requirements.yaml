@@ -77,10 +77,10 @@ requirements:
     install: "az login   (must have access to the release build definitions)"
 
   - id: agency-cli
-    name: "Agency CLI (provides the ICM MCP server)"
+    name: "Agency CLI (provides ICM, Kusto, Teams, Mail & WorkIQ MCP servers)"
     type: cli
-    required_by: [readiness.oncall_now, mcp.icm]
-    check: "cmd /c \"%APPDATA%\\agency\\CurrentVersion\\agency.exe --version\""
+    required_by: [readiness.oncall_now, readiness.m365_access, direct Python M365 delivery, mcp.icm, mcp.kusto, mcp.teams]
+    check: "cmd /c \"where agency >nul 2>&1 || \"%APPDATA%\\agency\\CurrentVersion\\agency.exe\" --version\""
     install: "Install the Agency platform: https://aka.ms/agency, or supply its existing executable with --agency-path. PATH and per-user default locations are candidates, not required install paths."
 
 # MCP servers the skill needs inside Scout. Unlike CLIs these live in Scout's own
@@ -332,7 +332,7 @@ kusto_clusters:
 # workiq-read preserves the Scout runner/wrapper argv; no raw-binary bypass,
 # shell URL interpolation, author-specific paths, tokens or alternate identity.
 m365_connectors:
-  calendar_mail_files: "Scout structured workiq_* tools"
-  teams: "Agency Microsoft Teams MCP"
-  directory: "Required logical workiq.fetch via actual MCP tool OR discovered native WorkIQ CLI/workiq-read; exact configured mail-group lookup and all members pages, never people search or WorkIQ Ask"
-  readiness: "Verified automatically by run-checks via native WorkIQ CLI profile/calendar/roster probes"
+  calendar_mail_files: "Agency MCP (`mail` / `workiq`) primary + Scout structured workiq_* fallback"
+  teams: "Agency Microsoft Teams MCP (`agency mcp teams`)"
+  directory: "Required logical workiq.fetch via Agency MCP (`agency mcp workiq`) primary or discovered native WorkIQ CLI/workiq-read fallback; exact configured mail-group lookup and all members pages, never people search or WorkIQ Ask"
+  readiness: "Verified automatically by run-checks via Agency MCP (`agency mcp workiq`) primary or native WorkIQ CLI fallback profile/calendar/roster/chat probes"
