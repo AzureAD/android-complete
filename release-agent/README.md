@@ -69,25 +69,30 @@ and `work_dispatch`. Task/result JSON exposes the automatic-progression policy,
 continuation queue and handoff cues; a settled report contains `display_markdown`
 for the full table. Tool output alone is not proof the owner saw it.
 
-The pipeline runs as a single **unified state-driven hybrid model**: interactive
-sessions and optional background accelerators (like the daily 7:00 AM
-`morning-step-drain`) share one `.state.lock`-serialized, claim-fenced state machine.
+The pipeline runs as a single **unified state-driven hybrid model**: chat
+sessions and optional background accelerators (the `release-drainer` worker running
+`07:00-19:00/2h`) share one `.state.lock`-serialized, claim-fenced state machine.
 Disabling or deleting background automations never blocks or breaks progression.
 Initialization records context, not proof a release executed. Status remains local/read-only.
+
+See [AGENTS.md](AGENTS.md) for the concise architecture & phase-topology reference.
 
 | Intent | Command | Scope |
 |---|---|---|
 | Inspect | `status [--details] [--json]` | Read the local brief or full checklist |
+| Command guide / launcher | `commands [--release <id>] [--json]` | Contextual cheat-sheet and `/release-agent` menu |
+| Inspect / switch profile | `environment` / `set-profile --profile test\|prod` | View or switch `test` (safe pre-launch) vs `prod` targets |
 | Execute one task | `task --phase <p> --step <s> [--retry]` | The selected operation, not sibling work |
 | Start a fresh attempt | `rerun --phase <p> --step <s> --reason "<why>" [--param key=value]` | New validated inputs; original outputs/receipts retained |
 | Complete outside the tool | `complete-manually --phase <p> --step <s> --note "<what was done>"` | Owner-attested completion of any non-gate task |
 | Waive a task | `skip --phase <p> --step <s> --reason "<why>" --json` | Any non-gate task, including blocked/out-of-order work |
 | Inspect attempts | `task-history --phase <p> --step <s> [--details]` | Read-only prior inputs, results, resources and receipts |
 | Record a fact | `record-fact --phase <p> --step <s> --note "<owner statement>" --json` | Persist the confirmation without advancing |
-| Continue release | `next --json` | Drain eligible fresh work to a real boundary |
+| Continue release | `next --deliver --json` | Drain eligible steps + auto-deliver silent notifications |
+| Scheduled / manual drain | `drain [--deliver] [--json]` / `drain-log` | Unified drainer tick, journal, and paced owner CTAs |
+| Failure diagnosis | `diagnose [--phase <p> --step <s>]` | Extract pipeline/step failure evidence and triage |
 | Retry after repair | `next --retry` or the task's checked continuation | Reconcile once; never blindly replay an uncertain write |
 | Diagnose a version | `inspect-state --release <id>` | Inspect metadata without loading executable state |
-| Check installation | `onboarding --json` | Explicit setup diagnostics, not release admission |
 
 Use the subcommand's `--help` for actual parameters. Read-only previews do not
 authorize sends, uploads, approval submissions, or other provider mutations.
@@ -277,34 +282,38 @@ Physical readiness, on-call policy, relevant source identity, actual scheduling,
 halt/cancellation, and human release gates remain enforced. No generic "continue"
 message approves quality, publication, Remove RC Tags, or Beta Play Store start.
 
-## Optional 7:00 AM background accelerator (`morning-step-drain`)
+## Optional background accelerator (`release-drainer`)
 
 ```powershell
 python -m orchestrator.cli automation plan --release 2026-12 --json
 python -m orchestrator.cli automation obligations --release 2026-12 --json
+python -m orchestrator.cli drain --release 2026-12 --deliver
 ```
 
 Automations in `config/automations.yaml` act purely as non-blocking convenience
 accelerators rather than hard dependencies:
-- **`morning-step-drain`** runs once daily at **7:00 AM** (`every day at 7am`) to
-  execute and drain all eligible non-blocking steps (`next --deliver`), reconcile
-  in-flight async pipelines once, deliver any due morning owner digest (`tick --deliver`),
-  and park cleanly at the next human-in-the-loop gate before the workday starts.
+- **`release-drainer`** runs every 2 hours during the workday (`07:00-19:00/2h`) to
+  execute and drain eligible non-blocking steps (`drain --deliver`), reconcile
+  in-flight async pipelines and ring bakes, append structured audit entries to
+  `drain-runs.jsonl`, and send paced Scout-bot + email calls-to-action when human
+  input is needed.
 - Disabling or deleting any automation in Scout never blocks readiness, `status`,
-  or interactive progression, and background runs never auto-resurrect deleted workers.
-- Interactive sessions and `--scheduled` background runs serialize through
+  or manual progression, and background runs never auto-resurrect deleted workers.
+- Chat sessions and `--scheduled` background runs serialize through
   `<runs-root>/<release>/.state.lock` and durable pre-IO claims (`D.claim` /
   `write_review.authorize`), preventing race conditions or duplicate execution.
 
-## Connector routing and compact state
+## Environment profiles (`test` vs `prod`) and connector routing
 
-Structured WorkIQ fetch accepts actual supported exposed tool names or a verified
-existing native launcher. The adapter preserves wrapper argv, `shell=False`, literal
-URLs, exact owner/resource binding, JSON validation, and explicit denial.
+Outbound communications and artifact prefixes are controlled by
+[config/environment.yaml](config/environment.yaml) (`active_profile: test` by
+default for safe pre-launch rehearsals; switch to `prod` with
+`python -m orchestrator.cli set-profile --profile prod` when launching live).
 
-`workiq-read --route-file <temporary-route.json>` reuses a fresh discovery descriptor
-across pagination calls. Launcher changes or expiration require rediscovery, never
-raw-binary bypass, synthesized directory evidence, or alternate identity after denial.
+Structured M365 Graph reads (`m365_access`, roster expansion, `workiq-read`) use
+persistent Agency MCP (`agency.exe mcp workiq`) first and fall back to the verified
+local WorkIQ CLI wrapper only if Agency is unavailable, preserving `shell=False`,
+literal URLs, exact owner/resource binding, JSON validation, and explicit denial.
 
 State contains compact facts/receipts. Immutable RC evidence lives under
 `evidence\rc<N>`; bulky step, recovery, execution, resource, and delivery bodies
@@ -314,13 +323,13 @@ no automatic provider refetch. Keep the whole release bundle together.
 
 ## Honest implementation coverage
 
-Provider-backed operations exist through rollout-start work. Configured dummy
-operations are **manual-only**, not automatic `Done` results. They stop with an
-explicit unsupported-operation message and accept a specific owner-attested
-`record-fact` completion when work was actually performed.
+Provider-backed operations exist through Phase 6 (`monitor` ring bakes and
+Play Store stage promotions). Remaining Phase 7 (`partner`) human operations
+record explicit owner-attested completion (`done` / `record-fact` /
+`complete-manually`) when work is performed.
 
 Progress distinguishes verified, owner-attested, waived, and manual-only coverage.
-Checklist traversal is not proof of rollout, partner-store delivery, or hotfix execution.
+Checklist traversal is not proof of rollout or partner-store delivery.
 
 ## Extending and validating
 

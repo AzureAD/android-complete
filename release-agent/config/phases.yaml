@@ -110,22 +110,5 @@ phases:
       - { id: approvals, name: "Track partner approvals + final notice", kind: human_action, depends_on: [china, samsung, ngms] }
       - { id: review_times, name: "Maintain review-times table", kind: human_action, depends_on: [approvals] }
 
-  - id: hotfix
-    name: "Hotfix (conditional)"
-    conditional: true
-    depends_on: []
-    steps:
-      - { id: cherry, name: "Cherry-pick PRs", kind: human_action, depends_on: [] }
-      - { id: rebuild, name: "Rebuild + retain hotfix build", kind: human_action, depends_on: [cherry] }
-      - { id: smoke, name: "P0 smoke subset", kind: approval_gate, depends_on: [rebuild] }
-      - { id: expedite, name: "Expedited rollout", kind: human_action, depends_on: [smoke] }
-      - { id: alpha_orgs, name: "Track alpha-mitigation orgs to remove", kind: human_action, depends_on: [expedite] }
-
-  - id: close
-    name: "Release Close"
-    depends_on: [monitor, partner]
-    steps:
-      - { id: closeout, name: "Close-out checklist (approvals/comms/bugs)", kind: human_action, depends_on: [partner.approvals, monitor.bake_prod_100] }
-      - { id: done, name: "Release complete", kind: approval_gate, depends_on: [closeout] }
 
 

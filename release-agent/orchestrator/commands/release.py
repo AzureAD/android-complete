@@ -615,7 +615,7 @@ def register(sub):
     rs.add_argument("--reason", default="", help="Why (optional)")
     rs.set_defaults(func=cmd_resume)
 
-    ac = sub.add_parser("activate", help="Turn on a conditional phase (e.g. hotfix)")
+    ac = sub.add_parser("activate", help="Turn on a conditional phase")
     ac.add_argument("--release", required=True)
     ac.add_argument("--phase", required=True)
     ac.set_defaults(func=cmd_activate)

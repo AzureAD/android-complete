@@ -63,7 +63,6 @@ CORE_CASES = {
     "test_core.py": frozenset({
         "test_full_flow_replay_completes",
         "test_persistence_roundtrip",
-        "test_conditional_hotfix_excluded_by_default",
         "test_state_lock_is_exclusive_then_releases",
         "test_step_modules_and_config_stay_in_sync",
         "test_failing_agent_requires_skip_override_not_done",

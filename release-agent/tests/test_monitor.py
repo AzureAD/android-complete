@@ -139,9 +139,8 @@ def test_monitor_nine_step_dag_and_downstream_wiring():
     for sid in ("china", "samsung", "ngms", "teams_dev"):
         step = next(s for s in partner["steps"] if s["id"] == sid)
         assert step["depends_on"] == ["monitor.bake_prod_100"]
-    close = next(p for p in wf["phases"] if p["id"] == "close")
-    closeout = next(s for s in close["steps"] if s["id"] == "closeout")
-    assert "monitor.bake_prod_100" in closeout["depends_on"]
+    phase_ids = {p["id"] for p in wf["phases"]}
+    assert "hotfix" not in phase_ids and "close" not in phase_ids
 
 
 def test_bake_beta_waits_for_stage_then_two_business_days_then_clears():

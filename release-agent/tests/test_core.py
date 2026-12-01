@@ -293,16 +293,6 @@ def test_persistence_roundtrip():
 
 
 
-def test_conditional_hotfix_excluded_by_default():
-    st, orch = _orch()
-    selection = orch.scheduling()
-    assert not selection.phase("hotfix").included
-    assert all(candidate.step.phase_id != "hotfix" for candidate in selection.runnable)
-    assert not st.is_done("hotfix", "cherry")
-
-
-
-
 # ---- manual overrides ----
 
 def test_reopen_step():

@@ -86,8 +86,6 @@ def test_actual_phase_config_queue_matches_scheduler_and_frontier(phase):
     st = ReleaseState(release_id="2026-12", ccd="2026-12-09",
                       owner_email="owner@example.test", timezone="UTC")
     _active_phase(st, phase)
-    if phase == "hotfix":
-        st.active_conditionals.append("hotfix")
     orch = Orchestrator(CONFIG, st, step_defaults={}, as_of=date(2027, 1, 30))
     selection = orch.scheduling()
     report = orch.status_report()
