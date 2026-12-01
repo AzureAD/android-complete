@@ -339,10 +339,12 @@ denial/outage handling, restart and teammate handoff on an explicitly selected
 test Feature. Broader planning/delivery capability is implemented but should not
 be declared rollout-ready before that pilot and human-graded evaluations.
 
-## Install: chat only by default
+## Install
 
-Requirements: Node.js 24+ and npm. The declared Copilot SDK includes its supported
-runtime; authentication uses the developer's existing Copilot account.
+Requirements: Node.js 24+ and npm (on Windows, `install.ps1` automatically
+installs `OpenJS.NodeJS.LTS` via `winget` if Node.js is missing or below 24).
+The declared Copilot SDK includes its supported runtime; authentication uses the
+developer's existing Copilot account.
 
 From the repository root:
 
@@ -350,11 +352,20 @@ From the repository root:
 .\tools\software-factory\install.ps1
 ```
 
-This installs/checks the core, not the frontend. By default (without
-`-RegisterCommand`), it does not change PowerShell profiles, create
-branches/worktrees, authenticate accounts, or run paid agents. To also install
-the optional web UI and register the `sf-dashboard` and `sf-doctor` PowerShell
-commands, see [Optional web UI](#optional-web-ui).
+By default in a full local checkout, `install.ps1` checks/installs Node.js 24+
+via `winget`, installs and checks the core, builds the Web Studio UI, and
+registers a guarded `sf-dashboard` / `sf-doctor` block in your PowerShell
+`$PROFILE` (skipped automatically in CI when `CI=true` or `TF_BUILD=True`). It
+never creates branches/worktrees, authenticates accounts, or runs paid agents.
+
+Opt-out and advanced flags:
+- `-NoWebUI`: chat-only setup without installing/building the web UI
+- `-NoProfile`: skip registering `sf-dashboard` and `sf-doctor` in `$PROFILE`
+- `-NoNodeInstall`: skip automatic `winget` Node.js installation if Node 24+ is missing
+- `-ProfilePath <path>`: target a custom PowerShell profile path
+- `-CheckRuntime`: also run the zero-agent native workflow registration/recovery check
+
+See [Optional web UI](#optional-web-ui) for dashboard launch flags and raw server usage.
 Setup explicitly includes npm optional dependencies and verifies the SDK's
 matching platform runtime and native files before reporting success. These
 optional packages are required for Software Factory execution, even though npm
@@ -669,30 +680,32 @@ recovery; removing a cap does not silently restart an old run.
 
 ## Optional web UI
 
-For the quickest team setup (installs core + web UI and registers `sf-dashboard`
-and `sf-doctor` in your PowerShell `$PROFILE`):
+One-time setup installs core + Web Studio (including Node.js 24+ via `winget`
+if needed) and registers `sf-dashboard` and `sf-doctor` in your PowerShell
+`$PROFILE`:
 
 ```powershell
-.\tools\software-factory\install.ps1 -WebUI -RegisterCommand
+.\tools\software-factory\install.ps1
 # Open a new PowerShell window (or run `. $PROFILE`), then launch from anywhere:
 sf-dashboard
 ```
 
-Passing `-RegisterCommand` inserts a guarded, idempotent block into `$PROFILE`
-(or an explicit `-ProfilePath`) so removing or moving the checkout never breaks
-PowerShell startup; plain `install.ps1` never touches `$PROFILE`. `sf-doctor`
-runs `node cli.ts doctor` from any directory.
+The profile block is guarded and idempotent so removing or moving the checkout
+never breaks PowerShell startup. Pass `-NoProfile` (or run in CI) to skip
+profile edits, `-NoWebUI` for chat-only setup, or `-NoNodeInstall` to skip
+automatic `winget` Node.js installation. `sf-doctor` runs `node cli.ts doctor`
+from any directory.
 
-You can also run the launcher script directly without modifying `$PROFILE`:
+You can also run the launcher script directly without touching `$PROFILE`:
 
 ```powershell
 .\tools\software-factory\sf-dashboard.ps1
 ```
 
 `sf-dashboard` / `sf-dashboard.ps1` validates Node.js 24+, auto-bootstraps
-missing core or web UI build artifacts on first run, starts the local server,
-and opens the verified loopback URL (`http://127.0.0.1:<port>`) in your default
-browser. Supported flags:
+missing core or web UI build artifacts on first run (with `-NoProfile`), starts
+the local server, and opens the verified loopback URL (`http://127.0.0.1:<port>`)
+in your default browser. Supported flags:
 
 - `-Port <0-65535>`: request a specific loopback port (default picks `49629` with automatic free-port fallback)
 - `-NoOpen`: start the server without opening a browser tab
@@ -702,7 +715,7 @@ browser. Supported flags:
 To run the raw server directly without auto-bootstrapping or opening a browser:
 
 ```powershell
-.\tools\software-factory\install.ps1 -WebUI
+.\tools\software-factory\install.ps1 -NoProfile
 node .\tools\software-factory\cli.ts serve
 ```
 

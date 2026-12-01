@@ -17,19 +17,19 @@ Dynamic Workflows from Copilot app chat, Copilot CLI chat, or an optional local 
 
 **Quick Start (dashboard + chat)**: Follow the
 [5-minute Quick Start](AI%20Driven%20Development%20Guide.md#quick-start-5-minutes),
-or install the dashboard and register `sf-dashboard` / `sf-doctor` in your
-PowerShell profile:
+or run the one-time setup from the repository root:
 ```powershell
-.\tools\software-factory\install.ps1 -WebUI -RegisterCommand
+.\tools\software-factory\install.ps1
 # Open a new PowerShell window (or run `. $PROFILE`), then launch from anywhere:
 sf-dashboard
 ```
 
-Prefer chat-only without the web UI or profile registration? Install just the
-shared core (or see [Software Factory](tools/software-factory/README.md)):
-```powershell
-.\tools\software-factory\install.ps1
-```
+`install.ps1` automatically checks/installs Node.js 24+ (via `winget`), installs
+Software Factory + Web Studio, and registers `sf-dashboard` and `sf-doctor` in
+your PowerShell `$PROFILE`. For opt-out flags (`-NoWebUI`, `-NoProfile`,
+`-NoNodeInstall`), direct launch without modifying `$PROFILE`
+(`.\tools\software-factory\sf-dashboard.ps1`), and full documentation, see
+[Software Factory](tools/software-factory/README.md).
 
 The shared core covers requirements, guarded design, reviewed planning, separate
 backlog/dispatch approvals, provider operations, monitoring, and native recovery.

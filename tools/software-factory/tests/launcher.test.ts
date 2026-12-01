@@ -9,7 +9,31 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const factoryRoot = fileURLToPath(new URL("../", import.meta.url));
-const pwsh = "pwsh";
+const pwsh = (() => {
+    try {
+        const cmd = process.platform === "win32" ? "where.exe" : "which";
+        const resolved = execFileSync(cmd, ["pwsh"], { encoding: "utf8", stdio: "pipe" })
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .find((line) => line.length > 0 && existsSync(line));
+        return resolved || "pwsh";
+    } catch {
+        return "pwsh";
+    }
+})();
+
+function normalizePowerShellError(text: string): string {
+    return text
+        .replace(/\x1b\[[0-9;]*m/g, "")
+        .replace(/\r?\n\s*\|\s*/g, " ")
+        .replace(/\s+/g, " ");
+}
+function cleanCiEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...base };
+    delete env.CI;
+    delete env.TF_BUILD;
+    return env;
+}
 
 function isProcessAlive(pid: number): boolean {
     try {
@@ -64,12 +88,30 @@ async function waitForExit(child: ChildProcess, timeoutMs = 15_000): Promise<num
     });
 }
 
-function createInstallFixture(baseDir: string, options: { includeProfileScript?: boolean } = {}): { root: string; env: NodeJS.ProcessEnv; script: string } {
+function createInstallFixture(
+    baseDir: string,
+    options: {
+        includeProfileScript?: boolean;
+        includeWebUi?: boolean;
+        includeStubCli?: boolean;
+    } = {},
+): { root: string; env: NodeJS.ProcessEnv; script: string; npmLog: string } {
     mkdirSync(baseDir, { recursive: true });
     copyFileSync(path.join(factoryRoot, "install.ps1"), path.join(baseDir, "install.ps1"));
     copyFileSync(path.join(factoryRoot, "package.json"), path.join(baseDir, "package.json"));
     if (options.includeProfileScript !== false) {
         copyFileSync(path.join(factoryRoot, "profile.ps1"), path.join(baseDir, "profile.ps1"));
+    }
+    if (options.includeWebUi) {
+        mkdirSync(path.join(baseDir, "web"), { recursive: true });
+        writeFileSync(path.join(baseDir, "web", "package.json"), JSON.stringify({ name: "stub-web", scripts: { build: "echo built" } }), "utf8");
+    }
+    if (options.includeStubCli) {
+        writeFileSync(
+            path.join(baseDir, "cli.ts"),
+            'console.log(JSON.stringify({ product: "Software Factory", stub: true }));\n',
+            "utf8",
+        );
     }
     mkdirSync(path.join(baseDir, "core"), { recursive: true });
     for (const file of ["contracts.ts", "doctor.ts", "runtime-health.ts"]) {
@@ -83,62 +125,50 @@ function createInstallFixture(baseDir: string, options: { includeProfileScript?:
 
     const fakeBin = path.join(baseDir, "bin");
     mkdirSync(fakeBin, { recursive: true });
+    const npmLog = path.join(baseDir, "npm-calls.log");
     if (process.platform === "win32") {
-        writeFileSync(path.join(fakeBin, "npm.cmd"), "@echo off\r\nexit /b 0\r\n");
+        writeFileSync(path.join(fakeBin, "npm.cmd"), `@echo off\r\necho %*>>"${npmLog}"\r\nexit /b 0\r\n`);
     } else {
-        writeFileSync(path.join(fakeBin, "npm"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        writeFileSync(path.join(fakeBin, "npm"), `#!/bin/sh\necho "$*" >> "${npmLog}"\nexit 0\n`, { mode: 0o755 });
     }
-    const env = { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}` };
-    return { root: baseDir, env, script: path.join(baseDir, "install.ps1") };
+    const env = { ...cleanCiEnv(), PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}` };
+    return { root: baseDir, env, script: path.join(baseDir, "install.ps1"), npmLog };
 }
 
-test("install.ps1 -RegisterCommand manages an isolated PowerShell profile block idempotently and default install never touches profiles", () => {
+test("install.ps1 defaults to building Web UI and registering sf-dashboard/sf-doctor idempotently without extra flags", () => {
     const tempBase = mkdtempSync(path.join(tmpdir(), "sf-install-profile-test-"));
     try {
-        const fixtureA = createInstallFixture(path.join(tempBase, "checkout-a"));
-        const fixtureB = createInstallFixture(path.join(tempBase, "checkout-b"));
+        const fixtureA = createInstallFixture(path.join(tempBase, "checkout-a"), { includeWebUi: true, includeStubCli: true });
+        const fixtureB = createInstallFixture(path.join(tempBase, "checkout-b"), { includeWebUi: true, includeStubCli: true });
         const fixtureNoProfile = createInstallFixture(path.join(tempBase, "checkout-no-profile"), { includeProfileScript: false });
         const isolatedProfile = path.join(tempBase, "nested", "profile", "Microsoft.PowerShell_profile.ps1");
 
-        // 1. Default install without -RegisterCommand never creates or touches ProfilePath.
-        execFileSync(pwsh, ["-NoProfile", "-File", fixtureA.script, "-ProfilePath", isolatedProfile], {
-            env: fixtureA.env,
-            encoding: "utf8",
-            stdio: "pipe",
-        });
-        assert.equal(existsSync(isolatedProfile), false, "Default install.ps1 must not create or modify any profile file");
-
-        // 2. -RegisterCommand fails fast if profile.ps1 is missing.
-        assert.throws(
-            () => execFileSync(pwsh, ["-NoProfile", "-File", fixtureNoProfile.script, "-RegisterCommand", "-ProfilePath", isolatedProfile], {
-                env: fixtureNoProfile.env,
-                encoding: "utf8",
-                stdio: "pipe",
-            }),
-            /profile\.ps1.*not present/i,
-        );
-        assert.equal(existsSync(isolatedProfile), false);
-
-        // 3. -RegisterCommand creates parent directory + profile with guarded marked block.
+        // 1. Default install.ps1 (with isolated -ProfilePath) builds core + Web UI and registers profile without -WebUI or -RegisterCommand.
         const firstOut = execFileSync(
             pwsh,
-            ["-NoProfile", "-File", fixtureA.script, "-RegisterCommand", "-ProfilePath", isolatedProfile],
+            ["-NoProfile", "-File", fixtureA.script, "-ProfilePath", isolatedProfile],
             { env: fixtureA.env, encoding: "utf8", stdio: "pipe" },
         );
         assert.match(firstOut, /Registered 'sf-dashboard' and 'sf-doctor'/);
-        assert.match(firstOut, /\. \$PROFILE/);
+        assert.match(firstOut, /Dashboard ready:.*sf-dashboard/);
+        const npmCalls = readFileSync(fixtureA.npmLog, "utf8");
+        assert.match(npmCalls, /--prefix.*checkout-a.*ci/);
+        assert.match(npmCalls, /--prefix.*checkout-a.*run check/);
+        assert.match(npmCalls, /--prefix.*checkout-a[\\/]web.*ci/);
+        assert.match(npmCalls, /--prefix.*checkout-a[\\/]web.*run build/);
+
         const firstContent = readFileSync(isolatedProfile, "utf8");
         assert.match(firstContent, /# >>> software-factory >>>/);
         assert.match(firstContent, /# <<< software-factory <<</);
         assert.match(firstContent, /if \(Test-Path -LiteralPath '.*checkout-a[\\/]profile\.ps1'\) \{ \. '.*checkout-a[\\/]profile\.ps1' \}/);
 
-        // 4. Add unrelated user content before and after the block, then re-run twice (idempotent + path update).
+        // 2. Add unrelated user content before and after the block, then re-run (idempotent + checkout path update).
         const wrappedContent = `# user-before\n$env:CUSTOM_PRE = 'keep-pre'\n\n${firstContent}\n# user-after\n$env:CUSTOM_POST = 'keep-post'\n`;
         writeFileSync(isolatedProfile, wrappedContent, "utf8");
 
         execFileSync(
             pwsh,
-            ["-NoProfile", "-File", fixtureA.script, "-RegisterCommand", "-ProfilePath", isolatedProfile],
+            ["-NoProfile", "-File", fixtureA.script, "-ProfilePath", isolatedProfile],
             { env: fixtureA.env, encoding: "utf8", stdio: "pipe" },
         );
         const repeatedContent = readFileSync(isolatedProfile, "utf8");
@@ -152,7 +182,7 @@ test("install.ps1 -RegisterCommand manages an isolated PowerShell profile block 
         // Updating from checkout-b replaces the path in-place without duplicating or disturbing surrounding lines.
         execFileSync(
             pwsh,
-            ["-NoProfile", "-File", fixtureB.script, "-RegisterCommand", "-ProfilePath", isolatedProfile],
+            ["-NoProfile", "-File", fixtureB.script, "-ProfilePath", isolatedProfile],
             { env: fixtureB.env, encoding: "utf8", stdio: "pipe" },
         );
         const updatedContent = readFileSync(isolatedProfile, "utf8");
@@ -162,10 +192,20 @@ test("install.ps1 -RegisterCommand manages an isolated PowerShell profile block 
         assert.match(updatedContent, /\$env:CUSTOM_PRE = 'keep-pre'/);
         assert.match(updatedContent, /\$env:CUSTOM_POST = 'keep-post'/);
 
-        // 5. Incomplete marker block fails cleanly rather than corrupting the profile.
+        // 3. -RegisterCommand fails fast if profile.ps1 is missing.
+        assert.throws(
+            () => execFileSync(pwsh, ["-NoProfile", "-File", fixtureNoProfile.script, "-RegisterCommand", "-ProfilePath", isolatedProfile], {
+                env: fixtureNoProfile.env,
+                encoding: "utf8",
+                stdio: "pipe",
+            }),
+            /profile\.ps1.*not present/i,
+        );
+
+        // 4. Incomplete marker block fails cleanly rather than corrupting the profile.
         writeFileSync(isolatedProfile, "# user-line\n# >>> software-factory >>>\nWrite-Host 'broken'\n", "utf8");
         assert.throws(
-            () => execFileSync(pwsh, ["-NoProfile", "-File", fixtureA.script, "-RegisterCommand", "-ProfilePath", isolatedProfile], {
+            () => execFileSync(pwsh, ["-NoProfile", "-File", fixtureA.script, "-ProfilePath", isolatedProfile], {
                 env: fixtureA.env,
                 encoding: "utf8",
                 stdio: "pipe",
@@ -174,6 +214,198 @@ test("install.ps1 -RegisterCommand manages an isolated PowerShell profile block 
         );
     } finally {
         rmSync(tempBase, { recursive: true, force: true });
+    }
+});
+
+test("install.ps1 supports -NoWebUI, -NoProfile, conflict checks, and skips profile edits in CI unless explicitly requested", () => {
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-install-optout-test-"));
+    try {
+        const fixture = createInstallFixture(path.join(tempBase, "checkout"), { includeWebUi: true, includeStubCli: true });
+        const optOutProfile = path.join(tempBase, "optout-profile.ps1");
+
+        // 1. Conflicting flags fail fast.
+        assert.throws(
+            () => execFileSync(pwsh, ["-NoProfile", "-File", fixture.script, "-WebUI", "-NoWebUI", "-ProfilePath", optOutProfile], {
+                env: fixture.env,
+                encoding: "utf8",
+                stdio: "pipe",
+            }),
+            /Cannot pass both -WebUI and -NoWebUI/i,
+        );
+        assert.throws(
+            () => execFileSync(pwsh, ["-NoProfile", "-File", fixture.script, "-RegisterCommand", "-NoProfile", "-ProfilePath", optOutProfile], {
+                env: fixture.env,
+                encoding: "utf8",
+                stdio: "pipe",
+            }),
+            /Cannot pass both -RegisterCommand and -NoProfile/i,
+        );
+
+        // 2. -NoWebUI and -NoProfile skip web build and leave profile untouched.
+        const out = execFileSync(
+            pwsh,
+            ["-NoProfile", "-File", fixture.script, "-NoWebUI", "-NoProfile", "-ProfilePath", optOutProfile],
+            { env: fixture.env, encoding: "utf8", stdio: "pipe" },
+        );
+        assert.equal(existsSync(optOutProfile), false, "-NoProfile must not create or modify profile");
+        assert.doesNotMatch(out, /Dashboard ready:/);
+        const npmCalls = readFileSync(fixture.npmLog, "utf8");
+        assert.doesNotMatch(npmCalls, /checkout[\\/]web/);
+
+        // 3. CI=true skips profile edits by default (redirecting $PROFILE in the child shell so real profile is never at risk).
+        const ciDefaultProfile = path.join(tempBase, "ci-default-profile.ps1");
+        const escapedScript = fixture.script.replace(/'/g, "''");
+        const escapedCiProfile = ciDefaultProfile.replace(/'/g, "''");
+        execFileSync(
+            pwsh,
+            ["-NoProfile", "-Command", `$PROFILE = '${escapedCiProfile}'; & '${escapedScript}' -NoWebUI`],
+            { env: { ...fixture.env, CI: "true" }, encoding: "utf8", stdio: "pipe" },
+        );
+        assert.equal(existsSync(ciDefaultProfile), false, "CI=true must skip profile edits unless explicitly requested");
+
+        // TF_BUILD=True also skips profile edits by default.
+        execFileSync(
+            pwsh,
+            ["-NoProfile", "-Command", `$PROFILE = '${escapedCiProfile}'; & '${escapedScript}' -NoWebUI`],
+            { env: { ...fixture.env, TF_BUILD: "True" }, encoding: "utf8", stdio: "pipe" },
+        );
+        assert.equal(existsSync(ciDefaultProfile), false, "TF_BUILD=True must skip profile edits unless explicitly requested");
+
+        // 4. CI=true with explicit -RegisterCommand still writes to the target profile.
+        execFileSync(
+            pwsh,
+            ["-NoProfile", "-Command", `$PROFILE = '${escapedCiProfile}'; & '${escapedScript}' -NoWebUI -RegisterCommand`],
+            { env: { ...fixture.env, CI: "true" }, encoding: "utf8", stdio: "pipe" },
+        );
+        assert.equal(existsSync(ciDefaultProfile), true, "-RegisterCommand must override CI skip");
+
+        // 5. CI=true with explicit -ProfilePath still writes to that profile.
+        const ciExplicitProfile = path.join(tempBase, "ci-explicit-profile.ps1");
+        execFileSync(
+            pwsh,
+            ["-NoProfile", "-File", fixture.script, "-NoWebUI", "-ProfilePath", ciExplicitProfile],
+            { env: { ...fixture.env, CI: "true" }, encoding: "utf8", stdio: "pipe" },
+        );
+        assert.equal(existsSync(ciExplicitProfile), true, "-ProfilePath must override CI skip");
+    } finally {
+        rmSync(tempBase, { recursive: true, force: true });
+    }
+});
+
+test("install.ps1 auto-installs Node 24+ via winget when missing and produces actionable errors when unavailable or shadowed", { skip: process.platform !== "win32" }, () => {
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-install-node-test-"));
+    try {
+        const systemRoot = process.env.SystemRoot || "C:\\Windows";
+        const minimalSysPath = path.join(systemRoot, "System32");
+
+        // Case 1: Missing node + stub winget available -> invokes exact winget command and completes setup.
+        const fixtureAuto = createInstallFixture(path.join(tempBase, "auto-install"), { includeStubCli: true });
+        const autoBin = path.join(fixtureAuto.root, "bin");
+        const wingetLog = path.join(tempBase, "winget-auto.log");
+        const realNode = process.execPath;
+        writeFileSync(
+            path.join(autoBin, "winget.cmd"),
+            [
+                "@echo off",
+                `echo %*>>"${wingetLog}"`,
+                `> "${path.join(autoBin, "node.cmd")}" echo @echo off`,
+                `>> "${path.join(autoBin, "node.cmd")}" echo if "%%~1"=="--version" (echo v24.1.0 ^& exit /b 0)`,
+                `>> "${path.join(autoBin, "node.cmd")}" echo "${realNode}" %%*`,
+                "exit /b 0",
+            ].join("\r\n") + "\r\n",
+            "utf8",
+        );
+        const autoEnv: NodeJS.ProcessEnv = {
+            ...cleanCiEnv(),
+            PATH: `${autoBin}${path.delimiter}${minimalSysPath}`,
+        };
+        const autoOut = execFileSync(
+            pwsh,
+            ["-NoProfile", "-File", fixtureAuto.script, "-NoProfile", "-NoWebUI"],
+            { env: autoEnv, encoding: "utf8", stdio: "pipe" },
+        );
+        assert.match(autoOut, /Installing OpenJS\.NodeJS\.LTS via winget/i);
+        assert.match(autoOut, /Software Factory core is installed/);
+        const wingetArgs = readFileSync(wingetLog, "utf8");
+        assert.match(
+            wingetArgs,
+            /install --id OpenJS\.NodeJS\.LTS --exact --accept-package-agreements --accept-source-agreements/,
+        );
+
+        // Case 2: Missing node + no winget on PATH -> actionable error, never CommandNotFoundException.
+        const fixtureNoWinget = createInstallFixture(path.join(tempBase, "no-winget"), { includeStubCli: true });
+        const noWingetBin = path.join(fixtureNoWinget.root, "bin");
+        const noWingetEnv: NodeJS.ProcessEnv = {
+            ...cleanCiEnv(),
+            PATH: `${noWingetBin}${path.delimiter}${minimalSysPath}`,
+        };
+        let noWingetError = "";
+        try {
+            execFileSync(
+                pwsh,
+                ["-NoProfile", "-File", fixtureNoWinget.script, "-NoProfile", "-NoWebUI"],
+                { env: noWingetEnv, encoding: "utf8", stdio: "pipe" },
+            );
+            assert.fail("Expected install.ps1 to fail when node and winget are unavailable");
+        } catch (err) {
+            const e = err as { stderr?: string; stdout?: string; message?: string };
+            noWingetError = `${e.stderr ?? ""}\n${e.stdout ?? ""}\n${e.message ?? ""}`;
+        }
+        assert.match(normalizePowerShellError(noWingetError), /winget install --id OpenJS\.NodeJS\.LTS --exact/i);
+        assert.match(normalizePowerShellError(noWingetError), /https:\/\/nodejs\.org\//i);
+        assert.doesNotMatch(noWingetError, /CommandNotFoundException/i);
+
+        // Case 3: Older node (v20) still shadows PATH after winget succeeds -> clear actionable error.
+        const fixtureShadow = createInstallFixture(path.join(tempBase, "shadow-node"), { includeStubCli: true });
+        const shadowBin = path.join(fixtureShadow.root, "bin");
+        const shadowWingetLog = path.join(tempBase, "winget-shadow.log");
+        writeFileSync(path.join(shadowBin, "node.cmd"), "@echo off\r\necho v20.11.0\r\nexit /b 0\r\n", "utf8");
+        writeFileSync(
+            path.join(shadowBin, "winget.cmd"),
+            `@echo off\r\necho %*>>"${shadowWingetLog}"\r\nexit /b 0\r\n`,
+            "utf8",
+        );
+        const shadowEnv: NodeJS.ProcessEnv = {
+            ...cleanCiEnv(),
+            PATH: `${shadowBin}${path.delimiter}${minimalSysPath}`,
+        };
+        let shadowError = "";
+        try {
+            execFileSync(
+                pwsh,
+                ["-NoProfile", "-File", fixtureShadow.script, "-NoProfile", "-NoWebUI"],
+                { env: shadowEnv, encoding: "utf8", stdio: "pipe" },
+            );
+            assert.fail("Expected install.ps1 to fail when older node shadows PATH");
+        } catch (err) {
+            const e = err as { stderr?: string; stdout?: string; message?: string };
+            shadowError = `${e.stderr ?? ""}\n${e.stdout ?? ""}\n${e.message ?? ""}`;
+        }
+        assert.match(readFileSync(shadowWingetLog, "utf8"), /install --id OpenJS\.NodeJS\.LTS --exact/);
+        const normalizedShadowError = normalizePowerShellError(shadowError);
+        assert.match(normalizedShadowError, /v20\.11\.0/);
+        assert.match(normalizedShadowError, /new PowerShell window/i);
+        assert.match(normalizedShadowError, /winget install --id OpenJS\.NodeJS\.LTS --exact/i);
+
+        // Case 4: sf-dashboard.ps1 with missing node points to install.ps1 and winget command.
+        let dashboardError = "";
+        try {
+            execFileSync(
+                pwsh,
+                ["-NoProfile", "-File", path.join(factoryRoot, "sf-dashboard.ps1"), "-NoOpen"],
+                { env: noWingetEnv, encoding: "utf8", stdio: "pipe" },
+            );
+            assert.fail("Expected sf-dashboard.ps1 to fail when node is missing");
+        } catch (err) {
+            const e = err as { stderr?: string; stdout?: string; message?: string };
+            dashboardError = `${e.stderr ?? ""}\n${e.stdout ?? ""}\n${e.message ?? ""}`;
+        }
+        const normalizedDashboardError = normalizePowerShellError(dashboardError);
+        assert.match(normalizedDashboardError, /install\.ps1/i);
+        assert.match(normalizedDashboardError, /winget install --id OpenJS\.NodeJS\.LTS --exact/i);
+        assert.doesNotMatch(dashboardError, /CommandNotFoundException/i);
+    } finally {
+        rmSync(tempBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
 });
 

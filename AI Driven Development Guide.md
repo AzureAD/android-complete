@@ -11,17 +11,21 @@ the optional dashboard. There is no separate editor orchestration mode.
 
 ### 1. One-time setup
 
-Requires **Node.js 24+** (`node --version`). From the repository root in PowerShell:
+From the repository root in PowerShell:
 
 ```powershell
-.\tools\software-factory\install.ps1 -WebUI -RegisterCommand
+.\tools\software-factory\install.ps1
 ```
 
 Then open a new PowerShell window (or reload your current shell with `. $PROFILE`).
-This installs the core + Web UI and adds a guarded `sf-dashboard` / `sf-doctor`
-block to your PowerShell `$PROFILE` (removing or moving the checkout later will
-not break PowerShell startup). Prefer chat-only without profile edits? Run
-`.\tools\software-factory\install.ps1` instead.
+`install.ps1` automatically checks/installs **Node.js 24+** (via `winget`),
+installs Software Factory + Web Studio, and registers a guarded `sf-dashboard`
+/ `sf-doctor` block in your PowerShell `$PROFILE` (removing or moving the
+checkout later will not break PowerShell startup).
+
+Opt-out flags (optional): `-NoWebUI` (chat-only without building the web UI),
+`-NoProfile` (skip `$PROFILE` registration), and `-NoNodeInstall` (skip
+automatic `winget` Node.js installation).
 
 ### 2. Launch the dashboard from anywhere
 
@@ -29,9 +33,9 @@ not break PowerShell startup). Prefer chat-only without profile edits? Run
 sf-dashboard
 ```
 
-- Without profile registration, run `.\tools\software-factory\sf-dashboard.ps1`
-  from anywhere (it auto-bootstraps dependencies on first run and opens the
-  local loopback URL in your browser).
+- Without modifying `$PROFILE`, run `.\tools\software-factory\sf-dashboard.ps1`
+  from anywhere (it auto-bootstraps dependencies on first run without touching
+  `$PROFILE` and opens the local loopback URL in your browser).
 - Press `Ctrl+C` or run `sf-dashboard -Stop` to stop the server cleanly.
 - Run `sf-dashboard -Rebuild` after pulling Web UI updates, or `sf-doctor` to
   verify your local runtime.
@@ -67,7 +71,9 @@ ADO board mapping (`IdentityDivision/Engineering`).
 
 ## Setup
 
-From the repository root with Node.js 24+:
+From the repository root (auto-installs Node.js 24+ via `winget` if needed,
+installs core + Web Studio, and registers `sf-dashboard` / `sf-doctor` in
+`$PROFILE`; pass `-NoWebUI -NoProfile` for chat-only without profile edits):
 
 ```powershell
 .\tools\software-factory\install.ps1

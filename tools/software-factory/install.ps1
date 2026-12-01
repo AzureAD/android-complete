@@ -2,30 +2,128 @@
 [CmdletBinding()]
 param(
     [switch]$WebUI,
+    [switch]$NoWebUI,
     [switch]$CheckRuntime,
     [switch]$RegisterCommand,
+    [switch]$NoProfile,
+    [switch]$NoNodeInstall,
     [string]$ProfilePath
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($WebUI -and $NoWebUI) {
+    throw 'Cannot pass both -WebUI and -NoWebUI.'
+}
+if ($RegisterCommand -and $NoProfile) {
+    throw 'Cannot pass both -RegisterCommand and -NoProfile.'
+}
+
+function Get-NodeVersionInfo {
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($null -eq $nodeCmd) {
+        return [pscustomobject]@{
+            Found     = $false
+            Supported = $false
+            Version   = $null
+            Source    = $null
+        }
+    }
+    $verLines = @(& $nodeCmd.Source --version 2>$null)
+    $ver = if ($verLines.Count -gt 0) { ([string]$verLines[0]).Trim() } else { $null }
+    $major = 0
+    $supported = ($LASTEXITCODE -eq 0) -and (-not [string]::IsNullOrWhiteSpace($ver)) -and ($ver -match '^v(\d+)\.') -and [int]::TryParse($Matches[1], [ref]$major) -and ($major -ge 24)
+    return [pscustomobject]@{
+        Found     = $true
+        Supported = $supported
+        Version   = if ($null -ne $ver) { $ver } else { '' }
+        Source    = $nodeCmd.Source
+    }
+}
+
+function Update-ProcessPathFromRegistry {
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $entries = New-Object System.Collections.Generic.List[string]
+    $sources = @(
+        $env:PATH
+        [System.Environment]::GetEnvironmentVariable('Path', 'User')
+        [System.Environment]::GetEnvironmentVariable('Path', 'Machine')
+    )
+    foreach ($source in $sources) {
+        if ([string]::IsNullOrWhiteSpace($source)) { continue }
+        foreach ($part in ($source -split ';')) {
+            $trimmed = $part.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+            if ($seen.Add($trimmed)) {
+                $entries.Add($trimmed)
+            }
+        }
+    }
+    $defaultNodeDir = 'C:\Program Files\nodejs'
+    if ((Test-Path -LiteralPath $defaultNodeDir) -and $seen.Add($defaultNodeDir)) {
+        $entries.Add($defaultNodeDir)
+    }
+    $env:PATH = $entries -join ';'
+}
+
+$isWindowsHost = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
 $factoryRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 $cli = Join-Path $factoryRoot 'cli.ts'
 $web = Join-Path $factoryRoot 'web'
+$webPackageJson = Join-Path $web 'package.json'
 $profileScript = Join-Path $factoryRoot 'profile.ps1'
-$version = & node --version
-if ($LASTEXITCODE -ne 0 -or [int](($version -replace '^v', '') -split '\.')[0] -lt 24) {
-    throw 'Software Factory requires Node.js 24+. Install it before running setup.'
+
+$nodeInfo = Get-NodeVersionInfo
+if (-not $nodeInfo.Supported) {
+    $foundSummary = if ($nodeInfo.Found) {
+        "Found Node.js $($nodeInfo.Version) at '$($nodeInfo.Source)'."
+    } else {
+        'Node.js was not found on PATH.'
+    }
+    $wingetCmd = if ($isWindowsHost -and -not $NoNodeInstall) {
+        Get-Command winget -ErrorAction SilentlyContinue
+    } else {
+        $null
+    }
+
+    if ($null -ne $wingetCmd) {
+        Write-Host "Software Factory requires Node.js 24+. $foundSummary Installing OpenJS.NodeJS.LTS via winget..."
+        & $wingetCmd.Source install --id OpenJS.NodeJS.LTS --exact --accept-package-agreements --accept-source-agreements
+        if ($LASTEXITCODE -ne 0) {
+            throw "Software Factory requires Node.js 24+. Automatic installation via winget failed (exit code $LASTEXITCODE). Install Node.js 24+ manually with: winget install --id OpenJS.NodeJS.LTS --exact (or download from https://nodejs.org/), then open a new PowerShell window and re-run .\tools\software-factory\install.ps1."
+        }
+        Update-ProcessPathFromRegistry
+        $nodeInfo = Get-NodeVersionInfo
+        if (-not $nodeInfo.Supported) {
+            $afterSummary = if ($nodeInfo.Found) {
+                "PATH still resolves older Node.js $($nodeInfo.Version) at '$($nodeInfo.Source)' (for example from nvm or another version manager)."
+            } else {
+                'Node.js is still not visible on PATH in this shell.'
+            }
+            throw "Software Factory requires Node.js 24+. winget completed, but $afterSummary Open a new PowerShell window (or switch to Node 24+ in your version manager) and re-run .\tools\software-factory\install.ps1. Manual install: winget install --id OpenJS.NodeJS.LTS --exact (or https://nodejs.org/)."
+        }
+    } else {
+        throw "Software Factory requires Node.js 24+. $foundSummary Install Node.js 24+ with: winget install --id OpenJS.NodeJS.LTS --exact (or download from https://nodejs.org/), then open a new PowerShell window and re-run .\tools\software-factory\install.ps1."
+    }
 }
+
 $manifest = Get-Content -LiteralPath (Join-Path $factoryRoot 'package.json') -Raw | ConvertFrom-Json
-if ($WebUI -and -not (Test-Path -LiteralPath (Join-Path $web 'package.json'))) {
+$hasWebUI = Test-Path -LiteralPath $webPackageJson
+$hasProfileScript = Test-Path -LiteralPath $profileScript
+if ($WebUI -and -not $hasWebUI) {
     throw 'Optional Software Factory Web UI package (web/package.json) is not present in this checkout.'
 }
 if ($CheckRuntime -and (-not $manifest.scripts -or -not $manifest.scripts.PSObject.Properties['check:runtime'] -or -not (Test-Path -LiteralPath (Join-Path $factoryRoot 'runtime-check.ts')))) {
     throw 'The check:runtime script is not present in this checkout.'
 }
-if ($RegisterCommand -and -not (Test-Path -LiteralPath $profileScript)) {
+if ($RegisterCommand -and -not $hasProfileScript) {
     throw 'Software Factory PowerShell profile helper (profile.ps1) is not present in this checkout.'
 }
+
+$shouldBuildWebUI = (-not $NoWebUI) -and ($WebUI -or $hasWebUI)
+$isCi = ($env:CI -eq 'true') -or ($env:TF_BUILD -eq 'True')
+$hasExplicitProfilePath = -not [string]::IsNullOrWhiteSpace($ProfilePath)
+$shouldRegisterCommand = (-not $NoProfile) -and $hasProfileScript -and ($RegisterCommand -or $hasExplicitProfilePath -or (-not $isCi))
 
 # npm.ps1 re-evaluates its invocation; pass an ordinary variable, not $PSScriptRoot.
 & npm --prefix $factoryRoot ci --include=optional --include=dev --no-audit --no-fund
@@ -51,7 +149,7 @@ if ($LASTEXITCODE -ne 0) { throw 'The Copilot SDK platform runtime is missing or
 & npm --prefix $factoryRoot run check
 if ($LASTEXITCODE -ne 0) { throw 'Software Factory type check failed.' }
 
-if ($WebUI) {
+if ($shouldBuildWebUI) {
     & npm --prefix $web ci --include=optional --include=dev --no-audit --no-fund
     if ($LASTEXITCODE -ne 0) { throw 'Optional UI dependency installation failed.' }
     & npm --prefix $web run build
@@ -63,8 +161,8 @@ if ($CheckRuntime) {
     if ($LASTEXITCODE -ne 0) { throw 'Native workflow registration/recovery check failed. No paid agents were launched.' }
 }
 
-if ($RegisterCommand) {
-    $targetProfile = if ([string]::IsNullOrWhiteSpace($ProfilePath)) { $PROFILE } else { $ProfilePath }
+if ($shouldRegisterCommand) {
+    $targetProfile = if ($hasExplicitProfilePath) { $ProfilePath } else { $PROFILE }
     if ([string]::IsNullOrWhiteSpace($targetProfile)) {
         throw 'Unable to resolve PowerShell profile path. Pass -ProfilePath explicitly.'
     }
@@ -90,7 +188,7 @@ if ($RegisterCommand) {
     $hasEnd = $existing -match '(?m)^# <<< software-factory <<<\r?$'
     $blockRegex = New-Object System.Text.RegularExpressions.Regex('(?ms)^# >>> software-factory >>>\r?\n.*?^# <<< software-factory <<<')
     if (($hasStart -or $hasEnd) -and -not $blockRegex.IsMatch($existing)) {
-        throw "Existing PowerShell profile '$targetProfile' contains an incomplete or malformed software-factory marker block. Fix or remove it before re-running -RegisterCommand."
+        throw "Existing PowerShell profile '$targetProfile' contains an incomplete or malformed software-factory marker block. Fix or remove it before re-running setup."
     }
 
     if ($blockRegex.IsMatch($existing)) {
@@ -116,11 +214,12 @@ if ($RegisterCommand) {
 }
 
 Write-Host 'Software Factory core is installed. Start a new trusted Copilot app/CLI session in this repository.'
-if ($WebUI -and (Test-Path -LiteralPath $cli)) {
-    if ($RegisterCommand) {
-        Write-Host 'Optional UI: sf-dashboard (or .\tools\software-factory\sf-dashboard.ps1)'
+if ($shouldBuildWebUI -and (Test-Path -LiteralPath $cli)) {
+    if ($shouldRegisterCommand) {
+        Write-Host 'Dashboard ready: open a new PowerShell window (or run `. $PROFILE`), then run: sf-dashboard'
+        Write-Host 'Or launch directly without reloading your profile: .\tools\software-factory\sf-dashboard.ps1'
     } else {
-        Write-Host "Optional UI: .\tools\software-factory\sf-dashboard.ps1 (or node `"$cli`" serve)"
+        Write-Host "Dashboard ready: .\tools\software-factory\sf-dashboard.ps1 (or node `"$cli`" serve)"
     }
 }
 Write-Host 'No paid workflow, work item creation, or coding-agent dispatch was started.'

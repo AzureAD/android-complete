@@ -118,12 +118,13 @@ if ($null -ne $Port -and ($Port -lt 0 -or $Port -gt 65535)) {
 
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if ($null -eq $nodeCmd) {
-    throw 'Software Factory requires Node.js 24+. Install Node.js 24+ and ensure "node" is on PATH.'
+    throw 'Software Factory requires Node.js 24+. Run .\tools\software-factory\install.ps1 (which automatically installs Node.js 24+ via winget) or install manually with: winget install --id OpenJS.NodeJS.LTS --exact'
 }
-$nodeVersion = & $nodeCmd.Source --version
+$nodeVersionLines = @(& $nodeCmd.Source --version 2>$null)
+$nodeVersion = if ($nodeVersionLines.Count -gt 0) { ([string]$nodeVersionLines[0]).Trim() } else { $null }
 $majorVersion = 0
-if ($LASTEXITCODE -ne 0 -or -not ($nodeVersion -match '^v(\d+)\.') -or -not [int]::TryParse($Matches[1], [ref]$majorVersion) -or $majorVersion -lt 24) {
-    throw "Software Factory requires Node.js 24+. Found '$nodeVersion'. Install Node.js 24+ before launching the dashboard."
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($nodeVersion) -or -not ($nodeVersion -match '^v(\d+)\.') -or -not [int]::TryParse($Matches[1], [ref]$majorVersion) -or $majorVersion -lt 24) {
+    throw "Software Factory requires Node.js 24+. Found '$nodeVersion'. Run .\tools\software-factory\install.ps1 (which automatically installs Node.js 24+ via winget) or install manually with: winget install --id OpenJS.NodeJS.LTS --exact"
 }
 
 $isWindowsHost = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
@@ -164,8 +165,8 @@ if (-not (Test-Path -LiteralPath $cli)) {
 }
 
 if (-not (Test-Path -LiteralPath $coreNodeModules)) {
-    Write-Host '[sf-dashboard] First run detected (core dependencies missing). Running install.ps1 -WebUI...'
-    & $installScript -WebUI
+    Write-Host '[sf-dashboard] First run detected (core dependencies missing). Running install.ps1 -WebUI -NoProfile...'
+    & $installScript -WebUI -NoProfile
     if ($LASTEXITCODE -ne 0) {
         throw 'Software Factory bootstrap failed.'
     }
