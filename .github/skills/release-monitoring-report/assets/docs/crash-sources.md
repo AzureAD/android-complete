@@ -413,10 +413,29 @@ give a crash-free percentage. The **only** way to a true rate is App Center cras
   class …"`) are typically **repackaged/tampered APKs**, not first-party bugs. Call them out as
   such; their movement is about sideload/tamper prevalence, not app quality.
 
-## Phase 2 (deferred): Google Play Console crash export
+## Google Play Console ANRs, Crash Vitals & Track Status (`fetch-play-vitals.js`)
 
-Adds a second store-side source. Requires a **GCP-created service account** with Play Console
-access (centrally owned at Microsoft — request through the Play Console admin). Once granted,
-pull either the Reporting API (`vitals.errors`) or the GCS/BigQuery crash export. Play still
-gives weaker per-crash detail than App Center, so it would supplement, not replace, App Center.
-Not implemented yet — leave a "Play Console: not yet wired" note in the report's appendix.
+Live via **`assets/scripts/fetch-play-vitals.js`** using a read-only GCP Service Account with
+**Azure Key Vault remote RS256 signing** (configured via `~/.android-release-reports/play-console-config.json`
+or `GOOGLE_PLAY_SA_EMAIL` + `GOOGLE_PLAY_KV_KEY_ID`, with local `play-console-sa.json` fallback —
+**zero private keys on disk or in the repo**).
+
+```powershell
+# 1) Preflight (0 = ok, 2 = missing config, 4 = 403 permission pending)
+node assets/scripts/fetch-play-vitals.js preflight
+
+# 2) Track review & publishing status (alpha, beta, production)
+node assets/scripts/fetch-play-vitals.js tracks --out "$DATA\play-tracks.json"
+
+# 3) Version-over-version ANR, Crash & Slow-Start rates (auto-resolves versionCodes)
+node assets/scripts/fetch-play-vitals.js vitals --version <FIRST> --base <SECOND> --days 14 --out "$DATA\play-vitals.json"
+
+# 4) Top ANR clusters with true firstAppVersion ("new in this release")
+node assets/scripts/fetch-play-vitals.js anrs --type ANR --version <FIRST> --top 10 --out "$DATA\play-anrs.json"
+```
+
+Play Console complements App Center by adding **ANR rates** (`userPerceivedAnrRatePct` vs. Google's
+`0.47%` bad-behavior threshold), **top ANR clusters** (`errorIssues:search` with `firstAppVersion`),
+**Play Store crash rates** (catching early-startup crashes before App Center initializes), and
+**track review status** (`IN_REVIEW` / `PUBLISHED` / `NOT_APPROVED`). App Center remains the
+primary source for deep Java stack-frame crash diffs (`newcrashes` / `enrich`).
