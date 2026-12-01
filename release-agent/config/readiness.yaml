@@ -50,9 +50,9 @@ items:
     required_tools: [az]
 
   - id: mcp_servers
-    label: "MCP servers registered"
-    text: "The MCP servers the release needs (ICM on-call, Kusto/ADX telemetry, Teams comms) are registered in Scout"
-    detail: "Scout checks the ICM + Kusto/ADX + Teams MCP servers are registered in your Scout config (needed for the on-call and telemetry checks, and to fill Teams comms gaps WorkIQ lacks)."
+    label: "Copilot Agency MCP runtime"
+    text: "Copilot Agency CLI (`agency.exe`) is installed and healthy (provides ICM, Kusto, Teams, Mail, Calendar & WorkIQ MCPs directly to Python)"
+    detail: "Python verifies `agency.exe --version` directly without requiring `~/.scout/m-mcp-servers.json`."
     verify: auto
     verifier: mcp_servers
     depends_on: []

@@ -17,16 +17,6 @@
 #   note         guidance (used for `mcp` entries — not shell-checkable)
 
 requirements:
-  - id: scout
-    name: "Microsoft Scout (host app)"
-    type: host
-    required_by: [everything — the skill runs inside Scout]
-    # Detected by the selected Scout profile dir (per-user ~/.scout by default).
-    # If absent, ask for the actual profile or install Scout FIRST
-    # (MCP servers can't be registered without it).
-    check: "cmd /c \"if exist \"%USERPROFILE%\\.scout\" (exit 0) else (exit 1)\""
-    install: "Install Microsoft Scout first, then re-run bootstrap. (Get it from your team's Scout distribution / the internal Scout install page.)"
-
   - id: python
     name: "Python 3.9+"
     type: host

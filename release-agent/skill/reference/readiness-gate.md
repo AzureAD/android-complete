@@ -11,7 +11,7 @@ No blanket write authority follows from readiness. Every owning write step needs
 
 - **Mandatory `[auto]` checks (Scout evaluates ALL 7 before returning control):**
   - `build_access` (`required_tools: [az]`, Python verifier via `verify`) — Release build definitions `#2828` and `#397224` accessible.
-  - `mcp_servers` (`required_tools: []`, Python verifier via `verify`) — ICM, Kusto/ADX, and Teams MCP servers registered in Scout config.
+  - `mcp_servers` (`required_tools: []`, Python verifier via `verify`) — Copilot Agency CLI (`agency.exe --version`) installed and healthy (host-agnostic; no `~/.scout` file dependency).
   - `m365_access` (`required_tools: [workiq]`, Python verifier via `verify`) — Profile/calendar, configured roster (all member pages), and Teams membership verified directly in Python via Copilot Agency (`agency.exe mcp workiq`).
   - `adx_access` (`required_tools: [kusto]`, Python verifier via `verify`) — ADX release telemetry cluster verified directly in Python via Copilot Agency (`agency.exe mcp kusto`).
   - `oncall_now` (`required_tools: [icm]`, Python verifier via `verify`) — Release owner verified not currently **primary** Android on-call (`teamIds: [78848]`) directly in Python via Copilot Agency (`agency.exe mcp icm`).

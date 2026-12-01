@@ -45,37 +45,50 @@ def verify_build_defs(item: dict) -> VerifyResult:
 
 
 def verify_mcp_servers(item: dict) -> VerifyResult:
-    """Confirm every MCP server the skill needs (ICM, Kusto/ADX, Teams) is registered
-    in Scout's config. Reuses the infra preflight in READ-ONLY mode (register=False)
-    against config/requirements.yaml — the single source of truth for MCP deps.
-    Fully verified: pass only if all are `present`, else fail listing the missing
-    ones (fix = run bootstrap / `infra --register`, then RESTART Scout)."""
-    from orchestrator import infra
+    """Confirm the Copilot Agency MCP runtime (`agency.exe`) is installed and healthy.
 
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    req_path = os.path.join(root, "config", "requirements.yaml")
+    Host-agnostic: because Python invokes `agency.exe mcp <server>` directly over stdio
+    for `mail`, `teams`, `calendar`, `workiq`, `kusto`, and `icm`, this check never
+    requires `~/.scout` or `m-mcp-servers.json` to exist on disk.
+    """
+    import subprocess
+    from orchestrator import agency_mcp as A
+
     try:
-        req = infra.load_requirements(req_path)
-    except OSError as e:
-        return VerifyResult("fail", f"cannot read requirements.yaml: {e}", [])
-    results = infra.ensure_mcp_servers(req, register=False)
-    if not results:
-        return VerifyResult("fail", "no MCP servers configured to check", [])
-    details, missing = [], []
-    for r in results:
-        ok = r.get("status") == "present"
-        details.append({"name": r.get("name", r.get("scout_key")), "url": None,
-                        "ok": ok, "detail": r.get("detail", "")})
-        if not ok:
-            missing.append(r.get("scout_key") or r.get("id"))
-    if missing:
+        exe = A.resolve_agency_exe()
+    except A.AgencyTransportUnavailableError as exc:
         return VerifyResult(
             "fail",
-            "not registered: " + ", ".join(missing)
-            + " — run bootstrap (or `python -m orchestrator.cli infra`), then RESTART Scout",
-            details)
+            f"Copilot Agency CLI not found ({exc}) — install https://aka.ms/agency or set RELEASE_AGENT_AGENCY_EXE",
+            [{"name": "Copilot Agency CLI", "url": "https://aka.ms/agency", "ok": False, "detail": str(exc)}],
+        )
+    try:
+        proc = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return VerifyResult(
+            "fail",
+            f"Copilot Agency CLI failed `--version`: {exc}",
+            [{"name": "Copilot Agency CLI", "url": "https://aka.ms/agency", "ok": False, "detail": str(exc)}],
+        )
+    ver = ((proc.stdout or proc.stderr or "").strip().splitlines() or ["ok"])[0]
+    if proc.returncode != 0:
+        return VerifyResult(
+            "fail",
+            f"Copilot Agency CLI exited {proc.returncode}: {ver}",
+            [{"name": "Copilot Agency CLI", "url": "https://aka.ms/agency", "ok": False, "detail": ver}],
+        )
     return VerifyResult(
-        "pass", "registered: " + ", ".join(r.get("scout_key", "?") for r in results), details)
+        "pass",
+        f"Copilot Agency ready: {ver} ({exe})",
+        [{"name": "Copilot Agency CLI", "url": "https://aka.ms/agency", "ok": True, "detail": f"{ver} ({exe})"}],
+    )
 
 
 def verify_m365_capabilities(item: dict, state=None) -> VerifyResult:

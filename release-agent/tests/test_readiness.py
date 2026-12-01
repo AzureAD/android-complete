@@ -453,6 +453,26 @@ def test_verify_skips_scout_assisted_item():
     assert st.readiness_items.get("teams_notify", {}).get("status", "pending") == "pending"
 
 
+def test_verify_mcp_servers_is_host_agnostic_without_scout_directory(tmp_path, monkeypatch):
+    """`verify_mcp_servers` checks `agency.exe` directly and never requires `~/.scout` or `m-mcp-servers.json`."""
+    import sys
+    from orchestrator import agency_mcp as A
+    from phases import readiness_verifiers as RV
+
+    # Point Scout root to a non-existent directory
+    monkeypatch.setenv("RELEASE_AGENT_SCOUT_ROOT", str(tmp_path / "no-scout-here"))
+    monkeypatch.setattr(A, "resolve_agency_exe", lambda *_a, **_kw: sys.executable)
+    res_ok = RV.verify_mcp_servers({})
+    assert res_ok.status == "pass" and "Python" in res_ok.message
+
+    def _missing(*_a, **_kw):
+        raise A.AgencyTransportUnavailableError("agency.exe missing")
+
+    monkeypatch.setattr(A, "resolve_agency_exe", _missing)
+    res_fail = RV.verify_mcp_servers({})
+    assert res_fail.status == "fail" and "Copilot Agency CLI not found" in res_fail.message
+
+
 
 
 def test_record_check_pass_then_sign_clears_gate():
