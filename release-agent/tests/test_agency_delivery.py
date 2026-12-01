@@ -310,3 +310,66 @@ def test_test_profile_wire_guard_redirects_all_channels(monkeypatch):
     assert calls[-1][0:2] == ("calendar", "CreateEvent")
     assert calls[-1][2]["attendeeEmails"] == ["pedroro@microsoft.com"]
     assert calls[-1][2]["subject"].startswith("[TEST] ")
+
+
+def test_agency_kusto_and_icm_direct_python_helpers():
+    """Verify `query_kusto` and `inspect_icm_oncall` normalize real Agency MCP JSON payloads."""
+    calls = []
+
+    def fake_mcp(server: str, tool: str, args: dict) -> dict:
+        calls.append((server, tool, args))
+        if (server, tool) == ("kusto", "kusto_query"):
+            return {
+                "data": {
+                    "columns": [{"ColumnName": "Count", "ColumnType": "long"}],
+                    "rows": [[27]],
+                },
+                "format": "kusto_response",
+            }
+        if (server, tool) == ("icm", "get_on_call_schedule_by_team_id"):
+            return {
+                "result": [{
+                    "teamId": 78848,
+                    "teamName": "Auth Client Android Shield",
+                    "shiftCurrentOnCalls": [{
+                        "shiftOrder": 0,
+                        "currentOnCallContacts": [
+                            {
+                                "contactId": 100,
+                                "alias": "alice",
+                                "contactMechanism": {"emailAddresses": ["alice@microsoft.com"]},
+                            },
+                            {
+                                "contactId": 200,
+                                "alias": "bob",
+                                "contactMechanism": {"emailAddresses": ["bob@microsoft.com"]},
+                            },
+                        ],
+                    }],
+                }]
+            }
+        if (server, tool) == ("icm", "get_my_icm_context"):
+            return {"contact": {"id": 200, "alias": "bob", "emailAddress": "bob@microsoft.com"}}
+        raise AssertionError((server, tool))
+
+    rows = agency_mcp.query_kusto(
+        "https://idsharedeus2.eastus2.kusto.windows.net",
+        "d496be22d62a46b0a3cf67ea2e736fd8",
+        "loadaccountsoperations | count",
+        mcp_caller=fake_mcp,
+    )
+    assert rows == [{"Count": 27}]
+
+    # Primary on-call matches index 0 (`alice`)
+    primary_check = agency_mcp.inspect_icm_oncall(78848, "alice@microsoft.com", mcp_caller=fake_mcp)
+    assert primary_check["is_primary"] is True
+    assert primary_check["primary_upn"] == "alice@microsoft.com"
+
+    # Backup (`bob`, index 1) is NOT primary (`is_primary=False, is_backup=True`)
+    backup_check = agency_mcp.inspect_icm_oncall(78848, "bob@microsoft.com", mcp_caller=fake_mcp)
+    assert backup_check["is_primary"] is False and backup_check["is_backup"] is True
+
+    # Unlisted owner -> neither primary nor backup
+    free_check = agency_mcp.inspect_icm_oncall(78848, "pedroro@microsoft.com", mcp_caller=fake_mcp)
+    assert free_check["is_primary"] is False and free_check["is_backup"] is False
+

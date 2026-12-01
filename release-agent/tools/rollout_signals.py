@@ -89,6 +89,24 @@ def _kusto_rest_query(
     return (True, rows, "")
 
 
+def _agency_or_rest_kusto_query(
+    cluster_uri: str,
+    database: str,
+    kql: str,
+    *,
+    timeout: int = 60,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """Execute one read-only KQL query via Copilot Agency (`agency.exe mcp kusto`) primary,
+    falling back to `az` bearer-token REST only if `agency.exe` is unavailable."""
+    try:
+        rows = agency_mcp.query_kusto(cluster_uri, database, kql, timeout=timeout)
+        return (True, rows, "")
+    except agency_mcp.AgencyTransportUnavailableError:
+        return _kusto_rest_query(cluster_uri, database, kql, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        return (False, [], str(exc))
+
+
 def query_adoption_ratio(
     app_version: str,
     ring_pct: float,
@@ -97,7 +115,7 @@ def query_adoption_ratio(
     database: str | None = None,
     days: int = 7,
     timeout: int = 60,
-    query_fn: Callable[..., tuple[bool, list[dict[str, Any]], str]] = _kusto_rest_query,
+    query_fn: Callable[..., tuple[bool, list[dict[str, Any]], str]] = _agency_or_rest_kusto_query,
 ) -> dict[str, Any]:
     """Compute eligible-pool adoption % for `app_version` at `ring_pct` (e.g. 5, 25, 50).
 

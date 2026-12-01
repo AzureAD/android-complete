@@ -81,6 +81,8 @@ _rv.REGISTRY = {
     "build_defs": _bd_result("pass"),
     "mcp_servers": _bd_result("pass"),
     "m365_capabilities": _m365_verifier_result("pass"),
+    "kusto_access": _bd_result("pass"),
+    "oncall": _bd_result("pass"),
 }
 
 

@@ -30,9 +30,16 @@ def _inspect(args, orch, *, parameters=None, permit=None):
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(bundle, fh)
         roster_file = temp_roster
+    resolved_oce = getattr(args, "oce", None)
+    if not resolved_oce and (getattr(args, "auto_oce", False) or getattr(args, "auto_roster", False)):
+        team_id, _ = D.oncall_team()
+        if team_id:
+            from orchestrator import agency_mcp as A
+            oc_info = A.inspect_icm_oncall(int(team_id))
+            resolved_oce = oc_info.get("primary_upn")
     try:
         parameters = parameters or {
-            "oof": [] if args.no_oof else args.oof, "oce": args.oce,
+            "oof": [] if args.no_oof else args.oof, "oce": resolved_oce,
             "roster_file": roster_file,
         }
         active_defaults = orch.step_defaults if getattr(orch, "step_defaults", None) else env_mod.load_step_defaults(orch.config_path)
@@ -331,7 +338,9 @@ def register(sub):
     p.add_argument("--oce", default=None, help="Verified primary on-call UPN")
     p.add_argument("--roster-file", help="Fresh owner-bound exact group/member observations from verified structured WorkIQ fetch")
     p.add_argument("--auto-roster", action="store_true",
-                   help="Fetch the configured distribution roster directly in Python via native WorkIQ CLI without shell $-query quoting")
+                   help="Fetch the configured distribution roster (and primary OCE when --oce is omitted) directly in Python via Copilot Agency")
+    p.add_argument("--auto-oce", action="store_true",
+                   help="Resolve the current primary on-call engineer directly in Python via Copilot Agency (`agency mcp icm`)")
     choice = p.add_mutually_exclusive_group()
     choice.add_argument("--oof", action="append", metavar="UPN", help="Owner-confirmed OOF tester")
     choice.add_argument("--no-oof", action="store_true", help="Confirm nobody is OOF")

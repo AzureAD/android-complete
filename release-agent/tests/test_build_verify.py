@@ -1034,20 +1034,37 @@ def test_orchestrator_health_populates_state_versions():
 
 # ======================= telemetry_verify + wiki_payload (new steps) =======================
 
-def test_telemetry_verify_composes_kusto_needsskill():
-    """build() resolves the bug-bash version and returns a NeedsSkill(kusto_query) with the
-    checklist query + the record-telemetry follow-up."""
+def test_telemetry_verify_queries_kusto_directly_via_agency_mcp(monkeypatch):
+    """build() resolves the bug-bash version and executes the checklist Kusto query directly
+    in Python via Copilot Agency (`agency.exe mcp kusto`), returning Done (>0) or Blocked (0)."""
+    from orchestrator import agency_mcp as A
     from tests import _fixtures as mockctx
     from steps.build_verify import telemetry_verify as TV
+
+    captured = {}
+
+    def fake_kusto(cluster, db, q, **_kw):
+        captured.update(cluster=cluster, db=db, query=q)
+        return [{"Count": 14}]
+
+    monkeypatch.setattr(A, "query_kusto", fake_kusto)
     st = ReleaseState(release_id="2026-08")
     with mockctx.active({"version": "6.2608.5658"}):
-        out = _invoke(TV.build, st)
-    assert out.kind == "needs_skill" and out.tool == "kusto_query"
-    p = out.payload
-    assert p["cluster_uri"].startswith("https://") and p["database"]
-    assert 'AppInfo_Version == "6.2608.5658"' in p["query"] and "loadaccountsoperations" in p["query"]
-    assert p["query"].rstrip().endswith("| count")
-    assert p["followup_command"] == "record-telemetry" and out.record_as == "telemetry_verify"
+        out = _invoke(TV.build, st, services_override=True) if False else TV.build(
+            Orchestrator(CONFIG, st, step_defaults={"build_verify.telemetry_verify": {"version": "6.2608.5658"}})
+            .context("build_verify", "telemetry_verify")
+        )
+    assert out.kind == "done" and "14 row(s)" in out.note
+    assert captured["cluster"].startswith("https://") and captured["db"]
+    assert 'AppInfo_Version == "6.2608.5658"' in captured["query"] and "loadaccountsoperations" in captured["query"]
+    assert captured["query"].rstrip().endswith("| count")
+
+    monkeypatch.setattr(A, "query_kusto", lambda *_a, **_kw: [{"Count": 0}])
+    out_zero = TV.build(
+        Orchestrator(CONFIG, st, step_defaults={"build_verify.telemetry_verify": {"version": "6.2608.5658"}})
+        .context("build_verify", "telemetry_verify")
+    )
+    assert out_zero.kind == "blocked" and "Android Core Team" in out_zero.reason
 
 
 
@@ -1078,11 +1095,13 @@ def test_telemetry_uses_captured_ecs_apk_not_release_app(monkeypatch):
         "test_build": 180491310, "suites": _auth_suites(82.76, 100.0)}})
     assert _bv_build(orch, st, "auth_ecs")["kind"] == "done"
     assert latest_rc(_context(st))["auth"]["build"]["build_number"] == "6.2609.6056-rc180481190"
-    out = _invoke(TV.build, st)
-    assert out.kind == "needs_skill"
-    assert out.payload["version"] == "6.2609.6056"
-    assert 'AppInfo_Version == "6.2609.6056"' in out.payload["query"]
-    assert "16.6.0" not in out.payload["query"]
+    from orchestrator import agency_mcp as A
+    seen_queries = []
+    monkeypatch.setattr(A, "query_kusto", lambda _c, _d, q, **_kw: (seen_queries.append(q) or [{"Count": 9}]))
+    out = TV.build(Orchestrator(CONFIG, st, step_defaults={}).context("build_verify", "telemetry_verify"))
+    assert out.kind == "done" and "6.2609.6056" in out.note
+    assert seen_queries and 'AppInfo_Version == "6.2609.6056"' in seen_queries[-1]
+    assert "16.6.0" not in seen_queries[-1]
 
     build = st.pipeline_runs["rcs"][-1]["auth"]["build"]
     for number in (None, "16.6.0-RC1-ecs", "6.2609.6056-rc999", "20260910.5"):

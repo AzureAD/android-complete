@@ -31,6 +31,7 @@ class PipelineReads:
     get_pipeline_approval: Callable[..., tuple]
     inspect_localization_build: Callable[..., tuple] | None = None
     inspect_localization_pr: Callable[..., tuple] | None = None
+    query_kusto: Callable[..., tuple] | None = None
 
 
 @dataclass(frozen=True)

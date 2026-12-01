@@ -112,7 +112,7 @@ def test_guardrail_actually_sees_the_contract():
             if v:
                 seen_tools.add(v)
     # known contract members must be discovered by the scan
-    assert {"record-bugbash-chat", "record-telemetry", "create-integration-prs"} <= seen_followups
+    assert {"record-bugbash-chat", "create-integration-prs"} <= seen_followups
     assert {"create-payload-wiki", "create-oneauth-common-pr", "check-lockdown"} <= seen_tools
 
 
@@ -320,7 +320,7 @@ def test_start_release_requires_explicit_folder_and_date_confirmation_before_ini
     skill = open(os.path.join(ROOT, "skill", "SKILL.md"), encoding="utf-8").read()
     readiness = open(os.path.join(ROOT, "skill", "reference", "readiness-gate.md"), encoding="utf-8").read()
     assert "complete-manually" in skill and "skip" in skill and "fail-step" in skill
-    assert "Tool/connector failure (icm)" in readiness
+    assert "agency.exe mcp icm" in readiness and "override-oncall" in readiness
 
 
 def test_external_steps_declare_requires_approval_order_gather_first_and_bound_error_markdown():

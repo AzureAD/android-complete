@@ -18,13 +18,13 @@ when its business inputs are available. It does not execute sibling tasks.
 Retain exact run IDs, RC identity, source links, and complete mapped test evidence.
 Never replace missing source data with a previous RC's successful result.
 
-## Telemetry
+## Telemetry (`telemetry_verify`)
 
-Resolve `telemetry_verify` through its returned Kusto request and owning
-`record-telemetry` follow-up. Use the captured current Authenticator APK version
-and build, not a broker-library or unrelated release-app version.
-Positive row count proves flow; zero/failed/stale evidence is not a pass.
-The query does not authorize an ad-hoc notification or quality decision.
+`telemetry_verify` runs automatically in-process (`kind: auto`) via Copilot Agency
+(`agency.exe mcp kusto`) right after `auth_ecs`, using the captured current Authenticator
+APK version (`loadaccountsoperations | where AppInfo_Version == "<ver>" | count`).
+Positive row count completes the step; zero/failed evidence blocks for owner attention
+(and automatically re-checks on subsequent `release-drainer` ticks).
 
 ## RC summary notification (`rc_report_notify`)
 

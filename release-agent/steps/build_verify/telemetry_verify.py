@@ -3,37 +3,35 @@
 build is verified).
 
 The Authenticator ECS RC build captured by auth_ecs supplies the tested APK version,
-not the separate release-app/NGMS build. This step checks that telemetry for that version is landing in the ADX release
-cluster — proof that the build's instrumentation reaches Kusto from at least one device. The
-query is the checklist's own:
+not the separate release-app/NGMS build. This step executes the checklist's Kusto query
+directly in Python via Copilot Agency (`agency.exe mcp kusto`):
 
     loadaccountsoperations | where AppInfo_Version == "<BUGBASH_APP_VERSION>" | count
 
-Pass criterion: the count is > 0. If it's zero, the bug bash should NOT be declared complete
-until telemetry is flowing — the owner posts a heads-up in the Android Core Team channel.
-
-Kusto is reached through the MCP the deterministic engine can't call, so this is a `scout` step:
-`build()` resolves the version + composes the query and returns NeedsSkill(kusto_query); the
-skill runs it, reads the row count, and calls the `record-telemetry` follow-up (pass if > 0,
-else `attention` — which surfaces the Android-Core-Team heads-up as a blocked task).
+Pass criterion: the count is > 0. If it's zero, the step records `Blocked` with the
+Android Core Team heads-up guidance and automatically re-evaluates on subsequent drain ticks.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
+from orchestrator.authority import OwnStepData
+from orchestrator.evidence import StepData
 from orchestrator.step_context import StepContext
 
 import os as _os
 import re
 
-from orchestrator.outcomes import NeedsSkill, Blocked
+from orchestrator.outcomes import Blocked, Done
 from orchestrator.step_context import MISSING
 
 ID = "telemetry_verify"
-KIND = "scout"
+KIND = "agent"
 NAME = 'Verify bug-bash telemetry in Kusto'
 REQUIRED_TOOLS = ('kusto',)
-REQUIRES_APPROVAL = False
-REPEATABLE = True
+EFFECT_MODE = "read_only"
+RECHECK_WHEN_BLOCKED = True
+EVIDENCE = (OwnStepData(),)
 
 def should_recheck_blocked(record) -> bool:
     """Re-query Kusto on scheduled drain ticks only when blocked due to 0 ingested rows."""
@@ -117,14 +115,15 @@ def _version(context):
     return (None, f"Authenticator ECS build {build.get('run_id')} has a missing or invalid "
                   f"APK build number ({number!r}) — re-run auth_ecs to capture it")
 
-def build(context: StepContext):
+def resolve_telemetry_target(context: StepContext) -> tuple[dict | None, str]:
+    """Resolve `{cluster_uri, database, query, version, source, links}` for the current ECS APK."""
     version, detail = _version(context)
     if not version:
-        return Blocked(f"telemetry_verify: {detail}.")
+        return (None, f"telemetry_verify: {detail}.")
     cluster_uri, database = _adx_target(context)
     if not cluster_uri:
-        return Blocked("telemetry_verify: could not read the ADX cluster coordinates from "
-                       "config/readiness.yaml (adx_access item).")
+        return (None, "telemetry_verify: could not read the ADX cluster coordinates from "
+                      "config/readiness.yaml (adx_access item).")
 
     from steps.build_verify._common import latest_rc
     from tools.coordinates import coords
@@ -145,27 +144,92 @@ def build(context: StepContext):
         source = {"version_source": "explicit owner selection"}
     elif context.input("version", MISSING) is not MISSING:
         source = {"version_source": "explicit test override"}
-    return NeedsSkill(
-        tool="kusto_query",
-        payload={
-            "cluster_uri": cluster_uri,
-            "database": database,
-            "query": _query(version),
-            "version": version,
-            "source": source,
-            "links": ([{"name": "Authenticator ECS APK build",
-                        "url": auth_build_url(source["build_id"])}]
-                      if source.get("build_id") else []),
-            # After running the query, DON'T blind-record pass: read the Count and run this
-            # follow-up with it — it passes only when telemetry is flowing (rows > 0), else it
-            # records `attention` (post the heads-up in the Android Core Team channel).
-            "followup_command": "record-telemetry",
-        },
-        record_as=ID,
-        summary=f"Verify bug-bash telemetry for {version} in Kusto (pass if any rows return)",
-        note=f"queried {TABLE} for {VERSION_COLUMN} == {version}",
-        outbound=False,
+    links = (
+        [{"name": "Authenticator ECS APK build", "url": auth_build_url(source["build_id"])}]
+        if source.get("build_id") else []
     )
+    return ({
+        "cluster_uri": cluster_uri,
+        "database": database,
+        "query": _query(version),
+        "version": version,
+        "source": source,
+        "links": links,
+    }, "")
+
+
+def _extract_count(rows_payload) -> int:
+    if isinstance(rows_payload, int) and not isinstance(rows_payload, bool):
+        return rows_payload
+    if isinstance(rows_payload, list):
+        if not rows_payload:
+            return 0
+        first = rows_payload[0]
+        if isinstance(first, dict) and first:
+            val = first.get("Count") if "Count" in first else next(iter(first.values()))
+            return int(val)
+    raise ValueError(f"unexpected Kusto count payload: {rows_payload!r}")
+
+
+def outcome_for_rows(target: dict, rows: int, *, by: str = "agent", checked_at: str | None = None):
+    from tools.coordinates import coords
+
+    version = target["version"]
+    data = StepData({
+        "version": version,
+        "rows": int(rows),
+        "source": target["source"],
+        "cluster_uri": target["cluster_uri"],
+        "database": target["database"],
+        "query": target["query"],
+        "checked_at": checked_at or datetime.now(timezone.utc).isoformat(),
+    })
+    if rows > 0:
+        detail = f"telemetry flowing for {version} — {rows} row(s) in {TABLE}."
+        return Done(detail, links=target["links"], by=by, updates=(data,))
+    chan = coords.team("android_core")
+    detail = (
+        f"no telemetry rows for {version} yet — telemetry is NOT reaching Kusto from "
+        f"any tester device. Post a heads-up in the {chan.get('name', 'Android Core Team')} "
+        f"channel before declaring the bug bash complete, then re-run this check."
+    )
+    return Blocked(detail, links=target["links"], by=by, updates=(data,))
+
+
+def build(context: StepContext):
+    target, err = resolve_telemetry_target(context)
+    if target is None:
+        return Blocked(err)
+    injected_rows = context.input("rows", MISSING)
+    if injected_rows is not MISSING:
+        try:
+            rows = _extract_count(injected_rows)
+        except (TypeError, ValueError) as exc:
+            return Blocked(f"telemetry_verify: invalid injected rows ({exc}).", links=target["links"])
+    else:
+        qfn = getattr(context.services.pipelines, "query_kusto", None)
+        if qfn is not None:
+            ok, raw_rows, q_err = qfn(target["cluster_uri"], target["database"], target["query"])
+        else:
+            from orchestrator import agency_mcp as A
+            try:
+                raw_rows = A.query_kusto(target["cluster_uri"], target["database"], target["query"])
+                ok, q_err = True, ""
+            except Exception as exc:  # noqa: BLE001
+                ok, raw_rows, q_err = False, None, str(exc)
+        if not ok:
+            return Blocked(
+                f"telemetry_verify: Kusto query failed via Copilot Agency ({q_err}).",
+                links=target["links"],
+            )
+        try:
+            rows = _extract_count(raw_rows)
+        except (TypeError, ValueError) as exc:
+            return Blocked(
+                f"telemetry_verify: could not parse Kusto count result ({exc}).",
+                links=target["links"],
+            )
+    return outcome_for_rows(target, rows, checked_at=context.clock.iso())
 
 KNOWLEDGE = {'summary': "Confirm the bug-bash APK version's telemetry is reaching the ADX/Kusto cluster.",
  'what': 'Once the Authenticator release-app build (AndroidBuild-1ES) exists, its version IS '
@@ -174,18 +238,15 @@ KNOWLEDGE = {'summary': "Confirm the bug-bash APK version's telemetry is reachin
          "the ADX release cluster and passes only when the count is > 0 (proof the build's "
          'instrumentation is reaching Kusto from at least one device). This is checklist Phase '
          '3.3 Step 9, relocated to run right after the Authenticator ECS build is verified.\n',
- 'who': "Scout runs it automatically (a scout-assisted check) — the deterministic engine can't "
-        'reach the Kusto MCP. The version is discovered from the release-app build; no user '
-        'action unless it comes back empty.\n',
+ 'who': 'Runs automatically in Python (`kind: auto`) via Copilot Agency (`agency.exe mcp kusto`) '
+        'during `next --deliver` / `drain` — no user action unless the count is zero.\n',
  'where': ['ADX release-telemetry cluster + database (same as the adx_access readiness item).',
            'Table: loadaccountsoperations · version column: AppInfo_Version.'],
- 'how': "Runs via step-action → the kusto_query MCP with the step's "
-        'cluster_uri/database/query. Read the returned Count, then run the follow-up '
-        '`record-telemetry --release <id> --rows <N> --version <ver>`: rows > 0 records pass; '
-        'rows == 0 records `attention` — the owner posts a heads-up in Android Core Team '
-        'before declaring the bug bash complete, then re-runs the check. This owner task is '
-        'not permission for an ad-hoc automatic send. For rehearsals, configure `version` in '
-        '`step_defaults` (`config/environment.yaml`) or pass `--param version=<v>`.\n',
+ 'how': 'Executed automatically in-process by Python via `agency.exe mcp kusto`: `rows > 0` '
+        'completes the step; `rows == 0` blocks with a reminder to post a heads-up in Android '
+        'Core Team before declaring the bug bash complete, and `release-drainer` automatically '
+        're-checks on subsequent ticks. To override the version in rehearsals, pass '
+        '`rerun --param version=<v>`.\n',
  'faqs': [{'q': 'Why is a Phase-3 checklist step (3.3 S9) run in Phase 2?',
            'a': 'Because the check only needs the built APK version to exist, and running it '
                 "right after auth_ecs gives an early smoke-signal that the build's telemetry "

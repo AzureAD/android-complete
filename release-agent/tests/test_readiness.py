@@ -305,7 +305,8 @@ def test_readiness_prompt_always_includes_full_current_table_without_mutation(
 
 
 def test_start_continues_scout_checks_after_only_python_verification():
-    """The test3 stopping point is automatic work across all 5 remaining mandatory Scout checks."""
+    """Python `verify()` evaluates all 5 Python/Agency checks (`build_access`, `mcp_servers`,
+    `m365_access`, `adx_access`, `oncall_now`), leaving only `ccd_confirmed` and `teams_notify`."""
     from orchestrator import render
     st, orch = _orch(signed=False)
     orch.gate.verify()
@@ -314,7 +315,7 @@ def test_start_continues_scout_checks_after_only_python_verification():
     assert payload["continue_automatically"] and not payload["ready"]
     assert "answers" not in payload
     assert {item["id"] for item in payload["pending_auto_checks"]} == {
-        "ccd_confirmed", "teams_notify", "adx_access", "oncall_now"}
+        "ccd_confirmed", "teams_notify"}
     assert all(item["source"] == "scout" and item["verifier"]
                for item in payload["pending_auto_checks"])
     assert payload["failed_auto_checks"] == []
@@ -333,7 +334,7 @@ def test_auto_failure_does_not_hide_independent_pending_checks():
     orch.gate.record_check("oncall_now", "fail", "Read permission denied")
     payload = render.attest_prompt_payload(orch.gate.checklist(), st.release_id)
     assert payload["failed_auto_checks"] == ["oncall_now"]
-    assert len(payload["pending_auto_checks"]) == 3
+    assert len(payload["pending_auto_checks"]) == 2
     assert "oncall_now" not in {item["id"] for item in payload["pending_auto_checks"]}
     assert payload["next_action"] == "run_auto_checks" and payload["continue_automatically"]
     assert "answers" not in payload
@@ -440,14 +441,16 @@ def test_passing_auto_plus_attest_clears_gate():
 # ---- scout-assisted auto verifier (ICM on-call) ----
 
 def test_verify_skips_scout_assisted_item():
-    """The Python verify() must NOT run or fail a source:scout item — the skill
-    records it. It should stay pending until record_check is called."""
+    """The Python verify() runs Python/Agency verifiers (`build_access`, `adx_access`, `oncall_now`)
+    while leaving `source: scout` items (`teams_notify`, `ccd_confirmed`) pending until recorded."""
     _stub_build_defs("pass")
     st = ReleaseState(release_id="t")
     orch = Orchestrator(CONFIG, st)
     orch.gate.verify()
-    assert st.readiness_items["build_access"]["status"] == "pass"   # python auto ran
-    assert st.readiness_items.get("oncall_now", {}).get("status", "pending") == "pending"
+    assert st.readiness_items["build_access"]["status"] == "pass"
+    assert st.readiness_items["adx_access"]["status"] == "pass"
+    assert st.readiness_items["oncall_now"]["status"] == "pass"
+    assert st.readiness_items.get("teams_notify", {}).get("status", "pending") == "pending"
 
 
 
@@ -458,13 +461,10 @@ def test_record_check_pass_then_sign_clears_gate():
     orch = Orchestrator(CONFIG, st)
     orch.gate.verify()
     _pass_m365_check(orch)
-    orch.gate.record_check("adx_access", "pass", "can query")
-    orch.gate.record_check("silent_perms", "pass", "servers auto-approved")
     orch.gate.record_check("teams_notify", "pass", "teams reachable")
-    orch.gate.record_check("ccd_confirmed", "pass", "CCD reconciled")
-    orch.gate.sign()                       # everything but oncall_now satisfied
+    orch.gate.sign()                       # everything but ccd_confirmed satisfied
     assert not orch.gate.signed
-    orch.gate.record_check("oncall_now", "pass", "not in roster")
+    orch.gate.record_check("ccd_confirmed", "pass", "CCD reconciled")
     assert orch.gate.signed             # last item satisfied -> gate clears
 
 

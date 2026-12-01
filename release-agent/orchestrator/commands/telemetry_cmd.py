@@ -29,46 +29,32 @@ def cmd_record_telemetry(args):
                "Already skipped: build_verify/telemetry_verify; no action required.",
                kind="step")
         return 0
-    permit = orch.authorize_outcome(
-        orch.step_action_intent("build_verify", TV.ID), "build_verify", TV.ID,
-    )
-    expected = orch.handler("build_verify", TV.ID).build(orch.context(
-        "build_verify", TV.ID, permit=permit))
-    if expected.kind != "needs_skill":
-        print(_json.dumps({"error": expected.reason}))
+    from orchestrator.transitions import TransitionIntent
+
+    ctx = orch.context("build_verify", TV.ID)
+    target, err = TV.resolve_telemetry_target(ctx)
+    if target is None:
+        print(_json.dumps({"error": err}))
         return 1
-    payload = expected.payload
     version = (args.version or "").strip()
-    if (version != payload["version"]
-            or str(args.build_id) != str(payload["source"].get("build_id"))):
+    if (version != target["version"]
+            or str(args.build_id) != str(target["source"].get("build_id"))):
         print(_json.dumps({"error": "Telemetry result does not match the current ECS APK "
                                   "build and version. Run telemetry_verify again."}))
         return 1
 
-    if rows > 0:
-        status = "pass"
-        detail = f"telemetry flowing for {version} — {rows} row(s) in loadaccountsoperations."
-    else:
-        status = "attention"
-        chan = coords.team("android_core")
-        detail = (f"no telemetry rows for {version} yet — telemetry is NOT reaching Kusto from "
-                  f"any tester device. Post a heads-up in the {chan.get('name', 'Android Core Team')} "
-                  f"channel before declaring the bug bash complete, then re-run this check.")
-
-    outcome = Done(detail, links=payload["links"], by="scout") if rows > 0 else Blocked(
-        detail, links=payload["links"], by="scout")
-    orch.apply_outcome(
-        permit, outcome,
-        data={
-            "version": version,
-            "rows": rows,
-            "source": payload["source"],
-            "cluster_uri": payload["cluster_uri"],
-            "database": payload["database"],
-            "query": payload["query"],
-            "checked_at": datetime.now(timezone.utc).isoformat(),
-        },
+    intent = (
+        TransitionIntent.REFRESH
+        if orch.state.get_step("build_verify", TV.ID).status == "done"
+        else TransitionIntent.EXECUTE
     )
+    permit = orch.authorize_outcome(intent, "build_verify", TV.ID)
+    outcome = TV.outcome_for_rows(target, rows, by="scout")
+    status = "pass" if isinstance(outcome, Done) else "attention"
+    detail = outcome.note if isinstance(outcome, Done) else outcome.reason
+    ctx_apply = orch.context("build_verify", TV.ID, permit=permit)
+    orch.apply_evidence(permit, outcome)
+    orch.apply_outcome(permit, outcome)
     C.save_state(orch.state, args.runs_root, args.release)
 
     C.emit(args.runs_root, args.release,

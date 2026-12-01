@@ -45,6 +45,14 @@ def production_services(*, status_email=None, status_recipients=None):
     def unavailable(*args, **kwargs):
         raise ValueError("Status email read model was not supplied for this invocation")
 
+    def _query_kusto(cluster_uri, database, query, timeout=60):
+        from . import agency_mcp as A
+        try:
+            rows = A.query_kusto(cluster_uri, database, query, timeout=timeout)
+            return (True, rows, "")
+        except Exception as exc:  # noqa: BLE001
+            return (False, None, str(exc))
+
     return Services(
         PipelineReads(
             P.find_checker_runs, P.get_timeline, P.find_orchestrator_run,
@@ -59,6 +67,7 @@ def production_services(*, status_email=None, status_recipients=None):
             C.latest_scheduled_build, I.local_flights,
             P.get_pipeline_approval,
             LOC.inspect_build, LOC.inspect_pr,
+            _query_kusto,
         ),
         RepositoryReads(
             PR.remote_branch_exists, PR.gh_find_open_pr, PR.az_find_open_pr,

@@ -18,11 +18,14 @@ def test_auto_two_types_only():
     assert types["adx_access"] == "auto"
     for iid in ("play_console_access", "saw_ame", "yubikey", "oncall_window"):
         assert types[iid] == "attest"
-    # scout-sourced items; build_access is python (no source)
+    # Python/Agency-verified items have source=None; only Scout-host checks carry source="scout"
     src = {it["id"]: it.get("source") for it in chk["items"]}
-    assert src["oncall_now"] == "scout"
-    assert src["adx_access"] == "scout"
+    assert src["oncall_now"] is None
+    assert src["adx_access"] is None
+    assert src["m365_access"] is None
     assert src["build_access"] is None
+    assert src["teams_notify"] == "scout"
+    assert src["ccd_confirmed"] == "scout"
     # adx_access exposes the cluster coords for the skill to query
     adx = next(i for i in chk["items"] if i["id"] == "adx_access")
     assert adx["cluster_uri"] and adx["database"]
@@ -951,7 +954,7 @@ def test_agent_steps_render_as_automatic_not_pending():
     orch.state.set_step("build_verify", "mrwp_local", StepState(status="done", by="test"))
     orch.state.set_step("build_verify", "auth_ecs", StepState(status="done", by="test"))
     steps_mid = {s["id"]: s for s in orch.status_report()["current_steps"]}
-    assert steps_mid["telemetry_verify"]["state"] == "scout"
+    assert steps_mid["telemetry_verify"]["state"] == "auto"
     assert steps_mid["rc_report_notify"]["state"] == "pending"
     orch.state.set_step("build_verify", "telemetry_verify", StepState(status="done", by="test"))
     steps_after = {s["id"]: s for s in orch.status_report()["current_steps"]}

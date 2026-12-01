@@ -303,6 +303,28 @@ readiness.yubikey:
   faqs:
   - q: I don't have a YubiKey — where do I get one?
     a: Studio A 1909, the Bldg 34/35 cafe, or order a DSR USB-C thumbdrive (linked).
+build_verify.rc_report_gate:
+  summary: Human RC quality gate decision after reviewing the delivered RC summary report and telemetry check.
+  what: 'A human approval gate that closes Phase 2 (`build_verify`) once `rc_report_notify` has delivered
+    the consolidated MRWP (ECS + Local) + Authenticator ECS + ADX telemetry report. Approving it unlocks
+    the Phase 3 Bug Bash steps that wait on Phase 2 sign-off.
+
+    '
+  who: 'The release owner approves (`approve --release <id> --comment "<rationale>" --json`) or denies
+    (`deny --release <id> --comment "<reason>" --json`) after reviewing the report.
+
+    '
+  how: 'Review the delivered RC HTML summary email and `telemetry_verify` results. If both MRWP UI (>= 90%)
+    and Authenticator ECS Firebase suites (>= 90%) are green, approve the gate. If below threshold, either:
+    (1) re-run flaky test runs or cherry-pick a fix and run `rerun --release <id> --phase build_verify
+    --step orchestrator_health --reason "..."` (or `--step auth_ecs`), or (2) approve with an explicit
+    risk-acceptance rationale after team alignment.
+
+    '
+  faqs:
+  - q: Can I approve the RC gate if a suite is below 90% due to known lab flake?
+    a: Yes — `rc_report_gate` is an audited human judgement gate. Include the rationale in `--comment`
+      after reviewing the failing tests and confirming telemetry is healthy; never `skip` a gate.
 bug_bash.bugbash_complete:
   summary: The release owner attests the Bug Bash is finished — the gate that closes the bash.
   what: 'A human sign-off gate: the owner confirms the assigned tests have been run (or explicitly triaged/blocked)

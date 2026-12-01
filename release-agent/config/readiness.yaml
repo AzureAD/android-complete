@@ -60,8 +60,8 @@ items:
 
   - id: m365_access
     label: "M365 connector capabilities"
-    text: "Scout can read the owner's profile/calendar, complete configured roster, and Teams membership"
-    detail: "Python verifies profile/calendar, exact configured roster (all member pages), and Teams membership directly via native WorkIQ CLI without shell query mangling."
+    text: "Python verifies the owner's M365 profile/calendar, configured roster, and Teams membership via Copilot Agency"
+    detail: "Python verifies profile/calendar, exact configured roster (all member pages), and Teams membership directly via Copilot Agency (`agency mcp workiq`)."
     verify: auto
     verifier: m365_capabilities
     depends_on: []
@@ -80,10 +80,9 @@ items:
 
   - id: adx_access
     label: "ADX release dashboard"
-    text: "You can query the ADX release-telemetry cluster (Scout verifies via Kusto)"
-    detail: "Scout verifies you can query the [ADX release dashboard](https://dataexplorer.azure.com/dashboards/ab7abd7e-c36f-4ff0-88a7-aaa3ec014bd7)'s cluster."
+    text: "You can query the ADX release-telemetry cluster (verified in Python via Copilot Agency Kusto)"
+    detail: "Python verifies you can query the [ADX release dashboard](https://dataexplorer.azure.com/dashboards/ab7abd7e-c36f-4ff0-88a7-aaa3ec014bd7)'s cluster directly via Copilot Agency (`agency mcp kusto`)."
     verify: auto
-    source: scout
     verifier: kusto_access
     depends_on: []
     required_tools: [kusto]
@@ -92,10 +91,9 @@ items:
 
   - id: oncall_now
     label: "Not on-call now"
-    text: "You are NOT currently the Android on-call (Scout verifies via ICM)"
-    detail: "Scout verifies you are not the current Android [on-call](https://aka.ms/androidoncall) for Auth Client Android Shield."
+    text: "You are NOT currently the primary Android on-call (verified in Python via Copilot Agency ICM)"
+    detail: "Python verifies you are not the current primary Android [on-call](https://aka.ms/androidoncall) for Auth Client Android Shield directly via Copilot Agency (`agency mcp icm`)."
     verify: auto
-    source: scout
     verifier: oncall
     depends_on: []
     required_tools: [icm]

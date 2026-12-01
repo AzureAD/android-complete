@@ -538,15 +538,14 @@ def test_scheduled_drain_on_unsigned_entry_gate_runs_python_verifiers_and_finali
     assert first["status"] == "awaiting_host_work"
     assert first["finalized"] is False
     host_ids = {item["id"] for item in first["pending_host_work"]}
-    assert host_ids == {"ccd_confirmed", "teams_notify", "adx_access", "oncall_now"}
+    assert host_ids == {"ccd_confirmed", "teams_notify"}
     assert all(item["probe"] and item["command"] for item in first["pending_host_work"])
 
-    # Simulate Scout recording those 4 host checks (3 pass + 1 fail on adx_access)
+    # Simulate Scout recording the remaining 2 host checks + an Agency Kusto failure on adx_access
     for iid, st_val, detail in (
         ("ccd_confirmed", "pass", "CCD reconciled"),
         ("teams_notify", "pass", "Scout bot reachable"),
         ("adx_access", "fail", "Kusto connector unavailable"),
-        ("oncall_now", "pass", "Not primary on-call"),
     ):
         assert cli.main([
             "--scheduled",
@@ -732,8 +731,8 @@ def test_phase2_fixes_ccd_filtering_inprogress_orchestrator_telemetry_and_html_r
         "verdict": "clean",
     })
     with mockctx.active({}):
-        tv_out = _inv(TV.build, st)
-    assert tv_out.kind == "needs_skill" and tv_out.payload["version"] == "6.2611.1234"
+        tv_out = TV.build(_ctx(st, inputs={"rows": 42}))
+    assert tv_out.kind == "done" and "6.2611.1234" in tv_out.note and "42 row(s)" in tv_out.note
 
     # 5. `rc_report_notify` includes `Telemetry (Kusto)` line AND attaches companion HTML email!
     from tests._harness import _ready_for_rc_report, _seed_rc_pipeline

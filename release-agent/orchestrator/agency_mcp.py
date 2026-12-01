@@ -392,6 +392,191 @@ def fetch_workiq_entity(
     return _extract_workiq_fetch_data(raw, path)
 
 
+def _extract_kusto_rows(raw: Any) -> list[dict[str, Any]]:
+    """Normalize Agency Kusto MCP (`kusto_query`) responses into a list of row dicts."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"Agency Kusto MCP returned non-JSON response: {raw[:200]}") from exc
+    if isinstance(raw, list):
+        if all(isinstance(r, dict) and "FrameType" not in r for r in raw):
+            return list(raw)
+        primary = next(
+            (
+                f for f in raw
+                if isinstance(f, dict) and f.get("FrameType") == "DataTable" and f.get("TableKind") == "PrimaryResult"
+            ),
+            None,
+        )
+        if primary is not None:
+            cols = [c.get("ColumnName") for c in (primary.get("Columns") or []) if isinstance(c, dict)]
+            return [
+                {cols[i]: row[i] for i in range(min(len(cols), len(row)))}
+                for row in (primary.get("Rows") or [])
+                if isinstance(row, list)
+            ]
+    if isinstance(raw, dict):
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        columns = data.get("columns") if "columns" in data else data.get("Columns")
+        rows = data.get("rows") if "rows" in data else data.get("Rows")
+        if isinstance(columns, list) and isinstance(rows, list):
+            col_names = [
+                (c.get("ColumnName") or c.get("name") or f"col_{idx}") if isinstance(c, dict) else str(c)
+                for idx, c in enumerate(columns)
+            ]
+            return [
+                {col_names[i]: row[i] for i in range(min(len(col_names), len(row)))}
+                for row in rows
+                if isinstance(row, list)
+            ]
+    raise ValueError(f"Agency Kusto MCP returned unexpected response shape: {type(raw).__name__}")
+
+
+def query_kusto(
+    cluster_uri: str,
+    database: str,
+    query: str,
+    *,
+    timeout: float = 60.0,
+    agency_exe: str | None = None,
+    mcp_caller: MCPCaller | None = None,
+) -> list[dict[str, Any]]:
+    """Execute a read-only KQL query directly in Python via Copilot Agency (`agency.exe mcp kusto`)."""
+    args = {
+        "cluster_uri": str(cluster_uri or "").rstrip("/"),
+        "database": str(database or "").strip(),
+        "query": str(query or ""),
+    }
+    if not args["cluster_uri"] or not args["database"] or not args["query"].strip():
+        raise ValueError("Kusto query requires non-empty cluster_uri, database, and query")
+    if mcp_caller is not None:
+        raw = mcp_caller("kusto", "kusto_query", args)
+    else:
+        raw = get_shared_session("kusto", agency_exe=agency_exe).call("kusto_query", args, timeout=timeout)
+    return _extract_kusto_rows(raw)
+
+
+def _contact_identities(contact: dict[str, Any]) -> tuple[str | None, str | None, set[str], int | None]:
+    """Extract `(alias, primary_email, all_lowercase_identities, contact_id)` from an IcM contact dict."""
+    alias = str(contact.get("alias") or "").strip() or None
+    cid_raw = contact.get("contactId") if "contactId" in contact else contact.get("id")
+    cid = int(cid_raw) if isinstance(cid_raw, int) or (isinstance(cid_raw, str) and cid_raw.isdigit()) else None
+    mech = contact.get("contactMechanism") if isinstance(contact.get("contactMechanism"), dict) else {}
+    emails: list[str] = []
+    for cand in [
+        contact.get("emailAddress"),
+        contact.get("upn"),
+        *(mech.get("emailAddresses") or ()),
+    ]:
+        if isinstance(cand, str) and "@" in cand and cand.strip():
+            norm = cand.strip()
+            if norm.casefold() not in {e.casefold() for e in emails}:
+                emails.append(norm)
+    if not emails and alias:
+        emails.append(f"{alias}@microsoft.com")
+    upn = emails[0] if emails else None
+    tokens = {e.casefold() for e in emails}
+    if alias:
+        tokens.add(alias.casefold())
+        tokens.add(f"{alias.casefold()}@microsoft.com")
+    return alias, upn, tokens, cid
+
+
+def inspect_icm_oncall(
+    team_id: int,
+    owner_email: str | None = None,
+    *,
+    timeout: float = 60.0,
+    agency_exe: str | None = None,
+    mcp_caller: MCPCaller | None = None,
+) -> dict[str, Any]:
+    """Inspect an IcM team's live on-call rotation directly in Python via Copilot Agency (`agency.exe mcp icm`)."""
+    def _call(tool_name: str, payload: dict[str, Any]) -> Any:
+        if mcp_caller is not None:
+            return mcp_caller("icm", tool_name, payload)
+        return get_shared_session("icm", agency_exe=agency_exe).call(tool_name, payload, timeout=timeout)
+
+    sched_raw = _call("get_on_call_schedule_by_team_id", {"teamIds": [int(team_id)]})
+    if isinstance(sched_raw, str):
+        sched_raw = json.loads(sched_raw)
+    entries = (
+        sched_raw.get("result")
+        if isinstance(sched_raw, dict) and isinstance(sched_raw.get("result"), list)
+        else (sched_raw if isinstance(sched_raw, list) else [])
+    )
+    team_entry = next(
+        (e for e in entries if isinstance(e, dict) and str(e.get("teamId")) == str(team_id)),
+        entries[0] if entries and isinstance(entries[0], dict) else None,
+    )
+    if not isinstance(team_entry, dict):
+        raise ValueError(f"IcM returned no on-call schedule entry for team {team_id}")
+    shifts = [s for s in (team_entry.get("shiftCurrentOnCalls") or []) if isinstance(s, dict)]
+    shifts.sort(key=lambda s: int(s.get("shiftOrder") or 0))
+    contacts: list[dict[str, Any]] = []
+    for shift in shifts:
+        curr = [c for c in (shift.get("currentOnCallContacts") or []) if isinstance(c, dict)]
+        if curr:
+            contacts = curr
+            break
+    if not contacts:
+        raise ValueError(f"IcM team {team_id} returned no current on-call contacts")
+
+    primary_alias, primary_upn, primary_tokens, primary_cid = _contact_identities(contacts[0])
+    backup_aliases: list[str] = []
+    backup_tokens: set[str] = set()
+    backup_cids: set[int] = set()
+    for b in contacts[1:]:
+        b_alias, _, b_toks, b_cid = _contact_identities(b)
+        if b_alias:
+            backup_aliases.append(b_alias)
+        backup_tokens |= b_toks
+        if b_cid is not None:
+            backup_cids.add(b_cid)
+
+    owner_tokens: set[str] = set()
+    owner_cid: int | None = None
+    norm_owner = str(owner_email or "").strip().casefold()
+    if norm_owner:
+        owner_tokens.add(norm_owner)
+        if "@" in norm_owner:
+            owner_tokens.add(norm_owner.split("@", 1)[0])
+        try:
+            me_raw = _call("get_my_icm_context", {})
+            if isinstance(me_raw, str):
+                me_raw = json.loads(me_raw)
+            me_contact = me_raw.get("contact") if isinstance(me_raw, dict) else None
+            if isinstance(me_contact, dict):
+                _, _, me_toks, me_cid = _contact_identities(me_contact)
+                if norm_owner in me_toks:
+                    owner_tokens |= me_toks
+                    owner_cid = me_cid
+        except Exception:  # noqa: BLE001
+            pass
+
+    is_primary = bool(
+        (owner_tokens and (owner_tokens & primary_tokens))
+        or (owner_cid is not None and primary_cid is not None and owner_cid == primary_cid)
+    )
+    is_backup = bool(
+        not is_primary
+        and (
+            (owner_tokens and (owner_tokens & backup_tokens))
+            or (owner_cid is not None and owner_cid in backup_cids)
+        )
+    )
+    return {
+        "team_id": int(team_id),
+        "team_name": str(team_entry.get("teamName") or f"team {team_id}"),
+        "primary_alias": primary_alias,
+        "primary_upn": primary_upn,
+        "primary_contact_id": primary_cid,
+        "backup_aliases": backup_aliases,
+        "is_primary": is_primary,
+        "is_backup": is_backup,
+    }
+
+
 def _convert_teams_mentions(content: str, mentions: Any) -> tuple[str, str | None]:
     """Convert Graph `<at id=\"N\">Name</at>` + mention objects into Agency Teams MCP format."""
     if not mentions:

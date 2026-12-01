@@ -11,7 +11,7 @@ from tests.test_m365_capabilities import evidence
 
 
 RID = "2026-11"
-SCOUT_IDS = {"ccd_confirmed", "teams_notify", "adx_access", "oncall_now"}
+SCOUT_IDS = {"ccd_confirmed", "teams_notify"}
 
 
 def call(capsys, root, *args):
@@ -72,7 +72,7 @@ def test_test5_python_only_state_cannot_hide_scout_queue(
         if command != "verify":
             assert "| | Type | Item | Status |" in out
     saved = C.load_state(str(tmp_path), RID)
-    assert set(saved.readiness_items) == {"build_access", "mcp_servers", "m365_access"}
+    assert set(saved.readiness_items) == {"build_access", "mcp_servers", "m365_access", "adx_access", "oncall_now"}
     assert not saved.steps and not saved.notification_deliveries
     assert call(capsys, tmp_path, "checklist", "--release", RID,
                 "--attest-prompt", "--handoff", "--json")[0] == 2
@@ -127,7 +127,7 @@ def test_persisted_host_dispatch_exhausts_every_probe_before_handoff(
                         "--detail", "offline probe result; explicit date decision needed" if actual == "needs_input"
                         else "offline probe result", *kwargs)
         assert code == 0
-    assert set(executed) == SCOUT_IDS and len(executed) == 4
+    assert set(executed) == SCOUT_IDS and len(executed) == 2
     assert payload["may_return_to_user"] and not payload["continue_automatically"]
     assert payload["progression_policy"] == "automatic_until_input_or_wait"
     assert payload["display_before_prompt"]
@@ -240,18 +240,26 @@ def test_plain_handoff_refuses_pending_work_and_complete_decline_is_not_an_attes
     assert "Your confirmation needed" not in out and "blocked" in out
 
 
-def test_dispatch_uses_configured_coordinates_not_author_defaults():
+def test_dispatch_uses_configured_coordinates_not_author_defaults(monkeypatch):
+    from orchestrator import agency_mcp as A
+    from phases import readiness_verifiers as RV
+
+    seen = {}
+    monkeypatch.setattr(A, "query_kusto", lambda c, d, q, **_kw: (seen.update(cluster=c, db=d, q=q) or [{"print_0": 1}]))
+    monkeypatch.setattr(A, "inspect_icm_oncall", lambda tid, owner_email=None, **_kw: (
+        seen.update(team_id=tid, owner=owner_email) or {"primary_alias": "other", "is_primary": False, "is_backup": False}
+    ))
+    assert RV.verify_kusto_access({"cluster_uri": "https://other.kusto.windows.net", "database": "custom-db"}).status == "pass"
+    assert seen["cluster"] == "https://other.kusto.windows.net" and seen["db"] == "custom-db" and seen["q"] == "print 1"
+    st_fake = type("S", (), {"owner_email": "owner@microsoft.com"})()
+    assert RV.verify_oncall({"team_id": 123456, "team_name": "Custom Team"}, st_fake).status == "pass"
+    assert seen["team_id"] == 123456 and seen["owner"] == "owner@microsoft.com"
+
     st, orch = _orch(signed=False)
     chk = orch.gate.checklist()
-    for item in chk["items"]:
-        if item["id"] == "adx_access":
-            item["cluster_uri"], item["database"] = "https://other.kusto.windows.net", "custom-db"
-        if item["id"] == "oncall_now":
-            item["team_id"] = 123456
     plan = dispatch_plan(chk, "2099-12")
     tasks = {item["id"]: item for item in plan["pending_auto_checks"]}
-    assert tasks["adx_access"]["probe"]["arguments"] == {
-        "cluster_uri": "https://other.kusto.windows.net", "database": "custom-db", "query": "print 1"}
-    assert tasks["oncall_now"]["probe"]["arguments"] == {"teamIds": [123456]}
     assert "2099-12" in tasks["ccd_confirmed"]["probe"]["command"]
     assert tasks["m365_access"]["probe"]["command"] == "verify --release 2099-12 --pending-only"
+    assert tasks["adx_access"]["probe"]["command"] == "verify --release 2099-12 --pending-only"
+    assert tasks["oncall_now"]["probe"]["command"] == "verify --release 2099-12 --pending-only"

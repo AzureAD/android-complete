@@ -330,7 +330,10 @@ class ReadinessGate:
                     "at": _now(),
                 }
                 continue
+            existing_rec = self.state.readiness_items.get(it["id"]) or {}
             rec = {"status": res.status, "message": res.message, "at": _now()}
+            if res.status == "fail" and isinstance(existing_rec.get("override"), dict):
+                rec["override"] = dict(existing_rec["override"])
             if getattr(res, "details", None):
                 rec["checks"] = res.details
             if getattr(res, "extra", None):
@@ -340,10 +343,8 @@ class ReadinessGate:
         return self.checklist()
 
     def record_check(self, item_id: str, status: str, message: str = "", *, evidence=None) -> dict:
-        """Record the result of a SCOUT-ASSISTED auto check (source: scout), which
-        the skill performs via its MCP tools (e.g. the ICM on-call lookup). Only
-        valid for auto items marked source: scout — a Python-verified auto item
-        (e.g. build_access) cannot be hand-recorded, and attest items use sign().
+        """Record the result of a SCOUT-ASSISTED auto check (source: scout), or an
+        explicit Agency-backed fallback check (`m365_access`, `adx_access`, `oncall_now`).
 
         `needs_input` records an actual consent/input boundary without satisfying
         the check or preventing independent pending probes from running.
@@ -355,7 +356,10 @@ class ReadinessGate:
         it = by_id.get(item_id)
         if it is None:
             return {"error": f"no such readiness item '{item_id}'"}
-        if not (it.get("verify") == "auto" and (it.get("source") == "scout" or item_id == "m365_access")):
+        if not (
+            it.get("verify") == "auto"
+            and (it.get("source") == "scout" or item_id in ("m365_access", "adx_access", "oncall_now"))
+        ):
             return {"error": f"'{item_id}' is not a scout-assisted auto item (cannot record a result for it)"}
         valid = ("pass", "fail", "needs_input") + (("degraded",) if it.get("opt_out") else ())
         if status not in valid:

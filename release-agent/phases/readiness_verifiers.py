@@ -100,10 +100,68 @@ def verify_m365_capabilities(item: dict, state=None) -> VerifyResult:
     )
 
 
+def verify_kusto_access(item: dict, state=None) -> VerifyResult:
+    """Verify read access to the configured ADX cluster/database directly in Python via Copilot Agency (`agency mcp kusto`)."""
+    from orchestrator import agency_mcp as A
+
+    cluster_uri = str(item.get("cluster_uri") or "").strip()
+    database = str(item.get("database") or "").strip()
+    if not cluster_uri or not database:
+        return VerifyResult("fail", "missing cluster_uri or database on adx_access readiness item", [])
+    try:
+        rows = A.query_kusto(cluster_uri, database, "print 1")
+    except Exception as exc:  # noqa: BLE001
+        return VerifyResult("fail", f"Tool/connector failure (agency kusto): {exc}", [])
+    if not rows:
+        return VerifyResult("fail", f"Kusto probe returned empty result on {cluster_uri}", [])
+    return VerifyResult(
+        "pass",
+        f"verified via Copilot Agency kusto: {cluster_uri} ({database})",
+        details=[{"name": "ADX print 1", "ok": True, "detail": f"{cluster_uri} / {database}"}],
+    )
+
+
+def verify_oncall(item: dict, state=None) -> VerifyResult:
+    """Verify the release owner is not currently primary on-call directly in Python via Copilot Agency (`agency mcp icm`)."""
+    from orchestrator import agency_mcp as A
+
+    owner = getattr(state, "owner_email", None) if state is not None else None
+    if not owner:
+        return VerifyResult("fail", "release owner_email is unset; run set-owner before checking on-call", [])
+    team_id = item.get("team_id")
+    team_name = item.get("team_name") or f"team {team_id}"
+    if not team_id:
+        return VerifyResult("fail", "missing team_id on oncall_now readiness item", [])
+    try:
+        info = A.inspect_icm_oncall(int(team_id), owner_email=owner)
+    except Exception as exc:  # noqa: BLE001
+        return VerifyResult("fail", f"Tool/connector failure (agency icm): {exc}", [])
+    primary_label = info.get("primary_alias") or info.get("primary_upn") or "unknown"
+    if info.get("is_primary"):
+        return VerifyResult(
+            "fail",
+            f"currently primary on-call for {team_name} ({primary_label})",
+            details=[{"name": team_name, "ok": False, "detail": f"primary={primary_label}"}],
+        )
+    if info.get("is_backup"):
+        return VerifyResult(
+            "pass",
+            f"backup on-call only (primary is {primary_label}); backup does not block",
+            details=[{"name": team_name, "ok": True, "detail": f"backup only; primary={primary_label}"}],
+        )
+    return VerifyResult(
+        "pass",
+        f"not on-call for {team_name} (current primary: {primary_label})",
+        details=[{"name": team_name, "ok": True, "detail": f"primary={primary_label}"}],
+    )
+
+
 REGISTRY = {
     "build_defs": verify_build_defs,
     "mcp_servers": verify_mcp_servers,
     "m365_capabilities": verify_m365_capabilities,
+    "kusto_access": verify_kusto_access,
+    "oncall": verify_oncall,
 }
 
 

@@ -373,12 +373,11 @@ def test_capture_dependencies_hold_both_independent_children(ready):
     orch.skip_step("build_verify", "mrwp_ecs", "Verified externally")
     assert orch.scout_pending_steps() == []
     orch.skip_step("build_verify", "auth_ecs", "Verified externally")
-    # `auth_ecs` is done -> `telemetry_verify` unblocks, while `rc_report_notify` waits on `mrwp_local` + `telemetry_verify`!
-    assert orch.scout_pending_steps() == ["telemetry_verify"]
-    assert orch.step_action_guard("build_verify", "telemetry_verify") is None
+    # `auth_ecs` is done -> `telemetry_verify` (`auto`) unblocks alongside `mrwp_local`, while `rc_report_notify` waits on both!
+    assert [c.step.id for c in orch.scheduling().runnable] == ["mrwp_local", "telemetry_verify"]
     assert orch.step_action_guard("build_verify", "rc_report_notify").kind == "blocked"
     orch.skip_step("build_verify", "mrwp_local", "Verified externally")
-    assert orch.scout_pending_steps() == ["telemetry_verify"]
+    assert [c.step.id for c in orch.scheduling().runnable] == ["telemetry_verify"]
     orch.skip_step("build_verify", "telemetry_verify", "Owner override")
     assert orch.scout_pending_steps() == ["rc_report_notify"]
 
