@@ -15,8 +15,18 @@ unit tests, and lint. Device/UI and optional-project checks are separate.
 Software Factory supports AI-driven feature development through native Copilot
 Dynamic Workflows from Copilot app chat, Copilot CLI chat, or an optional local UI.
 
-**Get started**: See [Software Factory](tools/software-factory/README.md), or install
-the shared core without the optional frontend:
+**Quick Start (dashboard + chat)**: Follow the
+[5-minute Quick Start](AI%20Driven%20Development%20Guide.md#quick-start-5-minutes),
+or install the dashboard and register `sf-dashboard` / `sf-doctor` in your
+PowerShell profile:
+```powershell
+.\tools\software-factory\install.ps1 -WebUI -RegisterCommand
+# Open a new PowerShell window (or run `. $PROFILE`), then launch from anywhere:
+sf-dashboard
+```
+
+Prefer chat-only without the web UI or profile registration? Install just the
+shared core (or see [Software Factory](tools/software-factory/README.md)):
 ```powershell
 .\tools\software-factory\install.ps1
 ```

@@ -350,8 +350,11 @@ From the repository root:
 .\tools\software-factory\install.ps1
 ```
 
-This installs/checks the core, not the frontend. It does not change profiles,
-create branches/worktrees, authenticate accounts, or run paid agents.
+This installs/checks the core, not the frontend. By default (without
+`-RegisterCommand`), it does not change PowerShell profiles, create
+branches/worktrees, authenticate accounts, or run paid agents. To also install
+the optional web UI and register the `sf-dashboard` and `sf-doctor` PowerShell
+commands, see [Optional web UI](#optional-web-ui).
 Setup explicitly includes npm optional dependencies and verifies the SDK's
 matching platform runtime and native files before reporting success. These
 optional packages are required for Software Factory execution, even though npm
@@ -666,6 +669,38 @@ recovery; removing a cap does not silently restart an old run.
 
 ## Optional web UI
 
+For the quickest team setup (installs core + web UI and registers `sf-dashboard`
+and `sf-doctor` in your PowerShell `$PROFILE`):
+
+```powershell
+.\tools\software-factory\install.ps1 -WebUI -RegisterCommand
+# Open a new PowerShell window (or run `. $PROFILE`), then launch from anywhere:
+sf-dashboard
+```
+
+Passing `-RegisterCommand` inserts a guarded, idempotent block into `$PROFILE`
+(or an explicit `-ProfilePath`) so removing or moving the checkout never breaks
+PowerShell startup; plain `install.ps1` never touches `$PROFILE`. `sf-doctor`
+runs `node cli.ts doctor` from any directory.
+
+You can also run the launcher script directly without modifying `$PROFILE`:
+
+```powershell
+.\tools\software-factory\sf-dashboard.ps1
+```
+
+`sf-dashboard` / `sf-dashboard.ps1` validates Node.js 24+, auto-bootstraps
+missing core or web UI build artifacts on first run, starts the local server,
+and opens the verified loopback URL (`http://127.0.0.1:<port>`) in your default
+browser. Supported flags:
+
+- `-Port <0-65535>`: request a specific loopback port (default picks `49629` with automatic free-port fallback)
+- `-NoOpen`: start the server without opening a browser tab
+- `-Rebuild`: rebuild `web/dist` before starting (useful after pulling UI updates)
+- `-Stop`: stop any running `cli.ts serve` process for this checkout without touching unrelated Node processes
+
+To run the raw server directly without auto-bootstrapping or opening a browser:
+
 ```powershell
 .\tools\software-factory\install.ps1 -WebUI
 node .\tools\software-factory\cli.ts serve
@@ -673,7 +708,7 @@ node .\tools\software-factory\cli.ts serve
 
 Open its printed loopback URL. A free port is selected by default;
 `serve --port 8080` requests one. Ctrl+C pauses supported owned runs and stops
-the host. No browser is opened automatically.
+the host. Plain `cli.ts serve` never opens a browser automatically.
 
 Requirements, full artifact/approval previews, workflow starts and run controls,
 configuration, legacy import, remote receipts/recovery, canonical PR association,

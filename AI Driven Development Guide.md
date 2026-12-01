@@ -7,6 +7,64 @@ attachments for shared requirements/artifacts/approvals, and separate native
 Copilot Dynamic Workflows from app/interactive CLI chat or
 the optional dashboard. There is no separate editor orchestration mode.
 
+## Quick Start (5 minutes)
+
+### 1. One-time setup
+
+Requires **Node.js 24+** (`node --version`). From the repository root in PowerShell:
+
+```powershell
+.\tools\software-factory\install.ps1 -WebUI -RegisterCommand
+```
+
+Then open a new PowerShell window (or reload your current shell with `. $PROFILE`).
+This installs the core + Web UI and adds a guarded `sf-dashboard` / `sf-doctor`
+block to your PowerShell `$PROFILE` (removing or moving the checkout later will
+not break PowerShell startup). Prefer chat-only without profile edits? Run
+`.\tools\software-factory\install.ps1` instead.
+
+### 2. Launch the dashboard from anywhere
+
+```powershell
+sf-dashboard
+```
+
+- Without profile registration, run `.\tools\software-factory\sf-dashboard.ps1`
+  from anywhere (it auto-bootstraps dependencies on first run and opens the
+  local loopback URL in your browser).
+- Press `Ctrl+C` or run `sf-dashboard -Stop` to stop the server cleanly.
+- Run `sf-dashboard -Rebuild` after pulling Web UI updates, or `sf-doctor` to
+  verify your local runtime.
+
+### 3. Start or continue a feature in Copilot Chat
+
+Open a fresh trusted session in the **Copilot app** or start `copilot --experimental`
+in this repository, select the `software-factory` agent, and try one of these
+copy-paste prompts:
+
+```text
+Start a new feature: <short title>. Problem: <what needs to change and why>. Help me draft success criteria for review.
+```
+
+```text
+Open and continue ADO Feature <ID> — show me the current stage, open approvals, and next step.
+```
+
+```text
+Show my active Software Factory features, any running workflows, and what needs my review.
+```
+
+Chat and Dashboard read and write the **same local registry and shared ADO
+Feature attachments**, so progress, drafts, artifacts, and approvals stay in
+sync automatically. No paid workflow, work-item mutation, or PR action starts
+without your explicit confirmation.
+
+### 4. One-time Connections check
+
+Before designing or planning a feature, open **Connections** in the dashboard
+(or ask in chat) to verify your target repositories, local checkout paths, and
+ADO board mapping (`IdentityDivision/Engineering`).
+
 ## Setup
 
 From the repository root with Node.js 24+:
