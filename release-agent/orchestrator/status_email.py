@@ -4,8 +4,8 @@ Powers all 5 Broker / Auth Client Android SDK external email touchpoints using O
 consistent HTML card template and ONE consolidated distribution list (`status_email.recipients`):
   1. Phase 0 (`preflight.notice`, stage='preflight')   — approaching release & Code Complete ETA (no versions/changelogs)
   2. Phase 1 (`ccd.final_reminder`, stage='ccd')       — Code Complete In Progress Today (no versions/changelogs)
-  3. Phase 2 (`build_verify`, stage='daily')           — Automated Test Pass In Progress / Blocked (+ SDK versions)
-  4. Phase 3 (`bug_bash`, stage='daily')               — Manual Test Pass In Progress / Blocked (+ SDK versions)
+  3. Phase 2 (`build_verify`, stage='daily')           — Automated Test Pass In Progress / Blocked (+ SDK versions & changelogs)
+  4. Phase 3 (`bug_bash`, stage='daily')               — Manual Test Pass In Progress / Blocked (+ SDK versions & changelogs)
   5. Phase 4 (`finalize`, stage='daily' & 'final')     — Final Release builds published; `final_status_email` marks all
                                                          4 milestones Complete and includes Common, MSAL, & Broker changelogs.
 """
@@ -283,7 +283,7 @@ def milestones(
     if ui:
         rc_details = [ui] + rc_details
     if auto_status == "blocked":
-        rc_details = [{"text": "Investigating RC build/test validation; release team actively triaging."}] + rc_details[:2]
+        rc_details = [{"text": "Investigating RC build/test validation; release team actively triaging."}] + rc_details
 
     # 3. Manual Test Pass (Phase 3 `bug_bash`)
     bugbash_done = _roll_up(state, [("bug_bash", "bugbash_complete")], phase_order, selection) == "complete"
@@ -503,6 +503,48 @@ def _changelogs_section(model: dict) -> str:
         "<h3 style=\"margin:26px 0 8px;font-size:15px;color:#101828;\">Changelogs (Common · MSAL · Broker)</h3>"
         + "".join(blocks)
     )
+
+
+def load_sdk_changelogs(
+    versions: Optional[dict[str, Any]],
+    *,
+    injected: Any = None,
+    repo_reader=None,
+    broker_reader=None,
+) -> dict[str, list[dict]]:
+    """Fetch per-library changelogs (`Common`, `MSAL`, `Broker`) for the release's SDK versions.
+
+    Works as soon as `Create Release Branches` populates `working/release/<version>` in Phase 2,
+    falling back to `release/<version>` in Phase 4. Best-effort: omits any library whose branch
+    or changelog file is not yet readable.
+    """
+    if isinstance(injected, dict):
+        return {k: list(v or []) for k, v in injected.items()}
+    out: dict[str, list[dict]] = {}
+    ver_map = versions or {}
+    if not any(ver_map.get(k) for k, _ in SDK_ORDER):
+        return out
+    try:
+        from steps.finalize import integ_prs as IP
+        from tools import prs as PR
+
+        for key, _label in SDK_ORDER:
+            gh = (IP.CONFIG.get(key) or {}).get("gh_repo")
+            ver = ver_map.get(key)
+            path = PR.CHANGELOG_PATHS.get(key)
+            if not (gh and ver and path):
+                continue
+            if key == "broker" and repo_reader is None and broker_reader is not None:
+                ok, entries, _ = broker_reader(gh, ver)
+            elif repo_reader is not None:
+                ok, entries, _ = repo_reader(gh, ver, changelog_path=path)
+            else:
+                ok, entries, _ = PR.repo_change_list(gh, ver, changelog_path=path)
+            if ok and entries:
+                out[key] = entries
+    except Exception:  # noqa: BLE001
+        return out
+    return out
 
 
 def render_html(model) -> str:
@@ -837,6 +879,23 @@ def evaluate_and_deliver_partner_status(
     if not deliver:
         _persist_tracker()
         return {"sent": False, "due": True, "reason": trigger_reason, "milestone_sig": ms_sig}
+
+    injected_changelogs = status_override.get("changelogs") if isinstance(status_override, dict) else None
+    changelogs = load_sdk_changelogs(
+        getattr(state, "versions", None),
+        injected=injected_changelogs,
+    )
+    if changelogs:
+        composed = compose(
+            state,
+            phase_order,
+            recipients,
+            changes=changelogs.get("broker") or [],
+            changelogs=changelogs,
+            selection=selection,
+            stage="daily",
+            stalled_phase=stalled_phase,
+        )
 
     logical_id = f"partner-status:{today.isoformat()}:{ms_sig[-12:]}"
     scope = {

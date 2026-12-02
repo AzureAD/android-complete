@@ -68,6 +68,7 @@ ICM-investigation/
 .release-runs/
 .sim-runs/
 .release-agent-isolated/
+.playwright-mcp/
 
 # Python bytecode
 __pycache__/

@@ -250,7 +250,7 @@ def gh_release_exists(gh_repo: str, tag: str, timeout=60):
 
 
 _CHANGE_LEVEL_RE = re.compile(r"^\s*\[(PATCH|MINOR|MAJOR)\]\s*(.*?)\s*$", re.IGNORECASE)
-_PR_SUFFIX_RE = re.compile(r"\s*\(#(\d+)\)\s*$")
+_PR_SUFFIX_RE = re.compile(r"\s*\(#(\d+)\)\.?\s*$")
 
 
 def _gh_repo_parts(gh_repo: str):

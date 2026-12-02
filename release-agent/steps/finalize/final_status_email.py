@@ -23,32 +23,15 @@ REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
 def _sdk_changelogs(context) -> dict[str, list[dict]]:
+    from orchestrator import status_email as SE
+
     injected = context.input("changelogs", MISSING)
-    if injected is not MISSING and isinstance(injected, dict):
-        return {k: list(v or []) for k, v in injected.items()}
-    out: dict[str, list[dict]] = {}
-    try:
-        from steps.finalize import integ_prs as IP
-        from tools import prs as PR
-        versions = getattr(context.release, "versions", None) or {}
-        reader = context.services.repositories.repo_change_list
-        for key in ("common", "msal", "broker"):
-            gh = (IP.CONFIG.get(key) or {}).get("gh_repo")
-            ver = versions.get(key)
-            path = PR.CHANGELOG_PATHS.get(key)
-            if not (gh and ver and path):
-                continue
-            if key == "broker" and reader is None:
-                ok, entries, _ = context.services.repositories.broker_change_list(gh, ver)
-            elif reader is not None:
-                ok, entries, _ = reader(gh, ver, changelog_path=path)
-            else:
-                ok, entries, _ = PR.repo_change_list(gh, ver, changelog_path=path)
-            if ok and entries:
-                out[key] = entries
-    except Exception:  # noqa: BLE001
-        return out
-    return out
+    return SE.load_sdk_changelogs(
+        getattr(context.release, "versions", None) or {},
+        injected=injected if injected is not MISSING else None,
+        repo_reader=context.services.repositories.repo_change_list,
+        broker_reader=context.services.repositories.broker_change_list,
+    )
 
 def build(context: StepContext):
     from orchestrator import environment as env

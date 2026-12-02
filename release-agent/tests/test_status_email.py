@@ -290,3 +290,73 @@ def test_partner_24h_monitor_routes_via_test_vs_prod_environment_profile(tmp_pat
         assert len(sent_emails) == 1
         assert sent_emails[0][2]["to"] == expected_to
         assert sent_emails[0][2]["subject"].startswith(expected_prefix)
+
+
+def test_blocked_automated_test_pass_keeps_all_three_sdk_links_and_daily_changelogs(tmp_path, monkeypatch):
+    """Regression for Daily Status email:
+      1) When `Automated Test Pass` is `blocked` before `rcs` exist, `rc_details` preserves all 3
+         SDK links (`Common`, `MSAL`, `Broker`) rather than truncating `Broker` via `[:2]`.
+      2) Phase 2-4 `Daily Status` emails include `Changelogs (Common · MSAL · Broker)` whenever
+         release branches have changelog entries.
+    """
+    import base64
+    from orchestrator import cli_common as C, environment as env_mod, status_email as SE
+    from tests._context import fresh_orchestrator
+    from tools import prs as PR
+
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "test")
+    monkeypatch.setattr(env_mod, "load_step_defaults", lambda *_a, **_kw: {})
+
+    sample_entries = {
+        "changelog.txt": "Version 0.045.3324\n----\n- [PATCH] Common Native Auth fix (AB#3832870) (#3363).\n",
+        "changelog": "Version 0.045.3324\n----\n- [PATCH] Update common @0.045.3324-RC1\n",
+        "changes.txt": "Version 0.045.3324\n----\n- [MINOR] Broker IPC telemetry improvement (#363)\n",
+    }
+
+    def fake_prs_run(args, cwd=None, timeout=120):
+        joined = " ".join(args)
+        for fname, content in sample_entries.items():
+            if f"contents/{fname}?ref=" in joined:
+                return (0, base64.b64encode(content.encode("utf-8")).decode("ascii"), "")
+        return (1, "", "not found")
+
+    monkeypatch.setattr(PR, "_run", fake_prs_run)
+
+    st = _status_state("build_verify")
+    st.owner_email = "pedroro@microsoft.com"
+    st.timezone = "America/Los_Angeles"
+    st.pipeline_runs = {"orchestrator": {"run_id": "1733001", "parked": True}}  # no `rcs` yet!
+    st.versions = {"common": "0.045.3324", "msal": "0.045.3324", "broker": "0.045.3324"}
+    _active_phase(st, "build_verify")
+    st.set_step("build_verify", "mrwp_ecs", StepState(status="blocked", note="MRWP ECS failed"))
+
+    sent_emails = []
+    t = datetime.fromisoformat("2026-12-02T12:12:00-08:00")
+    orch = fresh_orchestrator(CONFIG, st, step_defaults={}, now=t)
+    runs_root = str(tmp_path)
+    C.save_state(st, runs_root, st.release_id)
+
+    res = SE.evaluate_and_deliver_partner_status(
+        orch,
+        waiting={"blocked_count": 1},
+        risk={"level": "attention", "unattended_business_hours": 1.0},
+        runs_root=runs_root,
+        config_path=CONFIG,
+        now_utc=t.astimezone(timezone.utc),
+        deliver=True,
+        mcp_caller=lambda s, tool, args: (sent_emails.append((s, tool, args)) or {"status": "sent"}),
+    )
+    assert res["sent"] is True
+    html = sent_emails[0][2]["body"]
+    # All 3 SDK branch links appear in Automated Test Pass (Broker is NOT truncated)
+    assert "Investigating RC build/test validation; release team actively triaging." in html
+    assert "Common 0.045.3324" in html
+    assert "MSAL 0.045.3324" in html
+    assert "Broker 0.045.3324" in html
+    assert "msft.ghe.com/security/ad-accounts-for-android/tree/release/0.045.3324" in html
+    # All 3 SDK changelogs render in Daily Status, and trailing `(#3363).` extracts `#3363`
+    assert "Changelogs (Common · MSAL · Broker)" in html
+    assert "Common (0.045.3324)" in html and "#3363" in html
+    assert "MSAL (0.045.3324)" in html and "Update common @0.045.3324-RC1" in html
+    assert "Broker (0.045.3324)" in html and "#363" in html
+

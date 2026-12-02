@@ -38,7 +38,7 @@ teams:
 # Consolidated external partner distribution list for all 5 SDK email touchpoints:
 #   - Phase 0 `preflight.notice` (approaching Code Complete reminder)
 #   - Phase 1 `ccd.final_reminder` (Code Complete Today)
-#   - Phases 2-4 `build_verify`, `bug_bash`, `finalize` (24h heartbeat / blocked status updates)
+#   - Phases 2-4 `build_verify`, `bug_bash`, `finalize` (24h heartbeat / blocked status updates + SDK versions & changelogs)
 #   - Phase 4 `finalize.final_status_email` (closing release-published email with changelogs)
 # Active profile (`test` vs `prod`) in `config/environment.yaml` governs actual recipients.
 status_email:
