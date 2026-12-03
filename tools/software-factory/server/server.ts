@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 import { execFileSync } from "node:child_process";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
@@ -18,6 +18,86 @@ import { StudioQaService, type QaResponder } from "./qa.ts";
 import { readExecutionTranscript } from "./transcripts.ts";
 
 export const DEFAULT_STUDIO_PORT = 49629;
+
+export interface StudioInstanceRecord {
+    pid: number;
+    port: number;
+    url: string;
+    workspace: string;
+    databasePath: string;
+    databaseHash: string;
+    startedAt: string;
+}
+
+export function databasePathHash(databasePath: string): string {
+    const resolved = path.resolve(databasePath);
+    const normalized = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    return createHash("sha256").update(normalized).digest("hex");
+}
+
+export function studioInstanceLockPath(databasePath: string): string {
+    return path.join(path.dirname(databasePath), "studio-instance.json");
+}
+
+function readStudioInstanceLock(lockPath: string): StudioInstanceRecord | null {
+    if (!existsSync(lockPath)) return null;
+    try {
+        const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        const pid = parsed.pid;
+        const port = parsed.port;
+        const url = parsed.url;
+        const workspace = parsed.workspace;
+        const databasePath = parsed.databasePath;
+        const startedAt = parsed.startedAt;
+        if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
+        if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+        if (typeof url !== "string" || url !== `http://127.0.0.1:${port}`) return null;
+        if (typeof workspace !== "string" || typeof databasePath !== "string" || typeof startedAt !== "string") return null;
+        const databaseHash = typeof parsed.databaseHash === "string" && parsed.databaseHash
+            ? parsed.databaseHash
+            : databasePathHash(databasePath);
+        return { pid, port, url, workspace, databasePath, databaseHash, startedAt };
+    } catch {
+        return null;
+    }
+}
+
+function writeStudioInstanceLock(lockPath: string, record: StudioInstanceRecord): void {
+    mkdirSync(path.dirname(lockPath), { recursive: true });
+    const tmpPath = `${lockPath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+        writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+        renameSync(tmpPath, lockPath);
+    } catch (error) {
+        try { unlinkSync(tmpPath); } catch { /* ignore temp cleanup failure */ }
+        throw error;
+    }
+}
+
+function removeStudioInstanceLock(lockPath: string, pid: number, url: string): void {
+    const current = readStudioInstanceLock(lockPath);
+    if (!current || current.pid !== pid || current.url !== url) return;
+    try { unlinkSync(lockPath); } catch { /* ignore already removed */ }
+}
+
+export async function findRunningStudioInstance(databasePath: string, timeoutMs = 1500): Promise<StudioInstanceRecord | null> {
+    const expectedHash = databasePathHash(databasePath);
+    const record = readStudioInstanceLock(studioInstanceLockPath(databasePath));
+    if (!record || record.databaseHash !== expectedHash) return null;
+    try {
+        const response = await fetch(`${record.url}/api/health`, {
+            method: "GET",
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!response.ok) return null;
+        const payload = await response.json() as Record<string, unknown>;
+        if (payload?.ok !== true || payload.databaseHash !== expectedHash) return null;
+        return record;
+    } catch {
+        return null;
+    }
+}
 
 function hydrateStudioFeature(feature: FactoryFeature): FactoryFeature {
     const targetExecs = feature.factory.executions.filter(
@@ -405,6 +485,8 @@ export async function startServer(options: {
     fallbackOnBusy?: boolean;
     assets?: string;
     qaResponder?: QaResponder;
+    instanceLock?: boolean;
+    drainTimeoutMs?: number;
 }) {
     const assetDirectory = options.assets || fileURLToPath(new URL("../web/dist/", import.meta.url));
     if (!options.assets) ensureStudioBuild(assetDirectory);
@@ -415,10 +497,20 @@ export async function startServer(options: {
     const qaService = new StudioQaService({ application: options.application, responder: options.qaResponder });
     const sessionToken = randomBytes(32).toString("hex");
     const csrf = randomBytes(32).toString("hex");
+    const startedAt = new Date().toISOString();
+    const dbHash = databasePathHash(options.application.registry.databasePath);
+    const lockPath = options.instanceLock ? studioInstanceLockPath(options.application.registry.databasePath) : null;
     let origin = "";
     let cookieName = "";
     let boundPort = 0;
     let closing = false;
+    let inFlightRequests = 0;
+    const drainResolvers = new Set<() => void>();
+    const notifyDrained = () => {
+        if (inFlightRequests > 0) return;
+        for (const resolve of drainResolvers) resolve();
+        drainResolvers.clear();
+    };
 
     const sseClients = new Set<ServerResponse>();
     const broadcastSse = (eventName: string, payload: unknown) => {
@@ -504,46 +596,68 @@ export async function startServer(options: {
         if (closing) {
             throw new FactoryError("server_closing", "The local Software Factory server is shutting down.", 503);
         }
-        response.setHeader("X-Content-Type-Options", "nosniff");
-        response.setHeader("Referrer-Policy", "no-referrer");
-        response.setHeader("Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-        if (request.headers.host !== new URL(origin).host ||
-            (request.headers.origin !== undefined && request.headers.origin !== origin) ||
-            request.headers["sec-fetch-site"] === "cross-site") {
-            throw new FactoryError("origin_forbidden", "Only the local Software Factory origin is allowed.", 403);
-        }
-        const url = new URL(request.url || "/", origin);
-        if (url.pathname === "/api/session" && request.method === "GET") {
-            response.setHeader("Set-Cookie", `${cookieName}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`);
-            json(response, 200, {
-                csrf,
-                project: options.application.registry.project,
-                worktree: options.application.registry.worktreeInfo,
-            });
-            return;
-        }
-        if (url.pathname.startsWith("/api/")) {
-            const cookie = request.headers.cookie?.split(";").map((value) => value.trim())
-                .find((value) => value.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
-            if (!matches(cookie, sessionToken)) throw new FactoryError("session_required", "Reload the local application to establish a session.", 401);
-            if (request.method === "GET" && url.pathname === "/api/events") {
-                request.setTimeout(0);
-                response.setTimeout(0);
-                request.socket?.setKeepAlive?.(true);
-                response.writeHead(200, {
-                    "Content-Type": "text/event-stream; charset=utf-8",
-                    "Cache-Control": "no-cache, no-store, must-revalidate",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
+        inFlightRequests += 1;
+        let trackedAsInFlight = true;
+        const releaseInFlight = () => {
+            if (!trackedAsInFlight) return;
+            trackedAsInFlight = false;
+            inFlightRequests = Math.max(0, inFlightRequests - 1);
+            notifyDrained();
+        };
+        try {
+            response.setHeader("X-Content-Type-Options", "nosniff");
+            response.setHeader("Referrer-Policy", "no-referrer");
+            response.setHeader("Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+            if (request.headers.host !== new URL(origin).host ||
+                (request.headers.origin !== undefined && request.headers.origin !== origin) ||
+                request.headers["sec-fetch-site"] === "cross-site") {
+                throw new FactoryError("origin_forbidden", "Only the local Software Factory origin is allowed.", 403);
+            }
+            const url = new URL(request.url || "/", origin);
+            if (url.pathname === "/api/health" && request.method === "GET") {
+                json(response, 200, {
+                    ok: true,
+                    status: "ok",
+                    pid: process.pid,
+                    port: boundPort,
+                    projectId: options.application.registry.project.id,
+                    databaseHash: dbHash,
+                    startedAt,
                 });
-                response.flushHeaders();
-                sseClients.add(response);
-                response.write(`event: connected\ndata: ${JSON.stringify({ timestamp: new Date().toISOString(), port: boundPort })}\n\n`);
-                const cleanup = () => { sseClients.delete(response); };
-                request.on("close", cleanup);
-                response.on("close", cleanup);
-            } else if (request.method === "GET" && url.pathname === "/api/features") {
+                return;
+            }
+            if (url.pathname === "/api/session" && request.method === "GET") {
+                response.setHeader("Set-Cookie", `${cookieName}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`);
+                json(response, 200, {
+                    csrf,
+                    project: options.application.registry.project,
+                    worktree: options.application.registry.worktreeInfo,
+                });
+                return;
+            }
+            if (url.pathname.startsWith("/api/")) {
+                const cookie = request.headers.cookie?.split(";").map((value) => value.trim())
+                    .find((value) => value.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
+                if (!matches(cookie, sessionToken)) throw new FactoryError("session_required", "Reload the local application to establish a session.", 401);
+                if (request.method === "GET" && url.pathname === "/api/events") {
+                    request.setTimeout(0);
+                    response.setTimeout(0);
+                    request.socket?.setKeepAlive?.(true);
+                    response.writeHead(200, {
+                        "Content-Type": "text/event-stream; charset=utf-8",
+                        "Cache-Control": "no-cache, no-store, must-revalidate",
+                        "Connection": "keep-alive",
+                        "X-Accel-Buffering": "no",
+                    });
+                    response.flushHeaders();
+                    sseClients.add(response);
+                    releaseInFlight();
+                    response.write(`event: connected\ndata: ${JSON.stringify({ timestamp: new Date().toISOString(), port: boundPort })}\n\n`);
+                    const cleanup = () => { sseClients.delete(response); };
+                    request.on("close", cleanup);
+                    response.on("close", cleanup);
+                } else if (request.method === "GET" && url.pathname === "/api/features") {
                 const rawFeatures = url.searchParams.get("cached") === "1"
                     ? options.application.cachedFeatures()
                     : await options.application.features();
@@ -647,6 +761,9 @@ export async function startServer(options: {
             "Cache-Control": "no-store",
         });
         response.end(readFileSync(resolved));
+        } finally {
+            releaseInFlight();
+        }
     }
 
     const server = http.createServer((request, response) => {
@@ -703,30 +820,65 @@ export async function startServer(options: {
     boundPort = address.port;
     origin = `http://127.0.0.1:${address.port}`;
     cookieName = `software_factory_${address.port}`;
+    if (lockPath) {
+        writeStudioInstanceLock(lockPath, {
+            pid: process.pid,
+            port: address.port,
+            url: origin,
+            workspace: options.application.registry.project.workspace,
+            databasePath: options.application.registry.databasePath,
+            databaseHash: dbHash,
+            startedAt,
+        });
+    }
+    const drainTimeoutMs = Math.max(0, options.drainTimeoutMs ?? 5_000);
+    let closePromise: Promise<void> | null = null;
     return {
         url: origin,
         port: address.port,
         fallbackFrom,
-        close: async () => {
-            closing = true;
-            clearInterval(externalWatchTimer);
-            clearInterval(heartbeatTimer);
-            if (stateDebounceTimer) {
-                clearTimeout(stateDebounceTimer);
-                stateDebounceTimer = null;
-            }
-            offRegistry();
-            offLifecycle();
-            offQa();
-            for (const client of sseClients) {
-                try { client.end(); } catch { /* ignore */ }
-            }
-            sseClients.clear();
-            await new Promise<void>((resolve, reject) => {
-                server.close((error) => error ? reject(error) : resolve());
-                server.closeAllConnections();
-            });
-            await qaService.close();
+        close: () => {
+            if (closePromise) return closePromise;
+            closePromise = (async () => {
+                closing = true;
+                clearInterval(externalWatchTimer);
+                clearInterval(heartbeatTimer);
+                if (stateDebounceTimer) {
+                    clearTimeout(stateDebounceTimer);
+                    stateDebounceTimer = null;
+                }
+                offRegistry();
+                offLifecycle();
+                offQa();
+                for (const client of sseClients) {
+                    try { client.end(); } catch { /* ignore */ }
+                }
+                sseClients.clear();
+                if (inFlightRequests > 0 && drainTimeoutMs > 0) {
+                    await new Promise<void>((resolve) => {
+                        let settled = false;
+                        const done = () => {
+                            if (settled) return;
+                            settled = true;
+                            clearTimeout(timer);
+                            drainResolvers.delete(done);
+                            resolve();
+                        };
+                        const timer = setTimeout(done, drainTimeoutMs);
+                        timer.unref?.();
+                        drainResolvers.add(done);
+                        if (inFlightRequests === 0) done();
+                    });
+                }
+                await new Promise<void>((resolve, reject) => {
+                    if (!server.listening) { resolve(); return; }
+                    server.close((error) => error ? reject(error) : resolve());
+                    server.closeAllConnections();
+                });
+                await qaService.close();
+                if (lockPath) removeStudioInstanceLock(lockPath, process.pid, origin);
+            })();
+            return closePromise;
         },
     };
 }

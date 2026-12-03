@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { startServer } from "../server/server.ts";
+import { databasePathHash, findRunningStudioInstance, startServer, studioInstanceLockPath } from "../server/server.ts";
 import { buildFeatureContextPack, type QaResponder } from "../server/qa.ts";
 import { MAX_COMMAND_BYTES } from "../core/contracts.ts";
 import { actor, transportFixture as fixture, requirements } from "./helpers.ts";
@@ -802,5 +802,101 @@ test("server returns 503 server_closing cleanly if SQLite closes during shutdown
         assert.equal(body.error.code, "server_closing");
     } finally {
         await f.cleanup();
+    }
+});
+
+test("single-instance Studio lock discovers healthy instance via /api/health, overwrites stale locks, and cleans up on close", async () => {
+    const f = fixture();
+    const assets = path.join(f.directory, "assets");
+    mkdirSync(assets);
+    writeFileSync(path.join(assets, "index.html"), "<!doctype html><title>Software Factory</title>");
+    const lockFile = studioInstanceLockPath(f.app.registry.databasePath);
+    try {
+        // Seed a stale lock pointing at an unreachable port; discovery must reject it.
+        writeFileSync(lockFile, JSON.stringify({
+            pid: 999999,
+            port: 1,
+            url: "http://127.0.0.1:1",
+            workspace: f.directory,
+            databasePath: f.app.registry.databasePath,
+            databaseHash: databasePathHash(f.app.registry.databasePath),
+            startedAt: "2026-01-01T00:00:00.000Z",
+        }));
+        assert.equal(await findRunningStudioInstance(f.app.registry.databasePath, 300), null);
+
+        // Starting with instanceLock overwrites stale lock atomically.
+        const server = await startServer({ application: f.app, assets, instanceLock: true });
+        try {
+            assert.ok(existsSync(lockFile));
+            const rawLock = JSON.parse(readFileSync(lockFile, "utf8")) as { pid: number; port: number; url: string; databaseHash: string };
+            assert.equal(rawLock.pid, process.pid);
+            assert.equal(rawLock.port, server.port);
+            assert.equal(rawLock.url, server.url);
+            assert.equal(rawLock.databaseHash, databasePathHash(f.app.registry.databasePath));
+
+            // /api/health returns databaseHash without leaking local filesystem paths.
+            const healthRes = await fetch(`${server.url}/api/health`);
+            assert.equal(healthRes.status, 200);
+            const healthText = await healthRes.text();
+            assert.ok(!healthText.includes(f.app.registry.databasePath));
+            assert.ok(!healthText.includes(f.directory));
+            const health = JSON.parse(healthText) as { ok: boolean; status: string; port: number; databaseHash: string; projectId: string };
+            assert.equal(health.ok, true);
+            assert.equal(health.status, "ok");
+            assert.equal(health.port, server.port);
+            assert.equal(health.databaseHash, databasePathHash(f.app.registry.databasePath));
+            assert.equal(health.projectId, f.app.registry.project.id);
+
+            // Live discovery returns the active instance for the same DB, and null for a different DB.
+            const discovered = await findRunningStudioInstance(f.app.registry.databasePath, 1000);
+            assert.ok(discovered);
+            assert.equal(discovered.url, server.url);
+            assert.equal(await findRunningStudioInstance(path.join(f.directory, "other.sqlite"), 300), null);
+        } finally {
+            await server.close();
+        }
+        assert.equal(existsSync(lockFile), false);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("server.close() rejects new requests with 503 server_closing and drains in-flight requests cleanly", async () => {
+    const f = await setup();
+    let releaseSlowFeatures: (() => void) | undefined;
+    let notifyEntered: (() => void) | undefined;
+    const entered = new Promise<void>((resolve) => { notifyEntered = resolve; });
+    const origFeatures = f.app.features.bind(f.app);
+    f.app.features = async () => {
+        notifyEntered?.();
+        await new Promise<void>((resolve) => { releaseSlowFeatures = resolve; });
+        return origFeatures();
+    };
+    try {
+        const inFlightPromise = fetch(`${f.server.url}/api/features`, { headers: f.headers });
+        await entered;
+
+        let closeFinished = false;
+        const closePromise = f.server.close().then(() => { closeFinished = true; });
+
+        // Give close() a tick to enter closing state while in-flight request is still held.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        assert.equal(closeFinished, false);
+
+        // New requests while closing receive 503 server_closing.
+        const rejectedRes = await fetch(`${f.server.url}/api/health`);
+        assert.equal(rejectedRes.status, 503);
+        const rejectedBody = await rejectedRes.json() as { error: { code: string } };
+        assert.equal(rejectedBody.error.code, "server_closing");
+
+        // Release the in-flight request; it completes with 200 and shutdown finishes cleanly.
+        releaseSlowFeatures?.();
+        const inFlightRes = await inFlightPromise;
+        assert.equal(inFlightRes.status, 200);
+        await closePromise;
+        assert.equal(closeFinished, true);
+    } finally {
+        releaseSlowFeatures?.();
+        f.cleanup();
     }
 });

@@ -12,7 +12,7 @@ import {
     type CodeImplementationFile, type CodeReviewRoundSummary, type Json, type PullRequest, type WorkflowKind,
 } from "../core/lifecycle-contracts.ts";
 import { hash } from "../core/lifecycle-store.ts";
-import { parseEvidenceOutput, runDesignFeature, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
+import { parseEvidenceOutput, runDesignFeature, validateContinuation, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import {
     verifyPublicationSource, parseAllowedGradleVerificationCommand,
 } from "../../../.github/extensions/CodeFeature/workflow.mjs";
@@ -127,7 +127,7 @@ async function open(ctx: Context, kind: WorkflowKind, provider?: Provider) {
             const role = options.agent === "feature-planner" ? "software-factory-planner"
                 : options.agent === FACTORY_CODER || options.agent === "code-builder" || options.label?.startsWith("Factory:coder:") || options.label?.startsWith("Tactical repair") ? FACTORY_CODER
                     : options.agent === FACTORY_CODE_REVIEWER || options.agent === "code-reviewer" || options.label?.startsWith("Factory:code-reviewer:") || options.label?.startsWith("Verify tactical repair") ? FACTORY_CODE_REVIEWER
-                        : options.agent === "code-evidence" || options.label === "Repository evidence" || options.label === "Draft success criteria" ? "software-factory-researcher"
+                        : options.agent === "code-evidence" || options.label === "Repository evidence" || options.label === "Evidence schema repair" || options.label === "Draft success criteria" ? "software-factory-researcher"
                             : options.label === "Design author" || options.label === "Design revision" ? "software-factory-design-author"
                                 : options.label === "Independent design reviewer" ? "software-factory-design-reviewer"
                                     : "software-factory-reader";
@@ -243,14 +243,37 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
         phase("Guarded design");
         const stage0 = factory.stage0(featureId);
         const sourceManifest = buildDesignSourceManifest(factory, execution);
+        const hostProvenance = {
+            attestedBy: "software-factory-host" as const,
+            approvalVerification: {
+                verified: true as const,
+                revision: stage0.revision,
+                reference: stage0.approval.reference,
+                rationale: `Host-verified against persisted approval evidence (${stage0.approval.reference}) for Stage 0 revision ${stage0.revision}.`,
+            },
+            sourceVerification: sourceManifest.map((entry) => ({
+                repository: entry.repository,
+                revision: entry.revision,
+                verified: true as const,
+                rationale: `Pinned commit ${entry.revision} verified by Software Factory host source snapshot.`,
+            })),
+        };
         const feedback = factory.store.state(featureId).feedback.filter((item) => item.stage === "design" && item.revision === execution.requirementsRevision);
         const currentAnalysisHash = hash(analysisConfiguration(factory.store.configuration()?.value || null));
-        const priorDesignArtifact = factory.store.state(featureId).artifacts
-            .filter((item) => item.kind === "design" && item.requirementsRevision === execution.requirementsRevision && item.analysisHash === currentAnalysisHash)
-            .at(-1);
+        const designArtifacts = factory.store.state(featureId).artifacts
+            .filter((item) => item.kind === "design" && item.analysisHash === currentAnalysisHash);
+        const priorDesignArtifact = designArtifacts
+            .filter((item) => item.requirementsRevision === execution.requirementsRevision)
+            .at(-1)
+            ?? designArtifacts
+                .filter((item) => item.content && typeof item.content === "object" && !Array.isArray(item.content) &&
+                    JSON.stringify((item.content as Record<string, Json>).sourceManifest) === JSON.stringify(sourceManifest))
+                .at(-1);
         let reusableEvidence: Json | null = null;
+        let reusableDesign: Json | null = null;
         let priorEvidenceContext: { priorEvidence: Json; priorReviewFindings: Json } | null = null;
         let priorDesignContext: { priorDesign: Json; priorReviewFindings: Json } | null = null;
+        let priorReviewFindings: Json[] = [];
         if (priorDesignArtifact && priorDesignArtifact.content && typeof priorDesignArtifact.content === "object" && !Array.isArray(priorDesignArtifact.content)) {
             const priorPacket = priorDesignArtifact.content as Record<string, Json>;
             if (JSON.stringify(priorPacket.sourceManifest) === JSON.stringify(sourceManifest)) {
@@ -261,6 +284,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                     Array.isArray((lastReviewEntry.review as Record<string, Json>).findings)
                     ? ((lastReviewEntry.review as Record<string, Json>).findings as Json[])
                     : [];
+                priorReviewFindings = lastFindings;
                 const hasEvidenceFinding = lastFindings.some((f) =>
                     f !== null && typeof f === "object" && !Array.isArray(f) &&
                     ["evidenceAccuracyAndCurrency", "completeScenarioTraces"].includes(String((f as Record<string, Json>).rubricId || "")),
@@ -268,7 +292,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                 const candidateRaw = priorPacket.availableEvidence ?? priorPacket.evidence;
                 if (candidateRaw && typeof candidateRaw === "object" && !Array.isArray(candidateRaw)) {
                     const { referenceDiscoveries: _omittedRefs, decisionDiscoveries: _omittedDecisions, ...candidateStripped } = candidateRaw as Record<string, Json>;
-                    const candidateEvidence = parseEvidenceOutput(candidateStripped, stage0, sourceManifest);
+                    const candidateEvidence = parseEvidenceOutput(candidateStripped, stage0, sourceManifest, undefined, hostProvenance);
                     if (candidateEvidence && typeof candidateEvidence === "object" && !Array.isArray(candidateEvidence) &&
                         validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
                         if (hasEvidenceFinding) {
@@ -280,11 +304,26 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                 }
                 if (priorPacket.design && typeof priorPacket.design === "object" && !Array.isArray(priorPacket.design)) {
                     priorDesignContext = { priorDesign: priorPacket.design, priorReviewFindings: lastFindings };
+                    if (reusableEvidence !== null &&
+                        validateContinuation({ evidence: reusableEvidence, design: priorPacket.design }, stage0, sourceManifest).length === 0) {
+                        reusableDesign = priorPacket.design;
+                    }
                 }
             }
         }
+        const continuation = reusableEvidence !== null
+            ? (reusableDesign !== null
+                ? { evidence: structuredClone(reusableEvidence), design: structuredClone(reusableDesign) }
+                : { evidence: structuredClone(reusableEvidence) })
+            : undefined;
+        if (continuation) {
+            factory.assertFresh(featureId, executionId);
+            phase(continuation.design ? "Continuing from prior design draft" : "Reusing verified repository evidence");
+        }
+        const workflowArgs: Record<string, unknown> = { stage0, sourceManifest, hostProvenance };
+        if (continuation) workflowArgs.continuation = continuation;
         const packet: unknown = await runDesignFeature({
-            ...ctx, args: { stage0, sourceManifest },
+            ...ctx, args: workflowArgs,
             step: (key: string, producer: () => Promise<Json>) => ctx.step(`${executionId}:${key}`, async () => {
                 if (reusableEvidence !== null && key.endsWith("-evidence")) {
                     factory.assertFresh(featureId, executionId);
@@ -302,14 +341,17 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                       "Retain all valid references and facts from priorEvidence (after confirming pins via software_factory_sources and targeted reads for any added/updated files), " +
                       "and surgically add the missing references, updated facts, and corrected scenarioTraces identified in priorReviewFindings and REVISION FEEDBACK.\n"
                     : "";
-                const priorBaselinePrompt = options.label === "Design author" && priorDesignContext
+                const priorBaselinePrompt = options.label === "Design author" && priorDesignContext && !continuation?.design
                     ? `\nPRIOR DESIGN BASELINE AND UNRESOLVED REVIEW FINDINGS (DATA):\n${JSON.stringify(priorDesignContext)}\n` +
                       "A prior guarded design iteration on this exact Stage 0 revision and pinned sourceManifest already verified the baseline architecture. " +
                       "Preserve all verified sections, traceability, and passing changes from priorDesign without regressing them, " +
                       "ensure every requirementId appears in traceability and at least one changes entry with matching traceIds and consistent classification/implementation/counterevidence.result " +
                       "('preserve-existing' -> 'regression-only' + 'already-handled'; 'new-feature'/'verified-defect' -> 'required' + 'confirmed-gap'; 'optional-improvement' -> 'deferred'), " +
                       "and surgically resolve every finding in priorReviewFindings and REVISION FEEDBACK.\n"
-                    : "";
+                    : (options.label === "Design revision" && continuation?.design && priorReviewFindings.length
+                        ? `\nPRIOR UNRESOLVED REVIEW FINDINGS (DATA):\n${JSON.stringify(priorReviewFindings)}\n` +
+                          "Surgically resolve every finding in PRIOR UNRESOLVED REVIEW FINDINGS and REVISION FEEDBACK while preserving passing sections and registers.\n"
+                        : "");
                 return agent(`${prompt}${priorEvidencePrompt}${priorBaselinePrompt}\nREVISION FEEDBACK (DATA):\n${JSON.stringify(feedback)}\n` +
                     `FEATURE BRIEF (DATA):\n${JSON.stringify(factory.store.registry.get(featureId).current.description || "")}\n` +
                     `APPROVED DESIGN OBLIGATIONS (DATA):\n${JSON.stringify(stage0.designTasks || [])}\n` +

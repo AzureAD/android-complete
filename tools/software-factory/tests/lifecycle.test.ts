@@ -2252,3 +2252,95 @@ test("designRun normalizes prior Stage-1 evidence via parseEvidenceOutput before
         app.close(); f.cleanup();
     }
 });
+
+test("designRun supplies hostProvenance for approval verification and wires native from-draft continuation", async () => {
+    const f = fixture();
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    try {
+        initializeRepository(f.workspace);
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "design-host-prov-cont", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+
+        // First run: worker omits approvalVerification -> hostProvenance stamps it deterministically.
+        const execution1 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const h1 = harness(app, execution1);
+        const baseAgent1 = h1.context.agent;
+        let sawHostVerifiedGuidance = false;
+        const extractField = (prompt: string, field: string): string | undefined => {
+            const match = prompt.match(new RegExp(`"${field}"\\s*:\\s*"([^"]+)"`));
+            return match?.[1];
+        };
+        h1.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label.endsWith("Repository evidence")) {
+                sawHostVerifiedGuidance = /already host-verified/i.test(prompt);
+                const res = await baseAgent1(prompt, options) as Record<string, Json>;
+                const { approvalVerification: _dropped, ...withoutApproval } = res;
+                return withoutApproval;
+            }
+            if (label.endsWith("Design author")) {
+                const res = await baseAgent1(prompt, options) as Record<string, Json>;
+                return { ...res, evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest };
+            }
+            if (label.endsWith("Independent design reviewer")) {
+                const res = await baseAgent1(prompt, options) as Record<string, Json>;
+                return {
+                    ...res,
+                    designDigest: extractField(prompt, "designDigest") ?? res.designDigest,
+                    evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest,
+                    pairRevision: extractField(prompt, "pairRevision") ?? res.pairRevision,
+                };
+            }
+            return baseAgent1(prompt, options);
+        };
+        const res1 = object(await finished(app, feature.id, execution1, () => designRun(h1.context, { provider })), "Host-provenance design result");
+        assert.equal(res1.outcome, "design_ready_for_review", JSON.stringify(res1));
+        assert.equal(sawHostVerifiedGuidance, true);
+        assert.ok(h1.labels.some((label) => label.endsWith("Repository evidence")));
+        assert.ok(h1.labels.some((label) => label.endsWith("Design author")));
+
+        // Add design feedback and re-run -> native from-draft continuation skips Repository evidence and runs Design revision.
+        app.lifecycle.feedback(feature.id, "design", String(res1.artifactId), "Clarify rollback path.");
+        const execution2 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const h2 = harness(app, execution2);
+        const baseAgent2 = h2.context.agent;
+        h2.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label.endsWith("Repository evidence")) {
+                throw new Error("Repository evidence must not run when native continuation has validated evidence and draft");
+            }
+            if (label.endsWith("Design revision")) {
+                const res = await baseAgent2(prompt, options) as Record<string, Json>;
+                return { ...res, evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest };
+            }
+            if (label.endsWith("Independent design reviewer")) {
+                const res = await baseAgent2(prompt, options) as Record<string, Json>;
+                return {
+                    ...res,
+                    designDigest: extractField(prompt, "designDigest") ?? res.designDigest,
+                    evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest,
+                    pairRevision: extractField(prompt, "pairRevision") ?? res.pairRevision,
+                };
+            }
+            return baseAgent2(prompt, options);
+        };
+        const res2 = object(await finished(app, feature.id, execution2, () => designRun(h2.context, { provider })), "From-draft continuation result");
+        assert.equal(res2.outcome, "design_ready_for_review", JSON.stringify(res2));
+        assert.ok(!h2.labels.some((label) => label.endsWith("Repository evidence")));
+        assert.ok(!h2.labels.some((label) => label.endsWith("Design author")));
+        assert.ok(h2.labels.some((label) => label.endsWith("Design revision")));
+        const savedArtifact = app.lifecycle.store.latest(feature.id, "design");
+        assert.equal((savedArtifact?.content as Record<string, Json>)?.continuationMode, "from-draft");
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});

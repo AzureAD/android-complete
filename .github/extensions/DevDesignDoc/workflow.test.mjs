@@ -3209,3 +3209,166 @@ test("parseEvidenceOutput and parseDesignOutput normalize object-shaped assumpti
     assert.match(authorPrompt, /assumptions.*string\[\]/i);
     assert.match(authorPrompt, /exact camelCase keys/);
 });
+
+test("hostProvenance deterministically stamps approval/source verification, rejects mismatches, and preserves explicit worker objections", async () => {
+    const s0 = stage0();
+    const manifest = sourceManifest();
+    const hostProvenance = {
+        attestedBy: "software-factory-host",
+        approvalVerification: {
+            verified: true,
+            revision: s0.revision,
+            reference: s0.approval.reference,
+            rationale: "Host-verified persisted Stage 0 approval evidence.",
+        },
+        sourceVerification: manifest.map((pin) => ({
+            repository: pin.repository,
+            revision: pin.revision,
+            verified: true,
+            rationale: `Pinned commit ${pin.revision} verified by host.`,
+        })),
+    };
+
+    // Worker omits approvalVerification and omits sourceVerification — hostProvenance stamps them cleanly.
+    const rawEvidence = evidence();
+    delete rawEvidence.approvalVerification;
+    rawEvidence.sourceVerification = [];
+    const expectedEvidence = parseEvidenceOutput(rawEvidence, s0, manifest, undefined, hostProvenance);
+    const d = runtimeDesign();
+    d.evidenceDigest = digest(expectedEvidence);
+    const rev = review(d);
+    rev.evidenceDigest = digest(expectedEvidence);
+
+    const ctx = context([rawEvidence, d, rev]);
+    ctx.args.hostProvenance = hostProvenance;
+    const packet = await runDesignFeature(ctx);
+    assert.equal(packet.recommendation, readyRecommendation);
+    assert.equal(ctx.calls.length, 3);
+    const researchPrompt = ctx.calls[0].prompt.split("\nDATA:\n")[0];
+    assert.match(researchPrompt, /already host-verified/i);
+
+    // Worker explicitly objects to a source pin (verified: false) -> hostProvenance must NOT overwrite it.
+    const objectedEvidence = evidence();
+    objectedEvidence.sourceVerification = [{
+        repository: manifest[0].repository,
+        revision: manifest[0].revision,
+        verified: false,
+        rationale: "Pinned checkout does not contain expected source files.",
+    }];
+    const objectedCtx = context([objectedEvidence]);
+    objectedCtx.args.hostProvenance = hostProvenance;
+    const objectedPacket = await runDesignFeature(objectedCtx);
+    assert.equal(objectedPacket.recommendation, "needs clarification");
+    assert.equal(objectedCtx.calls.length, 1);
+
+    // Mismatched hostProvenance fails closed before spawning any worker.
+    for (const badProvenance of [
+        { ...hostProvenance, attestedBy: "other-host" },
+        { ...hostProvenance, approvalVerification: { ...hostProvenance.approvalVerification, revision: "wrong-rev" } },
+        { ...hostProvenance, approvalVerification: { ...hostProvenance.approvalVerification, reference: "wrong/ref" } },
+        { ...hostProvenance, sourceVerification: [{ repository: "unknown/repo", revision: manifest[0].revision, verified: true, rationale: "bad" }] },
+    ]) {
+        const badCtx = context([]);
+        badCtx.args.hostProvenance = badProvenance;
+        const badPacket = await runDesignFeature(badCtx);
+        assert.equal(badPacket.recommendation, "needs clarification");
+        assert.equal(badCtx.calls.length, 0);
+    }
+
+    // Without hostProvenance, omitted approvalVerification remains strictly fail-closed.
+    const noHostEvidence = evidence();
+    delete noHostEvidence.approvalVerification;
+    const noHostCtx = context([noHostEvidence]);
+    const noHostPacket = await runDesignFeature(noHostCtx);
+    assert.equal(noHostPacket.recommendation, "needs clarification");
+    assert.equal(noHostCtx.calls.length, 1);
+});
+
+test("bounded 1-turn Stage-1 Evidence schema repair recovers structural schema drift and stays strictly bounded", async () => {
+    // Case A: Stage-1 emits forbidden design-acceptance record + resolved source-uncertainty missing resolutionReference.
+    const driftedEvidence = evidence();
+    driftedEvidence.decisionRegister = [
+        {
+            id: "DR-3",
+            category: "design-acceptance",
+            status: "open",
+            question: "Accept architecture?",
+            owner: "Eng",
+            requirementIds: ["R1"],
+            changeIds: [],
+            sectionIds: ["architectureAndDataControlFlow"],
+            evidenceIds: ["E1"],
+            recommendation: "Option A",
+            rejectedAlternatives: [],
+            tradeoffs: "",
+            resolution: "",
+            resolutionReference: "",
+        },
+        {
+            id: "ED-1",
+            category: "source-uncertainty",
+            status: "resolved",
+            question: "Verify token retry path.",
+            owner: "Eng",
+            requirementIds: ["R1"],
+            changeIds: [],
+            sectionIds: ["componentsInterfacesCompatibility"],
+            evidenceIds: ["E1"],
+            recommendation: "",
+            rejectedAlternatives: [],
+            tradeoffs: "",
+            resolution: "Verified in source.",
+            resolutionReference: "",
+        },
+    ];
+    const repairedEvidence = evidence();
+    repairedEvidence.decisionRegister = [
+        {
+            id: "ED-1",
+            category: "source-uncertainty",
+            status: "resolved",
+            question: "Verify token retry path.",
+            owner: "Eng",
+            requirementIds: ["R1"],
+            changeIds: [],
+            sectionIds: ["componentsInterfacesCompatibility"],
+            evidenceIds: ["E1"],
+            recommendation: "",
+            rejectedAlternatives: [],
+            tradeoffs: "",
+            resolution: "Verified in source.",
+            resolutionReference: "E1",
+        },
+    ];
+    const d = runtimeDesign();
+    d.evidenceDigest = digest(repairedEvidence);
+    const rev = review(d);
+    rev.evidenceDigest = digest(repairedEvidence);
+
+    const ctx = context([driftedEvidence, repairedEvidence, d, rev]);
+    const packet = await runDesignFeature(ctx);
+    assert.equal(packet.recommendation, readyRecommendation);
+    assert.deepEqual(ctx.calls.map((c) => c.options.label), [
+        "Repository evidence",
+        "Evidence schema repair",
+        "Design author",
+        "Independent design reviewer",
+    ]);
+
+    // Case B: If repair fails or still produces errors, stop immediately after 1 turn (no loop).
+    const failedRepairCtx = context([driftedEvidence, driftedEvidence]);
+    const failedRepairPacket = await runDesignFeature(failedRepairCtx);
+    assert.equal(failedRepairPacket.recommendation, "needs clarification");
+    assert.deepEqual(failedRepairCtx.calls.map((c) => c.options.label), [
+        "Repository evidence",
+        "Evidence schema repair",
+    ]);
+    assert.ok(failedRepairPacket.reasons.length > 0);
+
+    // Case C: Blank/empty references never trigger Evidence schema repair.
+    const emptyRefsEvidence = { ...evidence(), references: [] };
+    const emptyRefsCtx = context([emptyRefsEvidence]);
+    const emptyRefsPacket = await runDesignFeature(emptyRefsCtx);
+    assert.equal(emptyRefsPacket.recommendation, "needs clarification");
+    assert.deepEqual(emptyRefsCtx.calls.map((c) => c.options.label), ["Repository evidence"]);
+});

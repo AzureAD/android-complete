@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { FactoryError, type Actor } from "./contracts.ts";
-import { runImmediateTransaction, type Registry } from "./registry.ts";
+import { runImmediateTransaction, runWithSqliteRetry, type Registry } from "./registry.ts";
 import { currentChatProgress, featureActivity } from "./progress.ts";
 import {
     analysisConfiguration, jsonValue, parseConfiguration, sharedConfiguration, sourceRepositories, type Artifact, type Configuration, type ConfigRevision,
@@ -35,10 +35,31 @@ export function lifecycleSchema(db: DatabaseSync): void {
         CREATE TABLE IF NOT EXISTS factory_local_configuration (
             project_id TEXT PRIMARY KEY, configuration_id TEXT NOT NULL, mappings_json TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS factory_local_repo_bindings (
+            project_id TEXT NOT NULL, hostname TEXT NOT NULL, slug TEXT NOT NULL,
+            alias TEXT NOT NULL DEFAULT '',
+            local_path TEXT NOT NULL, account TEXT NOT NULL, updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, hostname, slug, alias)
+        );
         CREATE TABLE IF NOT EXISTS factory_pending_reviews (
             id TEXT PRIMARY KEY, session_id TEXT NOT NULL, scope_hash TEXT NOT NULL, command_json TEXT NOT NULL, created_at TEXT NOT NULL
         );
     `);
+    const bindingColumns = db.prepare("PRAGMA table_info(factory_local_repo_bindings)").all() as Array<{ name?: unknown }>;
+    if (!bindingColumns.some((col) => col.name === "alias")) {
+        db.exec(`
+            ALTER TABLE factory_local_repo_bindings RENAME TO factory_local_repo_bindings_legacy;
+            CREATE TABLE factory_local_repo_bindings (
+                project_id TEXT NOT NULL, hostname TEXT NOT NULL, slug TEXT NOT NULL,
+                alias TEXT NOT NULL DEFAULT '',
+                local_path TEXT NOT NULL, account TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, hostname, slug, alias)
+            );
+            INSERT OR IGNORE INTO factory_local_repo_bindings (project_id, hostname, slug, alias, local_path, account, updated_at)
+                SELECT project_id, hostname, slug, '', local_path, account, updated_at FROM factory_local_repo_bindings_legacy;
+            DROP TABLE factory_local_repo_bindings_legacy;
+        `);
+    }
     const configColumns = db.prepare("PRAGMA table_info(factory_configuration)").all() as Array<{ name?: unknown; pk?: unknown }>;
     const projectPk = configColumns.find((col) => col.name === "project_id")?.pk;
     if (typeof projectPk !== "number" || projectPk === 0) {
@@ -88,14 +109,16 @@ export class LifecycleStore {
     }
 
     heartbeat(sessionId: string, token: string): void {
-        const result = this.registry.connection.prepare(`INSERT INTO factory_resident_owner VALUES (?, ?, ?)
+        const result = runWithSqliteRetry(() => this.registry.connection.prepare(`INSERT INTO factory_resident_owner VALUES (?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET token=excluded.token, heartbeat=excluded.heartbeat
-            WHERE token=excluded.token OR heartbeat < ?`).run(sessionId, token, Date.now(), Date.now() - 15_000);
+            WHERE token=excluded.token OR heartbeat < ?`).run(sessionId, token, Date.now(), Date.now() - 15_000));
         if (!result.changes) throw new FactoryError("session_owner_exists", "Another resident controller owns this chat session.", 409);
     }
 
     releaseOwner(sessionId: string, token: string): void {
-        this.registry.connection.prepare("DELETE FROM factory_resident_owner WHERE session_id=? AND token=?").run(sessionId, token);
+        runWithSqliteRetry(() => {
+            this.registry.connection.prepare("DELETE FROM factory_resident_owner WHERE session_id=? AND token=?").run(sessionId, token);
+        });
     }
 
     ownerOnline(sessionId: string): boolean {
@@ -109,9 +132,11 @@ export class LifecycleStore {
     }
 
     saveReview(id: string, sessionId: string, scopeHash: string, command: Record<string, unknown>): void {
-        this.registry.connection.prepare(
-            "INSERT OR REPLACE INTO factory_pending_reviews (id, session_id, scope_hash, command_json, created_at) VALUES (?, ?, ?, ?, ?)",
-        ).run(id, sessionId, scopeHash, JSON.stringify(command), now());
+        runWithSqliteRetry(() => {
+            this.registry.connection.prepare(
+                "INSERT OR REPLACE INTO factory_pending_reviews (id, session_id, scope_hash, command_json, created_at) VALUES (?, ?, ?, ?, ?)",
+            ).run(id, sessionId, scopeHash, JSON.stringify(command), now());
+        });
     }
 
     consumeReview(id: string, sessionId: string): { command: Record<string, unknown>; scopeHash: string; sessionId: string } | null {
@@ -163,6 +188,31 @@ export class LifecycleStore {
         return result;
     }
 
+    saveLocalRepoBindings(config: Configuration, updatedAt = now()): void {
+        const db = this.registry.connection;
+        const upsert = db.prepare(`
+            INSERT INTO factory_local_repo_bindings (project_id, hostname, slug, alias, local_path, account, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(project_id, hostname, slug, alias) DO UPDATE SET
+                local_path = excluded.local_path,
+                account = excluded.account,
+                updated_at = excluded.updated_at
+        `);
+        runWithSqliteRetry(() => {
+            for (const [alias, repo] of Object.entries(sourceRepositories(config))) {
+                upsert.run(
+                    this.registry.project.id,
+                    repo.hostname,
+                    repo.slug,
+                    alias,
+                    repo.localPath,
+                    repo.provider === "github" ? repo.account : "",
+                    updatedAt,
+                );
+            }
+        });
+    }
+
     configuration(id?: string): ConfigRevision | null {
         const projectIds = this.registry.projectIds;
         const placeholders = projectIds.map(() => "?").join(", ");
@@ -185,14 +235,43 @@ export class LifecycleStore {
             throw new FactoryError("storage_corrupt", "Invalid configuration record.", 500);
         }
         const value = parseConfiguration(JSON.parse(String(row.content_json)));
+        const bindingRows = this.registry.connection.prepare(
+            `SELECT hostname, slug, alias, local_path, account FROM factory_local_repo_bindings
+             WHERE project_id IN (${placeholders})
+             ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END, updated_at DESC`,
+        ).all(...projectIds, this.registry.project.id) as Array<{ hostname?: unknown; slug?: unknown; alias?: unknown; local_path?: unknown; account?: unknown }>;
+        const bindingsByAlias = new Map<string, { localPath: string; account: string }>();
+        const bindingsBySlug = new Map<string, { localPath: string; account: string }>();
+        for (const item of bindingRows) {
+            if (typeof item.hostname !== "string" || typeof item.slug !== "string" || typeof item.local_path !== "string" || typeof item.account !== "string") continue;
+            const alias = typeof item.alias === "string" ? item.alias : "";
+            const entry = { localPath: item.local_path, account: item.account };
+            if (alias) {
+                const aliasKey = `${item.hostname}\0${item.slug}\0${alias}`;
+                if (!bindingsByAlias.has(aliasKey)) bindingsByAlias.set(aliasKey, entry);
+            }
+            const slugKey = `${item.hostname}\0${item.slug}`;
+            if (!bindingsBySlug.has(slugKey)) bindingsBySlug.set(slugKey, entry);
+        }
+        const legacyByAlias = new Map<string, { localPath: string; account: string }>();
+        const legacyBySlug = new Map<string, { localPath: string; account: string }>();
         if (typeof mapping?.mappings_json === "string") {
             const local = parseConfiguration(JSON.parse(mapping.mappings_json));
-            const mappings = sourceRepositories(local);
-            for (const [key, repo] of Object.entries(sourceRepositories(value))) {
-                const match = mappings[key];
-                if (match && match.hostname === repo.hostname && match.slug === repo.slug) {
-                    repo.localPath = match.localPath; repo.account = match.account;
-                }
+            for (const [alias, match] of Object.entries(sourceRepositories(local))) {
+                const entry = { localPath: match.localPath, account: match.account };
+                const aliasKey = `${match.hostname}\0${match.slug}\0${alias}`;
+                if (!legacyByAlias.has(aliasKey)) legacyByAlias.set(aliasKey, entry);
+                const slugKey = `${match.hostname}\0${match.slug}`;
+                if (!legacyBySlug.has(slugKey)) legacyBySlug.set(slugKey, entry);
+            }
+        }
+        for (const [alias, repo] of Object.entries(sourceRepositories(value))) {
+            const aliasKey = `${repo.hostname}\0${repo.slug}\0${alias}`;
+            const slugKey = `${repo.hostname}\0${repo.slug}`;
+            const binding = bindingsByAlias.get(aliasKey) || bindingsBySlug.get(slugKey) || legacyByAlias.get(aliasKey) || legacyBySlug.get(slugKey);
+            if (binding) {
+                repo.localPath = binding.localPath;
+                repo.account = repo.provider === "github" ? binding.account : "";
             }
         }
         return {
@@ -210,14 +289,17 @@ export class LifecycleStore {
             : undefined;
         const existing = ownMapping && ownConfig ? this.configuration() : null;
         if (existing && hash(existing.value) === hash(normalized)) return existing;
-        const sharedHash = hash(sharedConfiguration(normalized));
+        const shared = sharedConfiguration(normalized);
+        const sharedHash = hash(shared);
         const createdAt = now();
-        const serialized = JSON.stringify(normalized);
+        const sharedSerialized = JSON.stringify(shared);
+        const localSerialized = JSON.stringify(normalized);
         runImmediateTransaction(db, () => {
             db.prepare("INSERT OR IGNORE INTO factory_configuration (id, project_id, hash, content_json, actor_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-                .run(sharedHash, this.registry.project.id, sharedHash, serialized, JSON.stringify(actor), createdAt);
+                .run(sharedHash, this.registry.project.id, sharedHash, sharedSerialized, JSON.stringify(actor), createdAt);
+            this.saveLocalRepoBindings(normalized, createdAt);
             db.prepare("INSERT INTO factory_local_configuration (project_id, configuration_id, mappings_json) VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET configuration_id=excluded.configuration_id, mappings_json=excluded.mappings_json")
-                .run(this.registry.project.id, sharedHash, serialized);
+                .run(this.registry.project.id, sharedHash, localSerialized);
         });
         const saved = this.configuration(sharedHash);
         if (!saved) {
