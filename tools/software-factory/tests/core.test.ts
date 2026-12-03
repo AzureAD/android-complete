@@ -12,7 +12,7 @@ import { createBackup, inspectBackup, restoreClone } from "../core/backups.ts";
 import { FactoryError, MAX_COMMAND_BYTES, parseRequirements, validateActor } from "../core/contracts.ts";
 import { parseConfiguration, type Operation } from "../core/lifecycle-contracts.ts";
 import { LifecycleStore, now } from "../core/lifecycle-store.ts";
-import { Registry } from "../core/registry.ts";
+import { isSqliteBusyError, Registry, runImmediateTransaction } from "../core/registry.ts";
 import { currentPublicationBinding } from "../core/repairs.ts";
 import { ensureSubrepoWorktree, projectSdkRoot, resolveRepositoryRoot } from "../core/runtime-health.ts";
 import { systemRunner } from "../providers/cli.ts";
@@ -554,5 +554,50 @@ test("shared authority enforces publish-before-approval and syncs exact revision
         bobApp.close();
         aliceFixture.cleanup();
         bobFixture.cleanup();
+    }
+});
+
+test("runImmediateTransaction retries transient SQLITE_BUSY errors and Registry uses 15s busy_timeout", () => {
+    const f = fixture();
+    try {
+        const timeoutRow = f.registry.connection.prepare("PRAGMA busy_timeout").get() as { timeout?: number } | undefined;
+        assert.equal(Number(timeoutRow?.timeout), 15000);
+
+        let beginAttempts = 0;
+        let committed = false;
+        const fakeDb = {
+            exec(sql: string) {
+                if (sql === "BEGIN IMMEDIATE") {
+                    beginAttempts += 1;
+                    if (beginAttempts < 3) {
+                        const err = Object.assign(new Error("database is locked"), { errcode: 5, errstr: "database is locked" });
+                        throw err;
+                    }
+                    return;
+                }
+                if (sql === "COMMIT") committed = true;
+            },
+        };
+
+        assert.equal(isSqliteBusyError(Object.assign(new Error("database is locked"), { errcode: 5 })), true);
+        assert.equal(isSqliteBusyError(new Error("constraint failed")), false);
+
+        const value = runImmediateTransaction(fakeDb, () => "ok", { maxAttempts: 4, baseDelayMs: 1 });
+        assert.equal(value, "ok");
+        assert.equal(beginAttempts, 3);
+        assert.equal(committed, true);
+
+        let nonBusyAttempts = 0;
+        assert.throws(() => runImmediateTransaction({
+            exec(sql: string) {
+                if (sql === "BEGIN IMMEDIATE") {
+                    nonBusyAttempts += 1;
+                    throw new Error("disk I/O error");
+                }
+            },
+        }, () => "never", { maxAttempts: 4, baseDelayMs: 1 }), /disk I\/O error/);
+        assert.equal(nonBusyAttempts, 1);
+    } finally {
+        f.cleanup();
     }
 });

@@ -24,6 +24,13 @@ Never manually launch a research/design agent, write a local spec as the canonic
 artifact, open an ADO design PR, or infer approval from chat. Report missing host
 capabilities instead of falling back to another orchestrator.
 
+**No self-mutation during feature runs:** NEVER edit Software Factory source files
+(`tools/software-factory/**`, `.github/extensions/SoftwareFactory/**`,
+`.github/extensions/DevDesignDoc/**`, or `.github/agents/software-factory.agent.md`)
+to work around Factory errors, tool denials, or schema rejections during a feature
+run. Stop and report the exact error code and blocker so Software Factory can be
+fixed in its own dedicated change.
+
 The workflow's workers use [design standards](references/design-standards.md).
 Those standards are domain guidance, not an alternative execution workflow.
 

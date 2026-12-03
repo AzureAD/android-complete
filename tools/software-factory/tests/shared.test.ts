@@ -16,7 +16,8 @@ import { FACTORY_READER } from "../runtime/reader.ts";
 import { awaitWorkflowRegistration } from "../runtime/registration.ts";
 import { TeamProvider, teamConfig } from "./team-provider.ts";
 import type { Provider } from "../providers/provider.ts";
-import type { WorkItem } from "../core/lifecycle-contracts.ts";
+import { sharedConfiguration, type WorkItem } from "../core/lifecycle-contracts.ts";
+import { hash } from "../core/lifecycle-store.ts";
 import { actor, requirements } from "./helpers.ts";
 import { nextStep } from "../core/progress.ts";
 import { startServer } from "../server/server.ts";
@@ -1188,6 +1189,169 @@ test("feature listings hide superseded pre-publish local drafts and uncommitted 
         assert.notEqual(revised.current.id, draft.current.id);
         assert.deepEqual(new Set(app.cachedFeatures().map((entry) => entry.id)), new Set([published.id, draft.id]));
         assert.deepEqual(new Set((await app.features()).map((entry) => entry.id)), new Set([published.id, draft.id]));
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("re-hydrating a shared feature tolerates local path/account changes and unsorted repo keys while still rejecting shared semantic conflicts", async () => {
+    const f = teamFixture();
+    try {
+        const multiRepoConfig = (commonPath: string, brokerPath: string, account: string, reverseOrder = false) => {
+            const common = { provider: "github" as const, hostname: "github.com", slug: "example/common", baseBranch: "dev", account, localPath: commonPath };
+            const broker = { provider: "github" as const, hostname: "github.com", slug: "example/broker", baseBranch: "dev", account, localPath: brokerPath };
+            return {
+                repositories: reverseOrder ? { common, broker } : { broker, common },
+                boards: {
+                    organization: "example", project: "Engineering", workItemType: "Product Backlog Item",
+                    areaPath: "", iterationPath: "", assignee: "", parentId: null,
+                },
+            };
+        };
+        const app = f.create("worktree-remap");
+        app.lifecycle.configure(multiRepoConfig("worktree-a/common", "worktree-a/broker", "acct-a", true), actor);
+        assert.deepEqual(Object.keys(app.lifecycle.configuration().repositories), ["broker", "common"],
+            "parseConfiguration must canonically sort repository keys");
+
+        const draft = app.execute({ kind: "create_feature", requestId: "remap-draft", input: requirements() }, actor);
+        await submit(app, { kind: "publish_feature", featureId: draft.id, target });
+        const published = (await f.provider.read(target))!.snapshot.feature;
+
+        // Switching local paths and GitHub accounts (e.g. another worktree) must reconcile cleanly without shared_mapping_changed.
+        app.lifecycle.configure(multiRepoConfig("worktree-b/common", "worktree-b/broker", "acct-b", false), actor);
+        const reopened = await app.shared.open(target);
+        assert.equal(reopened.id, published.id);
+        assert.equal(app.lifecycle.configuration().repositories.common?.localPath, "worktree-b/common");
+        assert.equal(app.lifecycle.configuration().repositories.common?.account, "acct-b");
+
+        // Tampering the remote snapshot's shared configuration semantics under the same ID must still reject with shared_mapping_changed
+        // even when local configuration is updated to match the tampered branch.
+        const remote = (await f.provider.read(target))!;
+        const corruptedSnap = structuredClone(remote.snapshot);
+        corruptedSnap.configuration.value.repositories.common!.baseBranch = "tampered-branch";
+        corruptedSnap.configuration.hash = hash(sharedConfiguration(corruptedSnap.configuration.value));
+        await f.provider.write(target, remote, corruptedSnap, f.provider.user);
+        const tamperedLocal = multiRepoConfig("worktree-b/common", "worktree-b/broker", "acct-b", false);
+        tamperedLocal.repositories.common.baseBranch = "tampered-branch";
+        app.lifecycle.configure(tamperedLocal, actor);
+        await assert.rejects(() => app.shared.open(target), /Shared configuration semantics changed/);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("mixed-config features preserve real read-only stage and lifecycleStatus on dashboard without relaxing strict currentArtifacts authority", async () => {
+    const f = teamFixture();
+    try {
+        const app = f.create("mixed-config-stage");
+        const draft = app.execute({ kind: "create_feature", requestId: "mixed-stage", input: requirements() }, actor);
+        await submit(app, { kind: "publish_feature", featureId: draft.id, target });
+        const feature = (await f.provider.read(target))!.snapshot.feature;
+        await submit(app, { kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id });
+
+        const designRun = app.lifecycle.begin(feature.id, "design", actor);
+        await app.shared.claimRun(feature.id, designRun);
+        const design = app.lifecycle.store.artifact(feature.id, "design", feature.current.id, { recommendation: "GO to Planning" });
+        await app.shared.finishRun(feature.id, designRun.id);
+        app.lifecycle.store.updateExecution(feature.id, designRun.id, { status: "completed" });
+        await submit(app, { kind: "approve_stage", featureId: feature.id, stage: "design", expectedScopeHash: app.lifecycle.gate(feature.id, "design").scopeHash, approved: true });
+
+        const planRun = app.lifecycle.begin(feature.id, "plan", actor);
+        await app.shared.claimRun(feature.id, planRun);
+        const plan = app.lifecycle.store.artifact(feature.id, "plan", feature.current.id, {
+            summary: "Single PBI plan.",
+            blockingUnknowns: [],
+            items: [{
+                id: "PBI-1", title: "Keep compatibility", repository: "common", description: "Preserve behavior.",
+                requirementIds: ["R1"], acceptanceCriteria: ["Old callers work."], dependsOn: [], files: ["A.kt"], tests: ["ATest.kt"],
+            }],
+        }, design.id);
+        await app.shared.finishRun(feature.id, planRun.id);
+        app.lifecycle.store.updateExecution(feature.id, planRun.id, { status: "completed" });
+        await submit(app, { kind: "approve_stage", featureId: feature.id, stage: "plan", expectedScopeHash: app.lifecycle.gate(feature.id, "plan").scopeHash, approved: true });
+
+        // Record completed backlog + dispatch operations so the feature is at Stage 5 (Implementation / monitoring).
+        app.lifecycle.store.change(feature.id, (state) => {
+            state.operations.push({
+                key: "wi-1", kind: "work_item", status: "completed", planId: plan.id, configurationId: app.lifecycle.store.configuration()!.id,
+                claimId: "c1", itemId: "PBI-1", approvalId: "a1", error: null, updatedAt: new Date().toISOString(), receipt: { key: "PBI-1", adoId: 500 },
+            });
+            state.operations.push({
+                key: "disp-1", kind: "dispatch", status: "completed", planId: plan.id, configurationId: app.lifecycle.store.configuration()!.id,
+                claimId: "c2", itemId: "PBI-1", approvalId: "a2", error: null, updatedAt: new Date().toISOString(), receipt: { prNumber: 99 },
+            });
+        });
+
+        // Push shared state (without local-only executions/controls/progress/sessionBinding/schedule) to ADO snapshot.
+        const currentShared = (await f.provider.read(target))!;
+        const syncedSnap = structuredClone(currentShared.snapshot);
+        const localState = app.lifecycle.store.state(feature.id);
+        syncedSnap.state = { ...localState, executions: [], controls: [], progress: [], sessionBinding: null, schedule: null };
+        await f.provider.write(target, currentShared, syncedSnap, f.provider.user);
+
+        // Now add a local reference repository (changing local analysisHash and triggering configurationMismatch on this older feature).
+        const configuration = app.lifecycle.configuration();
+        await submit(app, {
+            kind: "configure",
+            configuration: {
+                ...configuration,
+                referenceRepositories: {
+                    consumer: { ...configuration.repositories.common!, slug: "example/consumer", localPath: "consumer" },
+                },
+            },
+        });
+
+        const mismatched = await app.feature(feature.id);
+        assert.equal(mismatched.configurationMismatch?.code, "shared_mapping_required");
+        // Strict authority pointers must stay null under the changed analysisHash.
+        assert.equal(app.lifecycle.store.latest(feature.id, "design"), null);
+        assert.equal(app.lifecycle.store.latest(feature.id, "plan"), null);
+        assert.equal(mismatched.currentArtifacts.design, null);
+        assert.equal(mismatched.currentArtifacts.plan, null);
+        // Read-only dashboard display must preserve real stage (Stage 5 Implementation) and lifecycleStatus ("monitoring").
+        assert.equal(mismatched.lifecycleStatus, "monitoring");
+        const step = nextStep(mismatched, []);
+        assert.equal(step.stage, 4, "mixed-config dispatched feature must stay at Stage 5 (index 4), not collapse to Stage 2 Design");
+        assert.equal(step.action?.command?.kind, "update_shared_references");
+
+        // Completed features must also stay at Stage 6 (index 5) even under a configurationMismatch.
+        const latestShared = (await f.provider.read(target))!;
+        const completedSnap = structuredClone(latestShared.snapshot);
+        const monitorContent = { summary: "Verified", criteria: [], pullRequests: [], workItems: [] };
+        const monitorArt = {
+            id: "mon-1",
+            kind: "monitor" as const,
+            requirementsRevision: feature.current.id,
+            parentId: plan.id,
+            generation: 0,
+            configurationId: plan.configurationId,
+            analysisHash: plan.analysisHash,
+            executionId: null,
+            content: monitorContent,
+            hash: hash(monitorContent),
+            createdAt: new Date().toISOString(),
+        };
+        const existingDecision = completedSnap.state.decisions[0]!;
+        const completeDecision = {
+            ...existingDecision,
+            id: "dec-complete",
+            stage: "complete" as const,
+            targetId: monitorArt.id,
+            approved: true,
+            note: "Complete",
+            createdAt: new Date().toISOString(),
+        };
+        completedSnap.state.artifacts.push(monitorArt);
+        completedSnap.state.decisions.push(completeDecision);
+        completedSnap.state.completed = {
+            revision: feature.current.id,
+            decisionId: completeDecision.id,
+            monitorId: monitorArt.id,
+        };
+        await f.provider.write(target, latestShared, completedSnap, f.provider.user);
+        const completedMismatched = await app.feature(feature.id);
+        assert.equal(completedMismatched.lifecycleStatus, "completed");
+        assert.equal(nextStep(completedMismatched, []).stage, 5, "mixed-config completed feature must stay at Stage 6 (index 5)");
     } finally {
         f.cleanup();
     }

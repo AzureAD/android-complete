@@ -390,7 +390,7 @@ export function parseConfiguration(value: unknown): Configuration {
 
 function parseRepositories(value: unknown): Record<string, RepositoryTarget> {
     const repositories: Record<string, RepositoryTarget> = {};
-    for (const [key, raw] of Object.entries(object(value, "Repositories"))) {
+    for (const [key, raw] of Object.entries(object(value, "Repositories")).sort(([a], [b]) => a.localeCompare(b))) {
         if (!/^[a-zA-Z0-9_-]+$/.test(key) || ["__proto__", "constructor", "prototype"].includes(key)) throw new FactoryError("invalid_configuration", "Repository keys must use safe, non-reserved aliases.");
         const repo = object(raw, "Repository");
         exactKeys(repo, ["provider", "hostname", "slug", "baseBranch", "account", "localPath"], "Repository");

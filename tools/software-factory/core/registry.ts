@@ -47,6 +47,47 @@ function actorFromJson(json: string): Actor {
     return validateActor({ channel: value.channel, reference: value.reference, sessionId, ...(ado ? { ado } : {}) });
 }
 
+export function isSqliteBusyError(error: unknown): boolean {
+    if (!error || typeof error !== "object") return false;
+    const record = error as { code?: unknown; errcode?: unknown; errstr?: unknown; message?: unknown };
+    if (record.errcode === 5 || record.errcode === 6 || record.code === "ERR_SQLITE_ERROR" && (record.errcode === 5 || record.errcode === 6)) {
+        return true;
+    }
+    const text = `${String(record.errstr ?? "")} ${String(record.message ?? "")}`;
+    return /\bSQLITE_(?:BUSY|LOCKED)\b|database (?:table )?is locked/i.test(text);
+}
+
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms: number): void {
+    if (ms > 0) Atomics.wait(sleepBuf, 0, 0, ms);
+}
+
+export function runImmediateTransaction<T>(
+    db: Pick<DatabaseSync, "exec">,
+    action: () => T,
+    options: { maxAttempts?: number; baseDelayMs?: number } = {},
+): T {
+    const maxAttempts = Math.max(1, options.maxAttempts ?? 6);
+    const baseDelayMs = Math.max(1, options.baseDelayMs ?? 25);
+    for (let attempt = 1; ; attempt++) {
+        try {
+            db.exec("BEGIN IMMEDIATE");
+            break;
+        } catch (error) {
+            if (!isSqliteBusyError(error) || attempt >= maxAttempts) throw error;
+            sleepSync(Math.min(500, baseDelayMs * (1 << (attempt - 1))));
+        }
+    }
+    try {
+        const result = action();
+        db.exec("COMMIT");
+        return result;
+    } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* ignore if SQLite already rolled back */ }
+        throw error;
+    }
+}
+
 export function contentHash(input: Requirements): string {
     return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
@@ -75,7 +116,7 @@ export class Registry {
         this.databasePath = path.join(directory, path.basename(databasePath));
         this.db = new DatabaseSync(this.databasePath);
         try {
-            this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+            this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000; PRAGMA journal_mode = WAL;");
             const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
             if (version !== 0 && version !== 1 && version !== 2) {
                 throw new FactoryError("storage_version", "This registry was created by an unsupported schema version. Do not overwrite it.", 500);
@@ -199,15 +240,7 @@ export class Registry {
     get connection(): DatabaseSync { return this.db; }
 
     private transaction<T>(action: () => T): T {
-        this.db.exec("BEGIN IMMEDIATE");
-        try {
-            const result = action();
-            this.db.exec("COMMIT");
-            return result;
-        } catch (error) {
-            this.db.exec("ROLLBACK");
-            throw error;
-        }
+        return runImmediateTransaction(this.db, action);
     }
 
     private revision(row: Row): Revision {

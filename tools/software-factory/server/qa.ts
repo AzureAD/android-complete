@@ -869,7 +869,7 @@ export class StudioQaService {
         this.db = new DatabaseSync(dbPath);
         this.db.exec(`
             PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
+            PRAGMA busy_timeout = 15000;
             PRAGMA journal_mode = WAL;
             CREATE TABLE IF NOT EXISTS qa_sessions (
                 session_id TEXT PRIMARY KEY,

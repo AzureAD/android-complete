@@ -169,13 +169,15 @@ export class SharedAuthority {
             const localRepositories = (repositories: typeof config.value.repositories, mappings: typeof config.value.repositories) =>
                 Object.fromEntries(Object.entries(repositories).map(([key, repo]) =>
                     [key, { ...repo, account: mappings[key]!.account, localPath: mappings[key]!.localPath }]));
-            const localValue = { ...config.value, repositories: localRepositories(config.value.repositories, current.value.repositories),
+            const localValue = parseConfiguration({ ...config.value, repositories: localRepositories(config.value.repositories, current.value.repositories),
                 ...(config.value.referenceRepositories ? {
                     referenceRepositories: localRepositories(config.value.referenceRepositories, current.value.referenceRepositories || {}),
-                } : {}) };
+                } : {}) });
             const prior = app.lifecycle.store.configuration(config.id);
-            if (prior && digest(prior.value) !== digest(parseConfiguration(localValue))) throw new FactoryError("shared_mapping_changed", "Local mappings changed for a cached shared configuration. Reconcile the mapping before continuing this feature.", 409);
-            if (!prior) db.prepare("INSERT INTO factory_configuration VALUES (?, ?, ?, ?, ?, ?)")
+            if (prior && digest(sharedConfiguration(prior.value)) !== digest(sharedConfiguration(localValue))) {
+                throw new FactoryError("shared_mapping_changed", "Shared configuration semantics changed for a cached shared configuration. Reconcile the mapping before continuing this feature.", 409);
+            }
+            if (!prior) db.prepare("INSERT OR IGNORE INTO factory_configuration VALUES (?, ?, ?, ?, ?, ?)")
                 .run(config.id, app.registry.project.id, hash(localValue), JSON.stringify(localValue),
                     JSON.stringify({ channel: "web", reference: "shared-cache" }), config.createdAt);
             const serializedLocal = JSON.stringify(localValue);

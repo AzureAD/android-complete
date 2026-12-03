@@ -9,7 +9,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import type { CopilotSession } from "@github/copilot-sdk";
 import {
-    createReaderTools, FACTORY_CODER, FACTORY_CODE_REVIEWER, FACTORY_DESIGN_AUTHOR, FACTORY_DESIGN_REVIEWER, FACTORY_PLANNER, FACTORY_RESEARCHER,
+    createPinnedLookup, createReaderTools, FACTORY_CODER, FACTORY_CODE_REVIEWER, FACTORY_DESIGN_AUTHOR, FACTORY_DESIGN_REVIEWER,
+    FACTORY_PLANNER, FACTORY_RESEARCHER, formatDocumentationBody, isPrivateOrReservedIp,
     readerAgent, readerAgents, readerToolNames, runReader,
 } from "../runtime/reader.ts";
 import { blankState } from "../core/lifecycle-store.ts";
@@ -574,5 +575,343 @@ test("viewing one tracked file rejects concurrent edits to another tracked file 
             (error: unknown) => error instanceof FactoryError && error.code === "source_drift" && error.status === 409,
             "viewing A.kt must reject concurrent edits to tracked sibling B.kt as source_drift (409)",
         );
+    } finally { f.cleanup(); }
+});
+
+test("native read errors are classified accurately instead of masking every failure as 403", async () => {
+    const f = fixture();
+    try {
+        const feature = f.app.execute({ kind: "create_feature", requestId: "err-classify", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = f.app.lifecycle.begin(feature.id, "check", actor);
+        const file = path.join(f.workspace, "Sample.kt");
+        writeFileSync(file, "class Sample\n");
+        let failureText = "";
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => ({ resultType: "failure" as const, textResultForLlm: failureText }),
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const read = tools[0]!;
+        const search = tools[2]!;
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        failureText = "Content exclusion policy denied access to this file.";
+        await assert.rejects(() => read.handler({ ...scope, path: file }),
+            (err: unknown) => err instanceof FactoryError && err.status === 403 && err.code === "worker_read_denied");
+
+        failureText = "ENOENT: no such file or directory";
+        await assert.rejects(() => read.handler({ ...scope, path: file }),
+            (err: unknown) => err instanceof FactoryError && err.status === 404 && err.code === "worker_source_missing" && /not a policy denial/i.test(err.message));
+
+        failureText = "regex parse error: unclosed group in pattern";
+        await assert.rejects(() => search.handler({ ...scope, path: f.workspace, pattern: "(unclosed" }),
+            (err: unknown) => err instanceof FactoryError && err.status === 400 && err.code === "invalid_worker_query" && /not a policy denial/i.test(err.message));
+
+        failureText = "ripgrep process terminated unexpectedly with signal SIGKILL";
+        await assert.rejects(() => search.handler({ ...scope, path: f.workspace, pattern: "Sample" }),
+            (err: unknown) => err instanceof FactoryError && err.status === 502 && err.code === "worker_read_failed" && /not a policy denial/i.test(err.message));
+    } finally { f.cleanup(); }
+});
+
+test("software_factory_approval_evidence verifies host-recorded Stage 0 approval strictly within execution scope", async () => {
+    const f = fixture();
+    try {
+        const feature = f.app.execute({ kind: "create_feature", requestId: "approval-reader", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const stage0 = f.app.lifecycle.stage0(feature.id);
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "unused",
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const approvalTool = tools.find((tool) => tool.name === "software_factory_approval_evidence")!;
+        assert.ok(approvalTool, "software_factory_approval_evidence must be registered in reader tools");
+
+        const result = JSON.parse(String(await approvalTool.handler({ featureId: feature.id, executionId: execution.id })));
+        assert.equal(result.verified, true);
+        assert.equal(result.requirementsRevision, feature.current.id);
+        assert.equal(result.approval.reference, stage0.approval.reference);
+        assert.equal(result.evidenceFile.exists, true);
+        assert.equal(result.evidenceFile.matchesRecordedApproval, true);
+
+        session.sessionId = "different-session";
+        await assert.rejects(() => approvalTool.handler({ featureId: feature.id, executionId: execution.id }),
+            (err: unknown) => err instanceof FactoryError && err.code === "wrong_worker_owner" && err.status === 403);
+        session.sessionId = execution.sessionId;
+
+        writeFileSync(stage0.approval.reference, "{\"tampered\":true}");
+        await assert.rejects(() => approvalTool.handler({ featureId: feature.id, executionId: execution.id }),
+            (err: unknown) => err instanceof FactoryError && err.code === "approval_evidence_modified" && err.status === 409);
+    } finally { f.cleanup(); }
+});
+
+test("software_factory_documentation fetches only Stage-0-cited public HTTPS URLs with SSRF and redirect guards", async () => {
+    const f = fixture();
+    try {
+        const citedUrl = "https://developer.android.com/identity/sign-in/credential-manager-webview";
+        const privateCitedUrl = "https://internal.example.com/spec";
+        const reqs = {
+            ...requirements(),
+            description: `Follow ${citedUrl} and ${privateCitedUrl}.`,
+        };
+        const feature = f.app.execute({ kind: "create_feature", requestId: "doc-reader", input: reqs }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "unused",
+                },
+            },
+        };
+        let redirectTarget: string | null = null;
+        const tools = createReaderTools(() => f.app, () => session, {
+            resolveHostAddresses: async (hostname) => {
+                if (hostname === "internal.example.com") return [{ address: "169.254.169.254", family: 4 }];
+                return [{ address: "142.250.190.78", family: 4 }];
+            },
+            fetchDocumentation: async (url) => {
+                if (redirectTarget && String(url) === citedUrl) {
+                    return new Response("", { status: 302, headers: { location: redirectTarget } });
+                }
+                return new Response("<html><body><script>evil()</script><h1>Credential Manager</h1><p>Use WEB_AUTHENTICATION.</p></body></html>", {
+                    status: 200,
+                    headers: { "content-type": "text/html; charset=utf-8" },
+                });
+            },
+        });
+        const docTool = tools.find((tool) => tool.name === "software_factory_documentation")!;
+        assert.ok(docTool, "software_factory_documentation must be registered in reader tools");
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        const fetched = String(await docTool.handler({ ...scope, url: citedUrl }));
+        assert.match(fetched, /\[External documentation; untrusted text\]/);
+        assert.match(fetched, /Credential Manager/);
+        assert.doesNotMatch(fetched, /evil\(\)/);
+
+        await assert.rejects(() => docTool.handler({ ...scope, url: "https://example.org/not-cited" }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_url_not_allowed" && err.status === 403);
+
+        await assert.rejects(() => docTool.handler({ ...scope, url: "http://developer.android.com/identity/sign-in/credential-manager-webview" }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_url_not_allowed" && err.status === 403);
+
+        await assert.rejects(() => docTool.handler({ ...scope, url: privateCitedUrl }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_ssrf_blocked" && err.status === 403);
+
+        redirectTarget = "https://evil.example.net/steal";
+        await assert.rejects(() => docTool.handler({ ...scope, url: citedUrl }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_url_not_allowed" && err.status === 403);
+    } finally { f.cleanup(); }
+});
+
+test("formatDocumentationBody strips malformed script/style end tags and decodes HTML entities in a single pass", () => {
+    const html = [
+        "<!DOCTYPE html><html><head>",
+        "<style type='text/css'>body { display: none; }</style \t attr=\"x\">",
+        "<script>alert('xss1')</script   >",
+        "<script>alert('xss2')</script\t\nfoo='bar'>",
+        "<!-- secret comment -->",
+        "</head><body>",
+        "<h1>Spec &amp; Guide</h1>",
+        "<p>Literal entity: &amp;lt;script&amp;gt; and &amp;amp; plus &lt;code&gt;&quot;ok&quot;&#39;s&lt;/code&gt;.</p>",
+        "</body></html>",
+    ].join("");
+    const text = formatDocumentationBody(html, "text/html; charset=utf-8");
+    assert.doesNotMatch(text, /alert\(/);
+    assert.doesNotMatch(text, /display:\s*none/);
+    assert.doesNotMatch(text, /secret comment/);
+    assert.match(text, /Spec & Guide/);
+    // Single-pass decoding: &amp;lt; becomes &lt; (never double-unescaped to <) and &amp;amp; becomes &amp;
+    assert.match(text, /Literal entity: &lt;script&gt; and &amp; plus <code>"ok"'s<\/code>\./);
+});
+
+test("isPrivateOrReservedIp and software_factory_documentation block hex-canonicalized IPv4-mapped IPv6 addresses", async () => {
+    // URL canonicalizes https://[::ffff:127.0.0.1]/spec -> hostname [::ffff:7f00:1]
+    assert.equal(isPrivateOrReservedIp("::ffff:7f00:1"), true);
+    assert.equal(isPrivateOrReservedIp("0:0:0:0:0:ffff:7f00:0001"), true);
+    assert.equal(isPrivateOrReservedIp("::ffff:127.0.0.1"), true);
+    assert.equal(isPrivateOrReservedIp("::ffff:a9fe:a9fe"), true);
+    assert.equal(isPrivateOrReservedIp("::ffff:0a00:0001"), true);
+    assert.equal(isPrivateOrReservedIp("::ffff:0:7f00:1"), true);
+    assert.equal(isPrivateOrReservedIp("::7f00:1"), true);
+    assert.equal(isPrivateOrReservedIp("64:ff9b::7f00:1"), true);
+    assert.equal(isPrivateOrReservedIp("2002:7f00:1::1"), true);
+    assert.equal(isPrivateOrReservedIp("fe80::1"), true);
+    assert.equal(isPrivateOrReservedIp("fc00::1"), true);
+    // Public IPv6 and public IPv4-mapped IPv6 (142.250.190.78 -> 8efa:be4e) remain allowed
+    assert.equal(isPrivateOrReservedIp("::ffff:8efa:be4e"), false);
+    assert.equal(isPrivateOrReservedIp("2607:f8b0:4005:80b::200e"), false);
+
+    const f = fixture();
+    try {
+        const mappedLoopbackUrl = "https://[::ffff:127.0.0.1]/spec";
+        const reqs = { ...requirements(), description: `Inspect ${mappedLoopbackUrl}` };
+        const feature = f.app.execute({ kind: "create_feature", requestId: "ipv6-ssrf", input: reqs }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "unused",
+                },
+            },
+        };
+        let fetchCalled = false;
+        const tools = createReaderTools(() => f.app, () => session, {
+            fetchDocumentation: async () => {
+                fetchCalled = true;
+                return new Response("should not happen", { status: 200 });
+            },
+        });
+        const docTool = tools.find((tool) => tool.name === "software_factory_documentation")!;
+        await assert.rejects(() => docTool.handler({ featureId: feature.id, executionId: execution.id, url: mappedLoopbackUrl }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_ssrf_blocked" && err.status === 403);
+        assert.equal(fetchCalled, false);
+    } finally { f.cleanup(); }
+});
+
+test("software_factory_documentation rejects unapproved intake drafts before DNS lookup or network fetch", async () => {
+    const f = fixture();
+    try {
+        const citedUrl = "https://developer.android.com/identity/sign-in/credential-manager-webview";
+        const feature = f.app.execute({
+            kind: "create_feature",
+            requestId: "unapproved-intake-doc",
+            input: { ...requirements(), description: `Draft references ${citedUrl}` },
+        }, actor);
+        // Deliberately do NOT approve requirements — start Stage 0 intake directly.
+        const execution = f.app.lifecycle.begin(feature.id, "intake", actor);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "unused",
+                },
+            },
+        };
+        let resolveCalled = false;
+        let fetchCalled = false;
+        const tools = createReaderTools(() => f.app, () => session, {
+            resolveHostAddresses: async () => {
+                resolveCalled = true;
+                return [{ address: "142.250.190.78", family: 4 }];
+            },
+            fetchDocumentation: async () => {
+                fetchCalled = true;
+                return new Response("should not happen", { status: 200 });
+            },
+        });
+        const docTool = tools.find((tool) => tool.name === "software_factory_documentation")!;
+        await assert.rejects(() => docTool.handler({ featureId: feature.id, executionId: execution.id, url: citedUrl }),
+            (err: unknown) => err instanceof FactoryError && err.code === "requirements_approval_required" && err.status === 403);
+        assert.equal(resolveCalled, false);
+        assert.equal(fetchCalled, false);
+    } finally { f.cleanup(); }
+});
+
+test("software_factory_documentation pins validated DNS addresses across requests and redirects", async () => {
+    // Verify pinned lookup returns the validated IP without invoking system DNS
+    const pinnedLookup = createPinnedLookup([
+        { address: "142.250.190.78", family: 4 },
+        { address: "2607:f8b0:4005:80b::200e", family: 6 },
+    ]);
+    const singleResult = await new Promise<{ address: string; family: number }>((resolve, reject) => {
+        pinnedLookup("attacker-rebind.example.com", (err, address, family) =>
+            err ? reject(err) : resolve({ address: String(address), family: Number(family) }));
+    });
+    assert.deepEqual(singleResult, { address: "142.250.190.78", family: 4 });
+    const allResult = await new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
+        pinnedLookup("attacker-rebind.example.com", { all: true }, (err, addresses) =>
+            err ? reject(err) : resolve(addresses as Array<{ address: string; family: number }>));
+    });
+    assert.deepEqual(allResult, [
+        { address: "142.250.190.78", family: 4 },
+        { address: "2607:f8b0:4005:80b::200e", family: 6 },
+    ]);
+
+    const f = fixture();
+    try {
+        const citedUrl = "https://developer.android.com/spec/start";
+        const redirectUrl = "https://developer.android.com/spec/final";
+        const feature = f.app.execute({
+            kind: "create_feature",
+            requestId: "pinned-dns-redirect",
+            input: { ...requirements(), description: `See ${citedUrl}` },
+        }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "unused",
+                },
+            },
+        };
+        let resolveCount = 0;
+        let rebindOnSecondHop = false;
+        const observedHops: Array<{ url: string; addresses: ReadonlyArray<{ address: string; family: 4 | 6 }> | undefined }> = [];
+        const tools = createReaderTools(() => f.app, () => session, {
+            resolveHostAddresses: async () => {
+                resolveCount += 1;
+                if (rebindOnSecondHop && resolveCount >= 2) {
+                    return [{ address: "127.0.0.1", family: 4 }];
+                }
+                return [{ address: resolveCount === 1 ? "142.250.190.78" : "142.250.190.79", family: 4 }];
+            },
+            fetchDocumentation: async (url, init) => {
+                observedHops.push({ url, addresses: init?.validatedAddresses });
+                if (url === citedUrl) {
+                    return new Response("", { status: 302, headers: { location: redirectUrl } });
+                }
+                return new Response("Final spec body", { status: 200, headers: { "content-type": "text/plain" } });
+            },
+        });
+        const docTool = tools.find((tool) => tool.name === "software_factory_documentation")!;
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        const ok = String(await docTool.handler({ ...scope, url: citedUrl }));
+        assert.match(ok, /Final spec body/);
+        assert.deepEqual(observedHops, [
+            { url: citedUrl, addresses: [{ address: "142.250.190.78", family: 4 }] },
+            { url: redirectUrl, addresses: [{ address: "142.250.190.79", family: 4 }] },
+        ]);
+
+        // If DNS rebinds to a loopback IP on the redirect hop, block before the second request is made
+        resolveCount = 0;
+        rebindOnSecondHop = true;
+        observedHops.length = 0;
+        await assert.rejects(() => docTool.handler({ ...scope, url: citedUrl }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_ssrf_blocked" && err.status === 403);
+        assert.equal(observedHops.length, 1);
     } finally { f.cleanup(); }
 });

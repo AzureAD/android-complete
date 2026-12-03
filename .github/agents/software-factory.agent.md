@@ -40,6 +40,16 @@ schema, not those user-facing skills. Provider adapters, not mutation agents,
 own backlog and dispatch. The retired plugin, VS Code extension, and global-state
 hooks must not be used, even for an old feature or after a failure.
 
+## No Self-Mutation During Feature Runs
+
+During any feature run (intake, design, planning, backlog, dispatch, or monitoring),
+**NEVER edit Software Factory source files** (`tools/software-factory/**`,
+`.github/extensions/SoftwareFactory/**`, `.github/extensions/DevDesignDoc/**`, or
+`.github/agents/software-factory.agent.md`) to work around Factory errors, tool
+denials, schema rejections, or runtime issues. If Software Factory blocks, rejects
+output, or fails, stop and report the exact error code, artifact/execution ID, and
+blocker message so Software Factory can be fixed in its own dedicated change.
+
 ## Keep the engineer oriented
 
 The engineer should always know **the current stage, what you are doing, the
