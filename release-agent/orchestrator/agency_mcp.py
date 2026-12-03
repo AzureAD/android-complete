@@ -608,6 +608,73 @@ def _convert_teams_mentions(content: str, mentions: Any) -> tuple[str, str | Non
     return rewritten, json.dumps(agency_mentions, ensure_ascii=False)
 
 
+def _markdown_to_teams_html(text: str) -> str:
+    """Convert concise orchestrator Markdown (`**bold**`, `` `code` ``, `[label](url)`, bullets) into Teams HTML."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+
+    def _inline(line: str) -> str:
+        placeholders: list[str] = []
+
+        def _stash(html_frag: str) -> str:
+            idx = len(placeholders)
+            placeholders.append(html_frag)
+            return f"\x00PH{idx}\x00"
+
+        def _repl_code(m: re.Match[str]) -> str:
+            return _stash(f"<code>{escape(m.group(1))}</code>")
+
+        def _repl_link(m: re.Match[str]) -> str:
+            label, url = m.group(1), m.group(2).strip()
+            if url.startswith(("https://", "http://")):
+                return _stash(f'<a href="{escape(url, quote=True)}">{escape(label)}</a>')
+            return escape(m.group(0))
+
+        s = re.sub(r"`([^`\n]+)`", _repl_code, line)
+        s = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", _repl_link, s)
+        s = escape(s)
+        s = re.sub(r"\*\*([^\*\n]+)\*\*", r"<b>\1</b>", s)
+        for idx, frag in enumerate(placeholders):
+            s = s.replace(f"\x00PH{idx}\x00", frag)
+        return s
+
+    out: list[str] = []
+    in_ul = False
+    para: list[str] = []
+
+    def _flush_para() -> None:
+        if para:
+            out.append("<p>" + "<br>".join(para) + "</p>")
+            para.clear()
+
+    def _close_ul() -> None:
+        nonlocal in_ul
+        if in_ul:
+            out.append("</ul>")
+            in_ul = False
+
+    for raw_line in raw.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            _flush_para()
+            _close_ul()
+            continue
+        bullet = re.match(r"^[-*]\s+(.*)$", stripped)
+        if bullet:
+            _flush_para()
+            if not in_ul:
+                out.append("<ul>")
+                in_ul = True
+            out.append(f"<li>{_inline(bullet.group(1))}</li>")
+        else:
+            _close_ul()
+            para.append(_inline(stripped))
+    _flush_para()
+    _close_ul()
+    return "".join(out)
+
+
 def _is_self_target(target: str | None, owner_email: str | None) -> bool:
     if not target:
         return False
@@ -709,13 +776,24 @@ def send_notification(
 
     if tool in ("m_send_teams_message", "microsoft_teams-SendMessageToUser"):
         recipient = str(payload.get("userIdOrUpn") or payload.get("owner") or owner_email or "").strip()
-        content = str(payload.get("content") or payload.get("message") or "")
-        ctype = str(payload.get("contentType") or "html").lower()
+        has_html_content = payload.get("content") is not None
+        raw_text = str(payload.get("content") if has_html_content else (payload.get("message") or ""))
+        explicit_ctype = payload.get("contentType")
+        if explicit_ctype:
+            ctype = str(explicit_ctype).lower()
+            content = raw_text
+        elif has_html_content:
+            ctype = "html"
+            content = raw_text
+        else:
+            ctype = "html"
+            content = _markdown_to_teams_html(raw_text)
         if redirect_teams and not _is_self_target(recipient, owner_email):
             orig_recipient = recipient
             recipient = redirect_teams
             if "[TEST" not in content:
-                content = f"<p><b>[TEST → me (intended user: {escape(orig_recipient)})]</b></p>" + content
+                banner = f"<p><b>[TEST → me (intended user: {escape(orig_recipient)})]</b></p>"
+                content = (banner + content) if ctype == "html" else f"[TEST -> me (intended user: {orig_recipient})]\n\n{content}"
         if _is_self_target(recipient, owner_email):
             resp = mcp_caller("teams", "SendMessageToSelf", {"content": content, "contentType": ctype})
             return {"server": "teams", "mcp_tool": "SendMessageToSelf", "response": resp}

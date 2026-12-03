@@ -68,14 +68,13 @@ items:
     required_tools: [workiq]
 
   - id: teams_notify
-    label: "Scout Teams notifications"
-    text: "The daily release digest can reach you over the Scout Teams bot (in addition to email)"
-    detail: "Scout checks the Teams relay is connected and the Scout bot is reachable, so the hourly `tick` digest can be delivered to you in Teams as well as email. Falls back to email-only if opted out."
+    label: "Teams notifications (Agency MCP)"
+    text: "Release notifications and digests can reach you over Microsoft Teams via Copilot Agency"
+    detail: "Python verifies Teams MCP reachability directly via Copilot Agency (`agency mcp teams`), with `opt_out: true` email-only fallback."
     verify: auto
-    source: scout
     verifier: teams_notify
     depends_on: []
-    required_tools: [scout_teams_relay]
+    required_tools: [microsoft_teams]
     opt_out: true
 
   - id: adx_access

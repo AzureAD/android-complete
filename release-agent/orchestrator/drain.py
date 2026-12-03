@@ -314,10 +314,8 @@ def _collect_pending_host_work(
       1. Readiness Scout auto-checks (`oncall_now`, `adx_access`, `teams_notify`, `ccd_confirmed`).
       2. Non-approval Scout phase steps (`preflight.lockdown`, `ccd.localization`).
       3. Automatic pre-CTA AI failure diagnoses (`scope: "ai_diagnosis"`) for newly blocked
-         pipeline/telemetry steps or `<100%` RC test failures — ordered BEFORE `scout_teams_relay`
-         notifications and CTA finalize so the very first RC Report & CTA Email/Scout DM include
-         the AI root-cause & action brief.
-      4. `requires_approval: false` `scout_teams_relay` notifications (`build_verify.rc_report_notify`).
+         pipeline/telemetry steps or `<100%` RC test failures — ordered BEFORE CTA finalize
+         so CTA Email/Teams notifications include the AI root-cause & action brief.
     """
     if orch.state.halt or orch.state.cancellation:
         return []
@@ -362,10 +360,8 @@ def _collect_pending_host_work(
         from orchestrator import diagnosis as DIAG
         out.extend(DIAG.pending_diagnosis_targets(orch, runs_root, config_path))
 
-    # Queue `requires_approval: false` notifications that still need Scout host handling:
-    #   (a) `scout_teams_relay` (`m_send_teams_message` + companion email), ordered AFTER `ai_diagnosis`;
-    #   (b) two-stage gather notifications (`notify_native_auth`, `bugbash_updates`) where `prepare_step`
-    #       returns `notifications == []` until Scout gathers verified identity/member parameters.
+    # Queue any remaining `requires_approval: false` two-stage gather notifications (`notify_native_auth`,
+    # `bugbash_updates`) only if Python auto-resolution could not complete them inside `_drain_python_loop`.
     for item in pending_work:
         if item.get("requires_approval") or not item.get("outbound_notification"):
             continue
@@ -374,22 +370,7 @@ def _collect_pending_host_work(
         step_def = orch.workflow.step(phase_id, step_id) if (phase_id and step_id) else None
         if step_def is None:
             continue
-        if "scout_teams_relay" in (step_def.required_tools or ()):
-            out.append({
-                "scope": "scout_notification",
-                "step": step_def.key,
-                "phase": phase_id,
-                "step_id": step_id,
-                "name": step_def.name,
-                "requires_approval": False,
-                "command": (
-                    f"python -m orchestrator.cli --scheduled deliver-step --release {orch.state.release_id} "
-                    f"--phase {phase_id} --step {step_id} --json"
-                ),
-            })
-        elif deliver:
-            # Since `drain_auto_notifications` already ran inside `_drain_python_loop(..., deliver=True)`,
-            # any remaining `pending` `requires_approval: false` notification requires Scout host gathering!
+        if deliver:
             out.append({
                 "scope": "phase",
                 "step": step_def.key,
@@ -398,8 +379,8 @@ def _collect_pending_host_work(
                 "name": step_def.name,
                 "requires_approval": False,
                 "command": (
-                    f"python -m orchestrator.cli --scheduled step-action --release {orch.state.release_id} "
-                    f"--phase {phase_id} --step {step_id}"
+                    f"python -m orchestrator.cli --scheduled deliver-step --release {orch.state.release_id} "
+                    f"--phase {phase_id} --step {step_id} --json"
                 ),
             })
     return out
@@ -886,47 +867,21 @@ def render_cta_messages(
     return subject, markdown_body, email_html
 
 
-def _build_scout_bot_cta(release_id: str, offered_bot: dict[str, Any], subject: str) -> dict[str, Any]:
-    nid = offered_bot["id"]
-    nhash = offered_bot["hash"]
-    msg = (offered_bot.get("payload") or {}).get("message") or ""
-    return {
-        "action_required": True,
-        "notification_id": nid,
-        "hash": nhash,
-        "tool": "m_send_teams_message",
-        "message": msg,
-        "subject": subject,
-        "claim_command": (
-            f"python -m orchestrator.cli --scheduled notification claim --release {release_id} "
-            f"--id \"{nid}\" --hash \"{nhash}\" --executor release-drainer --json"
-        ),
-        "ack_sent_command": (
-            f"python -m orchestrator.cli --scheduled notification result --release {release_id} "
-            f"--id \"{nid}\" --execution-id <execution_id> --outcome sent "
-            f"--evidence \"Scout bot DM sent via m_send_teams_message\""
-        ),
-    }
-
-
-def _pending_scout_bot_cta(orch, sig: str) -> Optional[dict[str, Any]]:
-    """Find any already-prepared but still-unsent Scout bot CTA for the active hold signature."""
+def _unsent_cta_descriptors(orch, sig: str) -> list[dict[str, Any]]:
+    """Find any already-prepared but still-unsent CTA descriptors for the active hold signature."""
     prefix = f"drain-cta:{orch.state.release_id}:{sig[:19]}:"
-    for nid, rec in reversed(list((orch.state.notification_deliveries or {}).items())):
+    pending_items: list[dict[str, Any]] = []
+    for nid, rec in (orch.state.notification_deliveries or {}).items():
         if not nid.startswith(prefix) or not isinstance(rec, dict):
             continue
         desc = rec.get("descriptor") or {}
-        if desc.get("tool") != "m_send_teams_message":
-            continue
-        if rec.get("status") in ("prepared", "not_sent") and D.available(orch, desc):
-            return _build_scout_bot_cta(
-                orch.state.release_id, desc, "Pending Scout Bot Call-to-Action"
-            )
-    return None
+        if rec.get("status") in ("prepared", "not_sent") and desc and D.available(orch, desc):
+            pending_items.append(desc)
+    return pending_items
 
 
 def _cta_channels(config_path: str) -> dict[str, bool]:
-    """Load configured channels; default to BOTH Teams (Scout bot) + Email when unconfigured."""
+    """Load configured channels; default to BOTH Teams + Email when unconfigured."""
     p = notif.notifications_path(config_path)
     if os.path.isfile(p):
         return notif.channels(notif.load_config(config_path))
@@ -1070,19 +1025,37 @@ def evaluate_risk_and_cta(
 
     if not due:
         state.drain_tracker = tracker
-        pending_bot = _pending_scout_bot_cta(orch, sig) if deliver else None
-        if pending_bot is not None:
+        retry_descs = _unsent_cta_descriptors(orch, sig) if deliver else []
+        if retry_descs:
+            from orchestrator.commands.deliver_cmd import deliver_descriptor_items
             C.save_state(state, runs_root, state.release_id)
-            return (
-                risk,
-                {
-                    "sent": False,
-                    "due": True,
-                    "reason": "retry_unsent_scout_bot_cta",
-                    "channels": ["teams:scout_bot_staged"],
-                },
-                pending_bot,
+            py_results = deliver_descriptor_items(
+                runs_root,
+                state.release_id,
+                config_path,
+                retry_descs,
+                executor="release-drainer-cta",
+                mcp_caller=mcp_caller,
+                as_of=orch.now_local,
             )
+            reloaded = C.load_state(runs_root, state.release_id)
+            state.notification_deliveries = reloaded.notification_deliveries
+            retried_channels = [
+                "email" if "email" in str(r.get("notification_id")) else "teams"
+                for r in py_results if r.get("status") == "done"
+            ]
+            C.save_state(state, runs_root, state.release_id)
+            if retried_channels:
+                return (
+                    risk,
+                    {
+                        "sent": True,
+                        "due": True,
+                        "reason": "retried_unsent_cta",
+                        "channels": retried_channels,
+                    },
+                    None,
+                )
         return risk, {"sent": False, "due": False, "reason": cta_reason, "channels": []}, None
 
     if deliver and getattr(orch, "_clock_now", None) is None:
@@ -1147,17 +1120,15 @@ def evaluate_risk_and_cta(
         t_block = notif.teams_delivery(ncfg, html_text, md_text, md_text)
         if t_block:
             if t_block["via"] == "scout_bot":
-                bot_desc = D.descriptor(
-                    state,
-                    f"{logical_base}:teams",
-                    scope,
-                    "m_send_teams_message",
-                    {"message": t_block["text"]},
+                python_descriptors.append(
+                    D.descriptor(
+                        state,
+                        f"{logical_base}:teams",
+                        scope,
+                        "m_send_teams_message",
+                        {"message": t_block["text"]},
+                    )
                 )
-                if D.available(orch, bot_desc):
-                    offered_bot = D.offer(orch, bot_desc)
-                    scout_bot_cta = _build_scout_bot_cta(state.release_id, offered_bot, subject)
-                    sent_channels.append("teams:scout_bot_staged")
             else:
                 python_descriptors.append(
                     D.descriptor(
@@ -1240,6 +1211,7 @@ def _drain_python_loop(
     as_of=None,
     deliver: bool = False,
     mcp_caller: MCPCaller | None = None,
+    defer_rc_report_for_ai_diagnosis: bool = False,
 ):
     """Advance all eligible Python readiness checks, Python `auto` steps, `in_flight` reconciliations,
     and `requires_approval: false` notifications until quiescent."""
@@ -1260,7 +1232,7 @@ def _drain_python_loop(
             C.save_state(st, runs_root, release)
             C.log_actions(C.elog(runs_root, release), actions, state=st)
 
-        if deliver and (mcp_caller is not None or (now is None and as_of is None)):
+        if deliver and (mcp_caller is not None or (now is None and as_of is None) or defer_rc_report_for_ai_diagnosis):
             from orchestrator.commands.deliver_cmd import drain_auto_notifications
             delivered = drain_auto_notifications(
                 runs_root,
@@ -1268,6 +1240,7 @@ def _drain_python_loop(
                 config_path,
                 executor="release-drainer-mcp",
                 mcp_caller=mcp_caller,
+                defer_rc_report_for_ai_diagnosis=defer_rc_report_for_ai_diagnosis,
             )
             if delivered:
                 st, orch = C.load_orch(runs_root, release, config_path, now or as_of)
@@ -1410,6 +1383,7 @@ def run_drain(
         as_of=as_of,
         deliver=deliver,
         mcp_caller=mcp_caller,
+        defer_rc_report_for_ai_diagnosis=bool(deliver and not finalize_run),
     )
     elapsed_ms = prior_ms + max(1, int((_monotonic.monotonic() - t_mono_start) * 1000))
     pending_host_work = (

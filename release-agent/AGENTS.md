@@ -14,8 +14,8 @@
   - Verified live `200 OK` against both `androidpublisher/v3` (`tracks/{alpha,beta,production}/releases`) and `playdeveloperreporting/v1beta1` (`anrRateMetricSet` & `crashRateMetricSet`).
   - **Freshness boundary invariant:** Google Play Developer Reporting evaluates `DAILY` `timelineSpec.endTime` in `America/Los_Angeles` (`freshnessInfo.latestEndTime`); `fetch_vitals_rates` defaults to Pacific date and auto-clamps to Google's reported freshness date on `HTTP 400` lag.
 - **Host-Agnostic Entry Gate (`config/readiness.yaml` — `8 [auto]` + `4 [attest]` = `12` mandatory items):**
-  - **6 Python `[auto]` verifiers (`verify`):** `build_access` (`az`), `mcp_servers` (`agency.exe --version`, zero `~/.scout` file dependency), `m365_access` (`agency mcp workiq`), `adx_access` (`agency mcp kusto`), `oncall_now` (`agency mcp icm` team `78848`), and `play_console_api` (Key Vault RS256 sign + live Play Publisher & Vitals check).
-  - **2 host-assisted `[auto]` checks:** `ccd_confirmed` (`check-ccd` vs pipeline `3155`) and `teams_notify` (`m_relay_status`, `opt_out: true` email fallback while Teams Scout Bot notifications remain active).
+  - **7 Python `[auto]` verifiers (`verify`):** `build_access` (`az`), `mcp_servers` (`agency.exe --version`, zero `~/.scout` file dependency), `m365_access` (`agency mcp workiq`), `teams_notify` (`agency mcp teams` `GetUserPresence`, `opt_out: true` email-only fallback), `adx_access` (`agency mcp kusto`), `oncall_now` (`agency mcp icm` team `78848`), and `play_console_api` (Key Vault RS256 sign + live Play Publisher & Vitals check).
+  - **1 CLI `[auto]` check:** `ccd_confirmed` (`check-ccd` vs pipeline `3155` — pure Python CLI, zero Scout tool dependency).
   - **4 human `[attest]` items:** `play_console_access` (browser dashboard sign-in for Policy status, What's New, and manual halts), `oncall_window` (`CCD-7` → `CCD+14`), `saw_ame`, and `yubikey`.
 
 ---
@@ -24,7 +24,7 @@
 
 The following legacy mechanisms were **permanently removed** in clean-slate refactors:
 - **No `mocks.local.yaml` or `sim.py`:** Replaced completely by profile-based target routing in `config/environment.yaml` (`test` vs `prod` profiles).
-- **No SharePoint RC report uploads (`publish-rc-report` / `sharepoint.rc_reports`):** Purged completely; RC reports are delivered via Scout bot + email (`build_verify.rc_report_notify` → `rc_report_gate`).
+- **No SharePoint RC report uploads (`publish-rc-report` / `sharepoint.rc_reports`) or Scout-bot relay detours (`awaiting_scout_bot` / `scout_bot_cta` / `m_relay_status`):** Purged completely; RC reports (`build_verify.rc_report_notify`) and scheduled drain CTAs deliver both Teams DMs (`SendMessageToSelf` / `SendMessageToUser`) and HTML emails directly in Python via Copilot Agency MCP.
 - **No workflow revision lock (`revision.py` / `workflow-adopt`):** Editing step modules or `phases.yaml` no longer freezes active runs behind hash-adoption ceremonies.
 - **No `execution_mode` split (`interactive` vs `unattended` / `set-mode`):** Unified into a single state-driven hybrid model serialized via `<runs-root>/<release>/.state.lock` and pre-IO claims (`delivery.claim` / `write_review.authorize`).
 - **No `morning-step-drain`, `push-reminders`, or dedicated CCD crons:** Consolidated into a single release-wide automation (`release-drainer`, running `07:00-19:00/2h` via `drain --deliver`).

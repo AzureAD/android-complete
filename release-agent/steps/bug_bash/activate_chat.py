@@ -106,21 +106,13 @@ def build(context: StepContext):
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         return Blocked(f"activate_chat: {exc}")
     instructions = (
-        f"Run `record-bugbash-chat --release {context.release.release_id}` as the invite organizer. "
-        f"It requests read-only native evidence for event {invite['event_id']} from the sent "
-        "recorded calendar invitation: workiq_get_my_profile, workiq_get_event with the exact eventId "
-        "and complete typed attendees, then microsoft_teams-GetChat with the exact thread "
-        "derived from that validated event's Teams meetup-join URL. Supply timestamped, "
-        "owner-account-bound structured observation envelopes using --profile-observation, "
-        "--event-observation and --chat-observation; the command prints exact requests and "
-        "follow-up flags when evidence is absent and never calls Azure CLI or raw Graph. "
-        "Observations are tool-host-supplied provenance, not cryptographic identity or send approval. "
-        "For an opaque modern join URL without a thread, no native onlineMeeting resolver is "
-        "assumed: stop with a missing-capability/owner-recovery request. "
-        "Never search by topic or accept a bare pasted ID without a Teams URL. "
-        "DO NOT spend multiple turns fighting Playwright on Teams Web if the thread is not "
-        "exposed yet or SSO/UI automation fails: on the FIRST missing-thread or access failure, "
-        "stop retrying and immediately ask the owner via m_ask_user to activate the chat manually and share the link:\n"
+        f"Run `record-bugbash-chat --release {context.release.release_id} --auto` first so Python "
+        f"reads event {invite['event_id']} and its Teams meeting thread directly via Copilot Agency MCP "
+        "(`agency mcp workiq` + `agency mcp teams`). "
+        "If Teams has not materialized the meeting thread yet (or returns an opaque join URL / 403 / 404), "
+        "DO NOT spend multiple turns retrying or fighting Playwright on Teams Web: on the FIRST missing-thread "
+        "or access failure, stop retrying and immediately ask the owner via m_ask_user to activate the chat "
+        "manually and share the link:\n"
         "  1. Open the Bug Bash meeting invite in Outlook or Teams Calendar and click 'Chat with participants' "
         "(send a quick 'Bug Bash chat ready' message if needed so Teams materializes the thread).\n"
         "  2. Click '...' (More options) -> 'Copy link' on a message or the meeting chat header.\n"
@@ -131,16 +123,15 @@ def build(context: StepContext):
         "confirmation that they activated this invitation's chat, and record that approved "
         "review_hash with `--confirm-activated --review-hash <hash> --approved-by <owner_email> "
         "--reason \"<owner confirmation>\"`. This extracts and stores the exact `19:meeting_...@thread.v2` "
-        "`chat_id` required by `bugbash_updates` without needing Graph or Playwright."
+        "`chat_id` required by `bugbash_updates` without needing Graph or Playwright. "
         "For an already-approved manual-posting path, use "
         f"`bugbash-progress --release {context.release.release_id}` without reopening chat "
-        "or replaying notifications. The report never acknowledges delivery or human review. "
-        "A supplied --chat-id is only an assertion to compare against the resolved thread."
+        "or replaying notifications."
     )
     return NeedsSkill(
         tool="record-bugbash-chat",
         payload={"release": context.release.release_id,
-                 "followup_command": f"record-bugbash-chat --release {context.release.release_id}",
+                 "followup_command": f"record-bugbash-chat --release {context.release.release_id} --auto",
                  "_gather": {"meeting_topic": invite["subject"], "event_id": invite["event_id"],
                              "instructions": instructions}},
         record_as=ID,

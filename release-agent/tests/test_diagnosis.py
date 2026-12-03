@@ -176,17 +176,20 @@ def test_pipeline_block_pauses_cta_for_ai_diagnosis_then_delivers_enriched_cta_a
         str(tmp_path), rid, CONFIG, finalize_run=first["run_id"], deliver=True, now=t1
     )
     assert finalized["finalized"] is True
-    cta_emails = [e for e in sent_emails if e["id"].startswith("drain-cta:")]
-    assert len(cta_emails) == 1
-    email_html = cta_emails[0]["payload"]["body"]
+    cta_items = [e for e in sent_emails if e["id"].startswith("drain-cta:")]
+    assert len(cta_items) == 2
+    email_item = next(e for e in cta_items if e["id"].endswith(":email"))
+    teams_item = next(e for e in cta_items if e["id"].endswith(":teams"))
+    email_html = email_item["payload"]["body"]
     assert "AI Root-Cause Triage" in email_html
     assert "Tag collision (`msal-8.5.0`)" in email_html
     assert "get_next_version.py" in email_html
     assert "&amp;j=job-1&amp;t=tsk-1" in email_html
 
-    bot_msg = finalized["scout_bot_cta"]["message"]
+    bot_msg = teams_item["payload"]["message"]
     assert "🤖 AI Triage (HIGH confidence)" in bot_msg
     assert "Tag collision (`msal-8.5.0`)" in bot_msg
+    assert finalized["scout_bot_cta"] is None
 
     # `/release-agent status` also displays the recorded AI triage under Actionable fixes!
     _, orch_after = C.load_orch(str(tmp_path), rid, CONFIG, t1)
@@ -263,18 +266,25 @@ def test_rc_test_failures_cluster_overlap_and_embed_into_rc_report_before_send(t
     assert clusters["provider_overlap"]["ecs_only_samples"] == ["BrokerEcsFlightOnlyTest", "BrokerSharedDeviceTest"]
     assert clusters["flaky_recovered_count"] >= 1
 
-    # 2) `run_drain(..., deliver=True)` queues `ai_diagnosis` BEFORE `scout_notification` (`rc_report_notify`)!
+    # 2) `run_drain(..., deliver=True)` defers `rc_report_notify` on pass 1 so `ai_diagnosis` runs first!
+    sent_mcp_calls: list[dict] = []
+
+    def fake_mcp(server: str, tool_name: str, arguments: dict) -> dict:
+        sent_mcp_calls.append({"server": server, "tool": tool_name, "args": arguments})
+        return {"id": f"sent-{len(sent_mcp_calls)}", "status": "ok"}
+
     r1 = D.run_drain(
-        str(tmp_path), rid, CONFIG, deliver=True, now=datetime(2026, 9, 10, 11, 0, tzinfo=LA)
+        str(tmp_path), rid, CONFIG, deliver=True, now=datetime(2026, 9, 10, 11, 0, tzinfo=LA), mcp_caller=fake_mcp
     )
     assert r1["status"] == "awaiting_host_work"
+    assert sent_mcp_calls == []
     scopes = [(w["scope"], w["step"]) for w in r1["pending_host_work"]]
     assert scopes == [
         ("ai_diagnosis", "build_verify.rc_report_gate"),
-        ("scout_notification", "build_verify.rc_report_notify"),
+        ("phase", "build_verify.rc_report_notify"),
     ]
 
-    # 3) Record AI diagnosis on `rc_report_gate` and verify `rc_report_notify` embeds it in BOTH bot message & HTML email!
+    # 3) Record AI diagnosis on `rc_report_gate` and verify `--finalize-run --deliver` sends BOTH Teams DM & HTML email in Python!
     DIAG.record_step_diagnosis(
         str(tmp_path),
         rid,
@@ -289,21 +299,24 @@ def test_rc_test_failures_cluster_overlap_and_embed_into_rc_report_before_send(t
         recommended_actions=["Verify ECS flight X for `BrokerEcsFlightOnlyTest`; Lab 429s are infra throttling."],
         skills_used=["release-helper"],
     )
-    assert cli.main([
-        "--config", CONFIG,
-        "--runs-root", str(tmp_path),
-        "step-action",
-        "--release", rid,
-        "--phase", "build_verify",
-        "--step", "rc_report_notify",
-    ]) == 0
-    step_out = json.loads(capsys.readouterr().out)
-    assert step_out.get("kind") == "needs_skill", step_out
-    msg_out = (step_out.get("mcp_arguments") or {}).get("message") or step_out["notifications"][0]["payload"]["message"]
-    assert "🤖 AI Triage (HIGH confidence)" in msg_out
-    assert "3/4 Broker UI failures caused by LabUser HTTP 429" in msg_out
-    assert "RC Test Failure Triage" in step_out["notifications"][1]["payload"]["body"]
-    assert "LabUserManager API returned HTTP 429" in step_out["notifications"][1]["payload"]["body"]
+    r_fin = D.run_drain(
+        str(tmp_path),
+        rid,
+        CONFIG,
+        finalize_run=r1["run_id"],
+        deliver=True,
+        now=datetime(2026, 9, 10, 11, 1, tzinfo=LA),
+        mcp_caller=fake_mcp,
+    )
+    assert r_fin["finalized"] is True
+    saved_after = C.load_state(str(tmp_path), rid)
+    assert saved_after.is_done("build_verify", "rc_report_notify")
+    rc_teams = next(c for c in sent_mcp_calls if c["server"] == "teams" and "RC verification summary" in c["args"]["content"])
+    rc_mail = next(c for c in sent_mcp_calls if c["server"] == "mail" and "RCTest Failure Triage" in c["args"]["body"].replace(" ", "") or "RC Test Failure Triage" in c["args"].get("body", ""))
+    assert "🤖 AI Triage (HIGH confidence)" in rc_teams["args"]["content"]
+    assert "3/4 Broker UI failures caused by LabUser HTTP 429" in rc_teams["args"]["content"]
+    assert "RC Test Failure Triage" in rc_mail["args"]["body"]
+    assert "LabUserManager API returned HTTP 429" in rc_mail["args"]["body"]
 
 
 @pytest.mark.real_revision

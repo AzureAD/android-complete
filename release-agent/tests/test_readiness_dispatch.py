@@ -11,7 +11,7 @@ from tests.test_m365_capabilities import evidence
 
 
 RID = "2026-11"
-SCOUT_IDS = {"ccd_confirmed", "teams_notify"}
+SCOUT_IDS = {"ccd_confirmed"}
 
 
 def call(capsys, root, *args):
@@ -73,7 +73,7 @@ def test_test5_python_only_state_cannot_hide_scout_queue(
             assert "| | Type | Item | Status |" in out
     saved = C.load_state(str(tmp_path), RID)
     assert set(saved.readiness_items) == {
-        "build_access", "mcp_servers", "m365_access", "adx_access", "oncall_now", "play_console_api"
+        "build_access", "mcp_servers", "m365_access", "teams_notify", "adx_access", "oncall_now", "play_console_api"
     }
     assert not saved.steps and not saved.notification_deliveries
     assert call(capsys, tmp_path, "checklist", "--release", RID,
@@ -129,7 +129,7 @@ def test_persisted_host_dispatch_exhausts_every_probe_before_handoff(
                         "--detail", "offline probe result; explicit date decision needed" if actual == "needs_input"
                         else "offline probe result", *kwargs)
         assert code == 0
-    assert set(executed) == SCOUT_IDS and len(executed) == 2
+    assert set(executed) == SCOUT_IDS and len(executed) == 1
     assert payload["may_return_to_user"] and not payload["continue_automatically"]
     assert payload["progression_policy"] == "automatic_until_input_or_wait"
     assert payload["display_before_prompt"]
@@ -166,7 +166,7 @@ def test_input_hold_requires_evidence_and_never_satisfies_or_retries(tmp_path, m
     chk = orch.gate.checklist()
     assert not next(item for item in chk["items"] if item["id"] == "ccd_confirmed")["satisfied"]
     assert "ccd_confirmed" in chk["dispatch"]["input_required_auto_checks"]
-    assert chk["dispatch"]["continue_automatically"] and not chk["dispatch"]["may_return_to_user"]
+    assert not chk["dispatch"]["continue_automatically"] and chk["dispatch"]["may_return_to_user"]
     assert "ccd_confirmed" not in {item["id"] for item in chk["dispatch"]["pending_auto_checks"]}
     assert "Input needed" in render.readiness_table(chk, RID)
     assert not orch.gate.signed

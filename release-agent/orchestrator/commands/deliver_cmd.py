@@ -112,6 +112,125 @@ def deliver_descriptor_items(
     return results
 
 
+def _auto_resolve_gather_params(
+    st,
+    orch,
+    phase: str,
+    step: str,
+    *,
+    mcp_caller: MCPCaller,
+) -> tuple[list[str] | None, str | None]:
+    """Auto-resolve two-stage notification gather parameters in Python via Copilot Agency MCP.
+
+    Returns `(param_list, temp_file_to_cleanup)` or `(None, None)` when not applicable/unresolved.
+    """
+    if mcp_caller is not call_mcp_tool or not getattr(st, "owner_email", None):
+        return None, None
+
+    if phase == "bug_bash" and step == "notify_native_auth":
+        import re
+        from urllib.parse import quote
+        from orchestrator import agency_mcp as A, schedule
+        from steps.bug_bash import notify_native_auth as NA
+
+        month_year = schedule.target_month_label(st) or ""
+        alias = NA.NATIVE_AUTH_RE.get(month_year, "").strip()
+        source_parts: list[str] = []
+        try:
+            doc_resp = call_mcp_tool("enghub", "fetch", {"url": NA.SCHEDULE_DOC}, timeout=30.0)
+            doc_text = json.dumps(doc_resp, ensure_ascii=False)
+            if month_year:
+                for line in doc_text.splitlines():
+                    if month_year.lower() in line.lower():
+                        parens = re.findall(r"\(([a-zA-Z0-9._-]+)\)", line)
+                        if parens:
+                            alias = parens[-1].strip()
+                            source_parts.append(f"enghub:{NA.SCHEDULE_DOC}")
+                            break
+        except Exception:  # noqa: BLE001
+            pass
+        if not alias:
+            return None, None
+        if not source_parts:
+            source_parts.append(f"schedule-seed:{month_year}:{alias}")
+
+        candidate_upn = alias if "@" in alias else f"{alias}@microsoft.com"
+        verified_upn: str | None = None
+        for path in (
+            f"/users/{quote(candidate_upn, safe='')}?$select=id,displayName,mail,userPrincipalName",
+            f"/users?$filter={quote(f'mailNickname eq {chr(39)}{alias}{chr(39)}', safe='=$,')}&$select=id,displayName,mail,userPrincipalName",
+        ):
+            try:
+                data = A.fetch_workiq_entity(path, st.owner_email, timeout=30.0)
+                row = data[0] if isinstance(data, list) and data else (
+                    (data.get("value") or [None])[0] if isinstance(data, dict) and isinstance(data.get("value"), list) else data
+                )
+                if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip():
+                    upn = str(row.get("userPrincipalName") or row.get("mail") or "").strip()
+                    if "@" in upn:
+                        verified_upn = upn
+                        source_parts.append(f"entra:{row['id'].strip()}")
+                        break
+            except Exception:  # noqa: BLE001
+                continue
+        if not verified_upn:
+            return None, None
+        return [f"engineer={verified_upn}", f"engineer_source={'|'.join(source_parts)}"], None
+
+    if phase == "bug_bash" and step == "bugbash_updates":
+        import os
+        import tempfile
+        from orchestrator import delivery as _deliv, infra, structured_fetch as F
+        from steps.bug_bash import activate_chat as AC, bugbash_updates as BU
+        from tools import bugbash as BB
+
+        ctx = orch.context("bug_bash", BU.ID)
+        chat_id = AC.stored_chat_id(ctx)
+        ok_prog, progress, _ = BU.gather(ctx)
+        if not chat_id or not ok_prog or not isinstance(progress, dict):
+            return None, None
+        try:
+            raw_members = call_mcp_tool("teams", "ListChatMembers", {"chatId": chat_id}, timeout=45.0)
+            envelope: dict = {
+                "version": 1,
+                "tool": "microsoft_teams-ListChatMembers",
+                "arguments": {"chatId": chat_id},
+                "account": st.owner_email,
+                "observed_at": _deliv.now_iso(),
+                "result": raw_members,
+            }
+            members_list = (
+                raw_members.get("members", raw_members.get("value"))
+                if isinstance(raw_members, dict) else raw_members
+            ) or []
+            known_emails = {
+                str(m.get("email") or "").strip().casefold()
+                for m in members_list if isinstance(m, dict) and m.get("email")
+            }
+            dir_obs = []
+            resolved_root = infra.scout_profile_root(None)
+            for upn, info in sorted((progress.get("owners") or {}).items()):
+                if (info or {}).get("remaining", 0) > 0 and upn.casefold() not in known_emails:
+                    dir_obs.append(
+                        F.read(
+                            resolved_root,
+                            st.owner_email,
+                            BB.mention_directory_path(upn),
+                            prefer_agency=True,
+                        )
+                    )
+            if dir_obs:
+                envelope["directory_observations"] = dir_obs
+            fd, tmp_path = tempfile.mkstemp(prefix="release-bugbash-members-", suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(envelope, fh)
+            return [f"members_file={tmp_path}"], tmp_path
+        except Exception:  # noqa: BLE001
+            return None, None
+
+    return None, None
+
+
 def deliver_one_step(
     runs_root: str,
     release: str,
@@ -212,6 +331,26 @@ def deliver_one_step(
         }
 
     items = out.get("notifications") or []
+    if not items and not param:
+        auto_params, tmp_cleanup = _auto_resolve_gather_params(
+            st, orch, phase, step, mcp_caller=mcp_caller
+        )
+        if auto_params:
+            try:
+                st, orch = C.load_orch(runs_root, release, config)
+                prep_args.param = auto_params
+                out = prepare_step(prep_args, st, orch)
+                if out.get("state_changed"):
+                    C.save_state(st, runs_root, release)
+                items = out.get("notifications") or []
+            finally:
+                if tmp_cleanup:
+                    try:
+                        import os
+                        os.remove(tmp_cleanup)
+                    except OSError:
+                        pass
+
     if not items:
         return {
             "status": "needs_gather",
@@ -222,7 +361,10 @@ def deliver_one_step(
         }
 
     item = items[0]
-    if item["tool"] == "m_send_teams_message":
+    D.offer(orch, item)
+    claimed = D.claim(orch, item["id"], item["hash"], executor)
+    C.save_state(st, runs_root, release)
+    if claimed.get("status") == "already_sent":
         companion_deliveries = []
         if len(items) > 1:
             companion_deliveries = deliver_descriptor_items(
@@ -234,48 +376,16 @@ def deliver_one_step(
                 mcp_caller=mcp_caller,
             )
             st, orch = C.load_orch(runs_root, release, config)
-        offered = D.offer(orch, item)
+        finish(orch, item["id"])
+        D.prune_progress(orch)
         C.save_state(st, runs_root, release)
-        nid = offered["id"]
-        nhash = offered["hash"]
-        msg_body = (offered.get("payload") or {}).get("message") or ""
-        return {
-            "status": "awaiting_scout_bot",
-            "release": release,
-            "phase": phase,
-            "step": step,
-            "tool": "m_send_teams_message",
-            "notification_id": nid,
-            **({"companion_deliveries": companion_deliveries} if companion_deliveries else {}),
-            "scout_bot_delivery": {
-                "action_required": True,
-                "notification_id": nid,
-                "hash": nhash,
-                "tool": "m_send_teams_message",
-                "message": msg_body,
-                "claim_command": (
-                    f"python -m orchestrator.cli --scheduled notification claim --release {release} "
-                    f"--id \"{nid}\" --hash \"{nhash}\" --executor {executor} --json"
-                ),
-                "ack_sent_command": (
-                    f"python -m orchestrator.cli --scheduled notification result --release {release} "
-                    f"--id \"{nid}\" --execution-id <execution_id> --outcome sent "
-                    f"--evidence \"Scout bot DM sent via m_send_teams_message\""
-                ),
-            },
-            "summary": "Companion email sent (if any); claim and send Scout bot DM via m_send_teams_message.",
-        }
-
-    D.offer(orch, item)
-    claimed = D.claim(orch, item["id"], item["hash"], executor)
-    C.save_state(st, runs_root, release)
-    if claimed.get("status") == "already_sent":
         return {
             "status": "already_sent",
             "release": release,
             "phase": phase,
             "step": step,
             "notification_id": item["id"],
+            **({"companion_deliveries": companion_deliveries} if companion_deliveries else {}),
         }
 
     tool_name = claimed["tool"]
@@ -345,10 +455,6 @@ def deliver_one_step(
     evidence = f"Delivered silently via {via}"
     D.result(orch, item["id"], claimed["execution_id"], "sent", evidence, receipt=receipt)
     C.save_state(st, runs_root, release)
-    finish(orch, item["id"])
-    if D.prune_progress(orch):
-        pass
-    C.save_state(st, runs_root, release)
     companion_deliveries = []
     if len(items) > 1:
         companion_deliveries = deliver_descriptor_items(
@@ -359,6 +465,10 @@ def deliver_one_step(
             executor=executor,
             mcp_caller=mcp_caller,
         )
+        st, orch = C.load_orch(runs_root, release, config)
+    finish(orch, item["id"])
+    D.prune_progress(orch)
+    C.save_state(st, runs_root, release)
     C.elog(runs_root, release).log(
         "notification_delivered",
         phase=phase,
@@ -388,6 +498,7 @@ def drain_auto_notifications(
     *,
     executor: str = "engine-agency-mcp",
     mcp_caller: MCPCaller | None = None,
+    defer_rc_report_for_ai_diagnosis: bool = False,
 ) -> list[dict]:
     """Deliver all currently eligible `requires_approval: false` notification steps."""
     if mcp_caller is None:
@@ -426,10 +537,13 @@ def drain_auto_notifications(
             handler = orch.handler(step_def.phase_id, sid)
             if not handler.notification:
                 continue
-            if "scout_teams_relay" in (step_def.required_tools or ()):
-                # Scout bot (`m_send_teams_message`) steps run via `pending_host_work`
-                # so Scout can synthesize AI failure diagnosis first and call `m_send_teams_message`.
-                continue
+            if defer_rc_report_for_ai_diagnosis and step_def.key == "build_verify.rc_report_notify":
+                from orchestrator import diagnosis as DIAG
+                if any(
+                    t.get("step") == "build_verify.rc_report_gate"
+                    for t in DIAG.pending_diagnosis_targets(orch, runs_root, config)
+                ):
+                    continue
             attempted.add(step_def.key)
             res = deliver_one_step(
                 runs_root,

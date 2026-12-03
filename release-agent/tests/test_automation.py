@@ -18,26 +18,26 @@ def _planning_clock(monkeypatch):
 
 
 
-def test_teams_notify_is_scout_optout_item():
-    """teams_notify (source: scout, opt_out) is a required auto item verified by the
-    skill; Python verify() must not touch it, and 'degraded' (email-only fallback)
-    satisfies the gate — a Teams hiccup never blocks a release."""
+def test_teams_notify_is_agency_optout_item(monkeypatch):
+    """teams_notify is a Python/Agency auto item (`opt_out: true`); if Agency Teams MCP
+    fails, recording 'degraded' (email-only fallback) satisfies the gate."""
+    import phases.readiness_verifiers as rv
     _stub_build_defs("pass")
+    monkeypatch.setitem(rv.REGISTRY, "teams_notify", lambda *_a, **_kw: rv.VerifyResult("fail", "Teams unreachable"))
     st = ReleaseState(release_id="t")
     orch = Orchestrator(CONFIG, st)
-    # it's a scout item → verify() leaves it pending for the skill
     orch.gate.verify()
-    assert st.readiness_items.get("teams_notify", {}).get("status", "pending") == "pending"
+    assert st.readiness_items.get("teams_notify", {}).get("status") == "fail"
     tn = next(i for i in orch.gate.checklist()["items"] if i["id"] == "teams_notify")
-    assert tn["verify"] == "auto" and tn["source"] == "scout" and tn["opt_out"] is True
-    # gate stays closed until it's recorded
+    assert tn["verify"] == "auto" and tn["source"] is None and tn["opt_out"] is True
+    # gate stays closed while failed
     orch.gate.record_check("oncall_now", "pass", "not on-call")
     orch.gate.record_check("adx_access", "pass", "can query")
     orch.gate.record_check("ccd_confirmed", "pass", "CCD reconciled")
     _pass_m365_check(orch)
     orch.gate.sign()
     assert not orch.gate.signed
-    # degraded (Teams unreachable → email only) satisfies the opt-out item
+    # degraded (Teams unreachable -> email only) satisfies the opt-out item
     res = orch.gate.record_check("teams_notify", "degraded", "Teams unreachable — email only")
     assert "error" not in res
     tn2 = next(i for i in orch.gate.checklist()["items"] if i["id"] == "teams_notify")
@@ -134,7 +134,7 @@ def test_release_drainer_prompt_drains_journals_and_never_resurrects():
     prompt = by["release-drainer"]["prompt"]
     assert "drain --release 2026-09 --trigger scheduled --deliver --json" in prompt
     assert "drain-runs.jsonl" in prompt
-    assert "scout_bot_cta" in prompt
+    assert "scout_bot_cta" not in prompt
     assert "reconcile-create --ensure" not in prompt
     assert "never recreate or re-enable" in prompt
 

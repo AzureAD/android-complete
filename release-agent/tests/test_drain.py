@@ -333,13 +333,13 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     # Only `preflight.vitals` (`human_action`) remains -> 1 `human_input` hold!
     C.save_state(st, str(tmp_path), rid)
 
-    sent_emails: list[dict] = []
+    sent_calls: list[dict] = []
 
     def fake_mcp(server: str, tool_name: str, arguments: dict) -> dict:
-        sent_emails.append({"server": server, "tool": tool_name, "args": arguments})
-        return {"id": f"mail-{len(sent_emails)}", "status": "ok"}
+        sent_calls.append({"server": server, "tool": tool_name, "args": arguments})
+        return {"id": f"msg-{len(sent_calls)}", "status": "ok"}
 
-    # 1. Wed 09:00 AM — First time hold is seen -> immediate CTA (`immediate_new_hold`), email sent + Scout bot CTA staged!
+    # 1. Wed 09:00 AM — First time hold is seen -> immediate CTA (`immediate_new_hold`), BOTH email + Teams DM sent directly in Python!
     d1 = D.run_drain(
         str(tmp_path), rid, CONFIG,
         now=datetime(2026, 9, 9, 9, 0, tzinfo=LA),
@@ -348,35 +348,20 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     )
     assert d1["notification"]["sent"] is True
     assert d1["notification"]["reason"] == "immediate_new_hold"
+    assert set(d1["notification"]["channels"]) == {"email", "teams"}
     assert d1["risk"]["level"] == "normal"
-    assert len(sent_emails) == 1
-    bot1 = d1["scout_bot_cta"]
-    assert bot1 is not None and bot1["action_required"] is True
+    assert d1["scout_bot_cta"] is None
+    assert len(sent_calls) == 2
+    teams_call = next(c for c in sent_calls if c["server"] == "teams")
+    teams_html = teams_call["args"]["content"]
     # Friendly step name + phase-scoped progress (`7 of 8 phase steps complete`), NEVER raw `preflight.vitals` ID!
-    assert "Confirm Play Console vitals & policy status reviewed" in bot1["message"]
-    assert "preflight.vitals" not in bot1["message"]
-    assert "7 of 8 phase steps complete" in bot1["message"]
-    assert "Pre-flight & Code Complete Checklist (7/8)" in bot1["message"]
-    assert "/release-agent" in bot1["message"]
+    assert "Confirm Play Console vitals &amp; policy status reviewed" in teams_html
+    assert "preflight.vitals" not in teams_html
+    assert "7 of 8 phase steps complete" in teams_html
+    assert "Pre-flight &amp; Code Complete Checklist (7/8)" in teams_html
+    assert "/release-agent" in teams_html
 
-    # 2a. Wed 11:00 AM before Scout bot DM is acknowledged -> email NOT resent, unsent `scout_bot_cta` re-surfaced!
-    d2_unacked = D.run_drain(
-        str(tmp_path), rid, CONFIG,
-        now=datetime(2026, 9, 9, 11, 0, tzinfo=LA),
-        deliver=True,
-        mcp_caller=fake_mcp,
-    )
-    assert len(sent_emails) == 1
-    assert d2_unacked["notification"]["reason"] == "retry_unsent_scout_bot_cta"
-    assert d2_unacked["scout_bot_cta"]["notification_id"] == bot1["notification_id"]
-
-    # Acknowledge Scout bot DM as sent, then re-check at 11:05 AM -> suppressed (`paced_normal_cooldown`)!
-    from orchestrator import delivery as deliv
-    st_ack, orch_ack = C.load_orch(str(tmp_path), rid, CONFIG, datetime(2026, 9, 9, 11, 1, tzinfo=LA))
-    claim = deliv.claim(orch_ack, bot1["notification_id"], bot1["hash"], "release-drainer")
-    deliv.result(orch_ack, bot1["notification_id"], claim["execution_id"], "sent", "Scout bot DM sent")
-    C.save_state(st_ack, str(tmp_path), rid)
-
+    # 2. Wed 11:05 AM -> suppressed (`paced_normal_cooldown`)!
     d2 = D.run_drain(
         str(tmp_path), rid, CONFIG,
         now=datetime(2026, 9, 9, 11, 5, tzinfo=LA),
@@ -386,7 +371,7 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     assert d2["notification"]["sent"] is False
     assert d2["notification"]["reason"] == "paced_normal_cooldown"
     assert d2["scout_bot_cta"] is None
-    assert len(sent_emails) == 1
+    assert len(sent_calls) == 2
 
     # 3. Thu 07:00 AM (+10h business time: Wed 09:00->19:00 = 10h) -> `attention` (`8-24h`), sends morning CTA!
     d3 = D.run_drain(
@@ -398,7 +383,7 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     assert d3["risk"]["level"] == "attention"
     assert d3["notification"]["sent"] is True
     assert d3["notification"]["reason"] == "attention_twice_daily"
-    assert len(sent_emails) == 2
+    assert len(sent_calls) == 4
 
     # 4. Thu 03:00 PM (+18h business time, 8h since 7 AM) -> `attention` sends 2nd daily slot at 3 PM!
     d4 = D.run_drain(
@@ -409,7 +394,7 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     )
     assert d4["risk"]["level"] == "attention"
     assert d4["notification"]["sent"] is True
-    assert len(sent_emails) == 3
+    assert len(sent_calls) == 6
 
     # 5. Fri 11:00 AM (>24h business time: 10h Wed + 12h Thu + 4h Fri = 26h) -> `stalled` (`escalated_stalled_4h`)!
     d5 = D.run_drain(
@@ -421,7 +406,8 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     assert d5["risk"]["level"] == "stalled"
     assert d5["notification"]["sent"] is True
     assert d5["notification"]["reason"] == "escalated_stalled_4h"
-    assert "Stalled" in sent_emails[-1]["args"]["subject"]
+    mail_calls = [c for c in sent_calls if c["server"] == "mail"]
+    assert "Stalled" in mail_calls[-1]["args"]["subject"]
 
     # 6. Owner checks in via `ack-hold` at Fri 11:30 AM -> resets unattended_business_hours back to `normal`!
     loaded = C.load_state(str(tmp_path), rid)
@@ -541,13 +527,12 @@ def test_scheduled_drain_on_unsigned_entry_gate_runs_python_verifiers_and_finali
     assert first["status"] == "awaiting_host_work"
     assert first["finalized"] is False
     host_ids = {item["id"] for item in first["pending_host_work"]}
-    assert host_ids == {"ccd_confirmed", "teams_notify"}
+    assert host_ids == {"ccd_confirmed"}
     assert all(item["probe"] and item["command"] for item in first["pending_host_work"])
 
-    # Simulate Scout recording the remaining 2 host checks + an Agency Kusto failure on adx_access
+    # Simulate Scout recording the remaining host check + an Agency Kusto failure on adx_access
     for iid, st_val, detail in (
         ("ccd_confirmed", "pass", "CCD reconciled"),
-        ("teams_notify", "pass", "Scout bot reachable"),
         ("adx_access", "fail", "Kusto connector unavailable"),
     ):
         assert cli.main([

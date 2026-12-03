@@ -15,6 +15,46 @@ from steps.bug_bash import activate_chat, send_invite, notify_native_auth
 from tools import bugbash_meeting
 
 
+def _auto_fetch_chat_observations(invite: dict) -> tuple[dict, dict, dict]:
+    """Fetch profile, invitation event, and meeting chat directly in Python via Copilot Agency MCP."""
+    from urllib.parse import quote
+    from orchestrator import agency_mcp as A
+
+    owner = invite["owner"]
+    observed_at = delivery.now_iso()
+    profile_data = A.fetch_workiq_entity("/me?$select=id,displayName,mail,userPrincipalName", owner)
+    profile_obs = {
+        "version": 1,
+        "tool": bugbash_meeting.PROFILE_TOOL,
+        "arguments": {},
+        "account": owner,
+        "observed_at": observed_at,
+        "result": profile_data,
+    }
+    evt_select = ",".join(bugbash_meeting.EVENT_FIELDS)
+    evt_path = f"/me/events/{quote(invite['event_id'], safe='')}?$select={evt_select}"
+    event_data = A.fetch_workiq_entity(evt_path, owner)
+    event_obs = {
+        "version": 1,
+        "tool": bugbash_meeting.EVENT_TOOL,
+        "arguments": bugbash_meeting.event_arguments(invite),
+        "account": owner,
+        "observed_at": delivery.now_iso(),
+        "result": event_data,
+    }
+    thread = bugbash_meeting._verify_event(invite, event_data)
+    chat_data = A.call_mcp_tool("teams", "GetChat", {"chatId": thread}, timeout=45.0)
+    chat_obs = {
+        "version": 1,
+        "tool": bugbash_meeting.CHAT_TOOL,
+        "arguments": {"chatId": thread},
+        "account": owner,
+        "observed_at": delivery.now_iso(),
+        "result": chat_data,
+    }
+    return profile_obs, event_obs, chat_obs
+
+
 def cmd_record_bugbash_chat(args):
     st, orch = C.load_orch(args.runs_root, args.release, args.config)
     chat_id = (args.chat_id or "").strip()
@@ -71,10 +111,15 @@ def cmd_record_bugbash_chat(args):
         else:
             if args.confirm_activated or args.review_hash or args.approved_by or args.reason:
                 raise ValueError("Manual confirmation requires --chat-link and its exact reviewed hash")
+            prof_obs = getattr(args, "profile_observation", None)
+            evt_obs = getattr(args, "event_observation", None)
+            ch_obs = getattr(args, "chat_observation", None)
+            if getattr(args, "auto", False) and prof_obs is None and evt_obs is None and ch_obs is None:
+                prof_obs, evt_obs, ch_obs = _auto_fetch_chat_observations(invite)
             meeting = bugbash_meeting.resolve(
-                invite, profile_observation=getattr(args, "profile_observation", None),
-                event_observation=getattr(args, "event_observation", None),
-                chat_observation=getattr(args, "chat_observation", None))
+                invite, profile_observation=prof_obs,
+                event_observation=evt_obs,
+                chat_observation=ch_obs)
         if not activate_chat.meeting_matches(invite, meeting, meeting.get("chat_id")):
             raise ValueError("Resolved meeting has missing or mismatched event/chat evidence")
         if chat_id and chat_id != meeting["chat_id"]:
@@ -192,6 +237,8 @@ def register(sub):
     p = sub.add_parser("record-bugbash-chat",
                        help="Store the resolved Bug Bash meeting chat id (Phase-3 activate_chat)")
     p.add_argument("--release", required=True)
+    p.add_argument("--auto", action="store_true",
+                   help="Fetch profile, invitation event, and Teams meeting chat directly in Python via Agency MCP")
     p.add_argument("--chat-id", default=None, dest="chat_id",
                    help="Optional assertion; must equal the thread resolved from the sent invitation")
     p.add_argument("--chat-link", help="Preview owner-attested recovery using the exact meeting's Teams link")

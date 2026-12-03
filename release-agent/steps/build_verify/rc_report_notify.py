@@ -13,8 +13,8 @@ from steps.build_verify import rc_report as R, _rc_report_rendering as H
 
 ID = "rc_report_notify"
 KIND = "scout"
-NAME = 'Post RC verification report summary to Scout bot'
-REQUIRED_TOOLS = ('scout_teams_relay',)
+NAME = 'Post RC verification report summary to Teams'
+REQUIRED_TOOLS = ('microsoft_teams', 'workiq')
 REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
@@ -125,7 +125,7 @@ def build(context: StepContext):
             },
         },
         record_as=ID,
-        summary=f"Post the RC verification summary to Scout bot and email the full HTML report ({to})",
+        summary=f"Post the RC verification summary to Teams and email the full HTML report ({to})",
         note=completion["note"],
         outbound=True,
         notification={
@@ -135,21 +135,22 @@ def build(context: StepContext):
         },
     )
 
-KNOWLEDGE = {'summary': 'Send the RC verification summary and pipeline links to the release owner through '
-            'the Scout bot.',
- 'what': 'This step sends a concise Scout-bot message to the release owner with the '
+KNOWLEDGE = {'summary': 'Send the RC verification summary to Teams and email the full HTML RC report '
+            'to the release owner.',
+ 'what': 'This step sends a concise Teams summary DM to the release owner with the '
          'consolidated RC verification summary (MRWP ECS, MRWP Local, and Authenticator ECS) '
-         'plus direct pipeline run links, directly after auth_ecs completes.\n',
- 'who': 'Scout sends it to the release owner recorded in state.owner_email using the Scout bot '
-        'transport. It is a personal owner notification, not a broad team post.\n',
- 'where': ["The release owner's Scout bot chat."],
- 'how': 'Run step-action --phase build_verify --step rc_report_notify, send the returned '
-        'm_send_teams_message payload, then record completion with record-step --status '
-        'pass.\n',
- 'faqs': [{'q': 'Why is the Scout-bot message short?',
-           'a': 'The bot message gives the high-level gate status and direct pipeline run '
-                'links so the chat stays readable.'},
-          {'q': 'Who receives it?', 'a': 'The release owner on record, via the Scout bot.'},
+         'plus direct pipeline run links, and emails the full HTML RC report directly after '
+         'telemetry_verify completes.\n',
+ 'who': 'Python delivers both the Teams DM and HTML email directly via Copilot Agency MCP '
+        'to state.owner_email. It is a personal owner notification, not a broad team post.\n',
+ 'where': ["The release owner's Teams self-chat / DM and mailbox."],
+ 'how': 'Run deliver-step --release <id> --phase build_verify --step rc_report_notify --json '
+        '(or next --release <id> --deliver --json) so Python delivers both notifications '
+        'silently via Copilot Agency MCP and records completion.\n',
+ 'faqs': [{'q': 'Why is the Teams message short?',
+           'a': 'The Teams message gives the high-level gate status, failure clusters, and direct '
+                'pipeline run links while the companion email carries the full HTML table.'},
+          {'q': 'Who receives it?', 'a': 'The release owner on record, via Teams + Outlook email.'},
           {'q': 'Does posting the summary approve the RC quality gate?',
            'a': 'No. It only confirms delivery of the RC summary. The next step, '
                 'build_verify.rc_report_gate, remains a separate owner decision.'}]}

@@ -16,20 +16,19 @@ No blanket write authority follows from readiness. Every owning write step needs
   - `adx_access` (`required_tools: [kusto]`, Python verifier via `verify`) — ADX release telemetry cluster verified directly in Python via Copilot Agency (`agency.exe mcp kusto`).
   - `oncall_now` (`required_tools: [icm]`, Python verifier via `verify`) — Release owner verified not currently **primary** Android on-call (`teamIds: [78848]`) directly in Python via Copilot Agency (`agency.exe mcp icm`).
   - `play_console_api` (`required_tools: [az]`, Python verifier via `verify`) — Azure Key Vault remote RS256 signing (`mobilebuildvault`) + live read-only Google Play Console APIs (`androidpublisher/v3` + `playdeveloperreporting/v1beta1`) verified for `com.azure.authenticator`.
+  - `teams_notify` (`required_tools: [microsoft_teams]`, Python verifier via `verify`) — Microsoft Teams MCP reachability verified directly in Python via Copilot Agency (`agency.exe mcp teams` `GetUserPresence`; `opt_out: true` allows `degraded` email-only fallback).
   - `ccd_confirmed` (`required_tools: [az]`, `check-ccd`) — Code Complete Date is valid and reconciled with pipeline `3155`.
-  - `teams_notify` (`required_tools: [scout_teams_relay]`, `m_relay_status`) — Scout Teams relay & bot reachability checked (`opt_out: true` allows `degraded` email-only fallback).
 - **Mandatory `[attest]` items (release owner explicitly confirms):**
   - `play_console_access` (browser UI sign-in for Policy status, What's New, and manual halts), `oncall_window` (`CCD-7` → `CCD+14`), `saw_ame`, `yubikey`.
 
 ## Step-by-step entry gate execution (run immediately after `init`)
 
-1. **Run Python `[auto]` verifiers (`build_access`, `mcp_servers`, `m365_access`, `adx_access`, `oncall_now`, and `play_console_api`):**
-   - On initial start, run `python -m orchestrator.cli verify --release <id> --pending-only` (all M365, Kusto, and IcM checks execute directly in Python via Copilot Agency `agency.exe mcp workiq|kusto|icm` with zero Scout MCP tool popups). **When retrying after an owner repair, run `python -m orchestrator.cli verify --release <id>` WITHOUT `--pending-only`** so previously failed items (`status == "fail"`) are actually re-evaluated! Mid-release continuation supports `override-oncall` if the owner rotates onto primary on-call after the release has started.
+1. **Run Python `[auto]` verifiers (`build_access`, `mcp_servers`, `m365_access`, `teams_notify`, `adx_access`, `oncall_now`, and `play_console_api`):**
+   - On initial start, run `python -m orchestrator.cli verify --release <id> --pending-only` (all M365, Teams, Kusto, IcM, and Play Console checks execute directly in Python via Copilot Agency `agency.exe mcp` + Azure Key Vault with zero Scout MCP tool popups). **When retrying after an owner repair, run `python -m orchestrator.cli verify --release <id>` WITHOUT `--pending-only`** so previously failed items (`status == "fail"`) are actually re-evaluated! Mid-release continuation supports `override-oncall` if the owner rotates onto primary on-call after the release has started.
 2. **Exhaust ALL remaining `pending_auto_checks` from `checklist --release <id> --attest-prompt --json` (do NOT halt on failure):**
    - **`ccd_confirmed` (`az`):** Run `python -m orchestrator.cli check-ccd --release <id> --json`:
      - `match` → `record-check --release <id> --item ccd_confirmed --status pass --detail "CCD <ccd> reconciled with pipeline"` (note if `compressed: true`).
      - `past` / `conflict` / `unreadable` → record `--status fail` (or `needs_input` when awaiting an owner choice between pipeline override vs custom date) with the exact reason, **and continue running the remaining `[auto]` checks first**!
-   - **`teams_notify` (`m_relay_status`):** Check `m_relay_status`. If connected/reachable → `pass`; if disconnected or unavailable → record `degraded` (`"Teams relay unavailable — proceeding with email-only fallback"`) or `fail` with the exact reason, and **continue**.
 3. **Present comprehensive results & prompt once ALL runnable checks are exhausted:**
    - Run `python -m orchestrator.cli checklist --release <id> --attest-prompt --handoff --json`.
    - `ready:false` while `continue_automatically:true` (exit code `2`) means runnable `[auto]` checks still remain — finish them first without retrying `failed_auto_checks`.

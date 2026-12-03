@@ -205,10 +205,27 @@ def verify_play_console_api(item: dict, state=None) -> VerifyResult:
     )
 
 
+def verify_teams_notify(item: dict, state=None) -> VerifyResult:
+    """Verify Microsoft Teams MCP reachability directly in Python via Copilot Agency (`agency mcp teams`)."""
+    from orchestrator import agency_mcp as A
+
+    try:
+        resp = A.get_shared_session("teams").call("GetUserPresence", {}, timeout=30.0)
+    except Exception as exc:  # noqa: BLE001
+        return VerifyResult("fail", f"Tool/connector failure (agency teams): {exc}", [])
+    avail = (resp.get("availability") if isinstance(resp, dict) else None) or "ok"
+    return VerifyResult(
+        "pass",
+        f"verified via Copilot Agency teams MCP (presence: {avail})",
+        details=[{"name": "Agency Teams MCP (GetUserPresence)", "ok": True, "detail": f"presence={avail}"}],
+    )
+
+
 REGISTRY = {
     "build_defs": verify_build_defs,
     "mcp_servers": verify_mcp_servers,
     "m365_capabilities": verify_m365_capabilities,
+    "teams_notify": verify_teams_notify,
     "kusto_access": verify_kusto_access,
     "oncall": verify_oncall,
     "play_console_api": verify_play_console_api,

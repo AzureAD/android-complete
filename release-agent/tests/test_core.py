@@ -24,7 +24,7 @@ def test_auto_two_types_only():
     assert src["adx_access"] is None
     assert src["m365_access"] is None
     assert src["build_access"] is None
-    assert src["teams_notify"] == "scout"
+    assert src["teams_notify"] is None
     assert src["ccd_confirmed"] == "scout"
     # adx_access exposes the cluster coords for the skill to query
     adx = next(i for i in chk["items"] if i["id"] == "adx_access")

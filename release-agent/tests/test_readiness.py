@@ -305,8 +305,8 @@ def test_readiness_prompt_always_includes_full_current_table_without_mutation(
 
 
 def test_start_continues_scout_checks_after_only_python_verification():
-    """Python `verify()` evaluates all 5 Python/Agency checks (`build_access`, `mcp_servers`,
-    `m365_access`, `adx_access`, `oncall_now`), leaving only `ccd_confirmed` and `teams_notify`."""
+    """Python `verify()` evaluates all 7 Python/Agency checks (`build_access`, `mcp_servers`,
+    `m365_access`, `teams_notify`, `adx_access`, `oncall_now`, `play_console_api`), leaving only `ccd_confirmed`."""
     from orchestrator import render
     st, orch = _orch(signed=False)
     orch.gate.verify()
@@ -315,7 +315,7 @@ def test_start_continues_scout_checks_after_only_python_verification():
     assert payload["continue_automatically"] and not payload["ready"]
     assert "answers" not in payload
     assert {item["id"] for item in payload["pending_auto_checks"]} == {
-        "ccd_confirmed", "teams_notify"}
+        "ccd_confirmed"}
     assert all(item["source"] == "scout" and item["verifier"]
                for item in payload["pending_auto_checks"])
     assert payload["failed_auto_checks"] == []
@@ -334,7 +334,7 @@ def test_auto_failure_does_not_hide_independent_pending_checks():
     orch.gate.record_check("oncall_now", "fail", "Read permission denied")
     payload = render.attest_prompt_payload(orch.gate.checklist(), st.release_id)
     assert payload["failed_auto_checks"] == ["oncall_now"]
-    assert len(payload["pending_auto_checks"]) == 2
+    assert len(payload["pending_auto_checks"]) == 1
     assert "oncall_now" not in {item["id"] for item in payload["pending_auto_checks"]}
     assert payload["next_action"] == "run_auto_checks" and payload["continue_automatically"]
     assert "answers" not in payload
@@ -441,16 +441,17 @@ def test_passing_auto_plus_attest_clears_gate():
 # ---- scout-assisted auto verifier (ICM on-call) ----
 
 def test_verify_skips_scout_assisted_item():
-    """The Python verify() runs Python/Agency verifiers (`build_access`, `adx_access`, `oncall_now`)
-    while leaving `source: scout` items (`teams_notify`, `ccd_confirmed`) pending until recorded."""
+    """The Python verify() runs Python/Agency verifiers (`build_access`, `teams_notify`, `adx_access`, `oncall_now`)
+    while leaving `source: scout` items (`ccd_confirmed`) pending until recorded."""
     _stub_build_defs("pass")
     st = ReleaseState(release_id="t")
     orch = Orchestrator(CONFIG, st)
     orch.gate.verify()
     assert st.readiness_items["build_access"]["status"] == "pass"
+    assert st.readiness_items["teams_notify"]["status"] == "pass"
     assert st.readiness_items["adx_access"]["status"] == "pass"
     assert st.readiness_items["oncall_now"]["status"] == "pass"
-    assert st.readiness_items.get("teams_notify", {}).get("status", "pending") == "pending"
+    assert st.readiness_items.get("ccd_confirmed", {}).get("status", "pending") == "pending"
 
 
 def test_verify_mcp_servers_is_host_agnostic_without_scout_directory(tmp_path, monkeypatch):
@@ -651,11 +652,11 @@ def test_cli_done_and_skip_fail_without_mutating_gate(tmp_path, capsys):
 
 
 def test_release_drainer_prompt_drives_unified_drain():
-    """`release-drainer` uses the unified `drain` command + `scout_bot_cta` claim/result flow."""
+    """`release-drainer` uses the unified `drain` command with direct Python Agency MCP delivery."""
     from orchestrator import automations as A
     by = {a["slug"]: a for a in A.plan(CONFIG, "2026-09", "2026-09-09")["automations"]}
     assert "drain --release 2026-09 --trigger scheduled --deliver --json" in by["release-drainer"]["prompt"]
-    assert "scout_bot_cta" in by["release-drainer"]["prompt"]
+    assert "scout_bot_cta" not in by["release-drainer"]["prompt"]
 
 
 def test_status_headline_prefers_gate_over_scout_pending():

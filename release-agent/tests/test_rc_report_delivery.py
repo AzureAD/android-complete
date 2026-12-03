@@ -43,6 +43,41 @@ def test_rc_report_notify_builds_directly_without_sharepoint_publish(ready):
     assert "record-step" in out["complete_command"]
 
 
+def test_deliver_one_step_completes_rc_report_notify_directly_via_agency_mcp(ready, tmp_path):
+    """`deliver_one_step` delivers BOTH the Teams summary DM (`m_send_teams_message` -> `SendMessageToSelf`)
+    and the companion HTML RC report email (`workiq_send_email` -> `SendEmailWithAttachments`) directly
+    in Python without returning `awaiting_scout_bot` or stalling."""
+    from orchestrator.commands.deliver_cmd import deliver_one_step
+
+    st, _ = ready
+    C.save_state(st, str(tmp_path), st.release_id)
+    calls: list[dict] = []
+
+    def fake_mcp(server: str, tool_name: str, arguments: dict) -> dict:
+        calls.append({"server": server, "tool": tool_name, "args": arguments})
+        return {"id": f"msg-{len(calls)}", "status": "ok"}
+
+    res = deliver_one_step(
+        str(tmp_path),
+        st.release_id,
+        CONFIG,
+        "build_verify",
+        "rc_report_notify",
+        mcp_caller=fake_mcp,
+    )
+    assert res["status"] == "done"
+    assert [c["server"] for c in calls] == ["teams", "mail"]
+    assert calls[0]["tool"] == "SendMessageToSelf"
+    assert "<b>Release 2026-08 - RC verification summary</b>" in calls[0]["args"]["content"]
+    assert "<a href=" in calls[0]["args"]["content"]
+    assert calls[1]["tool"] == "SendEmailWithAttachments"
+
+    saved = C.load_state(str(tmp_path), st.release_id)
+    assert saved.is_done("build_verify", "rc_report_notify")
+    assert saved.get_step("build_verify", "rc_report_notify").data.get("report_lineage")
+    assert saved.get_step("build_verify", "rc_report_notify").data.get("gate_preconditions")
+
+
 def test_two_step_contract_completes_rc_notify_and_unlocks_human_gate(ready, tmp_path, capsys):
     st, orch = ready
     C.save_state(st, str(tmp_path), st.release_id)

@@ -181,18 +181,15 @@ def build(context: StepContext[BuildParameters]):
                 else f"The inline hint has no entry for {month_year} — read it from the doc.")
     instructions = (
         f"Notify the Native Auth Release Engineer that the {month_year} bug bash is ready.\n"
-        f"1. RESOLVE the Native Auth RE for '{month_year}' from the schedule doc "
-        f"({SCHEDULE_DOC}) — the 'Native Auth Release Engineer' column (aliases are in "
-        f"parens, e.g. 'Silviu (silviu.petrescu)'). {hint_txt}\n"
-        f"2. PREPARE a 1:1 Teams notification for that engineer: resolve their "
-        f"UPN with `workiq_search_people`; never infer an email from an alias. Then prepare "
-        f"`notification prepare --release {context.release.release_id} --source step --phase bug_bash "
-        f"--step notify_native_auth --param engineer=<verified-UPN> "
-        f"--param engineer_source=<schedule-and-directory-evidence>`. Review, claim and acknowledge.\n"
-        f"3. HUMAN FALLBACK if you can't resolve them: `m_ask_user` for the Native Auth RE's "
-        f"identity, then verify and prepare as above. Do not send to an unverified alias.\n"
-        f"4. Only notification result acknowledges delivery and records the verified engineer. "
-        f"If unresolved, leave the step pending and surface the blocker.")
+        f"1. AUTO-DELIVER IN PYTHON: Run `deliver-step --release {context.release.release_id} "
+        f"--phase bug_bash --step notify_native_auth --json` (or `next --release {context.release.release_id} "
+        f"--deliver --json`). Python reads `{SCHEDULE_DOC}` ({hint_txt}), verifies the UPN in Entra via "
+        f"Copilot Agency WorkIQ, and sends the 1:1 Teams notification directly via Copilot Agency Teams MCP.\n"
+        f"2. EXPLICIT OVERRIDE / HUMAN FALLBACK: If auto-resolution returns `needs_gather`, ask the owner "
+        f"for the Native Auth RE's email via `m_ask_user` and run "
+        f"`deliver-step --release {context.release.release_id} --phase bug_bash --step notify_native_auth "
+        f"--param engineer=<verified-UPN> --param \"engineer_source=<schedule-or-owner-evidence>\" --json`. "
+        f"Do not guess an unverified alias.")
 
     return NeedsSkill(
         tool="record-nativeauth-notify",

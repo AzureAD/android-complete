@@ -133,31 +133,26 @@ readiness.m365_access:
       after authentication failure or denial, replace membership with people search, or use Azure CLI
       Graph tokens.
 readiness.teams_notify:
-  summary: The daily digest can also reach you over the Scout Teams bot.
-  what: 'Confirms the Teams relay is connected and the Scout bot is reachable, so the hourly `tick` digest
-    can be delivered to you in Teams IN ADDITION to email. Email is the guaranteed channel; Teams is a
-    bonus.
+  summary: Release notifications and digests can reach you over Microsoft Teams via Copilot Agency.
+  what: 'Confirms Microsoft Teams MCP (`agency.exe mcp teams`) is authenticated and reachable in Python
+    via a zero-side-effect `GetUserPresence` probe, so RC summaries, digests, and calls-to-action can be
+    delivered to you in Teams in addition to email.
 
     '
-  who: 'The skill checks it (m_relay_status / m_relay_connect + a silent m_send_teams_message handshake
-    — the engine can''t reach the relay). OPT-OUT. This is an interactive setup diagnostic before signing,
-    never a recurring-worker notification or fallback. Its one-time handshake contains no release payload.
+  who: 'Python verifies it automatically during `verify` via Copilot Agency (`agency mcp teams`). OPT-OUT.
 
     '
   where:
-  - 'Channels are configured in config/notifications.yaml (channels.teams, teams.target: scout).'
-  - 'The Scout bot: open the Microsoft Scout chat in Teams.'
-  how: 'If Teams is enabled in notifications.yaml, the skill connects the relay and sends a handshake.
-    If the relay won''t connect or the bot has no conversation yet (you''ve never messaged it), it records
-    `degraded` (email-only) — which STILL clears the gate. To enable Teams later: open the Microsoft Scout
-    chat in Teams and send it any message once, then re-run.
+  - 'Channels are configured in config/notifications.yaml (channels.teams).'
+  how: 'Python invokes `GetUserPresence` on `agency.exe mcp teams`. If Teams MCP is unreachable, you can
+    fix Agency authentication or record `degraded` (email-only fallback), which still clears the gate.
 
     '
   faqs:
   - q: Does this block the release?
-    a: No — opt-out. If Teams is unreachable it records `degraded` and you get the digest by email only.
+    a: 'No — opt-out (`opt_out: true`). If Teams is unreachable, recording `degraded` allows email-only fallback.'
   - q: How do I turn Teams delivery off?
-    a: 'Set channels.teams: false in config/notifications.yaml — then this item passes as ''not requested''.'
+    a: 'Set channels.teams: false in config/notifications.yaml.'
 readiness.adx_access:
   summary: You can query the ADX release-telemetry cluster.
   what: 'Confirms you can query the ADX release dashboard''s backing Kusto cluster (used for monitoring

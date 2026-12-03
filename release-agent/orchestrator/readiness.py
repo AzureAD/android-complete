@@ -136,11 +136,6 @@ def _auto_check_action(item: dict, release_id: str) -> dict:
     elif verifier == "m365_capabilities":
         action["probe"] = {"command": f"m365-capabilities --release {release_id}"}
         action["record_command"] += " --evidence-file <fresh-validated-observations.json>"
-    elif verifier == "teams_notify":
-        action["probe"] = {"tool": "m_relay_status", "arguments": {}}
-        action["instructions"] += (
-            " Follow reference/readiness-gate.md for the configured channel, interactive "
-            "connection/handshake and opt-out. Missing required consent is needs_input, not a pass.")
     elif verifier == "kusto_access":
         action["probe"] = {
             "tool": "kusto_-_adx-kusto_query",
@@ -358,7 +353,7 @@ class ReadinessGate:
             return {"error": f"no such readiness item '{item_id}'"}
         if not (
             it.get("verify") == "auto"
-            and (it.get("source") == "scout" or item_id in ("m365_access", "adx_access", "oncall_now"))
+            and (it.get("source") == "scout" or item_id in ("m365_access", "teams_notify", "adx_access", "oncall_now"))
         ):
             return {"error": f"'{item_id}' is not a scout-assisted auto item (cannot record a result for it)"}
         valid = ("pass", "fail", "needs_input") + (("degraded",) if it.get("opt_out") else ())
