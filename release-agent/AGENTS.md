@@ -53,7 +53,7 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 
 ### Unified Release Drainer & Failure Triage (`orchestrator/drain.py` & `orchestrator/diagnosis.py`)
 - **`drain` / `drain-log` / `ack-hold`:** Runs every 2 hours (`07:00-19:00/2h` via `release-drainer` in `config/automations.yaml`) or on demand, executing ready steps, reconciling in-flight pipelines, logging structured records to `drain-runs.jsonl`, and sending paced Scout-bot + email CTAs when human attention is needed.
-- **`diagnose` / `record-diagnosis`:** Extracts deterministic ADO timeline/log failure evidence before surfacing alerts and persists structured root-cause triage (`headline`, `root_cause`, `confidence`, `recommended_actions`).
+- **`diagnose` / `record-diagnosis` / `retrigger-rc`:** Extracts deterministic ADO timeline/log + child-build failure evidence, classifies `transient_infra` vs `deterministic_blocker`, synthesizes cross-leg **RC-parity-safe** recovery guidance (resolve deterministic sibling blockers first; never queue standalone single-leg MRWP runs that cause RC-number disparity), and supports 1-command checked `retrigger-rc --release <id> [--confirm]` (`PATCH .../stages/TriggerRC` with `forceRetryAllJobs=true` so both `RC<N+1>-ECS` and `RC<N+1>-Local` advance in lockstep).
 
 ### Unified Partner Status Emails (`config/notifications.yaml` + `orchestrator/status_email.py`)
 - One unified template/channel config drives all 5 partner SDK email touchpoints: Phase 0 `preflight.notice`, Phase 1 `ccd.final_reminder`, 24h status heartbeats across `build_verify` / `bug_bash` / `finalize`, and `finalize.final_status_email`.

@@ -205,6 +205,182 @@ def cmd_skip_release(args):
     return 0
 
 
+def cmd_retrigger_rc(args):
+    """Re-run Stage `Trigger RC Testing` (`TriggerRC`) on the Release Orchestrator to cut `RC<N+1>`
+    across BOTH `ECS` and `Local` (plus Authenticator) with strict RC-number parity.
+
+    Without `--confirm`, inspects the live Release Orchestrator timeline + Phase 2 blocker state and
+    prints a read-only preview. With `--confirm`, refuses if `Remove RC Tags` already completed or if
+    unresolved deterministic blockers remain on Phase 2 legs (unless `--acknowledge-sibling-blockers`),
+    calls ADO `PATCH .../stages/TriggerRC` (`forceRetryAllJobs=true`), and starts a fresh audited
+    `orchestrator_health` attempt so downstream MRWP/Authenticator steps automatically track `RC<N+1>`.
+    """
+    from orchestrator import diagnosis as DIAG
+    from tools import pipelines as P
+
+    as_json = bool(getattr(args, "json", False))
+
+    def _out(payload: dict, text: str, code: int) -> int:
+        print(_json.dumps(payload) if as_json else text)
+        return code
+
+    rid = C.resolve_release_id(args.runs_root, getattr(args, "release", None))
+    if not rid:
+        return _out({"error": "No active release found."}, "No active release found.", 1)
+    st, orch = C.load_orch(args.runs_root, rid, args.config)
+
+    pr = st.pipeline_runs or {}
+    pinned_orch_id = (
+        getattr(args, "orchestrator_run_id", None)
+        or (pr.get("orchestrator") or {}).get("run_id")
+        or (pr.get("checker") or {}).get("orchestrator_run_id")
+    )
+    ok, info, detail = P.read_orchestrator_rc_stage(
+        P.ENGINEERING_ORG,
+        P.ENGINEERING_PROJECT,
+        st.release_id,
+        ccd=st.ccd,
+        pinned_run_id=pinned_orch_id,
+    )
+    if not ok or not info:
+        err = detail or f"No Release Orchestrator run found for {rid}."
+        return _out({"error": err, "release": rid}, f"⛔ Cannot inspect Release Orchestrator for {rid}: {err}", 1)
+
+    if info.get("park_completed"):
+        err = (
+            f"Stage '{P.ORCH_PARK_STAGE}' has already completed on Release Orchestrator #{info['build_id']}; "
+            "cannot re-trigger RC testing after RC tags have been removed."
+        )
+        return _out({"error": err, "release": rid, "orchestrator": info}, f"⛔ {err}", 1)
+
+    if info.get("stage_state") in ("inProgress", "notStarted"):
+        err = (
+            f"Stage '{info['stage_name']}' (attempt {info.get('attempt')}) is already running on "
+            f"Release Orchestrator #{info['build_id']} ({info['build_url']})."
+        )
+        return _out({"error": err, "release": rid, "orchestrator": info}, f"⏳ {err}", 1)
+
+    rc_plan = DIAG.synthesize_rc_recovery_plan(st)
+    det_legs = list((rc_plan or {}).get("deterministic_legs") or [])
+    cur_rc = info["current_rc"]
+    next_rc = info["next_rc"]
+    parity_note = (
+        f"Retrying '{info['stage_name']}' ({info['stage_id']}) on Release Orchestrator #{info['build_id']} "
+        f"increments $(System.JobAttempt) to RC{next_rc}, updates Common/MSAL/Broker/Authenticator branches "
+        f"to RC{next_rc}, and queues BOTH RC{next_rc}-ECS and RC{next_rc}-Local together so RC numbers never diverge."
+    )
+    blocker_warning = (
+        f"Unresolved deterministic blocker(s) detected on {', '.join(det_legs)}. "
+        f"Resolve those blocker(s) BEFORE triggering RC{next_rc} so RC{next_rc} does not fail on the same issue "
+        "and burn an RC number."
+        if det_legs else None
+    )
+
+    if not getattr(args, "confirm", False):
+        ack_flag = " --acknowledge-sibling-blockers" if det_legs else ""
+        reason_hint = (getattr(args, "reason", "") or "").strip() or f"Trigger RC{next_rc} across ECS and Local"
+        confirm_cmd = (
+            f"python -m orchestrator.cli retrigger-rc --release {rid} "
+            f"--reason \"{reason_hint}\"{ack_flag} --confirm"
+        )
+        payload = {
+            "preview": True,
+            "permission_to_execute": False,
+            "release": rid,
+            "orchestrator_build_id": info["build_id"],
+            "orchestrator_url": info["build_url"],
+            "stage_id": info["stage_id"],
+            "stage_name": info["stage_name"],
+            "current_rc": cur_rc,
+            "next_rc": next_rc,
+            "parity_note": parity_note,
+            "unresolved_deterministic_blockers": det_legs,
+            "warning": blocker_warning,
+            "confirm_command": confirm_cmd,
+        }
+        warn_txt = f"\n  ⚠ {blocker_warning}" if blocker_warning else ""
+        txt = (
+            f"[preview] Would retry stage '{info['stage_name']}' ({info['stage_id']}) on Release Orchestrator "
+            f"#{info['build_id']} ({info['build_url']}) to advance RC{cur_rc} -> RC{next_rc} (ECS + Local parity).\n"
+            f"  • {parity_note}{warn_txt}\n"
+            f"  Re-run to execute: {confirm_cmd}"
+        )
+        return _out(payload, txt, 0)
+
+    reason = (getattr(args, "reason", "") or "").strip()
+    if not reason:
+        return _out(
+            {"error": "A --reason is required when executing --confirm (audited)."},
+            "A --reason is required when executing --confirm (audited).",
+            1,
+        )
+    if det_legs and not getattr(args, "acknowledge_sibling_blockers", False):
+        err = (
+            f"Refusing to trigger RC{next_rc} while deterministic blocker(s) remain on {', '.join(det_legs)}. "
+            "Resolve those blocker(s) first, then pass --acknowledge-sibling-blockers with --confirm once fixed."
+        )
+        return _out(
+            {"error": err, "unresolved_deterministic_blockers": det_legs, "next_rc": next_rc},
+            f"⛔ {err}",
+            1,
+        )
+
+    ok_w, detail_w = P.retry_orchestrator_rc_stage(
+        P.ENGINEERING_ORG,
+        P.ENGINEERING_PROJECT,
+        info["build_id"],
+        info["stage_id"],
+    )
+    if not ok_w:
+        return _out(
+            {"error": f"Failed to retry '{info['stage_name']}' on #{info['build_id']}: {detail_w}"},
+            f"⛔ Failed to retry '{info['stage_name']}' on #{info['build_id']}: {detail_w}",
+            1,
+        )
+
+    actor = st.owner_email or "owner"
+    orch.rerun_task(
+        "build_verify",
+        "orchestrator_health",
+        reason=f"RC{cur_rc}->RC{next_rc} re-triggered ({reason})",
+        confirmed_by=actor,
+        parameters={"run_id": str(info["build_id"])},
+    )
+    step_act = orch.run_task("build_verify", "orchestrator_health")
+    C.save_state(orch.state, args.runs_root, rid)
+    C.elog(args.runs_root, rid).log(
+        "rc_retriggered",
+        from_rc=cur_rc,
+        to_rc=next_rc,
+        orchestrator_build_id=info["build_id"],
+        stage_id=info["stage_id"],
+        driver=reason,
+    )
+    payload = {
+        "triggered": True,
+        "release": rid,
+        "orchestrator_build_id": info["build_id"],
+        "orchestrator_url": info["build_url"],
+        "stage_id": info["stage_id"],
+        "stage_name": info["stage_name"],
+        "previous_rc": cur_rc,
+        "target_rc": next_rc,
+        "orchestrator_health_outcome": step_act.kind,
+        "detail": detail_w,
+    }
+    msg = (
+        f"✅ Triggered **RC{next_rc}** (ECS + Local parity) via `{info['stage_name']}` on "
+        f"Release Orchestrator #{info['build_id']} ({info['build_url']}).\n"
+        f"  • Reset downstream Phase 2 steps (`mrwp_ecs`, `mrwp_local`, `auth_ecs`, `telemetry_verify`) "
+        f"to track RC{next_rc} automatically ({detail_w})."
+    )
+    if not as_json:
+        C.emit(args.runs_root, rid, msg, kind="retrigger_rc")
+        return 0
+    print(_json.dumps(payload))
+    return 0
+
+
 def register(sub):
     cc = sub.add_parser("check-ccd", help="Validate the release CCD — past/reconciled/compressed (read-only; for the entry gate)")
     cc.add_argument("--release", required=True)
@@ -226,3 +402,19 @@ def register(sub):
     sr.add_argument("--reason", default="", help="Why (audited — required)")
     sr.add_argument("--confirm", action="store_true", help="Actually write to the pipeline (else preview)")
     sr.set_defaults(func=cmd_skip_release)
+
+    rr = sub.add_parser(
+        "retrigger-rc",
+        help="Re-run 'Trigger RC Testing' on the Release Orchestrator to cut RC<N+1> across ECS + Local with parity (--confirm)",
+    )
+    rr.add_argument("--release", default=None, help="Release ID (defaults to active release)")
+    rr.add_argument("--orchestrator-run-id", default=None, help="Optional explicit Release Orchestrator build ID override")
+    rr.add_argument("--reason", default="", help="Why RC<N+1> is being triggered (required with --confirm)")
+    rr.add_argument(
+        "--acknowledge-sibling-blockers",
+        action="store_true",
+        help="Confirm any previously diagnosed deterministic sibling blockers have been resolved externally",
+    )
+    rr.add_argument("--confirm", action="store_true", help="Execute the stage retry in ADO (omit for read-only preview)")
+    rr.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    rr.set_defaults(func=cmd_retrigger_rc)

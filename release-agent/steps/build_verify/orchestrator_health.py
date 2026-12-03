@@ -135,8 +135,18 @@ def build(context: StepContext):
         sid = (raw_id.strip() if isinstance(raw_id, str) and raw_id.strip()
                else ORCH_LABEL_TO_STAGE_ID.get(stage.get("name"), stage.get("name")))
         if sid in relevant_ids and sid in by_id:
-            label = ORCH_STAGE_LABELS.get(sid, sid)
-            return Blocked(f"orchestrator_health: ambiguous duplicate stage '{label}'", links=links)
+            prev_att = by_id[sid].get("attempt")
+            cur_att = stage.get("attempt")
+            if (
+                isinstance(prev_att, int) and not isinstance(prev_att, bool) and prev_att > 0
+                and isinstance(cur_att, int) and not isinstance(cur_att, bool) and cur_att > 0
+                and prev_att != cur_att
+            ):
+                if cur_att < prev_att:
+                    continue
+            else:
+                label = ORCH_STAGE_LABELS.get(sid, sid)
+                return Blocked(f"orchestrator_health: ambiguous duplicate stage '{label}'", links=links)
         by_id[sid] = stage
 
     # Required pre-gate stages must all be green; hold InProgress while genuinely still executing.

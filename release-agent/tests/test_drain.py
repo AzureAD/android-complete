@@ -501,10 +501,13 @@ def test_scheduled_drain_on_unsigned_entry_gate_runs_python_verifiers_and_finali
     (`not orch.gate.signed`) must NOT fail on `ReadinessGate.checklist()`; it runs Python
     verifiers, surfaces Scout `pending_auto_checks` in `pending_host_work`, and finalizes
     cleanly into `drain-runs.jsonl` with accurate `blocked_count` + `human_input_count`."""
+    from datetime import date
+    from orchestrator import schedule
     from tests._harness import _m365_verifier_result, _stub_build_defs
     from tools import checks
     import phases.readiness_verifiers as rv
 
+    monkeypatch.setattr(schedule, "today", lambda tz=None: date(2026, 11, 18))
     monkeypatch.setattr(checks, "read_pipeline_variable", lambda *a, **k: (True, None, "offline"))
     _stub_build_defs("pass")
     rv.REGISTRY["m365_capabilities"] = _m365_verifier_result("pass")

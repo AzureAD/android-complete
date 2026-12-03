@@ -73,6 +73,7 @@ def cmd_record_diagnosis(args) -> int:
         headline=args.headline,
         root_cause=args.root_cause,
         confidence=getattr(args, "confidence", "medium") or "medium",
+        failure_nature=getattr(args, "failure_nature", None),
         evidence_bullets=list(getattr(args, "evidence", None) or []),
         recommended_actions=list(getattr(args, "action", None) or []),
         skills_used=list(getattr(args, "skill", None) or []),
@@ -109,6 +110,12 @@ def register(subparsers) -> None:
     p_rec.add_argument("--headline", required=True, help="One-line summary of what failed")
     p_rec.add_argument("--root-cause", required=True, help="Evidence-backed explanation of why it failed")
     p_rec.add_argument("--confidence", choices=["high", "medium", "low"], default="medium")
+    p_rec.add_argument(
+        "--failure-nature",
+        choices=["transient_infra", "deterministic_blocker", "unknown"],
+        default=None,
+        help="Optional failure nature classification (auto-inferred from evidence when omitted)",
+    )
     p_rec.add_argument("--evidence", action="append", default=[], help="Supporting log line or test cluster fact (repeatable)")
     p_rec.add_argument("--action", action="append", default=[], help="Concrete investigation or fix action (repeatable)")
     p_rec.add_argument("--skill", action="append", default=[], help="Workspace skill consulted (e.g. release-helper)")

@@ -756,8 +756,10 @@ def render_cta_messages(
             icon, st_word = status_icon_map.get(ps.get("status", "pending"), ("⬜", "Pending"))
             md_lines.append(f"- {icon} **{ps['name']}** — {st_word}")
 
+    rc_plan = None
     if blocked_items:
         from orchestrator import diagnosis as DIAG
+        rc_plan = DIAG.synthesize_rc_recovery_plan(state, blocked_items)
         md_lines.append(f"\n⛔ **Blocked — Action Required ({len(blocked_items)}):**")
         for item in blocked_items:
             friendly = item.get("name") or item["step"]
@@ -771,6 +773,9 @@ def render_cta_messages(
             md_lines.append(f"- **{friendly}** *(waiting {wait_txt})*: {lead_reason}{suffix}")
             if item.get("diagnosis"):
                 md_lines.extend(DIAG.format_diagnosis_markdown(item["diagnosis"], indent="  "))
+        if rc_plan:
+            md_lines.append("")
+            md_lines.extend(DIAG.format_rc_recovery_plan_markdown(rc_plan, indent=""))
 
     if human_items:
         from orchestrator import diagnosis as DIAG
@@ -853,8 +858,12 @@ def render_cta_messages(
             f"<ul style=\"list-style:none;padding-left:4px;\">{checklist_rows}</ul>"
         )
 
+    rc_plan_html = ""
+    if rc_plan:
+        from orchestrator import diagnosis as DIAG
+        rc_plan_html = DIAG.format_rc_recovery_plan_html(rc_plan)
     blocked_html = (
-        f"<p><b>Blocked &mdash; Action Required ({len(blocked_items)}):</b></p><ul>{_html_items(blocked_items, compact_blocked=True)}</ul>"
+        f"<p><b>Blocked &mdash; Action Required ({len(blocked_items)}):</b></p><ul>{_html_items(blocked_items, compact_blocked=True)}</ul>{rc_plan_html}"
         if blocked_items else ""
     )
     human_html = (

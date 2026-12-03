@@ -597,6 +597,21 @@ def status_view(r: dict) -> str:
             if isinstance(fs.get("ai_diagnosis"), dict) and fs["ai_diagnosis"].get("headline"):
                 from . import diagnosis as DIAG
                 lines.extend(DIAG.format_diagnosis_markdown(fs["ai_diagnosis"], indent="  "))
+        if cur_phase == "build_verify":
+            from . import diagnosis as DIAG
+            synth_items = [
+                {
+                    "step": f"{cur_phase}.{fs.get('id')}",
+                    "name": fs.get("name"),
+                    "reason": fs.get("note") or "",
+                    "diagnosis": fs.get("ai_diagnosis"),
+                }
+                for fs in failed_steps
+            ]
+            rc_plan = DIAG.synthesize_rc_recovery_plan(r, synth_items)
+            if rc_plan:
+                lines.append("")
+                lines.extend(DIAG.format_rc_recovery_plan_markdown(rc_plan, indent=""))
 
     if r.get("gate") and not (r.get("work_dispatch") or {}).get("continue_automatically"):
         gate_step_row = next(

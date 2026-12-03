@@ -175,6 +175,106 @@ def classify_cluster_hint(signature: str, sample_error: str = "", sample_stack: 
     return "assertion_or_product_regression"
 
 
+_DETERMINISTIC_BLOCKER_TOKENS: tuple[str, ...] = (
+    "intune_mam_sdk",
+    "mam sdk",
+    "403 forbidden",
+    "401 unauthorized",
+    "permission denied",
+    "protected branch",
+    "already exists",
+    "compilation error",
+    "compiledebug",
+    "compilerelease",
+    "lintvital",
+    "spotbugs",
+    "checkstyle",
+    "ktlint",
+    "unresolved reference",
+    "cannot find symbol",
+    "nosuchmethoderror",
+    "classnotfoundexception",
+    "syntaxerror",
+    "merge conflict",
+    "missing secret",
+    "aadsts",
+)
+
+_TRANSIENT_INFRA_TOKENS: tuple[str, ...] = (
+    "unable to use git.exe init",
+    "git init failed",
+    "-1073741502",
+    "connection reset",
+    "econnreset",
+    "etimedout",
+    "socket timeout",
+    "read timed out",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "429 too many requests",
+    "agent lost communication",
+    "shutting down",
+    "device offline",
+    "instrumentation run failed",
+    "transient",
+    "intermittent",
+    "flakiness",
+    "flaky",
+)
+
+
+def classify_pipeline_failure_nature(
+    text: str,
+    *,
+    task_name: str = "",
+    stage_name: str = "",
+) -> str:
+    """Classify a pipeline/task failure as `'deterministic_blocker'`, `'transient_infra'`, or `'unknown'`.
+
+    Deterministic config/compile/permission/version blockers take precedence over transient
+    keywords so genuine build defects are never dismissed as mere flakiness.
+    """
+    blob = f"{stage_name}\n{task_name}\n{text or ''}".lower()
+    if any(tok in blob for tok in _DETERMINISTIC_BLOCKER_TOKENS):
+        return "deterministic_blocker"
+    if any(tok in blob for tok in _TRANSIENT_INFRA_TOKENS):
+        return "transient_infra"
+    return "unknown"
+
+
+def resolve_rc_context(state) -> dict[str, Any]:
+    """Resolve current Release Orchestrator run ID and active/next RC iteration numbers (`RC<N>` -> `RC<N+1>`)."""
+    if isinstance(state, dict):
+        pr = state.get("pipeline_runs") or {}
+        orch_done = False
+    else:
+        pr = getattr(state, "pipeline_runs", None) or {}
+        orch_done = bool(hasattr(state, "is_done") and state.is_done("build_verify", "orchestrator_health"))
+    orch_id = (
+        (pr.get("orchestrator") or {}).get("run_id")
+        or (pr.get("checker") or {}).get("orchestrator_run_id")
+    )
+    rc_entry = _latest_rc_entry(pr)
+    raw_rc = rc_entry.get("rc")
+    try:
+        current_rc = int(raw_rc) if raw_rc is not None else 1
+    except (TypeError, ValueError):
+        current_rc = 1
+    if not orch_id and not orch_done and raw_rc is None:
+        current_rc = 1
+    current_rc = max(1, current_rc)
+    eng_org = coords.org_url("engineering").rstrip("/")
+    eng_proj = coords.project("engineering")
+    orch_url = f"{eng_org}/{eng_proj}/_build/results?buildId={orch_id}" if orch_id else None
+    return {
+        "orchestrator_run_id": str(orch_id) if orch_id else None,
+        "orchestrator_url": orch_url,
+        "current_rc": current_rc,
+        "next_rc": current_rc + 1,
+    }
+
+
 def _latest_rc_entry(pipeline_runs: dict[str, Any]) -> dict[str, Any]:
     rcs = (pipeline_runs or {}).get("rcs") or []
     return rcs[-1] if rcs and isinstance(rcs[-1], dict) else {}
@@ -870,6 +970,68 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
         for s in (b.get("root_failed_stages") or b.get("failed_stages") or [])
     ]
 
+    rc_ctx = evidence.get("rc_context") or {}
+    cur_rc = rc_ctx.get("current_rc", 1)
+    next_rc = rc_ctx.get("next_rc", cur_rc + 1)
+    orch_id = rc_ctx.get("orchestrator_run_id")
+    rel_id = evidence.get("release") or "<release>"
+    sib_ctx = evidence.get("sibling_context") or {}
+    det_siblings = [
+        s.get("step_name") or s.get("step")
+        for s in (sib_ctx.get("blocked_siblings") or [])
+        if s.get("failure_nature") == "deterministic_blocker"
+    ]
+    other_blocked_siblings = [
+        s.get("step_name") or s.get("step")
+        for s in (sib_ctx.get("blocked_siblings") or [])
+        if s.get("failure_nature") != "deterministic_blocker"
+    ]
+    is_mrwp_step = step_key in ("build_verify.mrwp_ecs", "build_verify.mrwp_local")
+    orch_ref = f"Release Orchestrator #{orch_id}" if orch_id else "the Release Orchestrator"
+    retrigger_cmd = f"retrigger-rc --release {rel_id}"
+
+    def _append_mrwp_recovery_actions(
+        nature: str,
+        *,
+        parent_label: str,
+        parent_bid: Any,
+        stage_lbl: str,
+        task_lbl: str,
+    ) -> None:
+        if nature == "transient_infra":
+            actions.append(
+                f"Investigate `{task_lbl}` logs to confirm this is an intermittent/transient infrastructure flake "
+                f"(1ES workspaces like `D:\\a\\1\\s` are ephemeral — do not attempt manual VM repair or standalone child-build reruns)."
+            )
+            if det_siblings:
+                actions.append(
+                    f"Resolve the outstanding deterministic blocker in {', '.join(det_siblings)} FIRST before re-running RC, "
+                    f"so `RC{next_rc}` does not hit that unresolved issue."
+                )
+            elif other_blocked_siblings:
+                actions.append(
+                    f"Verify the outstanding issue in {', '.join(other_blocked_siblings)} is also understood/resolved before re-running RC."
+                )
+            actions.append(
+                f"Once confirmed flaky (and any sibling blocker is resolved), re-run `RC{next_rc}` via `{retrigger_cmd}` "
+                f"(retries Stage `Trigger RC Testing` on {orch_ref}) — this runs BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` "
+                f"together to preserve strict RC-number parity (never queue a standalone single-leg MRWP run). "
+                f"Only use in-place 'Retry stage' on `{stage_lbl}` in {parent_label} #{parent_bid} if zero branch/config commits changed and both legs stay on `RC{cur_rc}`."
+            )
+        else:
+            actions.append(
+                f"Inspect & resolve the root error in `{task_lbl}`"
+                + (f" (and coordinate with {', '.join(det_siblings + other_blocked_siblings)})" if (det_siblings or other_blocked_siblings) else "")
+                + "."
+            )
+            actions.append(
+                f"Maintain strict RC-number parity: if your fix changes any branch/submodule/version (or if `-rc{cur_rc}-*` packages "
+                f"already published to the feed), re-run `RC{next_rc}` via `{retrigger_cmd}` (Stage `Trigger RC Testing` on {orch_ref}) "
+                f"so BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` advance together — never queue a standalone MRWP run for one leg. "
+                f"Only click 'Retry stage' on `{stage_lbl}` in {parent_label} #{parent_bid} if zero commits changed and both legs remain on `RC{cur_rc}`."
+            )
+
+    failure_nature = "unknown"
     if child_failed_tasks:
         parent_b, child_t, child_b = child_failed_tasks[0]
         parent_stage = (
@@ -880,6 +1042,11 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
             child_t["issues"][0]
             if child_t.get("issues")
             else (child_t["log_excerpt"][-1] if child_t.get("log_excerpt") else "child task failed")
+        )
+        failure_nature = classify_pipeline_failure_nature(
+            "\n".join([child_issue, *(child_t.get("log_excerpt") or [])]),
+            task_name=str(child_t.get("task_name") or ""),
+            stage_name=str(child_t.get("stage_name") or parent_stage or ""),
         )
         headline = (
             f"{parent_b['label']} #{parent_b['build_id']} stage '{parent_stage}' failed in "
@@ -898,10 +1065,20 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
             links.append({"name": f"{parent_b['label']} — {failed_tasks[0][1]['task_name']} log", "url": failed_tasks[0][1]["task_log_url"]})
         for ym in (evidence.get("matched_yaml_files") or [])[:2]:
             bullets.append(f"Pipeline template: `{ym}`")
-        actions.append(
-            f"Inspect & fix the root error in child build #{child_b['build_id']} (`{child_t['task_name']}`), "
-            f"then click 'Retry stage' on `{parent_stage}` in {parent_b['label']} #{parent_b['build_id']}."
-        )
+        if is_mrwp_step:
+            _append_mrwp_recovery_actions(
+                failure_nature,
+                parent_label=parent_b["label"],
+                parent_bid=parent_b["build_id"],
+                stage_lbl=parent_stage,
+                task_lbl=f"child build #{child_b['build_id']} (`{child_t['task_name']}`)",
+            )
+        else:
+            actions.append(
+                f"Inspect & fix the root error in child build #{child_b['build_id']} (`{child_t['task_name']}`), "
+                f"then click 'Retry stage' on `{parent_stage}` in {parent_b['label']} #{parent_b['build_id']} "
+                f"(retrying `{parent_stage}` queues a fresh child build automatically)."
+            )
     elif failed_tasks:
         b0, t0, _ = failed_tasks[0]
         stage_part = f" in stage '{t0['stage_name']}'" if t0.get("stage_name") else ""
@@ -910,6 +1087,11 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
             t0["issues"][0]
             if t0.get("issues")
             else (t0["log_excerpt"][-1] if t0.get("log_excerpt") else (evidence.get("step_note") or "Task failed."))
+        )
+        failure_nature = classify_pipeline_failure_nature(
+            "\n".join([first_issue, *(t0.get("log_excerpt") or [])]),
+            task_name=str(t0.get("task_name") or ""),
+            stage_name=str(t0.get("stage_name") or ""),
         )
         root_cause = f"ADO task `{t0['task_name']}`{stage_part} reported: {first_issue[:260]}"
         if b0.get("succeeded_stages"):
@@ -924,21 +1106,41 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
         matched_yamls = evidence.get("matched_yaml_files") or ([b0["yaml_path"]] if b0.get("yaml_path") else [])
         for ym in matched_yamls[:2]:
             bullets.append(f"Pipeline definition source: `{ym}`")
-        actions.append(f"Open the failing task log (`{t0['task_name']}`) to verify whether the failure is transient or a branch/version/feed issue.")
-        stage_retry_lbl = f"stage '{t0['stage_name']}'" if t0.get("stage_name") else "the failed stage"
-        actions.append(f"Once resolved (or if transient 1ES/network blip), click 'Retry stage' on {stage_retry_lbl} in ADO #{b0['build_id']}.")
+        stage_retry_lbl = t0.get("stage_name") or "the failed stage"
+        if is_mrwp_step:
+            _append_mrwp_recovery_actions(
+                failure_nature,
+                parent_label=b0["label"],
+                parent_bid=b0["build_id"],
+                stage_lbl=stage_retry_lbl,
+                task_lbl=str(t0["task_name"]),
+            )
+        else:
+            actions.append(f"Open the failing task log (`{t0['task_name']}`) to verify whether the failure is transient or a branch/version/feed issue.")
+            actions.append(f"Once resolved (or if transient 1ES/network blip), click 'Retry stage' on `{stage_retry_lbl}` in ADO #{b0['build_id']}.")
     elif root_stages:
         b0, s0 = root_stages[0]
         headline = f"{b0['label']} #{b0['build_id']} failed at root stage '{s0['name']}' ({s0['result']})"
         issue = s0["issues"][0] if s0.get("issues") else "Stage failed before downstream stages could run."
+        failure_nature = classify_pipeline_failure_nature(issue, stage_name=str(s0.get("name") or ""))
         root_cause = f"Upstream stage `{s0['name']}` ended with `{s0['result']}` ({issue[:240]}), causing {len(b0.get('skipped_downstream_stages') or [])} downstream stage(s) to be skipped."
         bullets.append(f"[{b0['label']} #{b0['build_id']}] Root failed stage: `{s0['name']}` -> `{s0['result']}`")
         links.append({"name": f"{b0['label']} #{b0['build_id']}", "url": b0["build_url"]})
-        actions.append(f"Open stage `{s0['name']}` in ADO #{b0['build_id']} ({b0['build_url']}), apply corrective action, and click 'Retry stage'.")
+        if is_mrwp_step:
+            _append_mrwp_recovery_actions(
+                failure_nature,
+                parent_label=b0["label"],
+                parent_bid=b0["build_id"],
+                stage_lbl=s0["name"],
+                task_lbl=f"stage `{s0['name']}`",
+            )
+        else:
+            actions.append(f"Open stage `{s0['name']}` in ADO #{b0['build_id']} ({b0['build_url']}), apply corrective action, and click 'Retry stage'.")
     else:
         return {
             "source": "deterministic",
             "confidence": "low",
+            "failure_nature": "unknown",
             "is_redundant_fallback": True,
             "headline": f"{evidence.get('step_name') or step_key} is blocked",
             "root_cause": (evidence.get("step_note") or "Step blocked; inspect linked artifacts.").strip(),
@@ -950,6 +1152,7 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
     return {
         "source": "deterministic",
         "confidence": "high" if child_failed_tasks else ("medium" if failed_tasks else "low"),
+        "failure_nature": failure_nature,
         "headline": headline,
         "root_cause": root_cause,
         "evidence": bullets[:5],
@@ -1019,19 +1222,55 @@ def collect_step_evidence(
                     local_files.insert(0, pth)
             matched_yaml_snippets.update(st_snips)
 
+    rc_context = resolve_rc_context(orch.state) if phase_id == "build_verify" else None
     sibling_context = None
-    if phase_id == "build_verify" and target_step in ("mrwp_ecs", "mrwp_local"):
-        other_step = "mrwp_local" if target_step == "mrwp_ecs" else "mrwp_ecs"
-        other_rec = orch.state.get_step("build_verify", other_step)
-        if other_rec.status == "blocked":
+    if phase_id == "build_verify" and target_step in ("mrwp_ecs", "mrwp_local", "auth_ecs"):
+        blocked_siblings: list[dict[str, Any]] = []
+        for cand in ("mrwp_ecs", "mrwp_local", "auth_ecs"):
+            if cand == target_step:
+                continue
+            cand_rec = orch.state.get_step("build_verify", cand)
+            if cand_rec.status != "blocked":
+                continue
+            cand_def = orch.workflow.step("build_verify", cand)
+            cand_diag = (cand_rec.data or {}).get("ai_diagnosis")
+            diag_blob = ""
+            cand_nature = "unknown"
+            if isinstance(cand_diag, dict):
+                diag_blob = f"{cand_diag.get('headline') or ''}\n{cand_diag.get('root_cause') or ''}\n{' '.join(cand_diag.get('evidence') or [])}"
+                cand_nature = cand_diag.get("failure_nature") or classify_pipeline_failure_nature(diag_blob)
+            else:
+                cand_nature = classify_pipeline_failure_nature(str(cand_rec.note or ""))
+            blocked_siblings.append({
+                "step": f"build_verify.{cand}",
+                "step_name": cand_def.name if cand_def else f"build_verify.{cand}",
+                "status": "blocked",
+                "failure_nature": cand_nature,
+                "headline": (cand_diag.get("headline") if isinstance(cand_diag, dict) else None),
+                "links": list(cand_rec.links or []),
+            })
+        if blocked_siblings:
+            primary_sib = blocked_siblings[0]
+            cur_rc_n = (rc_context or {}).get("current_rc", 1)
+            next_rc_n = (rc_context or {}).get("next_rc", 2)
             sibling_context = {
-                "sibling_step": f"build_verify.{other_step}",
+                "sibling_step": primary_sib["step"],
                 "sibling_status": "blocked",
-                "sibling_links": list(other_rec.links or []),
+                "sibling_links": primary_sib["links"],
+                "blocked_siblings": blocked_siblings,
+                "has_deterministic_sibling_blocker": any(
+                    s["failure_nature"] == "deterministic_blocker" for s in blocked_siblings
+                ),
                 "hint": (
-                    f"Both `{target_step}` and `{other_step}` are blocked concurrently. "
-                    "Check whether both failed in the same shared upstream stage (e.g. `Utility Libraries`, "
-                    "`Common4j`, `Common`, `AADAuthenticator`, or `MSAL`) vs different stages!"
+                    f"Both `build_verify.{target_step}` and "
+                    + ", ".join(f"`{s['step']}`" for s in blocked_siblings)
+                    + " are blocked concurrently. Check whether both failed in the same shared upstream stage "
+                    "vs different stages! If one leg looks like a transient flake (e.g. `git init`) while the "
+                    "other has a deterministic blocker (e.g. missing SDK/env/compile error), instruct the user "
+                    f"to resolve the deterministic blocker FIRST, then re-run `RC{next_rc_n}` via "
+                    f"`retrigger-rc --release {orch.state.release_id}` (Stage `Trigger RC Testing` on the Release "
+                    f"Orchestrator) so BOTH `RC{next_rc_n}-ECS` and `RC{next_rc_n}-Local` run together with "
+                    f"strict RC-number parity (never queue a standalone MRWP run for one leg, which causes RC disparity vs `RC{cur_rc_n}`)."
                 ),
             }
 
@@ -1084,6 +1323,7 @@ def collect_step_evidence(
         "builds": builds_evidence,
         "matched_yaml_files": matched_yaml_files,
         "matched_yaml_snippets": matched_yaml_snippets,
+        "rc_context": rc_context,
         "sibling_context": sibling_context,
         "test_clusters": test_clusters,
         "telemetry": telemetry_info,
@@ -1102,6 +1342,20 @@ def collect_step_evidence(
                 "pipeline build if queued via `queue-build.ps1`) that failed, quote the specific error/exception/HTTP "
                 "code from its log, cross-check `AuthClientAndroidPipelines/` YAML or branch commits if relevant, "
                 "and give the concrete remediation."
+            ),
+            "rc_parity_and_1es_rule": (
+                "STRICT RC-NUMBER PARITY & 1ES RULES: "
+                "(1) Hosted 1ES workspaces (`D:\\a\\1\\s`) are ephemeral — NEVER instruct the user to 'repair D:\\a\\1\\s' "
+                "or manually rerun a `queue-build.ps1` child build before retrying its parent stage (retrying the parent "
+                "stage spawns a fresh child build on a clean VM). "
+                "(2) NEVER recommend queuing a standalone single-provider MRWP (def 2519) or Authenticator (def 475778) "
+                "run — ECS, Local, and Authenticator MUST keep identical `RC<N>` numbers (`auth_ecs` rejects mismatched RC numbers). "
+                "(3) When an MRWP failure appears transient/flaky (e.g. `git init` exit -1073741502 or network timeout), "
+                "recommend investigating to confirm intermittent flakiness, resolving any outstanding deterministic blocker "
+                "on the sibling leg FIRST, and then re-running the next RC (`RC<next_rc>` via `retrigger-rc --release <id>` / "
+                "Stage `Trigger RC Testing` on the Release Orchestrator), noting that this runs BOTH ECS and Local on `RC<next_rc>` "
+                "together to maintain RC-number parity (whereas in-place 'Retry stage' is only valid when zero commits changed "
+                "and both legs stay on `RC<current_rc>`)."
             ),
             "read_only_rule": (
                 "Strictly READ-ONLY diagnosis: NEVER retry builds, mutate git branches, or approve gates during diagnosis."
@@ -1181,16 +1435,20 @@ def pending_diagnosis_targets(
             "instructions": (
                 "DEEP ROOT-CAUSE INVESTIGATION (READ-ONLY — NEVER PARROT `step_note`!): "
                 "1) Run `diagnose_command` to pull the ADO `/timeline` (`root_failed_stages`, `failed_tasks`, "
-                "`log_excerpt`), recursive child builds (`child_builds` from `queue-build.ps1`), and matching "
-                "`AuthClientAndroidPipelines/` YAML snippets. "
+                "`log_excerpt`), recursive child builds (`child_builds` from `queue-build.ps1`), `rc_context`, "
+                "`sibling_context`, and matching `AuthClientAndroidPipelines/` YAML snippets. "
                 "2) If `timeline_fetched` is false or logs need deeper lines, query ADO directly via ADO MCP "
                 "(`pipelines_build` action='get_status' + `pipelines_build_log` action='list'/'get_content' on "
                 "`project` + `build_id`, following any child build IDs!). "
-                "3) Cross-check `AuthClientAndroidPipelines/` YAML/scripts and compare sibling failures (`mrwp_ecs` "
-                "vs `mrwp_local`). "
+                "3) Follow `skill_hints.rc_parity_and_1es_rule`: NEVER tell the user to repair `D:\\a\\1\\s` on "
+                "ephemeral 1ES VMs or manually rerun `queue-build.ps1` child builds before retrying the parent "
+                "stage, and NEVER recommend standalone single-leg MRWP runs (causes RC-number disparity!). When "
+                "an MRWP failure looks transient/flaky, recommend investigating to confirm intermittent flakiness, "
+                "resolving any sibling deterministic blocker FIRST, and re-running `RC<next_rc>` via `retrigger-rc` "
+                "(Stage `Trigger RC Testing` on the Release Orchestrator) so BOTH ECS and Local run `RC<next_rc>` together. "
                 "4) Persist via `record_command`: `--headline` MUST name the exact failed stage/task/child-build or "
                 "exception, `--root-cause` MUST explain WHY it failed from the log error, and `--action` MUST give "
-                "the concrete remediation (`record-diagnosis` rejects generic '<Step> is blocked' / 'N stages never ran' text)."
+                "the concrete parity-safe remediation (`record-diagnosis` rejects generic '<Step> is blocked' / 'N stages never ran' text)."
             ),
             "diagnose_command": (
                 f"python -m orchestrator.cli diagnose --release {orch.state.release_id} "
@@ -1264,6 +1522,7 @@ def record_step_diagnosis(
     headline: str,
     root_cause: str,
     confidence: str = "medium",
+    failure_nature: Optional[str] = None,
     evidence_bullets: Optional[list[str]] = None,
     recommended_actions: Optional[list[str]] = None,
     skills_used: Optional[list[str]] = None,
@@ -1297,6 +1556,13 @@ def record_step_diagnosis(
     if conf not in ("high", "medium", "low"):
         conf = "medium"
 
+    valid_natures = ("transient_infra", "deterministic_blocker", "unknown")
+    norm_nature = (failure_nature or "").strip().lower()
+    if norm_nature not in valid_natures:
+        norm_nature = classify_pipeline_failure_nature(
+            "\n".join([headline, root_cause, *(evidence_bullets or [])])
+        )
+
     # Carry forward deterministic deep links (e.g. failing task log URL) when caller omits links.
     merged_links = list(links or [])
     if not merged_links:
@@ -1309,6 +1575,7 @@ def record_step_diagnosis(
         "signature": eff_sig,
         "source": source,
         "confidence": conf,
+        "failure_nature": norm_nature,
         "headline": headline.strip(),
         "root_cause": root_cause.strip(),
         "evidence": [str(x).strip() for x in (evidence_bullets or []) if str(x).strip()][:6],
@@ -1359,7 +1626,7 @@ def format_diagnosis_markdown(diag: dict[str, Any], *, indent: str = "  ") -> li
         lines.append(f"{indent}  - **Evidence:** {ev}")
     actions = diag.get("recommended_actions") or []
     if actions:
-        lines.append(f"{indent}  - **What to check/do:** {' -> '.join(actions[:2])}")
+        lines.append(f"{indent}  - **What to check/do:** {' -> '.join(actions[:3])}")
     links = [
         f"[{lnk['name']}]({lnk['url']})"
         for lnk in (diag.get("links") or [])
@@ -1411,3 +1678,187 @@ def format_diagnosis_html(diag: dict[str, Any], *, title_prefix: str = "") -> st
         f"<div style=\"margin-top:4px;\"><b>Likely cause:</b> {escape(str(diag.get('root_cause') or ''))}</div>"
         f"{ev_block}{act_block}{lnk_block}</div>"
     )
+
+
+def synthesize_rc_recovery_plan(
+    state,
+    blocked_items: Optional[list[dict[str, Any]]] = None,
+) -> Optional[dict[str, Any]]:
+    """Synthesize a cross-leg, RC-parity-safe recovery plan when Phase 2 MRWP leg(s) are blocked.
+
+    Prevents two classic release pitfalls:
+      1. Triggering `RC<N+1>` because one leg looks flaky while the sibling leg still has an
+         unresolved deterministic blocker (wasting an RC iteration).
+      2. Creating RC-number disparity between ECS, Local, and Authenticator by manually queuing
+         a standalone MRWP (`2519`) run on a single leg instead of advancing both legs together
+         via Stage `Trigger RC Testing` on the Release Orchestrator (`retrigger-rc`).
+    """
+    rc_steps = ("build_verify.mrwp_ecs", "build_verify.mrwp_local", "build_verify.auth_ecs")
+    leg_labels = {
+        "build_verify.mrwp_ecs": "Verify MRWP (ECS)",
+        "build_verify.mrwp_local": "Verify MRWP (Local)",
+        "build_verify.auth_ecs": "Verify Authenticator ECS build + UI tests",
+    }
+    legs: list[dict[str, Any]] = []
+    if blocked_items is not None:
+        for item in blocked_items:
+            skey = str(item.get("step") or "")
+            if skey not in rc_steps:
+                continue
+            diag = item.get("diagnosis") if isinstance(item.get("diagnosis"), dict) else None
+            blob = ""
+            if diag:
+                blob = "\n".join([
+                    str(diag.get("headline") or ""),
+                    str(diag.get("root_cause") or ""),
+                    " ".join(str(x) for x in (diag.get("evidence") or [])),
+                ])
+                nature = diag.get("failure_nature") or classify_pipeline_failure_nature(blob)
+            else:
+                nature = classify_pipeline_failure_nature(str(item.get("reason") or ""))
+            legs.append({
+                "step": skey,
+                "name": item.get("name") or leg_labels.get(skey, skey),
+                "nature": nature,
+                "headline": (diag.get("headline") if diag else None) or str(item.get("reason") or "")[:140],
+            })
+    else:
+        for skey in rc_steps:
+            ph, _, sid = skey.partition(".")
+            rec = state.get_step(ph, sid)
+            if rec.status != "blocked":
+                continue
+            diag = (rec.data or {}).get("ai_diagnosis")
+            if isinstance(diag, dict):
+                blob = "\n".join([
+                    str(diag.get("headline") or ""),
+                    str(diag.get("root_cause") or ""),
+                    " ".join(str(x) for x in (diag.get("evidence") or [])),
+                ])
+                nature = diag.get("failure_nature") or classify_pipeline_failure_nature(blob)
+                hl = diag.get("headline") or str(rec.note or "")[:140]
+            else:
+                nature = classify_pipeline_failure_nature(str(rec.note or ""))
+                hl = str(rec.note or "")[:140]
+            legs.append({
+                "step": skey,
+                "name": leg_labels.get(skey, skey),
+                "nature": nature,
+                "headline": hl,
+            })
+
+    mrwp_legs = [lg for lg in legs if lg["step"] in ("build_verify.mrwp_ecs", "build_verify.mrwp_local")]
+    if not mrwp_legs:
+        return None
+
+    rc_ctx = resolve_rc_context(state)
+    cur_rc = rc_ctx["current_rc"]
+    next_rc = rc_ctx["next_rc"]
+    orch_id = rc_ctx["orchestrator_run_id"]
+    orch_url = rc_ctx["orchestrator_url"]
+    rel_id = (
+        state.get("release_id")
+        if isinstance(state, dict)
+        else getattr(state, "release_id", None)
+    ) or "<release>"
+    retrigger_cmd = f"python -m orchestrator.cli retrigger-rc --release {rel_id}"
+
+    transient_legs = [lg for lg in legs if lg["nature"] == "transient_infra"]
+    det_legs = [lg for lg in legs if lg["nature"] == "deterministic_blocker"]
+    unknown_legs = [lg for lg in legs if lg["nature"] == "unknown"]
+
+    steps_plan: list[str] = []
+    if transient_legs and (det_legs or unknown_legs):
+        t_names = ", ".join(lg["name"] for lg in transient_legs)
+        other_legs = det_legs + unknown_legs
+        d_names = ", ".join(lg["name"] for lg in other_legs)
+        steps_plan.append(
+            f"Resolve outstanding issue(s) first ({d_names}): before re-running RC, fix the non-transient "
+            f"blocker(s) so `RC{next_rc}` does not hit the same failure (an upstream abort on {t_names} can "
+            f"also mask downstream stages)."
+        )
+        steps_plan.append(
+            f"Investigate & confirm flakiness on {t_names}: if confirmed intermittent, re-run `RC{next_rc}` "
+            f"once step 1 is resolved via `{retrigger_cmd}` (retries Stage `Trigger RC Testing` on "
+            f"{'Release Orchestrator #' + orch_id if orch_id else 'the Release Orchestrator'}). This runs "
+            f"BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` (plus Authenticator `-rc{next_rc}-ecs`) together "
+            f"so RC numbers never diverge."
+        )
+    elif transient_legs:
+        t_names = ", ".join(lg["name"] for lg in transient_legs)
+        steps_plan.append(
+            f"Investigate {t_names} to confirm the failure is an intermittent/transient flake."
+        )
+        steps_plan.append(
+            f"If confirmed flaky, you can re-run `RC{next_rc}` via `{retrigger_cmd}` (retries Stage "
+            f"`Trigger RC Testing` on {'Release Orchestrator #' + orch_id if orch_id else 'the Release Orchestrator'}), "
+            f"which runs BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` together to maintain strict RC-number parity."
+        )
+    else:
+        b_names = ", ".join(lg["name"] for lg in legs)
+        steps_plan.append(
+            f"Resolve all root-cause blocker(s) across {b_names} first."
+        )
+        steps_plan.append(
+            f"If the fix modifies any branch/submodule/version (or if `-rc{cur_rc}-*` packages already published), "
+            f"re-run `RC{next_rc}` via `{retrigger_cmd}` (Stage `Trigger RC Testing` on "
+            f"{'Release Orchestrator #' + orch_id if orch_id else 'the Release Orchestrator'}) so BOTH "
+            f"`RC{next_rc}-ECS` and `RC{next_rc}-Local` advance together without RC-number disparity."
+        )
+
+    steps_plan.append(
+        f"Avoid RC-number disparity: NEVER queue a standalone single-leg MRWP (`2519`) or Authenticator (`475778`) "
+        f"build with a mismatched RC number. In-place 'Retry stage' inside an existing `RC{cur_rc}` MRWP run is "
+        f"safe ONLY when zero branch/config commits changed and both ECS & Local remain on `RC{cur_rc}`."
+    )
+
+    return {
+        "current_rc": cur_rc,
+        "next_rc": next_rc,
+        "orchestrator_run_id": orch_id,
+        "orchestrator_url": orch_url,
+        "retrigger_command": retrigger_cmd,
+        "has_transient": bool(transient_legs),
+        "has_deterministic_blocker": bool(det_legs),
+        "transient_legs": [lg["step"] for lg in transient_legs],
+        "deterministic_legs": [lg["step"] for lg in det_legs],
+        "title": f"Coordinated RC Recovery & Parity Guidance (RC{cur_rc} -> RC{next_rc})",
+        "steps": steps_plan,
+    }
+
+
+def format_rc_recovery_plan_markdown(plan: Optional[dict[str, Any]], *, indent: str = "") -> list[str]:
+    if not isinstance(plan, dict) or not plan.get("steps"):
+        return []
+    orch_link = (
+        f" ([Release Orchestrator #{plan['orchestrator_run_id']}]({plan['orchestrator_url']}))"
+        if plan.get("orchestrator_run_id") and plan.get("orchestrator_url")
+        else ""
+    )
+    lines = [f"{indent}🧭 **{plan['title']}**{orch_link}:"]
+    for idx, step_txt in enumerate(plan["steps"], start=1):
+        lines.append(f"{indent}  {idx}. {step_txt}")
+    return lines
+
+
+def format_rc_recovery_plan_html(plan: Optional[dict[str, Any]]) -> str:
+    if not isinstance(plan, dict) or not plan.get("steps"):
+        return ""
+    orch_html = (
+        f' &middot; <a href="{escape(str(plan["orchestrator_url"]), quote=True)}" style="color:#B54708;">'
+        f'Release Orchestrator #{escape(str(plan["orchestrator_run_id"]))}</a>'
+        if plan.get("orchestrator_run_id") and plan.get("orchestrator_url")
+        else ""
+    )
+    items_html = "".join(
+        f"<li style=\"margin:3px 0;\">{escape(str(st))}</li>"
+        for st in plan["steps"]
+    )
+    return (
+        "<div style=\"margin:10px 0 12px;padding:10px 14px;background:#FFFAEB;"
+        "border-left:4px solid #F79009;font-family:-apple-system,Segoe UI,Arial,sans-serif;"
+        "font-size:13px;color:#1D2939;\">"
+        f"<div><b>🧭 {escape(str(plan['title']))}</b>{orch_html}</div>"
+        f"<ol style=\"margin:6px 0 0 18px;padding:0;\">{items_html}</ol></div>"
+    )
+

@@ -566,4 +566,232 @@ def test_blocked_mrwp_auto_rechecks_through_inflight_to_done_when_retried_in_ado
     assert st_final.get_step("build_verify", "auth_ecs").status == "in_flight"
 
 
+@pytest.mark.real_revision
+def test_mixed_transient_and_deterministic_mrwp_failures_produce_parity_safe_rc2_plan_and_retrigger_rc(
+    tmp_path, monkeypatch, capsys
+):
+    """Exact regression for 2026-12 MRWP ECS (#1733008 transient git init -1073741502) +
+    MRWP Local (#1733009 deterministic missing INTUNE_MAM_SDK_DIR):
+      1. Classifies ECS as `transient_infra` and Local as `deterministic_blocker`.
+      2. Advises resolving Local's deterministic blocker FIRST, investigating ECS flakiness,
+         and re-running `RC2` across BOTH ECS and Local via `retrigger-rc` to preserve strict
+         RC-number parity (never queuing a single-leg MRWP run or repairing `D:\\a\\1\\s`).
+      3. `retrigger-rc` previews `RC1 -> RC2`, blocks premature `--confirm` while deterministic
+         sibling blockers are unacknowledged, and on `--acknowledge-sibling-blockers --confirm`
+         sends `PATCH .../stages/TriggerRC` (`forceRetryAllJobs=true`) and transitions
+         `orchestrator_health` into `in_flight` even with `attempt=1` + `attempt=2` timeline records.
+    """
+    from orchestrator import environment as _mocks_mod
+    from orchestrator.dispatch import decorate_handoff_contract
+
+    monkeypatch.setattr(_mocks_mod, "load_step_defaults", lambda *a, **k: {})
+    rid = "2026-12"
+    st = ReleaseState(
+        release_id=rid,
+        ccd="2026-12-01",
+        timezone="America/Los_Angeles",
+        owner_email="pedroro@microsoft.com",
+    )
+    _active_phase(st, "build_verify")
+    _mark_prior_phases_done(st)
+    st.pipeline_runs = {
+        "checker": {"run_id": "1732997", "orchestrator_run_id": "1733001"},
+        "orchestrator": {"run_id": "1733001", "parked": True},
+    }
+    st.versions = {"common": "0.045.3324", "msal": "0.045.3324", "broker": "0.045.3324", "authenticator": "release/2026/12/02"}
+    st.set_step("build_verify", "checker_fired", StepState(status="done"))
+    st.set_step("build_verify", "orchestrator_health", StepState(status="done"))
+    st.set_step(
+        "build_verify",
+        "mrwp_ecs",
+        StepState(
+            status="blocked",
+            note="MRWP ECS run 1733008 did NOT run to completion — 19 stage(s) never ran.",
+            links=[{"name": "MRWP ECS run", "url": "https://identitydivision.visualstudio.com/Engineering/_build/results?buildId=1733008"}],
+        ),
+    )
+    st.set_step(
+        "build_verify",
+        "mrwp_local",
+        StepState(
+            status="blocked",
+            note="MRWP Local run 1733009 did NOT run to completion — 5 stage(s) never ran.",
+            links=[{"name": "MRWP Local run", "url": "https://identitydivision.visualstudio.com/Engineering/_build/results?buildId=1733009"}],
+            data={
+                "ai_diagnosis": {
+                    "signature": "sha256:local123",
+                    "source": "ai",
+                    "confidence": "high",
+                    "failure_nature": "deterministic_blocker",
+                    "headline": "MRWP Local #1733009 failed via child build #194146014 due to missing Intune MAM SDK",
+                    "root_cause": "Internal MAM SDK build 191245932 is required. Set intune_mam_sdk_dir or INTUNE_MAM_SDK_DIR.",
+                    "evidence": ["Missing INTUNE_MAM_SDK_DIR in Assemble NGMS Authenticator"],
+                    "recommended_actions": ["Configure INTUNE_MAM_SDK_DIR before re-running RC."],
+                    "links": [],
+                }
+            },
+        ),
+    )
+    C.save_state(st, str(tmp_path), rid)
+
+    orch_stage_attempt = {"retried": False}
+
+    def fake_timeline(org, project, bid, timeout=45):
+        bid = int(bid)
+        if bid == 1733008:
+            return (True, [
+                {"id": "s1", "type": "Stage", "name": "Utility Libraries", "order": 1, "state": "completed", "result": "failed"},
+                {"id": "j1", "parentId": "s1", "type": "Job", "name": "Update Testing libraries"},
+                {"id": "t1", "parentId": "j1", "type": "Task", "name": "Queue and wait for utility libraries", "order": 1, "result": "failed", "log": {"id": 5},
+                 "issues": [{"message": "Build https://identitydivision.visualstudio.com/Engineering/_build/results?buildId=1733013 failed."}]},
+            ], "")
+        if bid == 1733013:
+            return (True, [
+                {"id": "cs1", "type": "Stage", "name": "Build Utilities", "order": 1, "state": "completed", "result": "failed"},
+                {"id": "cj1", "parentId": "cs1", "type": "Job", "name": "Build"},
+                {"id": "ct1", "parentId": "cj1", "type": "Task", "name": "Checkout common", "order": 1, "result": "failed", "log": {"id": 2},
+                 "issues": [{"message": "Unable to use git.exe init repository under D:\\a\\1\\s, git init failed with exit code -1073741502"}]},
+            ], "")
+        if bid == 1733001:
+            recs = [
+                {"id": "os1", "type": "Stage", "identifier": "ValidateBranchesAndVersions", "name": "Validate Branch and Versions availability", "order": 1, "state": "completed", "result": "succeeded", "attempt": 1},
+                {"id": "os2", "type": "Stage", "identifier": "BranchSetup", "name": "Create Release Branches", "order": 2, "state": "completed", "result": "succeeded", "attempt": 1},
+                {"id": "os3", "type": "Stage", "identifier": "TriggerRC", "name": "Trigger RC Testing", "order": 3, "state": "completed", "result": "succeeded", "attempt": 1},
+                {"id": "os4", "type": "Stage", "identifier": "RemoveRCTags", "name": "Remove RC Tags", "order": 4, "state": "pending", "result": None, "attempt": 1},
+            ]
+            if orch_stage_attempt["retried"]:
+                # Live ADO keeps attempt=1 and appends attempt=2 inProgress!
+                recs.append({"id": "os3-a2", "type": "Stage", "identifier": "TriggerRC", "name": "Trigger RC Testing", "order": 3, "state": "inProgress", "result": None, "attempt": 2})
+            return (True, recs, "")
+        return (False, None, f"unexpected build {bid}")
+
+    monkeypatch.setattr(P, "get_timeline", fake_timeline)
+    monkeypatch.setattr(
+        P,
+        "_ado_rest_get_text",
+        lambda url, timeout=45: (
+            (True, "Build is queued: https://identitydivision.visualstudio.com/Engineering/_build/results?buildId=1733013\n", "")
+            if "/builds/1733008/" in url
+            else (True, "##[error]Unable to use git.exe init repository under D:\\a\\1\\s, git init failed with exit code -1073741502\n", "")
+        ),
+    )
+    monkeypatch.setattr(
+        P,
+        "find_orchestrator_run",
+        lambda org, project, def_id, month, timeout=90, **kw: (
+            True,
+            {
+                "id": 1733001,
+                "status": "inProgress",
+                "tags": [
+                    "RC1",
+                    "NextCommonVersion=0.045.3324",
+                    "NextMsalVersion=0.045.3324",
+                    "NextBrokerVersion=0.045.3324",
+                    "AuthenticatorBranch=release-2026-12-01",
+                    "RC1-ECS=1733008",
+                    "RC1-Local=1733009",
+                ],
+            },
+            "",
+        ),
+    )
+
+    _, orch = C.load_orch(str(tmp_path), rid, CONFIG, datetime(2026, 12, 2, 17, 0, tzinfo=LA))
+    ev_ecs = DIAG.collect_step_evidence(orch, str(tmp_path), CONFIG, "build_verify", "mrwp_ecs", fetch_live_logs=True)
+    det = ev_ecs["deterministic_brief"]
+    assert det["failure_nature"] == "transient_infra"
+    assert ev_ecs["sibling_context"]["has_deterministic_sibling_blocker"] is True
+    joined_actions = " ".join(det["recommended_actions"])
+    assert "ephemeral" in joined_actions
+    assert "Verify MRWP (Local)" in joined_actions and "FIRST before re-running RC" in joined_actions
+    assert "retrigger-rc --release 2026-12" in joined_actions
+    assert "RC2-ECS" in joined_actions and "RC2-Local" in joined_actions
+
+    # Record ECS AI diagnosis and verify CTA + `/release-agent status` + `owner_prompt` render parity guidance!
+    DIAG.record_step_diagnosis(
+        str(tmp_path),
+        rid,
+        CONFIG,
+        phase_id="build_verify",
+        step_id="mrwp_ecs",
+        signature=ev_ecs["failure_signature"],
+        headline="MRWP ECS #1733008 failed due to transient 1ES git init error in child build #1733013",
+        root_cause="Child build #1733013 failed with git init exit code -1073741502 on hosted VM.",
+        confidence="high",
+        evidence_bullets=["Unable to use git.exe init repository under D:\\a\\1\\s"],
+        recommended_actions=det["recommended_actions"],
+    )
+    st2, orch2 = C.load_orch(str(tmp_path), rid, CONFIG, datetime(2026, 12, 2, 17, 5, tzinfo=LA))
+    waiting = D.classify_waiting(
+        orch2, datetime(2026, 12, 3, 1, 5, tzinfo=timezone.utc), runs_root=str(tmp_path), config_path=CONFIG
+    )
+    _, md_cta, html_cta = D.render_cta_messages(
+        st2, D.capture_snapshot(orch2), [], D._actionable_waiting_items(waiting),
+        {"level": "normal", "unattended_business_hours": 0.5, "external_cutoff": None},
+    )
+    assert "Coordinated RC Recovery & Parity Guidance (RC1 -> RC2)" in md_cta
+    assert "Resolve outstanding issue(s) first (Verify MRWP (Local)" in md_cta
+    assert "NEVER queue a standalone single-leg MRWP" in md_cta
+    assert "Coordinated RC Recovery &amp; Parity Guidance (RC1 -&gt; RC2)" in html_cta
+
+    rep = decorate_handoff_contract(orch2.status_report())
+    status_md = R.status_view(rep)
+    assert "Coordinated RC Recovery & Parity Guidance (RC1 -> RC2)" in status_md
+    op = rep["owner_prompt"]
+    assert op["answers"][0]["action"] == "retrigger-rc"
+    assert "RC2 (ECS + Local parity)" in op["answers"][0]["title"]
+    # Because `mrwp_local` has an unresolved deterministic blocker, `Keep blocked` (index 4) is recommended first!
+    assert op["recommendedIndex"] == 4
+
+    # 1) `retrigger-rc` preview works read-only and warns about `mrwp_local`'s deterministic blocker.
+    assert cli.main([
+        "--config", CONFIG, "--runs-root", str(tmp_path),
+        "retrigger-rc", "--release", rid, "--json",
+    ]) == 0
+    prev = json.loads(capsys.readouterr().out)
+    assert prev["preview"] is True
+    assert prev["current_rc"] == 1 and prev["next_rc"] == 2
+    assert prev["unresolved_deterministic_blockers"] == ["build_verify.mrwp_local"]
+
+    # 2) `--confirm` WITHOUT `--acknowledge-sibling-blockers` is refused to prevent burning RC2!
+    assert cli.main([
+        "--config", CONFIG, "--runs-root", str(tmp_path),
+        "retrigger-rc", "--release", rid, "--reason", "Premature RC2", "--confirm", "--json",
+    ]) == 1
+    refused = json.loads(capsys.readouterr().out)
+    assert "Refusing to trigger RC2" in refused["error"]
+
+    # 3) `--confirm --acknowledge-sibling-blockers` retries `TriggerRC` (`forceRetryAllJobs=true`)
+    #    and transitions `orchestrator_health` into `in_flight` cleanly across duplicate stage attempts!
+    patch_calls = []
+
+    def fake_send(url, method, body, timeout=60):
+        patch_calls.append((url, method, body))
+        orch_stage_attempt["retried"] = True
+        return (True, {}, "")
+
+    monkeypatch.setattr(P, "_ado_rest_send", fake_send)
+    assert cli.main([
+        "--config", CONFIG, "--runs-root", str(tmp_path),
+        "retrigger-rc", "--release", rid,
+        "--reason", "Local MAM SDK fixed; re-running RC2 after confirming ECS git init flake",
+        "--acknowledge-sibling-blockers", "--confirm", "--json",
+    ]) == 0
+    trig = json.loads(capsys.readouterr().out)
+    assert trig["triggered"] is True
+    assert trig["previous_rc"] == 1 and trig["target_rc"] == 2
+    assert trig["orchestrator_health_outcome"] == "waiting"
+    assert len(patch_calls) == 1
+    assert "/_apis/build/builds/1733001/stages/TriggerRC?api-version=7.1" in patch_calls[0][0]
+    assert patch_calls[0][1] == "PATCH"
+    assert patch_calls[0][2] == {"state": "retry", "forceRetryAllJobs": True}
+
+    st_after_rc2 = C.load_state(str(tmp_path), rid)
+    assert st_after_rc2.get_step("build_verify", "orchestrator_health").status == "in_flight"
+    assert st_after_rc2.get_step("build_verify", "mrwp_ecs").status == "pending"
+    assert st_after_rc2.get_step("build_verify", "mrwp_local").status == "pending"
+
+
+
 

@@ -365,6 +365,84 @@ def owner_prompt_payload(report: dict) -> dict | None:
                 ],
                 "recommendedIndex": 0,
             }
+        if action.get("phase") == "build_verify" and step_id in ("mrwp_ecs", "mrwp_local"):
+            from orchestrator import diagnosis as DIAG
+            rc_ctx = DIAG.resolve_rc_context(report)
+            cur_rc = rc_ctx["current_rc"]
+            next_rc = rc_ctx["next_rc"]
+            synth = DIAG.synthesize_rc_recovery_plan(
+                report,
+                [
+                    {
+                        "step": f"build_verify.{s.get('id')}",
+                        "name": s.get("name"),
+                        "reason": s.get("note") or "",
+                        "diagnosis": s.get("ai_diagnosis"),
+                    }
+                    for s in (report.get("current_steps") or [])
+                    if s.get("state") == "blocked"
+                ],
+            )
+            det_warn = (
+                f" Resolve deterministic sibling blocker(s) first so RC{next_rc} does not fail again."
+                if (synth or {}).get("has_deterministic_blocker")
+                else ""
+            )
+            primary_url = next(
+                (str(lnk["url"]).strip() for lnk in (step_row.get("links") or []) if lnk.get("url")),
+                "",
+            )
+            short_note = step_note.split("→")[0].strip()
+            note_with_link = (
+                f"{short_note} ({primary_url})"
+                if (short_note and primary_url and primary_url not in short_note)
+                else (short_note or primary_url)
+            )
+            return {
+                "ready": True,
+                "kind": "blocked_step",
+                "phase": "build_verify",
+                "step": step_id,
+                "resume_on_resolve": True,
+                "question": (
+                    f"Blocked step '{action.get('step_name')}' on release {rid}: {note_with_link}.{det_warn} "
+                    f"Choose a parity-safe recovery (never queue a single-leg MRWP build with a mismatched RC number):"
+                ),
+                "answers": [
+                    {
+                        "title": f"Re-trigger RC{next_rc} (ECS + Local parity)",
+                        "description": (
+                            f"Preview & retry Stage 'Trigger RC Testing' (`retrigger-rc --release {rid}`) to run "
+                            f"BOTH RC{next_rc}-ECS and RC{next_rc}-Local together (use after confirming flakiness and resolving deterministic blockers)."
+                        ),
+                        "action": "retrigger-rc",
+                    },
+                    {
+                        "title": f"Fixed — re-check existing RC{cur_rc}",
+                        "description": (
+                            f"Re-check existing RC{cur_rc} runs (`task --retry`) after an in-place 'Retry stage' in ADO "
+                            f"(only when zero branch/config commits changed so both legs stay on RC{cur_rc})."
+                        ),
+                        "action": "retry",
+                    },
+                    {
+                        "title": "Completed manually",
+                        "description": "Record owner-attested completion and continue remaining steps automatically.",
+                        "action": "complete-manually",
+                    },
+                    {
+                        "title": "Waive / Override",
+                        "description": "Skip this step (`waived`) with an audited reason.",
+                        "action": "override",
+                    },
+                    {
+                        "title": "Keep blocked while investigating",
+                        "description": "Leave held while you investigate logs or fix sibling blockers.",
+                        "action": "hold",
+                    },
+                ],
+                "recommendedIndex": 4 if (synth or {}).get("has_deterministic_blocker") else 0,
+            }
         primary_url = next(
             (str(lnk["url"]).strip() for lnk in (step_row.get("links") or []) if lnk.get("url")),
             "",

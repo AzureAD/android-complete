@@ -39,6 +39,8 @@ ORCH_REQUIRED_STAGE_IDS = [
     "BranchSetup",
     "TriggerRC",
 ]
+ORCH_TRIGGER_RC_STAGE_ID = "TriggerRC"
+ORCH_TRIGGER_RC_STAGE_NAME = ORCH_STAGE_LABELS[ORCH_TRIGGER_RC_STAGE_ID]
 ORCH_PARK_STAGE_ID = "RemoveRCTags"
 ORCH_NOTES_STAGE_ID = "PublishGitHubReleaseNotes"
 ORCH_REQUIRED_STAGES = [ORCH_STAGE_LABELS[sid] for sid in ORCH_REQUIRED_STAGE_IDS]
@@ -523,16 +525,27 @@ def _match_orchestrator_stage(records, stage_ref):
     acceptable_names = {stage_ref, canonical_id}
     if canonical_id in ORCH_STAGE_LABELS:
         acceptable_names.add(ORCH_STAGE_LABELS[canonical_id])
+    matched = []
     for r in records or []:
         if r.get("type") != "Stage":
             continue
         ident = r.get("identifier")
         if isinstance(ident, str) and ident.strip():
             if ident.strip() in (stage_ref, canonical_id):
-                return r
+                matched.append(r)
         elif r.get("name") in acceptable_names:
-            return r
-    return None
+            matched.append(r)
+    if not matched:
+        return None
+    # Retrying a stage (e.g. TriggerRC for RC2) can leave earlier attempt records in the timeline;
+    # select the highest attempt so stage state always reflects the active/latest attempt.
+    def _attempt_rank(rec):
+        try:
+            return int(rec.get("attempt") or 0)
+        except (TypeError, ValueError):
+            return 0
+    matched.sort(key=_attempt_rank)
+    return matched[-1]
 
 
 def orchestrator_stage_state(
@@ -760,4 +773,99 @@ def stage_completion(stages):
     return {"total": total, "ran": total - len(never), "never_ran": never,
             "failed": failed, "yellow": yellow, "complete": not never and total > 0}
 
-__all__ = ['CHECKER_DEF', 'ENGINEERING_ORG', 'ENGINEERING_PROJECT', 'IDENTITYDIVISION', 'MRWP_DEF', 'MSAZURE', 'ORCHESTRATOR_DEF', 'ORCH_LABEL_TO_STAGE_ID', 'ORCH_NOTES_STAGE_ID', 'ORCH_PARK_STAGE', 'ORCH_PARK_STAGE_ID', 'ORCH_REQUIRED_STAGES', 'ORCH_REQUIRED_STAGE_IDS', 'ORCH_STAGE_LABELS', 'TRIGGER_JOB', 'TRIGGER_JOB_ID', '_pending_approval_for_build', 'approval_owner_build_id', 'discover_versions', 'find_checker_runs', 'find_orchestrator_pending_approval', 'find_orchestrator_run', 'get_build_status', 'get_pipeline_approval', 'get_stages', 'get_timeline', 'mrwp_run_ids', 'named_record', 'orchestrator_finalization_status', 'orchestrator_stage_state', 'stage_completion', 'submit_pipeline_approval']
+
+def read_orchestrator_rc_stage(
+    org, project, release_month, *, ccd=None, pinned_run_id=None, timeout=90,
+):
+    """Inspect the Release Orchestrator's `TriggerRC` (`Trigger RC Testing`) stage and current RC number.
+
+    Returns `(ok, info|None, detail)` where `info` contains:
+      `{build_id, build_url, stage_id, stage_name, stage_state, stage_result, attempt,
+        current_rc, next_rc, park_state, park_result, park_completed, tags}`.
+    """
+    import re as _re
+
+    ok, run, detail = _call_find_orchestrator(
+        org, project, release_month, timeout, ccd=ccd, pinned_run_id=pinned_run_id,
+    )
+    if not ok:
+        return (False, None, detail)
+    if not run:
+        return (True, None, f"no orchestrator run found for {release_month}")
+    bid = _numeric_build_id(run.get("id")) if isinstance(run, Mapping) else None
+    if bid is None:
+        return (False, None, "orchestrator run has no valid build id")
+    okt, recs, dt = _pp.get_timeline(org, project, bid, timeout)
+    if not okt:
+        return (False, None, dt)
+    trig = _match_orchestrator_stage(recs, ORCH_TRIGGER_RC_STAGE_ID)
+    if trig is None:
+        return (False, None, f"stage '{ORCH_TRIGGER_RC_STAGE_NAME}' ({ORCH_TRIGGER_RC_STAGE_ID}) not found on orchestrator build {bid}")
+    park = _match_orchestrator_stage(recs, ORCH_PARK_STAGE_ID)
+    tags = [str(t).strip() for t in (run.get("tags") or []) if isinstance(t, str) and str(t).strip()]
+    tag_rcs = []
+    for t in tags:
+        m = _re.match(r"^RC(\d+)(?:-(?:ECS|Local)=\d+)?$", t)
+        if m:
+            tag_rcs.append(int(m.group(1)))
+    try:
+        attempt = int(trig.get("attempt") or 1)
+    except (TypeError, ValueError):
+        attempt = 1
+    current_rc = max([attempt, *tag_rcs]) if tag_rcs or attempt > 0 else 1
+    park_state = park.get("state") if isinstance(park, Mapping) else None
+    park_result = park.get("result") if isinstance(park, Mapping) else None
+    build_url = f"{org.rstrip('/')}/{project}/_build/results?buildId={bid}"
+    return (
+        True,
+        {
+            "build_id": str(bid),
+            "build_url": build_url,
+            "stage_id": trig.get("identifier") or ORCH_TRIGGER_RC_STAGE_ID,
+            "stage_name": trig.get("name") or ORCH_TRIGGER_RC_STAGE_NAME,
+            "stage_state": trig.get("state"),
+            "stage_result": trig.get("result"),
+            "attempt": attempt,
+            "current_rc": current_rc,
+            "next_rc": current_rc + 1,
+            "park_state": park_state,
+            "park_result": park_result,
+            "park_completed": park_state == "completed",
+            "tags": tags,
+        },
+        "",
+    )
+
+
+def retry_orchestrator_rc_stage(
+    org, project, build_id, stage_ref=ORCH_TRIGGER_RC_STAGE_ID, timeout=60,
+):
+    """Re-run `TriggerRC` (`Trigger RC Testing`) on the Release Orchestrator build to cut `RC<N+1>`.
+
+    Uses ADO's documented Build Stage Update API with `{"state": "retry", "forceRetryAllJobs": true}`
+    so even a previously succeeded `TriggerRC` stage starts a fresh `JobAttempt` (`RC2`, `RC3`, ...),
+    updating all release branches and triggering BOTH `RC<N+1>-ECS` and `RC<N+1>-Local` in lockstep.
+    """
+    bid = _numeric_build_id(build_id)
+    if bid is None:
+        return (False, f"invalid orchestrator build id: {build_id!r}")
+    stage = str(stage_ref or "").strip()
+    if not stage:
+        return (False, "missing Trigger RC Testing stage reference")
+    url = (
+        f"{org.rstrip('/')}/{project}/_apis/build/builds/"
+        f"{quote(str(bid), safe='')}/stages/{quote(stage, safe='')}"
+        "?api-version=7.1"
+    )
+    ok, _resp, detail = _pp._ado_rest_send(
+        url,
+        "PATCH",
+        {"state": "retry", "forceRetryAllJobs": True},
+        timeout,
+    )
+    if not ok:
+        return (False, detail)
+    return (True, f"retried stage '{stage}' (forceRetryAllJobs=true) on orchestrator build {bid}")
+
+
+__all__ = ['CHECKER_DEF', 'ENGINEERING_ORG', 'ENGINEERING_PROJECT', 'IDENTITYDIVISION', 'MRWP_DEF', 'MSAZURE', 'ORCHESTRATOR_DEF', 'ORCH_LABEL_TO_STAGE_ID', 'ORCH_NOTES_STAGE_ID', 'ORCH_PARK_STAGE', 'ORCH_PARK_STAGE_ID', 'ORCH_REQUIRED_STAGES', 'ORCH_REQUIRED_STAGE_IDS', 'ORCH_STAGE_LABELS', 'ORCH_TRIGGER_RC_STAGE_ID', 'ORCH_TRIGGER_RC_STAGE_NAME', 'TRIGGER_JOB', 'TRIGGER_JOB_ID', '_pending_approval_for_build', 'approval_owner_build_id', 'discover_versions', 'find_checker_runs', 'find_orchestrator_pending_approval', 'find_orchestrator_run', 'get_build_status', 'get_pipeline_approval', 'get_stages', 'get_timeline', 'mrwp_run_ids', 'named_record', 'orchestrator_finalization_status', 'orchestrator_stage_state', 'read_orchestrator_rc_stage', 'retry_orchestrator_rc_stage', 'stage_completion', 'submit_pipeline_approval']
