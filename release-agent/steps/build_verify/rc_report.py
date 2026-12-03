@@ -234,70 +234,197 @@ def _ui_failing_suites_summary(model, limit=6) -> str:
         for prov, s in suites[:limit])
 
 
-def rc_ui_gate(model) -> dict:
-    """The unchanged Phase-2 gate — a THREE-tier decision on combined UI+Stress
-    pass rate across both MRWP providers (ECS + Local). Returns
-      {ui_total, ui_passed, ui_failed, pass_pct, threshold, verdict, blocking, detail}
-    where `verdict` is:
-      * 'clean'     — 100% UI pass: proceed, no action.
-      * 'unavailable' — missing/invalid UI evidence in either provider: hold.
-      * 'warn'      — >= RC_UI_PASS_THRESHOLD (90%) but < 100%: proceed to bug bash, but
-                      the owner should investigate the failing UI tests IN PARALLEL (a
-                      later step confirms the retest — bug bash is NOT blocked).
-      * 'attention' — < 90%: BLOCK. A large failure the owner must investigate and rule
-                      on (patch a real bug + re-trigger RC, or proceed as an automation
-                      flake to re-run later).
-    `blocking` is True for 'attention' or 'unavailable'. `detail` is the note recorded on the step /
-    shown to the owner."""
-    ui_total = ui_pass = ui_fail = 0
-    missing = ui_evidence_issues(model)
-    for prov in ("ECS", "Local"):
-        try:
-            ui = P.ui_stress_counts(((model.get("mrwp") or {}).get(prov) or {}).get("tests"))
-        except ValueError:
-            continue  # The explicit evidence issue above makes this gate unavailable.
-        if valid_counts(ui):
-            ui_total += ui["total"]
-            ui_pass += ui["passed"]
-            ui_fail += ui["failed"]
+def mrwp_provider_gate(model, provider: str) -> dict:
+    """Evaluate a single MRWP leg (`'ECS'` or `'Local'`) independently against `RC_UI_PASS_THRESHOLD` (>=90%)."""
     thr = RC_UI_PASS_THRESHOLD
-    base = {"ui_total": ui_total, "ui_passed": ui_pass, "ui_failed": ui_fail, "threshold": thr,
-            "coverage": "UI+Stress"}
-    if missing:
+    tests = ((model.get("mrwp") or {}).get(provider) or {}).get("tests") or {}
+    if tests.get("count_basis") != P.MRWP_COUNT_BASIS:
+        return {
+            "provider": provider, "ui_total": 0, "ui_passed": 0, "ui_failed": 0,
+            "pass_pct": None, "threshold": thr, "coverage": "UI+Stress",
+            "verdict": "unavailable", "blocking": True,
+            "detail": f"MRWP {provider}: stale/unreconciled or missing UI+Stress counts.",
+        }
+    try:
+        ui = P.ui_stress_counts(tests)
+    except ValueError as exc:
+        return {
+            "provider": provider, "ui_total": 0, "ui_passed": 0, "ui_failed": 0,
+            "pass_pct": None, "threshold": thr, "coverage": "UI+Stress",
+            "verdict": "unavailable", "blocking": True,
+            "detail": f"MRWP {provider}: invalid UI+Stress evidence ({exc}).",
+        }
+    if not valid_counts(ui) or ui["total"] != ui["passed"] + ui["failed"]:
+        return {
+            "provider": provider, "ui_total": 0, "ui_passed": 0, "ui_failed": 0,
+            "pass_pct": None, "threshold": thr, "coverage": "UI+Stress",
+            "verdict": "unavailable", "blocking": True,
+            "detail": f"MRWP {provider}: missing or invalid non-zero UI+Stress results.",
+        }
+    total, passed, failed = ui["total"], ui["passed"], ui["failed"]
+    pct = round(passed * 100.0 / total, 1)
+    base = {
+        "provider": provider, "ui_total": total, "ui_passed": passed, "ui_failed": failed,
+        "pass_pct": pct, "threshold": thr, "coverage": "UI+Stress",
+    }
+    if passed == total:
+        return {**base, "verdict": "clean", "blocking": False,
+                "detail": f"MRWP {provider} UI+Stress 100% ({passed}/{total})."}
+    if passed * 100 >= thr * total:
+        return {**base, "verdict": "warn", "blocking": False,
+                "detail": f"MRWP {provider} UI+Stress {pct}% ({passed}/{total}, >= {thr:.0f}% gate)."}
+    return {**base, "verdict": "attention", "blocking": True,
+            "detail": f"MRWP {provider} UI+Stress {pct}% ({passed}/{total}, BELOW {thr:.0f}% gate)."}
+
+
+def rc_ui_gate(model) -> dict:
+    """Evaluate BOTH MRWP UI+Stress legs (`ECS` and `Local`) SEPARATELY against `RC_UI_PASS_THRESHOLD` (>=90%).
+
+    Returns `{ui_total, ui_passed, ui_failed, pass_pct, threshold, legs, verdict, blocking, detail}` where:
+      * `'clean'`       — both MRWP ECS and MRWP Local are 100% clean.
+      * `'unavailable'` — missing/invalid UI+Stress evidence in either MRWP leg.
+      * `'warn'`        — BOTH MRWP ECS >= 90% AND MRWP Local >= 90% (at least one < 100%).
+      * `'attention'`   — EITHER MRWP ECS < 90% OR MRWP Local < 90%: HOLD/BLOCK.
+    """
+    ecs_leg = mrwp_provider_gate(model, "ECS")
+    local_leg = mrwp_provider_gate(model, "Local")
+    legs = {"ECS": ecs_leg, "Local": local_leg}
+    ui_total = ecs_leg["ui_total"] + local_leg["ui_total"]
+    ui_pass = ecs_leg["ui_passed"] + local_leg["ui_passed"]
+    ui_fail = ecs_leg["ui_failed"] + local_leg["ui_failed"]
+    thr = RC_UI_PASS_THRESHOLD
+    missing = ui_evidence_issues(model)
+    base = {
+        "ui_total": ui_total, "ui_passed": ui_pass, "ui_failed": ui_fail,
+        "threshold": thr, "coverage": "UI+Stress", "legs": legs,
+    }
+    if missing or ecs_leg["verdict"] == "unavailable" or local_leg["verdict"] == "unavailable":
         return {**base, "pass_pct": None, "verdict": "unavailable", "blocking": True,
                 "detail": "; ".join(missing) + ". Capture both providers before evaluating."}
     pass_pct = round(ui_pass * 100.0 / ui_total, 1)
-    head = (f"UI+Stress pass rate {pass_pct}% ({ui_pass}/{ui_total} passed, "
-            f"{ui_fail} failed distinct tests) across ECS + Local")
-    if ui_pass == ui_total:
+    per_leg_summary = (
+        f"MRWP ECS {ecs_leg['pass_pct']}% ({ecs_leg['ui_passed']}/{ecs_leg['ui_total']}) · "
+        f"MRWP Local {local_leg['pass_pct']}% ({local_leg['ui_passed']}/{local_leg['ui_total']})"
+    )
+    if ecs_leg["verdict"] == "clean" and local_leg["verdict"] == "clean":
         return {**base, "pass_pct": pass_pct, "verdict": "clean", "blocking": False,
-                "detail": (f"UI+Stress pass rate 100% ({ui_pass}/{ui_total}) — all UI+Stress "
-                           f"distinct tests passed. Proceeding to bug bash.")}
-    if ui_pass * 100 >= thr * ui_total:
+                "detail": (f"UI+Stress pass rate 100% ({per_leg_summary}) — all UI+Stress "
+                           f"distinct tests passed in both MRWP legs. Proceeding to bug bash.")}
+    below_legs = [p for p, g in legs.items() if g["blocking"]]
+    if not below_legs:
         return {**base, "pass_pct": pass_pct, "verdict": "warn", "blocking": False,
-                "detail": (f"{head} \u2014 at or above the {thr:.0f}% gate but not clean. "
-                           f"Proceeding to bug bash; release owner: investigate the {ui_fail} "
-                           f"failing UI+Stress tests in parallel (a later step confirms the retest, "
-                           f"so bug bash is not blocked)." + _ui_failing_suites_summary(model))}
+                "detail": (f"{per_leg_summary} \u2014 both MRWP legs clear the {thr:.0f}% gate "
+                           f"({ui_fail} total failing distinct tests). Proceeding to bug bash; "
+                           f"release owner: investigate failing UI+Stress tests in parallel "
+                           f"(a later step confirms the retest, so bug bash is not blocked)."
+                           + _ui_failing_suites_summary(model))}
+    below_desc = ", ".join(f"MRWP {p} ({legs[p]['pass_pct']}%)" for p in below_legs)
     return {**base, "pass_pct": pass_pct, "verdict": "attention", "blocking": True,
             "detail": (
-                f"{head} \u2014 BELOW the {thr:.0f}% recommendation threshold. "
-                f"Publish and deliver this report for the separate HUMAN rc_report_gate; "
+                f"{per_leg_summary} \u2014 {below_desc} BELOW the {thr:.0f}% threshold "
+                f"(each leg is gated separately). "
                 f"First decide whether this is automation flakiness or a real product bug, "
                 f"then take ONE of three exits:\n"
                 f"1) Re-trigger (flaky) \u2014 if these are flaky suites, re-run the failed RC "
-                f"test run, then run `rerun --release <id> --phase build_verify --step orchestrator_health --reason \"...\"`. Scout "
-                f"tracks the NEW RC: it holds (no action) while the run is in-flight, polls "
-                f"every 30 min, and re-applies this gate the moment it completes.\n"
+                f"stage/test run (or `retrigger-rc` to advance ECS+Local together with RC parity), "
+                f"then run `rerun --release <id> --phase build_verify --step orchestrator_health --reason \"...\"`.\n"
                 f"2) Cherry-pick (real bug) \u2014 if a product bug is driving the failures, patch "
                 f"it via the broker cherry-pick process ({CHERRY_PICK_TSG}); the orchestrator "
-                f"then triggers a fresh RC. Run `rerun --release <id> --phase build_verify --step orchestrator_health --reason \"...\"` so Scout "
-                f"tracks the newest RC to completion.\n"
-                f"3) Owner decision \u2014 after team discussion, use `approve --release <id> "
-                f"--comment \"<why>\"` at rc_report_gate to accept the risk, or "
-                f"`deny --release <id> --comment \"<why>\"` to hold. Telemetry verification "
-                f"is also required before approval; never skip the approval gate."
+                f"then triggers a fresh RC. Run `rerun --release <id> --phase build_verify --step orchestrator_health --reason \"...\"`.\n"
+                f"3) Owner decision \u2014 standard `approve` at `rc_report_gate` requires all 3 UI legs "
+                f"(MRWP ECS, MRWP Local, Auth ECS UI) >= {thr:.0f}%. To accept confirmed lab/infra "
+                f"flakiness after team review, pass `approve --release <id> --override-threshold "
+                f"--comment \"<why>\"`, or `deny --release <id> --comment \"<why>\"` to hold. "
+                f"Never skip the approval gate."
                 + _ui_failing_suites_summary(model))}
+
+
+def evaluate_rc_three_leg_state(pipeline_runs: dict, skipped_steps: set[str] | frozenset[str] = frozenset()) -> dict:
+    """Evaluate all 3 Phase-2 UI test legs (`MRWP ECS`, `MRWP Local`, `Authenticator ECS UI`)
+    separately from `pipeline_runs["rcs"][-1]`. Pure function (no mutable state reads)."""
+    pr = pipeline_runs or {}
+    rcs = pr.get("rcs") or []
+    cur = rcs[-1] if rcs and isinstance(rcs[-1], dict) else {}
+    thr = RC_UI_PASS_THRESHOLD
+    auth_thr = A.AUTH_UI_PASS_THRESHOLD
+    legs = {}
+    unavailable = []
+    below = []
+
+    for slot, label, step_id in (
+        ("ecs", "MRWP ECS", "mrwp_ecs"),
+        ("local", "MRWP Local", "mrwp_local"),
+    ):
+        if step_id in skipped_steps:
+            legs[slot] = {"label": label, "verdict": "skipped", "blocking": False, "pass_pct": None}
+            continue
+        lane = cur.get(slot) or {}
+        tests = lane.get("tests") or {}
+        ui = None
+        if tests.get("count_basis") == P.MRWP_COUNT_BASIS:
+            try:
+                ui = P.ui_stress_counts(tests)
+            except ValueError:
+                ui = None
+        if not valid_counts(ui) or ui["total"] != ui["passed"] + ui["failed"]:
+            legs[slot] = {"label": label, "verdict": "unavailable", "blocking": True, "pass_pct": None}
+            unavailable.append(f"{label} (missing UI+Stress counts)")
+            continue
+        pct = round(ui["passed"] * 100.0 / ui["total"], 1)
+        ok_bar = ui["passed"] * 100 >= thr * ui["total"]
+        verdict = "clean" if ui["passed"] == ui["total"] else ("warn" if ok_bar else "attention")
+        legs[slot] = {
+            "label": label, "verdict": verdict, "blocking": not ok_bar,
+            "pass_pct": pct, "passed": ui["passed"], "failed": ui["failed"], "total": ui["total"],
+        }
+        if not ok_bar:
+            below.append(f"{label} {pct}% ({ui['passed']}/{ui['total']}, gate >={thr:.0f}%)")
+
+    if "auth_ecs" in skipped_steps or "auth_ecs_ui" in skipped_steps:
+        legs["auth"] = {"label": "Authenticator ECS UI", "verdict": "skipped", "blocking": False}
+    else:
+        a = cur.get("auth") or {}
+        build = a.get("build") or {}
+        test = a.get("test") or {}
+        b_res = build.get("result")
+        if not valid_id(build.get("run_id")) or build.get("complete") is not True:
+            legs["auth"] = {"label": "Authenticator ECS UI", "verdict": "unavailable", "blocking": True}
+            unavailable.append("Authenticator ECS APK build (missing completed build)")
+        elif b_res in ("failed", "canceled"):
+            legs["auth"] = {"label": "Authenticator ECS UI", "verdict": "attention", "blocking": True}
+            below.append(f"Authenticator ECS APK build #{build.get('run_id')} {b_res}")
+        elif not valid_id(test.get("run_id")) or test.get("complete") is not True or not isinstance(test.get("suites"), dict):
+            legs["auth"] = {"label": "Authenticator ECS UI", "verdict": "unavailable", "blocking": True}
+            unavailable.append("Authenticator ECS UI tests (missing completed suite capture)")
+        else:
+            suites = test["suites"]
+            ag = A.auth_gate(suites)
+            legs["auth"] = {
+                "label": "Authenticator ECS UI",
+                "verdict": ag["verdict"],
+                "blocking": ag["blocking"],
+                "suites": suites,
+            }
+            if ag["blocking"]:
+                sub_parts = []
+                for sname in A.AUTH_UI_SUITES:
+                    s = suites.get(sname) or {}
+                    short = sname.replace("Firebase Test Lab - ", "")
+                    pct = A.auth_pass_pct(s)
+                    if not s.get("present") or pct is None:
+                        sub_parts.append(f"{short}: no result")
+                    elif pct < auth_thr:
+                        sub_parts.append(
+                            f"{short} {pct:.1f}% ({s.get('passed', 0)}/{(s.get('passed', 0) + s.get('failed', 0))}, gate >={auth_thr:.0f}%)"
+                        )
+                below.append("Authenticator ECS UI (" + "; ".join(sub_parts or ["below threshold"]) + ")")
+
+    return {
+        "legs": legs,
+        "unavailable": unavailable,
+        "below_threshold": below,
+        "all_met": not unavailable and not below,
+    }
 
 
 def auth_report_gate(model) -> dict:
@@ -375,20 +502,21 @@ def _auth_next_steps(model) -> str:
             "Phase 2 never creates cases or forces mappings; investigate failures by name "
             "and source link. Explicit fresh Monthly-v2 Phase-3 layouts may separately own "
             "failed-scenario investigations; historical/v1 layouts remain report-only.",
-            "If this is test flake or infrastructure, re-run the post-build Firebase UI "
-            f"tests for Authenticator build {build_ref}. After the rerun completes, run "
-            f"`rerun --release {release} --phase build_verify --step auth_ecs "
-            "--reason \"Auth ECS UI tests reran\"`.",
-            "When `auth_ecs` is recaptured, send the updated RC summary via "
-            f"`step-action --release {release} --phase build_verify --step rc_report_notify` "
-            "and record completion with `record-step`.",
+            "If this is test flake or lab infrastructure, retry the failed stage/run in "
+            f"post-build Firebase UI tests for Authenticator build {build_ref} (def 444678). "
+            f"After the rerun completes, run "
+            f"`rerun --release {release} --phase build_verify --step auth_ecs_ui "
+            "--reason \"Auth ECS UI tests reran\"` and `next --release "
+            f"{release} --deliver --json` to refresh and deliver the updated RC report.",
             "If this is a real Authenticator product bug, follow the Android Authenticator "
             f"cherry-pick instructions ({AUTH_CHERRY_PICK_TSG}). After the cherry-pick "
-            "produces a new Authenticator ECS build + UI-test run, use the same "
-            "`rerun` + report commands above to re-evaluate.",
-            "After reviewing the delivered report and telemetry verification, the owner "
-            "must approve or deny the separate HUMAN rc_report_gate with an audited comment. "
-            "Approval can accept known quality risks; never skip the gate.",
+            f"produces a new Authenticator ECS APK build + UI-test run, run "
+            f"`rerun --release {release} --phase build_verify --step auth_ecs --reason \"New Auth RC build\"` "
+            f"followed by `next --release {release} --deliver --json`.",
+            "Standard `approve` at `rc_report_gate` requires all 3 UI legs (MRWP ECS, MRWP Local, "
+            "and Authenticator ECS UI) to clear >=90%. Only if the team confirms lab/infra flakiness "
+            "may the owner approve with `approve --release "
+            f"{release} --override-threshold --comment \"<why>\"`; never skip the gate.",
         ],
     }
 
@@ -404,8 +532,16 @@ def rc_next_action_detail(model):
             ]}],
         }
     gate, auth = rc_ui_gate(model), auth_report_gate(model)
-    holding = [name for name, result in (("MRWP UI", gate), ("Authenticator ECS", auth))
-               if result["blocking"]]
+    legs = gate.get("legs") or {}
+    holding = []
+    if (legs.get("ECS") or {}).get("blocking"):
+        holding.append("MRWP ECS")
+    if (legs.get("Local") or {}).get("blocking"):
+        holding.append("MRWP Local")
+    if not holding and gate["blocking"]:
+        holding.append("MRWP UI")
+    if auth["blocking"]:
+        holding.append("Authenticator ECS UI")
     if holding:
         actions = []
         if gate["blocking"]:

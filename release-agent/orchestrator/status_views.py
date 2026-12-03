@@ -342,6 +342,19 @@ class StatusViewMixin:
         gate = action = None
         if current_hold and current_hold.kind in (HoldKind.GATE.value, HoldKind.DENIED.value):
             gate = self._hold_view(current_phase_name, current_step_name, selection)
+            if (
+                current_hold.phase_id == "build_verify"
+                and current_hold.step_id == "rc_report_gate"
+                and (self.state.pipeline_runs or {}).get("rcs")
+            ):
+                from steps.build_verify.rc_report import evaluate_rc_three_leg_state
+                skipped = {
+                    sid for sid in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui")
+                    if self.state.get_step("build_verify", sid).status == "skipped"
+                }
+                rc_eval = evaluate_rc_three_leg_state(self.state.pipeline_runs or {}, skipped)
+                if rc_eval["below_threshold"] or rc_eval["unavailable"]:
+                    gate["below_threshold_legs"] = rc_eval["below_threshold"] + rc_eval["unavailable"]
         elif projected_status == LifecycleStatus.AWAITING_ACTION.value and current_hold:
             # A scout step is the SKILL's work (run via step-action), not a USER action —
             # never surface it as `action` (which the digest reads as "Action needed now").

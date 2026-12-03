@@ -1217,10 +1217,10 @@ class Orchestrator(StatusViewMixin):
         return self._projection().owner_task_problem(definition)
 
     # ---- gates ----
-    def approve_gate(self, comment: str = "") -> NextAction:
+    def approve_gate(self, comment: str = "", *, override_threshold: bool = False) -> NextAction:
         """Record approval for the current holding gate and continue."""
         return self._next_from_transition(
-            self._transition_kernel().approve_gate(comment)
+            self._transition_kernel().approve_gate(comment, override_threshold=override_threshold)
         )
     def deny_gate(self, comment: str = "") -> NextAction:
         return self._next_from_transition(

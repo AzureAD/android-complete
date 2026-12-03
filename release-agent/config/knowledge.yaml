@@ -322,16 +322,19 @@ build_verify.rc_report_gate:
 
     '
   how: 'Review the delivered RC HTML summary email and `telemetry_verify` results. If both MRWP UI (>= 90%)
-    and Authenticator ECS Firebase suites (>= 90%) are green, approve the gate. If below threshold, either:
+    and Authenticator ECS Firebase suites (>= 90% in both suites) are green, approve the gate. Standard
+    `approve` requires all 3 UI legs (`MRWP ECS`, `MRWP Local`, and `Authenticator ECS UI`) to clear >= 90%
+    independently. If below threshold, either:
     (1) re-run flaky test runs or cherry-pick a fix and run `rerun --release <id> --phase build_verify
-    --step orchestrator_health --reason "..."` (or `--step auth_ecs`), or (2) approve with an explicit
-    risk-acceptance rationale after team alignment.
+    --step auth_ecs_ui --reason "..."` (or `--step orchestrator_health` / `--step auth_ecs`), or
+    (2) explicitly pass `--override-threshold --comment "<why>"` after team alignment.
 
     '
   faqs:
   - q: Can I approve the RC gate if a suite is below 90% due to known lab flake?
-    a: Yes — `rc_report_gate` is an audited human judgement gate. Include the rationale in `--comment`
-      after reviewing the failing tests and confirming telemetry is healthy; never `skip` a gate.
+    a: Standard `approve` is blocked when any of the 3 UI legs is < 90%. If the team confirms lab/infra
+      flakiness and telemetry is healthy, pass `approve --release <id> --override-threshold --comment "<rationale>"`;
+      never `skip` a gate.
 bug_bash.bugbash_complete:
   summary: The release owner attests the Bug Bash is finished — the gate that closes the bash.
   what: 'A human sign-off gate: the owner confirms the assigned tests have been run (or explicitly triaged/blocked)

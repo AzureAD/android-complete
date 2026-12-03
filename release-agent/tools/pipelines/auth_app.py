@@ -548,16 +548,24 @@ def auth_ui_suite_rates(test_build_id, timeout=90):
     (pct = passed/(passed+failed)*100, excluding not-applicable; None when the suite has no
     executed result). Keeps the separate Firebase gate's ADO aggregate policy; MRWP's
     per-title pass-any policy does not change this gate or its selected build."""
+    ok, summary, detail = _pp.get_test_summary(AUTH_ORG, AUTH_PROJECT, test_build_id, timeout)
+    if ok and isinstance(summary, dict):
+        from .auth_evidence import _rates
+        return (True, _rates(summary.get("runs") or [], summary), "")
     ok, runs, detail = _pp._test_runs(AUTH_ORG, AUTH_PROJECT, test_build_id, timeout)
     if not ok:
         return (False, None, detail)
-    by_name = {r.get("name"): r for r in runs}
+    from .tests_results import canonical_auth_suite_name
     out = {}
     for name in AUTH_UI_SUITES:
-        r = by_name.get(name)
-        if not r:
+        selected = [
+            r for r in runs
+            if (canonical_auth_suite_name(r.get("name")) or r.get("name")) == name
+        ]
+        if not selected:
             out[name] = {"present": False, "passed": 0, "failed": 0, "total": 0, "pct": None}
             continue
+        r = max(selected, key=lambda r: r.get("id") or 0)
         passed, total = r.get("passedTests") or 0, r.get("totalTests") or 0
         failed = max(total - passed - (r.get("notApplicableTests") or 0), 0)
         denom = passed + failed

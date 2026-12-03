@@ -203,6 +203,40 @@ def owner_prompt_payload(report: dict) -> dict | None:
 
     gate = report.get("gate")
     if gate and gate.get("kind") != "denied":
+        below_legs = list(gate.get("below_threshold_legs") or [])
+        if gate.get("phase") == "build_verify" and gate.get("step") == "rc_report_gate" and below_legs:
+            return {
+                "ready": True,
+                "kind": "gate_decision",
+                "phase": gate.get("phase"),
+                "step": gate.get("step"),
+                "resume_on_resolve": True,
+                "threshold_blocked": True,
+                "below_threshold_legs": below_legs,
+                "question": (
+                    f"RC quality gate '{gate.get('step_name')}' for release {report.get('release_id')} is "
+                    f"ON HOLD — below 90% threshold: {'; '.join(below_legs)}. "
+                    "Standard approval is blocked until all 3 UI legs clear >=90%."
+                ),
+                "answers": [
+                    {
+                        "title": "Keep on hold & investigate / rerun failing UI leg",
+                        "description": "Investigate failing tests, retry in ADO, and rerun verification (`auth_ecs_ui` or `orchestrator_health`).",
+                        "action": "hold",
+                    },
+                    {
+                        "title": "Override <90% threshold & approve (requires justification)",
+                        "description": "Accept confirmed lab/infra flakiness via `approve --override-threshold --comment \"<why>\"`.",
+                        "action": "approve --override-threshold",
+                    },
+                    {
+                        "title": "Deny gate",
+                        "description": "Reject this RC and keep the release on hold.",
+                        "action": "deny",
+                    },
+                ],
+                "recommendedIndex": 0,
+            }
         return {
             "ready": True,
             "kind": "gate_decision",

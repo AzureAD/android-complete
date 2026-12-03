@@ -371,7 +371,7 @@ def cmd_retrigger_rc(args):
     msg = (
         f"✅ Triggered **RC{next_rc}** (ECS + Local parity) via `{info['stage_name']}` on "
         f"Release Orchestrator #{info['build_id']} ({info['build_url']}).\n"
-        f"  • Reset downstream Phase 2 steps (`mrwp_ecs`, `mrwp_local`, `auth_ecs`, `telemetry_verify`) "
+        f"  • Reset downstream Phase 2 steps (`mrwp_ecs`, `mrwp_local`, `auth_ecs`, `auth_ecs_ui`, `telemetry_verify`) "
         f"to track RC{next_rc} automatically ({detail_w})."
     )
     if not as_json:

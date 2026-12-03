@@ -111,7 +111,7 @@ def test_every_report_surface_separates_stress_but_preserves_gate_and_auth():
     assert "[Stress Tests] " + STRESS in cli
     st = ReleaseState(release_id="2026-10")
     st.pipeline_runs = {"rcs": [{"ecs": m["mrwp"]["ECS"], "local": m["mrwp"]["Local"]}]}
-    assert "UI+Stress 66.7%" in _rc_ui_summary(st)["text"]
+    assert "MRWP ECS UI+Stress: 66.7%" in _rc_ui_summary(st)["text"]
     assert "UI+Stress" in H.rc_email_subject(m, gate, auth)
 
 

@@ -266,10 +266,9 @@ def auth_failure_details_html(model):
                if report_only else "")
         note_html = (
             f"All <strong>{len(failures)}</strong> unresolved failing titles. "
-            "Auth gate counts use source executions, not distinct titles."
+            "Auth gate counts use distinct tests (pass-any across retry attempts), matching MRWP."
             if failures else
-            (T.esc("No unresolved failing titles after same-title retry reconciliation. "
-                   "The source-execution failure count and gate percentage above are unchanged.")
+            (T.esc("No unresolved failing titles after same-title retry reconciliation.")
              if failed else "No unresolved failing titles.")
         )
         item_list = (
@@ -283,7 +282,7 @@ def auth_failure_details_html(model):
             f"<strong style='color:#b42318;'>{failed}</strong>"
             f"<span style='color:#98a2b3;'>/{denom}</span> "
             f"<span style='color:#b42318;font-weight:600;'>&middot; {fail_pct}%</span>"
-            f" failed source executions</td></tr></table>"
+            f" failed distinct tests</td></tr></table>"
             f"<div style='font-size:12px;color:#667085;'>{note_html}</div>"
             f"{item_list}</div>")
     return "".join(sections)

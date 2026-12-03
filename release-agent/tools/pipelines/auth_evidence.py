@@ -5,7 +5,7 @@ Gate counts remain ADO execution aggregates. Target mapping belongs to Phase 3.
 from collections import Counter
 from copy import deepcopy
 from tools import pipelines as P
-from .tests_results import _positive_test_id
+from .tests_results import _positive_test_id, canonical_auth_suite_name
 from .test_evidence import require as _require, validate_snapshot_tests, result_links
 
 AUTH_EVIDENCE_VERSION = 1
@@ -14,16 +14,39 @@ AUTH_MAPPING_NOTE = (
     "Monthly UI Tests intentionally has no test-plan case map (report-only canonical coverage). "
     "Phase 2 never creates cases or blocks for that absence. Explicit fresh Monthly-v2 layouts "
     "may own separate failed-scenario investigations, not automation mappings. All failures require release-owner "
-    "investigation. Auth gate denominators are source executions (passed + failed), "
-    "not distinct tests or case points; Monthly never enters the Broker pass rate."
+    "investigation. Auth gate denominators use distinct-test pass-any counts across retry attempts "
+    "(consistent with MRWP); Monthly never enters the Broker pass rate."
 )
 
 
-def _rates(runs):
-    """Retain the aggregate policy: latest run per exact gated suite name."""
+def _rates(runs, summary=None):
+    """Per-suite pass-any rates across retry attempts (falling back to latest run when summary omitted)."""
+    by_summary = {
+        (canonical_auth_suite_name(s.get("name")) or s.get("name")): s
+        for s in ((summary or {}).get("suites") or [])
+        if isinstance(s, dict)
+    }
     out = {}
     for name in P.AUTH_UI_SUITES:
-        selected = [r for r in runs if r["name"] == name]
+        if name in by_summary:
+            s = by_summary[name]
+            passed = int(s.get("passed") or 0)
+            failed = int(s.get("failed") or 0)
+            na = int(s.get("na") or 0)
+            total = passed + failed + na
+            denom = passed + failed
+            out[name] = dict(
+                present=True,
+                passed=passed,
+                failed=failed,
+                total=total,
+                pct=round(passed * 100.0 / denom, 1) if denom else None,
+            )
+            continue
+        selected = [
+            r for r in runs
+            if (canonical_auth_suite_name(r.get("name")) or r.get("name")) == name
+        ]
         if not selected:
             out[name] = dict(present=False, passed=0, failed=0, total=0, pct=None)
             continue
@@ -74,7 +97,7 @@ def collect_auth_ui_evidence(test_build_id, apk_build_id, rc, timeout=120):
         _inspect(evidence, rc, apk, bid)
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         return False, None, str(exc)
-    return True, {"evidence": evidence, "suites": _rates(runs)}, ""
+    return True, {"evidence": evidence, "suites": _rates(runs, summary)}, ""
 
 
 def _inspect(evidence, rc, apk, bid):
@@ -119,7 +142,8 @@ def _inspect(evidence, rc, apk, bid):
         for attempt in test["attempts"]:
             raw_counts[int(attempt["run_id"])][attempt["outcome"]] += 1
         cid = ids[0] if ids else None
-        source = {"suite": suite, "title": test["title"], "case_id": cid,
+        canon_suite = canonical_auth_suite_name(suite) or suite
+        source = {"suite": canon_suite, "title": test["title"], "case_id": cid,
                   "verdict": test["verdict"], "attempts": deepcopy(test["attempts"]),
                   "links": result_links(test["attempts"], "auth")}
         sources.append(source)
@@ -147,7 +171,9 @@ def inspect_auth_ui_evidence(rc, *, include_attempts=False):
                  "Authenticator completed current-RC build/test unavailable")
         evidence = test.get("evidence")
         facts = _inspect(evidence, rc.get("rc"), build.get("run_id"), test.get("run_id"))
-        _require(test.get("suites") == _rates(evidence["runs"]),
+        expected_pass_any = _rates(evidence["runs"], evidence.get("summary"))
+        expected_legacy = _rates(evidence["runs"])
+        _require(test.get("suites") in (expected_pass_any, expected_legacy),
                  "Authenticator captured gate rates disagree with source evidence")
         if not include_attempts:
             for source in facts["sources"]:

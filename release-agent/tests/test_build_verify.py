@@ -171,6 +171,8 @@ def test_phase2_audited_chain_persists_exact_source_outputs_without_framework(
     monkeypatch.setattr(P, "get_stages", lambda *args: (True, stages, ""))
     monkeypatch.setattr(P, "mrwp_run_ids", lambda *args: (
         False, None, "MRWP evidence deliberately unavailable in this focused audit", "fixture"))
+    monkeypatch.setattr(P, "find_auth_ecs_build", lambda *args, **kw: (
+        False, None, "Auth ECS evidence deliberately unavailable in this focused audit"))
     state = ReleaseState(release_id="2026-10", ccd="2026-10-16",
                          owner_email="owner@example.test", versions={"common": "old"})
     _active_phase(state, "build_verify")
@@ -413,55 +415,131 @@ def test_find_auth_ecs_build_matches_live_release_versions(monkeypatch):
 
 
 
-def test_verify_auth_ecs_done_when_both_suites_pass():
-    st, orch = _bv_state({})                                        # uses the SAFE auth_ecs mock
-    out = _bv_build(orch, st, "auth_ecs")
-    assert out["kind"] == "done" and "captured" in out["note"] and "clears the 90% bar" in out["note"]
-    # snapshot landed in the RC iteration under its own 'auth' section
+def test_verify_auth_ecs_and_ui_done_when_both_suites_pass():
+    st, orch = _bv_state({})
+    out_build = _bv_build(orch, st, "auth_ecs")
+    assert out_build["kind"] == "done" and "900010" in out_build["note"]
+    assert st.pipeline_runs["rcs"][-1]["auth"]["build"]["run_id"] == "900010"
+    assert st.pipeline_runs["rcs"][-1]["auth"]["test"] is None
+
+    out_ui = _bv_build(orch, st, "auth_ecs_ui")
+    assert out_ui["kind"] == "done" and "captured" in out_ui["note"] and "clears the 90% bar" in out_ui["note"]
     rc = st.pipeline_runs["rcs"][-1]
     assert rc["auth"]["verdict"] == "clean"
     assert rc["auth"]["build"]["run_id"] == "900010" and rc["auth"]["test"]["run_id"] == "900011"
 
 
-
-
-def test_verify_auth_ecs_captures_and_does_NOT_block_when_below_threshold():
-    """auth_ecs is a DATA-AVAILABILITY check: a sub-90% Firebase result is captured (verdict
-    'attention' stashed) and the step is DONE — it never gates. rc_report makes the decision."""
-    st, orch = _bv_state({"build_verify.auth_ecs": {
-        "auth_build": {"build_id": 900010, "rc": 1, "version": "0.0.02468-rc-RC1-ecs",
-                       "status": "completed", "result": "succeeded"},
-        "test_build": 900011, "suites": _auth_suites(82.76, 100.0)}})
-    out = _bv_build(orch, st, "auth_ecs")
+def test_verify_auth_ecs_ui_captures_and_does_NOT_block_when_below_threshold():
+    """auth_ecs_ui is a DATA-AVAILABILITY check: a sub-90% Firebase result is captured (verdict
+    'attention' stashed) and the step is DONE — rc_report_gate enforces the >=90% threshold."""
+    st, orch = _bv_state({
+        "build_verify.auth_ecs": {
+            "auth_build": {"build_id": 900010, "rc": 1, "version": "0.0.02468-rc-RC1-ecs",
+                           "status": "completed", "result": "succeeded"},
+        },
+        "build_verify.auth_ecs_ui": {
+            "test_build": 900011,
+            "stages": [{"name": "Run standalone UIAutomator E2E tests", "state": "completed", "result": "failed"}],
+            "suites": _auth_suites(82.76, 100.0),
+        },
+    })
+    assert _bv_build(orch, st, "auth_ecs")["kind"] == "done"
+    out = _bv_build(orch, st, "auth_ecs_ui")
     assert out["kind"] == "done" and "BELOW the 90% bar" in out["note"]
     assert st.pipeline_runs["rcs"][-1]["auth"]["verdict"] == "attention"
 
 
+def test_verify_auth_ecs_ui_blocks_on_never_ran_stage_like_mrwp_local():
+    """Like mrwp_local, an aborted Auth UI test pipeline with skipped/pending stages blocks."""
+    st, orch = _bv_state({
+        "build_verify.auth_ecs": {
+            "auth_build": {"build_id": 900010, "rc": 1, "version": "0.0.02468-rc-RC1-ecs",
+                           "status": "completed", "result": "succeeded"},
+        },
+        "build_verify.auth_ecs_ui": {
+            "test_build": 900011,
+            "stages": [
+                {"name": "Validate post-build test configuration", "state": "completed", "result": "failed"},
+                {"name": "Run app-module UI automation", "state": "completed", "result": "skipped"},
+            ],
+        },
+    })
+    assert _bv_build(orch, st, "auth_ecs")["kind"] == "done"
+    out = _bv_build(orch, st, "auth_ecs_ui")
+    assert out["kind"] == "blocked"
+    assert "did NOT run to completion" in out["reason"]
+    assert "Run app-module UI automation" in out["reason"]
 
 
 def test_verify_auth_ecs_records_failed_build_without_blocking():
-    """A completed-but-failed auth build is DATA (recorded, verdict 'attention', no test) and
-    the step is DONE — the RC report consolidates it and decides go/hold."""
+    """A completed-but-failed auth APK build is DATA (recorded, verdict 'attention', no test)
+    and both auth_ecs + auth_ecs_ui complete so rc_report consolidates and holds."""
     st, orch = _bv_state({"build_verify.auth_ecs": {
         "auth_build": {"build_id": 900010, "rc": 1, "version": "0.0.02468-rc-RC1-ecs",
                        "status": "completed", "result": "failed"}}})
     out = _bv_build(orch, st, "auth_ecs")
     assert out["kind"] == "done" and "did not succeed" in out["note"]
+    out_ui = _bv_build(orch, st, "auth_ecs_ui")
+    assert out_ui["kind"] == "done" and "did not succeed" in out_ui["note"]
     auth = st.pipeline_runs["rcs"][-1]["auth"]
     assert auth["verdict"] == "attention" and auth["test"] is None
 
 
-
-
-def test_verify_auth_ecs_holds_when_test_not_run_yet(monkeypatch):
+def test_verify_auth_ecs_ui_holds_when_test_not_run_yet(monkeypatch):
     from tools import pipelines as P
     monkeypatch.setattr(P, "find_auth_ui_test_build",
                         lambda bid, **k: (True, None, "no test yet"))
-    st, orch = _bv_state({"build_verify.auth_ecs": {
-        "auth_build": {"build_id": 900010, "rc": 1, "version": "0.0.02468-rc-RC1-ecs",
-                       "status": "completed", "result": "succeeded"}}})
-    out = _bv_build(orch, st, "auth_ecs")
+    st, orch = _bv_state({
+        "build_verify.auth_ecs": {
+            "auth_build": {"build_id": 900010, "rc": 1, "version": "0.0.02468-rc-RC1-ecs",
+                           "status": "completed", "result": "succeeded"},
+        },
+        "build_verify.auth_ecs_ui": {},
+    })
+    assert _bv_build(orch, st, "auth_ecs")["kind"] == "done"
+    out = _bv_build(orch, st, "auth_ecs_ui")
     assert out["kind"] == "in_progress" and "hasn't appeared yet" in out["note"]
+
+
+def test_auth_suite_normalizer_and_pass_any_across_attempt_runs(monkeypatch):
+    """Renamed ADO test runs ('Authenticator UIAutomator E2E Tests (Firebase, Attempt 1/2)') map
+    to canonical suites and deduplicate retries via distinct_tests_pass_any."""
+    from tools import pipelines as P
+
+    runs_list = [
+        {"id": 501, "name": "Authenticator UIAutomator E2E Tests (Firebase, Attempt 1)", "state": "Completed",
+         "incompleteTests": 0, "build": {"id": 193129143},
+         "totalTests": 2, "passedTests": 1, "notApplicableTests": 0},
+        {"id": 502, "name": "Authenticator UIAutomator E2E Tests (Firebase, Attempt 2)", "state": "Completed",
+         "incompleteTests": 0, "build": {"id": 193129143},
+         "totalTests": 1, "passedTests": 1, "notApplicableTests": 0},
+        {"id": 503, "name": "Authenticator Monthly UI Tests (Firebase, Attempt 1)", "state": "Completed",
+         "incompleteTests": 0, "build": {"id": 193129143},
+         "totalTests": 2, "passedTests": 2, "notApplicableTests": 0},
+    ]
+    by_id = {r["id"]: r for r in runs_list}
+    results_by_run = {
+        501: [{"id": 100001, "automatedTestName": "pkg.E2ETest#testOne", "testCaseTitle": "testOne", "outcome": "Passed"},
+              {"id": 100002, "automatedTestName": "pkg.E2ETest#testFlaky", "testCaseTitle": "testFlaky", "outcome": "Failed"}],
+        502: [{"id": 100001, "automatedTestName": "pkg.E2ETest#testFlaky", "testCaseTitle": "testFlaky", "outcome": "Passed"}],
+        503: [{"id": 100001, "automatedTestName": "pkg.MonthlyTest#testA", "testCaseTitle": "testA", "outcome": "Passed"},
+              {"id": 100002, "automatedTestName": "pkg.MonthlyTest#testB", "testCaseTitle": "testB", "outcome": "Passed"}],
+    }
+    monkeypatch.setattr(P, "_auth_test_source_build_id", lambda _bid, _t=120: 193115754)
+    monkeypatch.setattr(P, "_test_runs", lambda _o, _p, _bid, _t=120: (True, runs_list, ""))
+    monkeypatch.setattr(P, "_ado_rest_get", lambda url, _t=120: (
+        True, by_id[int(url.split("/runs/")[1].split("?")[0])], ""
+    ))
+    monkeypatch.setattr(P, "_run_results", lambda _o, _p, rid, _t=120, **kw: (True, results_by_run[int(rid)], ""))
+
+    ok, cap, det = P.collect_auth_ui_evidence(193129143, 193115754, 1)
+    assert ok and not det
+    assert cap["suites"]["Firebase Test Lab - UIAutomator E2E Tests"] == {
+        "present": True, "passed": 2, "failed": 0, "total": 2, "pct": 100.0,
+    }
+    assert cap["suites"]["Firebase Test Lab - Monthly UI Tests"] == {
+        "present": True, "passed": 2, "failed": 0, "total": 2, "pct": 100.0,
+    }
 
 
 
@@ -586,14 +664,20 @@ def test_rc_ui_gate_and_run_links():
                              {"total": 100, "passed": 100, "failed": 0}))
     assert g0["verdict"] == "clean" and g0["blocking"] is False and g0["pass_pct"] == 100.0
 
-    # 180/200 = 90.0% → exactly at the bar, not clean → warn (non-blocking)
-    g = report.rc_ui_gate(_model({"total": 100, "passed": 100, "failed": 0},
-                            {"total": 100, "passed": 80, "failed": 20}))
+    # Both MRWP legs >= 90% (95% ECS, 90% Local) → warn (non-blocking)
+    g = report.rc_ui_gate(_model({"total": 100, "passed": 95, "failed": 5},
+                            {"total": 100, "passed": 90, "failed": 10}))
     assert g["verdict"] == "warn" and g["blocking"] is False
-    assert g["pass_pct"] == 90.0 and g["ui_total"] == 200
+    assert g["pass_pct"] == 92.5 and g["ui_total"] == 200
     assert "in parallel" in g["detail"]
 
-    # 160/200 = 80% → below the bar → attention (blocking), with the failing suite listed
+    # 100% ECS + 80% Local: pooled would be 90%, MUST block because Local < 90% separately!
+    g_sep = report.rc_ui_gate(_model({"total": 100, "passed": 100, "failed": 0},
+                                {"total": 100, "passed": 80, "failed": 20}))
+    assert g_sep["verdict"] == "attention" and g_sep["blocking"] is True
+    assert "MRWP Local (80.0%)" in g_sep["detail"]
+
+    # 60% ECS + 100% Local → below the bar → attention (blocking), with the failing suite listed
     fail_model = _model({"total": 100, "passed": 60, "failed": 40},
                         {"total": 100, "passed": 100, "failed": 0},
                         ecs_suites=[{"name": "PROD MSAL - RC Broker (API 32)",
@@ -601,11 +685,12 @@ def test_rc_ui_gate_and_run_links():
     g2 = report.rc_ui_gate(fail_model)
     assert g2["verdict"] == "attention" and g2["blocking"] is True and g2["pass_pct"] == 80.0
     assert "BELOW" in g2["detail"] and "PROD MSAL - RC Broker (API 32)" in g2["detail"]
-    # The third exit is an audited human decision, not skipping the report gate.
+    # The third exit requires explicit --override-threshold at rc_report_gate, never skipping the gate.
     assert "rerun --release" in g2["detail"]
     assert "cherry-pick-process-for-broker-libraries" in g2["detail"]
     assert "Owner decision" in g2["detail"] and "rc_report_gate" in g2["detail"]
-    assert "never skip the approval gate" in g2["detail"]
+    assert "--override-threshold" in g2["detail"]
+    assert "Never skip the approval gate" in g2["detail"]
 
     # No UI tests anywhere is unavailable evidence, never a clean pass.
     g3 = report.rc_ui_gate({"mrwp": {"ECS": {"tests": {"categories": {}}},
@@ -649,6 +734,52 @@ def test_rc_report_notifies_then_holds_for_human_gate(tmp_path):
     assert orch.current_phase_id() == "bug_bash"
 
 
+def test_rc_report_gate_blocks_sub_90_leg_without_override_flag(tmp_path):
+    """Normal `approve` at `rc_report_gate` is blocked when any of the 3 UI legs is < 90%,
+    unless `--override-threshold` + non-empty `--comment` is supplied."""
+    from steps.build_verify import _common as K
+    from orchestrator import cli
+
+    st = ReleaseState(release_id="2026-08", ccd="2026-08-26", owner_email="dev@microsoft.com")
+    _ready_for_rc_report(st)
+    _seed_rc_pipeline(st, {"total": 100, "passed": 99, "failed": 1},
+                      {"total": 100, "passed": 95, "failed": 5})
+    rc = K.latest_rc(_context(st))["rc"]
+    _pipeline(K.stash_auth, st, rc, {
+        "build": {"run_id": "900010", "rc": rc, "complete": True, "result": "succeeded"},
+        "test": _auth_test(_auth_suites(22.0, 98.0), rc=rc),
+        "verdict": "attention",
+    })
+    C.save_state(st, str(tmp_path), st.release_id)
+    assert cli.main([
+        "--runs-root", str(tmp_path),
+        "record-step", "--release", st.release_id,
+        "--phase", "build_verify", "--step", "rc_report_notify",
+        "--status", "pass", "--detail", "Sent RC summary",
+    ]) == 0
+
+    st = C.load_state(str(tmp_path), st.release_id)
+    orch = Orchestrator(CONFIG, st, step_defaults={})
+    rep = orch.status_report()
+    assert rep["owner_prompt"]["threshold_blocked"] is True
+    assert any("UIAutomator E2E Tests" in x for x in rep["owner_prompt"]["below_threshold_legs"])
+
+    # Standard approval MUST be rejected when Auth ECS UI E2E is 22% < 90%
+    denied = orch.approve_gate("Looks ok")
+    assert denied.kind == "idle" and "--override-threshold" in denied.message
+    assert not st.is_done("build_verify", "rc_report_gate")
+
+    # --override-threshold without comment is also rejected
+    no_comment = orch.approve_gate("", override_threshold=True)
+    assert no_comment.kind == "idle" and "non-empty `--comment`" in no_comment.message
+
+    # Explicit override with justification succeeds and audits threshold_override=True
+    ok_act = orch.approve_gate("Confirmed lab Key Vault Unauthorized outage", override_threshold=True)
+    assert ok_act.kind == "ran"
+    assert st.is_done("build_verify", "rc_report_gate")
+    assert st.gate_decisions[-1]["threshold_override"] is True
+
+
 def test_rc_report_notify_includes_summary_and_pipeline_links():
     import steps as _steps
     from orchestrator.outcomes import as_dict
@@ -665,7 +796,7 @@ def test_rc_report_notify_includes_summary_and_pipeline_links():
     assert ("Summary: MRWP ECS: 95.0% pass (UI+Stress); MRWP Local: 95.0% pass (UI+Stress); "
             "Authenticator ECS: pass (97.0% lowest-suite pass).") in message
     assert "Pipeline runs:" in message
-    assert "Scout bot" in out["summary"]
+    assert "Teams" in out["summary"]
     assert out["record_as"] == "rc_report_notify" and out["outbound"] is True
 
 
@@ -674,7 +805,7 @@ def test_rc_report_notify_has_step_knowledge():
 
     k = kb.get_knowledge("build_verify", "rc_report_notify")
 
-    assert k and "Scout bot" in k["summary"]
+    assert k and "Teams" in k["summary"]
     assert "summary" in k["what"]
 
 

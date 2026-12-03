@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import fields
 
+from .authority import PipelineSlot
 from .evidence import BrokerResource, PipelineEvidence, ReleaseVersions, StepData, UIFailureReminder
 from .step_context import EvidenceCommitter, EvidenceView, ReleaseView, StepEvidence, freeze, thaw
 
@@ -191,6 +192,26 @@ def _validate_pipeline_scope(slot, previous, proposed):
     if not slot.rc_lane:
         old.pop(lane, None)
         new.pop(lane, None)
+    elif slot == PipelineSlot.AUTH_UI:
+        old_rcs = old.pop("rcs", [])
+        new_rcs = new.pop("rcs", [])
+        if (not isinstance(new_rcs, list) or not isinstance(old_rcs, list)
+                or len(new_rcs) != len(old_rcs)
+                or any(not isinstance(entry, dict) for entry in (*old_rcs, *new_rcs))):
+            raise ValueError("Pipeline AUTH_UI evidence requires an existing RC record")
+        for index, entry in enumerate(new_rcs):
+            old_entry = old_rcs[index]
+            preserved = {k: v for k, v in entry.items() if k not in ("auth", "resolved_at")}
+            baseline = {k: v for k, v in old_entry.items() if k not in ("auth", "resolved_at")}
+            if preserved != baseline:
+                raise ValueError("Pipeline update changed another producer's RC evidence")
+            old_auth = dict(old_entry.get("auth") or {})
+            new_auth = dict(entry.get("auth") or {})
+            for subkey in ("test", "verdict", "resolved_at"):
+                old_auth.pop(subkey, None)
+                new_auth.pop(subkey, None)
+            if old_auth != new_auth:
+                raise ValueError("Pipeline AUTH_UI update changed auth.build evidence owned by auth_ecs")
     else:
         old_rcs = old.pop("rcs", [])
         new_rcs = new.pop("rcs", [])

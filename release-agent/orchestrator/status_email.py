@@ -134,27 +134,102 @@ def _github_release_links(state):
     return out
 
 
-def _rc_ui_summary(state):
-    """A '{text}' item summarizing the combined RC UI+Stress pass rate (ECS + Local),
-    from the stored latest-RC test data. None when not available."""
+def _auth_ui_item_and_hold(auth: dict) -> tuple[Optional[dict], Optional[str]]:
+    """Return `(detail_item, hold_reason)` for `rcs[-1]['auth']`, or `(None, None)` if absent."""
+    if not isinstance(auth, dict) or not auth:
+        return None, None
+    build = auth.get("build") or {}
+    b_res = build.get("result")
+    if b_res in ("failed", "canceled"):
+        return (
+            {"text": f"Auth ECS UI: APK build {b_res} (gate ≥90% 🔴)"},
+            f"Auth ECS APK build {b_res}",
+        )
+    test = auth.get("test")
+    if not isinstance(test, dict) or not isinstance(test.get("suites"), dict):
+        if build.get("run_id"):
+            return {"text": "Auth ECS UI: pending post-build test run ⏳"}, None
+        return None, None
+    from tools.pipelines import AUTH_UI_PASS_THRESHOLD, AUTH_UI_SUITES
+    suites = test["suites"]
+    parts = []
+    failing = []
+    short_labels = {
+        "Firebase Test Lab - UIAutomator E2E Tests": "E2E",
+        "Firebase Test Lab - Monthly UI Tests": "Monthly",
+    }
+    for sname in AUTH_UI_SUITES:
+        s = suites.get(sname) or {}
+        short = short_labels.get(sname, sname.replace("Firebase Test Lab - ", ""))
+        if not s.get("present"):
+            parts.append(f"{short} no result 🔴")
+            failing.append(f"{short} missing")
+            continue
+        p = s.get("passed", 0) or 0
+        f = s.get("failed", 0) or 0
+        denom = p + f
+        pct = round(p * 100.0 / denom, 1) if denom else None
+        if pct is None:
+            parts.append(f"{short} n/a 🔴")
+            failing.append(f"{short} n/a")
+        else:
+            ok = pct >= AUTH_UI_PASS_THRESHOLD
+            parts.append(f"{short} {pct}% ({p}/{denom} {'✅' if ok else '🔴'})")
+            if not ok:
+                failing.append(f"{short} {pct}% < {AUTH_UI_PASS_THRESHOLD:.0f}%")
+    overall_ok = not failing and auth.get("verdict") != "attention"
+    gate_icon = "✅" if overall_ok else "🔴"
+    text = f"Auth ECS UI: {' · '.join(parts)} (gate ≥90% {gate_icon})"
+    hold = f"Auth ECS UI ({', '.join(failing)})" if failing else (
+        "Auth ECS UI below threshold" if not overall_ok else None
+    )
+    return {"text": text}, hold
+
+
+def _rc_ui_summary_items(state) -> tuple[list[dict], list[str]]:
+    """Return `(detail_items, hold_reasons)` showing all 3 UI test legs separately:
+    `MRWP ECS`, `MRWP Local`, and `Auth ECS UI`."""
     rcs = (getattr(state, "pipeline_runs", None) or {}).get("rcs") or []
     if not rcs:
-        return None
+        return [], []
     cur = rcs[-1]
-    passed = total = 0
     from tools.pipelines import ui_stress_counts
-    for slot in ("ecs", "local"):
+
+    items: list[dict] = []
+    holds: list[str] = []
+    for slot, label in (("ecs", "MRWP ECS"), ("local", "MRWP Local")):
+        lane = cur.get(slot)
+        if not isinstance(lane, dict) or not lane:
+            continue
         try:
-            ui = ui_stress_counts((cur.get(slot) or {}).get("tests"))
+            ui = ui_stress_counts(lane.get("tests"))
         except ValueError:
-            return {"text": "UI+Stress evidence unavailable; refresh RC verification"}
-        passed += ui.get("passed", 0) or 0
-        total += ui.get("total", 0) or 0
-    if not total:
-        return None
-    pct = round(passed * 100.0 / total, 1)
-    gate = "✅" if pct >= 90 else "🔴"
-    return {"text": f"UI+Stress {pct}% ({passed}/{total}, gate ≥90% {gate})"}
+            items.append({"text": f"{label} UI+Stress: evidence unavailable 🔴"})
+            holds.append(f"{label} evidence unavailable")
+            continue
+        passed = ui.get("passed", 0) or 0
+        total = ui.get("total", 0) or 0
+        if not total:
+            continue
+        pct = round(passed * 100.0 / total, 1)
+        ok = pct >= 90.0
+        gate = "✅" if ok else "🔴"
+        items.append({"text": f"{label} UI+Stress: {pct}% ({passed}/{total}, gate ≥90% {gate})"})
+        if not ok:
+            holds.append(f"{label} {pct}% < 90%")
+
+    auth_item, auth_hold = _auth_ui_item_and_hold(cur.get("auth") or {})
+    if auth_item is not None:
+        items.append(auth_item)
+    if auth_hold:
+        holds.append(auth_hold)
+    return items, holds
+
+
+def _rc_ui_summary(state):
+    """Backwards-compatible single-item accessor returning the first UI summary line if present."""
+    items, _ = _rc_ui_summary_items(state)
+    return items[0] if items else None
 
 
 def _getdata(state, phase, step):
@@ -178,9 +253,11 @@ def _bugbash_date(state):
 
 
 def _rc_build_links(state):
-    """[{text,url}] for the ECS + Local RC build runs (from the latest RC record)."""
+    """[{text,url}] for the MRWP ECS, MRWP Local, and Authenticator ECS build/UI runs."""
     from tools.coordinates import coords
+    from tools.pipelines import AUTH_ORG, AUTH_PROJECT
     eng = f"{coords.org_url('engineering')}/{coords.project('engineering')}"
+    auth_base = f"{AUTH_ORG}/{AUTH_PROJECT}"
     rcs = (getattr(state, "pipeline_runs", None) or {}).get("rcs") or []
     if not rcs:
         return []
@@ -190,6 +267,13 @@ def _rc_build_links(state):
         rid = (cur.get(slot) or {}).get("run_id")
         if rid:
             out.append({"text": label, "url": f"{eng}/_build/results?buildId={rid}&view=results"})
+    auth = cur.get("auth") or {}
+    ab = (auth.get("build") or {}).get("run_id")
+    if ab:
+        out.append({"text": "Auth ECS Build", "url": f"{auth_base}/_build/results?buildId={ab}&view=results"})
+    at = (auth.get("test") or {}).get("run_id")
+    if at:
+        out.append({"text": "Auth ECS UI", "url": f"{auth_base}/_build/results?buildId={at}&view=results"})
     return out
 
 
@@ -242,10 +326,7 @@ def milestones(
         ]
 
     if stage == "final":
-        rc_details = []
-        ui = _rc_ui_summary(state)
-        if ui:
-            rc_details.append(ui)
+        rc_details, _ = _rc_ui_summary_items(state)
         pub_details = _github_release_links(state) or _release_branch_links(state)
         return [
             {"id": "code_complete", "label": "Code Complete", "status": "complete", "date": ccd_str, "details": []},
@@ -272,17 +353,20 @@ def milestones(
         ("build_verify", "mrwp_ecs"),
         ("build_verify", "mrwp_local"),
         ("build_verify", "auth_ecs"),
+        ("build_verify", "auth_ecs_ui"),
         ("build_verify", "rc_report_notify"),
         ("build_verify", "rc_report_gate"),
     ]
     auto_status = _roll_up(state, auto_steps, phase_order, selection)
     if cur_phase == "build_verify" and stalled_phase == "build_verify" and auto_status != "complete":
         auto_status = "blocked"
-    rc_details = _rc_build_links(state) + _release_branch_links(state)
-    ui = _rc_ui_summary(state)
-    if ui:
-        rc_details = [ui] + rc_details
-    if auto_status == "blocked":
+    ui_items, ui_holds = _rc_ui_summary_items(state)
+    rc_details = list(ui_items) + _rc_build_links(state) + _release_branch_links(state)
+    if auto_status != "complete" and ui_holds:
+        rc_details = [
+            {"text": f"On hold — {'; '.join(ui_holds)} (investigating failing UI tests before RC sign-off)."}
+        ] + rc_details
+    elif auto_status == "blocked":
         rc_details = [{"text": "Investigating RC build/test validation; release team actively triaging."}] + rc_details
 
     # 3. Manual Test Pass (Phase 3 `bug_bash`)
@@ -354,6 +438,8 @@ def current_status_line(state, phase_order, ms, *, stage: str = "daily", ccd_lon
     done = [m["label"] for m in ms if m["status"] == "complete"]
     in_prog = [m["label"] for m in ms if m["status"] == "in_progress"]
     blocked = [m["label"] for m in ms if m["status"] == "blocked"]
+    auto_ms = next((m for m in ms if m.get("id") == "automated_test_pass"), None)
+    _, ui_holds = _rc_ui_summary_items(state)
     parts = []
     if blocked:
         parts.append("Blocked on " + ", ".join(blocked) + ".")
@@ -361,6 +447,8 @@ def current_status_line(state, phase_order, ms, *, stage: str = "daily", ccd_lon
         parts.append("In progress: " + ", ".join(in_prog) + ".")
     elif done and not blocked:
         parts.append("Completed " + done[-1] + ".")
+    if auto_ms and auto_ms.get("status") != "complete" and ui_holds:
+        parts.append(f"Automated Test Pass on hold pending UI test threshold (≥90%): {'; '.join(ui_holds)}.")
     return " ".join(parts) or "Release in progress."
 
 

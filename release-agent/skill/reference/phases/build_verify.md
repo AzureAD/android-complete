@@ -2,39 +2,47 @@
 
 Normal phase progression opens at CCD+1. The declared capture dependencies are:
 `checker_fired` → `orchestrator_health` → (`mrwp_ecs` and `mrwp_local` in parallel);
-`auth_ecs` depends on `mrwp_ecs`; `telemetry_verify` depends on `auth_ecs`;
-`rc_report_notify` depends on `[mrwp_ecs, mrwp_local, auth_ecs, telemetry_verify]`; and
-`rc_report_gate` depends on `[telemetry_verify, rc_report_notify]`.
+`auth_ecs` (APK build `475778`, depends on `mrwp_ecs`) unlocks both `telemetry_verify` and
+`auth_ecs_ui` (post-build Firebase UI tests `444678`);
+`rc_report_notify` depends on `[mrwp_ecs, mrwp_local, auth_ecs, auth_ecs_ui, telemetry_verify]`; and
+`rc_report_gate` depends on `[rc_report_notify]`.
 Use the returned task/continuation rather than discovering later stages from memory.
 
 An in-progress build is waiting, not an aborted pipeline. A completed run with
-unexecuted required stages is a real collection failure. Actual evaluated test
-failures are report data; report publication is not a quality approval.
+unexecuted required stages (`stage_completion` on `mrwp_ecs`, `mrwp_local`, and `auth_ecs_ui`)
+is a real collection failure (`Blocked`). Actual evaluated test failures are captured as report data
+using `distinct_tests_pass_any` across retry attempts (`Attempt 1`, `Attempt 2`, ...).
 
 ## Capture one operation
 
 `task --release <id> --phase build_verify --step <id>` runs that read-only capture
-when its business inputs are available. It does not execute sibling tasks.
-Retain exact run IDs, RC identity, source links, and complete mapped test evidence.
-Never replace missing source data with a previous RC's successful result.
+when its business inputs are available. To re-read UI test retries without invalidating
+`auth_ecs` or `telemetry_verify`, run `rerun --release <id> --phase build_verify --step auth_ecs_ui --reason "..."`
+(optionally `--param test_build_id=<id>`).
 
 ## Telemetry (`telemetry_verify`)
 
 `telemetry_verify` runs automatically in-process (`kind: auto`) via Copilot Agency
-(`agency.exe mcp kusto`) right after `auth_ecs`, using the captured current Authenticator
-APK version (`loadaccountsoperations | where AppInfo_Version == "<ver>" | count`).
+(`agency.exe mcp kusto`) right after `auth_ecs` (without waiting for `auth_ecs_ui`), using the
+captured current Authenticator APK version (`loadaccountsoperations | where AppInfo_Version == "<ver>" | count`).
 Positive row count completes the step; zero/failed evidence blocks for owner attention
 (and automatically re-checks on subsequent `release-drainer` ticks).
 
 ## RC summary notification (`rc_report_notify`)
 
-Once `auth_ecs` finishes, run `deliver-step --release <id> --phase build_verify --step rc_report_notify --json` (or `next --release <id> --deliver --json`) so Python delivers the RC summary directly via Agency MCP and records completion with no SharePoint upload or confirmation prompt.
+Once `mrwp_ecs`, `mrwp_local`, `auth_ecs`, `auth_ecs_ui`, and `telemetry_verify` finish, run
+`next --release <id> --deliver --json` so Python delivers the RC summary to Teams and emails
+the full HTML RC report directly via Agency MCP.
 
-## Quality remains a human gate
+## Separate 3-leg `>=90%` quality gate (`rc_report_gate`)
 
-`rc_report_gate` is a distinct human approve/deny decision after current report
-delivery and the independent telemetry prerequisite. Reporting does not approve it,
-waive missing evidence, remove RC tags, or authorize publication.
+All three UI test legs are reported and gated **separately** against the `>=90%` bar:
+1. **MRWP ECS** (`UI+Stress >= 90%`, `distinct_tests_pass_any`)
+2. **MRWP Local** (`UI+Stress >= 90%`, `distinct_tests_pass_any`)
+3. **Authenticator ECS UI** (both `UIAutomator E2E Tests >= 90%` and `Monthly UI Tests >= 90%`, `distinct_tests_pass_any`)
+
+Standard `approve --release <id>` at `rc_report_gate` is **rejected** if any of the three legs is below `90%`. Only if the team confirms lab/infra flakiness after reviewing failing tests and Kusto telemetry may the owner explicitly pass:
+`approve --release <id> --override-threshold --comment "<why>" --json`
 
 A new RC invalidates its real business consumers. An unchanged readback or cosmetic
 report/communication refresh does not erase unrelated completed work.

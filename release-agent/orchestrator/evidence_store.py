@@ -33,11 +33,14 @@ def _summary(snapshot, lane):
         result = _select(snapshot, ("build", "verdict", "resolved_at", "error"))
         test = snapshot.get("test")
         if isinstance(test, dict):
-            result["test"] = _select(test, ("run_id", "complete", "error"))
+            result["test"] = _select(
+                test,
+                ("run_id", "apk_build_id", "complete", "ran", "total", "failed_stages", "yellow_stages", "never_ran", "error"),
+            )
             suites = test.get("suites")
             if isinstance(suites, dict):
                 result["test"]["suites"] = {
-                    name: _select(suite, ("present", "total", "passed", "failed", "pct"))
+                    name: _select(suite, ("present", "total", "passed", "failed", "pct", "count_basis", "result_entries"))
                     for name, suite in suites.items() if isinstance(suite, dict)
                 }
         elif "test" in snapshot:

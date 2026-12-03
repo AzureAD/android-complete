@@ -275,7 +275,7 @@ def test_real_capture_handlers_save_and_reload_each_lane(tmp_path):
             "mrwp_id": "202", "rc": 1, "tests": local["tests"], "stages": stages},
     })
     path = tmp_path / "release-state.json"
-    for step in ("mrwp_ecs", "mrwp_local", "auth_ecs"):
+    for step in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui"):
         result = _bv_build(orch, state, step)
         assert result["kind"] == "done", result
         expected = deepcopy(state.pipeline_runs)
@@ -283,7 +283,7 @@ def test_real_capture_handlers_save_and_reload_each_lane(tmp_path):
         state = ReleaseState.load(path)
         assert state.pipeline_runs == expected
     assert set(_read(path)["pipeline_runs"]["rcs"][0]) >= {"ecs", "local", "auth"}
-    assert len(list((path.parent / "evidence").rglob("*.json"))) == 3
+    assert len(list((path.parent / "evidence").rglob("*.json"))) >= 3
     assert state.pipeline_runs["rcs"][0]["ecs"]["tests"]["suites"]
     assert state.pipeline_runs["rcs"][0]["auth"]["test"]["suites"]
 

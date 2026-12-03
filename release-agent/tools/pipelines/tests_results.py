@@ -290,10 +290,40 @@ def _msal_variant(run_name):
     return None
 
 
+_ATTEMPT_SUFFIX_RE = _re_mod.compile(
+    r"\s*\((?:[^()]*,\s*)?attempt\s+\d+\)\s*$",
+    _re_mod.IGNORECASE,
+)
+
+
+def canonical_auth_suite_name(name):
+    """Map legacy or Attempt-suffixed Authenticator Firebase run names to `AUTH_UI_SUITES`."""
+    raw = ((name or "").split(" # ")[0].strip())
+    stripped = _ATTEMPT_SUFFIX_RE.sub("", raw).strip()
+    low = stripped.lower()
+    if low in (
+        "firebase test lab - uiautomator e2e tests",
+        "authenticator uiautomator e2e tests",
+    ):
+        return "Firebase Test Lab - UIAutomator E2E Tests"
+    if low in (
+        "firebase test lab - monthly ui tests",
+        "authenticator monthly ui tests",
+    ):
+        return "Firebase Test Lab - Monthly UI Tests"
+    return None
+
+
 def _suite_base_name(name):
     """The test API returns the same suite as several runs, each named
-    '<suite> # <buildlabel>' — strip the ' # …' run suffix so same-suite runs merge."""
-    return ((name or "").split(" # ")[0].strip()) or "(unnamed suite)"
+    '<suite> # <buildlabel>' or '<suite> (Firebase, Attempt N)' — strip retry suffixes
+    and canonicalize Authenticator Firebase suite names so same-suite retries merge."""
+    canon = canonical_auth_suite_name(name)
+    if canon:
+        return canon
+    raw = ((name or "").split(" # ")[0].strip())
+    stripped = _ATTEMPT_SUFFIX_RE.sub("", raw).strip()
+    return stripped or "(unnamed suite)"
 
 
 def get_failed_tests(org, project, build_id, timeout=90):
@@ -302,4 +332,4 @@ def get_failed_tests(org, project, build_id, timeout=90):
     ok, summary, detail = _pp.get_test_summary(org, project, build_id, timeout)
     return (ok, summary["failed_suites"] if ok else None, detail)
 
-__all__ = ['TEST_CATEGORIES', 'TEST_CATEGORY_BASIS', 'MRWP_COUNT_BASIS', '_CATEGORY_LABEL', '_NA_OUTCOMES', '_UI_API_RE', '_VERSION_KEYS', '_msal_variant', '_run_results', '_test_runs', '_suite_base_name', '_ui_case_id_from_result', 'classify_test_run', 'ui_stress_counts', 'format_release_versions', 'format_versions', 'get_failed_tests', 'get_test_summary', 'summarize_test_runs', 'reconcile_retries']
+__all__ = ['TEST_CATEGORIES', 'TEST_CATEGORY_BASIS', 'MRWP_COUNT_BASIS', '_CATEGORY_LABEL', '_NA_OUTCOMES', '_UI_API_RE', '_VERSION_KEYS', '_msal_variant', '_run_results', '_test_runs', '_suite_base_name', '_ui_case_id_from_result', 'canonical_auth_suite_name', 'classify_test_run', 'ui_stress_counts', 'format_release_versions', 'format_versions', 'get_failed_tests', 'get_test_summary', 'summarize_test_runs', 'reconcile_retries']

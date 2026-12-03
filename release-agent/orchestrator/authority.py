@@ -19,10 +19,11 @@ class PipelineSlot(str, Enum):
     ECS = "ecs"
     LOCAL = "local"
     AUTH = "auth"
+    AUTH_UI = "auth_ui"
 
     @property
     def rc_lane(self):
-        return self in (self.ECS, self.LOCAL, self.AUTH)
+        return self in (self.ECS, self.LOCAL, self.AUTH, self.AUTH_UI)
 
 
 @dataclass(frozen=True)

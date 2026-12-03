@@ -275,7 +275,10 @@ def cmd_approve(args):
             else:
                 print(msg)
             return 1
-    act = orch.approve_gate(args.comment or "")
+    act = orch.approve_gate(
+        args.comment or "",
+        override_threshold=bool(getattr(args, "override_threshold", False)),
+    )
     if act.kind == "idle":
         if getattr(args, "json", False):
             print(_json.dumps({"status": "needs_input", "summary": act.message,
@@ -523,6 +526,11 @@ def register(sub):
     a.add_argument("--release", required=True)
     a.add_argument("--as-of", default=None, help="Simulated clock (YYYY-MM-DD); default today")
     a.add_argument("--comment", default="")
+    a.add_argument(
+        "--override-threshold",
+        action="store_true",
+        help="Explicitly override a sub-90%% UI leg at build_verify.rc_report_gate (requires --comment)",
+    )
     a.add_argument("--json", action="store_true")
     a.set_defaults(func=cmd_approve)
 

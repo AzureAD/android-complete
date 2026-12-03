@@ -299,6 +299,8 @@ def _default_pipeline_key(phase_id: str, step_id: str) -> str:
             return "mrwp"
         if step_id == "auth_ecs":
             return "auth_build"
+        if step_id == "auth_ecs_ui":
+            return "auth_test"
     if phase_id == "ccd" and step_id in ("localization", "localization_pr"):
         return "localization"
     if phase_id == "rollout_start" and step_id in (
@@ -357,7 +359,10 @@ def _resolve_build_targets_for_step(
     elif phase_id == "build_verify" and step_id == "auth_ecs":
         auth = rc.get("auth") or {}
         _add("Authenticator ECS Build", "auth_build", step_data.get("build_id") or ((auth.get("build") or {}).get("run_id")))
+    elif phase_id == "build_verify" and step_id == "auth_ecs_ui":
+        auth = rc.get("auth") or {}
         _add("Authenticator ECS UI Tests", "auth_test", step_data.get("test_build_id") or ((auth.get("test") or {}).get("run_id")))
+        _add("Authenticator ECS Build", "auth_build", (auth.get("build") or {}).get("run_id"))
     elif phase_id == "ccd" and step_id in ("localization", "localization_pr"):
         _add("OneLocBuild Localization", "localization", step_data.get("build_id") or step_data.get("run_id"))
     elif phase_id == "finalize" and step_id == "orchestrator_finalization":
@@ -803,7 +808,7 @@ def compute_step_failure_signature(
     rec = orch.state.get_step(phase_id, step_id)
     if phase_id == "build_verify" and step_id in ("rc_report_notify", "rc_report_gate"):
         # RC test-failure synthesis applies once the 3 test legs are done and at least 1 failure exists.
-        for req_step in ("mrwp_ecs", "mrwp_local", "auth_ecs"):
+        for req_step in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui"):
             if orch.state.get_step("build_verify", req_step).status not in ("done", "skipped"):
                 return None
         clusters = collect_rc_test_clusters(runs_root, orch.state.release_id, orch.state)
@@ -1224,9 +1229,9 @@ def collect_step_evidence(
 
     rc_context = resolve_rc_context(orch.state) if phase_id == "build_verify" else None
     sibling_context = None
-    if phase_id == "build_verify" and target_step in ("mrwp_ecs", "mrwp_local", "auth_ecs"):
+    if phase_id == "build_verify" and target_step in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui"):
         blocked_siblings: list[dict[str, Any]] = []
-        for cand in ("mrwp_ecs", "mrwp_local", "auth_ecs"):
+        for cand in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui"):
             if cand == target_step:
                 continue
             cand_rec = orch.state.get_step("build_verify", cand)
@@ -1276,7 +1281,7 @@ def collect_step_evidence(
 
     test_clusters = (
         collect_rc_test_clusters(runs_root, orch.state.release_id, orch.state)
-        if (is_rc_failures or (phase_id == "build_verify" and target_step in ("mrwp_ecs", "mrwp_local", "auth_ecs")))
+        if (is_rc_failures or (phase_id == "build_verify" and target_step in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui")))
         else None
     )
     if is_rc_failures:
@@ -1693,11 +1698,12 @@ def synthesize_rc_recovery_plan(
          a standalone MRWP (`2519`) run on a single leg instead of advancing both legs together
          via Stage `Trigger RC Testing` on the Release Orchestrator (`retrigger-rc`).
     """
-    rc_steps = ("build_verify.mrwp_ecs", "build_verify.mrwp_local", "build_verify.auth_ecs")
+    rc_steps = ("build_verify.mrwp_ecs", "build_verify.mrwp_local", "build_verify.auth_ecs", "build_verify.auth_ecs_ui")
     leg_labels = {
         "build_verify.mrwp_ecs": "Verify MRWP (ECS)",
         "build_verify.mrwp_local": "Verify MRWP (Local)",
-        "build_verify.auth_ecs": "Verify Authenticator ECS build + UI tests",
+        "build_verify.auth_ecs": "Verify Authenticator ECS APK build",
+        "build_verify.auth_ecs_ui": "Verify Authenticator ECS UI tests",
     }
     legs: list[dict[str, Any]] = []
     if blocked_items is not None:

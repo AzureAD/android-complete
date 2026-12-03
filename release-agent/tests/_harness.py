@@ -139,8 +139,14 @@ _SAFE_AGENTS = {
                   "categories": {"ui": {"total": 100, "passed": 98, "failed": 2}}}},
     "build_verify.auth_ecs": {
         "auth_build": {"build_id": 900010, "rc": 1, "version": "0.0.02468-rc-RC1-ecs",
-                       "status": "completed", "result": "succeeded"},
+                       "status": "completed", "result": "succeeded"}},
+    "build_verify.auth_ecs_ui": {
         "test_build": 900011,
+        "stages": [
+            {"name": "Validate post-build test configuration", "state": "completed", "result": "succeeded"},
+            {"name": "Run app-module UI automation", "state": "completed", "result": "succeeded"},
+            {"name": "Run standalone UIAutomator E2E tests", "state": "completed", "result": "failed"},
+        ],
         "suites": {
             "Firebase Test Lab - UIAutomator E2E Tests":
                 {"present": True, "passed": 96, "failed": 4, "total": 100, "pct": 96.0},
@@ -228,8 +234,8 @@ _SAFE_AGENTS = {
     "finalize.final_status_email": {"outcome": "done", "note": "closing status email sent (test)"},
 
 }
-_SAFE_AGENTS["build_verify.auth_ecs"]["capture"] = _auth_capture(
-    _SAFE_AGENTS["build_verify.auth_ecs"]["suites"])
+_SAFE_AGENTS["build_verify.auth_ecs_ui"]["capture"] = _auth_capture(
+    _SAFE_AGENTS["build_verify.auth_ecs_ui"]["suites"])
 
 
 
@@ -431,10 +437,14 @@ def _bv_build(orch, st, sid):
     from tests import _fixtures as mockctx
     from orchestrator.outcomes import as_dict
     inputs = dict(orch.step_defaults.get(f"build_verify.{sid}", {}))
-    if sid == "auth_ecs" and "suites" in inputs:
-        inputs["capture"] = _auth_capture(inputs["suites"],
-            rc=inputs["auth_build"]["rc"], apk=inputs["auth_build"]["build_id"],
-            build=inputs["test_build"])
+    if sid == "auth_ecs_ui" and "suites" in inputs and "capture" not in inputs:
+        rc_entry = (st.pipeline_runs.get("rcs") or [{"rc": 1}])[-1]
+        auth_b = ((rc_entry.get("auth") or {}).get("build") or {})
+        rc_n = auth_b.get("rc") or rc_entry.get("rc") or 1
+        apk_id = auth_b.get("run_id") or 900010
+        inputs["capture"] = _auth_capture(
+            inputs["suites"], rc=rc_n, apk=apk_id, build=inputs["test_build"]
+        )
         inputs["suites"] = inputs["capture"]["suites"]
     with mockctx.active(inputs):
         return as_dict(_invoke(_steps.get_step("build_verify", sid).build, st))

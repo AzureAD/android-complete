@@ -6,7 +6,7 @@
 
 ## 1. Current Project Status & Live Integrations
 
-- **Production-Ready v2 Engine (`8 phases`, `63 steps`, `100%` `config/knowledge.yaml` SOP coverage):**
+- **Production-Ready v2 Engine (`8 phases`, `64 steps`, `100%` `config/knowledge.yaml` SOP coverage):**
   - Phases `0`–`6` (`preflight`, `ccd`, `build_verify`, `bug_bash`, `finalize`, `rollout_start`, `monitor`) have full provider-backed automation, owner-approved checked writes, and `rerun` / `skip` / `complete-manually` controls. Phase `7` (`partner`) has curated EngHub runbook coverage (`config/knowledge.yaml` + `skill/reference/phases/partner.md`) and a documented Tier 1 / Tier 2 automation roadmap (Section 4).
   - **Uniform `--json` CLI surface** across all commands, packaged in `release-agent/pyproject.toml` and gated in CI via `.github/workflows/release-agent-ci.yml` (`python -m pytest --validation-suite=full -q`).
 - **Google Play Console Read-Only API is LIVE (`OSGS #65536890` Completed):**
@@ -45,7 +45,7 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 - Controls all outbound recipients, Teams targets, artifact naming prefixes, and optional local `step_defaults`:
   - **`active_profile: test` (safe default):** Prefixes subjects/plans/suites/wiki pages with `[TEST] `, redirects emails to `@owner`, routes Teams messages to `"self"` (`48:notes`), and disables `@`-mentions (`announcement_cc_mode: "off"`). Tracked `step_defaults` is `{}` so test runs always perform live build discovery and use dynamic release/CCD `[TEST] ` plan & suite names (never stale/cached builds).
   - **`active_profile: prod`:** Targets live distribution lists (`authsdkrelease@microsoft.com`, `androididentity@microsoft.com`), production Teams chats/channels, and real `@`-mentions, and strictly ignores any `step_defaults` even if `config/environment.local.yaml` exists.
-- One-off build pins (`run_id` / `build_id`) or custom plan/suite names (`name`) can be passed cleanly at runtime via `rerun --param key=value` across Phase 2/3/5 (`checker_fired`, `orchestrator_health`, `mrwp_ecs`, `mrwp_local`, `auth_ecs`, `clone_plans_broker`, `clone_plans_auth`, `identify_auth_build`).
+- One-off build pins (`run_id` / `build_id` / `test_build_id`) or custom plan/suite names (`name`) can be passed cleanly at runtime via `rerun --param key=value` across Phase 2/3/5 (`checker_fired`, `orchestrator_health`, `mrwp_ecs`, `mrwp_local`, `auth_ecs`, `auth_ecs_ui`, `clone_plans_broker`, `clone_plans_auth`, `identify_auth_build`).
 - Inspect or switch via CLI:
   - `python -m orchestrator.cli environment [--release <id>] [--json]`
   - `python -m orchestrator.cli set-profile --profile test|prod`
@@ -70,7 +70,7 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 |---|---|---|
 | **0. `preflight`** | `CCD-7` | `notice`, `flight_reminder`, `lockdown` (CCOA browser SSO scrape), `breaking`, `cg`, `oneauth_access`, `cron` (Calendar Checker def **`3155`**), `vitals` (`confirm_reminders` removed). |
 | **1. `ccd`** | `CCD` | `final_reminder`, `pr_reminder` (2-point Code Reviews message; localization cutoff point removed), `localization` (def `405133`), `localization_pr` (tracks PR merge; depends on `localization`). |
-| **2. `build_verify`** | `CCD+1` | `checker_fired` (`3155`) → `orchestrator_health` (`2828`) → `mrwp_ecs` & `mrwp_local` (`2519`) → `auth_ecs` (`475778`/`444678`, depends on `mrwp_ecs`) → `telemetry_verify` (ADX) → `rc_report_notify` → `rc_report_gate`. |
+| **2. `build_verify`** | `CCD+1` | `checker_fired` (`3155`) → `orchestrator_health` (`2828`) → `mrwp_ecs` & `mrwp_local` (`2519`); `auth_ecs` (`475778` APK build, depends on `mrwp_ecs`) unlocks `telemetry_verify` (ADX) and `auth_ecs_ui` (`444678` Firebase UI tests, `stage_completion` + `pass-any` across `Attempt N` runs) → `rc_report_notify` → `rc_report_gate` (enforces separate `>=90%` across all 3 UI legs; `--override-threshold --comment` required to accept confirmed lab flake). |
 | **3. `bug_bash`** | after P2 | `clone_plans_broker`, `clone_plans_auth` → `ui_test_status` → `distribute_tests` → `send_invite` → `activate_chat` → `bugbash_updates` & `notify_native_auth` → `native_auth_signoff` → `bugbash_complete` (`ui_failures` removed). |
 | **4. `finalize`** | after P3 | `remove_rc_tags_gate` → `orchestrator_finalization` → `integ_prs` → `integ_prs_merged` → `publish_notes_gate` (`verify_release_notes`), `verify_pub`, `oneauth_common_pr` → `release_announcement` → `final_status_email`. |
 | **5. `rollout_start`** | after P4 | `identify_auth_build` (def `475778`, depends on `finalize.integ_prs_merged`) → `tag_authenticator`, `wiki_payload`, `signoff_start` (def `397224`) → `upload_alpha` → `verify_alpha_uploaded` → `upload_whats_new` → `beta_play_store` (owner-approved; Friday requires `--manager-approved-by`). |
@@ -93,12 +93,23 @@ All 6 Phase 7 SOPs have been audited against `authenticator/.pipelines/AndroidRe
 
 ---
 
-## 6. Quick Verification Commands
+## 6. Active Rehearsal Snapshot (`2026-12` on Disk)
+
+- **State location:** `C:\repos\android-complete\.release-runs\2026-12\release-state.json` (`active_profile: test`, owner `pedroro@microsoft.com`).
+- **Current position:** Phase 2 `build_verify` (`8/9` steps done), holding at `build_verify.rc_report_gate` (`threshold_blocked: true`).
+  - `mrwp_ecs` (`#1716069`) & `mrwp_local` (`#1716070`): both `>= 90%` UI+Stress.
+  - `auth_ecs` (`#193115754`) & `auth_ecs_ui` (`#193129143`): captured with `Monthly UI Tests` at `97.9%` (`424/433` ✅) and `UIAutomator E2E Tests` at `22.2%` (`6/27` 🔴 — 21 `LabApiException: FAILED_TO_GET_SECRET_FROM_LAB` Key Vault `Unauthorized` lab failures).
+  - `rc_report_notify`: delivered directly via Agency MCP (`Teams` + HTML email).
+- **Next options in new chat:** Retry def `444678` in ADO once lab Key Vault access is restored and run `rerun --release 2026-12 --phase build_verify --step auth_ecs_ui --reason "..."`, or test explicit threshold override via `approve --release 2026-12 --override-threshold --comment "..." --json`.
+
+---
+
+## 7. Quick Verification Commands
 
 ```powershell
 Set-Location C:\repos\android-complete\release-agent
 python -m orchestrator.cli environment
-python -m pytest tests/test_contract.py tests/test_workflow_projection.py tests/test_monitor.py -q --tb=short
+python -m pytest tests/test_contract.py tests/test_build_verify.py tests/test_status_email.py -q --tb=short
+# Reserve full/core suites (~7m) for pre-PR or CI checks:
 python -m pytest tests --validation-suite=core -q
-python -m pytest tests --validation-suite=full -q
 ```

@@ -35,9 +35,40 @@ def test_status_email_composes_4_milestone_dashboard():
     assert statuses[1] == "in_progress"
     html = res["html"]
     assert "September 2026 Release" in html and "8.4.2" in html
-    assert "UI+Stress 97.0%" in html
+    assert "MRWP ECS UI+Stress: 96.0%" in html
+    assert "MRWP Local UI+Stress: 98.0%" in html
     assert "tree/release/24.6.0" in html
     assert "Authenticator app built & tagged" not in html
+
+
+def test_status_email_shows_three_ui_legs_separately_and_surfaces_auth_ecs_hold():
+    """When Auth ECS UI is below 90%, Automated Test Pass surfaces all 3 legs separately
+    and explicitly calls out the hold in both Current status and Details / Updates."""
+    st = _status_state("build_verify")
+    st.pipeline_runs["rcs"][-1]["auth"] = {
+        "build": {"run_id": "193115754", "rc": 1, "complete": True, "result": "partiallySucceeded"},
+        "test": {
+            "run_id": "193129143",
+            "complete": True,
+            "suites": {
+                "Firebase Test Lab - UIAutomator E2E Tests": {
+                    "present": True, "passed": 6, "failed": 21, "total": 27, "pct": 22.2,
+                },
+                "Firebase Test Lab - Monthly UI Tests": {
+                    "present": True, "passed": 424, "failed": 9, "total": 433, "pct": 97.9,
+                },
+            },
+        },
+        "verdict": "attention",
+    }
+    res = _compose(st, ["authsdkrelease@microsoft.com"])
+    html = res["html"]
+    assert "MRWP ECS UI+Stress: 96.0% (96/100, gate ≥90% ✅)" in html
+    assert "MRWP Local UI+Stress: 98.0% (98/100, gate ≥90% ✅)" in html
+    assert "Auth ECS UI: E2E 22.2% (6/27 🔴) · Monthly 97.9% (424/433 ✅) (gate ≥90% 🔴)" in html
+    assert "On hold — Auth ECS UI (E2E 22.2% &lt; 90%)" in html
+    assert "Automated Test Pass on hold pending UI test threshold (≥90%)" in html
+    assert "buildId=193129143" in html and "Auth ECS UI</a>" in html
 
 
 def test_unified_template_across_p0_p1_and_p4_final():

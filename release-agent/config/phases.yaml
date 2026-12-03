@@ -39,8 +39,9 @@ phases:
       - { id: mrwp_ecs, depends_on: [orchestrator_health] }
       - { id: mrwp_local, depends_on: [orchestrator_health] }
       - { id: auth_ecs, depends_on: [mrwp_ecs] }
+      - { id: auth_ecs_ui, depends_on: [auth_ecs] }
       - { id: telemetry_verify, depends_on: [auth_ecs] }
-      - { id: rc_report_notify, depends_on: [mrwp_ecs, mrwp_local, auth_ecs, telemetry_verify] }
+      - { id: rc_report_notify, depends_on: [mrwp_ecs, mrwp_local, auth_ecs, auth_ecs_ui, telemetry_verify] }
       - { id: rc_report_gate, name: "Decide RC quality gate after reviewing report", kind: approval_gate, depends_on: [rc_report_notify] }
 
   - id: bug_bash
@@ -49,7 +50,7 @@ phases:
     steps:
       - { id: clone_plans_broker, depends_on: [build_verify.mrwp_ecs, build_verify.mrwp_local] }
       - { id: clone_plans_auth, depends_on: [build_verify.auth_ecs] }
-      - { id: ui_test_status, depends_on: [clone_plans_broker, clone_plans_auth, build_verify.auth_ecs] }
+      - { id: ui_test_status, depends_on: [clone_plans_broker, clone_plans_auth, build_verify.auth_ecs_ui] }
       - { id: distribute_tests, depends_on: [ui_test_status] }
       - { id: send_invite, depends_on: [distribute_tests] }
       - { id: activate_chat, depends_on: [send_invite] }
