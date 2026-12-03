@@ -12,7 +12,7 @@ import {
     type CodeImplementationFile, type CodeReviewRoundSummary, type Json, type PullRequest, type WorkflowKind,
 } from "../core/lifecycle-contracts.ts";
 import { hash } from "../core/lifecycle-store.ts";
-import { runDesignFeature, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
+import { parseEvidenceOutput, runDesignFeature, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import {
     verifyPublicationSource, parseAllowedGradleVerificationCommand,
 } from "../../../.github/extensions/CodeFeature/workflow.mjs";
@@ -267,12 +267,14 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                 );
                 const candidateRaw = priorPacket.availableEvidence ?? priorPacket.evidence;
                 if (candidateRaw && typeof candidateRaw === "object" && !Array.isArray(candidateRaw)) {
-                    const { referenceDiscoveries: _omittedRefs, decisionDiscoveries: _omittedDecisions, ...candidateEvidence } = candidateRaw as Record<string, Json>;
-                    if (validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
+                    const { referenceDiscoveries: _omittedRefs, decisionDiscoveries: _omittedDecisions, ...candidateStripped } = candidateRaw as Record<string, Json>;
+                    const candidateEvidence = parseEvidenceOutput(candidateStripped, stage0, sourceManifest);
+                    if (candidateEvidence && typeof candidateEvidence === "object" && !Array.isArray(candidateEvidence) &&
+                        validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
                         if (hasEvidenceFinding) {
-                            priorEvidenceContext = { priorEvidence: candidateEvidence, priorReviewFindings: lastFindings };
+                            priorEvidenceContext = { priorEvidence: candidateEvidence as Json, priorReviewFindings: lastFindings };
                         } else {
-                            reusableEvidence = candidateEvidence;
+                            reusableEvidence = candidateEvidence as Json;
                         }
                     }
                 }

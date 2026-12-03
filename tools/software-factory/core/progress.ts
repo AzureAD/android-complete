@@ -102,14 +102,32 @@ export function nextStep(feature: FactoryFeature, gates: AvailableGate[]): NextS
     const active = currentRuns.findLast((run) => ["starting", "running", "paused"].includes(run.status));
     const latest = currentRuns.at(-1);
     const report = feature.currentProgress;
-    const designApproved = Boolean(feature.currentArtifacts.design &&
-        state.decisions.filter((d) => d.stage === "design" && d.targetId === feature.currentArtifacts.design).at(-1)?.approved);
-    const planApproved = Boolean(feature.currentArtifacts.plan &&
-        state.decisions.filter((d) => d.stage === "plan" && d.targetId === feature.currentArtifacts.plan).at(-1)?.approved);
-    const stage = feature.currentArtifacts.plan
-        ? state.operations.some((op) => op.kind === "dispatch" && op.status === "completed") ? 4 : planApproved ? 3 : 2
-        : designApproved ? 2
-            : feature.currentArtifacts.design || feature.status === "ready_for_design" ? 1 : 0;
+    const designGeneration = state.feedback.filter((item) => item.stage === "design" && item.revision === feature.current.id).length;
+    const planGeneration = state.feedback.filter((item) => item.stage === "plan" && item.revision === feature.current.id).length;
+    const savedDisplayDesignId = feature.currentArtifacts.design || state.artifacts.filter((item) =>
+        item.kind === "design" && item.requirementsRevision === feature.current.id &&
+        item.generation === designGeneration && item.parentId === null,
+    ).at(-1)?.id || null;
+    const savedDisplayPlanId = feature.currentArtifacts.plan || (savedDisplayDesignId
+        ? state.artifacts.filter((item) =>
+            item.kind === "plan" && item.requirementsRevision === feature.current.id &&
+            item.generation === planGeneration && item.parentId === savedDisplayDesignId,
+        ).at(-1)?.id || null
+        : null);
+    const designApproved = Boolean(savedDisplayDesignId &&
+        state.decisions.filter((d) => d.stage === "design" && d.targetId === savedDisplayDesignId).at(-1)?.approved);
+    const planApproved = Boolean(savedDisplayPlanId &&
+        state.decisions.filter((d) => d.stage === "plan" && d.targetId === savedDisplayPlanId).at(-1)?.approved);
+    const planHasBacklog = Boolean(savedDisplayPlanId &&
+        state.operations.some((op) => op.planId === savedDisplayPlanId && op.kind === "work_item" && op.status === "completed"));
+    const planHasDispatch = Boolean(savedDisplayPlanId &&
+        state.operations.some((op) => op.planId === savedDisplayPlanId && op.kind === "dispatch" && op.status === "completed"));
+    const stage = state.completed?.revision === feature.current.id || feature.lifecycleStatus === "completed"
+        ? 5
+        : savedDisplayPlanId
+            ? planHasDispatch ? 4 : (planApproved || planHasBacklog) ? 3 : 2
+            : designApproved ? 2
+                : savedDisplayDesignId || feature.status === "ready_for_design" ? 1 : 0;
     const workflowStage = (kind: WorkflowKind, fallback: number): number =>
         kind === "intake" ? 0
             : kind === "design" ? 1

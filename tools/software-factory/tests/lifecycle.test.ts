@@ -2154,3 +2154,101 @@ test("planRun distinguishes target repositories from read-only referenceReposito
         app.close(); f.cleanup();
     }
 });
+
+test("designRun normalizes prior Stage-1 evidence via parseEvidenceOutput before validating reuse", async () => {
+    const f = fixture();
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    try {
+        initializeRepository(f.workspace);
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "design-reuse-norm", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+
+        const stage0 = app.lifecycle.stage0(feature.id);
+        const execution = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const sourceManifest = buildDesignSourceManifest(app.lifecycle, execution);
+        const rev = sourceManifest[0]!.revision;
+
+        // Persist a prior design packet whose evidence uses object-shaped assumptions,
+        // alias sectionIds, and omitted optional decisionRegister fields (as observed in Pilot 2).
+        const rawPriorEvidence = {
+            approvalVerification: {
+                verified: true,
+                revision: stage0.revision,
+                reference: stage0.approval.reference,
+                rationale: "Inspected via software_factory_approval_evidence.",
+            },
+            priorReviewVerification: null,
+            references: [{ id: "E1", repository: "common", revision: rev, path: "A.kt", locator: "A" }],
+            facts: [{ statement: "The compatibility contract exists.", referenceIds: ["E1"] }],
+            sourceVerification: [{ repository: "common", revision: rev, verified: true, rationale: "Verified pin." }],
+            scenarioTraces: [{
+                id: "T1",
+                requirementIds: ["R1"],
+                scenario: "Compatibility",
+                trigger: "Caller request",
+                conditions: "Supported caller",
+                steps: [{ behavior: "A accepts the request.", referenceIds: ["E1"] }],
+                terminalOutcome: { behavior: "A returns compatible response.", referenceIds: ["E1"] },
+                status: "verified",
+                uncertaintyIds: [],
+            }],
+            assumptions: [{ id: "A1", statement: "Existing consumer contracts remain backward-compatible." }],
+            decisionRegister: [{
+                id: "DR-1",
+                category: "release-check",
+                status: "open",
+                question: "Verify release telemetry after rollout.",
+                owner: "Android Auth Eng",
+                requirementIds: ["R1"],
+                sectionIds: ["sec-telemetry"],
+                evidenceIds: ["E1"],
+            }],
+        };
+        app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "needs clarification",
+            sourceManifest,
+            evidence: rawPriorEvidence,
+            reviews: [],
+        });
+
+        const h = harness(app, execution);
+        const baseAgent = h.context.agent;
+        h.context.agent = async (prompt, options) => {
+            if (options?.label === "Repository evidence") {
+                throw new Error("Repository evidence worker must not re-crawl when normalized prior evidence is reusable");
+            }
+            const dataText = prompt.split("\nDATA:\n")[1];
+            const payload = dataText ? JSON.parse(dataText.split("\nREVISION FEEDBACK (DATA):\n")[0]!) : null;
+            if (options?.label === "Design author" && payload?.evidence) {
+                // Rebind mock design to the reused normalized evidence digest
+                const res = await baseAgent(prompt, options) as Record<string, Json>;
+                return { ...res, evidenceDigest: digest(payload.evidence) };
+            }
+            if (options?.label === "Independent design reviewer" && payload?.design && payload?.evidence) {
+                const res = await baseAgent(prompt, options) as Record<string, Json>;
+                return {
+                    ...res,
+                    designDigest: digest(payload.design),
+                    evidenceDigest: digest(payload.evidence),
+                    pairRevision: payload.pairRevision,
+                };
+            }
+            return baseAgent(prompt, options);
+        };
+
+        const result = object(await finished(app, feature.id, execution, () => designRun(h.context, { provider })), "Reused design result");
+        assert.equal(result.outcome, "design_ready_for_review");
+        assert.ok(!h.labels.includes("Repository evidence"), "normalized prior evidence should skip Stage 1 re-crawl");
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});

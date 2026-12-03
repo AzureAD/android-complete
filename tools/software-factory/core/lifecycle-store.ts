@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { FactoryError, type Actor } from "./contracts.ts";
-import type { Registry } from "./registry.ts";
+import { runImmediateTransaction, type Registry } from "./registry.ts";
 import { currentChatProgress, featureActivity } from "./progress.ts";
 import {
     analysisConfiguration, jsonValue, parseConfiguration, sharedConfiguration, sourceRepositories, type Artifact, type Configuration, type ConfigRevision,
@@ -116,22 +116,16 @@ export class LifecycleStore {
 
     consumeReview(id: string, sessionId: string): { command: Record<string, unknown>; scopeHash: string; sessionId: string } | null {
         const db = this.registry.connection;
-        db.exec("BEGIN IMMEDIATE");
-        try {
+        return runImmediateTransaction(db, () => {
             const row = db.prepare("SELECT session_id, scope_hash, command_json FROM factory_pending_reviews WHERE id = ?").get(id);
             if (!row || row.session_id !== sessionId || typeof row.scope_hash !== "string" || typeof row.command_json !== "string") {
-                db.exec("COMMIT");
                 return null;
             }
             db.prepare("DELETE FROM factory_pending_reviews WHERE id = ? AND session_id = ?").run(id, sessionId);
-            db.exec("COMMIT");
             const parsed = JSON.parse(row.command_json);
             if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
             return { command: parsed as Record<string, unknown>, scopeHash: row.scope_hash, sessionId };
-        } catch (error) {
-            db.exec("ROLLBACK");
-            throw error;
-        }
+        });
     }
 
     state(featureId: string): FactoryState {
@@ -156,18 +150,17 @@ export class LifecycleStore {
 
     change<T>(featureId: string, action: (state: FactoryState) => T, options: { localOnly?: boolean } = {}): T {
         const db = this.registry.connection;
-        db.exec("BEGIN IMMEDIATE");
-        try {
+        const result = runImmediateTransaction(db, () => {
             const state = this.state(featureId);
-            const result = action(state);
+            const value = action(state);
             db.prepare(`INSERT INTO factory_state VALUES (?, 1, ?)
                 ON CONFLICT(feature_id) DO UPDATE SET version = version + 1, content_json = excluded.content_json`)
                 .run(featureId, JSON.stringify(state));
             if (!options.localOnly) db.prepare("UPDATE features SET updated_at = ? WHERE id = ?").run(now(), featureId);
-            db.exec("COMMIT");
-            this.emit({ kind: options.localOnly ? "execution_updated" : "state_changed", featureId });
-            return result;
-        } catch (error) { db.exec("ROLLBACK"); throw error; }
+            return value;
+        });
+        this.emit({ kind: options.localOnly ? "execution_updated" : "state_changed", featureId });
+        return result;
     }
 
     configuration(id?: string): ConfigRevision | null {
@@ -220,17 +213,12 @@ export class LifecycleStore {
         const sharedHash = hash(sharedConfiguration(normalized));
         const createdAt = now();
         const serialized = JSON.stringify(normalized);
-        db.exec("BEGIN IMMEDIATE");
-        try {
+        runImmediateTransaction(db, () => {
             db.prepare("INSERT OR IGNORE INTO factory_configuration (id, project_id, hash, content_json, actor_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
                 .run(sharedHash, this.registry.project.id, sharedHash, serialized, JSON.stringify(actor), createdAt);
             db.prepare("INSERT INTO factory_local_configuration (project_id, configuration_id, mappings_json) VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET configuration_id=excluded.configuration_id, mappings_json=excluded.mappings_json")
                 .run(this.registry.project.id, sharedHash, serialized);
-            db.exec("COMMIT");
-        } catch (error) {
-            db.exec("ROLLBACK");
-            throw error;
-        }
+        });
         const saved = this.configuration(sharedHash);
         if (!saved) {
             throw new FactoryError("storage_corrupt", "Persisted configuration could not be reloaded for this project.", 500);
@@ -360,17 +348,33 @@ export class LifecycleStore {
         }
     }
 
+    private latestSavedDisplay(featureId: string, kind: "design" | "plan", parentId: string | null = null): Artifact | null {
+        const feature = this.registry.get(featureId);
+        const state = this.state(featureId);
+        const generation = this.generation(state, kind, feature.current.id);
+        return state.artifacts.filter((item) =>
+            item.kind === kind &&
+            item.requirementsRevision === feature.current.id &&
+            item.generation === generation &&
+            item.parentId === parentId,
+        ).at(-1) || null;
+    }
+
     view(featureId: string): FactoryFeature {
         const feature = this.registry.get(featureId);
         const factory = this.state(featureId);
         const design = this.latest(featureId, "design");
         const plan = this.latest(featureId, "plan");
+        // For read-only display status, resolve the saved artifact chain for the current revision & generation
+        // even if local repository connections changed analysisHash; currentArtifacts stays strictly current-config.
+        const displayDesign = design ?? this.latestSavedDisplay(featureId, "design", null);
+        const displayPlan = plan ?? (displayDesign ? this.latestSavedDisplay(featureId, "plan", displayDesign.id) : null);
         const latestDecision = (stage: string, targetId: string) => factory.decisions.filter((item) => item.stage === stage && item.targetId === targetId).at(-1);
         let lifecycleStatus: string = feature.status;
-        if (design) lifecycleStatus = latestDecision("design", design.id)?.approved ? "ready_for_planning" : "design_review";
-        if (plan) lifecycleStatus = "plan_review";
-        if (plan && factory.operations.some((item) => item.planId === plan.id && item.kind === "work_item" && item.status === "completed")) lifecycleStatus = "backlog_review";
-        if (plan && factory.operations.some((item) => item.planId === plan.id && item.kind === "dispatch" && item.status === "completed")) lifecycleStatus = "monitoring";
+        if (displayDesign) lifecycleStatus = latestDecision("design", displayDesign.id)?.approved ? "ready_for_planning" : "design_review";
+        if (displayPlan) lifecycleStatus = "plan_review";
+        if (displayPlan && factory.operations.some((item) => item.planId === displayPlan.id && item.kind === "work_item" && item.status === "completed")) lifecycleStatus = "backlog_review";
+        if (displayPlan && factory.operations.some((item) => item.planId === displayPlan.id && item.kind === "dispatch" && item.status === "completed")) lifecycleStatus = "monitoring";
         if (factory.executions.some((item) => ["starting", "running"].includes(item.status))) lifecycleStatus = "running";
         if (factory.completed?.revision === feature.current.id) lifecycleStatus = "completed";
         if (factory.cancelled) lifecycleStatus = "cancelled";

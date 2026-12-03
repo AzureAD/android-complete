@@ -340,8 +340,15 @@ function matches(actual: string | undefined, expected: string): boolean {
 }
 
 function json(response: ServerResponse, status: number, value: unknown): void {
+    if (response.writableEnded || response.destroyed) return;
     response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
     response.end(JSON.stringify(value));
+}
+
+function isDatabaseClosedError(error: unknown): boolean {
+    if (!error || typeof error !== "object") return false;
+    const message = String((error as { message?: unknown }).message ?? "");
+    return /database is not open/i.test(message);
 }
 
 function readBody(request: IncomingMessage): Promise<unknown> {
@@ -411,10 +418,11 @@ export async function startServer(options: {
     let origin = "";
     let cookieName = "";
     let boundPort = 0;
+    let closing = false;
 
     const sseClients = new Set<ServerResponse>();
     const broadcastSse = (eventName: string, payload: unknown) => {
-        if (sseClients.size === 0) return;
+        if (closing || sseClients.size === 0) return;
         const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
         for (const client of sseClients) {
             if (client.destroyed || client.writableEnded) {
@@ -433,11 +441,13 @@ export async function startServer(options: {
     let pendingReason = "state";
     let pendingFeatureId: string | undefined;
     const scheduleStateBroadcast = (reason: string, featureId?: string) => {
+        if (closing) return;
         pendingReason = reason;
         if (featureId) pendingFeatureId = featureId;
         if (stateDebounceTimer) return;
         stateDebounceTimer = setTimeout(() => {
             stateDebounceTimer = null;
+            if (closing) return;
             const nextFeatureId = pendingFeatureId;
             pendingFeatureId = undefined;
             broadcastSse("state-changed", {
@@ -459,6 +469,7 @@ export async function startServer(options: {
         broadcastSse(qaEvent.type, qaEvent);
     });
     const readDataVersion = (): number => {
+        if (closing) return 0;
         try {
             const row = options.application.registry.connection.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
             return Number(row?.data_version ?? 0);
@@ -468,7 +479,7 @@ export async function startServer(options: {
     };
     let lastDataVersion = readDataVersion();
     const externalWatchTimer = setInterval(() => {
-        if (sseClients.size === 0) return;
+        if (closing || sseClients.size === 0) return;
         const current = readDataVersion();
         if (current !== lastDataVersion) {
             lastDataVersion = current;
@@ -478,6 +489,7 @@ export async function startServer(options: {
     externalWatchTimer.unref?.();
 
     const heartbeatTimer = setInterval(() => {
+        if (closing) return;
         for (const client of sseClients) {
             if (client.destroyed || client.writableEnded) {
                 sseClients.delete(client);
@@ -489,6 +501,9 @@ export async function startServer(options: {
     heartbeatTimer.unref?.();
 
     async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+        if (closing) {
+            throw new FactoryError("server_closing", "The local Software Factory server is shutting down.", 503);
+        }
         response.setHeader("X-Content-Type-Options", "nosniff");
         response.setHeader("Referrer-Policy", "no-referrer");
         response.setHeader("Content-Security-Policy",
@@ -636,8 +651,11 @@ export async function startServer(options: {
 
     const server = http.createServer((request, response) => {
         void handle(request, response).catch((error: unknown) => {
+            if (response.writableEnded || response.destroyed) return;
             if (error instanceof FactoryError) {
                 json(response, error.status, { error: { code: error.code, message: error.message } });
+            } else if (closing || isDatabaseClosedError(error)) {
+                json(response, 503, { error: { code: "server_closing", message: "The local Software Factory server is shutting down." } });
             } else {
                 console.error("[Software Factory] Request failed:", error);
                 json(response, 500, { error: { code: "internal_error", message: "The operation failed. See the local server error; no success was recorded." } });
@@ -690,6 +708,7 @@ export async function startServer(options: {
         port: address.port,
         fallbackFrom,
         close: async () => {
+            closing = true;
             clearInterval(externalWatchTimer);
             clearInterval(heartbeatTimer);
             if (stateDebounceTimer) {

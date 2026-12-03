@@ -3117,3 +3117,95 @@ test("tiered UI and E2E automation test standard is enforced across DevDesignDoc
         assert.match(docText, /Lab API/i);
     }
 });
+
+test("parseEvidenceOutput and parseDesignOutput normalize object-shaped assumptions, sectionId aliases, and omitted optional decisionRegister fields while raw validators remain fail-closed", async () => {
+    const rawEvidence = {
+        ...evidence(),
+        assumptions: [
+            { id: "A1", statement: "Asset links remain server-hosted.", rationale: "External ownership" },
+            { summary: "Runtime probes remain authoritative." },
+            "A3: Plain string assumption stays unchanged.",
+        ],
+        decisionRegister: [
+            {
+                id: "DR-1",
+                category: "release-check",
+                status: "open",
+                question: "Verify release telemetry ingestion.",
+                owner: "Android Auth Eng",
+                requirementIds: ["R1"],
+                sectionIds: ["sec-telemetry", "5-components-interfaces-compatibility", "10"],
+                evidenceIds: ["E1"],
+            },
+        ],
+    };
+
+    // Raw validator stays strictly fail-closed on unnormalized shapes.
+    assert.ok(validateEvidence(rawEvidence, stage0(), sourceManifest()).length > 0);
+
+    const parsedEvidence = parseEvidenceOutput(rawEvidence, stage0(), sourceManifest());
+    assert.deepEqual(parsedEvidence.assumptions, [
+        "A1: Asset links remain server-hosted.",
+        "Runtime probes remain authoritative.",
+        "A3: Plain string assumption stays unchanged.",
+    ]);
+    assert.deepEqual(parsedEvidence.decisionRegister[0].sectionIds, [
+        "telemetryAndSuccessCriteria",
+        "componentsInterfacesCompatibility",
+        "testsAndEvals",
+    ]);
+    assert.deepEqual(parsedEvidence.decisionRegister[0].changeIds, []);
+    assert.equal(parsedEvidence.decisionRegister[0].recommendation, "");
+    assert.deepEqual(parsedEvidence.decisionRegister[0].rejectedAlternatives, []);
+    assert.equal(parsedEvidence.decisionRegister[0].tradeoffs, "");
+    assert.equal(parsedEvidence.decisionRegister[0].resolution, "");
+    assert.equal(parsedEvidence.decisionRegister[0].resolutionReference, "");
+    assert.deepEqual(validateEvidence(parsedEvidence, stage0(), sourceManifest()), []);
+
+    // Truly unmappable sectionId or malformed assumption object still fails closed.
+    const garbageEvidence = parseEvidenceOutput({
+        ...evidence(),
+        assumptions: [{ unknownField: 123 }],
+        decisionRegister: [{
+            ...decision({ id: "DR-BAD", category: "release-check", changeIds: [] }),
+            sectionIds: ["totally-bogus-section"],
+        }],
+    }, stage0(), sourceManifest());
+    assert.ok(validateEvidence(garbageEvidence, stage0(), sourceManifest()).length > 0);
+
+    const rawDesign = design();
+    rawDesign.evidenceDigest = digest(parsedEvidence);
+    rawDesign.assumptions = [{ id: "A1", description: "Consumer opt-in ships separately." }];
+    rawDesign.traceability[0].sectionIds = ["2", "architecture"];
+    rawDesign.changes[0].sectionIds = ["components-interfaces-compatibility", "sec-protocol-compatibility"];
+    rawDesign.decisionRegister[0].sectionIds = ["4-alternatives-and-decision"];
+    rawDesign.humanReviewBrief.outcomeAndScope.sectionIds = ["1"];
+    rawDesign.humanReviewBrief.architecture.sectionIds = ["architecture-and-data-control-flow"];
+    rawDesign.humanReviewBrief.risks[0].sectionIds = ["sec-security"];
+
+    // Raw validateDesign remains fail-closed.
+    assert.ok(validateDesign(rawDesign, stage0(), parsedEvidence).length > 0);
+
+    const parsedDesign = parseDesignOutput(rawDesign, stage0(), parsedEvidence);
+    assert.deepEqual(parsedDesign.assumptions, ["A1: Consumer opt-in ships separately."]);
+    assert.deepEqual(parsedDesign.traceability[0].sectionIds, ["requirements", "architectureAndDataControlFlow"]);
+    assert.deepEqual(parsedDesign.changes[0].sectionIds, ["componentsInterfacesCompatibility"]);
+    assert.deepEqual(parsedDesign.decisionRegister[0].sectionIds, ["alternativesAndDecision"]);
+    assert.deepEqual(parsedDesign.humanReviewBrief.outcomeAndScope.sectionIds, ["problemAndScope"]);
+    assert.deepEqual(parsedDesign.humanReviewBrief.architecture.sectionIds, ["architectureAndDataControlFlow"]);
+    assert.deepEqual(parsedDesign.humanReviewBrief.risks[0].sectionIds, ["securityPrivacyPerformance"]);
+    assert.deepEqual(validateDesign(parsedDesign, stage0(), parsedEvidence), []);
+
+    // Stage 1 and Stage 2 prompts explicitly document string[] assumptions, exact camelCase sectionIds, and reader tools.
+    const ctx = context([evidence(), runtimeDesign(), review(runtimeDesign())]);
+    const packet = await runDesignFeature(ctx);
+    assert.equal(packet.recommendation, readyRecommendation);
+    const researchPrompt = ctx.calls[0].prompt.split("\nDATA:\n")[0];
+    const authorPrompt = ctx.calls[1].prompt.split("\nDATA:\n")[0];
+    assert.match(researchPrompt, /software_factory_approval_evidence/);
+    assert.match(researchPrompt, /software_factory_documentation/);
+    assert.match(researchPrompt, /assumptions.*string\[\]/i);
+    assert.match(researchPrompt, /Never emit `design-acceptance` records in Stage 1/);
+    assert.match(authorPrompt, /assumptions.*string\[\]/i);
+    assert.match(authorPrompt, /exact camelCase keys/);
+});

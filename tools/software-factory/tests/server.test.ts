@@ -791,3 +791,16 @@ test("buildFeatureContextPack respects null currentArtifacts pointers after requ
         f.cleanup();
     }
 });
+
+test("server returns 503 server_closing cleanly if SQLite closes during shutdown instead of crashing", async () => {
+    const f = await setup();
+    try {
+        f.app.close();
+        const res = await fetch(`${f.server.url}/api/features`, { headers: f.headers });
+        assert.equal(res.status, 503);
+        const body = await res.json() as { error: { code: string } };
+        assert.equal(body.error.code, "server_closing");
+    } finally {
+        await f.cleanup();
+    }
+});

@@ -366,6 +366,16 @@ export function FactoryPanel({
         : [...feature.factory.artifacts].reverse().filter((a) => a.kind === "design");
     const currentDesignArtifact = latest("design");
     const designArtifact = fallbackDesignArtifacts.find((a) => a.id === selectedDesignId) || currentDesignArtifact || fallbackDesignArtifacts[0];
+    const activeDesignExec = [...feature.factory.executions]
+        .reverse()
+        .find((e) => e.kind === "design" && e.requirementsRevision === feature.current.id && (e.status === "starting" || e.status === "running"));
+    const currentDesignGeneration = feature.factory.feedback.filter((f) => f.stage === "design" && f.revision === feature.current.id).length;
+    const designIsPriorConfig = Boolean(
+        !currentDesignArtifact && designArtifact && (
+            feature.configurationMismatch ||
+            (designArtifact.requirementsRevision === feature.current.id && designArtifact.generation === currentDesignGeneration)
+        ),
+    );
 
     const allPlanArtifacts = [...feature.factory.artifacts]
         .reverse()
@@ -472,7 +482,9 @@ export function FactoryPanel({
         } satisfies Artifact;
     })();
     const codeArtifact = latestImpl() || liveCodeArtifact;
-    const monitorArtifact = latest("monitor");
+    const monitorArtifact = latest("monitor") || (planArtifact
+        ? [...feature.factory.artifacts].reverse().find((a) => a.kind === "monitor" && a.requirementsRevision === feature.current.id && a.parentId === planArtifact.id)
+        : undefined);
 
     const provisionedWorkItems = feature.factory.operations
         .filter((op) => op.kind === "work_item" && op.status === "completed" && op.receipt && typeof op.receipt === "object" && !Array.isArray(op.receipt))
@@ -877,13 +889,31 @@ export function FactoryPanel({
                     {!currentDesignArtifact && designArtifact && (
                         <div className="studio-iteration-banner">
                             <div>
-                                <strong>Revision run in progress — viewing latest saved Design</strong>
-                                <p className="muted">
-                                    A newer Design run is active. Below is the most recent completed design specification ({new Date(designArtifact.createdAt).toLocaleString()}).
-                                </p>
+                                {activeDesignExec ? (
+                                    <>
+                                        <strong>Revision run in progress — viewing latest saved Design</strong>
+                                        <p className="muted">
+                                            A newer Design run is active. Below is the most recent completed design specification ({new Date(designArtifact.createdAt).toLocaleString()}).
+                                        </p>
+                                    </>
+                                ) : designIsPriorConfig ? (
+                                    <>
+                                        <strong>Viewing saved Design from a prior repository configuration</strong>
+                                        <p className="muted">
+                                            Local repository connections changed since this design was saved ({new Date(designArtifact.createdAt).toLocaleString()}). Reconcile shared sources or re-run Design before approving or advancing.
+                                        </p>
+                                    </>
+                                ) : (
+                                    <>
+                                        <strong>Viewing latest saved Design — awaiting a new Design revision</strong>
+                                        <p className="muted">
+                                            No Design run is currently active. Below is the most recent saved design specification ({new Date(designArtifact.createdAt).toLocaleString()}) prior to recent requirements or feedback updates.
+                                        </p>
+                                    </>
+                                )}
                             </div>
-                            {progress.run && (
-                                <button type="button" className="secondary" onClick={() => { setSelectedExecId(progress.run?.id); setFlightOpen(true); }}>
+                            {activeDesignExec && (
+                                <button type="button" className="secondary" onClick={() => { setSelectedExecId(activeDesignExec.id); setFlightOpen(true); }}>
                                     Watch live run →
                                 </button>
                             )}

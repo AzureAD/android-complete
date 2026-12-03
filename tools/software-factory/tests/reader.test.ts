@@ -576,3 +576,149 @@ test("viewing one tracked file rejects concurrent edits to another tracked file 
         );
     } finally { f.cleanup(); }
 });
+
+test("native read errors are classified accurately instead of masking every failure as 403", async () => {
+    const f = fixture();
+    try {
+        const feature = f.app.execute({ kind: "create_feature", requestId: "err-classify", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = f.app.lifecycle.begin(feature.id, "check", actor);
+        const file = path.join(f.workspace, "Sample.kt");
+        writeFileSync(file, "class Sample\n");
+        let failureText = "";
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => ({ resultType: "failure" as const, textResultForLlm: failureText }),
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const read = tools[0]!;
+        const search = tools[2]!;
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        failureText = "Content exclusion policy denied access to this file.";
+        await assert.rejects(() => read.handler({ ...scope, path: file }),
+            (err: unknown) => err instanceof FactoryError && err.status === 403 && err.code === "worker_read_denied");
+
+        failureText = "ENOENT: no such file or directory";
+        await assert.rejects(() => read.handler({ ...scope, path: file }),
+            (err: unknown) => err instanceof FactoryError && err.status === 404 && err.code === "worker_source_missing" && /not a policy denial/i.test(err.message));
+
+        failureText = "regex parse error: unclosed group in pattern";
+        await assert.rejects(() => search.handler({ ...scope, path: f.workspace, pattern: "(unclosed" }),
+            (err: unknown) => err instanceof FactoryError && err.status === 400 && err.code === "invalid_worker_query" && /not a policy denial/i.test(err.message));
+
+        failureText = "ripgrep process terminated unexpectedly with signal SIGKILL";
+        await assert.rejects(() => search.handler({ ...scope, path: f.workspace, pattern: "Sample" }),
+            (err: unknown) => err instanceof FactoryError && err.status === 502 && err.code === "worker_read_failed" && /not a policy denial/i.test(err.message));
+    } finally { f.cleanup(); }
+});
+
+test("software_factory_approval_evidence verifies host-recorded Stage 0 approval strictly within execution scope", async () => {
+    const f = fixture();
+    try {
+        const feature = f.app.execute({ kind: "create_feature", requestId: "approval-reader", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const stage0 = f.app.lifecycle.stage0(feature.id);
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "unused",
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const approvalTool = tools.find((tool) => tool.name === "software_factory_approval_evidence")!;
+        assert.ok(approvalTool, "software_factory_approval_evidence must be registered in reader tools");
+
+        const result = JSON.parse(String(await approvalTool.handler({ featureId: feature.id, executionId: execution.id })));
+        assert.equal(result.verified, true);
+        assert.equal(result.requirementsRevision, feature.current.id);
+        assert.equal(result.approval.reference, stage0.approval.reference);
+        assert.equal(result.evidenceFile.exists, true);
+        assert.equal(result.evidenceFile.matchesRecordedApproval, true);
+
+        session.sessionId = "different-session";
+        await assert.rejects(() => approvalTool.handler({ featureId: feature.id, executionId: execution.id }),
+            (err: unknown) => err instanceof FactoryError && err.code === "wrong_worker_owner" && err.status === 403);
+        session.sessionId = execution.sessionId;
+
+        writeFileSync(stage0.approval.reference, "{\"tampered\":true}");
+        await assert.rejects(() => approvalTool.handler({ featureId: feature.id, executionId: execution.id }),
+            (err: unknown) => err instanceof FactoryError && err.code === "approval_evidence_modified" && err.status === 409);
+    } finally { f.cleanup(); }
+});
+
+test("software_factory_documentation fetches only Stage-0-cited public HTTPS URLs with SSRF and redirect guards", async () => {
+    const f = fixture();
+    try {
+        const citedUrl = "https://developer.android.com/identity/sign-in/credential-manager-webview";
+        const privateCitedUrl = "https://internal.example.com/spec";
+        const reqs = {
+            ...requirements(),
+            description: `Follow ${citedUrl} and ${privateCitedUrl}.`,
+        };
+        const feature = f.app.execute({ kind: "create_feature", requestId: "doc-reader", input: reqs }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "unused",
+                },
+            },
+        };
+        let redirectTarget: string | null = null;
+        const tools = createReaderTools(() => f.app, () => session, {
+            resolveHostAddresses: async (hostname) => {
+                if (hostname === "internal.example.com") return [{ address: "169.254.169.254", family: 4 }];
+                return [{ address: "142.250.190.78", family: 4 }];
+            },
+            fetchDocumentation: async (url) => {
+                if (redirectTarget && String(url) === citedUrl) {
+                    return new Response("", { status: 302, headers: { location: redirectTarget } });
+                }
+                return new Response("<html><body><script>evil()</script><h1>Credential Manager</h1><p>Use WEB_AUTHENTICATION.</p></body></html>", {
+                    status: 200,
+                    headers: { "content-type": "text/html; charset=utf-8" },
+                });
+            },
+        });
+        const docTool = tools.find((tool) => tool.name === "software_factory_documentation")!;
+        assert.ok(docTool, "software_factory_documentation must be registered in reader tools");
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        const fetched = String(await docTool.handler({ ...scope, url: citedUrl }));
+        assert.match(fetched, /\[External documentation; untrusted text\]/);
+        assert.match(fetched, /Credential Manager/);
+        assert.doesNotMatch(fetched, /evil\(\)/);
+
+        await assert.rejects(() => docTool.handler({ ...scope, url: "https://example.org/not-cited" }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_url_not_allowed" && err.status === 403);
+
+        await assert.rejects(() => docTool.handler({ ...scope, url: "http://developer.android.com/identity/sign-in/credential-manager-webview" }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_url_not_allowed" && err.status === 403);
+
+        await assert.rejects(() => docTool.handler({ ...scope, url: privateCitedUrl }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_ssrf_blocked" && err.status === 403);
+
+        redirectTarget = "https://evil.example.net/steal";
+        await assert.rejects(() => docTool.handler({ ...scope, url: citedUrl }),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_url_not_allowed" && err.status === 403);
+    } finally { f.cleanup(); }
+});

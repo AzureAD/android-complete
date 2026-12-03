@@ -390,15 +390,144 @@ export function extractTrailingJsonBlock(rawText) {
     return { markdownBody: normalized.trim(), metadata: null };
 }
 
+const sectionAliases = new Map([
+    ["problem", "problemAndScope"],
+    ["scope", "problemAndScope"],
+    ["problemscope", "problemAndScope"],
+    ["overview", "problemAndScope"],
+    ["goals", "problemAndScope"],
+    ["requirement", "requirements"],
+    ["reqs", "requirements"],
+    ["architecture", "architectureAndDataControlFlow"],
+    ["arch", "architectureAndDataControlFlow"],
+    ["dataflow", "architectureAndDataControlFlow"],
+    ["controlflow", "architectureAndDataControlFlow"],
+    ["datacontrolflow", "architectureAndDataControlFlow"],
+    ["flow", "architectureAndDataControlFlow"],
+    ["capabilityselection", "architectureAndDataControlFlow"],
+    ["alternatives", "alternativesAndDecision"],
+    ["decision", "alternativesAndDecision"],
+    ["decisions", "alternativesAndDecision"],
+    ["components", "componentsInterfacesCompatibility"],
+    ["interfaces", "componentsInterfacesCompatibility"],
+    ["compatibility", "componentsInterfacesCompatibility"],
+    ["repoboundaries", "componentsInterfacesCompatibility"],
+    ["protocolcompatibility", "componentsInterfacesCompatibility"],
+    ["apicompatibility", "componentsInterfacesCompatibility"],
+    ["ipccompatibility", "componentsInterfacesCompatibility"],
+    ["state", "stateFailuresRecoveryReversibility"],
+    ["failures", "stateFailuresRecoveryReversibility"],
+    ["recovery", "stateFailuresRecoveryReversibility"],
+    ["reversibility", "stateFailuresRecoveryReversibility"],
+    ["errorhandling", "stateFailuresRecoveryReversibility"],
+    ["security", "securityPrivacyPerformance"],
+    ["privacy", "securityPrivacyPerformance"],
+    ["performance", "securityPrivacyPerformance"],
+    ["securityprivacy", "securityPrivacyPerformance"],
+    ["telemetry", "telemetryAndSuccessCriteria"],
+    ["metrics", "telemetryAndSuccessCriteria"],
+    ["observability", "telemetryAndSuccessCriteria"],
+    ["successcriteria", "telemetryAndSuccessCriteria"],
+    ["a11y", "accessibility"],
+    ["tests", "testsAndEvals"],
+    ["testing", "testsAndEvals"],
+    ["evals", "testsAndEvals"],
+    ["testplan", "testsAndEvals"],
+    ["verification", "testsAndEvals"],
+    ["dependencies", "dependenciesAndOpenDecisions"],
+    ["opendecisions", "dependenciesAndOpenDecisions"],
+    ["premortem", "preMortemAndOperationalReadiness"],
+    ["operationalreadiness", "preMortemAndOperationalReadiness"],
+    ["rollout", "preMortemAndOperationalReadiness"],
+    ["operations", "preMortemAndOperationalReadiness"],
+    ["featureflags", "featureFlagsAndIsolation"],
+    ["flags", "featureFlagsAndIsolation"],
+    ["flighting", "featureFlagsAndIsolation"],
+    ["isolation", "featureFlagsAndIsolation"],
+]);
+
 function matchDesignSectionKey(headingText) {
     const raw = String(headingText || "").trim();
+    if (!raw) return null;
     for (const tokenMatch of raw.matchAll(/\(([A-Za-z]+)\)|`([A-Za-z]+)`/g)) {
         const candidate = (tokenMatch[1] || tokenMatch[2] || "").toLowerCase();
         if (sectionHeadingLookup.has(candidate)) return sectionHeadingLookup.get(candidate);
     }
     const direct = sectionHeadingLookup.get(raw.toLowerCase());
     if (direct) return direct;
+    const numeric = raw.match(/^(?:sec(?:tion)?[\s._-]*)?(\d{1,2})$/i);
+    if (numeric) {
+        const index = Number.parseInt(numeric[1], 10);
+        if (index >= 1 && index <= sections.length) return sections[index - 1];
+    }
+    const stripped = raw.replace(/^sec(?:tion)?[\s._-]+/i, "");
+    const slug = slugifyHeading(stripped);
+    if (sectionHeadingLookup.has(slug)) return sectionHeadingLookup.get(slug);
+    if (sectionAliases.has(slug)) return sectionAliases.get(slug);
     return sectionHeadingLookup.get(slugifyHeading(raw)) || null;
+}
+
+function normalizeSectionIds(values) {
+    if (!Array.isArray(values)) return values;
+    const seen = new Set();
+    const normalized = [];
+    let anyCanonicalized = false;
+    for (const entry of values) {
+        if (typeof entry !== "string") {
+            normalized.push(entry);
+            continue;
+        }
+        const canonical = sections.includes(entry) ? entry : matchDesignSectionKey(entry);
+        const mapped = canonical ?? entry;
+        if (canonical && canonical !== entry) anyCanonicalized = true;
+        if (anyCanonicalized) {
+            if (!seen.has(mapped)) {
+                seen.add(mapped);
+                normalized.push(mapped);
+            }
+        } else {
+            seen.add(mapped);
+            normalized.push(mapped);
+        }
+    }
+    return normalized;
+}
+
+function normalizeStringItems(values) {
+    if (!Array.isArray(values)) return values;
+    return values.map((item) => {
+        if (typeof item === "string") return item;
+        if (!record(item)) return item;
+        const primary = [item.statement, item.text, item.summary, item.description]
+            .find((candidate) => nonempty(candidate));
+        if (!primary) return item;
+        const trimmed = primary.trim();
+        if (nonempty(item.id)) {
+            const prefix = `${item.id.trim()}:`;
+            if (!trimmed.toLowerCase().startsWith(prefix.toLowerCase())) {
+                return `${prefix} ${trimmed}`;
+            }
+        }
+        return trimmed;
+    });
+}
+
+function normalizeDecisionRegister(entries) {
+    if (!Array.isArray(entries)) return entries;
+    return entries.map((entry) => {
+        if (!record(entry)) return entry;
+        return {
+            ...entry,
+            changeIds: entry.changeIds !== undefined ? entry.changeIds : [],
+            sectionIds: normalizeSectionIds(entry.sectionIds),
+            evidenceIds: entry.evidenceIds !== undefined ? entry.evidenceIds : [],
+            recommendation: entry.recommendation !== undefined ? entry.recommendation : "",
+            rejectedAlternatives: entry.rejectedAlternatives !== undefined ? entry.rejectedAlternatives : [],
+            tradeoffs: entry.tradeoffs !== undefined ? entry.tradeoffs : "",
+            resolution: entry.resolution !== undefined ? entry.resolution : "",
+            resolutionReference: entry.resolutionReference !== undefined ? entry.resolutionReference : "",
+        };
+    });
 }
 
 export function parseDesignSections(markdownBody) {
@@ -460,6 +589,10 @@ function stampEvidenceDefaults(rawObj, _stage0, sourceManifest, priorHumanReview
         );
     }
     if (out.assumptions === undefined) out.assumptions = [];
+    else out.assumptions = normalizeStringItems(out.assumptions);
+    if (Array.isArray(out.decisionRegister)) {
+        out.decisionRegister = normalizeDecisionRegister(out.decisionRegister);
+    }
     return out;
 }
 
@@ -484,16 +617,55 @@ export function parseEvidenceOutput(raw, stage0, sourceManifest, priorHumanRevie
     return normalized;
 }
 
+function normalizeHumanReviewBrief(brief) {
+    if (!record(brief)) return brief;
+    const out = { ...brief };
+    for (const key of ["outcomeAndScope", "architecture", "evidenceAndUncertainty"]) {
+        if (record(out[key]) && Array.isArray(out[key].sectionIds)) {
+            out[key] = { ...out[key], sectionIds: normalizeSectionIds(out[key].sectionIds) };
+        }
+    }
+    if (Array.isArray(out.risks)) {
+        out.risks = out.risks.map((risk) =>
+            record(risk) && Array.isArray(risk.sectionIds)
+                ? { ...risk, sectionIds: normalizeSectionIds(risk.sectionIds) }
+                : risk,
+        );
+    }
+    return out;
+}
+
 function stampDesignDefaults(rawObj, stage0, currentEvidence) {
     if (!record(rawObj)) return rawObj;
-    return {
+    const out = {
         ...rawObj,
         stage0Revision: rawObj.stage0Revision !== undefined ? rawObj.stage0Revision : stage0?.revision,
         evidenceDigest: rawObj.evidenceDigest !== undefined
             ? rawObj.evidenceDigest
             : (record(currentEvidence) ? digest(currentEvidence) : undefined),
-        assumptions: rawObj.assumptions !== undefined ? rawObj.assumptions : [],
+        assumptions: rawObj.assumptions !== undefined ? normalizeStringItems(rawObj.assumptions) : [],
     };
+    if (Array.isArray(out.traceability)) {
+        out.traceability = out.traceability.map((row) =>
+            record(row) && Array.isArray(row.sectionIds)
+                ? { ...row, sectionIds: normalizeSectionIds(row.sectionIds) }
+                : row,
+        );
+    }
+    if (Array.isArray(out.changes)) {
+        out.changes = out.changes.map((change) =>
+            record(change) && Array.isArray(change.sectionIds)
+                ? { ...change, sectionIds: normalizeSectionIds(change.sectionIds) }
+                : change,
+        );
+    }
+    if (Array.isArray(out.decisionRegister)) {
+        out.decisionRegister = normalizeDecisionRegister(out.decisionRegister);
+    }
+    if (record(out.humanReviewBrief)) {
+        out.humanReviewBrief = normalizeHumanReviewBrief(out.humanReviewBrief);
+    }
+    return out;
 }
 
 export function parseDesignOutput(raw, stage0, currentEvidence) {
@@ -549,6 +721,9 @@ export function normalizeReviewOutput(raw, design, currentEvidence, sourceManife
             const pin = uniqueManifestPin(sourceManifest, ref.repository);
             return pin ? { ...ref, repository: pin.repository, revision: pin.revision } : ref;
         });
+    }
+    if (Array.isArray(out.decisionRegister)) {
+        out.decisionRegister = normalizeDecisionRegister(out.decisionRegister);
     }
     return out;
 }
@@ -1550,6 +1725,9 @@ requirements/source records. Unresolved baseline paths remain unresolved and blo
 record is mislabeled as a release check. Never place future design decisions (IPC contract shape,
 timeouts, flag wiring, build-time verification) inside scenarioTraces as unresolved baseline blockers.
 Approval provenance and blocking requirements ambiguities must be checked, not inferred.
+Call \`software_factory_approval_evidence\` (with the active featureId and executionId) to inspect
+the host-recorded approval evidence instead of guessing local filesystem paths; use
+\`software_factory_documentation\` only for HTTPS documentation URLs explicitly cited in Stage 0.
 Set approvalVerification.verified only if the human approval record can actually be inspected
 and binds to the exact revision; report the record reference, revision, and verification rationale.
 If priorHumanReview is supplied, independently inspect its reference and verify that it records
@@ -1612,9 +1790,20 @@ findings, and scenario traces, then end with \`## Evidence Metadata\` containing
     "terminalOutcome": { "behavior": "<observable outcome>", "referenceIds": ["E1"] },
     "status": "verified", "uncertaintyIds": []
   }],
-  "assumptions": [],
-  "decisionRegister": []
-}`,
+  "assumptions": ["<plain string assumption — MUST be string[], never objects>"],
+  "decisionRegister": [{
+    "id": "DR-1", "category": "source-uncertainty | missing-requirement | release-check", "status": "open | resolved",
+    "question": "<question or release check>", "owner": "<accountable role>",
+    "requirementIds": ["R1"], "changeIds": [], "sectionIds": ["componentsInterfacesCompatibility"], "evidenceIds": ["E1"],
+    "recommendation": "", "rejectedAlternatives": [], "tradeoffs": "",
+    "resolution": "", "resolutionReference": ""
+  }]
+}
+Schema requirements:
+- \`assumptions\` MUST be an array of plain strings (\`string[]\`), NEVER objects such as \`{ id, statement }\`.
+- \`sectionIds\` MUST use ONLY exact camelCase keys from: ${sections.join(", ")} (never numbers or \`sec-...\` slugs).
+- Include all fields on every \`decisionRegister\` entry (use \`""\` or \`[]\` when empty).
+- Never emit \`design-acceptance\` records in Stage 1 evidence — \`design-acceptance\` requires authored \`changeIds\`, \`recommendation\`, \`rejectedAlternatives\`, and \`tradeoffs\`, so it belongs to the Stage 2 design author.`,
             undefined, { stage0, sourceManifest, humanDecisions, priorHumanReview, context: input.context }),
             stage0, sourceManifest, priorHumanReview));
     }
@@ -1900,7 +2089,7 @@ the structured registers and Human Design Review Brief (do NOT repeat section pr
     ],
     "changesSincePriorReview": "<initial review or delta summary>"
   },
-  "assumptions": [],
+  "assumptions": ["<plain string assumption — MUST be string[], never objects>"],
   "decisionRegister": [{
     "id": "D1", "category": "design-acceptance", "status": "open",
     "question": "<decision needed>", "owner": "<role/owner>",
@@ -1908,7 +2097,10 @@ the structured registers and Human Design Review Brief (do NOT repeat section pr
     "recommendation": "<proposal>", "rejectedAlternatives": ["<alt>"], "tradeoffs": "<tradeoff>",
     "resolution": "", "resolutionReference": ""
   }]
-}`;
+}
+Schema requirements:
+- \`assumptions\` MUST be an array of plain strings (\`string[]\`), NEVER objects.
+- \`sectionIds\` across \`traceability\`, \`changes\`, \`decisionRegister\`, and \`humanReviewBrief\` MUST use ONLY exact camelCase keys from: ${sections.join(", ")}.`;
     const designStep = (key, producer) => step(`${digest(availableEvidence())}-${key}`, producer);
     let lastReviewedDesign = null;
     designAttempted = true;
