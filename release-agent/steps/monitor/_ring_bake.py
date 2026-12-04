@@ -86,11 +86,32 @@ def _anchor_start_date(context: StepContext, info: dict[str, Any], previous_step
     return local_now.date(), local_now.isoformat()
 
 
+def _agency_or_rest_kusto_query(
+    cluster_uri: str,
+    database: str,
+    kql: str,
+    *,
+    timeout: int = 60,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """Execute one read-only KQL query via Copilot Agency primary, falling back to `az` REST."""
+    from orchestrator import agency_mcp
+    try:
+        rows = agency_mcp.query_kusto(cluster_uri, database, kql, timeout=timeout)
+        return (True, rows, "")
+    except agency_mcp.AgencyTransportUnavailableError:
+        return RS._kusto_rest_query(cluster_uri, database, kql, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        return (False, [], str(exc))
+
+
 def _eval_icms(context: StepContext, app_ver: str | None, broker_ver: str | None) -> dict[str, Any]:
     injected = context.input("icms", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
         return dict(injected)
-    return RS.query_active_release_icms(app_ver, broker_version=broker_ver)
+    from orchestrator import agency_mcp
+    return RS.query_active_release_icms(
+        app_ver, broker_version=broker_ver, mcp_caller=agency_mcp.call_mcp_tool
+    )
 
 
 def _eval_play(context: StepContext, track: str, app_ver: str | None) -> dict[str, Any]:
@@ -112,7 +133,7 @@ def _eval_adoption(
         return dict(injected)
     if not app_ver:
         return {"status": "unavailable", "detail": "Authenticator version not recorded in pipeline_runs.final_auth"}
-    return RS.query_adoption_ratio(app_ver, ring_pct)
+    return RS.query_adoption_ratio(app_ver, ring_pct, query_fn=_agency_or_rest_kusto_query)
 
 
 def _format_pulse_summary(

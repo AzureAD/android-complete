@@ -196,39 +196,5 @@ def applied_record(summary, automated_case_ids, product, target, *, complete=Tru
 
 
 def _scenario_points(record, *, complete=False, expected_rows=None):
-    if record.get("mapping_version") == 4:
-        from tools.broker_failure_triage import LAYOUT
-        target = record.get("target")
-        if (not isinstance(target, dict) or set(target) != {"plan_id", "layout", "root_suite_id"}
-                or target.get("layout") != LAYOUT):
-            raise ValueError(f"Invalid failure-only plan-root target; {REFRESH}")
-        _id(target["root_suite_id"])
-    rows = record.get("scenario_bindings")
-    targets = record.get("suite_targets")
-    if (not isinstance(rows, list) or (not rows and record.get("mapping_version") != 4)
-            or any(not isinstance(r, dict) for r in rows)
-            or not isinstance(targets, list)
-            or targets != sorted({_id(r.get("suite_id")) for r in rows})):
-        raise ValueError(f"Missing scenario target/provenance manifest; {REFRESH}")
-    expected = {(r["key"], _id(r["suite_id"]), _id(r["case_id"]), _id(r["config_id"])) for r in rows}
-    if (len(expected) != len(rows) or len({r["key"] for r in rows}) != len(rows)
-            or len({(_id(r["suite_id"]), _id(r["case_id"]), _id(r["config_id"])) for r in rows}) != len(rows)):
-        raise ValueError(f"Duplicate source scenario binding; {REFRESH}")
-    observed = set()
-    for point in record["applied_points"]:
-        identity = (point.get("scenario_key"), _id(point.get("suite_id")), _id(point["case_id"]),
-                    _id(point["config_id"]))
-        if identity not in expected or identity in observed:
-            raise ValueError(f"Applied point lost scenario/provider identity; {REFRESH}")
-        observed.add(identity)
-        if point["outcome"] != next(r["verdict"] for r in rows if r["key"] == point["scenario_key"]):
-            raise ValueError(f"Applied scenario outcome lost its source proof; {REFRESH}")
-    if complete and observed != expected:
-        raise ValueError(f"Completed scenario result omitted source points; {REFRESH}")
-    if expected_rows is not None:
-        from tools.broker_scenarios import BINDING_FIELDS
-        fields = (*BINDING_FIELDS, "build_url") if record.get("mapping_version") == 4 else BINDING_FIELDS
-        by_key = {r["key"]: r for r in expected_rows}
-        if (set(by_key) != {r["key"] for r in rows} or any(
-                any(r.get(k) != by_key[r["key"]].get(k) for k in fields) for r in rows)):
-            raise ValueError(f"Published scenario manifest changed its resource provenance; {REFRESH}")
+    from tools.broker_scenarios import validate_scenario_points
+    return validate_scenario_points(record, complete=complete, expected_rows=expected_rows)

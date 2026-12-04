@@ -147,6 +147,12 @@ def _verdict(context, run, result, job):
         updates=(K.stash_checker(context, bid, when, orchestrator_run_id=orch_run_id),),
     )
 
+def evict_evidence(state) -> None:
+    pr = getattr(state, "pipeline_runs", None)
+    if isinstance(pr, dict):
+        pr.pop("checker", None)
+
+
 KNOWLEDGE = {'summary': 'Confirm the Code Complete Calendar Checker fired the release on the CCD.',
  'what': "The checker (def 3155) runs daily; its 'Trigger Monthly Release' job is SKIPPED on "
          'ordinary days and only runs (succeeds) on the actual Code Complete Day, when it '

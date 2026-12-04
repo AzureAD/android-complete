@@ -4,26 +4,12 @@ from enum import Enum
 import re
 
 from .evidence import BrokerResource, PipelineEvidence, ReleaseVersions, StepData, UIFailureReminder
+from .pipeline_schema import PipelineLaneSpec, PipelineSlot
 
 
 @dataclass(frozen=True)
 class OwnStepData:
     """Replace only the invoking step's evidence data, never its lifecycle."""
-
-
-class PipelineSlot(str, Enum):
-    CHECKER = "checker"
-    ORCHESTRATOR = "orchestrator"
-    FINAL = "final"
-    FINAL_AUTH = "final_auth"
-    ECS = "ecs"
-    LOCAL = "local"
-    AUTH = "auth"
-    AUTH_UI = "auth_ui"
-
-    @property
-    def rc_lane(self):
-        return self in (self.ECS, self.LOCAL, self.AUTH, self.AUTH_UI)
 
 
 @dataclass(frozen=True)

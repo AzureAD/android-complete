@@ -9,6 +9,12 @@ from tools.pipelines.orchestrator import (
 )
 
 
+def latest_rc_entry(pipeline_runs) -> dict:
+    """Return the latest RC iteration dict from a pipeline_runs mapping, or {}."""
+    rcs = (pipeline_runs or {}).get("rcs") or []
+    return dict(rcs[-1]) if rcs else {}
+
+
 def assemble_rc_model(release, checker, orchestrator, mrwp, *, rc=None,
                       id_source=None, io_problems=None, auth=None):
     """The ONE canonical Phase-2 RC report model — built from already-resolved pieces,

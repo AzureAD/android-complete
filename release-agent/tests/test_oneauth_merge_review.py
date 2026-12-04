@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from orchestrator import cli_common as C, git_write_plans as P, write_review as W
+from orchestrator import cli_common as C, write_review as W
+from steps.finalize import _git_write_plans as P
 from orchestrator import write_review as revision
 from orchestrator.engine import Orchestrator
 from orchestrator.state import ReleaseState

@@ -43,6 +43,10 @@ class StepHandler:
     evidence: EvidenceAuthority
     writes: WriteCapabilities
     status_email: bool
+    gate_hold_view: Callable | None = None
+    validate_gate_approval: Callable | None = None
+    gate_prompt: Callable | None = None
+    evict_evidence: Callable | None = None
 
     @property
     def task_parameter_role(self):
@@ -158,6 +162,12 @@ def _compile_handler(step: StepDefinition, module: object | None) -> StepHandler
         raise WorkflowConfigError(
             f"Step {step.key} CONFIG.fire_at_local must be a valid HH:MM time."
         )
+    def _optional_hook(attr: str):
+        fn = getattr(module, attr, None)
+        if fn is not None and not callable(fn):
+            raise WorkflowConfigError(f"Step {step.key} {attr} must be callable.")
+        return fn
+
     return StepHandler(
         definition=step,
         build=build,
@@ -171,6 +181,10 @@ def _compile_handler(step: StepDefinition, module: object | None) -> StepHandler
         evidence=evidence,
         writes=writes,
         status_email=status_email,
+        gate_hold_view=_optional_hook("gate_hold_view"),
+        validate_gate_approval=_optional_hook("validate_gate_approval"),
+        gate_prompt=_optional_hook("gate_prompt"),
+        evict_evidence=_optional_hook("evict_evidence"),
     )
 
 

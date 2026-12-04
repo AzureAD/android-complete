@@ -133,3 +133,19 @@ def valid_counts(counts):
     values = [counts.get(k) for k in ("total", "passed", "failed")]
     return (all(type(v) is int and v >= 0 for v in values)
             and values[0] > 0 and values[1] + values[2] <= values[0])
+
+
+def prune_empty_rc_tail(state) -> None:
+    """Remove trailing RC entries that no longer hold any ecs/local/auth lane."""
+    pr = getattr(state, "pipeline_runs", None)
+    if not isinstance(pr, dict):
+        return
+    rcs = pr.get("rcs")
+    if not isinstance(rcs, list):
+        return
+    while rcs and isinstance(rcs[-1], dict) and not any(
+        lane in rcs[-1] for lane in ("ecs", "local", "auth")
+    ):
+        rcs.pop()
+    if not rcs:
+        pr.pop("rcs", None)

@@ -782,3 +782,52 @@ def recover_create(record, key, resource_id, reason, checkpoint, timeout=120):
         raise ValueError("Not a supported create receipt")
     operation.update(status="created", id=rid, recovery={"reason": reason.strip(), "source": "release-owner"})
     checkpoint()
+
+
+_SCENARIO_REFRESH = "refresh the owning clone/verification steps as needed, then re-run ui_test_status"
+
+
+def _scenario_id(value):
+    if isinstance(value, bool) or not str(value).isascii() or not str(value).isdigit() or int(value) <= 0:
+        raise ValueError(f"UI result binding missing/invalid; {_SCENARIO_REFRESH}")
+    return int(value)
+
+
+def validate_scenario_points(record, *, complete=False, expected_rows=None):
+    """Validate scenario bindings and applied points on a Broker UI result record."""
+    if record.get("mapping_version") == 4:
+        from tools.broker_failure_triage import LAYOUT
+        target = record.get("target")
+        if (not isinstance(target, dict) or set(target) != {"plan_id", "layout", "root_suite_id"}
+                or target.get("layout") != LAYOUT):
+            raise ValueError(f"Invalid failure-only plan-root target; {_SCENARIO_REFRESH}")
+        _scenario_id(target["root_suite_id"])
+    rows = record.get("scenario_bindings")
+    targets = record.get("suite_targets")
+    if (not isinstance(rows, list) or (not rows and record.get("mapping_version") != 4)
+            or any(not isinstance(r, dict) for r in rows)
+            or not isinstance(targets, list)
+            or targets != sorted({_scenario_id(r.get("suite_id")) for r in rows})):
+        raise ValueError(f"Missing scenario target/provenance manifest; {_SCENARIO_REFRESH}")
+    expected = {(r["key"], _scenario_id(r["suite_id"]), _scenario_id(r["case_id"]), _scenario_id(r["config_id"])) for r in rows}
+    if (len(expected) != len(rows) or len({r["key"] for r in rows}) != len(rows)
+            or len({(_scenario_id(r["suite_id"]), _scenario_id(r["case_id"]), _scenario_id(r["config_id"])) for r in rows}) != len(rows)):
+        raise ValueError(f"Duplicate source scenario binding; {_SCENARIO_REFRESH}")
+    observed = set()
+    for point in record["applied_points"]:
+        identity = (point.get("scenario_key"), _scenario_id(point.get("suite_id")), _scenario_id(point["case_id"]),
+                    _scenario_id(point["config_id"]))
+        if identity not in expected or identity in observed:
+            raise ValueError(f"Applied point lost scenario/provider identity; {_SCENARIO_REFRESH}")
+        observed.add(identity)
+        if point["outcome"] != next(r["verdict"] for r in rows if r["key"] == point["scenario_key"]):
+            raise ValueError(f"Applied scenario outcome lost its source proof; {_SCENARIO_REFRESH}")
+    if complete and observed != expected:
+        raise ValueError(f"Completed scenario result omitted source points; {_SCENARIO_REFRESH}")
+    if expected_rows is not None:
+        fields = (*BINDING_FIELDS, "build_url") if record.get("mapping_version") == 4 else BINDING_FIELDS
+        by_key = {r["key"]: r for r in expected_rows}
+        if (set(by_key) != {r["key"] for r in rows} or any(
+                any(r.get(k) != by_key[r["key"]].get(k) for k in fields) for r in rows)):
+            raise ValueError(f"Published scenario manifest changed its resource provenance; {_SCENARIO_REFRESH}")
+

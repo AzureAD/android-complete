@@ -23,7 +23,7 @@ def _json(path, encoding="utf-8-sig"):
 
 
 def _template(rel_path):
-    from steps.lib.templating import template_path
+    from orchestrator.templating import template_path
     path = template_path(rel_path)
     try:
         return _text(path)

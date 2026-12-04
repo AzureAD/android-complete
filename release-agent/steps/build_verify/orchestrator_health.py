@@ -214,6 +214,16 @@ def build(context: StepContext):
         f"Trigger RC Testing all succeeded; parked at '{cfg['park_stage']}' awaiting "
         f"owner approval (cleared in a later phase). {vstr}.", links=links, updates=updates)
 
+def evict_evidence(state) -> None:
+    pr = getattr(state, "pipeline_runs", None)
+    if isinstance(pr, dict):
+        pr.pop("orchestrator", None)
+        pr.pop("rcs", None)
+    versions = getattr(state, "versions", None)
+    if isinstance(versions, dict):
+        versions.clear()
+
+
 KNOWLEDGE = {'summary': 'Confirm the Release Orchestrator is healthy and parked at the Remove RC Tags '
             'gate.',
  'what': "Finds this release's orchestrator run (def 2828) by its AuthenticatorBranch tag and "

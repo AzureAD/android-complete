@@ -245,6 +245,15 @@ def build(context: StepContext):
     return verify_auth_ecs(context)
 
 
+def evict_evidence(state) -> None:
+    from steps.build_verify._common import prune_empty_rc_tail
+    pr = getattr(state, "pipeline_runs", None)
+    rcs = pr.get("rcs") if isinstance(pr, dict) else None
+    if isinstance(rcs, list) and rcs and isinstance(rcs[-1], dict):
+        rcs[-1].pop("auth", None)
+        prune_empty_rc_tail(state)
+
+
 KNOWLEDGE = {
     'summary': 'Verify and capture the Authenticator ECS RC APK build (`msazure/One` def 475778).',
     'what': 'The Authenticator RC app build lives in `msazure/One` (def 475778, `AndroidBuildBroker1ES`) '

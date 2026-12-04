@@ -1027,7 +1027,7 @@ def evaluate_risk_and_cta(
         state.drain_tracker = tracker
         retry_descs = _unsent_cta_descriptors(orch, sig) if deliver else []
         if retry_descs:
-            from orchestrator.commands.deliver_cmd import deliver_descriptor_items
+            from orchestrator.delivery_runner import deliver_descriptor_items
             C.save_state(state, runs_root, state.release_id)
             py_results = deliver_descriptor_items(
                 runs_root,
@@ -1143,7 +1143,7 @@ def evaluate_risk_and_cta(
     eligible_py = [d for d in python_descriptors if D.available(orch, d)]
     C.save_state(state, runs_root, state.release_id)
     if eligible_py:
-        from orchestrator.commands.deliver_cmd import deliver_descriptor_items
+        from orchestrator.delivery_runner import deliver_descriptor_items
         py_results = deliver_descriptor_items(
             runs_root,
             state.release_id,
@@ -1233,7 +1233,7 @@ def _drain_python_loop(
             C.log_actions(C.elog(runs_root, release), actions, state=st)
 
         if deliver and (mcp_caller is not None or (now is None and as_of is None) or defer_rc_report_for_ai_diagnosis):
-            from orchestrator.commands.deliver_cmd import drain_auto_notifications
+            from orchestrator.delivery_runner import drain_auto_notifications
             delivered = drain_auto_notifications(
                 runs_root,
                 release,

@@ -474,13 +474,24 @@ class TransitionKernel:
         workflow: WorkflowDefinition,
         projection_factory: Callable[[], StateProjection],
         now: Callable[[], str],
+        *,
+        handler_lookup: Optional[Callable[[str, str], object]] = None,
     ):
         self.state = state
         self.workflow = workflow
         self.projection_factory = projection_factory
         self.now = now
+        self._handler_lookup = handler_lookup
         self._outcome_permits: dict[OutcomePermit, tuple] = {}
         self._approval_permits: dict[ApprovalPermit, tuple] = {}
+
+    def _get_handler(self, phase_id: str, step_id: str):
+        if self._handler_lookup is None:
+            return None
+        try:
+            return self._handler_lookup(phase_id, step_id)
+        except Exception:
+            return None
 
     def _invalid(self, phase_id=None, step_id=None):
         issues = (validate_step(self.state, self.workflow, f"{phase_id}.{step_id}")
@@ -1706,9 +1717,11 @@ class TransitionKernel:
         if problem := self._gate_precondition_problem(step):
             return self._reject(problem, step.phase_id, step.id)
         threshold_overridden = False
-        if step.key == "build_verify.rc_report_gate":
-            t_prob, threshold_overridden = self._rc_gate_threshold_problem(
-                override_threshold=override_threshold, comment=comment
+        handler = self._get_handler(step.phase_id, step.id)
+        validator = getattr(handler, "validate_gate_approval", None) if handler is not None else None
+        if validator is not None:
+            t_prob, threshold_overridden = validator(
+                self.state, override_threshold=override_threshold, comment=comment
             )
             if t_prob:
                 return self._reject(t_prob, step.phase_id, step.id)
@@ -1746,53 +1759,6 @@ class TransitionKernel:
             step.phase_id,
             step.id,
         )
-
-    def _rc_gate_threshold_problem(
-        self, *, override_threshold: bool, comment: str
-    ) -> tuple[str, bool]:
-        """Enforce independent >=90% UI thresholds across MRWP ECS, MRWP Local, and Auth ECS UI.
-
-        When tests bypass Phase-2 execution (e.g., synthetic positioning via `StepState(status='done')`
-        with empty `pipeline_runs`), do not block synthetic workflow tests that never captured RC runs.
-        Whenever `pipeline_runs['rcs']` exists, all 3 non-skipped legs must clear >=90% unless
-        `override_threshold=True` with a non-empty `comment`.
-        """
-        pr = getattr(self.state, "pipeline_runs", None) or {}
-        if not pr.get("rcs"):
-            return "", False
-        from steps.build_verify.rc_report import evaluate_rc_three_leg_state
-
-        skipped = {
-            sid for sid in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui")
-            if self.state.get_step("build_verify", sid).status == "skipped"
-        }
-        verdict = evaluate_rc_three_leg_state(pr, skipped)
-        if verdict["unavailable"]:
-            return (
-                "Cannot approve build_verify.rc_report_gate: UI verification evidence is missing or "
-                f"incomplete ({'; '.join(verdict['unavailable'])}). Complete/refresh the Phase-2 "
-                "verification steps first.",
-                False,
-            )
-        if not verdict["below_threshold"]:
-            return "", False
-        failing_summary = "; ".join(verdict["below_threshold"])
-        if not override_threshold:
-            return (
-                "Cannot approve build_verify.rc_report_gate: all 3 UI test legs must clear the 90% "
-                f"threshold independently (below threshold: {failing_summary}). Fix/retry the failing "
-                "leg(s) and rerun verification (`auth_ecs_ui` / `orchestrator_health`), or pass "
-                "`--override-threshold --comment \"<justification>\"` if the team explicitly accepts "
-                "confirmed lab/infra flakiness.",
-                False,
-            )
-        if not str(comment or "").strip():
-            return (
-                "`--override-threshold` on build_verify.rc_report_gate requires a non-empty `--comment` "
-                f"documenting why the sub-90% leg(s) ({failing_summary}) are accepted.",
-                False,
-            )
-        return "", True
 
     def _gate_precondition_problem(self, gate: StepDefinition, *, label="Gate") -> str:
         """Recheck source/receipt bindings supplied by prerequisite owners, not quality."""
@@ -2225,54 +2191,15 @@ class TransitionKernel:
         self._evict_step_evidence(affected_keys)
 
     def _evict_step_evidence(self, keys: set[str]) -> None:
-        """Evict cached pipeline/build/version evidence owned by invalidated steps so fresh
-        runs never reuse stale builds or RC iterations."""
-        pr = self.state.pipeline_runs
-        if not isinstance(pr, dict):
-            return
-        if "build_verify.checker_fired" in keys:
-            pr.pop("checker", None)
-        if "build_verify.orchestrator_health" in keys:
-            pr.pop("orchestrator", None)
-            pr.pop("rcs", None)
-            if isinstance(self.state.versions, dict):
-                self.state.versions.clear()
-        elif keys & {
-            "build_verify.mrwp_ecs",
-            "build_verify.mrwp_local",
-            "build_verify.auth_ecs",
-            "build_verify.auth_ecs_ui",
-            "build_verify.rc_report_notify",
-        }:
-            rcs = pr.get("rcs")
-            if isinstance(rcs, list) and rcs and isinstance(rcs[-1], dict):
-                cur = rcs[-1]
-                if "build_verify.mrwp_ecs" in keys:
-                    cur.pop("ecs", None)
-                    cur.pop("ui_evidence", None)
-                if "build_verify.mrwp_local" in keys:
-                    cur.pop("local", None)
-                    cur.pop("ui_evidence", None)
-                if "build_verify.auth_ecs" in keys:
-                    cur.pop("auth", None)
-                elif "build_verify.auth_ecs_ui" in keys:
-                    auth_cur = cur.get("auth")
-                    if isinstance(auth_cur, dict):
-                        auth_cur["test"] = None
-                        b_res = (auth_cur.get("build") or {}).get("result")
-                        auth_cur["verdict"] = "attention" if b_res in ("failed", "canceled") else None
-                if "build_verify.rc_report_notify" in keys:
-                    cur.pop("ui_evidence", None)
-                while rcs and isinstance(rcs[-1], dict) and not any(
-                    lane in rcs[-1] for lane in ("ecs", "local", "auth")
-                ):
-                    rcs.pop()
-                if not rcs:
-                    pr.pop("rcs", None)
-        if "finalize.orchestrator_finalization" in keys:
-            pr.pop("final", None)
-        if "rollout_start.identify_auth_build" in keys:
-            pr.pop("final_auth", None)
+        """Delegate cached evidence eviction to each invalidated step's optional hook."""
+        for key in keys:
+            if "." not in key:
+                continue
+            phase_id, step_id = key.split(".", 1)
+            handler = self._get_handler(phase_id, step_id)
+            evict = getattr(handler, "evict_evidence", None) if handler is not None else None
+            if evict is not None:
+                evict(self.state)
 
     def _close_write_review(self, data: dict, execution: Optional[dict]) -> None:
         if execution and execution.get("write_progress"):

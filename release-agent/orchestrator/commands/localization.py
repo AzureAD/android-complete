@@ -30,6 +30,15 @@ def _launch_config():
     return deepcopy(L.CONFIG)
 
 
+def _make_write_plan(command, summary, ops, binding):
+    return W.WritePlan(
+        command,
+        summary,
+        tuple(W.WriteOperation(name, target, content) for name, target, content in ops),
+        binding,
+    )
+
+
 def plan_localization(args, orch):
     step = orch.state.get_step("ccd", L.ID)
     if step.data.get("build_id") and not (
@@ -38,7 +47,7 @@ def plan_localization(args, orch):
         raise ValueError("Localization already has a run; an explicit owner-reviewed reopen is required")
     return provider.plan_launch(
         orch, _launch_config(), source_branch=args.branch, source_version=args.source_version,
-        overrides=args.variable)
+        overrides=args.variable, plan_factory=_make_write_plan)
 
 
 def _receipt_owner(orch, execution_id):
@@ -53,7 +62,7 @@ def _receipt_owner(orch, execution_id):
 
 def _attach_run(args, orch, build, *, authorization=None):
     step = _receipt_owner(orch, args.execution_id)
-    plan = provider.receipt_plan(orch, _launch_config(), build)
+    plan = provider.receipt_plan(orch, _launch_config(), build, plan_factory=_make_write_plan)
     if W.review_hash(orch, "ccd", L.ID, plan) != step.execution["write_review"]["hash"]:
         raise ValueError("Localization build receipt does not match the stored launch review")
     if authorization is not None and plan.as_dict() != authorization.plan.as_dict():

@@ -111,7 +111,7 @@ def test_pipeline_block_pauses_cta_for_ai_diagnosis_then_delivers_enriched_cta_a
 
     sent_emails: list[dict] = []
     monkeypatch.setattr(
-        "orchestrator.commands.deliver_cmd.deliver_descriptor_items",
+        "orchestrator.delivery_runner.deliver_descriptor_items",
         lambda runs_root, release, cfg, items, **kw: [
             sent_emails.append(it) or {"status": "done", "notification_id": it["id"]}
             for it in items

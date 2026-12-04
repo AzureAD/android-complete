@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from orchestrator import cli_common as C, write_review as W
-from orchestrator.git_write_plans import oneauth_plan, execute_oneauth, oneauth_progress
+from steps.finalize._git_write_plans import oneauth_plan, execute_oneauth, oneauth_progress
 from steps.finalize import oneauth_common_pr as S
 from tools import oneauth as OA
 

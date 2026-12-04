@@ -10,9 +10,20 @@ import re
 import tempfile
 
 
+from orchestrator.pipeline_schema import (
+    AUTH_SNAPSHOT_FIELDS,
+    AUTH_SUITE_FIELDS,
+    AUTH_TEST_FIELDS,
+    MRWP_COUNT_FIELDS,
+    MRWP_SNAPSHOT_FIELDS,
+    MRWP_STAGE_LIST_FIELDS,
+    RC_ARTIFACT_LANES,
+    RC_SUMMARY_KIND_BY_LANE,
+)
+
 SCHEMA_VERSION = 1
-LANES = {"ecs": "mrwp-ecs", "local": "mrwp-local", "auth": "auth-ecs"}
-_COUNTS = ("total", "passed", "failed", "na", "count_basis", "build_id", "result_entries")
+LANES = dict(RC_ARTIFACT_LANES)
+_COUNTS = MRWP_COUNT_FIELDS
 
 
 class EvidenceError(ValueError):
@@ -29,28 +40,22 @@ def _select(value, keys):
 
 
 def _summary(snapshot, lane):
-    if lane == "auth":
-        result = _select(snapshot, ("build", "verdict", "resolved_at", "error"))
+    if RC_SUMMARY_KIND_BY_LANE.get(lane) == "auth":
+        result = _select(snapshot, AUTH_SNAPSHOT_FIELDS)
         test = snapshot.get("test")
         if isinstance(test, dict):
-            result["test"] = _select(
-                test,
-                ("run_id", "apk_build_id", "complete", "ran", "total", "failed_stages", "yellow_stages", "never_ran", "error"),
-            )
+            result["test"] = _select(test, AUTH_TEST_FIELDS)
             suites = test.get("suites")
             if isinstance(suites, dict):
                 result["test"]["suites"] = {
-                    name: _select(suite, ("present", "total", "passed", "failed", "pct", "count_basis", "result_entries"))
+                    name: _select(suite, AUTH_SUITE_FIELDS)
                     for name, suite in suites.items() if isinstance(suite, dict)
                 }
         elif "test" in snapshot:
             result["test"] = test
         return result
-    result = _select(snapshot, (
-        "run_id", "id_source", "complete", "ran", "total", "resolved_at",
-        "error", "tests_error", "failed_suites_error",
-    ))
-    for key in ("failed_stages", "yellow_stages", "never_ran"):
+    result = _select(snapshot, MRWP_SNAPSHOT_FIELDS)
+    for key in MRWP_STAGE_LIST_FIELDS:
         if isinstance(snapshot.get(key), list):
             result[key + "_count"] = len(snapshot[key])
     tests = snapshot.get("tests")

@@ -4,77 +4,7 @@ from __future__ import annotations
 import json
 
 from orchestrator import cli_common as C, delivery as D
-
-
-def finish(orch, notification_id):
-    record = orch.state.notification_deliveries[notification_id]
-    D.validate_record(orch, record)
-    if D.is_progress_receipt(record):
-        return False
-    if record["status"] != "sent":
-        raise ValueError("Completion requires a confirmed successful delivery")
-    if record.get("completion"):
-        return False
-    D.require_receipt(record)
-    item, st = record["descriptor"], orch.state
-    scope, completion = item["scope"], item["completion"]
-    reason = D.scope_reason(orch, scope, acknowledgement=True)
-    if reason.startswith("invalid release state:"):
-        raise ValueError(reason)
-    if reason in ("release suspended or unsigned",
-                  "owner timezone unavailable; repair configuration or tzdata"):
-        return False
-    if reason:
-        record["completion"] = {"status": "suppressed", "reason": reason, "at": D.now_iso()}
-        return True
-    sent_at = record["attempts"][-1]["acknowledged_at"]
-    kind = completion.get("kind")
-    if kind in ("step", "step_result", "step_data"):
-        pid = scope["phase"]
-        sid = completion["record_as"] if kind == "step" else scope["step"]
-        step = st.get_step(pid, sid)
-        refreshing_result = kind == "step_result" and bool(completion.get("refresh"))
-        if refreshing_result or step.status not in ("done", "skipped"):
-            if kind in ("step", "step_result"):
-                execution_id = (
-                    record["attempts"][-1]["id"]
-                    if kind == "step"
-                    else completion.get("execution_id")
-                )
-                orch.record_scout_step(pid, sid, completion.get("status", "pass"),
-                                       completion.get("note", "Notification delivered"),
-                                       execution_id=execution_id,
-                                       refresh=bool(completion.get("refresh")))
-                step = st.get_step(pid, sid)
-            data = dict(completion.get("data", {}))
-            for key in completion.get("stamp", []):
-                if key not in step.data:
-                    data[key] = sent_at
-            orch.annotate_step(
-                pid,
-                sid,
-                data=data,
-                links=completion.get("links") if "links" in completion else None,
-                by="scout" if kind in ("step", "step_result") else None,
-            )
-        elif kind == "step_data" and scope["kind"] == "phase" and step.status == "done":
-            # A recurring phase-owned worker can outlive its initial trigger step.
-            data = dict(completion.get("data", {}))
-            for key in completion.get("stamp", []):
-                if key not in step.data:
-                    data[key] = sent_at
-            orch.annotate_step(
-                pid,
-                sid,
-                data=data,
-                links=completion.get("links") if "links" in completion else None,
-            )
-    if completion.get("checkpoint"):
-        transition = orch.record_notification_evidence(notification_id)
-        if transition.kind != "annotated":
-            raise ValueError(transition.message)
-    record["completion"] = {"status": "applied", "at": D.now_iso()}
-    return True
+from orchestrator.delivery_runner import finish
 
 
 def prepare(args):

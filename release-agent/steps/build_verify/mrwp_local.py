@@ -36,6 +36,16 @@ PARAMETERS = {"build": BuildParameters}
 def build(context: StepContext):
     return verify_mrwp(context, "Local")
 
+
+def evict_evidence(state) -> None:
+    from steps.build_verify._common import prune_empty_rc_tail
+    pr = getattr(state, "pipeline_runs", None)
+    rcs = pr.get("rcs") if isinstance(pr, dict) else None
+    if isinstance(rcs, list) and rcs and isinstance(rcs[-1], dict):
+        rcs[-1].pop("local", None)
+        rcs[-1].pop("ui_evidence", None)
+        prune_empty_rc_tail(state)
+
 KNOWLEDGE = {'summary': 'Confirm the Local-flighting MRWP run ran to completion + report its tests.',
  'what': 'Local-flighting counterpart to the ECS check: confirms the Local MRWP (def 2519) run '
          "'ran to completion' (every stage executed; skipped/canceled/pending = block) and "

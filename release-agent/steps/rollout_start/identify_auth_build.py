@@ -94,6 +94,12 @@ def build(context: StepContext):
         updates=(PipelineEvidence(runs),),
     )
 
+def evict_evidence(state) -> None:
+    pr = getattr(state, "pipeline_runs", None)
+    if isinstance(pr, dict):
+        pr.pop("final_auth", None)
+
+
 KNOWLEDGE = {'summary': 'Capture the final Authenticator build/version from pipeline 475778 on the release '
             'branch.',
  'what': 'Finds the latest completed successful AndroidBuildBroker1ES run (pipeline 475778) on '

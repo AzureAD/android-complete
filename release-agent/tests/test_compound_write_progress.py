@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from orchestrator import cli_common as C, git_write_plans as P, write_review as W
+from orchestrator import cli_common as C, write_review as W
+from steps.finalize import _git_write_plans as P
 from orchestrator import write_review as revision
 from orchestrator.commands import integ_prs_cmd as IC, oneauth_pr_cmd as OC, step_action
 from orchestrator.engine import Orchestrator

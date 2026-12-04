@@ -88,10 +88,10 @@ def _split_release(release_id: str):
 def broker_plan_name(release_id: str) -> str:
     """The Broker clone's destination plan name, e.g. 'Android Monthly Release - Aug 2026'
     (prefixed by `artifacts.broker_plan_prefix` from `config/environment.yaml` in test profile)."""
-    from orchestrator import environment as env
+    from tools._primitives import artifact_prefix
 
     y, m = _split_release(release_id)
-    prefix = env.artifact_prefix("broker_plan_prefix")
+    prefix = artifact_prefix("broker_plan_prefix")
     return f"{prefix}Android Monthly Release - {_MONTHS[m - 1]} {y}"
 
 
@@ -99,10 +99,10 @@ def auth_suite_name(ccd: str) -> str:
     """The Authenticator query-suite name from the release's Code Complete Date, e.g.
     CCD '2026-08-13' -> 'Android release/08/13/2026' (prefixed by `artifacts.auth_suite_prefix`
     from `config/environment.yaml` in test profile)."""
-    from orchestrator import environment as env
+    from tools._primitives import artifact_prefix
 
     y, m, d = str(ccd).split("-")[:3]
-    prefix = env.artifact_prefix("auth_suite_prefix")
+    prefix = artifact_prefix("auth_suite_prefix")
     return f"{prefix}Android release/{int(m):02d}/{int(d):02d}/{int(y)}"
 
 

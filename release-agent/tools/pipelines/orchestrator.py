@@ -51,7 +51,7 @@ def _orchestrator_branch_date(build):
     """Extract the release date from an orchestrator build's `AuthenticatorBranch` tag
     or queue-time `templateParameters.authenticatorReleaseBranch` (excluding debug
     `test-release-*` / `test/release/*` branches)."""
-    from orchestrator import schedule
+    from tools import schedule
 
     for tag in (build.get("tags") or []):
         if isinstance(tag, str) and tag.startswith("AuthenticatorBranch=release-"):
@@ -97,7 +97,7 @@ def find_orchestrator_run(
     if `orchestrator_run_id` was not in the top-50 list.
     """
     from datetime import timedelta
-    from orchestrator import schedule
+    from tools import schedule
     pinned_num = _numeric_build_id(pinned_run_id)
     if pinned_num is not None:
         okp, shown, pdetail = _pp._az_json(
@@ -210,7 +210,7 @@ def find_checker_runs(
     end-of-month 11 PM PT run whose UTC timestamp rolls into the 1st of next month is
     still captured, while earlier-in-month runs before `ccd` are excluded)."""
     from datetime import timedelta
-    from orchestrator import schedule
+    from tools import schedule
     pinned_num = _numeric_build_id(pinned_run_id)
     if pinned_num is not None:
         okp, shown, pdetail = _pp._az_json(

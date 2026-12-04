@@ -111,11 +111,11 @@ def validate_target(value):
 
 def current(context, data):
     """Validate only captured Phase-2 evidence, never read/reconstruct provider evidence."""
-    from steps.build_verify._common import latest_rc
     from tools import pipelines as P
+    from tools.pipelines.rc_model import latest_rc_entry
     value = target(data)
     if is_partition(data):
-        rc = latest_rc(context)
+        rc = latest_rc_entry(context.evidence.pipeline_runs)
         ok, projection, detail = P.project_auth_ui_results(rc)
         if not ok:
             raise ValueError(detail)

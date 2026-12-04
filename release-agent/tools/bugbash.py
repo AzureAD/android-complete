@@ -22,8 +22,8 @@ from html import escape
 from urllib.parse import quote
 from uuid import UUID
 
-from orchestrator import m365
-from orchestrator.schedule import is_business_day, is_holiday, us_holidays
+from tools import m365
+from tools.schedule import is_business_day, is_holiday, us_holidays
 from tools import pipelines as P
 from tools import testplans as T
 from tools import distribution as D
@@ -127,11 +127,11 @@ def _broker_points(broker_plan_id, suite_name, timeout=90):
 def _broker_ui_triage_points(broker_plan_id, result, timeout):
     """Read only the fill's originally failed points, preserving their case/config identity."""
     if isinstance(result, dict) and result.get("mapping_version") in (3, 4):
-        from steps.bug_bash.ui_results import _scenario_points
+        from tools.broker_scenarios import validate_scenario_points
         if not isinstance(result.get("target"), dict) or str(result["target"].get("plan_id")) != str(broker_plan_id):
             return False, None, "Scenario progress destination changed"
         try:
-            _scenario_points(result, complete=True)
+            validate_scenario_points(result, complete=True)
         except ValueError as exc:
             return False, None, str(exc)
         collected = []

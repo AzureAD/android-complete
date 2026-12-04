@@ -324,7 +324,13 @@ class Orchestrator(StatusViewMixin):
         workflow = self._workflow_definition()
         kernel = getattr(self, "_kernel", None)
         if kernel is None or kernel.workflow is not workflow:
-            self._kernel = TransitionKernel(self.state, workflow, self._projection, _now)
+            self._kernel = TransitionKernel(
+                self.state,
+                workflow,
+                self._projection,
+                _now,
+                handler_lookup=self.handlers.get,
+            )
         return self._kernel
     def scheduling(self, attempted: Iterable[str] = ()) -> SchedulingResult:
         """Public, pure scheduling query shared by dispatch and presentation."""

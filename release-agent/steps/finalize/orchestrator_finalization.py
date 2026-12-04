@@ -131,6 +131,12 @@ def build(context: StepContext):
         updates=(step_update, PipelineEvidence(runs)),
     )
 
+def evict_evidence(state) -> None:
+    pr = getattr(state, "pipeline_runs", None)
+    if isinstance(pr, dict):
+        pr.pop("final", None)
+
+
 KNOWLEDGE = {'summary': 'Monitor final orchestration until the Publish GitHub Release Notes gate.',
  'what': "After 'Remove RC Tags', this read-only step follows the Release Orchestrator through "
          'final MRWP generation and release-integration branch creation until it parks at '

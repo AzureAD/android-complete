@@ -34,7 +34,7 @@ from uuid import UUID
 
 import yaml
 
-from orchestrator import m365, structured_fetch as F
+from tools import m365
 from tools import pipelines as P
 from tools import testplans as T
 
@@ -223,7 +223,7 @@ class ConnectorObservationRequired(ValueError):
     def __init__(self, message, *, tool, arguments, owner, additional_requests=()):
         super().__init__(message)
         self.tool, self.arguments = tool, arguments
-        request = (F.request(arguments["entityUrls"], owner) if tool == F.FETCH_TOOL else
+        request = (m365.fetch_request(arguments["entityUrls"], owner) if tool == m365.FETCH_TOOL else
                    m365.observation_request(tool, arguments, owner))
         self.requests = [request, *additional_requests]
 
@@ -237,7 +237,7 @@ def roster_lookup_path(group_mail):
 
 
 def roster_read_request(group_mail, owner):
-    return F.request([roster_lookup_path(group_mail)], owner)
+    return m365.fetch_request([roster_lookup_path(group_mail)], owner)
 
 
 def _mail_identity(value):
@@ -283,7 +283,7 @@ def roster_observed(group_mail, observation, owner, *, now=None):
                 "Read this exact roster group/member page through the discovered WorkIQ MCP fetch "
                 "or this user's verified native WorkIQ CLI. Supply its fresh owner-bound envelope "
                 "in --roster-file; never substitute Ask, people search or an unverified roster.",
-                tool=F.FETCH_TOOL, arguments=arguments, owner=owner)
+                tool=m365.FETCH_TOOL, arguments=arguments, owner=owner)
         envelope = envelopes[len(used)]
         result = m365.validate_observation(
             envelope, tool="workiq.fetch", arguments=arguments, owner=owner, now=now)

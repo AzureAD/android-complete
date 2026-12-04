@@ -163,12 +163,7 @@ def route(available, cli=None, *, now=None):
 
 
 def request(paths, owner):
-    result = m365.observation_request(FETCH_TOOL, {"entityUrls": paths}, owner)
-    result["routing"] = (
-        "Use the actual exposed WorkIQ MCP fetch tool, or the verified native route via "
-        "workiq-read --scout-root <selected-profile> --account <verified-owner> "
-        "--entity-url <exact requested path>. Never use Ask/people search as directory evidence.")
-    return result
+    return m365.fetch_request(paths, owner)
 
 
 def discover_agency(scout_root, *, agency_exe=None):

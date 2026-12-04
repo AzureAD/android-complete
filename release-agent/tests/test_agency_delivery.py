@@ -232,20 +232,26 @@ def test_cli_next_deliver_flag_drains_auto_and_notifications(tmp_path, monkeypat
             "preflight.cron": {"outcome": "pass", "note": "ok"},
         },
     )
+    from orchestrator import delivery_runner as runner_mod
     sent = []
     monkeypatch.setattr(
-        deliver_mod,
+        runner_mod,
         "call_mcp_tool",
         lambda s, t, a, **_kw: (sent.append((s, t)) or {"id": "ok"}),
     )
     # Rebind default arg reference through drain_auto_notifications wrapper
-    orig_drain = deliver_mod.drain_auto_notifications
+    orig_drain = runner_mod.drain_auto_notifications
     monkeypatch.setattr(
-        deliver_mod,
+        runner_mod,
         "drain_auto_notifications",
         lambda rr, rel, cfg, **_kw: orig_drain(
             rr, rel, cfg, mcp_caller=lambda s, t, a: (sent.append((s, t)) or {"id": "ok"})
         ),
+    )
+    monkeypatch.setattr(
+        deliver_mod,
+        "drain_auto_notifications",
+        runner_mod.drain_auto_notifications,
     )
 
     st = ReleaseState(

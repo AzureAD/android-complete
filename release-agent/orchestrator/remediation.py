@@ -56,9 +56,15 @@ def step_remediation(
     """Build a structured, human-actionable fix + 1-command escape hatch for a blocked step."""
     rid = release_id or "<YYYY-MM>"
     low = f"{step_id} {tool or ''} {reason}".lower()
-    system, fix = _classify_external_fix(
-        low, step_id=step_id, tool=tool, reason=reason, release_id=rid
+    clean_reason = " ".join((reason or "").split())
+    connector_err = _is_connector_error(low, tool)
+    system, fix = _step_module_remediation(
+        phase_id, step_id, release_id=rid, reason=clean_reason, connector_err=connector_err
     )
+    if not system:
+        system, fix = _classify_external_fix(
+            low, step_id=step_id, tool=tool, reason=reason, release_id=rid
+        )
     return {
         "system": system,
         "how_to_fix": fix,
@@ -71,6 +77,46 @@ def step_remediation(
             "--reason \"Handled outside orchestrator\""
         ),
     }
+
+
+def _step_module_remediation(
+    phase_id: str,
+    step_id: str,
+    *,
+    release_id: str,
+    reason: str,
+    connector_err: bool,
+) -> tuple[str, str]:
+    """Allow step modules to own their remediation copy via `remediation_hint` or `REMEDIATION_KIND`."""
+    if not phase_id or not step_id:
+        return "", ""
+    import steps as steps_pkg
+    mod = steps_pkg.get_step(phase_id, step_id)
+    if mod is None:
+        return "", ""
+    hook = getattr(mod, "remediation_hint", None)
+    if callable(hook):
+        res = hook(release_id, reason, connector_error=connector_err)
+        if isinstance(res, tuple) and len(res) == 2 and res[0]:
+            return res
+    if not connector_err:
+        kind = getattr(mod, "REMEDIATION_KIND", None)
+        if kind == "pipeline_check":
+            return (
+                "Azure Pipelines / Release Verification Check",
+                f"{reason} Investigate or re-run the pipeline/stage in Azure DevOps and retry "
+                "(`task --retry`), or override with `skip` / `complete-manually`.",
+            )
+        if kind == "ring_bake":
+            return (
+                f"Authenticator Rollout Monitoring ({PLAY_CONSOLE_URL})",
+                f"{reason} Run `/release-monitoring-report` for a full Kusto + App Center "
+                f"deep-dive. If this is a real release regression, halt the rollout immediately in "
+                f"Google Play Console ({PLAY_CONSOLE_URL}) before notifying the team; if confirmed "
+                "safe/unrelated, resolve or mitigate the blocking signal and `release-drainer` will "
+                "re-check automatically (or override with `complete-manually`).",
+            )
+    return "", ""
 
 
 def readiness_remediation(release_id: str, item_id: str, reason: str = "") -> dict:

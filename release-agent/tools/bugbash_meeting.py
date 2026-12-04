@@ -5,8 +5,9 @@ from os import PathLike
 import re
 from urllib.parse import unquote, urlparse
 
-from orchestrator import delivery, schedule
-from orchestrator.m365 import observation_request, profile_matches, read_observation, validate_observation
+from tools import schedule
+from tools._primitives import fingerprint as _fingerprint
+from tools.m365 import observation_request, profile_matches, read_observation, validate_observation
 
 PROFILE_TOOL = "workiq_get_my_profile"
 EVENT_TOOL = "workiq_get_event"
@@ -80,10 +81,10 @@ def manual_candidate(invite, link):
     candidate = {
         "verification": "owner_attested", "event_id": invite["event_id"],
         "subject": invite["subject"], "chat_id": thread, "chat_link": link,
-        "invite_hash": delivery.fingerprint(invite),
+        "invite_hash": _fingerprint(invite),
         **({"join_url": join} if join else {}),
     }
-    return {**candidate, "review_hash": delivery.fingerprint(candidate)}
+    return {**candidate, "review_hash": _fingerprint(candidate)}
 
 
 def manual_matches(invite, meeting, chat_id):
@@ -271,7 +272,7 @@ def _native_binding(invite, profile, event, chat):
     chat = {key: chat[key] for key in ("id", "topic", "chatType")}
     return {"verification": "native_connectors", "chat_id": thread, "event_id": invite["event_id"],
             "join_url": event["onlineMeeting"]["joinUrl"], "subject": invite["subject"],
-            "invite_hash": delivery.fingerprint(invite),
+            "invite_hash": _fingerprint(invite),
             "thread_source": "event.onlineMeeting.joinUrl",
             "connector_evidence": {
                 "profile": {"tool": PROFILE_TOOL, "arguments": {}, "result": profile},

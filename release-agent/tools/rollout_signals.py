@@ -19,7 +19,6 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-from orchestrator import agency_mcp
 from tools.coordinates import coords
 
 # Fast, high-volume Authenticator MV recommended by `release-monitoring-report/assets/queries/README.md`
@@ -89,24 +88,6 @@ def _kusto_rest_query(
     return (True, rows, "")
 
 
-def _agency_or_rest_kusto_query(
-    cluster_uri: str,
-    database: str,
-    kql: str,
-    *,
-    timeout: int = 60,
-) -> tuple[bool, list[dict[str, Any]], str]:
-    """Execute one read-only KQL query via Copilot Agency (`agency.exe mcp kusto`) primary,
-    falling back to `az` bearer-token REST only if `agency.exe` is unavailable."""
-    try:
-        rows = agency_mcp.query_kusto(cluster_uri, database, kql, timeout=timeout)
-        return (True, rows, "")
-    except agency_mcp.AgencyTransportUnavailableError:
-        return _kusto_rest_query(cluster_uri, database, kql, timeout=timeout)
-    except Exception as exc:  # noqa: BLE001
-        return (False, [], str(exc))
-
-
 def query_adoption_ratio(
     app_version: str,
     ring_pct: float,
@@ -115,7 +96,7 @@ def query_adoption_ratio(
     database: str | None = None,
     days: int = 7,
     timeout: int = 60,
-    query_fn: Callable[..., tuple[bool, list[dict[str, Any]], str]] = _agency_or_rest_kusto_query,
+    query_fn: Callable[..., tuple[bool, list[dict[str, Any]], str]] = _kusto_rest_query,
 ) -> dict[str, Any]:
     """Compute eligible-pool adoption % for `app_version` at `ring_pct` (e.g. 5, 25, 50).
 
@@ -180,11 +161,19 @@ def query_active_release_icms(
     *,
     broker_version: str | None = None,
     team_id: int | None = None,
-    mcp_caller: agency_mcp.MCPCaller | None = None,
+    mcp_caller: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Check for active/mitigating Sev 0-2 or version-attributed IcMs on the Android Shield team."""
     owning_team = int(team_id or coords.monitoring("icm_team_id"))
-    caller = mcp_caller or agency_mcp.call_mcp_tool
+    if mcp_caller is None:
+        return {
+            "status": "unavailable",
+            "team_id": owning_team,
+            "blocking": [],
+            "other_active_count": 0,
+            "detail": "ICM MCP unavailable: no mcp_caller supplied",
+        }
+    caller = mcp_caller
     args = {
         "incidentAdvancedSearchRequest": {
             "owningTeamId": owning_team,

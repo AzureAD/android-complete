@@ -1181,7 +1181,8 @@ def test_localization_block_requires_reopen_and_preserves_run_history(
               "project": cfg["project"].lower(), "definition_id": cfg["pipeline_id"]}
     plan = lc.provider._launch_plan(
         orch, target, {"id": "localization-repository", "type": "TfsGit"},
-        7, "refs/heads/main", "a" * 40, cfg["variables"], {})
+        7, "refs/heads/main", "a" * 40, cfg["variables"], {},
+        plan_factory=lc._make_write_plan)
     kernel = orch._transition_kernel()
     kernel.start_reviewed_write(
         "ccd", "localization", "worker",

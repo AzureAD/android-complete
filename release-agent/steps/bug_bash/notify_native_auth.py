@@ -209,6 +209,58 @@ def build(context: StepContext[BuildParameters]):
         outbound=False,
     )
 
+def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, str | None]:
+    """Auto-resolve the month's Native Auth RE UPN via EngHub + Agency WorkIQ."""
+    import json
+    import re
+    from urllib.parse import quote
+    from orchestrator import agency_mcp as A
+
+    month_year = schedule.target_month_label(st) or ""
+    alias = NATIVE_AUTH_RE.get(month_year, "").strip()
+    source_parts: list[str] = []
+    try:
+        doc_resp = mcp_caller("enghub", "fetch", {"url": SCHEDULE_DOC}, timeout=30.0)
+        doc_text = json.dumps(doc_resp, ensure_ascii=False)
+        if month_year:
+            for line in doc_text.splitlines():
+                if month_year.lower() in line.lower():
+                    parens = re.findall(r"\(([a-zA-Z0-9._-]+)\)", line)
+                    if parens:
+                        alias = parens[-1].strip()
+                        source_parts.append(f"enghub:{SCHEDULE_DOC}")
+                        break
+    except Exception:  # noqa: BLE001
+        pass
+    if not alias:
+        return None, None
+    if not source_parts:
+        source_parts.append(f"schedule-seed:{month_year}:{alias}")
+
+    candidate_upn = alias if "@" in alias else f"{alias}@microsoft.com"
+    verified_upn: str | None = None
+    for path in (
+        f"/users/{quote(candidate_upn, safe='')}?$select=id,displayName,mail,userPrincipalName",
+        f"/users?$filter={quote(f'mailNickname eq {chr(39)}{alias}{chr(39)}', safe='=$,')}&$select=id,displayName,mail,userPrincipalName",
+    ):
+        try:
+            data = A.fetch_workiq_entity(path, st.owner_email, timeout=30.0)
+            row = data[0] if isinstance(data, list) and data else (
+                (data.get("value") or [None])[0] if isinstance(data, dict) and isinstance(data.get("value"), list) else data
+            )
+            if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip():
+                upn = str(row.get("userPrincipalName") or row.get("mail") or "").strip()
+                if "@" in upn:
+                    verified_upn = upn
+                    source_parts.append(f"entra:{row['id'].strip()}")
+                    break
+        except Exception:  # noqa: BLE001
+            continue
+    if not verified_upn:
+        return None, None
+    return [f"engineer={verified_upn}", f"engineer_source={'|'.join(source_parts)}"], None
+
+
 KNOWLEDGE = {'summary': 'One-shot Teams ping to the Native Auth release engineer that the bug bash is '
             'ready.',
  'what': "Sends ONE Teams message to the month's Native Auth Release Engineer (from the "

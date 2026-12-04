@@ -211,6 +211,17 @@ def build(context: StepContext):
     return verify_auth_ecs_ui(context)
 
 
+def evict_evidence(state) -> None:
+    pr = getattr(state, "pipeline_runs", None)
+    rcs = pr.get("rcs") if isinstance(pr, dict) else None
+    if isinstance(rcs, list) and rcs and isinstance(rcs[-1], dict):
+        auth_cur = rcs[-1].get("auth")
+        if isinstance(auth_cur, dict):
+            auth_cur["test"] = None
+            b_res = (auth_cur.get("build") or {}).get("result")
+            auth_cur["verdict"] = "attention" if b_res in ("failed", "canceled") else None
+
+
 KNOWLEDGE = {
     'summary': 'Verify Authenticator ECS post-build Firebase UI tests (`msazure/One` def 444678) ran to completion + capture suites.',
     'what': 'Modeled on `mrwp_local`: follows the `authenticatorBuild` pipeline-resource link from '

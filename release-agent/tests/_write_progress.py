@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from orchestrator import write_review as W
 from orchestrator import write_review as revision
-from orchestrator.git_write_plans import reconcile_operation
+from steps.finalize._git_write_plans import reconcile_operation
 
 
 def memory_progress(authorization):

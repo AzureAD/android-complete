@@ -392,6 +392,58 @@ def build(context: StepContext[BuildParameters]):
         },
     )
 
+def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, str | None]:
+    """Auto-resolve Bug Bash meeting chat members via Teams MCP + WorkIQ directory lookup."""
+    import json
+    import os
+    import tempfile
+    from orchestrator import delivery as _deliv, infra, structured_fetch as F
+
+    ctx = orch.context("bug_bash", ID)
+    chat_id = stored_chat_id(ctx)
+    ok_prog, progress, _ = gather(ctx)
+    if not chat_id or not ok_prog or not isinstance(progress, dict):
+        return None, None
+    try:
+        raw_members = mcp_caller("teams", "ListChatMembers", {"chatId": chat_id}, timeout=45.0)
+        envelope: dict = {
+            "version": 1,
+            "tool": "microsoft_teams-ListChatMembers",
+            "arguments": {"chatId": chat_id},
+            "account": st.owner_email,
+            "observed_at": _deliv.now_iso(),
+            "result": raw_members,
+        }
+        members_list = (
+            raw_members.get("members", raw_members.get("value"))
+            if isinstance(raw_members, dict) else raw_members
+        ) or []
+        known_emails = {
+            str(m.get("email") or "").strip().casefold()
+            for m in members_list if isinstance(m, dict) and m.get("email")
+        }
+        dir_obs = []
+        resolved_root = infra.scout_profile_root(None)
+        for upn, info in sorted((progress.get("owners") or {}).items()):
+            if (info or {}).get("remaining", 0) > 0 and upn.casefold() not in known_emails:
+                dir_obs.append(
+                    F.read(
+                        resolved_root,
+                        st.owner_email,
+                        BB.mention_directory_path(upn),
+                        prefer_agency=True,
+                    )
+                )
+        if dir_obs:
+            envelope["directory_observations"] = dir_obs
+        fd, tmp_path = tempfile.mkstemp(prefix="release-bugbash-members-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(envelope, fh)
+        return [f"members_file={tmp_path}"], tmp_path
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
 KNOWLEDGE = {'summary': 'Post periodic bug-bash progress updates to the meeting chat until all tests finish.',
  'what': 'Posts progress updates to the Bug Bash meeting chat while tests remain active '
          '(staying `in_flight` on a 3h working-hours cadence and completing automatically '

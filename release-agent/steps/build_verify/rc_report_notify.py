@@ -135,6 +135,15 @@ def build(context: StepContext):
         },
     )
 
+def evict_evidence(state) -> None:
+    from steps.build_verify._common import prune_empty_rc_tail
+    pr = getattr(state, "pipeline_runs", None)
+    rcs = pr.get("rcs") if isinstance(pr, dict) else None
+    if isinstance(rcs, list) and rcs and isinstance(rcs[-1], dict):
+        rcs[-1].pop("ui_evidence", None)
+        prune_empty_rc_tail(state)
+
+
 KNOWLEDGE = {'summary': 'Send the RC verification summary to Teams and email the full HTML RC report '
             'to the release owner.',
  'what': 'This step sends a concise Teams summary DM to the release owner with the '

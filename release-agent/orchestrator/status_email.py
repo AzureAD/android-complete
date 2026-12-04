@@ -16,8 +16,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from orchestrator import schedule
-from steps.lib import templating as T
+from orchestrator import schedule, templating as T
 
 
 # Window for automated P2-P4 status monitoring: build_verify (2) <= current phase < rollout_start (5).
@@ -104,29 +103,35 @@ def _fmt_date(s):
     return d.strftime("%m/%d/%Y") if d else ""
 
 
+_RELEASE_PREFIX = "release/"
+_SDK_GH_REPOS = {
+    "common": "AzureAD/microsoft-authentication-library-common-for-android",
+    "msal": "AzureAD/microsoft-authentication-library-for-android",
+    "broker": "msft.ghe.com/security/ad-accounts-for-android",
+}
+
+
 def _release_branch_links(state):
     """[{text,url}] to each SDK library's release branch (`release/<version>`)."""
-    from steps.finalize import integ_prs as IP
     v = getattr(state, "versions", None) or {}
     out = []
     for key, label in SDK_ORDER:
         ver = v.get(key)
-        gh = (IP.CONFIG.get(key) or {}).get("gh_repo")
+        gh = _SDK_GH_REPOS.get(key)
         if not (ver and gh):
             continue
         host = ("https://" + gh) if ("." in gh.split("/")[0]) else ("https://github.com/" + gh)
-        out.append({"text": f"{label} {ver}", "url": f"{host}/tree/{IP.RELEASE_PREFIX}{ver}"})
+        out.append({"text": f"{label} {ver}", "url": f"{host}/tree/{_RELEASE_PREFIX}{ver}"})
     return out
 
 
 def _github_release_links(state):
     """[{text,url}] to each SDK library's published GitHub release (`v<version>`)."""
-    from steps.finalize import integ_prs as IP
     v = getattr(state, "versions", None) or {}
     out = []
     for key, label in SDK_ORDER:
         ver = v.get(key)
-        gh = (IP.CONFIG.get(key) or {}).get("gh_repo")
+        gh = _SDK_GH_REPOS.get(key)
         if not (ver and gh):
             continue
         host = ("https://" + gh) if ("." in gh.split("/")[0]) else ("https://github.com/" + gh)
@@ -613,11 +618,10 @@ def load_sdk_changelogs(
     if not any(ver_map.get(k) for k, _ in SDK_ORDER):
         return out
     try:
-        from steps.finalize import integ_prs as IP
         from tools import prs as PR
 
         for key, _label in SDK_ORDER:
-            gh = (IP.CONFIG.get(key) or {}).get("gh_repo")
+            gh = _SDK_GH_REPOS.get(key)
             ver = ver_map.get(key)
             path = PR.CHANGELOG_PATHS.get(key)
             if not (gh and ver and path):
@@ -1002,7 +1006,7 @@ def evaluate_and_deliver_partner_status(
     if not D.available(orch, desc):
         return {"sent": False, "due": False, "reason": "already_delivered_or_claimed", "milestone_sig": ms_sig}
 
-    from orchestrator.commands.deliver_cmd import deliver_descriptor_items
+    from orchestrator.delivery_runner import deliver_descriptor_items
 
     C.save_state(state, runs_root, state.release_id)
     results = deliver_descriptor_items(

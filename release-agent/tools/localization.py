@@ -6,10 +6,8 @@ import json
 import re
 from urllib.parse import quote, urlparse
 
-from orchestrator import write_review as W
-from orchestrator import schedule
-from orchestrator.step_context import thaw
-from tools import pipelines as P
+from tools import pipelines as P, schedule
+from tools._primitives import thaw
 
 
 def _positive(value, name):
@@ -82,7 +80,10 @@ def _project_url(org, project):
     return f"{organization(org)}/{quote(_text(project, 'project'), safe='')}"
 
 
-def _launch_plan(orch, target, repository, revision, source_branch, source_version, values, parameters):
+def _launch_plan(
+    orch, target, repository, revision, source_branch, source_version, values, parameters,
+    *, plan_factory=None,
+):
     if repository["type"] != "TfsGit":
         raise ValueError("Localization checked launch currently requires an Azure Repos Git source")
     values = variables(values)
@@ -98,15 +99,18 @@ def _launch_plan(orch, target, repository, revision, source_branch, source_versi
         "parameters": json.dumps(values, sort_keys=True, separators=(",", ":")),
         "templateParameters": parameters,
     }
-    return W.WritePlan(
-        "launch-localization",
-        {"branch": source_branch, "source_version": source_version, "variables": values,
-         "template_parameters": parameters},
-        (W.WriteOperation("queue_localization_build", target, content),),
-        {"ccd": orch.state.ccd, "owner": orch.state.owner_email})
+    summary = {
+        "branch": source_branch, "source_version": source_version, "variables": values,
+        "template_parameters": parameters,
+    }
+    ops = (("queue_localization_build", target, content),)
+    binding = {"ccd": orch.state.ccd, "owner": orch.state.owner_email}
+    if plan_factory is None:
+        raise ValueError("Localization launch plan requires a plan_factory")
+    return plan_factory("launch-localization", summary, ops, binding)
 
 
-def plan_launch(orch, cfg, *, source_branch=None, source_version=None, overrides=()):
+def plan_launch(orch, cfg, *, source_branch=None, source_version=None, overrides=(), plan_factory=None):
     if schedule.parse_date(orch.state.ccd) is None:
         raise ValueError("Localization launch requires a valid CCD")
     org = organization(cfg["org"])
@@ -151,7 +155,8 @@ def plan_launch(orch, cfg, *, source_branch=None, source_version=None, overrides
     return _launch_plan(
         orch, {"org": org, "project": project_id, "definition_id": definition_id},
         repository, _positive(definition.get("revision"), "definition revision"),
-        selected_branch, selected_version, values, cfg.get("template_parameters", {}))
+        selected_branch, selected_version, values, cfg.get("template_parameters", {}),
+        plan_factory=plan_factory)
 
 
 def trigger(operation):
@@ -177,7 +182,7 @@ def read_build(org, project, build_id):
     return result
 
 
-def receipt_plan(orch, cfg, build):
+def receipt_plan(orch, cfg, build, *, plan_factory=None):
     """Reconstruct reviewed semantics from provider evidence, never from recorder arguments."""
     org = organization(cfg["org"])
     project = build.get("project") or {}
@@ -218,7 +223,7 @@ def receipt_plan(orch, cfg, build):
          "type": _text(repo.get("type"), "receipt repository type")},
         _positive(definition.get("revision"), "receipt definition revision"),
         build.get("sourceBranch"), build.get("sourceVersion"), raw_values,
-        build.get("templateParameters") or {})
+        build.get("templateParameters") or {}, plan_factory=plan_factory)
 
 
 def receipt_time(build, step, *, now=None):
