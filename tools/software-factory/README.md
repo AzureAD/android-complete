@@ -94,9 +94,12 @@ coding tasks have separate usage.
 ### Team authority and publication
 
 Private drafts may remain local. Before approval, deliberately `publish_feature`
-to an **existing ADO Feature work item**. This creates a new shared successor from
-the current requirements; old local approvals/artifacts remain historical and are
-not silently promoted into team authority. Feature creation itself is not automated.
+to either an **existing ADO Feature work item** (`target: { workItemId, ... }`) or
+a **new ADO Feature** (`target: { create: true }`, using the configured ADO boards
+org/project/area path or explicit overrides). When no Feature ID is provided, chat
+offers the user a choice between both options. Publishing creates a new shared
+successor from the current requirements; old local approvals/artifacts remain
+historical and are not silently promoted into team authority.
 
 ADO versioned JSON attachments contain the canonical requirements, artifacts,
 decisions and provider-operation receipts. Each update uses the work-item revision
@@ -639,7 +642,7 @@ All JSON commands include a `kind`:
 | `report_progress` | `featureId`, `expectedRevision`, stable `requestId`, `progress` (`stage`, `status`, `summary`, `expectedOutput`, `nextStep`; waiting status also requires `question` with `text`, `whyNeeded`, `recommendation`) |
 | `configure` | `configuration` |
 | `update_shared_references` | `featureId`; separately confirm reference-only publication to this feature's exact shared revision |
-| `publish_feature` | `featureId`, `target: {organization,project,workItemId}`; confirmed new shared successor |
+| `publish_feature` | `featureId`, `target: {organization,project,workItemId}` or `target: {create: true, organization?, project?, areaPath?, iterationPath?}`; confirmed new shared successor |
 | `open_shared_feature` | `target: {organization,project,workItemId}` |
 | `list_shared_features` | No fields; uses configured ADO organization/project |
 | `release_shared_claim` | `featureId`, `claimId`, `reason`; confirmed recovery, not native cancellation |

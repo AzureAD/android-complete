@@ -7,12 +7,18 @@ import { createChatTools, type ChatHost } from "../chat/tools.ts";
 import { requestDecision } from "../chat/confirmation.ts";
 import { object } from "../core/contracts.ts";
 import { decisionMessage, describeDecision } from "../core/decisions.ts";
+import { nextStep } from "../core/progress.ts";
 import { actor, transportFixture as fixture, requirements } from "./helpers.ts";
 
 test("publishing confirmation says plainly what will be shared and where", () => {
     const f = fixture();
     try {
         const feature = f.app.execute({ kind: "create_feature", requestId: "publish-copy", input: requirements() }, actor);
+        const draftNext = nextStep(f.app.lifecycle.store.view(feature.id), []);
+        assert.match(draftNext.description, /existing ADO Feature ID/i);
+        assert.match(draftNext.description, /create a new ADO Feature/i);
+        assert.match(draftNext.description, /create:\s*true/);
+
         const decision = describeDecision(f.app, { kind: "publish_feature", featureId: feature.id }, {
             feature: { title: feature.current.title, number: feature.current.number },
             target: { organization: "IdentityDivision", project: "Engineering", workItemId: 3802483 },
@@ -25,6 +31,16 @@ test("publishing confirmation says plainly what will be shared and where", () =>
         assert.match(message, /does not approve the scope or start design/i);
         assert.ok(!message.includes("successor"));
         assert.ok(!message.includes("historical approval"));
+
+        const createDecision = describeDecision(f.app, { kind: "publish_feature", featureId: feature.id }, {
+            feature: { title: feature.current.title, number: feature.current.number },
+            target: { organization: "IdentityDivision", project: "Engineering", create: true },
+            effect: "Create a new ADO Feature and publish.",
+        });
+        const createMessage = decisionMessage(createDecision);
+        assert.match(createMessage, /^Publish this draft\?/);
+        assert.match(createMessage, /a new ADO Feature in IdentityDivision\/Engineering/);
+        assert.match(createMessage, /does not approve the scope or start design/i);
     } finally { f.cleanup(); }
 });
 

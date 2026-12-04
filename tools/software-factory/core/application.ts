@@ -81,7 +81,7 @@ export class Application {
                 (command.kind === "start_workflow" && command.workflow !== "intake") ||
                 (command.kind === "control_run" && command.action === "resume" &&
                     !["intake", "check"].includes(this.lifecycle.store.execution(command.featureId, text(command.executionId, "Execution ID")).kind)))) {
-                throw new FactoryError("publish_required", "This is a local draft. Publish it to an ADO Feature before approving or advancing shared stages. Historical local approvals are not team approvals.", 409);
+                throw new FactoryError("publish_required", "This is a local draft. Publish it to an existing ADO Feature or create a new ADO Feature (target: { create: true }) before approving or advancing shared stages. Historical local approvals are not team approvals.", 409);
             }
         }
         return prepare(this, input);

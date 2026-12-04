@@ -6,7 +6,10 @@ description: Run the complete Software Factory lifecycle through native Dynamic 
 
 # Software Factory
 
-Use the `software_factory_*` tools. Native app/CLI chat, the MCP adapter and the optional web UI use
+Run Software Factory directly in the **top-level chat** using the `software_factory_*`
+tools — **never delegate `software-factory` to a subagent via `task`**, because
+interactive confirmation and approval forms require the top-level chat. Native
+app/CLI chat, the MCP adapter and the optional web UI use
 the same application core. ADO Feature attachments are authoritative for shared
 requirements, artifacts, stage and approvals. SQLite holds private drafts, caches
 and local run/session records; cached approvals never authorize offline advancement.
@@ -159,16 +162,22 @@ human provenance, start unapproved paid work, or create remote artifacts.
   This optional AI step requires explicit execution consent but not finalized requirements.
   Its output is a proposal, never a revision or approval. Show the complete proposal,
   discuss material scope decisions, and save chosen criteria with `revise_requirements`;
-  publish the reviewed draft to an explicitly selected existing ADO Feature, then
-  request genuine approval of its exact shared revision. Do not invent
-  product decisions; research engineering details instead of asking the user to
-  design the implementation. Proposals stay unapproved.
+  publish the reviewed draft to an existing ADO Feature or create a new ADO Feature
+  (`target: { create: true }`), then request genuine approval of its exact shared
+  revision. Do not invent product decisions; research engineering details instead of
+  asking the user to design the implementation. Proposals stay unapproved.
 - Reuse a create request ID when retrying the same creation request.
 - Read the current revision before editing or asking for approval.
 - Use `publish_feature` for deliberate publication, `list_shared_features` for
-  discovery and `open_shared_feature` for team continuation. Publishing creates a
-  new shared successor and leaves local history intact; it does not migrate old
-  approvals. Never publish a private draft automatically.
+  discovery and `open_shared_feature` for team continuation. When publishing a local
+  draft and the user has not already supplied an ADO Feature ID, **always offer a
+  clear choice via `ask_user`**:
+  1. Supply an **existing ADO Feature ID** (`publish_feature` with `target: { workItemId, ... }`), OR
+  2. Have Software Factory **create a new ADO Feature** (`publish_feature` with
+     `target: { create: true }`, using the configured boards org/project/area path or
+     user-specified overrides).
+  Publishing creates a new shared successor and leaves local history intact; it does
+  not migrate old approvals. Never publish a private draft automatically.
 - Approval requires genuine user confirmation and a successful ADO write under
   the authenticated user's edit permission. The approver may be the person
   running the session; v1 has no separate approver roster. Record the ADO identity,

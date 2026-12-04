@@ -158,14 +158,17 @@ For complex investigation tasks, use these skills (read the skill file for detai
 This project uses Azure DevOps (`IdentityDivision/Engineering`). The **Azure DevOps MCP Server** is configured in `.vscode/mcp.json` for work item management. Always check to see if the Azure DevOps MCP server has a tool relevant to the user's request.
 
 ### 13.1 Software Factory
-Software Factory is the single feature-development lifecycle. Follow
+Software Factory is the single feature-development lifecycle. Run Software Factory
+directly in the **top-level chat** using the shared `software_factory_*` tools —
+**never delegate `software-factory` to a subagent via `task`**, because interactive
+confirmation and approval forms require the top-level chat. Follow
 `.github/agents/software-factory.agent.md` and use the shared `software_factory_*`
 tools, ADO-backed shared authority, local drafts/run records, and native Dynamic Workflows. Feature skills and prompt
 commands route to the same core; they do not coordinate phase agents themselves.
 
 1. Capture the brief, review/save criteria and engineering design tasks, and obtain exact scope approval.
 2. Separately authorize the native design workflow, then review its saved design and approval gate.
-3. Use the separate `plan` workflow for planning and independent review. Stage runs end before human approval; `create_backlog` and `dispatch_work` are separate guarded commands. Publish local drafts to an existing ADO Feature before approval; record the authenticated ADO editor and exact revision.
+3. Use the separate `plan` workflow for planning and independent review. Stage runs end before human approval; `create_backlog` and `dispatch_work` are separate guarded commands. Before approval, publish local drafts via `publish_feature` — when the user has not already provided an ADO Feature ID, always offer the choice (via `ask_user`) to either supply an existing ADO Feature ID (`target: { workItemId, ... }`) or have Software Factory create a new ADO Feature (`target: { create: true }`); record the authenticated ADO editor and exact revision.
 4. Let guarded provider adapters create/link work items and dispatch dependency-ready coding tasks with durable receipts.
 5. Monitor actual runs/PRs; post feedback only through the exact confirmed command.
 

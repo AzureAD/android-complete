@@ -244,10 +244,16 @@ export function createChatTools(
             noteDecision(app, preview, provenance, status, summary, suffix, progressRevision, question);
         if (reviewedScope && hash(preview.scope) !== reviewedScope) throw new FactoryError("stale_review", "The reviewed scope changed. Present the updated review before requesting another decision.", 409);
         if (invocation.agentId && preview.command.kind === "report_progress") {
-            throw new FactoryError("worker_progress_forbidden", "Native workers report through their workflow. Conversational progress belongs to the top-level chat.", 403);
+            const featureId = typeof preview.command.featureId === "string" ? preview.command.featureId : null;
+            const hasActiveRun = featureId
+                ? app.lifecycle.store.state(featureId).executions.some((run) => ["starting", "running", "paused"].includes(run.status))
+                : false;
+            if (hasActiveRun) {
+                throw new FactoryError("worker_progress_forbidden", "Native workers report through their workflow while an execution is active. Conversational progress belongs to the top-level chat.", 403);
+            }
         }
         if (preview.consentKey) {
-            if (invocation.agentId) throw new FactoryError("worker_approval_forbidden", "Background workers cannot authorize Software Factory actions.", 403);
+            if (invocation.agentId) throw new FactoryError("worker_approval_forbidden", "Background workers cannot authorize Software Factory actions. Return control to the top-level chat and invoke software_factory_* tools directly instead of delegating software-factory via task.", 403);
             const sessionMode = await resolveHostMode(host());
             if (sessionMode === "autopilot" && AUTOPILOT_ELIGIBLE_COMMANDS.has(String(preview.command.kind))) {
                 const autopilotActor: Actor = { ...provenance, reference: `autopilot:${provenance.reference}` };
@@ -418,7 +424,7 @@ export function createChatTools(
             parameters: schema({ reviewId: string }),
             handler: async (args, invocation) => {
                 const provenance = actor(invocation);
-                if (invocation.agentId) throw new FactoryError("worker_approval_forbidden", "Background workers cannot present user decision forms.", 403);
+                if (invocation.agentId) throw new FactoryError("worker_approval_forbidden", "Background workers cannot present user decision forms. Return control to the top-level chat and invoke software_factory_* tools directly instead of delegating software-factory via task.", 403);
                 const input = object(args, "Arguments");
                 exactKeys(input, ["reviewId"], "Arguments");
                 const id = text(input.reviewId, "Review ID");
@@ -499,7 +505,7 @@ export function createChatTools(
         },
         {
             name: "software_factory_command",
-            description: "Run a Software Factory command. Save private drafts; publish_feature to an existing ADO Feature, list_shared_features or open_shared_feature for team continuation. Start intake/design/plan/implement/monitor as separate stage workflows that end before human review. Approve exact scopes, then separately create_backlog or dispatch_work (which defaults to local coding with an independent reviewer loop in this Copilot CLI/app session). Remote dispatch only submits coding tasks; start the implement workflow separately to review available PRs and possibly post feedback. Also revise, recover/release inspected shared claims, control/reconcile runs and import/export. Genuine host confirmation is mandatory for approval, publication and paid work. Use preview and get_feature first.",
+            description: "Run a Software Factory command. Save private drafts; publish_feature to an existing ADO Feature (target: { workItemId, ... }) or create a new ADO Feature (target: { create: true }), list_shared_features or open_shared_feature for team continuation. Start intake/design/plan/implement/monitor as separate stage workflows that end before human review. Approve exact scopes, then separately create_backlog or dispatch_work (which defaults to local coding with an independent reviewer loop in this Copilot CLI/app session). Remote dispatch only submits coding tasks; start the implement workflow separately to review available PRs and possibly post feedback. Also revise, recover/release inspected shared claims, control/reconcile runs and import/export. Genuine host confirmation is mandatory for approval, publication and paid work. Use preview and get_feature first.",
             parameters: schema({ command: { type: "object" } }),
             handler: (args, invocation) => command(object(args, "Arguments").command, invocation),
         },

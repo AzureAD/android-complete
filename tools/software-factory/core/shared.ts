@@ -420,7 +420,7 @@ export class SharedAuthority {
             await this.releaseFailedRun(featureId, priorLockId);
         }
         const current = await this.pull(featureId);
-        if (!current) throw new FactoryError("publish_required", "Publish the reviewed draft to an ADO Feature before starting shared stages.", 409);
+        if (!current) throw new FactoryError("publish_required", "Publish the reviewed draft to an existing ADO Feature or create a new ADO Feature (target: { create: true }) before starting shared stages.", 409);
         if (current.snapshot.lock) throw new FactoryError("shared_busy", "Another shared operation owns this feature. Inspect it; never take over an active run automatically.", 409);
         const actor = await this.provider.identity(current.target);
         const saved = await this.provider.write(current.target, current, { ...current.snapshot,

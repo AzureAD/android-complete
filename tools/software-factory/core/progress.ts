@@ -174,7 +174,7 @@ export function nextStep(feature: FactoryFeature, gates: AvailableGate[]): NextS
             action: { label: "Review scope decisions", target: "edit" } };
         if (!feature.current.requirements.length) return { stage: 0, title: "Let's define what done looks like", description: "Factory can propose a short checklist from your brief, or you can write it yourself. AI drafting asks for confirmation first.",
             action: start("intake", "Draft success criteria with Factory") };
-        if (!feature.shared) return { stage: 0, title: "Publish this draft for team review", description: "Choose an ADO Feature above. Publishing creates a shared successor; local historical approvals are not transferred." };
+        if (!feature.shared) return { stage: 0, title: "Publish this draft for team review", description: "Choose an existing ADO Feature ID or create a new ADO Feature (target: { create: true }). Publishing creates a shared successor; local historical approvals are not transferred." };
         return { stage: 0, title: "Review your brief and success criteria", description: "Check the saved scope below, then approve it for design. Approval does not start AI work." };
     }
     const order: Stage[] = ["design", "plan", "backlog", "dispatch", "complete"];
