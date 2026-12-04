@@ -46,11 +46,87 @@ export async function sourcePin(root: string, pinnedRoots: Set<string>): Promise
     return `${head}:${digest.digest("hex")}`;
 }
 
+export interface WorkspaceProvisioningSummary {
+    cloned: { alias: string; localPath: string; path: string }[];
+    existing: { alias: string; localPath: string; path: string }[];
+    skippedReferences: { alias: string; localPath: string; reason: string }[];
+}
+
+export function optionalRepositorySourceRoot(workspace: string, localPath: string): string | null {
+    const root = realpathSync(workspace);
+    const location = path.resolve(root, localPath);
+    const lexicalRel = path.relative(root, location);
+    if (lexicalRel === ".." || lexicalRel.startsWith(`..${path.sep}`) || path.isAbsolute(lexicalRel)) {
+        throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${localPath} resolves outside the workspace.`, 409);
+    }
+    try {
+        lstatSync(location);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+        throw error;
+    }
+    if (!existsSync(location)) {
+        throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${localPath} resolves outside the workspace.`, 409);
+    }
+    const target = realpathSync(location);
+    const relative = path.relative(root, target);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${localPath} resolves outside the workspace.`, 409);
+    }
+    if (!existsSync(path.join(target, ".git"))) {
+        return null;
+    }
+    return target;
+}
+
+export async function ensureWorkspaceRepositories(
+    factory: Lifecycle,
+    onProgress?: (detail: string) => void,
+): Promise<WorkspaceProvisioningSummary> {
+    const summary: WorkspaceProvisioningSummary = { cloned: [], existing: [], skippedReferences: [] };
+    const config = factory.store.configuration()?.value || null;
+    if (!config || !factory.provider.ensureLocalRepository) return summary;
+    const workspace = factory.store.registry.project.workspace;
+    const canonicalWorkspace = realpathSync(workspace);
+    const hasGitCheckout = (localPath: string): boolean => {
+        const candidate = path.resolve(canonicalWorkspace, localPath);
+        const rel = path.relative(canonicalWorkspace, candidate);
+        if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+        return existsSync(path.join(candidate, ".git"));
+    };
+    for (const [alias, repo] of Object.entries(config.repositories)) {
+        const existed = hasGitCheckout(repo.localPath);
+        if (!existed) onProgress?.(`Cloning ${alias} (${repo.slug})`);
+        const resolved = await factory.provider.ensureLocalRepository(repo, workspace);
+        (existed ? summary.existing : summary.cloned).push({ alias, localPath: repo.localPath, path: resolved });
+    }
+    for (const [alias, repo] of Object.entries(config.referenceRepositories || {})) {
+        const existed = hasGitCheckout(repo.localPath);
+        if (!existed) onProgress?.(`Cloning reference ${alias} (${repo.slug})`);
+        try {
+            const resolved = await factory.provider.ensureLocalRepository(repo, workspace);
+            (existed ? summary.existing : summary.cloned).push({ alias, localPath: repo.localPath, path: resolved });
+        } catch (error) {
+            summary.skippedReferences.push({
+                alias,
+                localPath: repo.localPath,
+                reason: error instanceof Error ? error.message : String(error),
+            });
+        }
+    }
+    return summary;
+}
+
 export async function sourcePins(factory: Lifecycle): Promise<Record<string, string>> {
     const workspace = factory.store.registry.project.workspace;
+    const config = factory.store.configuration()?.value || null;
     const roots = new Set([repositorySourceRoot(workspace, ".")]);
-    for (const repo of Object.values(sourceRepositories(factory.store.configuration()?.value || null))) {
+    for (const repo of Object.values(config?.repositories || {})) {
         roots.add(repositorySourceRoot(workspace, repo.localPath));
+    }
+    for (const repo of Object.values(config?.referenceRepositories || {})) {
+        const refRoot = optionalRepositorySourceRoot(workspace, repo.localPath);
+        if (refRoot) roots.add(refRoot);
     }
     const pins: Record<string, string> = {};
     for (const root of [...roots].sort()) pins[root] = await sourcePin(root, roots);
@@ -217,9 +293,18 @@ export async function sourceReceipt(factory: Lifecycle, execution: Execution, ta
         throw new FactoryError("source_drift", "The source snapshot changed after admission. No read is attested to the old revision; inspect a successor run.", 409);
     }
     const configuration = factory.store.configuration()?.value || null;
-    const repositories = Object.entries(sourceRepositories(configuration))
-        .filter(([, repo]) => normalize(repositorySourceRoot(factory.store.registry.project.workspace, repo.localPath)) === normalize(root))
-        .map(([repository]) => repository);
+    const repositories: string[] = [];
+    for (const [alias, repo] of Object.entries(configuration?.repositories || {})) {
+        if (normalize(repositorySourceRoot(factory.store.registry.project.workspace, repo.localPath)) === normalize(root)) {
+            repositories.push(alias);
+        }
+    }
+    for (const [alias, repo] of Object.entries(configuration?.referenceRepositories || {})) {
+        const refRoot = optionalRepositorySourceRoot(factory.store.registry.project.workspace, repo.localPath);
+        if (refRoot && normalize(refRoot) === normalize(root)) {
+            repositories.push(alias);
+        }
+    }
     if (!repositories.length && normalize(root) === normalize(factory.store.registry.project.workspace)) {
         let alias = "android-complete";
         const aliases = Object.keys(sourceRepositories(configuration));

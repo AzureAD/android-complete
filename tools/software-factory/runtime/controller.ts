@@ -17,8 +17,8 @@ import { awaitWorkflowRegistration } from "./registration.ts";
 import { resolveExtensionInterpreter } from "./interpreter.ts";
 import { FACTORY_READER, initializeReaderPipeline } from "./reader.ts";
 import type { SharedAuthority } from "../core/shared.ts";
-import { sourcePins } from "./sources.ts";
-export { sourcePins, repositorySourceRoot } from "./sources.ts";
+import { ensureWorkspaceRepositories, sourcePins } from "./sources.ts";
+export { ensureWorkspaceRepositories, sourcePins, repositorySourceRoot } from "./sources.ts";
 
 export interface NativeSession {
     sessionId: string;
@@ -145,6 +145,12 @@ export class NativeRuntime {
                 } });
             }
             if (this.stopping) throw new FactoryError("runtime_stopping", "The host stopped during Node verification. No workflow was admitted.", 409);
+            this.factory.assertFresh(featureId, execution.id);
+            this.factory.store.updateExecution(featureId, execution.id, { phase: "Preparing repository checkouts" });
+            await ensureWorkspaceRepositories(this.factory, (detail) => {
+                if (!this.stopping) this.factory.store.updateExecution(featureId, execution.id, { phase: detail });
+            });
+            if (this.stopping) throw new FactoryError("runtime_stopping", "The host stopped while preparing repository checkouts. No workflow was admitted.", 409);
             this.factory.assertFresh(featureId, execution.id);
             await this.fastForwardLocalDeliveryTargets(featureId, execution);
             const pins = await sourcePins(this.factory);

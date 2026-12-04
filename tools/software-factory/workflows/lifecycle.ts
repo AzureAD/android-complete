@@ -23,7 +23,7 @@ import type { LocalImplementationInput, Provider } from "../providers/provider.t
 import { loadedWorkflowFingerprint, runtimeFingerprint } from "../core/evidence.ts";
 import { ensureSubrepoWorktree } from "../core/runtime-health.ts";
 import { systemRunner } from "../providers/cli.ts";
-import { repositorySourceRoot, sourcePins } from "../runtime/sources.ts";
+import { optionalRepositorySourceRoot, repositorySourceRoot, sourcePins } from "../runtime/sources.ts";
 import { FACTORY_CODER, FACTORY_CODE_REVIEWER, runReader } from "../runtime/reader.ts";
 
 export type FactoryContext = Pick<WorkflowContext, "runId" | "args" | "agent" | "step" | "pause" | "phase" | "log"> & {
@@ -215,26 +215,47 @@ export async function intakeRun(ctx: Context, dependencies?: { provider: Provide
 export function buildDesignSourceManifest(factory: Application["lifecycle"], execution: { sourcePins: Record<string, string> }) {
     const hexCommit = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
     const workspace = factory.store.registry.project.workspace;
-    const configuredRepos = sourceRepositories(factory.store.configuration()?.value || null);
+    const config = factory.store.configuration()?.value || null;
+    const deliveryEntries = Object.entries(config?.repositories || {});
+    const referenceEntries = Object.entries(config?.referenceRepositories || {});
     const pinEntries = Object.entries(execution.sourcePins);
     const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
-    const entries = Object.entries(configuredRepos);
-    const targets = entries.length ? entries.map(([repository, repo]) => ({ repository, localPath: repo.localPath }))
-        : [{ repository: "android-complete", localPath: "." }];
-    if (entries.length && !targets.some((target) => normalize(path.resolve(workspace, target.localPath)) === normalize(path.resolve(workspace)))) {
-        let alias = "android-complete";
-        while (targets.some((target) => target.repository === alias)) alias = `workspace-${alias}`;
-        targets.push({ repository: alias, localPath: "." });
-    }
-    return targets.map(({ repository, localPath }) => {
-        const root = normalize(repositorySourceRoot(workspace, localPath));
+    const targets: { repository: string; localPath: string; optional: boolean }[] = deliveryEntries.length || referenceEntries.length
+        ? [
+            ...deliveryEntries.map(([repository, repo]) => ({ repository, localPath: repo.localPath, optional: false })),
+            ...referenceEntries.map(([repository, repo]) => ({ repository, localPath: repo.localPath, optional: true })),
+        ]
+        : [{ repository: "android-complete", localPath: ".", optional: false }];
+    const workspaceCanonical = normalize(realpathSync(workspace));
+    const manifest: { repository: string; revision: string }[] = [];
+    let coversWorkspaceRoot = false;
+    for (const { repository, localPath, optional } of targets) {
+        const resolvedRoot = optional
+            ? optionalRepositorySourceRoot(workspace, localPath)
+            : repositorySourceRoot(workspace, localPath);
+        if (!resolvedRoot) continue;
+        const root = normalize(resolvedRoot);
+        if (root === workspaceCanonical) coversWorkspaceRoot = true;
         const pin = pinEntries.find(([candidate]) => normalize(path.resolve(candidate)) === root)?.[1];
         const revision = pin?.split(":")[0] || "";
         if (!hexCommit.test(revision)) {
+            if (optional) continue;
             throw new FactoryError("source_pin_missing", `No valid source pin was captured for ${repository}. Start a new execution after checking its repository.`, 409);
         }
-        return { repository, revision };
-    });
+        manifest.push({ repository, revision });
+    }
+    if ((deliveryEntries.length || referenceEntries.length) && !coversWorkspaceRoot) {
+        let alias = "android-complete";
+        const used = new Set([...targets.map((target) => target.repository), ...manifest.map((entry) => entry.repository)]);
+        while (used.has(alias)) alias = `workspace-${alias}`;
+        const pin = pinEntries.find(([candidate]) => normalize(path.resolve(candidate)) === workspaceCanonical)?.[1];
+        const revision = pin?.split(":")[0] || "";
+        if (!hexCommit.test(revision)) {
+            throw new FactoryError("source_pin_missing", `No valid source pin was captured for ${alias}. Start a new execution after checking its repository.`, 409);
+        }
+        manifest.push({ repository: alias, revision });
+    }
+    return manifest;
 }
 
 export async function designRun(ctx: Context, dependencies?: { provider: Provider }): Promise<Json> {

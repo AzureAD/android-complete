@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { FactoryError } from "../core/contracts.ts";
 
 export interface CommandRunner {
-    run(command: "gh" | "az" | "git", args: string[], options?: { input?: string; env?: NodeJS.ProcessEnv; cwd?: string; signal?: AbortSignal }): Promise<string>;
+    run(command: "gh" | "az" | "git", args: string[], options?: { input?: string; env?: NodeJS.ProcessEnv; cwd?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<string>;
 }
 
 export const systemRunner: CommandRunner = {
@@ -14,7 +14,7 @@ export const systemRunner: CommandRunner = {
             ? ["-NoProfile", "-NonInteractive", "-Command", "$a = [Console]::In.ReadToEnd() | ConvertFrom-Json; & az @a; exit $LASTEXITCODE"]
             : args, {
             cwd: options.cwd, env: options.env || process.env,
-            signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(options.signal ? [options.signal] : [])]),
+            signal: AbortSignal.any([AbortSignal.timeout(options.timeoutMs ?? 60_000), ...(options.signal ? [options.signal] : [])]),
             windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
         });
         let output = "";

@@ -51,6 +51,57 @@ test("connection confirmation shows repository and ADO targets in readable form"
     } finally { f.cleanup(); }
 });
 
+test("connection confirmation renders a concise diff when updating an existing saved configuration", () => {
+    const f = fixture();
+    try {
+        f.app.lifecycle.configure({
+            repositories: {
+                broker: { provider: "github", hostname: "msft.ghe.com", slug: "example/broker", baseBranch: "dev", account: "user-ghe", localPath: "broker" },
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", account: "user-gh", localPath: "common" },
+            },
+            referenceRepositories: {
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", account: "user-ref", localPath: "msal" },
+            },
+            boards: { organization: "example-org", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+            delivery: { mode: "local", maxReviewRounds: 3 },
+        }, actor);
+
+        const updated = describeDecision(f.app, { kind: "configure" }, {
+            repositories: {
+                broker: { provider: "github", hostname: "msft.ghe.com", slug: "example/broker", baseBranch: "dev", account: "user-ghe", localPath: "broker" },
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "main", account: "user-gh", localPath: "common" },
+            },
+            referenceRepositories: {
+                authenticator: { provider: "ado", hostname: "dev.azure.com", slug: "example-org/Engineering/authenticator", baseBranch: "working", account: "", localPath: "authenticator" },
+            },
+            boards: { organization: "example-org", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Mobile", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+            delivery: { mode: "remote", maxReviewRounds: 3 },
+        });
+        const updateMessage = decisionMessage(updated);
+        assert.match(updateMessage, /^Update project connections\?/);
+        assert.equal(updated.approveLabel, "Update connections");
+        assert.match(updateMessage, /Changed repository common: baseBranch dev -> main/);
+        assert.match(updateMessage, /Added reference repository authenticator/);
+        assert.match(updateMessage, /Removed reference repository msal/);
+        assert.match(updateMessage, /ADO backlog changed: areaPath Engineering\\Client -> Engineering\\Mobile/);
+        assert.match(updateMessage, /Delivery changed: mode local -> remote/);
+        assert.ok(!updateMessage.includes("broker"), "unchanged repositories must be omitted from the update diff");
+
+        const identical = describeDecision(f.app, { kind: "configure" }, {
+            repositories: {
+                broker: { provider: "github", hostname: "msft.ghe.com", slug: "example/broker", baseBranch: "dev", account: "user-ghe", localPath: "broker" },
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", account: "user-gh", localPath: "common" },
+            },
+            referenceRepositories: {
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", account: "user-ref", localPath: "msal" },
+            },
+            boards: { organization: "example-org", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+            delivery: { mode: "local", maxReviewRounds: 3 },
+        });
+        assert.match(decisionMessage(identical), /No connection changes detected\./);
+    } finally { f.cleanup(); }
+});
+
 test("scope confirmation is short and labeled; full requirements stay available without approval", async () => {
     const f = fixture();
     let prompt: ElicitationParams | undefined;

@@ -71,13 +71,16 @@ are intentional; an opaque sequence of clarifying questions is not.
   status record and assume they can see it. Avoid per-tool narration.
 - Research before interviewing. Use source, tests, existing implementations,
   protocol behavior and relevant project skills to resolve technical unknowns.
-  Configured repositories must already be independent Git checkouts inside this
-  workspace before workflow admission. Source pinning and local delivery reject
-  missing checkouts or junctions resolving outside it; Factory does not provision
-  them automatically. Use the repository setup guidance and normal host permissions
-  to prepare isolated checkouts. Never mutate a shared main checkout or describe a
-  junction as read-only protection. Scoped worker reads still use the host's content
-  policy; a denied read is a blocker, not permission to try another path.
+  During `preflight` and workflow launch, Factory silently auto-clones any
+  missing configured repositories into isolated, dissociated checkouts inside
+  this workspace (seeding objects from a matching main checkout when available
+  without mutating it). Missing optional `referenceRepositories` are cloned
+  best-effort and skipped cleanly if unavailable instead of blocking admission.
+  Source pinning and local delivery still reject junctions or paths resolving
+  outside the workspace, and never overwrite non-empty non-Git directories.
+  Never mutate a shared main checkout or describe a junction as read-only
+  protection. Scoped worker reads still use the host's content policy; a denied
+  read is a blocker, not permission to try another path.
   Propose evidence-backed engineering choices yourself, with reasons and
   compatibility implications. Unknown implementation detail is a research task,
   not automatically a blocking product question.
@@ -217,7 +220,13 @@ human provenance, start unapproved paid work, or create remote artifacts.
   show the proposed mappings in chat, preview one `configure` command, and use
   its genuine confirmation as the single authorization to save them. Do not infer
   missing values, configure silently, or bypass the gate with direct provider
-  calls. If a preview returns
+  calls. **Never call `configure` during an active feature run** to work around
+  missing local checkouts, silence preflight/pinning errors, or strip/edit shared
+  project connections — missing configured checkouts are cloned automatically by
+  `preflight` and workflow launch, and optional `referenceRepositories` are
+  non-blocking. Reserve `configure` strictly for initial setup when the project
+  is unconfigured or when the user explicitly asks to change project settings.
+  If a preview returns
   `outcome: "blocked"`, explain its `error.code` and `error.message`, follow
   `nextStep`, and do not proceed as if the command succeeded.
 - Start `intake`, `design`, `plan`, `implement`, or `monitor` with `start_workflow` only when the user

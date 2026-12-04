@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { Application } from "../core/application.ts";
@@ -13,7 +13,8 @@ import { nextStep } from "../core/progress.ts";
 import { hash } from "../core/lifecycle-store.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "../providers/provider.ts";
 import { applyLocalFiles, buildDesignSourceManifest, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
-import { repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
+import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
+import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
 import { digest, pairRevision, riskCategories, rubric, sections, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import { rubric as codingRubric } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { renderObserverDescription, runPrObserver } from "../../../.github/extensions/CodeFeature/observer.mjs";
@@ -2388,5 +2389,118 @@ test("designRun supplies hostProvenance for approval verification and wires nati
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
         app.close(); f.cleanup();
+    }
+});
+
+test("ensureWorkspaceRepositories, sourcePins, sourceReceipt, and buildDesignSourceManifest auto-clone missing repos and treat optional referenceRepositories as non-blocking", async () => {
+    const f = fixture();
+    try {
+        const rootRevision = initializeRepository(f.workspace);
+        const presentRefDir = path.join(f.workspace, "ref-present");
+        mkdirSync(presentRefDir);
+        const presentRefRevision = initializeRepository(presentRefDir, "// present reference\n");
+
+        const cloneAttempts: string[] = [];
+        const provider: Provider = Object.assign(new FakeProvider(), {
+            ensureLocalRepository: async (repo: RepositoryTarget, workspace: string) => {
+                cloneAttempts.push(repo.localPath);
+                if (repo.localPath === "ref-unavailable") {
+                    throw new FactoryError("provider_command_failed", "optional reference unavailable", 502);
+                }
+                const target = path.resolve(workspace, repo.localPath);
+                if (existsSync(path.join(target, ".git"))) return target;
+                mkdirSync(target, { recursive: true });
+                initializeRepository(target, `// cloned ${repo.localPath}\n`);
+                return target;
+            },
+        });
+        const app = new Application({ ...f.options, provider });
+        try {
+            const cfg: Configuration = {
+                ...config(),
+                repositories: {
+                    common: { ...config().repositories.common!, localPath: "common" },
+                },
+                referenceRepositories: {
+                    presentRef: { ...config().repositories.common!, slug: "example/ref-present", localPath: "ref-present" },
+                    clonedRef: { ...config().repositories.common!, slug: "example/ref-cloned", localPath: "ref-cloned" },
+                    unavailableRef: { ...config().repositories.common!, slug: "example/ref-unavailable", localPath: "ref-unavailable" },
+                },
+            };
+            app.lifecycle.configure(cfg, actor);
+
+            // Delivery repo missing before provisioning still fails closed in sourcePins.
+            await assert.rejects(
+                () => sourcePins(app.lifecycle),
+                (error: unknown) => error instanceof FactoryError && error.code === "source_repository_missing",
+            );
+
+            // Preflight silently provisions missing repos and gracefully records unavailable optional references.
+            const preflightResult = await app.dispatch({ kind: "preflight" }, actor);
+            const provisioning = object(preflightResult.provisioning, "Provisioning summary");
+            const clonedAliases = (provisioning.cloned as { alias: string }[]).map((entry) => entry.alias);
+            const existingAliases = (provisioning.existing as { alias: string }[]).map((entry) => entry.alias);
+            const skippedRefs = provisioning.skippedReferences as { alias: string; reason: string }[];
+            assert.deepEqual(clonedAliases, ["common", "clonedRef"]);
+            assert.deepEqual(existingAliases, ["presentRef"]);
+            assert.equal(skippedRefs.length, 1);
+            assert.equal(skippedRefs[0]!.alias, "unavailableRef");
+            assert.match(skippedRefs[0]!.reason, /optional reference unavailable/);
+
+            // With unavailableRef still absent on disk, sourcePins, buildDesignSourceManifest, sourceReceipt, and sourceInventory all succeed.
+            const pins = await sourcePins(app.lifecycle);
+            const manifest = buildDesignSourceManifest(app.lifecycle, { sourcePins: pins });
+            assert.deepEqual(manifest.map((entry) => entry.repository), ["common", "clonedRef", "presentRef", "android-complete"]);
+            assert.equal(manifest.find((entry) => entry.repository === "presentRef")?.revision, presentRefRevision);
+            assert.equal(manifest.find((entry) => entry.repository === "android-complete")?.revision, rootRevision);
+
+            const feature = app.execute({ kind: "create_feature", requestId: "optional-ref-receipt", input: requirements() }, actor);
+            app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+                { granted: true, revisionId: feature.current.id, actor });
+            const execution = app.lifecycle.begin(feature.id, "design", actor, pins);
+            const receipt = await sourceReceipt(app.lifecycle, execution, path.join(f.workspace, "common"));
+            assert.ok(receipt);
+            assert.deepEqual(receipt.repositories, ["common"]);
+            const inventory = await sourceInventory(app.lifecycle, execution, feature.id);
+            assert.equal(inventory.repositories.length, 4);
+
+            // Optional reference pointing outside workspace still fails closed with source_repository_outside_workspace.
+            app.lifecycle.configure({
+                ...cfg,
+                referenceRepositories: {
+                    escapedRef: { ...config().repositories.common!, slug: "example/escaped", localPath: "../outside" },
+                },
+            }, actor);
+            await assert.rejects(
+                () => sourcePins(app.lifecycle),
+                (error: unknown) => error instanceof FactoryError && error.code === "source_repository_outside_workspace",
+            );
+
+            // Delivery repo failure in ensureWorkspaceRepositories still fails closed.
+            const failingProvider: Provider = Object.assign(new FakeProvider(), {
+                ensureLocalRepository: async () => {
+                    throw new FactoryError("provider_command_failed", "delivery clone failed", 502);
+                },
+            });
+            const app2 = new Application({ ...f.options, provider: failingProvider });
+            try {
+                app2.lifecycle.configure({
+                    ...config(),
+                    repositories: {
+                        missingDelivery: { ...config().repositories.common!, localPath: "missing-delivery" },
+                    },
+                }, actor);
+                await assert.rejects(
+                    () => ensureWorkspaceRepositories(app2.lifecycle),
+                    /delivery clone failed/,
+                );
+            } finally {
+                app2.close();
+            }
+        } finally {
+            app.close();
+        }
+    } finally {
+        f.cleanup();
     }
 });
