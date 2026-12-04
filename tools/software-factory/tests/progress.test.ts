@@ -5,9 +5,48 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { FactoryError } from "../core/contracts.ts";
+import { runtimeReport } from "../core/doctor.ts";
 import { runtimeHealth } from "../core/runtime-health.ts";
 import { nextStep, type AvailableGate } from "../core/progress.ts";
 import { actor, fixture, requirements } from "./helpers.ts";
+
+test("runtimeReport marks joined chat host runtime ready when standalone SDK is absent while preserving standaloneRuntime diagnostics", () => {
+    const f = fixture();
+    try {
+        const missingRoot = path.join(f.directory, "missing-sdk");
+        mkdirSync(missingRoot);
+        const target = `${process.platform}-${process.arch}`;
+        const name = `@github/copilot-sdk-${target}`;
+        writeFileSync(path.join(missingRoot, "package.json"), JSON.stringify({ version: "fixture", optionalDependencies: { [name]: "1.2.3" } }));
+
+        const standaloneMissing = runtimeReport(undefined, { sdkRoot: missingRoot });
+        assert.equal(standaloneMissing.runtime.ready, false);
+        assert.equal(standaloneMissing.runtime.code, "runtime_unavailable");
+        assert.equal(standaloneMissing.standaloneRuntime.ready, false);
+        assert.equal(standaloneMissing.standaloneRuntime.code, "runtime_unavailable");
+
+        const host = { sessionId: "joined-session-1", elicitation: true };
+        const joinedMissing = runtimeReport(host, { sdkRoot: missingRoot });
+        assert.equal(joinedMissing.runtime.ready, true);
+        assert.equal(joinedMissing.runtime.code, "joined_chat_runtime");
+        assert.equal(joinedMissing.runtime.recoveryCommand, null);
+        assert.equal(joinedMissing.standaloneRuntime.ready, false);
+        assert.equal(joinedMissing.standaloneRuntime.code, "runtime_unavailable");
+
+        const runtimeDir = path.join(missingRoot, "node_modules", ...name.split("/"));
+        const binaries = path.join(runtimeDir, "prebuilds", target);
+        mkdirSync(binaries, { recursive: true });
+        writeFileSync(path.join(runtimeDir, "package.json"), JSON.stringify({ version: "1.2.3" }));
+        writeFileSync(path.join(binaries, process.platform === "win32" ? "copilot-runtime.exe" : "copilot-runtime"), "fixture");
+        writeFileSync(path.join(binaries, "runtime.node"), "fixture");
+
+        const joinedReady = runtimeReport(host, { sdkRoot: missingRoot });
+        assert.equal(joinedReady.runtime.ready, true);
+        assert.equal(joinedReady.runtime.code, "runtime_ready");
+        assert.equal(joinedReady.standaloneRuntime.ready, true);
+        assert.equal(joinedReady.standaloneRuntime.code, "runtime_ready");
+    } finally { f.cleanup(); }
+});
 
 test("installation diagnostics reject missing, mismatched and incomplete platform runtimes", () => {
     const f = fixture();

@@ -472,11 +472,13 @@ export class ExternalProvider implements Provider {
             GIT_CONFIG_GLOBAL: path.join(tempDir, "no-global-config"),
             GIT_TERMINAL_PROMPT: "0",
             GCM_INTERACTIVE: "Never",
-            GIT_CONFIG_COUNT: "2",
+            GIT_CONFIG_COUNT: "3",
             GIT_CONFIG_KEY_0: `http.https://${repo.hostname}/.extraheader`,
             GIT_CONFIG_VALUE_0: authorization,
             GIT_CONFIG_KEY_1: "http.followRedirects",
             GIT_CONFIG_VALUE_1: "false",
+            GIT_CONFIG_KEY_2: "core.longpaths",
+            GIT_CONFIG_VALUE_2: "true",
         });
         let canonicalRemote: string;
         if (repo.provider === "github") {
@@ -583,8 +585,8 @@ export class ExternalProvider implements Provider {
         try {
             const { env, canonicalRemote } = await this.isolatedGitEnv(repo, tempDir);
             const cloneArgs = seed
-                ? ["clone", "--quiet", "--no-hardlinks", "--reference-if-able", seed, "--dissociate", "--branch", repo.baseBranch, "--", canonicalRemote, target]
-                : ["clone", "--quiet", "--no-hardlinks", "--branch", repo.baseBranch, "--", canonicalRemote, target];
+                ? ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--reference-if-able", seed, "--dissociate", "--branch", repo.baseBranch, "--", canonicalRemote, target]
+                : ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--branch", repo.baseBranch, "--", canonicalRemote, target];
             cloneAttempted = true;
             await this.runner.run("git", cloneArgs, { cwd: canonicalWorkspace, env, timeoutMs: 300_000 });
             if (!existsSync(path.join(target, ".git"))) {

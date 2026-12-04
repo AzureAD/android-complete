@@ -1224,8 +1224,13 @@ test("ExternalProvider.ensureLocalRepository clones missing repos in isolation, 
         assert.equal(cloneInvocations.length, 1);
         assert.equal(cloneInvocations[0]!.timeoutMs, 300_000);
         assert.equal(cloneInvocations[0]!.env?.GIT_TERMINAL_PROMPT, "0");
+        assert.equal(cloneInvocations[0]!.env?.GIT_CONFIG_COUNT, "3");
         assert.equal(cloneInvocations[0]!.env?.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
         assert.match(String(cloneInvocations[0]!.env?.GIT_CONFIG_VALUE_0), /^AUTHORIZATION: basic /);
+        assert.equal(cloneInvocations[0]!.env?.GIT_CONFIG_KEY_2, "core.longpaths");
+        assert.equal(cloneInvocations[0]!.env?.GIT_CONFIG_VALUE_2, "true");
+        assert.deepEqual(cloneInvocations[0]!.args.slice(0, 3), ["clone", "-c", "core.longpaths=true"]);
+        assert.equal(gitSync(clonedCommon, "config", "--local", "--get", "core.longpaths"), "true");
         assert.ok(cloneInvocations[0]!.args.includes("--no-hardlinks"));
         assert.ok(!cloneInvocations[0]!.args.includes("--recurse-submodules"));
         assert.ok(!cloneInvocations[0]!.args.includes("--reference-if-able"));
@@ -1240,6 +1245,11 @@ test("ExternalProvider.ensureLocalRepository clones missing repos in isolation, 
         assert.equal(clonedBroker, realpathSync(path.join(linkedWorktree, "broker")));
         assert.equal(existsSync(path.join(clonedBroker, ".git")), true);
         assert.equal(cloneInvocations.length, 2);
+        assert.deepEqual(cloneInvocations[1]!.args.slice(0, 3), ["clone", "-c", "core.longpaths=true"]);
+        assert.equal(cloneInvocations[1]!.env?.GIT_CONFIG_COUNT, "3");
+        assert.equal(cloneInvocations[1]!.env?.GIT_CONFIG_KEY_2, "core.longpaths");
+        assert.equal(cloneInvocations[1]!.env?.GIT_CONFIG_VALUE_2, "true");
+        assert.equal(gitSync(clonedBroker, "config", "--local", "--get", "core.longpaths"), "true");
         assert.ok(cloneInvocations[1]!.args.includes("--reference-if-able"));
         assert.ok(cloneInvocations[1]!.args.includes(realpathSync(mainBrokerSeed)));
         assert.ok(cloneInvocations[1]!.args.includes("--dissociate"));

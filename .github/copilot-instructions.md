@@ -161,7 +161,10 @@ This project uses Azure DevOps (`IdentityDivision/Engineering`). The **Azure Dev
 Software Factory is the single feature-development lifecycle. Run Software Factory
 directly in the **top-level chat** using the shared `software_factory_*` tools —
 **never delegate `software-factory` to a subagent via `task`**, because interactive
-confirmation and approval forms require the top-level chat. Follow
+confirmation and approval forms require the top-level chat. When loading deferred
+`software_factory_*` tools via `tool_search_tool`, use a short query such as
+`"software_factory"` with `limit: 20` instead of concatenating many tool names
+(which exceeds `tool_search_tool`'s 200-character query limit). Follow
 `.github/agents/software-factory.agent.md` and use the shared `software_factory_*`
 tools, ADO-backed shared authority, local drafts/run records, and native Dynamic Workflows. Feature skills and prompt
 commands route to the same core; they do not coordinate phase agents themselves.
