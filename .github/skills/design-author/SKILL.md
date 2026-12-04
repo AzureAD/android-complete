@@ -15,16 +15,24 @@ feature lifecycle; this skill is an entry point, not a phase coordinator.
 2. Review requirements and engineering design tasks. Save chosen criteria and
    explicitly publish via `publish_feature` (exact keys: `kind`, `featureId`,
    `target`, optional `approve`, `startDesign`, `limits` — no `expectedRevision`
-   or `requestId`). If the user has not already supplied an ADO Feature ID, always
-   offer a choice (via `ask_user`) between an existing ADO Feature ID
-   (`target: { workItemId, ... }`) or creating a new ADO Feature
-   (`target: { create: true }`). When the draft scope is ready and the user wants
-   to publish and start design, pass `approve: true, startDesign: true` on
-   `publish_feature` to present ONE combined confirmation card (`"Publish, approve
-   scope, and start design?"`) instead of back-to-back `publish_feature` ->
-   `approve_requirements` -> `start_workflow` cards; otherwise publish first and
-   obtain genuine approval of the exact shared scope with the requirements
-   approval tool.
+   or `requestId`). If the user has not already supplied an ADO Feature ID, ask
+   **one single-field `ask_user` string question** (never split into two
+   properties such as a radio selector plus a separate `existing_feature_id`
+   field, because `ask_user` paginates each property onto its own screen) with
+   `oneOf: [{ const: "create_new", title: "Create a new ADO Feature (Recommended)" }]`
+   and `default: "create_new"`, so the user can either click to create a new ADO
+   Feature (`target: { create: true }`) or enter an existing numeric ADO Feature
+   ID (`target: { workItemId, ... }`) in `ask_user`'s custom-answer input on that
+   same screen. When publishing a design-ready draft, **default to `approve: true,
+   startDesign: true`** on `publish_feature` (unless the user explicitly asked to
+   only publish without approving or starting design) so Factory immediately
+   presents ONE combined confirmation card (`"Publish, approve scope, and start
+   design?"`) instead of back-to-back `publish_feature` -> `approve_requirements`
+   -> `start_workflow` cards; **never ask a separate `"Publish, approve scope, and
+   start design in one step?"` Yes/No question via `ask_user`** (the combined
+   confirmation card itself lets the user confirm, request changes, or decline).
+   Only if the user explicitly asked for publish-only should you publish first and
+   separately request approval with the requirements approval tool.
 3. If design was not started via combined `publish_feature`, preview
    `start_workflow` with `workflow: "design"` and obtain the separate execution
    confirmation. Continue only through the owning native run.

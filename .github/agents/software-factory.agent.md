@@ -175,18 +175,26 @@ human provenance, start unapproved paid work, or create remote artifacts.
   discovery and `open_shared_feature` for team continuation. `publish_feature`
   accepts exact keys `{ kind: "publish_feature", featureId, target, approve?, startDesign?, limits? }`
   (do not pass `expectedRevision` or `requestId`). When publishing a local draft
-  and the user has not already supplied an ADO Feature ID, **always offer a clear
-  choice via `ask_user`**:
-  1. Supply an **existing ADO Feature ID** (`publish_feature` with `target: { workItemId, ... }`), OR
-  2. Have Software Factory **create a new ADO Feature** (`publish_feature` with
-     `target: { create: true }`, using the configured boards org/project/area path or
-     user-specified overrides).
-  When the local draft's scope is ready and the user wants to publish and start
-  design, pass `approve: true, startDesign: true` on `publish_feature` so Factory
-  presents ONE combined confirmation card (`"Publish, approve scope, and start design?"`)
-  instead of back-to-back `publish_feature` -> `approve_requirements` -> `start_workflow`
-  cards. Publishing creates a new shared successor and leaves local history intact;
-  it does not migrate old approvals. Never publish a private draft automatically.
+  and the user has not already supplied an ADO Feature ID, ask **one single-field
+  `ask_user` question** (never split into two properties such as a radio selector
+  plus a separate `existing_feature_id` text field, because `ask_user` paginates
+  every property onto its own screen): use one string field with
+  `oneOf: [{ const: "create_new", title: "Create a new ADO Feature (Recommended)" }]`
+  and `default: "create_new"`, letting the user either click to create a new ADO
+  Feature (`target: { create: true }`, using the configured boards
+  org/project/area path or user-specified overrides) or type an existing numeric
+  ADO Feature ID (`target: { workItemId, ... }`) directly in `ask_user`'s
+  custom-answer input on that same screen. When publishing a design-ready local
+  draft, **default to `approve: true, startDesign: true`** on `publish_feature`
+  (unless the user explicitly asked to only publish without approving or starting
+  design) so Factory immediately presents ONE combined confirmation card
+  (`"Publish, approve scope, and start design?"`) instead of back-to-back
+  `publish_feature` -> `approve_requirements` -> `start_workflow` cards. **Never
+  ask a separate `"Publish, approve scope, and start design in one step?"` Yes/No
+  question via `ask_user`** — the combined confirmation card itself lets the user
+  confirm, request changes, or decline. Publishing creates a new shared successor
+  and leaves local history intact; it does not migrate old approvals. Never
+  publish a private draft automatically.
 - Approval requires genuine user confirmation and a successful ADO write under
   the authenticated user's edit permission. The approver may be the person
   running the session; v1 has no separate approver roster. Record the ADO identity,
