@@ -172,8 +172,9 @@ test("cancel, decline and Not now cannot authorize a scope, and malformed host d
     try {
         const feature = f.app.execute({ kind: "create_feature", requestId: "decision-options", input: requirements() }, actor);
         const decision = f.app.prepare({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }).decision!;
+        assert.equal(await requestDecision({ confirm: async () => true, elicitation: async () => ({ action: "cancel" }) }, decision), "cancelled");
         for (const result of [
-            { action: "cancel" }, { action: "decline", content: { decision: "approve" } },
+            { action: "decline", content: { decision: "approve" } },
             { action: "accept", content: { decision: "not_now" } },
         ] as ElicitationResult[]) {
             assert.equal(await requestDecision({ confirm: async () => true, elicitation: async () => result }, decision), "not_now");
@@ -182,6 +183,48 @@ test("cancel, decline and Not now cannot authorize a scope, and malformed host d
             confirm: async () => true, elicitation: async () => ({ action: "accept", content: { confirmed: true } }),
         }, decision), /no valid user decision/);
         assert.equal(f.app.registry.get(feature.id).approvals.length, 0);
+    } finally { f.cleanup(); }
+});
+
+test("host cancel is distinguished from user decline or explicit Not now without granting approval", async () => {
+    const f = fixture();
+    try {
+        const feature = f.app.execute({ kind: "create_feature", requestId: "cancel-vs-decline", input: requirements() }, actor);
+        const args = { featureId: feature.id, expectedRevision: feature.current.id };
+        const runWithResponse = async (response: ElicitationResult, toolCallId: string) => {
+            const host: ChatHost = {
+                sessionId: actor.sessionId!,
+                capabilities: { ui: { elicitation: true } },
+                ui: { confirm: async () => { throw new Error("Use elicitation."); }, elicitation: async () => response },
+            };
+            const approve = createChatTools(() => f.app, () => host).find((entry) => entry.name === "software_factory_approve_requirements")!;
+            return await approve.handler(args, { sessionId: host.sessionId, toolCallId }) as Record<string, unknown>;
+        };
+
+        const cancelled = await runWithResponse({ action: "cancel" }, "host-cancel");
+        assert.equal(cancelled.outcome, "not_approved");
+        assert.equal(cancelled.cancelled, true);
+        assert.match(String(cancelled.message), /host cancelled or could not display/i);
+        assert.doesNotMatch(String(cancelled.message), /Paused on the user's choice/);
+        const afterCancel = f.app.lifecycle.store.view(feature.id);
+        assert.equal(afterCancel.currentProgress?.status, "idle");
+        assert.match(afterCancel.currentProgress?.summary ?? "", /dismissed or could not be displayed/i);
+        assert.match(afterCancel.currentProgress?.requestId ?? "", /:decision-cancelled$/);
+        assert.equal(afterCancel.approvals.length, 0);
+
+        for (const [response, callId] of [
+            [{ action: "decline", content: { decision: "approve" } } as ElicitationResult, "user-decline"],
+            [{ action: "accept", content: { decision: "not_now" } } as ElicitationResult, "user-not-now"],
+        ] as const) {
+            const paused = await runWithResponse(response, callId);
+            assert.equal(paused.outcome, "not_approved");
+            assert.equal("cancelled" in paused, false);
+            assert.match(String(paused.message), /Paused on the user's choice/);
+            const state = f.app.lifecycle.store.view(feature.id);
+            assert.equal(state.currentProgress?.status, "idle");
+            assert.match(state.currentProgress?.requestId ?? "", /:decision-paused$/);
+            assert.equal(state.approvals.length, 0);
+        }
     } finally { f.cleanup(); }
 });
 

@@ -278,6 +278,14 @@ export function createChatTools(
             note("waiting_for_user", `Waiting for your decision: ${preview.decision!.title}.`, "decision-pending");
             const decisionSeq = ++activeDecisionSeq;
             const handleDecision = async (decision: Awaited<ReturnType<typeof requestDecision>>, background = false): Promise<Record<string, unknown>> => {
+                if (decision === "cancelled") {
+                    note("idle", "The decision form was dismissed or could not be displayed (for example, if this session tab was in the background). Nothing new was approved or started.", "decision-cancelled");
+                    return {
+                        outcome: "not_approved",
+                        cancelled: true,
+                        message: "The host cancelled or could not display the decision form (for example, if this session was in the background when the prompt was sent or the dialog was dismissed). Nothing new was approved or started. Do not claim the user chose to pause; tell the user the confirmation form did not display or complete and offer to reopen it once they are viewing this session.",
+                    };
+                }
                 if (decision === "not_now") {
                     note("idle", "You chose to pause this decision. Nothing new was approved or started.", "decision-paused");
                     return { outcome: "not_approved", message: "Paused on the user's choice. State plainly that nothing new was approved or started; do not reopen the form." };
@@ -505,7 +513,7 @@ export function createChatTools(
         },
         {
             name: "software_factory_command",
-            description: "Run a Software Factory command. Save private drafts; publish_feature to an existing ADO Feature (target: { workItemId, ... }) or create a new ADO Feature (target: { create: true }), list_shared_features or open_shared_feature for team continuation. Start intake/design/plan/implement/monitor as separate stage workflows that end before human review. Approve exact scopes, then separately create_backlog or dispatch_work (which defaults to local coding with an independent reviewer loop in this Copilot CLI/app session). Remote dispatch only submits coding tasks; start the implement workflow separately to review available PRs and possibly post feedback. Also revise, recover/release inspected shared claims, control/reconcile runs and import/export. Genuine host confirmation is mandatory for approval, publication and paid work. Use preview and get_feature first.",
+            description: "Run a Software Factory command. Save private drafts; publish_feature accepts exact keys { kind: \"publish_feature\", featureId, target: { workItemId, ... } or { create: true }, approve?, startDesign?, limits? } (no expectedRevision or requestId). When a local draft's scope is ready and the user wants to publish and start design, pass approve: true, startDesign: true on publish_feature to present ONE combined confirmation card (\"Publish, approve scope, and start design?\") instead of back-to-back publish_feature -> approve_requirements -> start_workflow cards. Use list_shared_features or open_shared_feature for team continuation. Start intake/design/plan/implement/monitor as separate stage workflows that end before human review. Approve exact scopes, then separately create_backlog or dispatch_work (which defaults to local coding with an independent reviewer loop in this Copilot CLI/app session). Remote dispatch only submits coding tasks; start the implement workflow separately to review available PRs and possibly post feedback. Also revise, recover/release inspected shared claims, control/reconcile runs and import/export. Genuine host confirmation is mandatory for approval, publication and paid work. Use preview and get_feature first.",
             parameters: schema({ command: { type: "object" } }),
             handler: (args, invocation) => command(object(args, "Arguments").command, invocation),
         },

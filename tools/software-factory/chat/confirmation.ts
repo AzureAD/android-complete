@@ -5,7 +5,7 @@ import { FactoryError } from "../core/contracts.ts";
 import { decisionMessage, type DecisionPresentation } from "../core/decisions.ts";
 
 export async function requestDecision(ui: { confirm: SessionUiApi["confirm"]; elicitation?: SessionUiApi["elicitation"] },
-    decision: DecisionPresentation, afterReview = false): Promise<"approve" | "review" | "revise" | "not_now"> {
+    decision: DecisionPresentation, afterReview = false): Promise<"approve" | "review" | "revise" | "not_now" | "cancelled"> {
     if (!ui.elicitation) {
         return await ui.confirm(`${decisionMessage(decision)}\n\nFull review\n${decision.review}`) ? "approve" : "not_now";
     }
@@ -27,7 +27,8 @@ export async function requestDecision(ui: { confirm: SessionUiApi["confirm"]; el
             },
         },
     });
-    if (response.action === "decline" || response.action === "cancel") return "not_now";
+    if (response.action === "cancel") return "cancelled";
+    if (response.action === "decline") return "not_now";
     const selected = response.content?.decision;
     if (response.action !== "accept" || typeof selected !== "string" || !choices.some((choice) => choice.const === selected)) {
         throw new FactoryError("invalid_confirmation", "The host returned no valid user decision. Nothing was approved.", 409);

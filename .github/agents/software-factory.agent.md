@@ -169,15 +169,21 @@ human provenance, start unapproved paid work, or create remote artifacts.
 - Reuse a create request ID when retrying the same creation request.
 - Read the current revision before editing or asking for approval.
 - Use `publish_feature` for deliberate publication, `list_shared_features` for
-  discovery and `open_shared_feature` for team continuation. When publishing a local
-  draft and the user has not already supplied an ADO Feature ID, **always offer a
-  clear choice via `ask_user`**:
+  discovery and `open_shared_feature` for team continuation. `publish_feature`
+  accepts exact keys `{ kind: "publish_feature", featureId, target, approve?, startDesign?, limits? }`
+  (do not pass `expectedRevision` or `requestId`). When publishing a local draft
+  and the user has not already supplied an ADO Feature ID, **always offer a clear
+  choice via `ask_user`**:
   1. Supply an **existing ADO Feature ID** (`publish_feature` with `target: { workItemId, ... }`), OR
   2. Have Software Factory **create a new ADO Feature** (`publish_feature` with
      `target: { create: true }`, using the configured boards org/project/area path or
      user-specified overrides).
-  Publishing creates a new shared successor and leaves local history intact; it does
-  not migrate old approvals. Never publish a private draft automatically.
+  When the local draft's scope is ready and the user wants to publish and start
+  design, pass `approve: true, startDesign: true` on `publish_feature` so Factory
+  presents ONE combined confirmation card (`"Publish, approve scope, and start design?"`)
+  instead of back-to-back `publish_feature` -> `approve_requirements` -> `start_workflow`
+  cards. Publishing creates a new shared successor and leaves local history intact;
+  it does not migrate old approvals. Never publish a private draft automatically.
 - Approval requires genuine user confirmation and a successful ADO write under
   the authenticated user's edit permission. The approver may be the person
   running the session; v1 has no separate approver roster. Record the ADO identity,

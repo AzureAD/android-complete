@@ -13,13 +13,21 @@ feature lifecycle; this skill is an entry point, not a phase coordinator.
 1. Read the actual host capabilities and resolve the stable feature ID, or save
    the new brief with `software_factory_create_feature`.
 2. Review requirements and engineering design tasks. Save chosen criteria and
-   explicitly publish via `publish_feature` — if the user has not already supplied
-   an ADO Feature ID, always offer a choice (via `ask_user`) between an existing
-   ADO Feature ID (`target: { workItemId, ... }`) or creating a new ADO Feature
-   (`target: { create: true }`). Then obtain genuine approval of the exact shared
-   scope with the requirements approval tool.
-3. Preview `start_workflow` with `workflow: "design"` and obtain the separate
-   execution confirmation. Continue only through the owning native run.
+   explicitly publish via `publish_feature` (exact keys: `kind`, `featureId`,
+   `target`, optional `approve`, `startDesign`, `limits` — no `expectedRevision`
+   or `requestId`). If the user has not already supplied an ADO Feature ID, always
+   offer a choice (via `ask_user`) between an existing ADO Feature ID
+   (`target: { workItemId, ... }`) or creating a new ADO Feature
+   (`target: { create: true }`). When the draft scope is ready and the user wants
+   to publish and start design, pass `approve: true, startDesign: true` on
+   `publish_feature` to present ONE combined confirmation card (`"Publish, approve
+   scope, and start design?"`) instead of back-to-back `publish_feature` ->
+   `approve_requirements` -> `start_workflow` cards; otherwise publish first and
+   obtain genuine approval of the exact shared scope with the requirements
+   approval tool.
+3. If design was not started via combined `publish_feature`, preview
+   `start_workflow` with `workflow: "design"` and obtain the separate execution
+   confirmation. Continue only through the owning native run.
 4. The design run ends before approval. Present its saved ADO-backed artifact and
    genuine design approval gate. Approval allows a separate planning run, not resume.
 
