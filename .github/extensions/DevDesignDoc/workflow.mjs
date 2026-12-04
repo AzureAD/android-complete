@@ -1163,24 +1163,101 @@ export function validateEvidence(evidence, stage0, sourceManifest, priorHumanRev
 
 function validateFeatureFlags(design, evidence) {
     const flags = design.featureFlags;
+    if (!Array.isArray(flags)) {
+        return ["Feature flag register featureFlags must be an array."];
+    }
     const repositories = new Set(evidence.sourceVerification.map((source) => source.repository));
     const ids = new Set(evidence.references.map((ref) => ref.id));
     const repositoryLinked = (references, repository) => linked(references, ids) &&
         references.some((id) => evidence.references.some((ref) => ref.id === id && ref.repository === repository));
-    if (!Array.isArray(flags) || !unique(flags.map((flag) => flag?.id)) ||
-        !unique(flags.map((flag) => JSON.stringify([flag?.repository, flag?.key]))) ||
-        flags.some((flag) => !record(flag) ||
-            !["id", "key", "repository", "framework", "owner", "configurationPolicy",
-                "productionEnablement", "testCohort", "rollback", "verification"].every((key) => nonempty(flag[key])) ||
-            !["defaultValue", "configurationFailureValue", "productionDefaultValue"].every((key) => flag[key] === false) ||
-            !repositories.has(flag.repository) || !repositoryLinked(flag.evidenceIds, flag.repository) ||
-            !Array.isArray(flag.entryPoints) || !flag.entryPoints.length ||
-            !unique(flag.entryPoints.map((point) => JSON.stringify([point?.repository, point?.entryPoint]))) ||
-            flag.entryPoints.some((point) => !record(point) ||
-                !["repository", "entryPoint", "guardPlacement", "disabledBehavior"].every((key) => nonempty(point[key])) ||
-                !repositories.has(point.repository) || !repositoryLinked(point.evidenceIds, point.repository)))) {
-        return ["Every feature flag requires a unique ID/key, pinned repository/framework evidence, owner, entry-point isolation, Boolean false defaults (code, configuration failure and production), and owned configuration/test/rollback/verification contracts."];
+    const errors = [];
+    const seenIds = new Set();
+    const seenRepoKeys = new Set();
+    const requiredFlagFields = [
+        "id", "key", "repository", "framework", "owner", "configurationPolicy",
+        "productionEnablement", "testCohort", "rollback", "verification",
+    ];
+    const defaultOffFields = ["defaultValue", "configurationFailureValue", "productionDefaultValue"];
+    const requiredEntryPointFields = ["repository", "entryPoint", "guardPlacement", "disabledBehavior"];
+    for (let i = 0; i < flags.length; i += 1) {
+        const flag = flags[i];
+        const prefix = `featureFlags[${i}]`;
+        if (!record(flag)) {
+            errors.push(`Feature flag ${prefix} must be an object.`);
+            continue;
+        }
+        for (const field of requiredFlagFields) {
+            if (!nonempty(flag[field])) {
+                errors.push(`Feature flag ${prefix}.${field} must be a non-empty string.`);
+            }
+        }
+        if (nonempty(flag.id)) {
+            if (seenIds.has(flag.id)) {
+                errors.push(`Feature flag ${prefix}.id "${flag.id}" duplicates an earlier feature flag ID.`);
+            } else {
+                seenIds.add(flag.id);
+            }
+        }
+        if (nonempty(flag.repository) && nonempty(flag.key)) {
+            const repoKey = JSON.stringify([flag.repository, flag.key]);
+            if (seenRepoKeys.has(repoKey)) {
+                errors.push(`Feature flag ${prefix} duplicates (repository, key) (${flag.repository}, ${flag.key}).`);
+            } else {
+                seenRepoKeys.add(repoKey);
+            }
+        }
+        for (const field of defaultOffFields) {
+            if (flag[field] !== false) {
+                errors.push(`Feature flag ${prefix}.${field} must be Boolean false (got ${JSON.stringify(flag[field])}).`);
+            }
+        }
+        if (nonempty(flag.repository) && !repositories.has(flag.repository)) {
+            errors.push(`Feature flag ${prefix}.repository "${flag.repository}" is not a pinned repository in evidence.sourceVerification.`);
+        }
+        if (!linked(flag.evidenceIds, ids)) {
+            errors.push(`Feature flag ${prefix}.evidenceIds must be a non-empty list of valid evidence reference IDs.`);
+        } else if (nonempty(flag.repository) && repositories.has(flag.repository) &&
+            !repositoryLinked(flag.evidenceIds, flag.repository)) {
+            errors.push(`Feature flag ${prefix}.evidenceIds must include at least one evidence reference from repository "${flag.repository}".`);
+        }
+        if (!Array.isArray(flag.entryPoints) || !flag.entryPoints.length) {
+            errors.push(`Feature flag ${prefix}.entryPoints must be a non-empty array.`);
+            continue;
+        }
+        const seenEntryPoints = new Set();
+        for (let j = 0; j < flag.entryPoints.length; j += 1) {
+            const point = flag.entryPoints[j];
+            const pointPrefix = `${prefix}.entryPoints[${j}]`;
+            if (!record(point)) {
+                errors.push(`Feature flag ${pointPrefix} must be an object.`);
+                continue;
+            }
+            for (const field of requiredEntryPointFields) {
+                if (!nonempty(point[field])) {
+                    const hint = field === "entryPoint" ? ' (exact key name is "entryPoint")' : "";
+                    errors.push(`Feature flag ${pointPrefix}.${field} must be a non-empty string${hint}.`);
+                }
+            }
+            if (nonempty(point.repository) && nonempty(point.entryPoint)) {
+                const pointKey = JSON.stringify([point.repository, point.entryPoint]);
+                if (seenEntryPoints.has(pointKey)) {
+                    errors.push(`Feature flag ${pointPrefix} duplicates (repository, entryPoint) (${point.repository}, ${point.entryPoint}).`);
+                } else {
+                    seenEntryPoints.add(pointKey);
+                }
+            }
+            if (nonempty(point.repository) && !repositories.has(point.repository)) {
+                errors.push(`Feature flag ${pointPrefix}.repository "${point.repository}" is not a pinned repository in evidence.sourceVerification.`);
+            }
+            if (!linked(point.evidenceIds, ids)) {
+                errors.push(`Feature flag ${pointPrefix}.evidenceIds must be a non-empty list of valid evidence reference IDs.`);
+            } else if (nonempty(point.repository) && repositories.has(point.repository) &&
+                !repositoryLinked(point.evidenceIds, point.repository)) {
+                errors.push(`Feature flag ${pointPrefix}.evidenceIds must include at least one evidence reference from repository "${point.repository}".`);
+            }
+        }
     }
+    if (errors.length) return errors;
     const flagIds = new Set(flags.map((flag) => flag.id));
     if (design.changes.some((change) => typeof change.runtimeBehaviorChange !== "boolean" ||
         !strings(change.flagIds) || !unique(change.flagIds) ||
@@ -1189,9 +1266,10 @@ function validateFeatureFlags(design, evidence) {
             : change.flagIds.length !== 0 || !nonempty(change.noFlagReason)))) {
         return ["Every runtime change must map to default-off feature flags with an empty noFlagReason; non-runtime/regression-only/deferred work needs an explicit reason and no flag mappings."];
     }
-    if (flags.some((flag) => !design.changes.some((change) =>
-        change.runtimeBehaviorChange && change.flagIds.includes(flag.id)))) {
-        return ["Feature flag contracts must be used by runtime changes; orphaned flags are not valid coverage."];
+    const orphaned = flags.filter((flag) => !design.changes.some((change) =>
+        change.runtimeBehaviorChange && change.flagIds.includes(flag.id)));
+    if (orphaned.length) {
+        return [`Feature flag contracts must be used by runtime changes; orphaned flags are not valid coverage (${orphaned.map((flag) => flag.id).join(", ")}).`];
     }
     return [];
 }
@@ -2176,7 +2254,8 @@ Adopt the Android Auth Flighting Standard (Team Defaults) automatically:
   or requiring a custom staleness/TTL cap), and document any intentional deviation explicitly in
   sections.featureFlagsAndIsolation and humanReviewBrief.
 Each flag records its proposed/verified key, owning repository, existing framework, owner, source
-evidence and guarded entryPoints with pinned repository evidence, guardPlacement and disabledBehavior.
+evidence (evidenceIds) and guarded entryPoints (each with exact keys repository, entryPoint,
+guardPlacement, disabledBehavior, and pinned evidenceIds).
 Production stays off until separately approved enablement; distinguish the binary default from remote
 configuration overrides and the effective resolved value.
 Specify configurationPolicy for missing/invalid/unavailable/expired configuration and override/cache
@@ -2321,9 +2400,24 @@ Write all 13 design sections directly in Markdown using these exact \`##\` secti
 ${markdownSectionHeadingList}
 
 After section 13, end with \`## Design Metadata\` containing a single fenced \`\`\`json block with ONLY
-the structured registers and Human Design Review Brief (do NOT repeat section prose, stage0Revision, or evidenceDigest—the host stamps revisions and digests automatically):
+the structured registers and Human Design Review Brief (do NOT repeat section prose, stage0Revision, or evidenceDigest—the host stamps revisions and digests automatically; use "featureFlags": [] ONLY when no runtime behavior changes exist):
 {
-  "featureFlags": [],
+  "featureFlags": [{
+    "id": "F1", "key": "<flagKey>", "repository": "<pinnedRepo>", "framework": "<existingFramework>", "owner": "<owner>",
+    "defaultValue": false, "configurationFailureValue": false, "productionDefaultValue": false,
+    "evidenceIds": ["E1"],
+    "entryPoints": [{
+      "repository": "<pinnedRepo>", "entryPoint": "<class/method entry point>",
+      "guardPlacement": "<before any new state or side effects>",
+      "disabledBehavior": "<preserves existing behavior with zero new side effects>",
+      "evidenceIds": ["E1"]
+    }],
+    "configurationPolicy": "<missing/invalid/unavailable config resolves false>",
+    "productionEnablement": "<owner and separate enablement approval>",
+    "testCohort": "<approved enabled E2E test cohort>",
+    "rollback": "<owner, triggers, immediate OFF for new/uncommitted boundaries>",
+    "verification": "<code-review and CI evidence for off/on/failure/rollback>"
+  }],
   "traceability": [{ "requirementId": "R1", "sectionIds": ["requirements"], "evidenceIds": ["E1"], "verification": "<how verified>" }],
   "changes": [{
     "id": "C1", "requirementIds": ["R1"], "sectionIds": ["componentsInterfacesCompatibility"], "traceIds": ["T1"], "evidenceIds": ["E1"],

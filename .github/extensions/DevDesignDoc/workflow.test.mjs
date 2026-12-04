@@ -581,6 +581,74 @@ test("flag mappings reject unknown, duplicate, orphaned and unpinned contracts",
     assert.ok(validateDesign(unmapped, stage0(), evidence()).length);
 });
 
+test("validateFeatureFlags reports exact field-level diagnostics for entryPoints and flag schema mistakes", () => {
+    const wrongEntryPointKey = runtimeDesign();
+    delete wrongEntryPointKey.featureFlags[0].entryPoints[0].entryPoint;
+    wrongEntryPointKey.featureFlags[0].entryPoints[0].location = "TokenManager.kt:acquire";
+    assert.match(
+        validateDesign(wrongEntryPointKey, stage0(), evidence()).join("\n"),
+        /featureFlags\[0\]\.entryPoints\[0\]\.entryPoint.*exact key name is "entryPoint"/,
+    );
+
+    const nonFalseDefault = runtimeDesign();
+    nonFalseDefault.featureFlags[0].defaultValue = true;
+    assert.match(
+        validateDesign(nonFalseDefault, stage0(), evidence()).join("\n"),
+        /featureFlags\[0\]\.defaultValue must be Boolean false \(got true\)/,
+    );
+
+    const duplicateId = runtimeDesign();
+    duplicateId.featureFlags.push({ ...structuredClone(duplicateId.featureFlags[0]), key: "other_key" });
+    assert.match(
+        validateDesign(duplicateId, stage0(), evidence()).join("\n"),
+        /featureFlags\[1\]\.id "F1" duplicates/,
+    );
+
+    const duplicateRepoKey = runtimeDesign();
+    duplicateRepoKey.featureFlags.push({ ...structuredClone(duplicateRepoKey.featureFlags[0]), id: "F2" });
+    assert.match(
+        validateDesign(duplicateRepoKey, stage0(), evidence()).join("\n"),
+        /featureFlags\[1\] duplicates \(repository, key\)/,
+    );
+
+    const unpinnedRepo = runtimeDesign();
+    unpinnedRepo.featureFlags[0].repository = "Unpinned";
+    assert.match(
+        validateDesign(unpinnedRepo, stage0(), evidence()).join("\n"),
+        /featureFlags\[0\]\.repository "Unpinned" is not a pinned repository/,
+    );
+
+    const duplicateEntryPoint = runtimeDesign();
+    duplicateEntryPoint.featureFlags[0].entryPoints.push(structuredClone(duplicateEntryPoint.featureFlags[0].entryPoints[0]));
+    assert.match(
+        validateDesign(duplicateEntryPoint, stage0(), evidence()).join("\n"),
+        /featureFlags\[0\]\.entryPoints\[1\] duplicates \(repository, entryPoint\)/,
+    );
+
+    const unlinkedRepoEvidence = runtimeDesign();
+    const multiRepoEvidence = evidence();
+    multiRepoEvidence.sourceVerification.push({
+        repository: "Broker", revision: sourceRevision, verified: true, rationale: "Pinned.",
+    });
+    multiRepoEvidence.references.push({
+        id: "E2", repository: "Broker", revision: sourceRevision, path: "Broker.kt", locator: "Broker",
+    });
+    unlinkedRepoEvidence.evidenceDigest = digest(multiRepoEvidence);
+    unlinkedRepoEvidence.featureFlags[0].entryPoints[0].repository = "Broker";
+    unlinkedRepoEvidence.featureFlags[0].entryPoints[0].evidenceIds = ["E1"];
+    assert.match(
+        validateDesign(unlinkedRepoEvidence, stage0(), multiRepoEvidence).join("\n"),
+        /featureFlags\[0\]\.entryPoints\[0\]\.evidenceIds must include at least one evidence reference from repository "Broker"/,
+    );
+
+    const orphanedFlag = runtimeDesign();
+    orphanedFlag.featureFlags.push({ ...structuredClone(orphanedFlag.featureFlags[0]), id: "F2", key: "unused_flag" });
+    assert.match(
+        validateDesign(orphanedFlag, stage0(), evidence()).join("\n"),
+        /orphaned flags are not valid coverage \(F2\)/,
+    );
+});
+
 test("non-runtime work requires a reasoned no-flag declaration, not an automatic exemption", async () => {
     for (const mutate of [
         (d) => { delete d.changes[0].noFlagReason; },

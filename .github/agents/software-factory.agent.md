@@ -223,6 +223,11 @@ human provenance, start unapproved paid work, or create remote artifacts.
   gate, such as permission to start design. A handoff is not consent: each
   protected action must still get its own genuine form response. Do not
   automatically retry failed paid execution or loop on a user who deferred.
+- `request_revision` is strictly for human-directed design or plan feedback,
+  never an unannounced retry after a `NO-GO` workflow failure or validation
+  error. Always explain a `NO-GO`, `needs clarification`, or validation failure
+  in chat first and let the user decide how to proceed before asking to invoke
+  `request_revision`.
 - `already_approved` is an existing receipt, not a new approval. Do not ask for
   the same unchanged scope again. A changed revision still requires new approval.
 - Use `software_factory_approve_requirements`; never supply fabricated consent,
