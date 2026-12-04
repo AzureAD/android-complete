@@ -5,7 +5,16 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { databasePathHash, findRunningStudioInstance, startServer, studioInstanceLockPath } from "../server/server.ts";
+import {
+    databasePathHash,
+    findRunningStudioInstance,
+    startServer,
+    studioInstanceLockPath,
+    studioStartupClaimPath,
+    workspacePathHash,
+    type StudioInstanceIdentity,
+} from "../server/server.ts";
+import { Application } from "../core/application.ts";
 import { buildFeatureContextPack, type QaResponder } from "../server/qa.ts";
 import { MAX_COMMAND_BYTES } from "../core/contracts.ts";
 import { actor, transportFixture as fixture, requirements } from "./helpers.ts";
@@ -805,55 +814,117 @@ test("server returns 503 server_closing cleanly if SQLite closes during shutdown
     }
 });
 
-test("single-instance Studio lock discovers healthy instance via /api/health, overwrites stale locks, and cleans up on close", async () => {
+test("single-instance Studio lock discovers healthy instance via /api/health, overwrites stale locks, serializes concurrent startups, and isolates distinct workspaces", async () => {
     const f = fixture();
     const assets = path.join(f.directory, "assets");
     mkdirSync(assets);
     writeFileSync(path.join(assets, "index.html"), "<!doctype html><title>Software Factory</title>");
-    const lockFile = studioInstanceLockPath(f.app.registry.databasePath);
+    const identity: StudioInstanceIdentity = {
+        databasePath: f.app.registry.databasePath,
+        projectId: f.app.registry.project.id,
+        workspace: f.app.registry.project.workspace,
+    };
+    const lockFile = studioInstanceLockPath(identity);
+    const claimFile = studioStartupClaimPath(identity);
     try {
-        // Seed a stale lock pointing at an unreachable port; discovery must reject it.
+        // Seed a stale instance lock pointing at an unreachable port + a stale .lock claim from a dead PID; both must be recovered cleanly.
         writeFileSync(lockFile, JSON.stringify({
             pid: 999999,
             port: 1,
             url: "http://127.0.0.1:1",
-            workspace: f.directory,
-            databasePath: f.app.registry.databasePath,
-            databaseHash: databasePathHash(f.app.registry.databasePath),
+            projectId: identity.projectId,
+            workspace: identity.workspace,
+            workspaceHash: workspacePathHash(identity.workspace),
+            databasePath: identity.databasePath,
+            databaseHash: databasePathHash(identity.databasePath),
             startedAt: "2026-01-01T00:00:00.000Z",
         }));
-        assert.equal(await findRunningStudioInstance(f.app.registry.databasePath, 300), null);
+        writeFileSync(claimFile, JSON.stringify({
+            pid: 999999,
+            token: "stale-claim-token",
+            createdAt: "2026-01-01T00:00:00.000Z",
+        }));
+        assert.equal(await findRunningStudioInstance(identity, 300), null);
 
-        // Starting with instanceLock overwrites stale lock atomically.
-        const server = await startServer({ application: f.app, assets, instanceLock: true });
+        // Concurrent startups for the same workspace+DB serialize on the exclusive claim: one binds, the other reuses it without overwriting the lock.
+        const [first, second] = await Promise.all([
+            startServer({ application: f.app, assets, instanceLock: true }),
+            startServer({ application: f.app, assets, instanceLock: true }),
+        ]);
+        const owner = first.reused ? second : first;
+        const reused = first.reused ? first : second;
         try {
+            assert.equal(owner.reused, false);
+            assert.equal(reused.reused, true);
+            assert.equal(reused.url, owner.url);
+            assert.equal(reused.port, owner.port);
+            assert.equal(existsSync(claimFile), false, "startup claim must be released after startup completes");
             assert.ok(existsSync(lockFile));
-            const rawLock = JSON.parse(readFileSync(lockFile, "utf8")) as { pid: number; port: number; url: string; databaseHash: string };
+            const rawLock = JSON.parse(readFileSync(lockFile, "utf8")) as {
+                pid: number; port: number; url: string; projectId: string; databaseHash: string; workspaceHash: string;
+            };
             assert.equal(rawLock.pid, process.pid);
-            assert.equal(rawLock.port, server.port);
-            assert.equal(rawLock.url, server.url);
-            assert.equal(rawLock.databaseHash, databasePathHash(f.app.registry.databasePath));
+            assert.equal(rawLock.port, owner.port);
+            assert.equal(rawLock.url, owner.url);
+            assert.equal(rawLock.projectId, identity.projectId);
+            assert.equal(rawLock.databaseHash, databasePathHash(identity.databasePath));
+            assert.equal(rawLock.workspaceHash, workspacePathHash(identity.workspace));
 
-            // /api/health returns databaseHash without leaking local filesystem paths.
-            const healthRes = await fetch(`${server.url}/api/health`);
+            // Closing the reused handle must be a no-op and must not stop the owner or remove its lock.
+            await reused.close();
+            assert.ok(existsSync(lockFile));
+
+            // /api/health returns databaseHash, projectId, and workspaceHash without leaking local filesystem paths.
+            const healthRes = await fetch(`${owner.url}/api/health`);
             assert.equal(healthRes.status, 200);
             const healthText = await healthRes.text();
             assert.ok(!healthText.includes(f.app.registry.databasePath));
             assert.ok(!healthText.includes(f.directory));
-            const health = JSON.parse(healthText) as { ok: boolean; status: string; port: number; databaseHash: string; projectId: string };
+            const health = JSON.parse(healthText) as {
+                ok: boolean; status: string; port: number; databaseHash: string; workspaceHash: string; projectId: string;
+            };
             assert.equal(health.ok, true);
             assert.equal(health.status, "ok");
-            assert.equal(health.port, server.port);
-            assert.equal(health.databaseHash, databasePathHash(f.app.registry.databasePath));
-            assert.equal(health.projectId, f.app.registry.project.id);
+            assert.equal(health.port, owner.port);
+            assert.equal(health.databaseHash, databasePathHash(identity.databasePath));
+            assert.equal(health.workspaceHash, workspacePathHash(identity.workspace));
+            assert.equal(health.projectId, identity.projectId);
 
-            // Live discovery returns the active instance for the same DB, and null for a different DB.
-            const discovered = await findRunningStudioInstance(f.app.registry.databasePath, 1000);
+            // Live discovery returns the active instance for the same identity, and null for a different DB or different workspace.
+            const discovered = await findRunningStudioInstance(identity, 1000);
             assert.ok(discovered);
-            assert.equal(discovered.url, server.url);
-            assert.equal(await findRunningStudioInstance(path.join(f.directory, "other.sqlite"), 300), null);
+            assert.equal(discovered.url, owner.url);
+            assert.equal(await findRunningStudioInstance({ ...identity, databasePath: path.join(f.directory, "other.sqlite") }, 300), null);
+
+            // Launching Studio from a second workspace sharing the SAME database must NOT attach to the first workspace's Studio.
+            const secondWorkspace = path.join(f.directory, "workspace-b");
+            mkdirSync(secondWorkspace);
+            const secondApp = new Application({ database: f.database, workspace: secondWorkspace });
+            try {
+                const secondIdentity: StudioInstanceIdentity = {
+                    databasePath: secondApp.registry.databasePath,
+                    projectId: secondApp.registry.project.id,
+                    workspace: secondApp.registry.project.workspace,
+                };
+                assert.equal(await findRunningStudioInstance(secondIdentity, 300), null);
+                const secondServer = await startServer({ application: secondApp, assets, instanceLock: true });
+                try {
+                    assert.equal(secondServer.reused, false);
+                    assert.notEqual(secondServer.port, owner.port);
+                    const secondHealth = await (await fetch(`${secondServer.url}/api/health`)).json() as { projectId: string; workspaceHash: string };
+                    assert.equal(secondHealth.projectId, secondIdentity.projectId);
+                    assert.equal(secondHealth.workspaceHash, workspacePathHash(secondIdentity.workspace));
+                    assert.notEqual(secondHealth.projectId, identity.projectId);
+                    assert.equal((await findRunningStudioInstance(secondIdentity, 1000))?.url, secondServer.url);
+                    assert.equal((await findRunningStudioInstance(identity, 1000))?.url, owner.url);
+                } finally {
+                    await secondServer.close();
+                }
+            } finally {
+                secondApp.close();
+            }
         } finally {
-            await server.close();
+            await owner.close();
         }
         assert.equal(existsSync(lockFile), false);
     } finally {

@@ -3371,4 +3371,26 @@ test("bounded 1-turn Stage-1 Evidence schema repair recovers structural schema d
     const emptyRefsPacket = await runDesignFeature(emptyRefsCtx);
     assert.equal(emptyRefsPacket.recommendation, "needs clarification");
     assert.deepEqual(emptyRefsCtx.calls.map((c) => c.options.label), ["Repository evidence"]);
+
+    // Case D: Schema-valid repair that alters references, sourceVerification, facts, or scenarioTraces is rejected fail-closed.
+    for (const [field, mutate] of [
+        ["references", (e) => { e.references[0].locator = "lines 999-1000"; }],
+        ["sourceVerification", (e) => { e.sourceVerification[0].rationale = "Rewritten rationale"; }],
+        ["facts", (e) => { e.facts[0].statement = "Altered baseline fact."; }],
+        ["scenarioTraces", (e) => { e.scenarioTraces[0].scenario = "Altered trace scenario"; }],
+    ]) {
+        const tampered = structuredClone(repairedEvidence);
+        mutate(tampered);
+        assert.deepEqual(validateEvidence(tampered, stage0(), sourceManifest()), [], `${field} mutation stays schema-valid`);
+        const tamperCtx = context([driftedEvidence, tampered]);
+        const tamperPacket = await runDesignFeature(tamperCtx);
+        assert.equal(tamperPacket.recommendation, "needs clarification", `${field} mutation must fail closed`);
+        assert.equal(tamperPacket.pairedDocuments, null);
+        assert.deepEqual(tamperCtx.calls.map((c) => c.options.label), [
+            "Repository evidence",
+            "Evidence schema repair",
+        ]);
+        assert.match(tamperPacket.reasons.join(" "), new RegExp(`preserved verified field.*${field}`));
+        assert.deepEqual(tamperPacket.evidence[field], driftedEvidence[field], `${field} on packet.evidence must remain unaltered`);
+    }
 });

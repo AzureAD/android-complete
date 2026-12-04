@@ -1798,6 +1798,27 @@ function canRepairEvidence(evidence, evidenceErrors, stage0, sourceManifest, pri
     return true;
 }
 
+function canonicalizeEvidenceValue(value) {
+    if (Array.isArray(value)) return value.map(canonicalizeEvidenceValue);
+    if (record(value)) {
+        return Object.fromEntries(
+            Object.keys(value).sort().map((key) => [key, canonicalizeEvidenceValue(value[key])]),
+        );
+    }
+    return value;
+}
+
+const preservedEvidenceRepairFields = ["references", "sourceVerification", "facts", "scenarioTraces"];
+
+function evidenceRepairViolations(original, repaired) {
+    if (!record(repaired)) return ["Evidence schema repair did not return a structured evidence object."];
+    const changed = preservedEvidenceRepairFields.filter(
+        (field) => JSON.stringify(canonicalizeEvidenceValue(original[field])) !== JSON.stringify(canonicalizeEvidenceValue(repaired[field])),
+    );
+    if (!changed.length) return [];
+    return [`Evidence schema repair modified preserved verified field(s): ${changed.join(", ")}. Repair may only fix schema or decisionRegister issues.`];
+}
+
 export const readyRecommendation = "Ready for human review";
 
 export async function runDesignFeature(ctx) {
@@ -2034,8 +2055,13 @@ Return the complete repaired \`## Evidence Metadata\` fenced \`\`\`json block (o
             stage0, sourceManifest, priorHumanReview, input.hostProvenance,
         ));
         if (record(repaired)) {
-            evidence = repaired;
-            evidenceErrors = validateEvidence(evidence, stage0, sourceManifest, priorHumanReview);
+            const preservationErrors = evidenceRepairViolations(evidence, repaired);
+            if (preservationErrors.length) {
+                evidenceErrors = [...evidenceErrors, ...preservationErrors];
+            } else {
+                evidence = repaired;
+                evidenceErrors = validateEvidence(evidence, stage0, sourceManifest, priorHumanReview);
+            }
         }
     }
     if (evidenceErrors.length) return packet("needs clarification", evidenceErrors);

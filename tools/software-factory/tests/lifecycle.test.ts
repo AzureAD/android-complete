@@ -2338,6 +2338,52 @@ test("designRun supplies hostProvenance for approval verification and wires nati
         assert.ok(h2.labels.some((label) => label.endsWith("Design revision")));
         const savedArtifact = app.lifecycle.store.latest(feature.id, "design");
         assert.equal((savedArtifact?.content as Record<string, Json>)?.continuationMode, "from-draft");
+
+        // Revise requirement text while keeping the same requirement ID (R1) and identical sourceManifest pins ->
+        // automatic continuation MUST NOT fire; Stage 1 Repository evidence must run fresh with older evidence only as advisory context.
+        const revised = app.execute({
+            kind: "revise_requirements",
+            featureId: feature.id,
+            expectedRevision: feature.current.id,
+            input: {
+                ...requirements(),
+                requirements: [{ id: "R1", text: "Require explicit nonce binding on every passkey challenge." }],
+            },
+        }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: revised.current.id }, actor,
+            { granted: true, revisionId: revised.current.id, actor });
+        const execution3 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const h3 = harness(app, execution3);
+        const baseAgent3 = h3.context.agent;
+        let sawAdvisoryPriorEvidence = false;
+        h3.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label.endsWith("Repository evidence")) {
+                sawAdvisoryPriorEvidence = /EARLIER Stage 0 requirements revision/i.test(prompt);
+                return baseAgent3(prompt, options);
+            }
+            if (label.endsWith("Design author")) {
+                const res = await baseAgent3(prompt, options) as Record<string, Json>;
+                return { ...res, evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest };
+            }
+            if (label.endsWith("Independent design reviewer")) {
+                const res = await baseAgent3(prompt, options) as Record<string, Json>;
+                return {
+                    ...res,
+                    designDigest: extractField(prompt, "designDigest") ?? res.designDigest,
+                    evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest,
+                    pairRevision: extractField(prompt, "pairRevision") ?? res.pairRevision,
+                };
+            }
+            return baseAgent3(prompt, options);
+        };
+        const res3 = object(await finished(app, feature.id, execution3, () => designRun(h3.context, { provider })), "Revised-requirements design result");
+        assert.equal(res3.outcome, "design_ready_for_review", JSON.stringify(res3));
+        assert.ok(h3.labels.some((label) => label.endsWith("Repository evidence")), "Stage 1 must run fresh when requirementsRevision changed");
+        assert.ok(h3.labels.some((label) => label.endsWith("Design author")));
+        assert.equal(sawAdvisoryPriorEvidence, true);
+        const revisedArtifact = app.lifecycle.store.latest(feature.id, "design");
+        assert.equal((revisedArtifact?.content as Record<string, Json>)?.continuationMode, "fresh");
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;

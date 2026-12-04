@@ -262,16 +262,18 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
         const currentAnalysisHash = hash(analysisConfiguration(factory.store.configuration()?.value || null));
         const designArtifacts = factory.store.state(featureId).artifacts
             .filter((item) => item.kind === "design" && item.analysisHash === currentAnalysisHash);
-        const priorDesignArtifact = designArtifacts
+        const sameRevisionArtifact = designArtifacts
             .filter((item) => item.requirementsRevision === execution.requirementsRevision)
-            .at(-1)
+            .at(-1);
+        const priorDesignArtifact = sameRevisionArtifact
             ?? designArtifacts
                 .filter((item) => item.content && typeof item.content === "object" && !Array.isArray(item.content) &&
                     JSON.stringify((item.content as Record<string, Json>).sourceManifest) === JSON.stringify(sourceManifest))
                 .at(-1);
+        const isCurrentRequirementsRevision = Boolean(sameRevisionArtifact);
         let reusableEvidence: Json | null = null;
         let reusableDesign: Json | null = null;
-        let priorEvidenceContext: { priorEvidence: Json; priorReviewFindings: Json } | null = null;
+        let priorEvidenceContext: { priorEvidence: Json; priorReviewFindings: Json; sameRequirementsRevision: boolean } | null = null;
         let priorDesignContext: { priorDesign: Json; priorReviewFindings: Json } | null = null;
         let priorReviewFindings: Json[] = [];
         if (priorDesignArtifact && priorDesignArtifact.content && typeof priorDesignArtifact.content === "object" && !Array.isArray(priorDesignArtifact.content)) {
@@ -292,19 +294,32 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                 const candidateRaw = priorPacket.availableEvidence ?? priorPacket.evidence;
                 if (candidateRaw && typeof candidateRaw === "object" && !Array.isArray(candidateRaw)) {
                     const { referenceDiscoveries: _omittedRefs, decisionDiscoveries: _omittedDecisions, ...candidateStripped } = candidateRaw as Record<string, Json>;
-                    const candidateEvidence = parseEvidenceOutput(candidateStripped, stage0, sourceManifest, undefined, hostProvenance);
-                    if (candidateEvidence && typeof candidateEvidence === "object" && !Array.isArray(candidateEvidence) &&
-                        validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
-                        if (hasEvidenceFinding) {
-                            priorEvidenceContext = { priorEvidence: candidateEvidence as Json, priorReviewFindings: lastFindings };
-                        } else {
-                            reusableEvidence = candidateEvidence as Json;
+                    if (isCurrentRequirementsRevision) {
+                        const candidateEvidence = parseEvidenceOutput(candidateStripped, stage0, sourceManifest, undefined, hostProvenance);
+                        if (candidateEvidence && typeof candidateEvidence === "object" && !Array.isArray(candidateEvidence) &&
+                            validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
+                            if (hasEvidenceFinding) {
+                                priorEvidenceContext = {
+                                    priorEvidence: candidateEvidence as Json,
+                                    priorReviewFindings: lastFindings,
+                                    sameRequirementsRevision: true,
+                                };
+                            } else {
+                                reusableEvidence = candidateEvidence as Json;
+                            }
                         }
+                    } else {
+                        // Older requirements revisions may only inform fresh Stage 1 research — never auto-continue or skip Stage 1.
+                        priorEvidenceContext = {
+                            priorEvidence: candidateStripped as Json,
+                            priorReviewFindings: lastFindings,
+                            sameRequirementsRevision: false,
+                        };
                     }
                 }
                 if (priorPacket.design && typeof priorPacket.design === "object" && !Array.isArray(priorPacket.design)) {
                     priorDesignContext = { priorDesign: priorPacket.design, priorReviewFindings: lastFindings };
-                    if (reusableEvidence !== null &&
+                    if (isCurrentRequirementsRevision && reusableEvidence !== null &&
                         validateContinuation({ evidence: reusableEvidence, design: priorPacket.design }, stage0, sourceManifest).length === 0) {
                         reusableDesign = priorPacket.design;
                     }
@@ -337,9 +352,12 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                 phase(options.label);
                 const priorEvidencePrompt = options.label === "Repository evidence" && priorEvidenceContext
                     ? `\nPRIOR VERIFIED EVIDENCE BASELINE AND REVIEW DELTA (DATA):\n${JSON.stringify(priorEvidenceContext)}\n` +
-                      "A prior run on this exact Stage 0 revision and pinned sourceManifest already verified the baseline references, sourceVerification, facts, and scenarioTraces above. " +
-                      "Retain all valid references and facts from priorEvidence (after confirming pins via software_factory_sources and targeted reads for any added/updated files), " +
-                      "and surgically add the missing references, updated facts, and corrected scenarioTraces identified in priorReviewFindings and REVISION FEEDBACK.\n"
+                      (priorEvidenceContext.sameRequirementsRevision
+                          ? "A prior run on this exact Stage 0 revision and pinned sourceManifest already verified the baseline references, sourceVerification, facts, and scenarioTraces above. " +
+                            "Retain all valid references and facts from priorEvidence (after confirming pins via software_factory_sources and targeted reads for any added/updated files), " +
+                            "and surgically add the missing references, updated facts, and corrected scenarioTraces identified in priorReviewFindings and REVISION FEEDBACK.\n"
+                          : "A prior run on an EARLIER Stage 0 requirements revision with the same pinned sourceManifest gathered the baseline references above. " +
+                            "Requirements have since changed, so treat priorEvidence as advisory context only: re-verify every trace against the current Stage 0 requirements and research any added or modified behavior fresh.\n")
                     : "";
                 const priorBaselinePrompt = options.label === "Design author" && priorDesignContext && !continuation?.design
                     ? `\nPRIOR DESIGN BASELINE AND UNRESOLVED REVIEW FINDINGS (DATA):\n${JSON.stringify(priorDesignContext)}\n` +

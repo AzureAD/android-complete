@@ -188,19 +188,26 @@ export class LifecycleStore {
         return result;
     }
 
-    saveLocalRepoBindings(config: Configuration, updatedAt = now()): void {
+    saveLocalRepoBindings(config: Configuration, updatedAt = now(), options?: { overwrite?: boolean }): void {
         const db = this.registry.connection;
-        const upsert = db.prepare(`
-            INSERT INTO factory_local_repo_bindings (project_id, hostname, slug, alias, local_path, account, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(project_id, hostname, slug, alias) DO UPDATE SET
-                local_path = excluded.local_path,
-                account = excluded.account,
-                updated_at = excluded.updated_at
-        `);
+        const overwrite = options?.overwrite !== false;
+        const statement = overwrite
+            ? db.prepare(`
+                INSERT INTO factory_local_repo_bindings (project_id, hostname, slug, alias, local_path, account, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, hostname, slug, alias) DO UPDATE SET
+                    local_path = excluded.local_path,
+                    account = excluded.account,
+                    updated_at = excluded.updated_at
+            `)
+            : db.prepare(`
+                INSERT INTO factory_local_repo_bindings (project_id, hostname, slug, alias, local_path, account, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, hostname, slug, alias) DO NOTHING
+            `);
         runWithSqliteRetry(() => {
             for (const [alias, repo] of Object.entries(sourceRepositories(config))) {
-                upsert.run(
+                statement.run(
                     this.registry.project.id,
                     repo.hostname,
                     repo.slug,
@@ -283,20 +290,34 @@ export class LifecycleStore {
     configure(value: Configuration, actor: Actor): ConfigRevision {
         const normalized = parseConfiguration(value);
         const db = this.registry.connection;
-        const ownMapping = db.prepare("SELECT configuration_id FROM factory_local_configuration WHERE project_id = ?").get(this.registry.project.id);
+        const ownMapping = db.prepare("SELECT configuration_id, mappings_json FROM factory_local_configuration WHERE project_id = ?").get(this.registry.project.id);
         const ownConfig = typeof ownMapping?.configuration_id === "string"
             ? db.prepare("SELECT id FROM factory_configuration WHERE project_id = ? AND id = ?").get(this.registry.project.id, ownMapping.configuration_id)
             : undefined;
         const existing = ownMapping && ownConfig ? this.configuration() : null;
         if (existing && hash(existing.value) === hash(normalized)) return existing;
+        const previousBindingsConfig: Configuration | null = existing?.value ?? (
+            typeof ownMapping?.mappings_json === "string"
+                ? (() => {
+                    try { return parseConfiguration(JSON.parse(String(ownMapping.mappings_json))); }
+                    catch { return null; }
+                })()
+                : null
+        );
         const shared = sharedConfiguration(normalized);
         const sharedHash = hash(shared);
         const createdAt = now();
+        const backfillAt = existing?.createdAt && existing.createdAt < createdAt
+            ? existing.createdAt
+            : new Date(Math.max(0, Date.parse(createdAt) - 1)).toISOString();
         const sharedSerialized = JSON.stringify(shared);
         const localSerialized = JSON.stringify(normalized);
         runImmediateTransaction(db, () => {
             db.prepare("INSERT OR IGNORE INTO factory_configuration (id, project_id, hash, content_json, actor_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
                 .run(sharedHash, this.registry.project.id, sharedHash, sharedSerialized, JSON.stringify(actor), createdAt);
+            if (previousBindingsConfig) {
+                this.saveLocalRepoBindings(previousBindingsConfig, backfillAt, { overwrite: false });
+            }
             this.saveLocalRepoBindings(normalized, createdAt);
             db.prepare("INSERT INTO factory_local_configuration (project_id, configuration_id, mappings_json) VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET configuration_id=excluded.configuration_id, mappings_json=excluded.mappings_json")
                 .run(this.registry.project.id, sharedHash, localSerialized);

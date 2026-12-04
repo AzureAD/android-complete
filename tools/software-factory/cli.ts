@@ -46,7 +46,7 @@ async function main(): Promise<void> {
             const boards = app.lifecycle.configuration().boards;
             console.log(JSON.stringify(await app.shared.open({ organization: boards.organization, project: boards.project, workItemId: Number(args[0]) }), null, 2));
         } else {
-            const { DEFAULT_STUDIO_PORT, findRunningStudioInstance, startServer } = await import("./server/server.ts");
+            const { DEFAULT_STUDIO_PORT, startServer } = await import("./server/server.ts");
             let port = DEFAULT_STUDIO_PORT;
             let explicitPort = false;
             if (args.length) {
@@ -57,14 +57,11 @@ async function main(): Promise<void> {
                 if (port > 65535) throw new FactoryError("usage", "Port must be between 0 and 65535.");
                 explicitPort = true;
             }
-            if (!explicitPort) {
-                const existing = await findRunningStudioInstance(app.registry.databasePath);
-                if (existing) {
-                    console.log(`Software Factory is already running at ${existing.url}`);
-                    return;
-                }
-            }
             const server = await startServer({ application: app, port, fallbackOnBusy: !explicitPort, instanceLock: !explicitPort });
+            if (server.reused) {
+                console.log(`Software Factory is already running at ${server.url}`);
+                return;
+            }
             if (app.registry.list().some((feature) => app.lifecycle.store.state(feature.id).schedule)) await app.runtime();
             serving = true;
             if (server.fallbackFrom) {

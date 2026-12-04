@@ -675,6 +675,66 @@ test("factory_configuration stores pure shared config while factory_local_repo_b
     }
 });
 
+test("upgrading from legacy mappings_json backfills remapped bindings into factory_local_repo_bindings before switching repo sets", () => {
+    const f = fixture();
+    try {
+        const boards = {
+            organization: "example-org",
+            project: "ExampleProject",
+            workItemType: "Product Backlog Item",
+            areaPath: "ExampleProject\\Android",
+            iterationPath: "ExampleProject",
+            assignee: "",
+            parentId: null,
+        };
+        const legacyImmutableConfig = parseConfiguration({
+            boards,
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", localPath: "stale/common", account: "stale-common" },
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", localPath: "stale/msal", account: "stale-msal" },
+            },
+        });
+        const remappedMappings = parseConfiguration({
+            boards,
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", localPath: "remapped/common", account: "remapped-common" },
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", localPath: "remapped/msal", account: "remapped-msal" },
+            },
+        });
+        const legacyId = "legacy-upgraded-config-a";
+        const db = f.registry.connection;
+        // Simulate an upgraded DB: immutable row has stale paths, mappings_json holds the remapped paths, and factory_local_repo_bindings is empty.
+        db.prepare("INSERT INTO factory_configuration (id, project_id, hash, content_json, actor_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .run(legacyId, f.registry.project.id, legacyId, JSON.stringify(legacyImmutableConfig), JSON.stringify(actor), "2026-01-01T00:00:00.000Z");
+        db.prepare("INSERT INTO factory_local_configuration (project_id, configuration_id, mappings_json) VALUES (?, ?, ?)")
+            .run(f.registry.project.id, legacyId, JSON.stringify(remappedMappings));
+        assert.equal(
+            Number((db.prepare("SELECT COUNT(*) AS n FROM factory_local_repo_bindings").get() as { n: number }).n),
+            0,
+        );
+
+        // Immediately switch to a replacement repo set that drops msal.
+        const replacement = f.store.configure(parseConfiguration({
+            boards,
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", localPath: "new/common", account: "new-common" },
+                authenticator: { provider: "ado", hostname: "dev.azure.com", slug: "org/proj/authenticator", baseBranch: "main", localPath: "new/authenticator", account: "" },
+            },
+        }), actor);
+        assert.notEqual(replacement.id, legacyId);
+
+        // Historical read of legacyId must recover the remapped msal binding (backfilled before mappings_json was overwritten), NOT stale/msal.
+        const historical = f.store.configuration(legacyId);
+        assert.ok(historical);
+        assert.equal(historical.value.repositories.msal?.localPath, "remapped/msal");
+        assert.equal(historical.value.repositories.msal?.account, "remapped-msal");
+        assert.equal(historical.value.repositories.common?.localPath, "new/common");
+        assert.equal(historical.value.repositories.common?.account, "new-common");
+    } finally {
+        f.cleanup();
+    }
+});
+
 test("Registry enables wal_autocheckpoint and runWithSqliteRetry retries transient SQLITE_BUSY writes", () => {
     const f = fixture();
     try {

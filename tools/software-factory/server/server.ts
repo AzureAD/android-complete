@@ -19,24 +19,93 @@ import { readExecutionTranscript } from "./transcripts.ts";
 
 export const DEFAULT_STUDIO_PORT = 49629;
 
+export interface StudioInstanceIdentity {
+    databasePath: string;
+    projectId: string;
+    workspace: string;
+}
+
 export interface StudioInstanceRecord {
     pid: number;
     port: number;
     url: string;
+    projectId: string;
     workspace: string;
+    workspaceHash: string;
     databasePath: string;
     databaseHash: string;
     startedAt: string;
 }
 
-export function databasePathHash(databasePath: string): string {
-    const resolved = path.resolve(databasePath);
+interface StudioStartupClaimFile {
+    pid: number;
+    token: string;
+    createdAt: string;
+}
+
+interface StudioStartupClaim {
+    claimPath: string;
+    token: string;
+    release: () => void;
+}
+
+function normalizedPathHash(targetPath: string): string {
+    const resolved = existsSync(targetPath) ? realpathSync(targetPath) : path.resolve(targetPath);
     const normalized = process.platform === "win32" ? resolved.toLowerCase() : resolved;
     return createHash("sha256").update(normalized).digest("hex");
 }
 
-export function studioInstanceLockPath(databasePath: string): string {
-    return path.join(path.dirname(databasePath), "studio-instance.json");
+export function databasePathHash(databasePath: string): string {
+    return normalizedPathHash(databasePath);
+}
+
+export function workspacePathHash(workspace: string): string {
+    return normalizedPathHash(workspace);
+}
+
+export function studioInstanceScopeHash(identity: StudioInstanceIdentity): string {
+    const dbHash = databasePathHash(identity.databasePath);
+    const wsHash = workspacePathHash(identity.workspace);
+    return createHash("sha256").update(`${dbHash}\0${identity.projectId}\0${wsHash}`).digest("hex").slice(0, 16);
+}
+
+export function studioInstanceLockPath(identity: StudioInstanceIdentity): string {
+    return path.join(path.dirname(identity.databasePath), `studio-instance-${studioInstanceScopeHash(identity)}.json`);
+}
+
+export function studioStartupClaimPath(identity: StudioInstanceIdentity): string {
+    return `${studioInstanceLockPath(identity)}.lock`;
+}
+
+function isProcessAlive(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (pid === process.pid) return true;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error: unknown) {
+        return (error as NodeJS.ErrnoException)?.code === "EPERM";
+    }
+}
+
+function readStudioStartupClaim(claimPath: string): StudioStartupClaimFile | null {
+    if (!existsSync(claimPath)) return null;
+    try {
+        const parsed = JSON.parse(readFileSync(claimPath, "utf8")) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
+        if (typeof parsed.token !== "string" || !parsed.token) return null;
+        if (typeof parsed.createdAt !== "string" || !parsed.createdAt) return null;
+        return { pid: parsed.pid, token: parsed.token, createdAt: parsed.createdAt };
+    } catch {
+        return null;
+    }
+}
+
+function releaseStudioStartupClaim(claimPath: string, token: string): void {
+    const current = readStudioStartupClaim(claimPath);
+    if (!current || current.token !== token) return;
+    try { unlinkSync(claimPath); } catch { /* ignore already removed */ }
 }
 
 function readStudioInstanceLock(lockPath: string): StudioInstanceRecord | null {
@@ -47,17 +116,22 @@ function readStudioInstanceLock(lockPath: string): StudioInstanceRecord | null {
         const pid = parsed.pid;
         const port = parsed.port;
         const url = parsed.url;
+        const projectId = parsed.projectId;
         const workspace = parsed.workspace;
         const databasePath = parsed.databasePath;
         const startedAt = parsed.startedAt;
         if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
         if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) return null;
         if (typeof url !== "string" || url !== `http://127.0.0.1:${port}`) return null;
+        if (typeof projectId !== "string" || !projectId) return null;
         if (typeof workspace !== "string" || typeof databasePath !== "string" || typeof startedAt !== "string") return null;
         const databaseHash = typeof parsed.databaseHash === "string" && parsed.databaseHash
             ? parsed.databaseHash
             : databasePathHash(databasePath);
-        return { pid, port, url, workspace, databasePath, databaseHash, startedAt };
+        const wsHash = typeof parsed.workspaceHash === "string" && parsed.workspaceHash
+            ? parsed.workspaceHash
+            : workspacePathHash(workspace);
+        return { pid, port, url, projectId, workspace, workspaceHash: wsHash, databasePath, databaseHash, startedAt };
     } catch {
         return null;
     }
@@ -75,16 +149,19 @@ function writeStudioInstanceLock(lockPath: string, record: StudioInstanceRecord)
     }
 }
 
-function removeStudioInstanceLock(lockPath: string, pid: number, url: string): void {
+function removeStudioInstanceLock(lockPath: string, pid: number, url: string, startedAt: string): void {
     const current = readStudioInstanceLock(lockPath);
-    if (!current || current.pid !== pid || current.url !== url) return;
+    if (!current || current.pid !== pid || current.url !== url || current.startedAt !== startedAt) return;
     try { unlinkSync(lockPath); } catch { /* ignore already removed */ }
 }
 
-export async function findRunningStudioInstance(databasePath: string, timeoutMs = 1500): Promise<StudioInstanceRecord | null> {
-    const expectedHash = databasePathHash(databasePath);
-    const record = readStudioInstanceLock(studioInstanceLockPath(databasePath));
-    if (!record || record.databaseHash !== expectedHash) return null;
+export async function findRunningStudioInstance(identity: StudioInstanceIdentity, timeoutMs = 1500): Promise<StudioInstanceRecord | null> {
+    const expectedDbHash = databasePathHash(identity.databasePath);
+    const expectedWsHash = workspacePathHash(identity.workspace);
+    const record = readStudioInstanceLock(studioInstanceLockPath(identity));
+    if (!record || record.databaseHash !== expectedDbHash || record.projectId !== identity.projectId || record.workspaceHash !== expectedWsHash) {
+        return null;
+    }
     try {
         const response = await fetch(`${record.url}/api/health`, {
             method: "GET",
@@ -92,10 +169,83 @@ export async function findRunningStudioInstance(databasePath: string, timeoutMs 
         });
         if (!response.ok) return null;
         const payload = await response.json() as Record<string, unknown>;
-        if (payload?.ok !== true || payload.databaseHash !== expectedHash) return null;
+        if (
+            payload?.ok !== true ||
+            payload.databaseHash !== expectedDbHash ||
+            payload.projectId !== identity.projectId ||
+            payload.workspaceHash !== expectedWsHash
+        ) {
+            return null;
+        }
         return record;
     } catch {
         return null;
+    }
+}
+
+async function acquireStudioStartupClaim(
+    identity: StudioInstanceIdentity,
+    options?: { timeoutMs?: number; pollMs?: number; staleClaimMs?: number },
+): Promise<{ status: "existing"; instance: StudioInstanceRecord } | { status: "acquired"; claim: StudioStartupClaim }> {
+    const claimPath = studioStartupClaimPath(identity);
+    const timeoutMs = Math.max(100, options?.timeoutMs ?? 15_000);
+    const pollMs = Math.max(10, options?.pollMs ?? 40);
+    const staleClaimMs = Math.max(1_000, options?.staleClaimMs ?? 30_000);
+    const deadline = Date.now() + timeoutMs;
+    mkdirSync(path.dirname(claimPath), { recursive: true });
+
+    while (true) {
+        const remaining = Math.max(150, deadline - Date.now());
+        const existing = await findRunningStudioInstance(identity, Math.min(1500, remaining));
+        if (existing) return { status: "existing", instance: existing };
+
+        const token = randomUUID();
+        const payload: StudioStartupClaimFile = { pid: process.pid, token, createdAt: new Date().toISOString() };
+        try {
+            writeFileSync(claimPath, `${JSON.stringify(payload)}\n`, { flag: "wx", mode: 0o600 });
+            const raced = await findRunningStudioInstance(identity, Math.min(1000, remaining));
+            if (raced) {
+                releaseStudioStartupClaim(claimPath, token);
+                return { status: "existing", instance: raced };
+            }
+            return {
+                status: "acquired",
+                claim: {
+                    claimPath,
+                    token,
+                    release: () => releaseStudioStartupClaim(claimPath, token),
+                },
+            };
+        } catch (error: unknown) {
+            const errCode = (error as NodeJS.ErrnoException)?.code;
+            if (errCode !== "EEXIST") throw error;
+        }
+
+        const currentClaim = readStudioStartupClaim(claimPath);
+        let stale = false;
+        if (currentClaim) {
+            const createdMs = Date.parse(currentClaim.createdAt);
+            const expired = !Number.isFinite(createdMs) || (Date.now() - createdMs > staleClaimMs);
+            if (!isProcessAlive(currentClaim.pid) || expired) stale = true;
+        } else {
+            try {
+                const stat = statSync(claimPath);
+                if (Date.now() - stat.mtimeMs > 2_000) stale = true;
+            } catch {
+                // Claim file was already removed by its owner; retry immediately.
+                continue;
+            }
+        }
+        if (stale) {
+            try { unlinkSync(claimPath); } catch { /* ignore concurrent removal */ }
+            continue;
+        }
+        if (Date.now() >= deadline) {
+            const lastCheck = await findRunningStudioInstance(identity, 1000);
+            if (lastCheck) return { status: "existing", instance: lastCheck };
+            throw new FactoryError("studio_startup_locked", "Another Software Factory Studio process is still starting for this workspace.", 409);
+        }
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
 }
 
@@ -486,8 +636,33 @@ export async function startServer(options: {
     assets?: string;
     qaResponder?: QaResponder;
     instanceLock?: boolean;
+    instanceLockTimeoutMs?: number;
     drainTimeoutMs?: number;
 }) {
+    const identity: StudioInstanceIdentity = {
+        databasePath: options.application.registry.databasePath,
+        projectId: options.application.registry.project.id,
+        workspace: options.application.registry.project.workspace,
+    };
+    const dbHash = databasePathHash(identity.databasePath);
+    const wsHash = workspacePathHash(identity.workspace);
+    const lockPath = options.instanceLock ? studioInstanceLockPath(identity) : null;
+    let startupClaim: StudioStartupClaim | null = null;
+    if (options.instanceLock) {
+        const claimResult = await acquireStudioStartupClaim(identity, { timeoutMs: options.instanceLockTimeoutMs });
+        if (claimResult.status === "existing") {
+            return {
+                url: claimResult.instance.url,
+                port: claimResult.instance.port,
+                fallbackFrom: null as number | null,
+                reused: true,
+                close: async () => {},
+            };
+        }
+        startupClaim = claimResult.claim;
+    }
+
+    try {
     const assetDirectory = options.assets || fileURLToPath(new URL("../web/dist/", import.meta.url));
     if (!options.assets) ensureStudioBuild(assetDirectory);
     if (!existsSync(path.join(assetDirectory, "index.html"))) {
@@ -498,8 +673,6 @@ export async function startServer(options: {
     const sessionToken = randomBytes(32).toString("hex");
     const csrf = randomBytes(32).toString("hex");
     const startedAt = new Date().toISOString();
-    const dbHash = databasePathHash(options.application.registry.databasePath);
-    const lockPath = options.instanceLock ? studioInstanceLockPath(options.application.registry.databasePath) : null;
     let origin = "";
     let cookieName = "";
     let boundPort = 0;
@@ -621,7 +794,8 @@ export async function startServer(options: {
                     status: "ok",
                     pid: process.pid,
                     port: boundPort,
-                    projectId: options.application.registry.project.id,
+                    projectId: identity.projectId,
+                    workspaceHash: wsHash,
                     databaseHash: dbHash,
                     startedAt,
                 });
@@ -825,8 +999,10 @@ export async function startServer(options: {
             pid: process.pid,
             port: address.port,
             url: origin,
-            workspace: options.application.registry.project.workspace,
-            databasePath: options.application.registry.databasePath,
+            projectId: identity.projectId,
+            workspace: identity.workspace,
+            workspaceHash: wsHash,
+            databasePath: identity.databasePath,
             databaseHash: dbHash,
             startedAt,
         });
@@ -837,6 +1013,7 @@ export async function startServer(options: {
         url: origin,
         port: address.port,
         fallbackFrom,
+        reused: false,
         close: () => {
             if (closePromise) return closePromise;
             closePromise = (async () => {
@@ -876,9 +1053,12 @@ export async function startServer(options: {
                     server.closeAllConnections();
                 });
                 await qaService.close();
-                if (lockPath) removeStudioInstanceLock(lockPath, process.pid, origin);
+                if (lockPath) removeStudioInstanceLock(lockPath, process.pid, origin, startedAt);
             })();
             return closePromise;
         },
     };
+    } finally {
+        startupClaim?.release();
+    }
 }
