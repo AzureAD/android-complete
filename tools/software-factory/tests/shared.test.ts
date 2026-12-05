@@ -8,10 +8,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Application } from "../core/application.ts";
-import { object, type Actor } from "../core/contracts.ts";
+import { FactoryError, object, type Actor } from "../core/contracts.ts";
 import { runtimeFingerprint } from "../core/evidence.ts";
 import { parseSnapshot, validateTransition } from "../core/shared-contracts.ts";
 import { createChatTools, type ChatHost } from "../chat/tools.ts";
+import { AdoFeatureProvider } from "../providers/ado-features.ts";
+import { AdoAccessTokenCache } from "../providers/ado-token.ts";
+import { ExternalProvider } from "../providers/external.ts";
 import { FACTORY_READER } from "../runtime/reader.ts";
 import { awaitWorkflowRegistration } from "../runtime/registration.ts";
 import { TeamProvider, teamConfig } from "./team-provider.ts";
@@ -1355,4 +1358,161 @@ test("mixed-config features preserve real read-only stage and lifecycleStatus on
     } finally {
         f.cleanup();
     }
+});
+
+function makeJwtWithExp(expSeconds: number): string {
+    const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+    const payload = Buffer.from(JSON.stringify({ exp: Math.floor(expSeconds), sub: "fixture" })).toString("base64url");
+    return `${header}.${payload}.signature`;
+}
+
+test("ADO access token cache honors JWT exp past 4 minutes, falls back for opaque tokens, and invalidates on HTTP failure", async () => {
+    let nowMs = 1_700_000_000_000;
+    let azCalls = 0;
+    let nextToken = makeJwtWithExp(nowMs / 1000 + 60 * 60); // 60m lifetime -> capped at 45m
+    const cache = new AdoAccessTokenCache({
+        run: async (command, args) => {
+            assert.equal(command, "az");
+            assert.deepEqual(args, ["account", "get-access-token", "--resource", "499b84ac-1321-427f-aa17-267ca6975798", "--query", "accessToken", "-o", "tsv"]);
+            azCalls += 1;
+            return nextToken;
+        },
+    }, { now: () => nowMs, retryDelayMs: 0 });
+
+    const first = await cache.getToken();
+    assert.equal(azCalls, 1);
+    nowMs += 15 * 60_000; // Well past the old 4-minute TTL
+    assert.equal(await cache.getToken(), first);
+    assert.equal(azCalls, 1);
+    nowMs += 29 * 60_000; // 44m elapsed (< 45m cap)
+    assert.equal(await cache.getToken(), first);
+    assert.equal(azCalls, 1);
+    nowMs += 2 * 60_000; // 46m elapsed (>= 45m cap) -> refreshes
+    nextToken = makeJwtWithExp(nowMs / 1000 + 12 * 60); // 12m lifetime -> exp - 5m = 7m
+    const second = await cache.getToken();
+    assert.equal(azCalls, 2);
+    assert.notEqual(second, first);
+    nowMs += 6 * 60_000;
+    assert.equal(await cache.getToken(), second);
+    assert.equal(azCalls, 2);
+    nowMs += 2 * 60_000; // 8m elapsed (>= 7m) -> refreshes
+    nextToken = makeJwtWithExp(nowMs / 1000 + 6 * 60); // 6m lifetime -> exp - 5m = 1m, clamped to 4m
+    const third = await cache.getToken();
+    assert.equal(azCalls, 3);
+    nowMs += 3 * 60_000;
+    assert.equal(await cache.getToken(), third);
+    assert.equal(azCalls, 3);
+    nowMs += 2 * 60_000; // 5m elapsed (>= 4m) -> refreshes with opaque token (25m fallback)
+    nextToken = "opaque-test-token";
+    assert.equal(await cache.getToken(), "opaque-test-token");
+    assert.equal(azCalls, 4);
+    nowMs += 20 * 60_000;
+    assert.equal(await cache.getToken(), "opaque-test-token");
+    assert.equal(azCalls, 4);
+    nowMs += 6 * 60_000; // 26m elapsed -> refreshes
+    nextToken = "opaque-test-token-2";
+    assert.equal(await cache.getToken(), "opaque-test-token-2");
+    assert.equal(azCalls, 5);
+
+    // AdoFeatureProvider and ExternalProvider both reuse JWT tokens past 4m and invalidate on non-OK HTTP responses.
+    let sharedNow = 1_800_000_000_000;
+    let sharedAzCalls = 0;
+    let failIdentity = false;
+    const adoProvider = new AdoFeatureProvider(
+        {
+            run: async () => {
+                sharedAzCalls += 1;
+                return makeJwtWithExp(sharedNow / 1000 + 60 * 60);
+            },
+        },
+        async () => failIdentity
+            ? new Response("Unauthorized", { status: 401 })
+            : Response.json({ authenticatedUser: { id: "alice", providerDisplayName: "Alice" } }),
+        { now: () => sharedNow, retryDelayMs: 0 },
+    );
+    await adoProvider.identity(target);
+    sharedNow += 20 * 60_000;
+    await adoProvider.identity(target);
+    assert.equal(sharedAzCalls, 1, "AdoFeatureProvider must reuse valid JWT past 4 minutes");
+    failIdentity = true;
+    await assert.rejects(() => adoProvider.identity(target), /Cannot verify the signed-in ADO identity/);
+    failIdentity = false;
+    await adoProvider.identity(target);
+    assert.equal(sharedAzCalls, 2, "HTTP 401 must invalidate cached ADO token");
+
+    let extNow = 1_800_000_000_000;
+    let extAzCalls = 0;
+    const extProvider = new ExternalProvider(
+        {
+            run: async () => {
+                extAzCalls += 1;
+                return makeJwtWithExp(extNow / 1000 + 60 * 60);
+            },
+        },
+        async () => Response.json({ id: 42, fields: { "System.Title": "Compat", "System.State": "New" } }),
+        { now: () => extNow, retryDelayMs: 0 },
+    );
+    const extCfg = teamConfig(".", "ext-token");
+    const planned = {
+        id: "PBI-1", title: "Compat", repository: "common", description: "Desc",
+        requirementIds: ["R1"], acceptanceCriteria: ["Works"], dependsOn: [], files: ["A.kt"], tests: ["ATest.kt"],
+    };
+    await extProvider.createWorkItem(extCfg, planned, "op-1");
+    extNow += 20 * 60_000;
+    await extProvider.createWorkItem(extCfg, planned, "op-2");
+    assert.equal(extAzCalls, 1, "ExternalProvider must reuse valid JWT past 4 minutes");
+});
+
+test("read-only az account get-access-token retries once on transient provider_command_failed but never retries cli_unavailable", async () => {
+    const sleeps: number[] = [];
+    let transientAttempts = 0;
+    const recoveredProvider = new AdoFeatureProvider(
+        {
+            run: async () => {
+                transientAttempts += 1;
+                if (transientAttempts === 1) {
+                    throw new FactoryError("provider_command_failed", "az command timed out after 60s.", 502);
+                }
+                return makeJwtWithExp(Date.now() / 1000 + 60 * 60);
+            },
+        },
+        async () => Response.json({ authenticatedUser: { id: "alice", providerDisplayName: "Alice" } }),
+        { retryDelayMs: 25, sleep: async (ms) => { sleeps.push(ms); } },
+    );
+    const id = await recoveredProvider.identity(target);
+    assert.equal(id.id, "alice");
+    assert.equal(transientAttempts, 2, "must succeed on the single retry after transient az timeout");
+    assert.deepEqual(sleeps, [25]);
+
+    // Bounded to 1 retry (2 total attempts) when failures persist
+    let persistentAttempts = 0;
+    const persistentSleeps: number[] = [];
+    const failingCache = new AdoAccessTokenCache(
+        {
+            run: async () => {
+                persistentAttempts += 1;
+                throw new FactoryError("provider_command_failed", "az timed out again", 502);
+            },
+        },
+        { retryDelayMs: 10, sleep: async (ms) => { persistentSleeps.push(ms); } },
+    );
+    await assert.rejects(() => failingCache.getToken(), /az timed out again/);
+    assert.equal(persistentAttempts, 2);
+    assert.deepEqual(persistentSleeps, [10]);
+
+    // cli_unavailable must NEVER retry
+    let unavailableAttempts = 0;
+    const unavailableSleeps: number[] = [];
+    const unavailableCache = new AdoAccessTokenCache(
+        {
+            run: async () => {
+                unavailableAttempts += 1;
+                throw new FactoryError("cli_unavailable", "Required tool az is not available.", 503);
+            },
+        },
+        { retryDelayMs: 10, sleep: async (ms) => { unavailableSleeps.push(ms); } },
+    );
+    await assert.rejects(() => unavailableCache.getToken(), /Required tool az is not available/);
+    assert.equal(unavailableAttempts, 1, "cli_unavailable must fail immediately without retry");
+    assert.deepEqual(unavailableSleeps, []);
 });

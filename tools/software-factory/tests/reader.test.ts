@@ -915,3 +915,156 @@ test("software_factory_documentation pins validated DNS addresses across request
         assert.equal(observedHops.length, 1);
     } finally { f.cleanup(); }
 });
+
+test("createReaderTools structuredErrors mode returns actionable ToolResultObject failures instead of throwing", async () => {
+    const f = fixture();
+    try {
+        const feature = f.app.execute({ kind: "create_feature", requestId: "structured-reader-err", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        let throwGeneric = false;
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "ok",
+                },
+            },
+        };
+        const structuredTools = createReaderTools(() => f.app, () => {
+            if (throwGeneric) throw new Error("Session detached unexpectedly.");
+            return session;
+        }, { structuredErrors: true });
+        const defaultTools = createReaderTools(() => f.app, () => session);
+        const readStructured = structuredTools.find((t) => t.name === "software_factory_read")!;
+        const readDefault = defaultTools.find((t) => t.name === "software_factory_read")!;
+
+        const typoId = "11111111-2222-4333-8444-555555555555";
+        const typoResult = await readStructured.handler({
+            featureId: typoId,
+            executionId: execution.id,
+            path: f.workspace,
+        }) as { resultType: string; textResultForLlm: string };
+        assert.equal(typoResult.resultType, "failure");
+        assert.match(typoResult.textResultForLlm, /\[feature_not_found\]/);
+        assert.match(typoResult.textResultForLlm, new RegExp(typoId));
+
+        // Default mode preserves throwing behavior for direct callers/tests
+        await assert.rejects(
+            () => readDefault.handler({ featureId: typoId, executionId: execution.id, path: f.workspace }),
+            (err: unknown) => err instanceof FactoryError && err.code === "feature_not_found",
+        );
+
+        const missingResult = await readStructured.handler({
+            featureId: feature.id,
+            executionId: execution.id,
+            path: path.join(f.workspace, "does-not-exist.kt"),
+        }) as { resultType: string; textResultForLlm: string };
+        assert.equal(missingResult.resultType, "failure");
+        assert.match(missingResult.textResultForLlm, /\[worker_source_missing\]/);
+
+        throwGeneric = true;
+        const genericResult = await readStructured.handler({ path: f.workspace }) as { resultType: string; textResultForLlm: string };
+        assert.equal(genericResult.resultType, "failure");
+        assert.match(genericResult.textResultForLlm, /\[worker_tool_error\] Session detached unexpectedly\./);
+    } finally { f.cleanup(); }
+});
+
+test("reader tools default omitted featureId/executionId to unique active session execution and fail closed on ambiguity or mistyped IDs", async () => {
+    const f = fixture();
+    try {
+        const citedUrl = "https://developer.android.com/spec/default-scope";
+        const feature = f.app.execute({
+            kind: "create_feature",
+            requestId: "scope-default-1",
+            input: { ...requirements(), description: `Follow ${citedUrl}` },
+        }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const file = path.join(f.workspace, "ScopeSample.kt");
+        writeFileSync(file, "class ScopeSample\n");
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "class ScopeSample\n",
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session, {
+            resolveHostAddresses: async () => [{ address: "142.250.190.78", family: 4 }],
+            fetchDocumentation: async () => new Response("Spec ok", { status: 200, headers: { "content-type": "text/plain" } }),
+        });
+        const byName = (name: string) => tools.find((tool) => tool.name === name)!;
+
+        // Schema allows omitting featureId/executionId on all 6 tools
+        for (const tool of tools) {
+            const required = (tool.parameters as { required: string[] }).required;
+            assert.equal(required.includes("featureId"), false, `${tool.name} must not require featureId`);
+            assert.equal(required.includes("executionId"), false, `${tool.name} must not require executionId`);
+        }
+
+        // All 6 tools succeed with both featureId and executionId omitted
+        assert.match(String(await byName("software_factory_read").handler({ path: file })), /ScopeSample/);
+        assert.match(String(await byName("software_factory_find").handler({ path: f.workspace, pattern: "*.kt" })), /ScopeSample/);
+        assert.match(String(await byName("software_factory_search").handler({ path: f.workspace, pattern: "ScopeSample" })), /ScopeSample/);
+        assert.ok(JSON.parse(String(await byName("software_factory_sources").handler({}))));
+        const approval = JSON.parse(String(await byName("software_factory_approval_evidence").handler({})));
+        assert.equal(approval.verified, true);
+        assert.equal(approval.featureId, feature.id);
+        assert.equal(approval.executionId, execution.id);
+        assert.match(String(await byName("software_factory_documentation").handler({ url: citedUrl })), /Spec ok/);
+
+        // Partial omission (only featureId or only executionId) succeeds when matching the unique active execution
+        assert.match(String(await byName("software_factory_read").handler({ featureId: feature.id, path: file })), /ScopeSample/);
+        assert.match(String(await byName("software_factory_read").handler({ executionId: execution.id, path: file })), /ScopeSample/);
+
+        // Mistyped explicit featureId or executionId MUST fail closed (never silently coerced to the active execution)
+        const badFeatureId = "deadbeef-0000-0000-0000-000000000000";
+        await assert.rejects(
+            () => byName("software_factory_read").handler({ featureId: badFeatureId, executionId: execution.id, path: file }),
+            (err: unknown) => err instanceof FactoryError && err.code === "feature_not_found" && err.message.includes(badFeatureId),
+        );
+        await assert.rejects(
+            () => byName("software_factory_read").handler({ featureId: badFeatureId, path: file }),
+            (err: unknown) => err instanceof FactoryError && err.code === "feature_not_found" && err.message.includes(badFeatureId),
+        );
+        await assert.rejects(
+            () => byName("software_factory_read").handler({ executionId: "bad-exec-id", path: file }),
+            (err: unknown) => err instanceof FactoryError && err.code === "execution_not_found" && err.message.includes("bad-exec-id"),
+        );
+
+        // Two active executions for the same session -> omitting IDs fails closed as ambiguous, explicit IDs still work
+        const feature2 = f.app.execute({ kind: "create_feature", requestId: "scope-default-2", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature2.id, expectedRevision: feature2.current.id }, actor,
+            { granted: true, revisionId: feature2.current.id, actor });
+        const execution2 = f.app.lifecycle.begin(
+            feature2.id,
+            "design",
+            actor,
+            {},
+            {},
+            undefined,
+            { sessionId: execution.sessionId, kind: "chat", established: true },
+        );
+        await assert.rejects(
+            () => byName("software_factory_sources").handler({}),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_scope_ambiguous" && err.status === 409,
+        );
+        assert.ok(JSON.parse(String(await byName("software_factory_sources").handler({ featureId: feature2.id, executionId: execution2.id }))));
+
+        // Zero active executions for the session -> omitting IDs fails closed
+        f.app.lifecycle.store.updateExecution(feature.id, execution.id, { status: "completed" });
+        f.app.lifecycle.store.updateExecution(feature2.id, execution2.id, { status: "completed" });
+        await assert.rejects(
+            () => byName("software_factory_sources").handler({}),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_scope_unavailable" && err.status === 404,
+        );
+    } finally { f.cleanup(); }
+});

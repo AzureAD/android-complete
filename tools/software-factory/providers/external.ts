@@ -8,6 +8,7 @@ import { FactoryError, object, text } from "../core/contracts.ts";
 import { jsonValue, type Configuration, type Json, type LocalPublicationBinding, type ObserverEffectPlan, type ObserverMutation, type PlannedItem, type PublicationSource, type PullRequest, type RepositoryTarget, type WorkItem } from "../core/lifecycle-contracts.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "./provider.ts";
 import { ensureSubrepoWorktree, resolveRepositoryRoot } from "../core/runtime-health.ts";
+import { AdoAccessTokenCache, type AdoTokenCacheOptions } from "./ado-token.ts";
 import { systemRunner, type CommandRunner } from "./cli.ts";
 import { verifyPublicationSource } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { renderObserverDescription, retryFailedAdoBuildStages, staleAdoBuildPolicies } from "../../../.github/extensions/CodeFeature/observer.mjs";
@@ -264,8 +265,12 @@ export class ExternalProvider implements Provider {
     private readonly runner: CommandRunner;
     private readonly fetcher: typeof fetch;
     private readonly githubTokens = new Map<string, { value: string; expiresAt: number }>();
-    private adoTokenCache?: { value: string; expiresAt: number };
-    constructor(runner = systemRunner, fetcher = fetch) { this.runner = runner; this.fetcher = fetcher; }
+    private readonly adoTokens: AdoAccessTokenCache;
+    constructor(runner = systemRunner, fetcher = fetch, tokenOptions: AdoTokenCacheOptions = {}) {
+        this.runner = runner;
+        this.fetcher = fetcher;
+        this.adoTokens = new AdoAccessTokenCache(runner, tokenOptions);
+    }
 
     private async githubToken(repo: RepositoryTarget): Promise<string> {
         const key = `${repo.hostname}\0${repo.account}`;
@@ -281,10 +286,7 @@ export class ExternalProvider implements Provider {
     }
 
     private async adoToken(): Promise<string> {
-        if (this.adoTokenCache && Date.now() < this.adoTokenCache.expiresAt) return this.adoTokenCache.value;
-        const value = await this.runner.run("az", ["account", "get-access-token", "--resource", "499b84ac-1321-427f-aa17-267ca6975798", "--query", "accessToken", "-o", "tsv"]);
-        this.adoTokenCache = { value, expiresAt: Date.now() + 4 * 60_000 };
-        return value;
+        return this.adoTokens.getToken();
     }
 
     private async adoIdentity(organization: string): Promise<string> {
@@ -293,7 +295,7 @@ export class ExternalProvider implements Provider {
             redirect: "error", signal: AbortSignal.timeout(60_000), headers: { Authorization: `Bearer ${token}` },
         });
         if (!response.ok) {
-            this.adoTokenCache = undefined;
+            this.adoTokens.invalidate();
             throw new FactoryError("ado_identity_unavailable", "Cannot verify the signed-in ADO identity; no publication was sent.", 403);
         }
         const connection = object(await response.json(), "ADO connection");
@@ -335,7 +337,7 @@ export class ExternalProvider implements Provider {
             body: body === undefined ? undefined : JSON.stringify(body),
         });
         if (!response.ok) {
-            this.adoTokenCache = undefined;
+            this.adoTokens.invalidate();
             throw new FactoryError(response.status < 500 ? "provider_rejected" : "ado_request_failed", `ADO returned HTTP ${response.status}. Resolve authentication, permission, or concurrency failures before retrying.`, 502);
         }
         if (response.status === 204) return null;
