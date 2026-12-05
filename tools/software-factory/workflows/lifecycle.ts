@@ -115,9 +115,13 @@ async function open(ctx: Context, kind: WorkflowKind, provider?: Provider) {
             JSON.stringify(await sourcePins(app.lifecycle)) !== JSON.stringify(execution.sourcePins)) {
             throw new FactoryError("source_drift", "Source changed since admission. Review a successor execution before generating or applying work.", 409);
         }
-        const phase = (title: string) => {
-            ctx.phase(title);
-            app.lifecycle.store.updateExecution(featureId, executionId, { phase: title });
+        let lastCtxPhase: string | null = null;
+        const phase = (title: string, storePhase = title) => {
+            if (lastCtxPhase !== title) {
+                lastCtxPhase = title;
+                ctx.phase(title);
+            }
+            app.lifecycle.store.updateExecution(featureId, executionId, { phase: storePhase });
         };
         const agent = async (prompt: string, options: WorkflowAgentOptions = {}) => {
             await app.shared.assertRun(featureId, executionId);
@@ -261,7 +265,6 @@ export function buildDesignSourceManifest(factory: Application["lifecycle"], exe
 export async function designRun(ctx: Context, dependencies?: { provider: Provider }): Promise<Json> {
     const { app, factory, featureId, executionId, execution, phase, agent } = await open(ctx, "design", dependencies?.provider);
     try {
-        phase("Guarded design");
         const stage0 = factory.stage0(featureId);
         const sourceManifest = buildDesignSourceManifest(factory, execution);
         const hostProvenance = {
@@ -354,23 +357,22 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
             : undefined;
         if (continuation) {
             factory.assertFresh(featureId, executionId);
-            phase(continuation.design ? "Continuing from prior design draft" : "Reusing verified repository evidence");
+            ctx.log(continuation.design ? "Continuing from prior design draft" : "Reusing verified repository evidence");
         }
         const workflowArgs: Record<string, unknown> = { stage0, sourceManifest, hostProvenance };
         if (continuation) workflowArgs.continuation = continuation;
         const packet: unknown = await runDesignFeature({
-            ...ctx, args: workflowArgs,
+            ...ctx, phase, args: workflowArgs,
             step: (key: string, producer: () => Promise<Json>) => ctx.step(`${executionId}:${key}`, async () => {
                 if (reusableEvidence !== null && key.endsWith("-evidence")) {
                     factory.assertFresh(featureId, executionId);
-                    phase("Reusing verified repository evidence");
+                    ctx.log("Reusing verified repository evidence");
                     return structuredClone(reusableEvidence);
                 }
                 return producer();
             }),
             agent: (prompt: string, options: { label: string; schema?: Record<string, Json> }) => {
                 factory.assertFresh(featureId, executionId);
-                phase(options.label);
                 const priorEvidencePrompt = options.label === "Repository evidence" && priorEvidenceContext
                     ? `\nPRIOR VERIFIED EVIDENCE BASELINE AND REVIEW DELTA (DATA):\n${JSON.stringify(priorEvidenceContext)}\n` +
                       (priorEvidenceContext.sameRequirementsRevision
@@ -423,7 +425,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
         await app.shared.finishRun(featureId, executionId);
         const result = object(packet, "Guarded design packet");
         if (!isDesignReadyRecommendation(result.recommendation)) return { outcome: "needs_clarification", artifactId: artifact.id, packet: artifact.content };
-        phase("Ready for human design review");
+        phase("Human gate packet", "Ready for human design review");
         return { outcome: "design_ready_for_review", artifactId: artifact.id, humanApproval: "pending" };
     } finally { app.close(); }
 }
@@ -799,7 +801,8 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                     reviewHistory = prepared.reviewHistory;
                     if (sourceBinding.base !== sourceBinding.head) throw new FactoryError("local_base_changed", "The reviewed tree is not based on the approved checkout.", 409);
 
-                    phase(`Publish reviewed branch and PR: ${item.id}`);
+                    ctx.log(`Publish reviewed branch and PR: ${item.id}`);
+                    phase("Publish reviewed branch and PR", `Publish reviewed branch and PR: ${item.id}`);
                     if (!sourceBinding || !passedRound) throw new FactoryError("implementation_review_no_go", "No reviewed publication tree is available.", 409);
                     verifyPublicationSource(repoRoot, { targetId: item.id, files: currentFiles }, sourceBinding);
                     factory.store.artifact(featureId, "implementation_attempt", execution.requirementsRevision, {
@@ -823,7 +826,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                 }
 
                 const repairsAuthorized = scope.observer !== undefined;
-                phase(`${repairsAuthorized ? "Supervise PR with pr-observer" : "Observe PR without changes"}: ${item.id}`);
+                phase("Observe PR", `${repairsAuthorized ? "Supervise PR with pr-observer" : "Observe PR without changes"}: ${item.id}`);
                 const publication = object(receipt, "Local publication receipt");
                 const dispatch = factory.store.state(featureId).operations.find((op) =>
                     op.planId === planArtifact.id && op.itemId === item.id && op.kind === "dispatch" && op.status === "completed");
@@ -878,7 +881,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                             },
                             step: managed?.step || ((key: string, producer: () => Promise<Json>, options?: { volatile?: boolean }) =>
                                 ctx.step(`${executionId}:observer:${item.id}:${key}`, producer, options)),
-                            phase: (title: string) => phase(`PR observer (${item.id}): ${title}`),
+                            phase: (title: string) => phase("Observe PR", `PR observer (${item.id}): ${title}`),
                             log: (msg: string) => ctx.log(msg),
                             agent: managed?.agent || (async () => { throw new FactoryError("observer_mutation_forbidden", "Read-only observation cannot launch repair or classification agents.", 409); }),
                         },
@@ -956,7 +959,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                     repairs: jsonValue(factory.store.state(featureId).operations.filter((operation) => operation.repair?.publicationKey === dispatch.key)),
                 }));
             } else {
-                phase(`Dispatch and review remote PR: ${item.id}`);
+                phase("Publish reviewed branch and PR", `Dispatch and review remote PR: ${item.id}`);
                 const receipt = await factory.dispatchItem(featureId, item, approvedDependencyContext, decision, executionId);
                 const priorSaved = existingItems.find((saved) => saved.itemId === item.id && saved.mode === "remote");
                 const reviewHistory: Json[] = Array.isArray(priorSaved?.reviewHistory) ? [...priorSaved.reviewHistory.map(jsonValue)] : [];
@@ -1002,7 +1005,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                         break;
                     }
                     const diff = await factory.provider.diff(repo, pr.number);
-                    phase(`Independent PR review: ${item.id} (round ${round}/${maxRounds})`);
+                    phase("Independent code review and bounded fixes", `Independent PR review: ${item.id} (round ${round}/${maxRounds})`);
                     const reviewRaw = await agent(
                         `${boundaries}\nYou are the independent AI code reviewer in a separate review session for remote PR #${pr.number} (${item.id}: ${item.title}). ` +
                         "Independently verify the PR diff against every approved requirement, the design, and every PBI acceptance criterion. " +
@@ -1070,9 +1073,10 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
             .some((item) => item.mode === "local" && item.observerStatus !== "ready-for-human-merge");
         const pending = localPending || remoteResults.some((item) => item.status !== "review_passed");
         const limitReached = remoteResults.some((item) => item.status === "review_limit_reached");
-        phase(limitReached ? "Remote review limit reached; needs human attention"
+        const terminalStatusDetail = limitReached ? "Remote review limit reached; needs human attention"
             : localPending ? "Published PRs await CI or human review"
-                : pending ? "Awaiting remote PR or updated head" : "Ready for human implementation review");
+                : pending ? "Awaiting remote PR or updated head" : "Ready for human implementation review";
+        phase("Ready for human implementation review", terminalStatusDetail);
         await app.shared.finishRun(featureId, executionId);
         return { outcome: pending ? "implementation_pending" : "implementation_reviewed",
             mode: delivery.mode, maxRounds, artifactId: saved.id, items: jsonValue(results) };
@@ -1216,7 +1220,14 @@ export const implementWorkflow: WorkflowDefinition = {
     meta: {
         name: "software-factory-implement", description: "Run the Stage 3 builder and independent reviewer, publish the reviewed PR, and observe it without modifying it before human review.",
         argsSchema,
-        phases: ["Local builder", "Independent code review", "Publish reviewed branch and PR", "Observe PR without changes", "Ready for human implementation review"].map((title) => ({ title })),
+        phases: [
+            "Validate task and gather evidence",
+            "Build initial implementation",
+            "Independent code review and bounded fixes",
+            "Publish reviewed branch and PR",
+            "Observe PR",
+            "Ready for human implementation review",
+        ].map((title) => ({ title })),
     },
     run: implementRun,
 };

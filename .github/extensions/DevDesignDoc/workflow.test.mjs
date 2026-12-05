@@ -168,8 +168,12 @@ const priorReview = (d = design(), priorReviewContext = null) => ({
 function context(results, requirements = stage0()) {
     const calls = [];
     const keys = [];
+    const phases = [];
     return {
-        args: { stage0: requirements, sourceManifest: sourceManifest() }, calls, keys,
+        args: { stage0: requirements, sourceManifest: sourceManifest() }, calls, keys, phases,
+        phase: (title) => {
+            phases.push(title);
+        },
         agent: async (prompt, options) => {
             calls.push({ prompt, options });
             assert.ok(results.length, "Unexpected agent call");
@@ -3520,4 +3524,41 @@ test("bounded 1-turn Stage-1 Evidence schema repair recovers structural schema d
         assert.match(tamperPacket.reasons.join(" "), new RegExp(`preserved verified field.*${field}`));
         assert.deepEqual(tamperPacket.evidence[field], driftedEvidence[field], `${field} on packet.evidence must remain unaltered`);
     }
+});
+
+test("runDesignFeature emits only declared meta.phases titles in order", async () => {
+    const declared = workflowDefinition.meta.phases.map((entry) => entry.title);
+    const assertOrderedSubset = (emitted) => {
+        assert.ok(emitted.length > 0, "expected at least one emitted phase");
+        let lastIndex = -1;
+        for (const title of emitted) {
+            const index = declared.indexOf(title);
+            assert.notEqual(index, -1, `undeclared phase emitted: ${title}`);
+            assert.ok(index > lastIndex, `phase '${title}' emitted out of order or duplicated in ${JSON.stringify(emitted)}`);
+            lastIndex = index;
+        }
+    };
+
+    // Normal full run emits all 5 declared phase titles in exact order.
+    const fullCtx = context([evidence(), design(), review()]);
+    const fullPacket = await runDesignFeature(fullCtx);
+    assert.equal(fullPacket.recommendation, readyRecommendation);
+    assert.deepEqual(fullCtx.phases, declared);
+
+    // Stage 0 failure emits an ordered subset without spawning agents.
+    const invalidStage0Ctx = context([], { ...stage0(), approval: undefined });
+    const invalidStage0Packet = await runDesignFeature(invalidStage0Ctx);
+    assert.equal(invalidStage0Packet.recommendation, "needs clarification");
+    assertOrderedSubset(invalidStage0Ctx.phases);
+    assert.deepEqual(invalidStage0Ctx.phases, ["Validate Stage 0", "Human gate packet"]);
+
+    // Round 0 validation failure -> bounded fix -> review -> ready emits all 5 declared phases without duplicating phase 4.
+    const badDesign = design();
+    badDesign.sections.requirements = "";
+    const fixedDesign = design();
+    const fixCtx = context([evidence(), badDesign, fixedDesign, review(fixedDesign)]);
+    const fixPacket = await runDesignFeature(fixCtx);
+    assert.equal(fixPacket.recommendation, readyRecommendation);
+    assert.equal(fixPacket.fixIterations, 1);
+    assert.deepEqual(fixCtx.phases, declared);
 });

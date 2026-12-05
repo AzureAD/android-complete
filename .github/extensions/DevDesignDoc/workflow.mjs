@@ -2019,6 +2019,13 @@ function evidenceRepairViolations(original, repaired) {
 export const readyRecommendation = "Ready for human review";
 
 export async function runDesignFeature(ctx) {
+    let activePhase = null;
+    const phase = (title) => {
+        if (activePhase === title) return;
+        activePhase = title;
+        ctx.phase?.(title);
+    };
+    phase("Validate Stage 0");
     const stage0Errors = validateStage0(ctx.args);
     const history = [];
     const referenceDiscoveries = [];
@@ -2053,6 +2060,7 @@ export async function runDesignFeature(ctx) {
         ? normalizeHumanDecisions(ctx.args?.humanDecisions)
         : null;
     const packet = (recommendation, reasons) => {
+        phase("Human gate packet");
         const currentEvidence = availableEvidence();
         const parts = [currentEvidence, design].filter((part) => part !== null && part !== undefined);
         const entries = !(evidenceAttempted && !record(currentEvidence)) && !(designAttempted && !record(design)) &&
@@ -2104,6 +2112,7 @@ export async function runDesignFeature(ctx) {
         `${boundaries}\n${task}\nDATA:\n${JSON.stringify(data)}`,
         schema ? { label, schema } : { label },
     );
+    phase("Gather evidence");
     if (input.continuation?.evidence) {
         evidence = JSON.parse(JSON.stringify(input.continuation.evidence));
     } else {
@@ -2575,6 +2584,7 @@ Schema requirements:
 - \`sectionIds\` across \`traceability\`, \`changes\`, \`decisionRegister\`, and \`humanReviewBrief\` MUST use ONLY exact camelCase keys from: ${sections.join(", ")}.`;
     const designStep = (key, producer) => step(`${digest(availableEvidence())}-${key}`, producer);
     let lastReviewedDesign = null;
+    phase("Author and validate design");
     designAttempted = true;
     if (input.continuation?.design) {
         design = await designStep("continuation-revision", async () => parseDesignOutput(
@@ -2624,6 +2634,7 @@ Rebind stage0Revision to stage0.revision and evidenceDigest to the supplied evid
                 stage0, sourceManifest, humanDecisions, evidence: currentEvidence, design,
                 renderedPair, priorHumanReview, priorReviews: history, reviewDelta, context: input.context,
             });
+            phase("Independent review and bounded fixes");
             const review = await designStep(`independent-review-${round}-${digest(design)}-${digest(history)}`, async () => normalizeReviewOutput(
                 await ask("Independent design reviewer",
                     `Independently inspect the repository evidence and design, not just the author's claims.
@@ -2814,6 +2825,7 @@ Do not waive criteria or silently downgrade findings. Open requirements/source u
         }
         if (round === 2) return packet("NO-GO", ["Unresolved validation or review findings after two fix iterations."]);
         fixes++;
+        phase("Independent review and bounded fixes");
         const nextEvidence = availableEvidence();
         design = await designStep(`fix-${fixes}-${digest(history)}`, async () => parseDesignOutput(
             await ask("Design revision",

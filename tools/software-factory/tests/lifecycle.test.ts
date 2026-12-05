@@ -167,12 +167,13 @@ function harness(app: Application, execution: Execution) {
     const journal = new Map<string, Json>();
     const labels: string[] = [];
     const checkpoints: string[] = [];
+    const phases: string[] = [];
     const stage0 = app.lifecycle.stage0(app.registry.list()[0]!.id);
     const revision = Object.values(execution.sourcePins)[0]?.split(":")[0] || "";
     const context: FactoryContext = {
         args: { featureId: app.registry.list()[0]!.id, executionId: execution.id }, runId: randomUUID(),
         session: { sessionId: execution.sessionId },
-        phase: () => undefined, log: () => undefined,
+        phase: (title) => { phases.push(title); }, log: () => undefined,
         pause: async (key) => { checkpoints.push(key); throw new Checkpoint(key); },
         step: async (key, producer, options) => {
             if (options?.volatile) return producer();
@@ -347,7 +348,7 @@ function harness(app: Application, execution: Execution) {
             throw new Error(`Unexpected model task: ${label}`);
         },
     };
-    return { context, labels, checkpoints };
+    return { context, labels, checkpoints, phases };
 }
 
 async function finished(app: Application, featureId: string, execution: Execution, action: () => Promise<Json>) {
@@ -1207,6 +1208,12 @@ test("Stage 3 defaults to local coding mode and runs the multi-round builder <->
         const resultItems = result.items as Record<string, unknown>[];
         assert.equal(resultItems[0]?.observerStatus, "ready-for-human-merge", "implementRun must automatically continue into runPrObserver until ready-for-human-merge");
         assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), "// baseline\n");
+        const declaredImplementPhases = implementWorkflow.meta.phases.map((entry) => entry.title);
+        assert.ok(h.phases.length > 0);
+        for (const emitted of h.phases) {
+            assert.ok(declaredImplementPhases.includes(emitted), `undeclared implement phase emitted: ${emitted}`);
+        }
+        assert.deepEqual(h.phases, declaredImplementPhases);
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
@@ -1856,6 +1863,11 @@ test("Stage 3 remote PR mode runs the independent reviewer loop and posts feedba
         assert.equal(items[0]?.status, "review_passed");
         assert.equal(items[0]?.roundsCompleted, 2);
         assert.equal(nextStep(app.lifecycle.store.view(feature.id), gates()).action?.command?.workflow, "monitor");
+        const declaredImplementPhases = implementWorkflow.meta.phases.map((entry) => entry.title);
+        assert.ok(h.phases.length > 0);
+        for (const emitted of h.phases) {
+            assert.ok(declaredImplementPhases.includes(emitted), `undeclared remote implement phase emitted: ${emitted}`);
+        }
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
@@ -1896,7 +1908,11 @@ test("remote review remains pending while awaiting a PR or updated head and pres
                 return review;
             };
             const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, { provider })), "Remote review result");
-            return { execution, result, item: (result.items as Record<string, unknown>[])[0]!, labels };
+            const declaredImplementPhases = implementWorkflow.meta.phases.map((entry) => entry.title);
+            for (const emitted of h.phases) {
+                assert.ok(declaredImplementPhases.includes(emitted), `undeclared remote review phase emitted: ${emitted}`);
+            }
+            return { execution, result, item: (result.items as Record<string, unknown>[])[0]!, labels, phases: h.phases };
         };
         const waitingForPr = await runReview();
         assert.equal(waitingForPr.result.outcome, "implementation_pending");
@@ -2501,6 +2517,46 @@ test("ensureWorkspaceRepositories, sourcePins, sourceReceipt, and buildDesignSou
             app.close();
         }
     } finally {
+        f.cleanup();
+    }
+});
+
+test("designRun emits only declared designWorkflow.meta.phases titles while preserving store execution phase", async () => {
+    const f = fixture();
+    const app = new Application({ ...f.options, provider: new FakeProvider() });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "design-phases", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const pins = await sourcePins(app.lifecycle);
+        const declared = designWorkflow.meta.phases.map((entry) => entry.title);
+
+        // Fresh designRun emits all 5 declared phase titles in exact order and preserves rich store phase label.
+        const firstExec = app.lifecycle.begin(feature.id, "design", actor, pins);
+        const first = harness(app, firstExec);
+        const firstResult = object(await finished(app, feature.id, firstExec, () => designRun(first.context)), "Fresh design result");
+        assert.equal(firstResult.outcome, "design_ready_for_review");
+        assert.deepEqual(first.phases, declared);
+        assert.equal(app.lifecycle.store.execution(feature.id, firstExec.id).phase, "Ready for human design review");
+
+        // Continuation designRun (reusing prior evidence + design) also emits only declared phase titles with zero phantom phases.
+        app.lifecycle.feedback(feature.id, "design", String(firstResult.artifactId), "Clarify rollout details.");
+        const secondExec = app.lifecycle.begin(feature.id, "design", actor, pins);
+        const second = harness(app, secondExec);
+        const secondResult = object(await finished(app, feature.id, secondExec, () => designRun(second.context)), "Continuation design result");
+        assert.equal(secondResult.outcome, "design_ready_for_review");
+        assert.deepEqual(second.phases, declared);
+        assert.equal(app.lifecycle.store.execution(feature.id, secondExec.id).phase, "Ready for human design review");
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close();
         f.cleanup();
     }
 });
