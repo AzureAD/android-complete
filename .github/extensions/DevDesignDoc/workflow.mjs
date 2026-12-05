@@ -111,7 +111,11 @@ const featureFlagSchema = object({
     configurationPolicy: text, productionEnablement: text, testCohort: text, rollback: text, verification: text,
 });
 export const briefWordBudget = 1800;
+export const briefWordTolerance = 400;
+export const briefWordLimit = briefWordBudget + briefWordTolerance;
 export const briefCharacterBudget = 16000;
+export const briefCharacterTolerance = 4000;
+export const briefCharacterLimit = briefCharacterBudget + briefCharacterTolerance;
 const documentFormatVersion = 4;
 export const riskCategories = Object.freeze([
     "securityAuthentication", "accessibility", "compatibilityCrossRepo", "defaultOff", "rollback",
@@ -1433,9 +1437,9 @@ export function validateHumanReviewBrief(design, evidence, priorHumanReview) {
     }
     const rendered = renderHumanReviewBrief(design, evidence, priorHumanReview);
     const words = wordCount(rendered);
-    if (words > briefWordBudget || rendered.length > briefCharacterBudget) {
+    if (words > briefWordLimit || rendered.length > briefCharacterLimit) {
         const breakdown = briefSectionBreakdown(rendered);
-        return [`Human review brief is ${words} words / ${rendered.length} characters; budget is ${briefWordBudget} words / ${briefCharacterBudget} characters. Rewrite without omitting approval-critical decisions, evidence, uncertainties or risks; never truncate. Section breakdown: ${breakdown}.`];
+        return [`Human review brief is ${words} words / ${rendered.length} characters; target is ${briefWordBudget} words / ${briefCharacterBudget} characters (hard limit ${briefWordLimit} words / ${briefCharacterLimit} characters). Rewrite without omitting approval-critical decisions, evidence, uncertainties or risks; never truncate. Section breakdown: ${breakdown}.`];
     }
     return [];
 }

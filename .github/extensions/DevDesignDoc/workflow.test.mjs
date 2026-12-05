@@ -12,7 +12,9 @@ import {
     validateHumanDecisions, normalizeHumanDecisions, buildReviewerPayload,
     readyRecommendation, runDesignFeature, validateStage0, validateDesign,
     validateEvidence, validateReview, workflowDefinition, digest,
-    pairRevision, renderHumanReviewBrief, renderPairedDocuments, briefWordBudget, briefCharacterBudget, riskCategories,
+    pairRevision, renderHumanReviewBrief, renderPairedDocuments,
+    briefWordBudget, briefWordTolerance, briefWordLimit,
+    briefCharacterBudget, briefCharacterTolerance, briefCharacterLimit, riskCategories,
     validatePairedDocuments, formatDesignMarkdown, buildDesignReviewDelta,
     extractTrailingJsonBlock, parseDesignSections, parseDesignOutput, parseEvidenceOutput,
 } from "./workflow.mjs";
@@ -297,22 +299,75 @@ test("missing, unsupported and incomplete brief content is repaired before indep
 });
 
 test("rendered word/character budgets include all copied approval-critical content and never truncate", async () => {
+    assert.equal(briefWordBudget, 1800);
+    assert.equal(briefWordTolerance, 400);
+    assert.equal(briefWordLimit, 2200);
+    assert.equal(briefCharacterBudget, 16000);
+    assert.equal(briefCharacterTolerance, 4000);
+    assert.equal(briefCharacterLimit, 20000);
+
+    // Concise brief well below target passes (no minimum floor).
+    const concise = design();
+    const initialRendered = renderHumanReviewBrief(concise, evidence());
+    const initialWords = initialRendered.trim().split(/\s+/u).length;
+    assert.ok(initialWords < briefWordBudget);
+    assert.deepEqual(validateDesign(concise, stage0(), evidence()), []);
+
+    // Brief in the tolerance band (above target, at/below hard limit) passes both word and character checks.
+    const inToleranceWords = design();
+    inToleranceWords.humanReviewBrief.outcomeAndScope.text += " word".repeat(2050 - initialWords);
+    const tolWordsRendered = renderHumanReviewBrief(inToleranceWords, evidence());
+    const tolWordsCount = tolWordsRendered.trim().split(/\s+/u).length;
+    assert.ok(tolWordsCount > briefWordBudget && tolWordsCount <= briefWordLimit);
+    assert.ok(tolWordsRendered.length <= briefCharacterLimit);
+    assert.deepEqual(validateDesign(inToleranceWords, stage0(), evidence()), []);
+
+    const inToleranceChars = design();
+    const charFillerTarget = 18000 - initialRendered.length;
+    inToleranceChars.assumptions = ["a".repeat(charFillerTarget)];
+    const tolCharsRendered = renderHumanReviewBrief(inToleranceChars, evidence());
+    assert.ok(tolCharsRendered.length > briefCharacterBudget && tolCharsRendered.length <= briefCharacterLimit);
+    assert.ok(tolCharsRendered.trim().split(/\s+/u).length <= briefWordLimit);
+    assert.deepEqual(validateDesign(inToleranceChars, stage0(), evidence()), []);
+
+    // Exact hard word limit passes; hard word limit + 1 fails with both target and hard limit plus section breakdown.
     const d = design();
-    const initialWords = renderHumanReviewBrief(d, evidence()).trim().split(/\s+/u).length;
-    d.humanReviewBrief.outcomeAndScope.text += " word".repeat(briefWordBudget - initialWords);
-    assert.equal(renderHumanReviewBrief(d, evidence()).trim().split(/\s+/u).length, briefWordBudget);
+    d.humanReviewBrief.outcomeAndScope.text += " word".repeat(briefWordLimit - initialWords);
+    assert.equal(renderHumanReviewBrief(d, evidence()).trim().split(/\s+/u).length, briefWordLimit);
     assert.deepEqual(validateDesign(d, stage0(), evidence()), []);
     d.humanReviewBrief.outcomeAndScope.text += " excess";
-    assert.match(validateDesign(d, stage0(), evidence()).join(" "), /1801 words/);
-    const packet = await runDesignFeature(context([evidence(), d, d, d]));
+    const overWordErrors = validateDesign(d, stage0(), evidence()).join(" ");
+    assert.match(overWordErrors, /2201 words/);
+    assert.match(overWordErrors, /target is 1800 words \/ 16000 characters \(hard limit 2200 words \/ 20000 characters\)\./);
+    assert.match(overWordErrors, /Section breakdown:/);
+    const ctx = context([evidence(), d, d, d]);
+    const packet = await runDesignFeature(ctx);
     assert.equal(packet.recommendation, "NO-GO");
     assert.equal(packet.pairedDocuments, null);
     assert.ok(packet.design.humanReviewBrief.outcomeAndScope.text.endsWith(" excess"));
-    const unbroken = design();
-    unbroken.assumptions = ["x".repeat(briefCharacterBudget)];
-    assert.match(validateDesign(unbroken, stage0(), evidence()).join(" "), /characters/);
+    const authorPrompt = ctx.calls.find((call) => call.options.label === "Design author")?.prompt ?? "";
+    assert.match(authorPrompt, /1800/);
+    assert.match(authorPrompt, /16000/);
+    assert.doesNotMatch(authorPrompt, /\b2,?200\b|\b20,?000\b/);
+
+    // Exact hard character limit passes; hard character limit + 1 fails with both target and hard limit plus section breakdown.
+    const atCharLimit = design();
+    const baseWithoutAssumption = renderHumanReviewBrief({ ...atCharLimit, assumptions: ["x"] }, evidence()).length;
+    const exactFillerLen = briefCharacterLimit - baseWithoutAssumption + 1;
+    atCharLimit.assumptions = ["x".repeat(exactFillerLen)];
+    assert.equal(renderHumanReviewBrief(atCharLimit, evidence()).length, briefCharacterLimit);
+    assert.deepEqual(validateDesign(atCharLimit, stage0(), evidence()), []);
+
+    const overCharLimit = design();
+    overCharLimit.assumptions = ["x".repeat(exactFillerLen + 1)];
+    assert.equal(renderHumanReviewBrief(overCharLimit, evidence()).length, briefCharacterLimit + 1);
+    const overCharErrors = validateDesign(overCharLimit, stage0(), evidence()).join(" ");
+    assert.match(overCharErrors, /20001 characters/);
+    assert.match(overCharErrors, /target is 1800 words \/ 16000 characters \(hard limit 2200 words \/ 20000 characters\)\./);
+    assert.match(overCharErrors, /Section breakdown:/);
+
     const copied = design();
-    copied.decisionRegister[0].question = "question ".repeat(briefWordBudget).trim();
+    copied.decisionRegister[0].question = "question ".repeat(briefWordLimit).trim();
     assert.match(validateDesign(copied, stage0(), evidence()).join(" "), /never truncate/);
 });
 
@@ -1453,7 +1508,7 @@ test("validateDesign surfaces brief-budget breakdown alongside changes errors in
     combined.changes[0].implementation = "required";
     combined.changes[0].counterevidence.result = "confirmed-gap";
     const initialWords = renderHumanReviewBrief(combined, evidence()).trim().split(/\s+/u).length;
-    combined.humanReviewBrief.outcomeAndScope.text += " word".repeat(briefWordBudget - initialWords + 25);
+    combined.humanReviewBrief.outcomeAndScope.text += " word".repeat(briefWordLimit - initialWords + 25);
     const combinedErrors = validateDesign(combined, stage0(), evidence()).join("\n");
     assert.match(
         combinedErrors,
@@ -1465,7 +1520,7 @@ test("validateDesign surfaces brief-budget breakdown alongside changes errors in
     );
     assert.match(
         combinedErrors,
-        /Human review brief is \d+ words \/ \d+ characters; budget is 1800 words \/ 16000 characters\./,
+        /Human review brief is \d+ words \/ \d+ characters; target is 1800 words \/ 16000 characters \(hard limit 2200 words \/ 20000 characters\)\./,
     );
     // Per-section breakdown and source JSON field hints are present
     assert.match(combinedErrors, /Section breakdown:/);
