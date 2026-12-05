@@ -1316,7 +1316,7 @@ const renderDecisionSummary = (entries) => markdownTable(["Category / state", "B
 function revisionChanges(design, priorHumanReview) {
     if (!priorHumanReview) return "Initial human review; no earlier paired approval is reused.";
     const previous = priorHumanReview.design;
-    const changed = sections.filter((key) => previous.sections?.[key] !== design.sections[key]);
+    const changed = sections.filter((key) => previous.sections?.[key] !== design.sections?.[key]);
     const registers = ["changes", "featureFlags", "traceability", "assumptions", "decisionRegister"];
     const changedRegisters = registers.filter((key) => digest(previous[key] ?? null) !== digest(design[key]));
     return `Prior reviewed pair: ${priorHumanReview.revision} (${priorHumanReview.reference}).\n` +
@@ -1326,6 +1326,30 @@ function revisionChanges(design, priorHumanReview) {
         `Requirements revision changed: ${previous.stage0Revision !== design.stage0Revision}. ` +
         `Brief changed: ${digest(previous.humanReviewBrief) !== digest(design.humanReviewBrief)}.\n` +
         "This pair requires fresh human review; prior approval is not carried forward.";
+}
+
+const briefSectionSources = Object.freeze({
+    "Decisions needed from the human": "decisionRegister",
+    "Customer outcome, behavior and scope": "humanReviewBrief.outcomeAndScope + behaviorSummary + changes",
+    "Proposed architecture": "humanReviewBrief.architecture + flowDiagram",
+    "Evidence versus assumptions and unresolved questions": "humanReviewBrief.evidenceAndUncertainty + assumptions",
+    "Decision/status summary": "decisionRegister",
+    "Consequential risks and safeguards": "humanReviewBrief.risks",
+    "What changed since prior human review": "humanReviewBrief.changesSincePriorReview",
+});
+
+function briefSectionBreakdown(rendered) {
+    const parts = rendered.split(/(?=^## )/m);
+    const items = [];
+    for (const part of parts) {
+        const trimmed = part.trim();
+        if (!trimmed || !trimmed.startsWith("## ")) continue;
+        const newline = trimmed.indexOf("\n");
+        const heading = trimmed.slice(3, newline === -1 ? trimmed.length : newline).trim();
+        const source = briefSectionSources[heading];
+        items.push(`${heading}: ${wordCount(trimmed)}w/${trimmed.length}c${source ? ` (${source})` : ""}`);
+    }
+    return items.join("; ");
 }
 
 export function renderHumanReviewBrief(design, evidence, priorHumanReview) {
@@ -1339,13 +1363,13 @@ export function renderHumanReviewBrief(design, evidence, priorHumanReview) {
         "# Human Design Review Brief",
         `Paired revision: ${pairRevision(design, priorHumanReview)}. Human approval: pending. Design approval is not rollout approval.`,
         "## Decisions needed from the human",
-        ...entries.filter((entry) => entry.category === "design-acceptance").map((decision) =>
+        ...entries.filter((entry) => record(entry) && entry.category === "design-acceptance").map((decision) =>
             `### ${decision.id}: ${decision.question}\n` +
             `**Proposal:** ${decision.recommendation}\n` +
             `**Tradeoff:** ${decision.tradeoffs}\n` +
-            `**Rejected alternatives:** ${decision.rejectedAlternatives.join("; ")}\n` +
+            `**Rejected alternatives:** ${(Array.isArray(decision.rejectedAlternatives) ? decision.rejectedAlternatives : []).join("; ")}\n` +
             `**Owner:** ${decision.owner} · **Status:** ${decision.status} (gate: planning; human approval pending) · ` +
-            `**Changes:** ${decision.changeIds.join(", ")} · **Detail:** ${support(decision)}`),
+            `**Changes:** ${(Array.isArray(decision.changeIds) ? decision.changeIds : []).join(", ")} · **Detail:** ${support(decision)}`),
         "## Customer outcome, behavior and scope",
         content(brief.outcomeAndScope),
         markdownTable(["Situation", "Behavior"],
@@ -1358,7 +1382,7 @@ export function renderHumanReviewBrief(design, evidence, priorHumanReview) {
                 `${change.id} (${change.classification}; ${change.implementation})`,
                 `Baseline: ${change.baselineBehavior}\nProposed: ${change.requestedDelta}`,
                 change.runtimeBehaviorChange
-                    ? `Default-off: ${change.flagIds.join(", ")}`
+                    ? `Default-off: ${(Array.isArray(change.flagIds) ? change.flagIds : []).join(", ")}`
                     : `No runtime change: ${change.noFlagReason}`,
                 supportLink(`${change.id} detail`, `detailed-design.md#${anchor("change", change.id)}`, references),
             ])),
@@ -1385,32 +1409,35 @@ export function renderHumanReviewBrief(design, evidence, priorHumanReview) {
 
 export function validateHumanReviewBrief(design, evidence, priorHumanReview) {
     const brief = design.humanReviewBrief;
+    const invalidBriefError = "Human review brief requires supported outcome/scope, plain-language behaviorSummary rows, architecture/flow, owned design-acceptance decisions covering every change with alternatives/tradeoffs, evidence/uncertainties, all risk categories with justified N/A, and revision changes.";
+    if (!record(brief)) return [invalidBriefError];
     const decisions = collectDecisionRegister(design, evidence)
-        .filter((entry) => entry.category === "design-acceptance");
+        .filter((entry) => record(entry) && entry.category === "design-acceptance");
     const ids = new Set(evidence.references.map((ref) => ref.id));
     const supported = (item) => record(item) && linked(item.sectionIds, new Set(sections)) &&
         strings(item.evidenceIds) && unique(item.evidenceIds) && item.evidenceIds.every((id) => ids.has(id));
-    if (!record(brief) ||
-        !["outcomeAndScope", "architecture", "evidenceAndUncertainty"].every((key) =>
+    if (!["outcomeAndScope", "architecture", "evidenceAndUncertainty"].every((key) =>
             supported(brief[key]) && nonempty(brief[key].text)) ||
         !Array.isArray(brief.behaviorSummary) || !brief.behaviorSummary.length ||
         brief.behaviorSummary.some((row) => !record(row) || !nonempty(row.situation) || !nonempty(row.behavior)) ||
         !nonempty(brief.flowDiagram) || !nonempty(brief.changesSincePriorReview) ||
         Object.hasOwn(brief, "decisions") || !decisions.length ||
         decisions.some((decision) => !supported(decision)) ||
-        design.changes.some((change) => !decisions.some((decision) => decision.changeIds.includes(change.id))) ||
+        design.changes.some((change) => !decisions.some((decision) => Array.isArray(decision.changeIds) && decision.changeIds.includes(change.id))) ||
         !Array.isArray(brief.risks) || brief.risks.length !== riskCategories.length ||
         !unique(brief.risks.map((risk) => risk?.category)) ||
         brief.risks.some((risk) => !supported(risk) || !riskCategories.includes(risk.category) ||
             !["applicable", "not-applicable"].includes(risk.applicability) ||
             !["impact", "safeguards", "owner"].every((key) => nonempty(risk[key])))) {
-        return ["Human review brief requires supported outcome/scope, plain-language behaviorSummary rows, architecture/flow, owned design-acceptance decisions covering every change with alternatives/tradeoffs, evidence/uncertainties, all risk categories with justified N/A, and revision changes."];
+        return [invalidBriefError];
     }
     const rendered = renderHumanReviewBrief(design, evidence, priorHumanReview);
     const words = wordCount(rendered);
-    return words > briefWordBudget || rendered.length > briefCharacterBudget
-        ? [`Human review brief is ${words} words / ${rendered.length} characters; budget is ${briefWordBudget} words / ${briefCharacterBudget} characters. Rewrite without omitting approval-critical decisions, evidence, uncertainties or risks; never truncate.`]
-        : [];
+    if (words > briefWordBudget || rendered.length > briefCharacterBudget) {
+        const breakdown = briefSectionBreakdown(rendered);
+        return [`Human review brief is ${words} words / ${rendered.length} characters; budget is ${briefWordBudget} words / ${briefCharacterBudget} characters. Rewrite without omitting approval-critical decisions, evidence, uncertainties or risks; never truncate. Section breakdown: ${breakdown}.`];
+    }
+    return [];
 }
 
 function renderDetailedDesign(design, evidence, revision, appendices) {
@@ -1705,6 +1732,116 @@ export function buildReviewerPayload({
     };
 }
 
+function validateChanges(design, stage0, evidence) {
+    const changes = design.changes;
+    if (!Array.isArray(changes) || !changes.length) {
+        return ["Design changes register changes must be a non-empty array."];
+    }
+    const requirements = new Set(stage0.requirements.map((r) => r.id));
+    const sectionSet = new Set(sections);
+    const traces = new Map(evidence.scenarioTraces.map((t) => [t.id, t]));
+    const traceIdSet = new Set(traces.keys());
+    const ids = new Set(evidence.references.map((r) => r.id));
+    const allowedClassifications = classifications.filter((c) => c !== "unresolved");
+    const validImplementations = ["required", "regression-only", "deferred"];
+    const validCounterevidenceResults = ["confirmed-gap", "already-handled"];
+    const requiredTextFields = ["baselineBehavior", "requestedDelta", "necessity", "verification"];
+    const seenIds = new Set();
+    const errors = [];
+    for (let i = 0; i < changes.length; i += 1) {
+        const change = changes[i];
+        const prefix = `changes[${i}]`;
+        const label = record(change) && nonempty(change.id) ? `${prefix} (${change.id})` : prefix;
+        if (!record(change)) {
+            errors.push(`Change ${prefix} must be an object.`);
+            continue;
+        }
+        if (!nonempty(change.id)) {
+            errors.push(`Change ${prefix}.id must be a non-empty string.`);
+        } else if (seenIds.has(change.id)) {
+            errors.push(`Change ${label}.id "${change.id}" duplicates an earlier change ID.`);
+        } else {
+            seenIds.add(change.id);
+        }
+        const reqIdsValid = linked(change.requirementIds, requirements);
+        if (!reqIdsValid) {
+            errors.push(`Change ${label}.requirementIds must be a non-empty list of unique Stage 0 requirement IDs.`);
+        }
+        if (!linked(change.sectionIds, sectionSet)) {
+            errors.push(`Change ${label}.sectionIds must be a non-empty list of valid design section keys.`);
+        }
+        const traceIdsValid = linked(change.traceIds, traceIdSet);
+        if (!traceIdsValid) {
+            errors.push(`Change ${label}.traceIds must be a non-empty list of valid evidence.scenarioTraces IDs.`);
+        }
+        if (!linked(change.evidenceIds, ids)) {
+            errors.push(`Change ${label}.evidenceIds must be a non-empty list of valid evidence reference IDs.`);
+        }
+        if (!classifications.includes(change.classification)) {
+            errors.push(`Change ${label}.classification must be one of ${allowedClassifications.join(", ")} (got ${JSON.stringify(change.classification)}).`);
+        } else if (change.classification === "unresolved") {
+            errors.push(`Change ${label}.classification cannot be "unresolved"; unresolved necessity blocks design readiness.`);
+        }
+        if (!validImplementations.includes(change.implementation)) {
+            errors.push(`Change ${label}.implementation must be one of ${validImplementations.join(", ")} (got ${JSON.stringify(change.implementation)}).`);
+        }
+        for (const field of requiredTextFields) {
+            if (!nonempty(change[field])) {
+                errors.push(`Change ${label}.${field} must be a non-empty string.`);
+            }
+        }
+        if (change.classification === "preserve-existing" && change.implementation !== "regression-only") {
+            errors.push(`Change ${label} with classification "preserve-existing" requires implementation "regression-only" (got ${JSON.stringify(change.implementation)}).`);
+        }
+        if (["new-feature", "verified-defect"].includes(change.classification) && change.implementation !== "required") {
+            errors.push(`Change ${label} with classification "${change.classification}" requires implementation "required" (got ${JSON.stringify(change.implementation)}).`);
+        }
+        if (change.classification === "optional-improvement" && change.implementation !== "deferred") {
+            errors.push(`Change ${label} with classification "optional-improvement" requires implementation "deferred" (got ${JSON.stringify(change.implementation)}).`);
+        }
+        if (!record(change.counterevidence)) {
+            errors.push(`Change ${label}.counterevidence must be an object.`);
+        } else {
+            if (!linked(change.counterevidence.referenceIds, ids)) {
+                errors.push(`Change ${label}.counterevidence.referenceIds must be a non-empty list of valid evidence reference IDs.`);
+            }
+            if (!nonempty(change.counterevidence.searchSummary)) {
+                errors.push(`Change ${label}.counterevidence.searchSummary must be a non-empty string.`);
+            }
+            if (!nonempty(change.counterevidence.conclusion)) {
+                errors.push(`Change ${label}.counterevidence.conclusion must be a non-empty string.`);
+            }
+            if (!validCounterevidenceResults.includes(change.counterevidence.result)) {
+                errors.push(`Change ${label}.counterevidence.result must be one of ${validCounterevidenceResults.join(", ")} (got ${JSON.stringify(change.counterevidence.result)}).`);
+            } else {
+                if (change.classification === "preserve-existing" && change.counterevidence.result !== "already-handled") {
+                    errors.push(`Change ${label} with classification "preserve-existing" requires counterevidence.result "already-handled" (got ${JSON.stringify(change.counterevidence.result)}).`);
+                }
+                if (["new-feature", "verified-defect"].includes(change.classification) && change.counterevidence.result !== "confirmed-gap") {
+                    errors.push(`Change ${label} with classification "${change.classification}" requires counterevidence.result "confirmed-gap" (got ${JSON.stringify(change.counterevidence.result)}).`);
+                }
+                if (change.implementation === "required" && change.counterevidence.result === "already-handled") {
+                    errors.push(`Change ${label} with implementation "required" cannot have counterevidence.result "already-handled"; already-handled behavior must be preserve-existing/regression-only.`);
+                }
+            }
+        }
+        if (reqIdsValid && traceIdsValid) {
+            for (const reqId of change.requirementIds) {
+                if (!change.traceIds.some((traceId) => traces.get(traceId).requirementIds.includes(reqId))) {
+                    errors.push(`Change ${label}.traceIds (${change.traceIds.join(", ")}) must include at least one scenario trace covering requirement "${reqId}".`);
+                }
+            }
+        }
+    }
+    const uncovered = stage0.requirements
+        .filter((r) => !changes.some((c) => record(c) && Array.isArray(c.requirementIds) && c.requirementIds.includes(r.id)))
+        .map((r) => r.id);
+    if (uncovered.length) {
+        errors.push(`Stage 0 requirements are not covered by any entry in design.changes: ${uncovered.join(", ")}.`);
+    }
+    return errors;
+}
+
 export function validateDesign(design, stage0, evidence, priorHumanReview) {
     if (!record(design)) return ["Author returned no valid design."];
     const errors = [];
@@ -1733,33 +1870,15 @@ export function validateDesign(design, stage0, evidence, priorHumanReview) {
         errors.push(...validateDecisionRegister(collectDecisionRegister(design, evidence),
             { stage0, references: evidence.references, changes: design.changes }));
     }
-    const requirements = new Set(stage0.requirements.map((r) => r.id));
-    const traces = new Map(evidence.scenarioTraces.map((t) => [t.id, t]));
-    const changes = design.changes;
-    if (!Array.isArray(changes) || !changes.length || !unique(changes.map((c) => c?.id)) ||
-        changes.some((c) => !record(c) || !nonempty(c.id) ||
-            !linked(c.requirementIds, requirements) || !linked(c.sectionIds, new Set(sections)) ||
-            !linked(c.traceIds, new Set(traces.keys())) || !linked(c.evidenceIds, ids) ||
-            !classifications.includes(c.classification) || c.classification === "unresolved" ||
-            !["baselineBehavior", "requestedDelta", "necessity", "verification"].every((key) => nonempty(c[key])) ||
-            !record(c.counterevidence) || !linked(c.counterevidence.referenceIds, ids) ||
-            !nonempty(c.counterevidence.searchSummary) || !nonempty(c.counterevidence.conclusion) ||
-            !["confirmed-gap", "already-handled"].includes(c.counterevidence.result) ||
-            !["required", "regression-only", "deferred"].includes(c.implementation) ||
-            (c.classification === "preserve-existing" &&
-                (c.implementation !== "regression-only" || c.counterevidence.result !== "already-handled")) ||
-            (["new-feature", "verified-defect"].includes(c.classification) &&
-                (c.implementation !== "required" || c.counterevidence.result !== "confirmed-gap")) ||
-            (c.classification === "optional-improvement" && c.implementation !== "deferred") ||
-            (c.implementation === "required" && c.counterevidence.result === "already-handled") ||
-            c.requirementIds.some((id) => !c.traceIds.some((traceId) => traces.get(traceId).requirementIds.includes(id)))) ||
-        stage0.requirements.some((r) => !changes.some((c) => c.requirementIds.includes(r.id)))) {
-        errors.push("Every requirement/change needs a classified baseline/delta/necessity record, matching scenario traces and counterevidence; already-handled behavior is regression-only, optional work is deferred, and unresolved claims block readiness.");
-    } else {
+    errors.push(...validateChanges(design, stage0, evidence));
+    const changesSafe = Array.isArray(design.changes) && design.changes.every(record);
+    if (changesSafe) {
         errors.push(...validateFeatureFlags(design, evidence));
-        if (errors.length === 0) {
-            errors.push(...validateHumanReviewBrief(design, evidence, priorHumanReview));
-        }
+    }
+    const briefRenderSafe = Array.isArray(design.decisionRegister) && design.decisionRegister.every(record) &&
+        changesSafe && strings(design.assumptions);
+    if (!record(design.humanReviewBrief) || briefRenderSafe) {
+        errors.push(...validateHumanReviewBrief(design, evidence, priorHumanReview));
     }
     return errors;
 }
@@ -2160,6 +2279,10 @@ Also keep that rendered output within ${briefCharacterBudget} characters; long u
 a way to evade the word budget. Both budgets are gates, not truncation operations.
 Never silently omit approval-critical information to fit the budget. Rewrite concisely; if completeness
 cannot fit, report the limitation rather than concealing risks. No artificial physical-page enforcement.
+Remember that design.changes (baselineBehavior, requestedDelta, noFlagReason), decisionRegister
+(question, recommendation, tradeoffs, rejectedAlternatives), and assumptions are auto-rendered into
+the brief and count directly toward the ${briefWordBudget}-word / ${briefCharacterBudget}-character cap—keep
+those fields concise and put exhaustive details in the 13 detailed Markdown sections.
 Put owned decisions in decisionRegister, NOT in humanReviewBrief.decisions or legacy openDecisions/
 blockingUnknowns arrays. This is one register composed of immutable evidence entries and new author
 entries with globally unique IDs; never copy, shadow, delete or change an evidence entry.

@@ -1442,6 +1442,65 @@ test("necessity records reject omitted, unlinked, stale, unresolved and inconsis
     assert.deepEqual(validateDesign(optional, stage0(), evidence()), []);
 });
 
+test("validateDesign surfaces brief-budget breakdown alongside changes errors in Round 0 and reports field-level changes diagnostics", () => {
+    // 1. Both changes error and brief word-budget error surface together on the same call (no Round-0 short-circuit)
+    const combined = design();
+    combined.changes[0].classification = "preserve-existing";
+    combined.changes[0].implementation = "required";
+    combined.changes[0].counterevidence.result = "confirmed-gap";
+    const initialWords = renderHumanReviewBrief(combined, evidence()).trim().split(/\s+/u).length;
+    combined.humanReviewBrief.outcomeAndScope.text += " word".repeat(briefWordBudget - initialWords + 25);
+    const combinedErrors = validateDesign(combined, stage0(), evidence()).join("\n");
+    assert.match(
+        combinedErrors,
+        /changes\[0\] \(C1\) with classification "preserve-existing" requires implementation "regression-only"/,
+    );
+    assert.match(
+        combinedErrors,
+        /changes\[0\] \(C1\) with classification "preserve-existing" requires counterevidence\.result "already-handled"/,
+    );
+    assert.match(
+        combinedErrors,
+        /Human review brief is \d+ words \/ \d+ characters; budget is 1800 words \/ 16000 characters\./,
+    );
+    // Per-section breakdown and source JSON field hints are present
+    assert.match(combinedErrors, /Section breakdown:/);
+    assert.match(combinedErrors, /Decisions needed from the human: \d+w\/\d+c \(decisionRegister\)/);
+    assert.match(combinedErrors, /Customer outcome, behavior and scope: \d+w\/\d+c \(humanReviewBrief\.outcomeAndScope \+ behaviorSummary \+ changes\)/);
+    assert.match(combinedErrors, /Proposed architecture: \d+w\/\d+c \(humanReviewBrief\.architecture \+ flowDiagram\)/);
+    assert.match(combinedErrors, /Evidence versus assumptions and unresolved questions: \d+w\/\d+c \(humanReviewBrief\.evidenceAndUncertainty \+ assumptions\)/);
+    assert.match(combinedErrors, /Consequential risks and safeguards: \d+w\/\d+c \(humanReviewBrief\.risks\)/);
+    assert.match(combinedErrors, /What changed since prior human review: \d+w\/\d+c \(humanReviewBrief\.changesSincePriorReview\)/);
+
+    // 2. Uncovered Stage 0 requirement ID diagnostic
+    const s0 = stage0();
+    s0.requirements.push({ id: "R2", text: "Second requirement.", priority: "must" });
+    const uncovered = design();
+    uncovered.stage0Revision = s0.revision;
+    uncovered.traceability.push({ requirementId: "R2", sectionIds: ["requirements"], evidenceIds: ["E1"], verification: "Verified." });
+    assert.match(
+        validateDesign(uncovered, s0, evidence()).join("\n"),
+        /Stage 0 requirements are not covered by any entry in design\.changes: R2\./,
+    );
+
+    // 3. Missing trace for a requirement on changes[0]
+    const multiTraceEvidence = evidence();
+    multiTraceEvidence.scenarioTraces.push({
+        ...structuredClone(multiTraceEvidence.scenarioTraces[0]),
+        id: "T2",
+        requirementIds: ["R2"],
+    });
+    const missingTrace = design();
+    missingTrace.stage0Revision = s0.revision;
+    missingTrace.evidenceDigest = digest(multiTraceEvidence);
+    missingTrace.changes[0].requirementIds = ["R1", "R2"];
+    missingTrace.changes[0].traceIds = ["T1"];
+    assert.match(
+        validateDesign(missingTrace, s0, multiTraceEvidence).join("\n"),
+        /changes\[0\] \(C1\)\.traceIds \(T1\) must include at least one scenario trace covering requirement "R2"\./,
+    );
+});
+
 test("review checks must cover each change and bind the exact design and inspected sources", () => {
     for (const mutate of [
         (r) => { r.designDigest = "old"; },
