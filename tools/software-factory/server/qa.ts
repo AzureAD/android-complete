@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Application } from "../core/application.ts";
 import { FactoryError } from "../core/contracts.ts";
 import type { FactoryFeature } from "../core/lifecycle-contracts.ts";
+import { runImmediateTransaction, runWithSqliteRetry } from "../core/registry.ts";
 
 type ArtifactRecord = FactoryFeature["factory"]["artifacts"][number];
 import {
@@ -871,6 +872,7 @@ export class StudioQaService {
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 15000;
             PRAGMA journal_mode = WAL;
+            PRAGMA wal_autocheckpoint = 1000;
             CREATE TABLE IF NOT EXISTS qa_sessions (
                 session_id TEXT PRIMARY KEY,
                 feature_id TEXT NOT NULL,
@@ -900,14 +902,16 @@ export class StudioQaService {
             CREATE INDEX IF NOT EXISTS idx_qa_entries_feature ON qa_entries(feature_id, created_at);
         `);
         const now = new Date().toISOString();
-        this.db.prepare(`
-            UPDATE qa_entries
-               SET status = 'error',
-                   error = 'Studio server restarted before this answer finished. Ask your question again to continue.',
-                   live_phase = NULL,
-                   completed_at = ?
-             WHERE status = 'running'
-        `).run(now);
+        runWithSqliteRetry(() => {
+            this.db.prepare(`
+                UPDATE qa_entries
+                   SET status = 'error',
+                       error = 'Studio server restarted before this answer finished. Ask your question again to continue.',
+                       live_phase = NULL,
+                       completed_at = ?
+                 WHERE status = 'running'
+            `).run(now);
+        });
     }
 
     getFeatureQa(featureId: string): FeatureQaResponse {
@@ -1009,7 +1013,9 @@ export class StudioQaService {
 
         if (parsed.action === "reset") {
             const now = new Date().toISOString();
-            this.db.prepare(`UPDATE qa_sessions SET active = 0, updated_at = ? WHERE feature_id = ? AND active = 1`).run(now, featureId);
+            runWithSqliteRetry(() => {
+                this.db.prepare(`UPDATE qa_sessions SET active = 0, updated_at = ? WHERE feature_id = ? AND active = 1`).run(now, featureId);
+            });
             this.emit({ type: "qa-reset", featureId });
             return { statusCode: 200, payload: this.getFeatureQa(featureId) };
         }
@@ -1018,57 +1024,61 @@ export class StudioQaService {
         const { packText, fingerprint, summary } = buildFeatureContextPack(feature, workspace);
         const now = new Date().toISOString();
 
-        if (parsed.resetSession) {
-            this.db.prepare(`UPDATE qa_sessions SET active = 0, updated_at = ? WHERE feature_id = ? AND active = 1`).run(now, featureId);
-        }
-
-        let sessionRow = this.db.prepare(`
-            SELECT session_id, feature_id, context_fingerprint, turn_count, active, created_at, updated_at
-              FROM qa_sessions
-             WHERE feature_id = ? AND active = 1
-             ORDER BY updated_at DESC
-             LIMIT 1
-        `).get(featureId) as unknown as StoredSessionRow | undefined;
-
-        const isNewSession = !sessionRow || sessionRow.turn_count === 0;
-        const staleContext = Boolean(sessionRow && sessionRow.context_fingerprint !== fingerprint);
-
-        if (!sessionRow) {
-            const sessionId = `sf-qa-${randomUUID()}`;
-            this.db.prepare(`
-                INSERT INTO qa_sessions (session_id, feature_id, context_fingerprint, turn_count, active, created_at, updated_at)
-                VALUES (?, ?, ?, 0, 1, ?, ?)
-            `).run(sessionId, featureId, fingerprint, now, now);
-            sessionRow = {
-                session_id: sessionId,
-                feature_id: featureId,
-                context_fingerprint: fingerprint,
-                turn_count: 0,
-                active: 1,
-                created_at: now,
-                updated_at: now,
-            };
-        }
-
         const priorSnapshot = this.getFeatureQa(featureId).entries.filter((entry) => entry.status === "completed");
-        const turnIndex = sessionRow.turn_count + 1;
         const entryId = randomUUID();
-        const initialPhase = isNewSession ? "Loading feature artifacts & context…" : "Resuming Q&A session…";
+        const { sessionRow, isNewSession, staleContext, turnIndex, initialPhase } = runImmediateTransaction(this.db, () => {
+            if (parsed.resetSession) {
+                this.db.prepare(`UPDATE qa_sessions SET active = 0, updated_at = ? WHERE feature_id = ? AND active = 1`).run(now, featureId);
+            }
 
-        this.db.prepare(`
-            INSERT INTO qa_entries (
-                id, feature_id, session_id, turn_index, question, context_json, status, answer, error, live_phase, live_steps_json, duration_ms, created_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'running', '', NULL, ?, '[]', NULL, ?, NULL)
-        `).run(
-            entryId,
-            featureId,
-            sessionRow.session_id,
-            turnIndex,
-            parsed.question,
-            parsed.context ? JSON.stringify(parsed.context) : null,
-            initialPhase,
-            now,
-        );
+            let row = this.db.prepare(`
+                SELECT session_id, feature_id, context_fingerprint, turn_count, active, created_at, updated_at
+                  FROM qa_sessions
+                 WHERE feature_id = ? AND active = 1
+                 ORDER BY updated_at DESC
+                 LIMIT 1
+            `).get(featureId) as unknown as StoredSessionRow | undefined;
+
+            const freshSession = !row || row.turn_count === 0;
+            const stale = Boolean(row && row.context_fingerprint !== fingerprint);
+
+            if (!row) {
+                const sessionId = `sf-qa-${randomUUID()}`;
+                this.db.prepare(`
+                    INSERT INTO qa_sessions (session_id, feature_id, context_fingerprint, turn_count, active, created_at, updated_at)
+                    VALUES (?, ?, ?, 0, 1, ?, ?)
+                `).run(sessionId, featureId, fingerprint, now, now);
+                row = {
+                    session_id: sessionId,
+                    feature_id: featureId,
+                    context_fingerprint: fingerprint,
+                    turn_count: 0,
+                    active: 1,
+                    created_at: now,
+                    updated_at: now,
+                };
+            }
+
+            const nextTurn = row.turn_count + 1;
+            const phase = freshSession ? "Loading feature artifacts & context…" : "Resuming Q&A session…";
+
+            this.db.prepare(`
+                INSERT INTO qa_entries (
+                    id, feature_id, session_id, turn_index, question, context_json, status, answer, error, live_phase, live_steps_json, duration_ms, created_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'running', '', NULL, ?, '[]', NULL, ?, NULL)
+            `).run(
+                entryId,
+                featureId,
+                row.session_id,
+                nextTurn,
+                parsed.question,
+                parsed.context ? JSON.stringify(parsed.context) : null,
+                phase,
+                now,
+            );
+
+            return { sessionRow: row, isNewSession: freshSession, staleContext: stale, turnIndex: nextTurn, initialPhase: phase };
+        });
 
         const promptParts: string[] = [];
         if (isNewSession) {
@@ -1239,24 +1249,26 @@ export class StudioQaService {
             if (!this.closed) {
                 const completedAt = new Date().toISOString();
                 const durationMs = Math.max(1, Date.now() - params.startedMs);
-                this.db.prepare(`
-                    UPDATE qa_entries
-                       SET status = 'completed',
-                           answer = ?,
-                           error = NULL,
-                           live_phase = NULL,
-                           live_steps_json = ?,
-                           duration_ms = ?,
-                           completed_at = ?
-                     WHERE id = ?
-                `).run(finalText, JSON.stringify(liveState.steps), durationMs, completedAt, params.entryId);
-                this.db.prepare(`
-                    UPDATE qa_sessions
-                       SET turn_count = ?,
-                           context_fingerprint = ?,
-                           updated_at = ?
-                     WHERE session_id = ?
-                `).run(params.turnIndex, params.fingerprint, completedAt, params.sessionId);
+                runImmediateTransaction(this.db, () => {
+                    this.db.prepare(`
+                        UPDATE qa_entries
+                           SET status = 'completed',
+                               answer = ?,
+                               error = NULL,
+                               live_phase = NULL,
+                               live_steps_json = ?,
+                               duration_ms = ?,
+                               completed_at = ?
+                         WHERE id = ?
+                    `).run(finalText, JSON.stringify(liveState.steps), durationMs, completedAt, params.entryId);
+                    this.db.prepare(`
+                        UPDATE qa_sessions
+                           SET turn_count = ?,
+                               context_fingerprint = ?,
+                               updated_at = ?
+                         WHERE session_id = ?
+                    `).run(params.turnIndex, params.fingerprint, completedAt, params.sessionId);
+                });
             }
         } catch (error: unknown) {
             finalStatus = "error";
@@ -1264,17 +1276,19 @@ export class StudioQaService {
                 const completedAt = new Date().toISOString();
                 const durationMs = Math.max(1, Date.now() - params.startedMs);
                 const message = error instanceof Error ? error.message : String(error);
-                this.db.prepare(`
-                    UPDATE qa_entries
-                       SET status = 'error',
-                           answer = ?,
-                           error = ?,
-                           live_phase = NULL,
-                           live_steps_json = ?,
-                           duration_ms = ?,
-                           completed_at = ?
-                     WHERE id = ?
-                `).run(liveState.answer, message, JSON.stringify(liveState.steps), durationMs, completedAt, params.entryId);
+                runWithSqliteRetry(() => {
+                    this.db.prepare(`
+                        UPDATE qa_entries
+                           SET status = 'error',
+                               answer = ?,
+                               error = ?,
+                               live_phase = NULL,
+                               live_steps_json = ?,
+                               duration_ms = ?,
+                               completed_at = ?
+                         WHERE id = ?
+                    `).run(liveState.answer, message, JSON.stringify(liveState.steps), durationMs, completedAt, params.entryId);
+                });
             }
         } finally {
             this.inFlight.delete(params.featureId);
@@ -1383,7 +1397,9 @@ export class StudioQaService {
             } catch {
                 // Session state expired or CLI restarted — seamlessly rebuild with prior turn summary + full context pack
                 const fallbackId = `sf-qa-${randomUUID()}`;
-                this.db.prepare(`UPDATE qa_sessions SET session_id = ? WHERE session_id = ?`).run(fallbackId, input.sessionId);
+                runWithSqliteRetry(() => {
+                    this.db.prepare(`UPDATE qa_sessions SET session_id = ? WHERE session_id = ?`).run(fallbackId, input.sessionId);
+                });
                 session = await client.createSession({
                     sessionId: fallbackId,
                     ...config,

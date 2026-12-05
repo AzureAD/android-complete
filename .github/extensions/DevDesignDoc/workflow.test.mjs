@@ -12,7 +12,9 @@ import {
     validateHumanDecisions, normalizeHumanDecisions, buildReviewerPayload,
     readyRecommendation, runDesignFeature, validateStage0, validateDesign,
     validateEvidence, validateReview, workflowDefinition, digest,
-    pairRevision, renderHumanReviewBrief, renderPairedDocuments, briefWordBudget, briefCharacterBudget, riskCategories,
+    pairRevision, renderHumanReviewBrief, renderPairedDocuments,
+    briefWordBudget, briefWordTolerance, briefWordLimit,
+    briefCharacterBudget, briefCharacterTolerance, briefCharacterLimit, riskCategories,
     validatePairedDocuments, formatDesignMarkdown, buildDesignReviewDelta,
     extractTrailingJsonBlock, parseDesignSections, parseDesignOutput, parseEvidenceOutput,
 } from "./workflow.mjs";
@@ -168,8 +170,12 @@ const priorReview = (d = design(), priorReviewContext = null) => ({
 function context(results, requirements = stage0()) {
     const calls = [];
     const keys = [];
+    const phases = [];
     return {
-        args: { stage0: requirements, sourceManifest: sourceManifest() }, calls, keys,
+        args: { stage0: requirements, sourceManifest: sourceManifest() }, calls, keys, phases,
+        phase: (title) => {
+            phases.push(title);
+        },
         agent: async (prompt, options) => {
             calls.push({ prompt, options });
             assert.ok(results.length, "Unexpected agent call");
@@ -293,22 +299,75 @@ test("missing, unsupported and incomplete brief content is repaired before indep
 });
 
 test("rendered word/character budgets include all copied approval-critical content and never truncate", async () => {
+    assert.equal(briefWordBudget, 1800);
+    assert.equal(briefWordTolerance, 400);
+    assert.equal(briefWordLimit, 2200);
+    assert.equal(briefCharacterBudget, 16000);
+    assert.equal(briefCharacterTolerance, 4000);
+    assert.equal(briefCharacterLimit, 20000);
+
+    // Concise brief well below target passes (no minimum floor).
+    const concise = design();
+    const initialRendered = renderHumanReviewBrief(concise, evidence());
+    const initialWords = initialRendered.trim().split(/\s+/u).length;
+    assert.ok(initialWords < briefWordBudget);
+    assert.deepEqual(validateDesign(concise, stage0(), evidence()), []);
+
+    // Brief in the tolerance band (above target, at/below hard limit) passes both word and character checks.
+    const inToleranceWords = design();
+    inToleranceWords.humanReviewBrief.outcomeAndScope.text += " word".repeat(2050 - initialWords);
+    const tolWordsRendered = renderHumanReviewBrief(inToleranceWords, evidence());
+    const tolWordsCount = tolWordsRendered.trim().split(/\s+/u).length;
+    assert.ok(tolWordsCount > briefWordBudget && tolWordsCount <= briefWordLimit);
+    assert.ok(tolWordsRendered.length <= briefCharacterLimit);
+    assert.deepEqual(validateDesign(inToleranceWords, stage0(), evidence()), []);
+
+    const inToleranceChars = design();
+    const charFillerTarget = 18000 - initialRendered.length;
+    inToleranceChars.assumptions = ["a".repeat(charFillerTarget)];
+    const tolCharsRendered = renderHumanReviewBrief(inToleranceChars, evidence());
+    assert.ok(tolCharsRendered.length > briefCharacterBudget && tolCharsRendered.length <= briefCharacterLimit);
+    assert.ok(tolCharsRendered.trim().split(/\s+/u).length <= briefWordLimit);
+    assert.deepEqual(validateDesign(inToleranceChars, stage0(), evidence()), []);
+
+    // Exact hard word limit passes; hard word limit + 1 fails with both target and hard limit plus section breakdown.
     const d = design();
-    const initialWords = renderHumanReviewBrief(d, evidence()).trim().split(/\s+/u).length;
-    d.humanReviewBrief.outcomeAndScope.text += " word".repeat(briefWordBudget - initialWords);
-    assert.equal(renderHumanReviewBrief(d, evidence()).trim().split(/\s+/u).length, briefWordBudget);
+    d.humanReviewBrief.outcomeAndScope.text += " word".repeat(briefWordLimit - initialWords);
+    assert.equal(renderHumanReviewBrief(d, evidence()).trim().split(/\s+/u).length, briefWordLimit);
     assert.deepEqual(validateDesign(d, stage0(), evidence()), []);
     d.humanReviewBrief.outcomeAndScope.text += " excess";
-    assert.match(validateDesign(d, stage0(), evidence()).join(" "), /1801 words/);
-    const packet = await runDesignFeature(context([evidence(), d, d, d]));
+    const overWordErrors = validateDesign(d, stage0(), evidence()).join(" ");
+    assert.match(overWordErrors, /2201 words/);
+    assert.match(overWordErrors, /target is 1800 words \/ 16000 characters \(hard limit 2200 words \/ 20000 characters\)\./);
+    assert.match(overWordErrors, /Section breakdown:/);
+    const ctx = context([evidence(), d, d, d]);
+    const packet = await runDesignFeature(ctx);
     assert.equal(packet.recommendation, "NO-GO");
     assert.equal(packet.pairedDocuments, null);
     assert.ok(packet.design.humanReviewBrief.outcomeAndScope.text.endsWith(" excess"));
-    const unbroken = design();
-    unbroken.assumptions = ["x".repeat(briefCharacterBudget)];
-    assert.match(validateDesign(unbroken, stage0(), evidence()).join(" "), /characters/);
+    const authorPrompt = ctx.calls.find((call) => call.options.label === "Design author")?.prompt ?? "";
+    assert.match(authorPrompt, /1800/);
+    assert.match(authorPrompt, /16000/);
+    assert.doesNotMatch(authorPrompt, /\b2,?200\b|\b20,?000\b/);
+
+    // Exact hard character limit passes; hard character limit + 1 fails with both target and hard limit plus section breakdown.
+    const atCharLimit = design();
+    const baseWithoutAssumption = renderHumanReviewBrief({ ...atCharLimit, assumptions: ["x"] }, evidence()).length;
+    const exactFillerLen = briefCharacterLimit - baseWithoutAssumption + 1;
+    atCharLimit.assumptions = ["x".repeat(exactFillerLen)];
+    assert.equal(renderHumanReviewBrief(atCharLimit, evidence()).length, briefCharacterLimit);
+    assert.deepEqual(validateDesign(atCharLimit, stage0(), evidence()), []);
+
+    const overCharLimit = design();
+    overCharLimit.assumptions = ["x".repeat(exactFillerLen + 1)];
+    assert.equal(renderHumanReviewBrief(overCharLimit, evidence()).length, briefCharacterLimit + 1);
+    const overCharErrors = validateDesign(overCharLimit, stage0(), evidence()).join(" ");
+    assert.match(overCharErrors, /20001 characters/);
+    assert.match(overCharErrors, /target is 1800 words \/ 16000 characters \(hard limit 2200 words \/ 20000 characters\)\./);
+    assert.match(overCharErrors, /Section breakdown:/);
+
     const copied = design();
-    copied.decisionRegister[0].question = "question ".repeat(briefWordBudget).trim();
+    copied.decisionRegister[0].question = "question ".repeat(briefWordLimit).trim();
     assert.match(validateDesign(copied, stage0(), evidence()).join(" "), /never truncate/);
 });
 
@@ -579,6 +638,74 @@ test("flag mappings reject unknown, duplicate, orphaned and unpinned contracts",
     const unmapped = runtimeDesign();
     unmapped.changes.push({ ...structuredClone(unmapped.changes[0]), id: "C2", flagIds: [] });
     assert.ok(validateDesign(unmapped, stage0(), evidence()).length);
+});
+
+test("validateFeatureFlags reports exact field-level diagnostics for entryPoints and flag schema mistakes", () => {
+    const wrongEntryPointKey = runtimeDesign();
+    delete wrongEntryPointKey.featureFlags[0].entryPoints[0].entryPoint;
+    wrongEntryPointKey.featureFlags[0].entryPoints[0].location = "TokenManager.kt:acquire";
+    assert.match(
+        validateDesign(wrongEntryPointKey, stage0(), evidence()).join("\n"),
+        /featureFlags\[0\]\.entryPoints\[0\]\.entryPoint.*exact key name is "entryPoint"/,
+    );
+
+    const nonFalseDefault = runtimeDesign();
+    nonFalseDefault.featureFlags[0].defaultValue = true;
+    assert.match(
+        validateDesign(nonFalseDefault, stage0(), evidence()).join("\n"),
+        /featureFlags\[0\]\.defaultValue must be Boolean false \(got true\)/,
+    );
+
+    const duplicateId = runtimeDesign();
+    duplicateId.featureFlags.push({ ...structuredClone(duplicateId.featureFlags[0]), key: "other_key" });
+    assert.match(
+        validateDesign(duplicateId, stage0(), evidence()).join("\n"),
+        /featureFlags\[1\]\.id "F1" duplicates/,
+    );
+
+    const duplicateRepoKey = runtimeDesign();
+    duplicateRepoKey.featureFlags.push({ ...structuredClone(duplicateRepoKey.featureFlags[0]), id: "F2" });
+    assert.match(
+        validateDesign(duplicateRepoKey, stage0(), evidence()).join("\n"),
+        /featureFlags\[1\] duplicates \(repository, key\)/,
+    );
+
+    const unpinnedRepo = runtimeDesign();
+    unpinnedRepo.featureFlags[0].repository = "Unpinned";
+    assert.match(
+        validateDesign(unpinnedRepo, stage0(), evidence()).join("\n"),
+        /featureFlags\[0\]\.repository "Unpinned" is not a pinned repository/,
+    );
+
+    const duplicateEntryPoint = runtimeDesign();
+    duplicateEntryPoint.featureFlags[0].entryPoints.push(structuredClone(duplicateEntryPoint.featureFlags[0].entryPoints[0]));
+    assert.match(
+        validateDesign(duplicateEntryPoint, stage0(), evidence()).join("\n"),
+        /featureFlags\[0\]\.entryPoints\[1\] duplicates \(repository, entryPoint\)/,
+    );
+
+    const unlinkedRepoEvidence = runtimeDesign();
+    const multiRepoEvidence = evidence();
+    multiRepoEvidence.sourceVerification.push({
+        repository: "Broker", revision: sourceRevision, verified: true, rationale: "Pinned.",
+    });
+    multiRepoEvidence.references.push({
+        id: "E2", repository: "Broker", revision: sourceRevision, path: "Broker.kt", locator: "Broker",
+    });
+    unlinkedRepoEvidence.evidenceDigest = digest(multiRepoEvidence);
+    unlinkedRepoEvidence.featureFlags[0].entryPoints[0].repository = "Broker";
+    unlinkedRepoEvidence.featureFlags[0].entryPoints[0].evidenceIds = ["E1"];
+    assert.match(
+        validateDesign(unlinkedRepoEvidence, stage0(), multiRepoEvidence).join("\n"),
+        /featureFlags\[0\]\.entryPoints\[0\]\.evidenceIds must include at least one evidence reference from repository "Broker"/,
+    );
+
+    const orphanedFlag = runtimeDesign();
+    orphanedFlag.featureFlags.push({ ...structuredClone(orphanedFlag.featureFlags[0]), id: "F2", key: "unused_flag" });
+    assert.match(
+        validateDesign(orphanedFlag, stage0(), evidence()).join("\n"),
+        /orphaned flags are not valid coverage \(F2\)/,
+    );
 });
 
 test("non-runtime work requires a reasoned no-flag declaration, not an automatic exemption", async () => {
@@ -1372,6 +1499,65 @@ test("necessity records reject omitted, unlinked, stale, unresolved and inconsis
     optional.changes[0].classification = "optional-improvement";
     optional.changes[0].implementation = "deferred";
     assert.deepEqual(validateDesign(optional, stage0(), evidence()), []);
+});
+
+test("validateDesign surfaces brief-budget breakdown alongside changes errors in Round 0 and reports field-level changes diagnostics", () => {
+    // 1. Both changes error and brief word-budget error surface together on the same call (no Round-0 short-circuit)
+    const combined = design();
+    combined.changes[0].classification = "preserve-existing";
+    combined.changes[0].implementation = "required";
+    combined.changes[0].counterevidence.result = "confirmed-gap";
+    const initialWords = renderHumanReviewBrief(combined, evidence()).trim().split(/\s+/u).length;
+    combined.humanReviewBrief.outcomeAndScope.text += " word".repeat(briefWordLimit - initialWords + 25);
+    const combinedErrors = validateDesign(combined, stage0(), evidence()).join("\n");
+    assert.match(
+        combinedErrors,
+        /changes\[0\] \(C1\) with classification "preserve-existing" requires implementation "regression-only"/,
+    );
+    assert.match(
+        combinedErrors,
+        /changes\[0\] \(C1\) with classification "preserve-existing" requires counterevidence\.result "already-handled"/,
+    );
+    assert.match(
+        combinedErrors,
+        /Human review brief is \d+ words \/ \d+ characters; target is 1800 words \/ 16000 characters \(hard limit 2200 words \/ 20000 characters\)\./,
+    );
+    // Per-section breakdown and source JSON field hints are present
+    assert.match(combinedErrors, /Section breakdown:/);
+    assert.match(combinedErrors, /Decisions needed from the human: \d+w\/\d+c \(decisionRegister\)/);
+    assert.match(combinedErrors, /Customer outcome, behavior and scope: \d+w\/\d+c \(humanReviewBrief\.outcomeAndScope \+ behaviorSummary \+ changes\)/);
+    assert.match(combinedErrors, /Proposed architecture: \d+w\/\d+c \(humanReviewBrief\.architecture \+ flowDiagram\)/);
+    assert.match(combinedErrors, /Evidence versus assumptions and unresolved questions: \d+w\/\d+c \(humanReviewBrief\.evidenceAndUncertainty \+ assumptions\)/);
+    assert.match(combinedErrors, /Consequential risks and safeguards: \d+w\/\d+c \(humanReviewBrief\.risks\)/);
+    assert.match(combinedErrors, /What changed since prior human review: \d+w\/\d+c \(humanReviewBrief\.changesSincePriorReview\)/);
+
+    // 2. Uncovered Stage 0 requirement ID diagnostic
+    const s0 = stage0();
+    s0.requirements.push({ id: "R2", text: "Second requirement.", priority: "must" });
+    const uncovered = design();
+    uncovered.stage0Revision = s0.revision;
+    uncovered.traceability.push({ requirementId: "R2", sectionIds: ["requirements"], evidenceIds: ["E1"], verification: "Verified." });
+    assert.match(
+        validateDesign(uncovered, s0, evidence()).join("\n"),
+        /Stage 0 requirements are not covered by any entry in design\.changes: R2\./,
+    );
+
+    // 3. Missing trace for a requirement on changes[0]
+    const multiTraceEvidence = evidence();
+    multiTraceEvidence.scenarioTraces.push({
+        ...structuredClone(multiTraceEvidence.scenarioTraces[0]),
+        id: "T2",
+        requirementIds: ["R2"],
+    });
+    const missingTrace = design();
+    missingTrace.stage0Revision = s0.revision;
+    missingTrace.evidenceDigest = digest(multiTraceEvidence);
+    missingTrace.changes[0].requirementIds = ["R1", "R2"];
+    missingTrace.changes[0].traceIds = ["T1"];
+    assert.match(
+        validateDesign(missingTrace, s0, multiTraceEvidence).join("\n"),
+        /changes\[0\] \(C1\)\.traceIds \(T1\) must include at least one scenario trace covering requirement "R2"\./,
+    );
 });
 
 test("review checks must cover each change and bind the exact design and inspected sources", () => {
@@ -3208,4 +3394,226 @@ test("parseEvidenceOutput and parseDesignOutput normalize object-shaped assumpti
     assert.match(researchPrompt, /Never emit `design-acceptance` records in Stage 1/);
     assert.match(authorPrompt, /assumptions.*string\[\]/i);
     assert.match(authorPrompt, /exact camelCase keys/);
+});
+
+test("hostProvenance deterministically stamps approval/source verification, rejects mismatches, and preserves explicit worker objections", async () => {
+    const s0 = stage0();
+    const manifest = sourceManifest();
+    const hostProvenance = {
+        attestedBy: "software-factory-host",
+        approvalVerification: {
+            verified: true,
+            revision: s0.revision,
+            reference: s0.approval.reference,
+            rationale: "Host-verified persisted Stage 0 approval evidence.",
+        },
+        sourceVerification: manifest.map((pin) => ({
+            repository: pin.repository,
+            revision: pin.revision,
+            verified: true,
+            rationale: `Pinned commit ${pin.revision} verified by host.`,
+        })),
+    };
+
+    // Worker omits approvalVerification and omits sourceVerification — hostProvenance stamps them cleanly.
+    const rawEvidence = evidence();
+    delete rawEvidence.approvalVerification;
+    rawEvidence.sourceVerification = [];
+    const expectedEvidence = parseEvidenceOutput(rawEvidence, s0, manifest, undefined, hostProvenance);
+    const d = runtimeDesign();
+    d.evidenceDigest = digest(expectedEvidence);
+    const rev = review(d);
+    rev.evidenceDigest = digest(expectedEvidence);
+
+    const ctx = context([rawEvidence, d, rev]);
+    ctx.args.hostProvenance = hostProvenance;
+    const packet = await runDesignFeature(ctx);
+    assert.equal(packet.recommendation, readyRecommendation);
+    assert.equal(ctx.calls.length, 3);
+    const researchPrompt = ctx.calls[0].prompt.split("\nDATA:\n")[0];
+    assert.match(researchPrompt, /already host-verified/i);
+
+    // Worker explicitly objects to a source pin (verified: false) -> hostProvenance must NOT overwrite it.
+    const objectedEvidence = evidence();
+    objectedEvidence.sourceVerification = [{
+        repository: manifest[0].repository,
+        revision: manifest[0].revision,
+        verified: false,
+        rationale: "Pinned checkout does not contain expected source files.",
+    }];
+    const objectedCtx = context([objectedEvidence]);
+    objectedCtx.args.hostProvenance = hostProvenance;
+    const objectedPacket = await runDesignFeature(objectedCtx);
+    assert.equal(objectedPacket.recommendation, "needs clarification");
+    assert.equal(objectedCtx.calls.length, 1);
+
+    // Mismatched hostProvenance fails closed before spawning any worker.
+    for (const badProvenance of [
+        { ...hostProvenance, attestedBy: "other-host" },
+        { ...hostProvenance, approvalVerification: { ...hostProvenance.approvalVerification, revision: "wrong-rev" } },
+        { ...hostProvenance, approvalVerification: { ...hostProvenance.approvalVerification, reference: "wrong/ref" } },
+        { ...hostProvenance, sourceVerification: [{ repository: "unknown/repo", revision: manifest[0].revision, verified: true, rationale: "bad" }] },
+    ]) {
+        const badCtx = context([]);
+        badCtx.args.hostProvenance = badProvenance;
+        const badPacket = await runDesignFeature(badCtx);
+        assert.equal(badPacket.recommendation, "needs clarification");
+        assert.equal(badCtx.calls.length, 0);
+    }
+
+    // Without hostProvenance, omitted approvalVerification remains strictly fail-closed.
+    const noHostEvidence = evidence();
+    delete noHostEvidence.approvalVerification;
+    const noHostCtx = context([noHostEvidence]);
+    const noHostPacket = await runDesignFeature(noHostCtx);
+    assert.equal(noHostPacket.recommendation, "needs clarification");
+    assert.equal(noHostCtx.calls.length, 1);
+});
+
+test("bounded 1-turn Stage-1 Evidence schema repair recovers structural schema drift and stays strictly bounded", async () => {
+    // Case A: Stage-1 emits forbidden design-acceptance record + resolved source-uncertainty missing resolutionReference.
+    const driftedEvidence = evidence();
+    driftedEvidence.decisionRegister = [
+        {
+            id: "DR-3",
+            category: "design-acceptance",
+            status: "open",
+            question: "Accept architecture?",
+            owner: "Eng",
+            requirementIds: ["R1"],
+            changeIds: [],
+            sectionIds: ["architectureAndDataControlFlow"],
+            evidenceIds: ["E1"],
+            recommendation: "Option A",
+            rejectedAlternatives: [],
+            tradeoffs: "",
+            resolution: "",
+            resolutionReference: "",
+        },
+        {
+            id: "ED-1",
+            category: "source-uncertainty",
+            status: "resolved",
+            question: "Verify token retry path.",
+            owner: "Eng",
+            requirementIds: ["R1"],
+            changeIds: [],
+            sectionIds: ["componentsInterfacesCompatibility"],
+            evidenceIds: ["E1"],
+            recommendation: "",
+            rejectedAlternatives: [],
+            tradeoffs: "",
+            resolution: "Verified in source.",
+            resolutionReference: "",
+        },
+    ];
+    const repairedEvidence = evidence();
+    repairedEvidence.decisionRegister = [
+        {
+            id: "ED-1",
+            category: "source-uncertainty",
+            status: "resolved",
+            question: "Verify token retry path.",
+            owner: "Eng",
+            requirementIds: ["R1"],
+            changeIds: [],
+            sectionIds: ["componentsInterfacesCompatibility"],
+            evidenceIds: ["E1"],
+            recommendation: "",
+            rejectedAlternatives: [],
+            tradeoffs: "",
+            resolution: "Verified in source.",
+            resolutionReference: "E1",
+        },
+    ];
+    const d = runtimeDesign();
+    d.evidenceDigest = digest(repairedEvidence);
+    const rev = review(d);
+    rev.evidenceDigest = digest(repairedEvidence);
+
+    const ctx = context([driftedEvidence, repairedEvidence, d, rev]);
+    const packet = await runDesignFeature(ctx);
+    assert.equal(packet.recommendation, readyRecommendation);
+    assert.deepEqual(ctx.calls.map((c) => c.options.label), [
+        "Repository evidence",
+        "Evidence schema repair",
+        "Design author",
+        "Independent design reviewer",
+    ]);
+
+    // Case B: If repair fails or still produces errors, stop immediately after 1 turn (no loop).
+    const failedRepairCtx = context([driftedEvidence, driftedEvidence]);
+    const failedRepairPacket = await runDesignFeature(failedRepairCtx);
+    assert.equal(failedRepairPacket.recommendation, "needs clarification");
+    assert.deepEqual(failedRepairCtx.calls.map((c) => c.options.label), [
+        "Repository evidence",
+        "Evidence schema repair",
+    ]);
+    assert.ok(failedRepairPacket.reasons.length > 0);
+
+    // Case C: Blank/empty references never trigger Evidence schema repair.
+    const emptyRefsEvidence = { ...evidence(), references: [] };
+    const emptyRefsCtx = context([emptyRefsEvidence]);
+    const emptyRefsPacket = await runDesignFeature(emptyRefsCtx);
+    assert.equal(emptyRefsPacket.recommendation, "needs clarification");
+    assert.deepEqual(emptyRefsCtx.calls.map((c) => c.options.label), ["Repository evidence"]);
+
+    // Case D: Schema-valid repair that alters references, sourceVerification, facts, or scenarioTraces is rejected fail-closed.
+    for (const [field, mutate] of [
+        ["references", (e) => { e.references[0].locator = "lines 999-1000"; }],
+        ["sourceVerification", (e) => { e.sourceVerification[0].rationale = "Rewritten rationale"; }],
+        ["facts", (e) => { e.facts[0].statement = "Altered baseline fact."; }],
+        ["scenarioTraces", (e) => { e.scenarioTraces[0].scenario = "Altered trace scenario"; }],
+    ]) {
+        const tampered = structuredClone(repairedEvidence);
+        mutate(tampered);
+        assert.deepEqual(validateEvidence(tampered, stage0(), sourceManifest()), [], `${field} mutation stays schema-valid`);
+        const tamperCtx = context([driftedEvidence, tampered]);
+        const tamperPacket = await runDesignFeature(tamperCtx);
+        assert.equal(tamperPacket.recommendation, "needs clarification", `${field} mutation must fail closed`);
+        assert.equal(tamperPacket.pairedDocuments, null);
+        assert.deepEqual(tamperCtx.calls.map((c) => c.options.label), [
+            "Repository evidence",
+            "Evidence schema repair",
+        ]);
+        assert.match(tamperPacket.reasons.join(" "), new RegExp(`preserved verified field.*${field}`));
+        assert.deepEqual(tamperPacket.evidence[field], driftedEvidence[field], `${field} on packet.evidence must remain unaltered`);
+    }
+});
+
+test("runDesignFeature emits only declared meta.phases titles in order", async () => {
+    const declared = workflowDefinition.meta.phases.map((entry) => entry.title);
+    const assertOrderedSubset = (emitted) => {
+        assert.ok(emitted.length > 0, "expected at least one emitted phase");
+        let lastIndex = -1;
+        for (const title of emitted) {
+            const index = declared.indexOf(title);
+            assert.notEqual(index, -1, `undeclared phase emitted: ${title}`);
+            assert.ok(index > lastIndex, `phase '${title}' emitted out of order or duplicated in ${JSON.stringify(emitted)}`);
+            lastIndex = index;
+        }
+    };
+
+    // Normal full run emits all 5 declared phase titles in exact order.
+    const fullCtx = context([evidence(), design(), review()]);
+    const fullPacket = await runDesignFeature(fullCtx);
+    assert.equal(fullPacket.recommendation, readyRecommendation);
+    assert.deepEqual(fullCtx.phases, declared);
+
+    // Stage 0 failure emits an ordered subset without spawning agents.
+    const invalidStage0Ctx = context([], { ...stage0(), approval: undefined });
+    const invalidStage0Packet = await runDesignFeature(invalidStage0Ctx);
+    assert.equal(invalidStage0Packet.recommendation, "needs clarification");
+    assertOrderedSubset(invalidStage0Ctx.phases);
+    assert.deepEqual(invalidStage0Ctx.phases, ["Validate Stage 0", "Human gate packet"]);
+
+    // Round 0 validation failure -> bounded fix -> review -> ready emits all 5 declared phases without duplicating phase 4.
+    const badDesign = design();
+    badDesign.sections.requirements = "";
+    const fixedDesign = design();
+    const fixCtx = context([evidence(), badDesign, fixedDesign, review(fixedDesign)]);
+    const fixPacket = await runDesignFeature(fixCtx);
+    assert.equal(fixPacket.recommendation, readyRecommendation);
+    assert.equal(fixPacket.fixIterations, 1);
+    assert.deepEqual(fixCtx.phases, declared);
 });

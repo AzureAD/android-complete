@@ -50,6 +50,9 @@ export function publishTarget(value: unknown, boards?: { organization: string; p
         const iterationPath = typeof raw.iterationPath === "string" && raw.iterationPath.trim() ? raw.iterationPath.trim() : boards?.iterationPath || undefined;
         return { organization, project, create: true, ...(areaPath ? { areaPath } : {}), ...(iterationPath ? { iterationPath } : {}) };
     }
+    if (!Number.isSafeInteger(raw.workItemId) || Number(raw.workItemId) < 1) {
+        throw new FactoryError("invalid_shared_target", "Choose an existing ADO Feature work item (workItemId) or set create: true to create a new ADO Feature.");
+    }
     return sharedTarget( {
         organization: raw.organization ?? boards?.organization,
         project: raw.project ?? boards?.project,

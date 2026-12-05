@@ -111,7 +111,11 @@ const featureFlagSchema = object({
     configurationPolicy: text, productionEnablement: text, testCohort: text, rollback: text, verification: text,
 });
 export const briefWordBudget = 1800;
+export const briefWordTolerance = 400;
+export const briefWordLimit = briefWordBudget + briefWordTolerance;
 export const briefCharacterBudget = 16000;
+export const briefCharacterTolerance = 4000;
+export const briefCharacterLimit = briefCharacterBudget + briefCharacterTolerance;
 const documentFormatVersion = 4;
 export const riskCategories = Object.freeze([
     "securityAuthentication", "accessibility", "compatibilityCrossRepo", "defaultOff", "rollback",
@@ -202,6 +206,36 @@ export const continuationSchema = {
         evidence: evidenceSchema,
         design: designSchema,
     },
+    additionalProperties: false,
+};
+export const hostProvenanceSchema = {
+    type: "object",
+    properties: {
+        attestedBy: { type: "string", const: "software-factory-host" },
+        approvalVerification: {
+            type: "object",
+            properties: {
+                verified: { type: "boolean", const: true },
+                revision: text,
+                reference: text,
+                rationale: text,
+            },
+            required: ["verified", "revision", "reference", "rationale"],
+            additionalProperties: false,
+        },
+        sourceVerification: list({
+            type: "object",
+            properties: {
+                repository: text,
+                revision: commitRevision,
+                verified: { type: "boolean", const: true },
+                rationale: text,
+            },
+            required: ["repository", "verified", "rationale"],
+            additionalProperties: false,
+        }),
+    },
+    required: ["attestedBy"],
     additionalProperties: false,
 };
 
@@ -561,9 +595,23 @@ export function parseDesignSections(markdownBody) {
     );
 }
 
-function stampEvidenceDefaults(rawObj, _stage0, sourceManifest, priorHumanReview, fromMarkdown = false) {
+function stampEvidenceDefaults(rawObj, _stage0, sourceManifest, priorHumanReview, fromMarkdown = false, hostProvenance) {
     if (!record(rawObj)) return rawObj;
     const out = { ...rawObj };
+    if (hostProvenance?.approvalVerification) {
+        const current = out.approvalVerification;
+        const alreadyValid = record(current) && current.verified === true && nonempty(current.rationale) &&
+            current.revision === hostProvenance.approvalVerification.revision &&
+            current.reference === hostProvenance.approvalVerification.reference;
+        if (!alreadyValid) {
+            out.approvalVerification = {
+                verified: true,
+                revision: hostProvenance.approvalVerification.revision,
+                reference: hostProvenance.approvalVerification.reference,
+                rationale: hostProvenance.approvalVerification.rationale,
+            };
+        }
+    }
     if (out.priorReviewVerification === undefined && priorHumanReview === undefined) {
         out.priorReviewVerification = null;
     }
@@ -581,6 +629,34 @@ function stampEvidenceDefaults(rawObj, _stage0, sourceManifest, priorHumanReview
             return pin ? { ...sv, repository: pin.repository, revision: pin.revision } : sv;
         });
     }
+    if (Array.isArray(hostProvenance?.sourceVerification)) {
+        const existing = Array.isArray(out.sourceVerification) ? out.sourceVerification : [];
+        const coveredRepos = new Set(
+            existing
+                .filter((sv) => record(sv) && nonempty(sv.repository))
+                .map((sv) => {
+                    const pin = uniqueManifestPin(sourceManifest, sv.repository);
+                    return (pin ? pin.repository : sv.repository).toLowerCase();
+                }),
+        );
+        const additions = [];
+        for (const hostSv of hostProvenance.sourceVerification) {
+            const pin = uniqueManifestPin(sourceManifest, hostSv.repository);
+            const repoName = pin ? pin.repository : hostSv.repository;
+            if (!coveredRepos.has(repoName.toLowerCase())) {
+                coveredRepos.add(repoName.toLowerCase());
+                additions.push({
+                    repository: repoName,
+                    revision: hostSv.revision ?? pin?.revision,
+                    verified: true,
+                    rationale: hostSv.rationale,
+                });
+            }
+        }
+        if (additions.length || !Array.isArray(out.sourceVerification)) {
+            out.sourceVerification = [...existing, ...additions];
+        }
+    }
     if (fromMarkdown && Array.isArray(out.scenarioTraces)) {
         out.scenarioTraces = out.scenarioTraces.map((trace) =>
             record(trace) && trace.uncertaintyIds === undefined && !Object.hasOwn(trace, "unknowns")
@@ -596,21 +672,21 @@ function stampEvidenceDefaults(rawObj, _stage0, sourceManifest, priorHumanReview
     return out;
 }
 
-export function parseEvidenceOutput(raw, stage0, sourceManifest, priorHumanReview) {
-    if (record(raw)) return stampEvidenceDefaults(raw, stage0, sourceManifest, priorHumanReview, false);
+export function parseEvidenceOutput(raw, stage0, sourceManifest, priorHumanReview, hostProvenance) {
+    if (record(raw)) return stampEvidenceDefaults(raw, stage0, sourceManifest, priorHumanReview, false, hostProvenance);
     if (typeof raw !== "string" || !nonempty(raw)) return raw;
     const trimmed = raw.trim();
     if (trimmed.startsWith("{")) {
         try {
             const parsed = JSON.parse(trimmed);
-            if (record(parsed)) return stampEvidenceDefaults(parsed, stage0, sourceManifest, priorHumanReview, false);
+            if (record(parsed)) return stampEvidenceDefaults(parsed, stage0, sourceManifest, priorHumanReview, false, hostProvenance);
         } catch {
             // Fall through to Markdown + trailing JSON block extraction.
         }
     }
     const { markdownBody, metadata } = extractTrailingJsonBlock(trimmed);
     if (!record(metadata)) return null;
-    const normalized = stampEvidenceDefaults(metadata, stage0, sourceManifest, priorHumanReview, true);
+    const normalized = stampEvidenceDefaults(metadata, stage0, sourceManifest, priorHumanReview, true, hostProvenance);
     if (nonempty(markdownBody) && normalized.summaryMarkdown === undefined) {
         normalized.summaryMarkdown = markdownBody;
     }
@@ -892,6 +968,93 @@ export function normalizeHumanDecisions(decisions) {
     return { active, supersededIds: [...supersededSet] };
 }
 
+export function validateHostProvenance(hostProvenance, stage0, sourceManifest, baseValid = true) {
+    if (hostProvenance === undefined) return [];
+    const errors = [];
+    if (!record(hostProvenance) || hostProvenance.attestedBy !== "software-factory-host" ||
+        Object.keys(hostProvenance).some((key) => !["attestedBy", "approvalVerification", "sourceVerification"].includes(key))) {
+        return ["Optional hostProvenance must be attested by software-factory-host with only approvalVerification and/or sourceVerification."];
+    }
+    if (hostProvenance.approvalVerification === undefined && hostProvenance.sourceVerification === undefined) {
+        return ["Optional hostProvenance must include approvalVerification or sourceVerification."];
+    }
+    if (hostProvenance.approvalVerification !== undefined) {
+        const av = hostProvenance.approvalVerification;
+        if (!record(av) || Object.keys(av).some((key) => !["verified", "revision", "reference", "rationale"].includes(key)) ||
+            av.verified !== true || !nonempty(av.revision) || !nonempty(av.reference) || !nonempty(av.rationale)) {
+            errors.push("Host-attested approvalVerification must be verified true with nonempty revision, reference and rationale.");
+        } else if (baseValid && (av.revision !== stage0.revision || av.reference !== stage0.approval.reference)) {
+            errors.push("Host-attested approvalVerification must exactly match stage0.revision and stage0.approval.reference.");
+        }
+    }
+    if (hostProvenance.sourceVerification !== undefined) {
+        const listSv = hostProvenance.sourceVerification;
+        if (!Array.isArray(listSv) || !listSv.length ||
+            !unique(listSv.map((sv) => (record(sv) && nonempty(sv.repository) ? sv.repository : sv)))) {
+            errors.push("Host-attested sourceVerification must be a nonempty array of unique pinned repositories.");
+        } else {
+            const manifestByRepo = baseValid && Array.isArray(sourceManifest)
+                ? new Map(sourceManifest.map((src) => [src.repository, src.revision]))
+                : null;
+            for (const sv of listSv) {
+                if (!record(sv) || Object.keys(sv).some((key) => !["repository", "revision", "verified", "rationale"].includes(key)) ||
+                    !nonempty(sv.repository) || sv.verified !== true || !nonempty(sv.rationale) ||
+                    (sv.revision !== undefined && (typeof sv.revision !== "string" || !new RegExp(commitRevision.pattern).test(sv.revision)))) {
+                    errors.push("Each host-attested sourceVerification entry requires a pinned repository, verified true, and nonempty rationale.");
+                    break;
+                }
+                if (manifestByRepo) {
+                    const expectedRevision = manifestByRepo.get(sv.repository);
+                    if (!expectedRevision || (sv.revision !== undefined && sv.revision !== expectedRevision)) {
+                        errors.push(`Host-attested sourceVerification entry for ${sv.repository} does not match an exact sourceManifest pin.`);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return errors;
+}
+
+export function validateContinuation(cont, stage0, sourceManifest, priorHumanReview, baseValid = true) {
+    if (cont === undefined) return [];
+    const errors = [];
+    if (!record(cont) || Object.keys(cont).some((key) => !["evidence", "design"].includes(key))) {
+        errors.push("Optional continuation must be an object containing evidence and optional design.");
+    } else if (cont.evidence === undefined) {
+        errors.push(cont.design !== undefined
+            ? "Continuation design requires continuation.evidence so provenance is complete."
+            : "Continuation requires a validated evidence snapshot.");
+    } else if (!record(cont.evidence)) {
+        errors.push("Continuation evidence must be a structured evidence snapshot.");
+    } else {
+        if (baseValid) {
+            const contEvidenceErrors = validateEvidence(cont.evidence, stage0, sourceManifest, priorHumanReview);
+            if (contEvidenceErrors.length) {
+                errors.push(...contEvidenceErrors.map((err) => `Continuation evidence invalid: ${err}`));
+            }
+        }
+        if (cont.design !== undefined) {
+            const d = cont.design;
+            const sha256Pattern = /^[0-9a-fA-F]{64}$/;
+            const legacyDesignFields = ["openDecisions", "blockingUnknowns", "unknowns", "conflicts"]
+                .some((key) => Object.hasOwn(d ?? {}, key));
+            if (!record(d) || legacyDesignFields ||
+                !nonempty(d.stage0Revision) || !nonempty(d.evidenceDigest) ||
+                !sha256Pattern.test(d.evidenceDigest) ||
+                !record(d.sections) || !sections.every((key) => typeof d.sections[key] === "string") ||
+                !Array.isArray(d.featureFlags) || !Array.isArray(d.traceability) ||
+                !Array.isArray(d.changes) || !strings(d.assumptions) ||
+                !Array.isArray(d.decisionRegister) || !record(d.humanReviewBrief)) {
+                errors.push("Continuation design must be a structured design snapshot with valid sections, registers, brief, stage0Revision, and SHA-256 evidenceDigest.");
+            } else if (baseValid && d.stage0Revision === stage0.revision && d.evidenceDigest !== digest(cont.evidence)) {
+                errors.push("Continuation design evidenceDigest must match digest(continuation.evidence) for the current Stage 0 revision.");
+            }
+        }
+    }
+    return errors;
+}
+
 export function validateStage0(args) {
     const s = args?.stage0;
     if (!record(s) || !nonempty(s.title) || !nonempty(s.revision)) {
@@ -929,42 +1092,8 @@ export function validateStage0(args) {
     }
     const baseValid = errors.length === 0;
     errors.push(...validateHumanDecisions(args.humanDecisions));
-    const cont = args.continuation;
-    if (cont !== undefined) {
-        if (!record(cont) || Object.keys(cont).some((key) => !["evidence", "design"].includes(key))) {
-            errors.push("Optional continuation must be an object containing evidence and optional design.");
-        } else if (cont.evidence === undefined) {
-            errors.push(cont.design !== undefined
-                ? "Continuation design requires continuation.evidence so provenance is complete."
-                : "Continuation requires a validated evidence snapshot.");
-        } else if (!record(cont.evidence)) {
-            errors.push("Continuation evidence must be a structured evidence snapshot.");
-        } else {
-            if (baseValid) {
-                const contEvidenceErrors = validateEvidence(cont.evidence, s, sources, prior);
-                if (contEvidenceErrors.length) {
-                    errors.push(...contEvidenceErrors.map((err) => `Continuation evidence invalid: ${err}`));
-                }
-            }
-            if (cont.design !== undefined) {
-                const d = cont.design;
-                const sha256Pattern = /^[0-9a-fA-F]{64}$/;
-                const legacyDesignFields = ["openDecisions", "blockingUnknowns", "unknowns", "conflicts"]
-                    .some((key) => Object.hasOwn(d ?? {}, key));
-                if (!record(d) || legacyDesignFields ||
-                    !nonempty(d.stage0Revision) || !nonempty(d.evidenceDigest) ||
-                    !sha256Pattern.test(d.evidenceDigest) ||
-                    !record(d.sections) || !sections.every((key) => typeof d.sections[key] === "string") ||
-                    !Array.isArray(d.featureFlags) || !Array.isArray(d.traceability) ||
-                    !Array.isArray(d.changes) || !strings(d.assumptions) ||
-                    !Array.isArray(d.decisionRegister) || !record(d.humanReviewBrief)) {
-                    errors.push("Continuation design must be a structured design snapshot with valid sections, registers, brief, stage0Revision, and SHA-256 evidenceDigest.");
-                } else if (baseValid && d.stage0Revision === s.revision && d.evidenceDigest !== digest(cont.evidence)) {
-                    errors.push("Continuation design evidenceDigest must match digest(continuation.evidence) for the current Stage 0 revision.");
-                }
-            }
-        }
-    }
+    errors.push(...validateHostProvenance(args.hostProvenance, s, sources, baseValid));
+    errors.push(...validateContinuation(args.continuation, s, sources, prior, baseValid));
     return errors;
 }
 
@@ -1038,24 +1167,101 @@ export function validateEvidence(evidence, stage0, sourceManifest, priorHumanRev
 
 function validateFeatureFlags(design, evidence) {
     const flags = design.featureFlags;
+    if (!Array.isArray(flags)) {
+        return ["Feature flag register featureFlags must be an array."];
+    }
     const repositories = new Set(evidence.sourceVerification.map((source) => source.repository));
     const ids = new Set(evidence.references.map((ref) => ref.id));
     const repositoryLinked = (references, repository) => linked(references, ids) &&
         references.some((id) => evidence.references.some((ref) => ref.id === id && ref.repository === repository));
-    if (!Array.isArray(flags) || !unique(flags.map((flag) => flag?.id)) ||
-        !unique(flags.map((flag) => JSON.stringify([flag?.repository, flag?.key]))) ||
-        flags.some((flag) => !record(flag) ||
-            !["id", "key", "repository", "framework", "owner", "configurationPolicy",
-                "productionEnablement", "testCohort", "rollback", "verification"].every((key) => nonempty(flag[key])) ||
-            !["defaultValue", "configurationFailureValue", "productionDefaultValue"].every((key) => flag[key] === false) ||
-            !repositories.has(flag.repository) || !repositoryLinked(flag.evidenceIds, flag.repository) ||
-            !Array.isArray(flag.entryPoints) || !flag.entryPoints.length ||
-            !unique(flag.entryPoints.map((point) => JSON.stringify([point?.repository, point?.entryPoint]))) ||
-            flag.entryPoints.some((point) => !record(point) ||
-                !["repository", "entryPoint", "guardPlacement", "disabledBehavior"].every((key) => nonempty(point[key])) ||
-                !repositories.has(point.repository) || !repositoryLinked(point.evidenceIds, point.repository)))) {
-        return ["Every feature flag requires a unique ID/key, pinned repository/framework evidence, owner, entry-point isolation, Boolean false defaults (code, configuration failure and production), and owned configuration/test/rollback/verification contracts."];
+    const errors = [];
+    const seenIds = new Set();
+    const seenRepoKeys = new Set();
+    const requiredFlagFields = [
+        "id", "key", "repository", "framework", "owner", "configurationPolicy",
+        "productionEnablement", "testCohort", "rollback", "verification",
+    ];
+    const defaultOffFields = ["defaultValue", "configurationFailureValue", "productionDefaultValue"];
+    const requiredEntryPointFields = ["repository", "entryPoint", "guardPlacement", "disabledBehavior"];
+    for (let i = 0; i < flags.length; i += 1) {
+        const flag = flags[i];
+        const prefix = `featureFlags[${i}]`;
+        if (!record(flag)) {
+            errors.push(`Feature flag ${prefix} must be an object.`);
+            continue;
+        }
+        for (const field of requiredFlagFields) {
+            if (!nonempty(flag[field])) {
+                errors.push(`Feature flag ${prefix}.${field} must be a non-empty string.`);
+            }
+        }
+        if (nonempty(flag.id)) {
+            if (seenIds.has(flag.id)) {
+                errors.push(`Feature flag ${prefix}.id "${flag.id}" duplicates an earlier feature flag ID.`);
+            } else {
+                seenIds.add(flag.id);
+            }
+        }
+        if (nonempty(flag.repository) && nonempty(flag.key)) {
+            const repoKey = JSON.stringify([flag.repository, flag.key]);
+            if (seenRepoKeys.has(repoKey)) {
+                errors.push(`Feature flag ${prefix} duplicates (repository, key) (${flag.repository}, ${flag.key}).`);
+            } else {
+                seenRepoKeys.add(repoKey);
+            }
+        }
+        for (const field of defaultOffFields) {
+            if (flag[field] !== false) {
+                errors.push(`Feature flag ${prefix}.${field} must be Boolean false (got ${JSON.stringify(flag[field])}).`);
+            }
+        }
+        if (nonempty(flag.repository) && !repositories.has(flag.repository)) {
+            errors.push(`Feature flag ${prefix}.repository "${flag.repository}" is not a pinned repository in evidence.sourceVerification.`);
+        }
+        if (!linked(flag.evidenceIds, ids)) {
+            errors.push(`Feature flag ${prefix}.evidenceIds must be a non-empty list of valid evidence reference IDs.`);
+        } else if (nonempty(flag.repository) && repositories.has(flag.repository) &&
+            !repositoryLinked(flag.evidenceIds, flag.repository)) {
+            errors.push(`Feature flag ${prefix}.evidenceIds must include at least one evidence reference from repository "${flag.repository}".`);
+        }
+        if (!Array.isArray(flag.entryPoints) || !flag.entryPoints.length) {
+            errors.push(`Feature flag ${prefix}.entryPoints must be a non-empty array.`);
+            continue;
+        }
+        const seenEntryPoints = new Set();
+        for (let j = 0; j < flag.entryPoints.length; j += 1) {
+            const point = flag.entryPoints[j];
+            const pointPrefix = `${prefix}.entryPoints[${j}]`;
+            if (!record(point)) {
+                errors.push(`Feature flag ${pointPrefix} must be an object.`);
+                continue;
+            }
+            for (const field of requiredEntryPointFields) {
+                if (!nonempty(point[field])) {
+                    const hint = field === "entryPoint" ? ' (exact key name is "entryPoint")' : "";
+                    errors.push(`Feature flag ${pointPrefix}.${field} must be a non-empty string${hint}.`);
+                }
+            }
+            if (nonempty(point.repository) && nonempty(point.entryPoint)) {
+                const pointKey = JSON.stringify([point.repository, point.entryPoint]);
+                if (seenEntryPoints.has(pointKey)) {
+                    errors.push(`Feature flag ${pointPrefix} duplicates (repository, entryPoint) (${point.repository}, ${point.entryPoint}).`);
+                } else {
+                    seenEntryPoints.add(pointKey);
+                }
+            }
+            if (nonempty(point.repository) && !repositories.has(point.repository)) {
+                errors.push(`Feature flag ${pointPrefix}.repository "${point.repository}" is not a pinned repository in evidence.sourceVerification.`);
+            }
+            if (!linked(point.evidenceIds, ids)) {
+                errors.push(`Feature flag ${pointPrefix}.evidenceIds must be a non-empty list of valid evidence reference IDs.`);
+            } else if (nonempty(point.repository) && repositories.has(point.repository) &&
+                !repositoryLinked(point.evidenceIds, point.repository)) {
+                errors.push(`Feature flag ${pointPrefix}.evidenceIds must include at least one evidence reference from repository "${point.repository}".`);
+            }
+        }
     }
+    if (errors.length) return errors;
     const flagIds = new Set(flags.map((flag) => flag.id));
     if (design.changes.some((change) => typeof change.runtimeBehaviorChange !== "boolean" ||
         !strings(change.flagIds) || !unique(change.flagIds) ||
@@ -1064,9 +1270,10 @@ function validateFeatureFlags(design, evidence) {
             : change.flagIds.length !== 0 || !nonempty(change.noFlagReason)))) {
         return ["Every runtime change must map to default-off feature flags with an empty noFlagReason; non-runtime/regression-only/deferred work needs an explicit reason and no flag mappings."];
     }
-    if (flags.some((flag) => !design.changes.some((change) =>
-        change.runtimeBehaviorChange && change.flagIds.includes(flag.id)))) {
-        return ["Feature flag contracts must be used by runtime changes; orphaned flags are not valid coverage."];
+    const orphaned = flags.filter((flag) => !design.changes.some((change) =>
+        change.runtimeBehaviorChange && change.flagIds.includes(flag.id)));
+    if (orphaned.length) {
+        return [`Feature flag contracts must be used by runtime changes; orphaned flags are not valid coverage (${orphaned.map((flag) => flag.id).join(", ")}).`];
     }
     return [];
 }
@@ -1113,7 +1320,7 @@ const renderDecisionSummary = (entries) => markdownTable(["Category / state", "B
 function revisionChanges(design, priorHumanReview) {
     if (!priorHumanReview) return "Initial human review; no earlier paired approval is reused.";
     const previous = priorHumanReview.design;
-    const changed = sections.filter((key) => previous.sections?.[key] !== design.sections[key]);
+    const changed = sections.filter((key) => previous.sections?.[key] !== design.sections?.[key]);
     const registers = ["changes", "featureFlags", "traceability", "assumptions", "decisionRegister"];
     const changedRegisters = registers.filter((key) => digest(previous[key] ?? null) !== digest(design[key]));
     return `Prior reviewed pair: ${priorHumanReview.revision} (${priorHumanReview.reference}).\n` +
@@ -1123,6 +1330,30 @@ function revisionChanges(design, priorHumanReview) {
         `Requirements revision changed: ${previous.stage0Revision !== design.stage0Revision}. ` +
         `Brief changed: ${digest(previous.humanReviewBrief) !== digest(design.humanReviewBrief)}.\n` +
         "This pair requires fresh human review; prior approval is not carried forward.";
+}
+
+const briefSectionSources = Object.freeze({
+    "Decisions needed from the human": "decisionRegister",
+    "Customer outcome, behavior and scope": "humanReviewBrief.outcomeAndScope + behaviorSummary + changes",
+    "Proposed architecture": "humanReviewBrief.architecture + flowDiagram",
+    "Evidence versus assumptions and unresolved questions": "humanReviewBrief.evidenceAndUncertainty + assumptions",
+    "Decision/status summary": "decisionRegister",
+    "Consequential risks and safeguards": "humanReviewBrief.risks",
+    "What changed since prior human review": "humanReviewBrief.changesSincePriorReview",
+});
+
+function briefSectionBreakdown(rendered) {
+    const parts = rendered.split(/(?=^## )/m);
+    const items = [];
+    for (const part of parts) {
+        const trimmed = part.trim();
+        if (!trimmed || !trimmed.startsWith("## ")) continue;
+        const newline = trimmed.indexOf("\n");
+        const heading = trimmed.slice(3, newline === -1 ? trimmed.length : newline).trim();
+        const source = briefSectionSources[heading];
+        items.push(`${heading}: ${wordCount(trimmed)}w/${trimmed.length}c${source ? ` (${source})` : ""}`);
+    }
+    return items.join("; ");
 }
 
 export function renderHumanReviewBrief(design, evidence, priorHumanReview) {
@@ -1136,13 +1367,13 @@ export function renderHumanReviewBrief(design, evidence, priorHumanReview) {
         "# Human Design Review Brief",
         `Paired revision: ${pairRevision(design, priorHumanReview)}. Human approval: pending. Design approval is not rollout approval.`,
         "## Decisions needed from the human",
-        ...entries.filter((entry) => entry.category === "design-acceptance").map((decision) =>
+        ...entries.filter((entry) => record(entry) && entry.category === "design-acceptance").map((decision) =>
             `### ${decision.id}: ${decision.question}\n` +
             `**Proposal:** ${decision.recommendation}\n` +
             `**Tradeoff:** ${decision.tradeoffs}\n` +
-            `**Rejected alternatives:** ${decision.rejectedAlternatives.join("; ")}\n` +
+            `**Rejected alternatives:** ${(Array.isArray(decision.rejectedAlternatives) ? decision.rejectedAlternatives : []).join("; ")}\n` +
             `**Owner:** ${decision.owner} · **Status:** ${decision.status} (gate: planning; human approval pending) · ` +
-            `**Changes:** ${decision.changeIds.join(", ")} · **Detail:** ${support(decision)}`),
+            `**Changes:** ${(Array.isArray(decision.changeIds) ? decision.changeIds : []).join(", ")} · **Detail:** ${support(decision)}`),
         "## Customer outcome, behavior and scope",
         content(brief.outcomeAndScope),
         markdownTable(["Situation", "Behavior"],
@@ -1155,7 +1386,7 @@ export function renderHumanReviewBrief(design, evidence, priorHumanReview) {
                 `${change.id} (${change.classification}; ${change.implementation})`,
                 `Baseline: ${change.baselineBehavior}\nProposed: ${change.requestedDelta}`,
                 change.runtimeBehaviorChange
-                    ? `Default-off: ${change.flagIds.join(", ")}`
+                    ? `Default-off: ${(Array.isArray(change.flagIds) ? change.flagIds : []).join(", ")}`
                     : `No runtime change: ${change.noFlagReason}`,
                 supportLink(`${change.id} detail`, `detailed-design.md#${anchor("change", change.id)}`, references),
             ])),
@@ -1182,32 +1413,35 @@ export function renderHumanReviewBrief(design, evidence, priorHumanReview) {
 
 export function validateHumanReviewBrief(design, evidence, priorHumanReview) {
     const brief = design.humanReviewBrief;
+    const invalidBriefError = "Human review brief requires supported outcome/scope, plain-language behaviorSummary rows, architecture/flow, owned design-acceptance decisions covering every change with alternatives/tradeoffs, evidence/uncertainties, all risk categories with justified N/A, and revision changes.";
+    if (!record(brief)) return [invalidBriefError];
     const decisions = collectDecisionRegister(design, evidence)
-        .filter((entry) => entry.category === "design-acceptance");
+        .filter((entry) => record(entry) && entry.category === "design-acceptance");
     const ids = new Set(evidence.references.map((ref) => ref.id));
     const supported = (item) => record(item) && linked(item.sectionIds, new Set(sections)) &&
         strings(item.evidenceIds) && unique(item.evidenceIds) && item.evidenceIds.every((id) => ids.has(id));
-    if (!record(brief) ||
-        !["outcomeAndScope", "architecture", "evidenceAndUncertainty"].every((key) =>
+    if (!["outcomeAndScope", "architecture", "evidenceAndUncertainty"].every((key) =>
             supported(brief[key]) && nonempty(brief[key].text)) ||
         !Array.isArray(brief.behaviorSummary) || !brief.behaviorSummary.length ||
         brief.behaviorSummary.some((row) => !record(row) || !nonempty(row.situation) || !nonempty(row.behavior)) ||
         !nonempty(brief.flowDiagram) || !nonempty(brief.changesSincePriorReview) ||
         Object.hasOwn(brief, "decisions") || !decisions.length ||
         decisions.some((decision) => !supported(decision)) ||
-        design.changes.some((change) => !decisions.some((decision) => decision.changeIds.includes(change.id))) ||
+        design.changes.some((change) => !decisions.some((decision) => Array.isArray(decision.changeIds) && decision.changeIds.includes(change.id))) ||
         !Array.isArray(brief.risks) || brief.risks.length !== riskCategories.length ||
         !unique(brief.risks.map((risk) => risk?.category)) ||
         brief.risks.some((risk) => !supported(risk) || !riskCategories.includes(risk.category) ||
             !["applicable", "not-applicable"].includes(risk.applicability) ||
             !["impact", "safeguards", "owner"].every((key) => nonempty(risk[key])))) {
-        return ["Human review brief requires supported outcome/scope, plain-language behaviorSummary rows, architecture/flow, owned design-acceptance decisions covering every change with alternatives/tradeoffs, evidence/uncertainties, all risk categories with justified N/A, and revision changes."];
+        return [invalidBriefError];
     }
     const rendered = renderHumanReviewBrief(design, evidence, priorHumanReview);
     const words = wordCount(rendered);
-    return words > briefWordBudget || rendered.length > briefCharacterBudget
-        ? [`Human review brief is ${words} words / ${rendered.length} characters; budget is ${briefWordBudget} words / ${briefCharacterBudget} characters. Rewrite without omitting approval-critical decisions, evidence, uncertainties or risks; never truncate.`]
-        : [];
+    if (words > briefWordLimit || rendered.length > briefCharacterLimit) {
+        const breakdown = briefSectionBreakdown(rendered);
+        return [`Human review brief is ${words} words / ${rendered.length} characters; target is ${briefWordBudget} words / ${briefCharacterBudget} characters (hard limit ${briefWordLimit} words / ${briefCharacterLimit} characters). Rewrite without omitting approval-critical decisions, evidence, uncertainties or risks; never truncate. Section breakdown: ${breakdown}.`];
+    }
+    return [];
 }
 
 function renderDetailedDesign(design, evidence, revision, appendices) {
@@ -1502,6 +1736,116 @@ export function buildReviewerPayload({
     };
 }
 
+function validateChanges(design, stage0, evidence) {
+    const changes = design.changes;
+    if (!Array.isArray(changes) || !changes.length) {
+        return ["Design changes register changes must be a non-empty array."];
+    }
+    const requirements = new Set(stage0.requirements.map((r) => r.id));
+    const sectionSet = new Set(sections);
+    const traces = new Map(evidence.scenarioTraces.map((t) => [t.id, t]));
+    const traceIdSet = new Set(traces.keys());
+    const ids = new Set(evidence.references.map((r) => r.id));
+    const allowedClassifications = classifications.filter((c) => c !== "unresolved");
+    const validImplementations = ["required", "regression-only", "deferred"];
+    const validCounterevidenceResults = ["confirmed-gap", "already-handled"];
+    const requiredTextFields = ["baselineBehavior", "requestedDelta", "necessity", "verification"];
+    const seenIds = new Set();
+    const errors = [];
+    for (let i = 0; i < changes.length; i += 1) {
+        const change = changes[i];
+        const prefix = `changes[${i}]`;
+        const label = record(change) && nonempty(change.id) ? `${prefix} (${change.id})` : prefix;
+        if (!record(change)) {
+            errors.push(`Change ${prefix} must be an object.`);
+            continue;
+        }
+        if (!nonempty(change.id)) {
+            errors.push(`Change ${prefix}.id must be a non-empty string.`);
+        } else if (seenIds.has(change.id)) {
+            errors.push(`Change ${label}.id "${change.id}" duplicates an earlier change ID.`);
+        } else {
+            seenIds.add(change.id);
+        }
+        const reqIdsValid = linked(change.requirementIds, requirements);
+        if (!reqIdsValid) {
+            errors.push(`Change ${label}.requirementIds must be a non-empty list of unique Stage 0 requirement IDs.`);
+        }
+        if (!linked(change.sectionIds, sectionSet)) {
+            errors.push(`Change ${label}.sectionIds must be a non-empty list of valid design section keys.`);
+        }
+        const traceIdsValid = linked(change.traceIds, traceIdSet);
+        if (!traceIdsValid) {
+            errors.push(`Change ${label}.traceIds must be a non-empty list of valid evidence.scenarioTraces IDs.`);
+        }
+        if (!linked(change.evidenceIds, ids)) {
+            errors.push(`Change ${label}.evidenceIds must be a non-empty list of valid evidence reference IDs.`);
+        }
+        if (!classifications.includes(change.classification)) {
+            errors.push(`Change ${label}.classification must be one of ${allowedClassifications.join(", ")} (got ${JSON.stringify(change.classification)}).`);
+        } else if (change.classification === "unresolved") {
+            errors.push(`Change ${label}.classification cannot be "unresolved"; unresolved necessity blocks design readiness.`);
+        }
+        if (!validImplementations.includes(change.implementation)) {
+            errors.push(`Change ${label}.implementation must be one of ${validImplementations.join(", ")} (got ${JSON.stringify(change.implementation)}).`);
+        }
+        for (const field of requiredTextFields) {
+            if (!nonempty(change[field])) {
+                errors.push(`Change ${label}.${field} must be a non-empty string.`);
+            }
+        }
+        if (change.classification === "preserve-existing" && change.implementation !== "regression-only") {
+            errors.push(`Change ${label} with classification "preserve-existing" requires implementation "regression-only" (got ${JSON.stringify(change.implementation)}).`);
+        }
+        if (["new-feature", "verified-defect"].includes(change.classification) && change.implementation !== "required") {
+            errors.push(`Change ${label} with classification "${change.classification}" requires implementation "required" (got ${JSON.stringify(change.implementation)}).`);
+        }
+        if (change.classification === "optional-improvement" && change.implementation !== "deferred") {
+            errors.push(`Change ${label} with classification "optional-improvement" requires implementation "deferred" (got ${JSON.stringify(change.implementation)}).`);
+        }
+        if (!record(change.counterevidence)) {
+            errors.push(`Change ${label}.counterevidence must be an object.`);
+        } else {
+            if (!linked(change.counterevidence.referenceIds, ids)) {
+                errors.push(`Change ${label}.counterevidence.referenceIds must be a non-empty list of valid evidence reference IDs.`);
+            }
+            if (!nonempty(change.counterevidence.searchSummary)) {
+                errors.push(`Change ${label}.counterevidence.searchSummary must be a non-empty string.`);
+            }
+            if (!nonempty(change.counterevidence.conclusion)) {
+                errors.push(`Change ${label}.counterevidence.conclusion must be a non-empty string.`);
+            }
+            if (!validCounterevidenceResults.includes(change.counterevidence.result)) {
+                errors.push(`Change ${label}.counterevidence.result must be one of ${validCounterevidenceResults.join(", ")} (got ${JSON.stringify(change.counterevidence.result)}).`);
+            } else {
+                if (change.classification === "preserve-existing" && change.counterevidence.result !== "already-handled") {
+                    errors.push(`Change ${label} with classification "preserve-existing" requires counterevidence.result "already-handled" (got ${JSON.stringify(change.counterevidence.result)}).`);
+                }
+                if (["new-feature", "verified-defect"].includes(change.classification) && change.counterevidence.result !== "confirmed-gap") {
+                    errors.push(`Change ${label} with classification "${change.classification}" requires counterevidence.result "confirmed-gap" (got ${JSON.stringify(change.counterevidence.result)}).`);
+                }
+                if (change.implementation === "required" && change.counterevidence.result === "already-handled") {
+                    errors.push(`Change ${label} with implementation "required" cannot have counterevidence.result "already-handled"; already-handled behavior must be preserve-existing/regression-only.`);
+                }
+            }
+        }
+        if (reqIdsValid && traceIdsValid) {
+            for (const reqId of change.requirementIds) {
+                if (!change.traceIds.some((traceId) => traces.get(traceId).requirementIds.includes(reqId))) {
+                    errors.push(`Change ${label}.traceIds (${change.traceIds.join(", ")}) must include at least one scenario trace covering requirement "${reqId}".`);
+                }
+            }
+        }
+    }
+    const uncovered = stage0.requirements
+        .filter((r) => !changes.some((c) => record(c) && Array.isArray(c.requirementIds) && c.requirementIds.includes(r.id)))
+        .map((r) => r.id);
+    if (uncovered.length) {
+        errors.push(`Stage 0 requirements are not covered by any entry in design.changes: ${uncovered.join(", ")}.`);
+    }
+    return errors;
+}
+
 export function validateDesign(design, stage0, evidence, priorHumanReview) {
     if (!record(design)) return ["Author returned no valid design."];
     const errors = [];
@@ -1530,33 +1874,15 @@ export function validateDesign(design, stage0, evidence, priorHumanReview) {
         errors.push(...validateDecisionRegister(collectDecisionRegister(design, evidence),
             { stage0, references: evidence.references, changes: design.changes }));
     }
-    const requirements = new Set(stage0.requirements.map((r) => r.id));
-    const traces = new Map(evidence.scenarioTraces.map((t) => [t.id, t]));
-    const changes = design.changes;
-    if (!Array.isArray(changes) || !changes.length || !unique(changes.map((c) => c?.id)) ||
-        changes.some((c) => !record(c) || !nonempty(c.id) ||
-            !linked(c.requirementIds, requirements) || !linked(c.sectionIds, new Set(sections)) ||
-            !linked(c.traceIds, new Set(traces.keys())) || !linked(c.evidenceIds, ids) ||
-            !classifications.includes(c.classification) || c.classification === "unresolved" ||
-            !["baselineBehavior", "requestedDelta", "necessity", "verification"].every((key) => nonempty(c[key])) ||
-            !record(c.counterevidence) || !linked(c.counterevidence.referenceIds, ids) ||
-            !nonempty(c.counterevidence.searchSummary) || !nonempty(c.counterevidence.conclusion) ||
-            !["confirmed-gap", "already-handled"].includes(c.counterevidence.result) ||
-            !["required", "regression-only", "deferred"].includes(c.implementation) ||
-            (c.classification === "preserve-existing" &&
-                (c.implementation !== "regression-only" || c.counterevidence.result !== "already-handled")) ||
-            (["new-feature", "verified-defect"].includes(c.classification) &&
-                (c.implementation !== "required" || c.counterevidence.result !== "confirmed-gap")) ||
-            (c.classification === "optional-improvement" && c.implementation !== "deferred") ||
-            (c.implementation === "required" && c.counterevidence.result === "already-handled") ||
-            c.requirementIds.some((id) => !c.traceIds.some((traceId) => traces.get(traceId).requirementIds.includes(id)))) ||
-        stage0.requirements.some((r) => !changes.some((c) => c.requirementIds.includes(r.id)))) {
-        errors.push("Every requirement/change needs a classified baseline/delta/necessity record, matching scenario traces and counterevidence; already-handled behavior is regression-only, optional work is deferred, and unresolved claims block readiness.");
-    } else {
+    errors.push(...validateChanges(design, stage0, evidence));
+    const changesSafe = Array.isArray(design.changes) && design.changes.every(record);
+    if (changesSafe) {
         errors.push(...validateFeatureFlags(design, evidence));
-        if (errors.length === 0) {
-            errors.push(...validateHumanReviewBrief(design, evidence, priorHumanReview));
-        }
+    }
+    const briefRenderSafe = Array.isArray(design.decisionRegister) && design.decisionRegister.every(record) &&
+        changesSafe && strings(design.assumptions);
+    if (!record(design.humanReviewBrief) || briefRenderSafe) {
+        errors.push(...validateHumanReviewBrief(design, evidence, priorHumanReview));
     }
     return errors;
 }
@@ -1597,9 +1923,113 @@ export function validateReview(review, design, evidence, sourceManifest = eviden
         ["id", "location", "evidence", "requiredChange"].every((key) => nonempty(f[key])));
 }
 
+function canRepairEvidence(evidence, evidenceErrors, stage0, sourceManifest, priorHumanReview) {
+    if (!Array.isArray(evidenceErrors) || !evidenceErrors.length) return false;
+    if (!record(evidence) || !Array.isArray(evidence.references) || !evidence.references.length ||
+        !Array.isArray(evidence.facts) || !evidence.facts.length ||
+        !Array.isArray(evidence.decisionRegister) ||
+        ["conflicts", "unknowns", "openDecisions", "blockingUnknowns"].some((key) => Object.hasOwn(evidence, key))) {
+        return false;
+    }
+    const approval = evidence.approvalVerification;
+    if (!record(approval) || approval.verified !== true || !nonempty(approval.rationale) ||
+        approval.revision !== stage0.revision || approval.reference !== stage0.approval.reference) {
+        return false;
+    }
+    if (priorHumanReview) {
+        const prior = evidence.priorReviewVerification;
+        if (!record(prior) || prior.verified !== true || !nonempty(prior.rationale) ||
+            prior.revision !== priorHumanReview.revision || prior.reference !== priorHumanReview.reference) {
+            return false;
+        }
+    }
+    const refs = evidence.references;
+    const sources = new Set(sourceManifest.map(sourceKey));
+    if (refs.some((r) => !record(r) ||
+        !["id", "repository", "revision", "path", "locator"].every((key) => nonempty(r[key])) ||
+        !sources.has(sourceKey(r))) || !unique(refs.map((r) => r?.id))) {
+        return false;
+    }
+    const verification = evidence.sourceVerification;
+    if (!Array.isArray(verification) || verification.length !== sources.size ||
+        verification.some((v) => !record(v) || !sources.has(sourceKey(v)) ||
+            v.verified !== true || !nonempty(v.rationale)) ||
+        !unique(verification.map(sourceKey))) {
+        return false;
+    }
+    const requirements = new Set(stage0.requirements.map((r) => r.id));
+    for (const entry of evidence.decisionRegister) {
+        if (!record(entry)) continue;
+        if (entry.status === "open" && (entry.category === "missing-requirement" || entry.category === "source-uncertainty")) {
+            return false;
+        }
+        if (Array.isArray(entry.requirementIds) && entry.requirementIds.some((id) => typeof id === "string" && !requirements.has(id))) {
+            return false;
+        }
+        if (entry.category === "missing-requirement" && entry.status === "resolved" &&
+            nonempty(entry.resolutionReference) && entry.resolutionReference !== stage0.approval.reference) {
+            return false;
+        }
+    }
+    const ids = new Set(refs.map((r) => r.id));
+    const resolvedUncertaintyIds = new Set(evidence.decisionRegister
+        .filter((entry) => record(entry) && nonempty(entry.id) &&
+            ["missing-requirement", "source-uncertainty"].includes(entry.category) && entry.status === "resolved")
+        .map((entry) => entry.id));
+    const traces = evidence.scenarioTraces;
+    const validStep = (step) => record(step) && nonempty(step.behavior) && linked(step.referenceIds, ids);
+    if (!Array.isArray(traces) || !traces.length || !unique(traces.map((t) => t?.id)) ||
+        traces.some((t) => !record(t) || !nonempty(t.id) || !linked(t.requirementIds, requirements) ||
+            !["scenario", "trigger", "conditions"].every((key) => nonempty(t[key])) ||
+            !Array.isArray(t.steps) || !t.steps.length || !t.steps.every(validStep) ||
+            !validStep(t.terminalOutcome) || t.status !== "verified" ||
+            Object.hasOwn(t, "unknowns") || !strings(t.uncertaintyIds) || !unique(t.uncertaintyIds) ||
+            t.uncertaintyIds.some((id) => !resolvedUncertaintyIds.has(id))) ||
+        stage0.requirements.some((r) => !traces.some((t) => t.requirementIds.includes(r.id)))) {
+        return false;
+    }
+    for (const trace of traces) {
+        const revisions = new Map();
+        for (const id of [...trace.steps, trace.terminalOutcome].flatMap((step) => step.referenceIds)) {
+            const ref = refs.find((r) => r.id === id);
+            if (revisions.has(ref.repository) && revisions.get(ref.repository) !== ref.revision) return false;
+            revisions.set(ref.repository, ref.revision);
+        }
+    }
+    return true;
+}
+
+function canonicalizeEvidenceValue(value) {
+    if (Array.isArray(value)) return value.map(canonicalizeEvidenceValue);
+    if (record(value)) {
+        return Object.fromEntries(
+            Object.keys(value).sort().map((key) => [key, canonicalizeEvidenceValue(value[key])]),
+        );
+    }
+    return value;
+}
+
+const preservedEvidenceRepairFields = ["references", "sourceVerification", "facts", "scenarioTraces"];
+
+function evidenceRepairViolations(original, repaired) {
+    if (!record(repaired)) return ["Evidence schema repair did not return a structured evidence object."];
+    const changed = preservedEvidenceRepairFields.filter(
+        (field) => JSON.stringify(canonicalizeEvidenceValue(original[field])) !== JSON.stringify(canonicalizeEvidenceValue(repaired[field])),
+    );
+    if (!changed.length) return [];
+    return [`Evidence schema repair modified preserved verified field(s): ${changed.join(", ")}. Repair may only fix schema or decisionRegister issues.`];
+}
+
 export const readyRecommendation = "Ready for human review";
 
 export async function runDesignFeature(ctx) {
+    let activePhase = null;
+    const phase = (title) => {
+        if (activePhase === title) return;
+        activePhase = title;
+        ctx.phase?.(title);
+    };
+    phase("Validate Stage 0");
     const stage0Errors = validateStage0(ctx.args);
     const history = [];
     const referenceDiscoveries = [];
@@ -1634,6 +2064,7 @@ export async function runDesignFeature(ctx) {
         ? normalizeHumanDecisions(ctx.args?.humanDecisions)
         : null;
     const packet = (recommendation, reasons) => {
+        phase("Human gate packet");
         const currentEvidence = availableEvidence();
         const parts = [currentEvidence, design].filter((part) => part !== null && part !== undefined);
         const entries = !(evidenceAttempted && !record(currentEvidence)) && !(designAttempted && !record(design)) &&
@@ -1685,9 +2116,18 @@ export async function runDesignFeature(ctx) {
         `${boundaries}\n${task}\nDATA:\n${JSON.stringify(data)}`,
         schema ? { label, schema } : { label },
     );
+    phase("Gather evidence");
     if (input.continuation?.evidence) {
         evidence = JSON.parse(JSON.stringify(input.continuation.evidence));
     } else {
+        const approvalPromptGuidance = input.hostProvenance?.approvalVerification
+            ? `Stage 0 approval provenance is already host-verified by software-factory-host for exact revision ${stage0.revision} (${stage0.approval.reference}); you do not need to re-verify or fail on approval provenance (\`software_factory_approval_evidence\` remains available if needed for audit). Use \`software_factory_documentation\` only for HTTPS documentation URLs explicitly cited in Stage 0.`
+            : `Approval provenance and blocking requirements ambiguities must be checked, not inferred.
+Call \`software_factory_approval_evidence\` (with the active featureId and executionId) to inspect
+the host-recorded approval evidence instead of guessing local filesystem paths; use
+\`software_factory_documentation\` only for HTTPS documentation URLs explicitly cited in Stage 0.
+Set approvalVerification.verified only if the human approval record can actually be inspected
+and binds to the exact revision; report the record reference, revision, and verification rationale.`;
         evidence = await step("evidence", async () => parseEvidenceOutput(await ask("Repository evidence",
             `Inspect ALL available Android repos (Authenticator, MSAL, Common/common4j,
 Broker/broker4j, ADAL, OneAuth, 1ES-Pipelines) and relevant designs. Record exact source revisions, paths,
@@ -1724,12 +2164,7 @@ to these SAME records, never separate prose unknowns. Verified traces may link o
 requirements/source records. Unresolved baseline paths remain unresolved and block authoring even if a
 record is mislabeled as a release check. Never place future design decisions (IPC contract shape,
 timeouts, flag wiring, build-time verification) inside scenarioTraces as unresolved baseline blockers.
-Approval provenance and blocking requirements ambiguities must be checked, not inferred.
-Call \`software_factory_approval_evidence\` (with the active featureId and executionId) to inspect
-the host-recorded approval evidence instead of guessing local filesystem paths; use
-\`software_factory_documentation\` only for HTTPS documentation URLs explicitly cited in Stage 0.
-Set approvalVerification.verified only if the human approval record can actually be inspected
-and binds to the exact revision; report the record reference, revision, and verification rationale.
+${approvalPromptGuidance}
 If priorHumanReview is supplied, independently inspect its reference and verify that it records
 human review of the exact prior paired revision/snapshot. Return priorReviewVerification with
 verified, revision, reference and rationale; unresolved provenance blocks a claimed review delta.
@@ -1805,10 +2240,40 @@ Schema requirements:
 - Include all fields on every \`decisionRegister\` entry (use \`""\` or \`[]\` when empty).
 - Never emit \`design-acceptance\` records in Stage 1 evidence — \`design-acceptance\` requires authored \`changeIds\`, \`recommendation\`, \`rejectedAlternatives\`, and \`tradeoffs\`, so it belongs to the Stage 2 design author.`,
             undefined, { stage0, sourceManifest, humanDecisions, priorHumanReview, context: input.context }),
-            stage0, sourceManifest, priorHumanReview));
+            stage0, sourceManifest, priorHumanReview, input.hostProvenance));
     }
     evidenceAttempted = true;
-    const evidenceErrors = validateEvidence(evidence, stage0, sourceManifest, priorHumanReview);
+    let evidenceErrors = validateEvidence(evidence, stage0, sourceManifest, priorHumanReview);
+    if (evidenceErrors.length && JSON.stringify(ctx.args) === approved &&
+        canRepairEvidence(evidence, evidenceErrors, stage0, sourceManifest, priorHumanReview)) {
+        const repaired = await step(`evidence-repair-${digest(evidenceErrors)}`, async () => parseEvidenceOutput(
+            await ask("Evidence schema repair",
+                `Repair ONLY the listed schema or decisionRegister validation errors in the Stage 1 evidence metadata below.
+Preserve all verified source references, sourceVerification entries, facts, and scenarioTraces.
+Do NOT invent new unverified source references, do NOT alter sourceManifest pins, do NOT fabricate approval provenance, and do NOT hide genuine baseline uncertainties or unresolved traces.
+Specifically:
+- Never emit \`design-acceptance\` records in Stage 1 evidence (remove or recategorize only if genuinely a \`release-check\`; authored \`design-acceptance\` belongs in Stage 2).
+- Every \`decisionRegister\` entry must include all required fields (\`id\`, \`category\`, \`status\`, \`question\`, \`owner\`, \`requirementIds\`, \`changeIds\`, \`sectionIds\`, \`evidenceIds\`, \`recommendation\`, \`rejectedAlternatives\`, \`tradeoffs\`, \`resolution\`, \`resolutionReference\`) with NO extra keys.
+- \`sectionIds\` must use exact camelCase keys from: ${sections.join(", ")}.
+- \`assumptions\` must be \`string[]\`.
+- Open records must have empty \`resolution\` and \`resolutionReference\` (\`""\`).
+- Resolved \`source-uncertainty\` records must cite an existing pinned reference ID that is ALSO listed in \`evidenceIds\` as \`resolutionReference\`, with a non-empty \`resolution\`.
+- Resolved \`missing-requirement\` records must cite the exact Stage 0 approval reference (\`${stage0.approval.reference}\`) as \`resolutionReference\`, with a non-empty \`resolution\`.
+- \`release-check\` records must remain \`status: "open"\`.
+Return the complete repaired \`## Evidence Metadata\` fenced \`\`\`json block (or JSON object matching the evidence schema).`,
+                undefined, { evidence, evidenceErrors, stage0, sourceManifest, priorHumanReview }),
+            stage0, sourceManifest, priorHumanReview, input.hostProvenance,
+        ));
+        if (record(repaired)) {
+            const preservationErrors = evidenceRepairViolations(evidence, repaired);
+            if (preservationErrors.length) {
+                evidenceErrors = [...evidenceErrors, ...preservationErrors];
+            } else {
+                evidence = repaired;
+                evidenceErrors = validateEvidence(evidence, stage0, sourceManifest, priorHumanReview);
+            }
+        }
+    }
     if (evidenceErrors.length) return packet("needs clarification", evidenceErrors);
     if (JSON.stringify(ctx.args) !== approved) {
         return packet("NO-GO", ["Approved input or source manifest changed during evidence gathering; start a new run."]);
@@ -1827,6 +2292,10 @@ Also keep that rendered output within ${briefCharacterBudget} characters; long u
 a way to evade the word budget. Both budgets are gates, not truncation operations.
 Never silently omit approval-critical information to fit the budget. Rewrite concisely; if completeness
 cannot fit, report the limitation rather than concealing risks. No artificial physical-page enforcement.
+Remember that design.changes (baselineBehavior, requestedDelta, noFlagReason), decisionRegister
+(question, recommendation, tradeoffs, rejectedAlternatives), and assumptions are auto-rendered into
+the brief and count directly toward the ${briefWordBudget}-word / ${briefCharacterBudget}-character cap—keep
+those fields concise and put exhaustive details in the 13 detailed Markdown sections.
 Put owned decisions in decisionRegister, NOT in humanReviewBrief.decisions or legacy openDecisions/
 blockingUnknowns arrays. This is one register composed of immutable evidence entries and new author
 entries with globally unique IDs; never copy, shadow, delete or change an evidence entry.
@@ -1921,7 +2390,8 @@ Adopt the Android Auth Flighting Standard (Team Defaults) automatically:
   or requiring a custom staleness/TTL cap), and document any intentional deviation explicitly in
   sections.featureFlagsAndIsolation and humanReviewBrief.
 Each flag records its proposed/verified key, owning repository, existing framework, owner, source
-evidence and guarded entryPoints with pinned repository evidence, guardPlacement and disabledBehavior.
+evidence (evidenceIds) and guarded entryPoints (each with exact keys repository, entryPoint,
+guardPlacement, disabledBehavior, and pinned evidenceIds).
 Production stays off until separately approved enablement; distinguish the binary default from remote
 configuration overrides and the effective resolved value.
 Specify configurationPolicy for missing/invalid/unavailable/expired configuration and override/cache
@@ -2066,9 +2536,24 @@ Write all 13 design sections directly in Markdown using these exact \`##\` secti
 ${markdownSectionHeadingList}
 
 After section 13, end with \`## Design Metadata\` containing a single fenced \`\`\`json block with ONLY
-the structured registers and Human Design Review Brief (do NOT repeat section prose, stage0Revision, or evidenceDigest—the host stamps revisions and digests automatically):
+the structured registers and Human Design Review Brief (do NOT repeat section prose, stage0Revision, or evidenceDigest—the host stamps revisions and digests automatically; use "featureFlags": [] ONLY when no runtime behavior changes exist):
 {
-  "featureFlags": [],
+  "featureFlags": [{
+    "id": "F1", "key": "<flagKey>", "repository": "<pinnedRepo>", "framework": "<existingFramework>", "owner": "<owner>",
+    "defaultValue": false, "configurationFailureValue": false, "productionDefaultValue": false,
+    "evidenceIds": ["E1"],
+    "entryPoints": [{
+      "repository": "<pinnedRepo>", "entryPoint": "<class/method entry point>",
+      "guardPlacement": "<before any new state or side effects>",
+      "disabledBehavior": "<preserves existing behavior with zero new side effects>",
+      "evidenceIds": ["E1"]
+    }],
+    "configurationPolicy": "<missing/invalid/unavailable config resolves false>",
+    "productionEnablement": "<owner and separate enablement approval>",
+    "testCohort": "<approved enabled E2E test cohort>",
+    "rollback": "<owner, triggers, immediate OFF for new/uncommitted boundaries>",
+    "verification": "<code-review and CI evidence for off/on/failure/rollback>"
+  }],
   "traceability": [{ "requirementId": "R1", "sectionIds": ["requirements"], "evidenceIds": ["E1"], "verification": "<how verified>" }],
   "changes": [{
     "id": "C1", "requirementIds": ["R1"], "sectionIds": ["componentsInterfacesCompatibility"], "traceIds": ["T1"], "evidenceIds": ["E1"],
@@ -2103,6 +2588,7 @@ Schema requirements:
 - \`sectionIds\` across \`traceability\`, \`changes\`, \`decisionRegister\`, and \`humanReviewBrief\` MUST use ONLY exact camelCase keys from: ${sections.join(", ")}.`;
     const designStep = (key, producer) => step(`${digest(availableEvidence())}-${key}`, producer);
     let lastReviewedDesign = null;
+    phase("Author and validate design");
     designAttempted = true;
     if (input.continuation?.design) {
         design = await designStep("continuation-revision", async () => parseDesignOutput(
@@ -2152,6 +2638,7 @@ Rebind stage0Revision to stage0.revision and evidenceDigest to the supplied evid
                 stage0, sourceManifest, humanDecisions, evidence: currentEvidence, design,
                 renderedPair, priorHumanReview, priorReviews: history, reviewDelta, context: input.context,
             });
+            phase("Independent review and bounded fixes");
             const review = await designStep(`independent-review-${round}-${digest(design)}-${digest(history)}`, async () => normalizeReviewOutput(
                 await ask("Independent design reviewer",
                     `Independently inspect the repository evidence and design, not just the author's claims.
@@ -2342,6 +2829,7 @@ Do not waive criteria or silently downgrade findings. Open requirements/source u
         }
         if (round === 2) return packet("NO-GO", ["Unresolved validation or review findings after two fix iterations."]);
         fixes++;
+        phase("Independent review and bounded fixes");
         const nextEvidence = availableEvidence();
         design = await designStep(`fix-${fixes}-${digest(history)}`, async () => parseDesignOutput(
             await ask("Design revision",
@@ -2374,6 +2862,7 @@ export const workflowDefinition = {
                 context: text,
                 humanDecisions: list(humanDecisionSchema),
                 continuation: continuationSchema,
+                hostProvenance: hostProvenanceSchema,
                 priorHumanReview: object({ revision: text, reference: text, design: designSchema,
                     priorReviewContext: { anyOf: [{ type: "null" }, object({ revision: text, reference: text })] } }),
             },

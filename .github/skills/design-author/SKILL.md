@@ -13,10 +13,29 @@ feature lifecycle; this skill is an entry point, not a phase coordinator.
 1. Read the actual host capabilities and resolve the stable feature ID, or save
    the new brief with `software_factory_create_feature`.
 2. Review requirements and engineering design tasks. Save chosen criteria and
-   explicitly publish to an existing ADO Feature, then obtain genuine approval
-   of the exact shared scope with the requirements approval tool.
-3. Preview `start_workflow` with `workflow: "design"` and obtain the separate
-   execution confirmation. Continue only through the owning native run.
+   explicitly publish via `publish_feature` (exact keys: `kind`, `featureId`,
+   `target`, optional `approve`, `startDesign`, `limits` — no `expectedRevision`
+   or `requestId`). If the user has not already supplied an ADO Feature ID, ask
+   **one single-field `ask_user` string question** (never split into two
+   properties such as a radio selector plus a separate `existing_feature_id`
+   field, because `ask_user` paginates each property onto its own screen) with
+   `oneOf: [{ const: "create_new", title: "Create a new ADO Feature (Recommended)" }]`
+   and `default: "create_new"`, so the user can either click to create a new ADO
+   Feature (`target: { create: true }`) or enter an existing numeric ADO Feature
+   ID (`target: { workItemId, ... }`) in `ask_user`'s custom-answer input on that
+   same screen. When publishing a design-ready draft, **default to `approve: true,
+   startDesign: true`** on `publish_feature` (unless the user explicitly asked to
+   only publish without approving or starting design) so Factory immediately
+   presents ONE combined confirmation card (`"Publish, approve scope, and start
+   design?"`) instead of back-to-back `publish_feature` -> `approve_requirements`
+   -> `start_workflow` cards; **never ask a separate `"Publish, approve scope, and
+   start design in one step?"` Yes/No question via `ask_user`** (the combined
+   confirmation card itself lets the user confirm, request changes, or decline).
+   Only if the user explicitly asked for publish-only should you publish first and
+   separately request approval with the requirements approval tool.
+3. If design was not started via combined `publish_feature`, preview
+   `start_workflow` with `workflow: "design"` and obtain the separate execution
+   confirmation. Continue only through the owning native run.
 4. The design run ends before approval. Present its saved ADO-backed artifact and
    genuine design approval gate. Approval allows a separate planning run, not resume.
 
@@ -67,7 +86,7 @@ pending and planning not yet authorized; only a genuine separately recorded
 exact-revision human approval can establish approval for planning. No UI is involved.
 
 Independently check consistency/completeness; target ten minutes within the complete
-rendered 1,800-word/16,000-character budget without silently omitting critical
+rendered 1,800-word/16,000-character target (hard ceiling 2,200 words / 20,000 characters) without silently omitting critical
 information. Render detailed registers as readable tables rather than duplicate
 machine JSON dumps. Publish both Markdown artifacts and all hash-bound design/evidence
 appendices together in their original relative layout; preserve their exact bytes

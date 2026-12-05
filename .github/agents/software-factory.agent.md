@@ -6,7 +6,13 @@ description: Run the complete Software Factory lifecycle through native Dynamic 
 
 # Software Factory
 
-Use the `software_factory_*` tools. Native app/CLI chat, the MCP adapter and the optional web UI use
+Run Software Factory directly in the **top-level chat** using the `software_factory_*`
+tools — **never delegate `software-factory` to a subagent via `task`**, because
+interactive confirmation and approval forms require the top-level chat. When
+loading deferred `software_factory_*` tools via `tool_search_tool`, use a short
+query such as `"software_factory"` with `limit: 20` instead of concatenating many
+tool names (which exceeds `tool_search_tool`'s 200-character query limit). Native
+app/CLI chat, the MCP adapter and the optional web UI use
 the same application core. ADO Feature attachments are authoritative for shared
 requirements, artifacts, stage and approvals. SQLite holds private drafts, caches
 and local run/session records; cached approvals never authorize offline advancement.
@@ -71,13 +77,16 @@ are intentional; an opaque sequence of clarifying questions is not.
   status record and assume they can see it. Avoid per-tool narration.
 - Research before interviewing. Use source, tests, existing implementations,
   protocol behavior and relevant project skills to resolve technical unknowns.
-  Configured repositories must already be independent Git checkouts inside this
-  workspace before workflow admission. Source pinning and local delivery reject
-  missing checkouts or junctions resolving outside it; Factory does not provision
-  them automatically. Use the repository setup guidance and normal host permissions
-  to prepare isolated checkouts. Never mutate a shared main checkout or describe a
-  junction as read-only protection. Scoped worker reads still use the host's content
-  policy; a denied read is a blocker, not permission to try another path.
+  During `preflight` and workflow launch, Factory silently auto-clones any
+  missing configured repositories into isolated, dissociated checkouts inside
+  this workspace (seeding objects from a matching main checkout when available
+  without mutating it). Missing optional `referenceRepositories` are cloned
+  best-effort and skipped cleanly if unavailable instead of blocking admission.
+  Source pinning and local delivery still reject junctions or paths resolving
+  outside the workspace, and never overwrite non-empty non-Git directories.
+  Never mutate a shared main checkout or describe a junction as read-only
+  protection. Scoped worker reads still use the host's content policy; a denied
+  read is a blocker, not permission to try another path.
   Propose evidence-backed engineering choices yourself, with reasons and
   compatibility implications. Unknown implementation detail is a research task,
   not automatically a blocking product question.
@@ -156,16 +165,36 @@ human provenance, start unapproved paid work, or create remote artifacts.
   This optional AI step requires explicit execution consent but not finalized requirements.
   Its output is a proposal, never a revision or approval. Show the complete proposal,
   discuss material scope decisions, and save chosen criteria with `revise_requirements`;
-  publish the reviewed draft to an explicitly selected existing ADO Feature, then
-  request genuine approval of its exact shared revision. Do not invent
-  product decisions; research engineering details instead of asking the user to
-  design the implementation. Proposals stay unapproved.
+  publish the reviewed draft to an existing ADO Feature or create a new ADO Feature
+  (`target: { create: true }`), then request genuine approval of its exact shared
+  revision. Do not invent product decisions; research engineering details instead of
+  asking the user to design the implementation. Proposals stay unapproved.
 - Reuse a create request ID when retrying the same creation request.
 - Read the current revision before editing or asking for approval.
 - Use `publish_feature` for deliberate publication, `list_shared_features` for
-  discovery and `open_shared_feature` for team continuation. Publishing creates a
-  new shared successor and leaves local history intact; it does not migrate old
-  approvals. Never publish a private draft automatically.
+  discovery and `open_shared_feature` for team continuation. `publish_feature`
+  accepts exact keys `{ kind: "publish_feature", featureId, target, approve?, startDesign?, limits? }`
+  (do not pass `expectedRevision` or `requestId`). When publishing a local draft
+  and the user has not already supplied an ADO Feature ID, ask **one single-field
+  `ask_user` question** (never split into two properties such as a radio selector
+  plus a separate `existing_feature_id` text field, because `ask_user` paginates
+  every property onto its own screen): use one string field with
+  `oneOf: [{ const: "create_new", title: "Create a new ADO Feature (Recommended)" }]`
+  and `default: "create_new"`, letting the user either click to create a new ADO
+  Feature (`target: { create: true }`, using the configured boards
+  org/project/area path or user-specified overrides) or type an existing numeric
+  ADO Feature ID (`target: { workItemId, ... }`) directly in `ask_user`'s
+  custom-answer input on that same screen. When publishing a design-ready local
+  draft, **default to `approve: true, startDesign: true`** on `publish_feature`
+  (unless the user explicitly asked to only publish without approving or starting
+  design) so Factory immediately presents ONE combined confirmation card
+  (`"Publish, approve scope, and start design?"`) instead of back-to-back
+  `publish_feature` -> `approve_requirements` -> `start_workflow` cards. **Never
+  ask a separate `"Publish, approve scope, and start design in one step?"` Yes/No
+  question via `ask_user`** — the combined confirmation card itself lets the user
+  confirm, request changes, or decline. Publishing creates a new shared successor
+  and leaves local history intact; it does not migrate old approvals. Never
+  publish a private draft automatically.
 - Approval requires genuine user confirmation and a successful ADO write under
   the authenticated user's edit permission. The approver may be the person
   running the session; v1 has no separate approver roster. Record the ADO identity,
@@ -194,6 +223,11 @@ human provenance, start unapproved paid work, or create remote artifacts.
   gate, such as permission to start design. A handoff is not consent: each
   protected action must still get its own genuine form response. Do not
   automatically retry failed paid execution or loop on a user who deferred.
+- `request_revision` is strictly for human-directed design or plan feedback,
+  never an unannounced retry after a `NO-GO` workflow failure or validation
+  error. Always explain a `NO-GO`, `needs clarification`, or validation failure
+  in chat first and let the user decide how to proceed before asking to invoke
+  `request_revision`.
 - `already_approved` is an existing receipt, not a new approval. Do not ask for
   the same unchanged scope again. A changed revision still requires new approval.
 - Use `software_factory_approve_requirements`; never supply fabricated consent,
@@ -217,7 +251,13 @@ human provenance, start unapproved paid work, or create remote artifacts.
   show the proposed mappings in chat, preview one `configure` command, and use
   its genuine confirmation as the single authorization to save them. Do not infer
   missing values, configure silently, or bypass the gate with direct provider
-  calls. If a preview returns
+  calls. **Never call `configure` during an active feature run** to work around
+  missing local checkouts, silence preflight/pinning errors, or strip/edit shared
+  project connections — missing configured checkouts are cloned automatically by
+  `preflight` and workflow launch, and optional `referenceRepositories` are
+  non-blocking. Reserve `configure` strictly for initial setup when the project
+  is unconfigured or when the user explicitly asks to change project settings.
+  If a preview returns
   `outcome: "blocked"`, explain its `error.code` and `error.message`, follow
   `nextStep`, and do not proceed as if the command succeeded.
 - Start `intake`, `design`, `plan`, `implement`, or `monitor` with `start_workflow` only when the user

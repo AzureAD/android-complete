@@ -1,13 +1,13 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { FactoryError, object, text } from "../core/contracts.ts";
 import { jsonValue, type Configuration, type Json, type LocalPublicationBinding, type ObserverEffectPlan, type ObserverMutation, type PlannedItem, type PublicationSource, type PullRequest, type RepositoryTarget, type WorkItem } from "../core/lifecycle-contracts.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "./provider.ts";
-import { ensureSubrepoWorktree } from "../core/runtime-health.ts";
+import { ensureSubrepoWorktree, resolveRepositoryRoot } from "../core/runtime-health.ts";
 import { systemRunner, type CommandRunner } from "./cli.ts";
 import { verifyPublicationSource } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { renderObserverDescription, retryFailedAdoBuildStages, staleAdoBuildPolicies } from "../../../.github/extensions/CodeFeature/observer.mjs";
@@ -19,6 +19,31 @@ const escapeHtml = (value: string) => value.replaceAll("&", "&amp;").replaceAll(
 const segment = (value: string) => encodeURIComponent(value);
 const wiql = (value: string) => value.replaceAll("'", "''");
 const gitObjectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function assertSafeBranchName(branch: string): void {
+    const trimmed = branch.trim();
+    if (
+        !trimmed ||
+        trimmed !== branch ||
+        trimmed.startsWith("-") ||
+        trimmed.startsWith("/") ||
+        trimmed.endsWith("/") ||
+        trimmed.endsWith(".") ||
+        trimmed.includes("..") ||
+        trimmed.includes("//") ||
+        trimmed.includes("@{") ||
+        /[\s~^:?*\[\\\x00-\x1f\x7f]/.test(trimmed) ||
+        trimmed.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock"))
+    ) {
+        throw new FactoryError("invalid_configuration", `The configured baseBranch "${branch}" is not a safe Git branch name.`, 400);
+    }
+}
+
+function isInsidePath(root: string, candidate: string): boolean {
+    const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+    const rel = path.relative(normalize(root), normalize(candidate));
+    return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
 
 function deduplicateGitHubCheckRuns(rawRuns: Record<string, unknown>[]): Record<string, unknown>[] {
     if (rawRuns.length <= 1) return rawRuns;
@@ -435,6 +460,157 @@ export class ExternalProvider implements Provider {
         });
     }
 
+    private async isolatedGitEnv(repo: RepositoryTarget, tempDir: string): Promise<{ env: NodeJS.ProcessEnv; canonicalRemote: string }> {
+        const env = stripGitHubAuthEnv();
+        for (const name of Object.keys(env)) if (/^GIT_/i.test(name)) delete env[name];
+        const token = repo.provider === "github" ? await this.githubToken(repo) : await this.adoToken();
+        const authorization = repo.provider === "github"
+            ? `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`
+            : `AUTHORIZATION: bearer ${token}`;
+        Object.assign(env, {
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: path.join(tempDir, "no-global-config"),
+            GIT_TERMINAL_PROMPT: "0",
+            GCM_INTERACTIVE: "Never",
+            GIT_CONFIG_COUNT: "3",
+            GIT_CONFIG_KEY_0: `http.https://${repo.hostname}/.extraheader`,
+            GIT_CONFIG_VALUE_0: authorization,
+            GIT_CONFIG_KEY_1: "http.followRedirects",
+            GIT_CONFIG_VALUE_1: "false",
+            GIT_CONFIG_KEY_2: "core.longpaths",
+            GIT_CONFIG_VALUE_2: "true",
+        });
+        let canonicalRemote: string;
+        if (repo.provider === "github") {
+            canonicalRemote = `https://${repo.hostname}/${repo.slug}.git`;
+        } else {
+            const parts = repo.slug.split("/");
+            if (parts.length !== 3 || parts.some((part) => !part)) {
+                throw new FactoryError("invalid_configuration", "ADO repository mapping is incomplete.", 400);
+            }
+            canonicalRemote = `https://dev.azure.com/${parts.slice(0, 2).map(segment).join("/")}/_git/${segment(parts[2]!)}`;
+        }
+        return { env, canonicalRemote };
+    }
+
+    async ensureLocalRepository(repo: RepositoryTarget, workspace: string): Promise<string> {
+        const canonicalWorkspace = realpathSync(workspace);
+        const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+        const rawLocalPath = repo.localPath.trim();
+        if (!rawLocalPath) {
+            throw new FactoryError("invalid_configuration", "Repository localPath is required.", 400);
+        }
+        const target = path.resolve(canonicalWorkspace, rawLocalPath);
+        if (!isInsidePath(canonicalWorkspace, target)) {
+            throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${repo.localPath} resolves outside the workspace.`, 409);
+        }
+        if (normalize(target) === normalize(canonicalWorkspace)) {
+            if (existsSync(path.join(canonicalWorkspace, ".git"))) {
+                return canonicalWorkspace;
+            }
+            throw new FactoryError("source_repository_missing", `The configured repository at ${repo.localPath} has no Git checkout.`, 409);
+        }
+        // Verify no existing ancestor symlink/junction escapes the workspace before creating or inspecting target.
+        let ancestor = path.dirname(target);
+        while (!existsSync(ancestor)) {
+            const next = path.dirname(ancestor);
+            if (next === ancestor) break;
+            ancestor = next;
+        }
+        if (!existsSync(ancestor) || !isInsidePath(canonicalWorkspace, realpathSync(ancestor))) {
+            throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${repo.localPath} resolves outside the workspace.`, 409);
+        }
+        let targetStat: ReturnType<typeof lstatSync> | null = null;
+        try {
+            targetStat = lstatSync(target);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+        }
+        if (targetStat) {
+            if (targetStat.isSymbolicLink() && !existsSync(target)) {
+                throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${repo.localPath} is a broken symbolic link.`, 409);
+            }
+            const canonicalTarget = realpathSync(target);
+            if (!isInsidePath(canonicalWorkspace, canonicalTarget) || normalize(canonicalTarget) === normalize(canonicalWorkspace)) {
+                throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${repo.localPath} resolves outside the workspace.`, 409);
+            }
+            if (!statSync(canonicalTarget).isDirectory()) {
+                throw new FactoryError("local_repository_invalid", `The configured path ${repo.localPath} exists and is not a directory.`, 409);
+            }
+            if (existsSync(path.join(canonicalTarget, ".git"))) {
+                const gitRoot = await this.runner.run("git", ["rev-parse", "--show-toplevel"], { cwd: canonicalTarget });
+                if (normalize(realpathSync(gitRoot)) !== normalize(canonicalTarget)) {
+                    throw new FactoryError("local_repository_invalid", `The configured localPath ${repo.localPath} is not the Git checkout root.`, 409);
+                }
+                return canonicalTarget;
+            }
+            if (targetStat.isSymbolicLink()) {
+                throw new FactoryError("local_repository_invalid", `Refusing to replace symbolic link at ${repo.localPath} without a Git checkout.`, 409);
+            }
+            const entries = readdirSync(canonicalTarget);
+            if (entries.length > 0) {
+                throw new FactoryError("local_repository_invalid", `Refusing to clone into non-empty directory ${repo.localPath} without a .git checkout.`, 409);
+            }
+            rmdirSync(target);
+        }
+
+        assertSafeBranchName(repo.baseBranch);
+        const parentDir = path.dirname(target);
+        mkdirSync(parentDir, { recursive: true });
+        if (!isInsidePath(canonicalWorkspace, realpathSync(parentDir))) {
+            throw new FactoryError("source_repository_outside_workspace", `The parent directory for ${repo.localPath} resolves outside the workspace.`, 409);
+        }
+
+        let seed: string | null = null;
+        try {
+            const mainRoot = resolveRepositoryRoot(canonicalWorkspace);
+            if (normalize(mainRoot) !== normalize(canonicalWorkspace)) {
+                const seedCandidate = path.resolve(mainRoot, rawLocalPath);
+                if (isInsidePath(mainRoot, seedCandidate) && existsSync(path.join(seedCandidate, ".git"))) {
+                    const canonicalSeed = realpathSync(seedCandidate);
+                    if (isInsidePath(mainRoot, canonicalSeed) && normalize(canonicalSeed) !== normalize(mainRoot)) {
+                        const seedOrigin = await this.runner.run("git", ["remote", "get-url", "origin"], { cwd: canonicalSeed });
+                        if (sameOrigin(seedOrigin, repo)) {
+                            seed = canonicalSeed;
+                        }
+                    }
+                }
+            }
+        } catch {
+            seed = null;
+        }
+
+        const tempDir = mkdtempSync(path.join(os.tmpdir(), "software-factory-clone-"));
+        let cloneAttempted = false;
+        try {
+            const { env, canonicalRemote } = await this.isolatedGitEnv(repo, tempDir);
+            const cloneArgs = seed
+                ? ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--reference-if-able", seed, "--dissociate", "--branch", repo.baseBranch, "--", canonicalRemote, target]
+                : ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--branch", repo.baseBranch, "--", canonicalRemote, target];
+            cloneAttempted = true;
+            await this.runner.run("git", cloneArgs, { cwd: canonicalWorkspace, env, timeoutMs: 300_000 });
+            if (!existsSync(path.join(target, ".git"))) {
+                throw new FactoryError("local_repository_invalid", `Cloned repository at ${repo.localPath} is missing .git metadata.`, 502);
+            }
+            const canonicalTarget = realpathSync(target);
+            if (!isInsidePath(canonicalWorkspace, canonicalTarget) || normalize(canonicalTarget) === normalize(canonicalWorkspace)) {
+                throw new FactoryError("source_repository_outside_workspace", `Cloned repository at ${repo.localPath} resolves outside the workspace.`, 409);
+            }
+            const gitRoot = await this.runner.run("git", ["rev-parse", "--show-toplevel"], { cwd: canonicalTarget });
+            if (normalize(realpathSync(gitRoot)) !== normalize(canonicalTarget)) {
+                throw new FactoryError("local_repository_invalid", `Cloned repository at ${repo.localPath} is not the Git checkout root.`, 502);
+            }
+            return canonicalTarget;
+        } catch (error) {
+            if (cloneAttempted) {
+                rmSync(target, { recursive: true, force: true });
+            }
+            throw error;
+        } finally {
+            rmSync(tempDir, { recursive: true, force: true });
+        }
+    }
+
     async fetchRepairRefs(repo: RepositoryTarget, sourceRoot: string, branches: string[]): Promise<void> {
         const remoteUrl = await this.runner.run("git", ["remote", "get-url", "origin"], { cwd: sourceRoot });
         if (!sameOrigin(remoteUrl, repo)) {
@@ -442,26 +618,7 @@ export class ExternalProvider implements Provider {
         }
         const directory = mkdtempSync(path.join(os.tmpdir(), "software-factory-fetch-"));
         try {
-            const env = stripGitHubAuthEnv();
-            for (const name of Object.keys(env)) if (/^GIT_/i.test(name)) delete env[name];
-            const token = repo.provider === "github" ? await this.githubToken(repo) : await this.adoToken();
-            const authorization = repo.provider === "github"
-                ? `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`
-                : `AUTHORIZATION: bearer ${token}`;
-            Object.assign(env, {
-                GIT_CONFIG_NOSYSTEM: "1",
-                GIT_CONFIG_GLOBAL: path.join(directory, "no-global-config"),
-                GIT_TERMINAL_PROMPT: "0",
-                GCM_INTERACTIVE: "Never",
-                GIT_CONFIG_COUNT: "2",
-                GIT_CONFIG_KEY_0: `http.https://${repo.hostname}/.extraheader`,
-                GIT_CONFIG_VALUE_0: authorization,
-                GIT_CONFIG_KEY_1: "http.followRedirects",
-                GIT_CONFIG_VALUE_1: "false",
-            });
-            const canonicalRemote = repo.provider === "github"
-                ? `https://${repo.hostname}/${repo.slug}.git`
-                : `https://dev.azure.com/${repo.slug.split("/").map(segment).slice(0, 2).join("/")}/_git/${segment(repo.slug.split("/")[2]!)}`;
+            const { env, canonicalRemote } = await this.isolatedGitEnv(repo, directory);
             const refspecs = [...new Set(branches.filter(Boolean))].map((branch) =>
                 branch === repo.baseBranch
                     ? `+refs/heads/${branch}:refs/remotes/origin/${branch}`
@@ -1256,7 +1413,18 @@ export class ExternalProvider implements Provider {
         }
         const referenceRepositories: Json[] = [];
         for (const [key, repo] of Object.entries(config.referenceRepositories || {})) {
-            referenceRepositories.push(await this.verifyRepositoryTarget(key, repo));
+            try {
+                referenceRepositories.push(await this.verifyRepositoryTarget(key, repo));
+            } catch (error) {
+                referenceRepositories.push({
+                    key,
+                    provider: repo.provider,
+                    hostname: repo.hostname,
+                    verified: false,
+                    optional: true,
+                    warning: error instanceof Error ? error.message : String(error),
+                });
+            }
         }
         const rawBoards = config.boards.organization && config.boards.project && config.boards.workItemType
             ? object(await this.ado(config.boards.organization, config.boards.project, `wit/workitemtypes/${segment(config.boards.workItemType)}`), "ADO work item type")

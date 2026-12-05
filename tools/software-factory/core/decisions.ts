@@ -1,10 +1,92 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 import type { Application } from "./application.ts";
-import type { Json } from "./lifecycle-contracts.ts";
+import { DEFAULT_CODING_MODE, DEFAULT_REVIEW_ROUNDS, type Configuration, type Json, type RepositoryTarget } from "./lifecycle-contracts.ts";
 import type { DecisionPresentation } from "./contracts.ts";
 import { digest } from "./shared-contracts.ts";
 export type { DecisionPresentation } from "./contracts.ts";
+
+function formatRepositoryConnection(alias: string, raw: Record<string, unknown>, reference = false): string {
+    const host = typeof raw.hostname === "string" ? raw.hostname : "";
+    const slug = typeof raw.slug === "string" ? raw.slug : "";
+    const branch = typeof raw.baseBranch === "string" ? raw.baseBranch : "";
+    const account = typeof raw.account === "string" && raw.account ? raw.account : null;
+    const localPath = typeof raw.localPath === "string" ? raw.localPath : "";
+    if (reference) {
+        return `${alias} (read-only reference, not a delivery target): ${host}/${slug}; branch ${branch}; account ${account || "configured Azure identity"}; local folder ${localPath}`;
+    }
+    return `${alias}: ${host}/${slug}; branch ${branch}${account ? `; account ${account}` : ""}; local folder ${localPath}`;
+}
+
+function diffRepositoryMaps(
+    previous: Record<string, RepositoryTarget>,
+    proposed: Record<string, unknown>,
+    kindLabel: "repository" | "reference repository",
+): string[] {
+    const diffs: string[] = [];
+    const fields: (keyof RepositoryTarget)[] = ["provider", "hostname", "slug", "baseBranch", "account", "localPath"];
+    const aliases = [...new Set([...Object.keys(previous), ...Object.keys(proposed)])].sort();
+    for (const alias of aliases) {
+        const before = previous[alias];
+        const afterRaw = Object.hasOwn(proposed, alias) ? record(proposed[alias]) : null;
+        if (!before && afterRaw) {
+            diffs.push(`Added ${kindLabel} ${formatRepositoryConnection(alias, afterRaw, kindLabel === "reference repository")}`);
+            continue;
+        }
+        if (before && !afterRaw) {
+            diffs.push(`Removed ${kindLabel} ${alias}`);
+            continue;
+        }
+        if (before && afterRaw) {
+            const changed: string[] = [];
+            for (const field of fields) {
+                const prevVal = String(before[field] ?? "");
+                const nextVal = String(afterRaw[field] ?? "");
+                if (prevVal !== nextVal) {
+                    changed.push(`${field} ${prevVal || "(empty)"} -> ${nextVal || "(empty)"}`);
+                }
+            }
+            if (changed.length) {
+                diffs.push(`Changed ${kindLabel} ${alias}: ${changed.join("; ")}`);
+            }
+        }
+    }
+    return diffs;
+}
+
+function describeConfigureDiff(existing: Configuration, proposed: Record<string, unknown>): string[] {
+    const diffs: string[] = [
+        ...diffRepositoryMaps(existing.repositories, record(proposed.repositories), "repository"),
+        ...diffRepositoryMaps(existing.referenceRepositories || {}, record(proposed.referenceRepositories), "reference repository"),
+    ];
+    const prevBoards = existing.boards;
+    const nextBoards = record(proposed.boards);
+    const boardFields = ["organization", "project", "workItemType", "areaPath", "iterationPath", "assignee", "parentId"] as const;
+    const boardChanges: string[] = [];
+    for (const field of boardFields) {
+        const prevVal = prevBoards[field] === null || prevBoards[field] === undefined || prevBoards[field] === "" ? "(none)" : String(prevBoards[field]);
+        const rawNext = nextBoards[field];
+        const nextVal = rawNext === null || rawNext === undefined || rawNext === "" ? "(none)" : String(rawNext);
+        if (prevVal !== nextVal) {
+            boardChanges.push(`${field} ${prevVal} -> ${nextVal}`);
+        }
+    }
+    if (boardChanges.length) {
+        diffs.push(`ADO backlog changed: ${boardChanges.join("; ")}`);
+    }
+    const prevMode = existing.delivery?.mode ?? DEFAULT_CODING_MODE;
+    const prevRounds = existing.delivery?.maxReviewRounds ?? DEFAULT_REVIEW_ROUNDS;
+    const nextDelivery = record(proposed.delivery);
+    const nextMode = typeof nextDelivery.mode === "string" ? nextDelivery.mode : DEFAULT_CODING_MODE;
+    const nextRounds = typeof nextDelivery.maxReviewRounds === "number" ? nextDelivery.maxReviewRounds : DEFAULT_REVIEW_ROUNDS;
+    const deliveryChanges: string[] = [];
+    if (prevMode !== nextMode) deliveryChanges.push(`mode ${prevMode} -> ${nextMode}`);
+    if (prevRounds !== nextRounds) deliveryChanges.push(`maxReviewRounds ${prevRounds} -> ${nextRounds}`);
+    if (deliveryChanges.length) {
+        diffs.push(`Delivery changed: ${deliveryChanges.join("; ")}`);
+    }
+    return diffs.length ? diffs : ["No connection changes detected."];
+}
 
 function record(value: unknown): Record<string, unknown> {
     return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -329,32 +411,45 @@ export function describeDecision(app: Application, command: Record<string, unkno
             effect = `Save this draft to ${destination} so your team can access it.`;
         }
     }
-    if (command.kind === "configure" || command.kind === "update_shared_references") {
-        const connections = command.kind === "configure" ? value : record(value.configuration);
+    if (command.kind === "configure") {
+        const existingConfig = app.lifecycle.store.configuration()?.value ?? null;
+        if (existingConfig) {
+            title = "Update project connections?";
+            approveLabel = "Update connections";
+            effect = "Update the saved repository and ADO mappings for this project.";
+            facts.push(...describeConfigureDiff(existingConfig, value));
+        } else {
+            const repositories = record(value.repositories);
+            for (const [alias, raw] of Object.entries(repositories)) {
+                facts.push(formatRepositoryConnection(alias, record(raw), false));
+            }
+            for (const [alias, raw] of Object.entries(record(value.referenceRepositories))) {
+                facts.push(formatRepositoryConnection(alias, record(raw), true));
+            }
+            const boards = record(value.boards);
+            const organization = typeof boards.organization === "string" ? boards.organization : "";
+            const project = typeof boards.project === "string" ? boards.project : "";
+            const areaPath = typeof boards.areaPath === "string" ? boards.areaPath : "";
+            if (organization || project) facts.push(`ADO backlog: ${organization}/${project}${areaPath ? `; area ${areaPath}` : ""}`);
+        }
+    }
+    if (command.kind === "update_shared_references") {
+        const connections = record(value.configuration);
         const repositories = record(connections.repositories);
         for (const [alias, raw] of Object.entries(repositories)) {
-            const repository = record(raw);
-            const host = typeof repository.hostname === "string" ? repository.hostname : "";
-            const slug = typeof repository.slug === "string" ? repository.slug : "";
-            const branch = typeof repository.baseBranch === "string" ? repository.baseBranch : "";
-            const account = typeof repository.account === "string" && repository.account ? repository.account : null;
-            const localPath = typeof repository.localPath === "string" ? repository.localPath : "";
-            facts.push(`${alias}: ${host}/${slug}; branch ${branch}${account ? `; account ${account}` : ""}; local folder ${localPath}`);
+            facts.push(formatRepositoryConnection(alias, record(raw), false));
         }
         for (const [alias, raw] of Object.entries(record(connections.referenceRepositories))) {
-            const repo = record(raw);
-            facts.push(`${alias} (read-only reference, not a delivery target): ${repo.hostname}/${repo.slug}; branch ${repo.baseBranch}; account ${repo.account || "configured Azure identity"}; local folder ${repo.localPath}`);
+            facts.push(formatRepositoryConnection(alias, record(raw), true));
         }
         const boards = record(connections.boards);
         const organization = typeof boards.organization === "string" ? boards.organization : "";
         const project = typeof boards.project === "string" ? boards.project : "";
         const areaPath = typeof boards.areaPath === "string" ? boards.areaPath : "";
         if (organization || project) facts.push(`ADO backlog: ${organization}/${project}${areaPath ? `; area ${areaPath}` : ""}`);
-        if (command.kind === "update_shared_references") {
-            const target = record(value.target);
-            facts.push(`Shared destination: ${target.organization}/${target.project} / ADO Feature ${target.workItemId}`);
-            facts.push(`Expected shared revision: ${value.sharedRevision}; snapshot ${value.sharedDigest}`);
-        }
+        const target = record(value.target);
+        facts.push(`Shared destination: ${target.organization}/${target.project} / ADO Feature ${target.workItemId}`);
+        facts.push(`Expected shared revision: ${value.sharedRevision}; snapshot ${value.sharedDigest}`);
     }
     if (command.kind === "approve_requirements" && feature) {
         facts.push(`${feature.current.requirements.length} success ${feature.current.requirements.length === 1 ? "criterion" : "criteria"}`);

@@ -7,12 +7,18 @@ import { createChatTools, type ChatHost } from "../chat/tools.ts";
 import { requestDecision } from "../chat/confirmation.ts";
 import { object } from "../core/contracts.ts";
 import { decisionMessage, describeDecision } from "../core/decisions.ts";
+import { nextStep } from "../core/progress.ts";
 import { actor, transportFixture as fixture, requirements } from "./helpers.ts";
 
 test("publishing confirmation says plainly what will be shared and where", () => {
     const f = fixture();
     try {
         const feature = f.app.execute({ kind: "create_feature", requestId: "publish-copy", input: requirements() }, actor);
+        const draftNext = nextStep(f.app.lifecycle.store.view(feature.id), []);
+        assert.match(draftNext.description, /existing ADO Feature ID/i);
+        assert.match(draftNext.description, /create a new ADO Feature/i);
+        assert.match(draftNext.description, /create:\s*true/);
+
         const decision = describeDecision(f.app, { kind: "publish_feature", featureId: feature.id }, {
             feature: { title: feature.current.title, number: feature.current.number },
             target: { organization: "IdentityDivision", project: "Engineering", workItemId: 3802483 },
@@ -25,6 +31,16 @@ test("publishing confirmation says plainly what will be shared and where", () =>
         assert.match(message, /does not approve the scope or start design/i);
         assert.ok(!message.includes("successor"));
         assert.ok(!message.includes("historical approval"));
+
+        const createDecision = describeDecision(f.app, { kind: "publish_feature", featureId: feature.id }, {
+            feature: { title: feature.current.title, number: feature.current.number },
+            target: { organization: "IdentityDivision", project: "Engineering", create: true },
+            effect: "Create a new ADO Feature and publish.",
+        });
+        const createMessage = decisionMessage(createDecision);
+        assert.match(createMessage, /^Publish this draft\?/);
+        assert.match(createMessage, /a new ADO Feature in IdentityDivision\/Engineering/);
+        assert.match(createMessage, /does not approve the scope or start design/i);
     } finally { f.cleanup(); }
 });
 
@@ -48,6 +64,57 @@ test("connection confirmation shows repository and ADO targets in readable form"
         assert.match(message, /ADO backlog: IdentityDivision\/Engineering; area AndroidM/);
         assert.match(message, /msal \(read-only reference, not a delivery target\): github.com\/example\/msal/);
         assert.match(message, /No credentials or ADO work items are changed/);
+    } finally { f.cleanup(); }
+});
+
+test("connection confirmation renders a concise diff when updating an existing saved configuration", () => {
+    const f = fixture();
+    try {
+        f.app.lifecycle.configure({
+            repositories: {
+                broker: { provider: "github", hostname: "msft.ghe.com", slug: "example/broker", baseBranch: "dev", account: "user-ghe", localPath: "broker" },
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", account: "user-gh", localPath: "common" },
+            },
+            referenceRepositories: {
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", account: "user-ref", localPath: "msal" },
+            },
+            boards: { organization: "example-org", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+            delivery: { mode: "local", maxReviewRounds: 3 },
+        }, actor);
+
+        const updated = describeDecision(f.app, { kind: "configure" }, {
+            repositories: {
+                broker: { provider: "github", hostname: "msft.ghe.com", slug: "example/broker", baseBranch: "dev", account: "user-ghe", localPath: "broker" },
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "main", account: "user-gh", localPath: "common" },
+            },
+            referenceRepositories: {
+                authenticator: { provider: "ado", hostname: "dev.azure.com", slug: "example-org/Engineering/authenticator", baseBranch: "working", account: "", localPath: "authenticator" },
+            },
+            boards: { organization: "example-org", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Mobile", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+            delivery: { mode: "remote", maxReviewRounds: 3 },
+        });
+        const updateMessage = decisionMessage(updated);
+        assert.match(updateMessage, /^Update project connections\?/);
+        assert.equal(updated.approveLabel, "Update connections");
+        assert.match(updateMessage, /Changed repository common: baseBranch dev -> main/);
+        assert.match(updateMessage, /Added reference repository authenticator/);
+        assert.match(updateMessage, /Removed reference repository msal/);
+        assert.match(updateMessage, /ADO backlog changed: areaPath Engineering\\Client -> Engineering\\Mobile/);
+        assert.match(updateMessage, /Delivery changed: mode local -> remote/);
+        assert.ok(!updateMessage.includes("broker"), "unchanged repositories must be omitted from the update diff");
+
+        const identical = describeDecision(f.app, { kind: "configure" }, {
+            repositories: {
+                broker: { provider: "github", hostname: "msft.ghe.com", slug: "example/broker", baseBranch: "dev", account: "user-ghe", localPath: "broker" },
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", account: "user-gh", localPath: "common" },
+            },
+            referenceRepositories: {
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", account: "user-ref", localPath: "msal" },
+            },
+            boards: { organization: "example-org", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+            delivery: { mode: "local", maxReviewRounds: 3 },
+        });
+        assert.match(decisionMessage(identical), /No connection changes detected\./);
     } finally { f.cleanup(); }
 });
 
@@ -105,8 +172,9 @@ test("cancel, decline and Not now cannot authorize a scope, and malformed host d
     try {
         const feature = f.app.execute({ kind: "create_feature", requestId: "decision-options", input: requirements() }, actor);
         const decision = f.app.prepare({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }).decision!;
+        assert.equal(await requestDecision({ confirm: async () => true, elicitation: async () => ({ action: "cancel" }) }, decision), "cancelled");
         for (const result of [
-            { action: "cancel" }, { action: "decline", content: { decision: "approve" } },
+            { action: "decline", content: { decision: "approve" } },
             { action: "accept", content: { decision: "not_now" } },
         ] as ElicitationResult[]) {
             assert.equal(await requestDecision({ confirm: async () => true, elicitation: async () => result }, decision), "not_now");
@@ -115,6 +183,48 @@ test("cancel, decline and Not now cannot authorize a scope, and malformed host d
             confirm: async () => true, elicitation: async () => ({ action: "accept", content: { confirmed: true } }),
         }, decision), /no valid user decision/);
         assert.equal(f.app.registry.get(feature.id).approvals.length, 0);
+    } finally { f.cleanup(); }
+});
+
+test("host cancel is distinguished from user decline or explicit Not now without granting approval", async () => {
+    const f = fixture();
+    try {
+        const feature = f.app.execute({ kind: "create_feature", requestId: "cancel-vs-decline", input: requirements() }, actor);
+        const args = { featureId: feature.id, expectedRevision: feature.current.id };
+        const runWithResponse = async (response: ElicitationResult, toolCallId: string) => {
+            const host: ChatHost = {
+                sessionId: actor.sessionId!,
+                capabilities: { ui: { elicitation: true } },
+                ui: { confirm: async () => { throw new Error("Use elicitation."); }, elicitation: async () => response },
+            };
+            const approve = createChatTools(() => f.app, () => host).find((entry) => entry.name === "software_factory_approve_requirements")!;
+            return await approve.handler(args, { sessionId: host.sessionId, toolCallId }) as Record<string, unknown>;
+        };
+
+        const cancelled = await runWithResponse({ action: "cancel" }, "host-cancel");
+        assert.equal(cancelled.outcome, "not_approved");
+        assert.equal(cancelled.cancelled, true);
+        assert.match(String(cancelled.message), /host cancelled or could not display/i);
+        assert.doesNotMatch(String(cancelled.message), /Paused on the user's choice/);
+        const afterCancel = f.app.lifecycle.store.view(feature.id);
+        assert.equal(afterCancel.currentProgress?.status, "idle");
+        assert.match(afterCancel.currentProgress?.summary ?? "", /dismissed or could not be displayed/i);
+        assert.match(afterCancel.currentProgress?.requestId ?? "", /:decision-cancelled$/);
+        assert.equal(afterCancel.approvals.length, 0);
+
+        for (const [response, callId] of [
+            [{ action: "decline", content: { decision: "approve" } } as ElicitationResult, "user-decline"],
+            [{ action: "accept", content: { decision: "not_now" } } as ElicitationResult, "user-not-now"],
+        ] as const) {
+            const paused = await runWithResponse(response, callId);
+            assert.equal(paused.outcome, "not_approved");
+            assert.equal("cancelled" in paused, false);
+            assert.match(String(paused.message), /Paused on the user's choice/);
+            const state = f.app.lifecycle.store.view(feature.id);
+            assert.equal(state.currentProgress?.status, "idle");
+            assert.match(state.currentProgress?.requestId ?? "", /:decision-paused$/);
+            assert.equal(state.approvals.length, 0);
+        }
     } finally { f.cleanup(); }
 });
 

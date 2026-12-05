@@ -7,6 +7,7 @@ import { Application } from "./application.ts";
 import { FactoryError, object, type Actor, type Consent } from "./contracts.ts";
 import { dispatch, prepare } from "./commands.ts";
 import { hash, now } from "./lifecycle-store.ts";
+import { runImmediateTransaction, runWithSqliteRetry } from "./registry.ts";
 import { deliverySettings, jsonValue, parseConfiguration, sharedConfiguration, type Execution, type Json } from "./lifecycle-contracts.ts";
 import { AdoFeatureProvider } from "../providers/ado-features.ts";
 import { digest, parseSnapshot, publishTarget, sharedTarget, type PublishTarget, type SharedProvider, type SharedRecord, type SharedSnapshot, type SharedTarget } from "./shared-contracts.ts";
@@ -66,12 +67,16 @@ export class SharedAuthority {
     }
 
     private saveCompletionGuard(featureId: string, guard: CompletionGuard): void {
-        this.app.registry.connection.prepare("INSERT INTO shared_completion_guards VALUES (?, ?) ON CONFLICT(feature_id) DO UPDATE SET guard_json=excluded.guard_json")
-            .run(featureId, JSON.stringify(guard));
+        runWithSqliteRetry(() => {
+            this.app.registry.connection.prepare("INSERT INTO shared_completion_guards VALUES (?, ?) ON CONFLICT(feature_id) DO UPDATE SET guard_json=excluded.guard_json")
+                .run(featureId, JSON.stringify(guard));
+        });
     }
 
     private clearCompletionGuard(featureId: string): void {
-        this.app.registry.connection.prepare("DELETE FROM shared_completion_guards WHERE feature_id=?").run(featureId);
+        runWithSqliteRetry(() => {
+            this.app.registry.connection.prepare("DELETE FROM shared_completion_guards WHERE feature_id=?").run(featureId);
+        });
     }
 
     assertNoCompletionConflict(featureId: string): void {
@@ -152,8 +157,10 @@ export class SharedAuthority {
         this.memoryCache.set(record.snapshot.feature.id, { raw: serialized, record });
         const existing = this.app.registry.connection.prepare("SELECT record_json FROM shared_features WHERE feature_id=?").get(record.snapshot.feature.id);
         if (existing && existing.record_json === serialized) return;
-        this.app.registry.connection.prepare("INSERT INTO shared_features VALUES (?, ?, ?) ON CONFLICT(feature_id) DO UPDATE SET record_json=excluded.record_json")
-            .run(record.snapshot.feature.id, JSON.stringify(record.target), serialized);
+        runWithSqliteRetry(() => {
+            this.app.registry.connection.prepare("INSERT INTO shared_features VALUES (?, ?, ?) ON CONFLICT(feature_id) DO UPDATE SET record_json=excluded.record_json")
+                .run(record.snapshot.feature.id, JSON.stringify(record.target), serialized);
+        });
     }
 
     private hydrate(app: Application, record: SharedRecord, readOnly = false): void {
@@ -164,12 +171,13 @@ export class SharedAuthority {
             throw new FactoryError("shared_mapping_required", "Configure matching repository/branch/board targets locally before opening this team feature. Local checkout paths and GitHub accounts may differ.", 409);
         }
         const db = app.registry.connection;
+        let localValue: ReturnType<typeof parseConfiguration> | null = null;
         if (matches) {
             const config = snapshot.configuration;
             const localRepositories = (repositories: typeof config.value.repositories, mappings: typeof config.value.repositories) =>
                 Object.fromEntries(Object.entries(repositories).map(([key, repo]) =>
                     [key, { ...repo, account: mappings[key]!.account, localPath: mappings[key]!.localPath }]));
-            const localValue = parseConfiguration({ ...config.value, repositories: localRepositories(config.value.repositories, current.value.repositories),
+            localValue = parseConfiguration({ ...config.value, repositories: localRepositories(config.value.repositories, current.value.repositories),
                 ...(config.value.referenceRepositories ? {
                     referenceRepositories: localRepositories(config.value.referenceRepositories, current.value.referenceRepositories || {}),
                 } : {}) });
@@ -177,31 +185,37 @@ export class SharedAuthority {
             if (prior && digest(sharedConfiguration(prior.value)) !== digest(sharedConfiguration(localValue))) {
                 throw new FactoryError("shared_mapping_changed", "Shared configuration semantics changed for a cached shared configuration. Reconcile the mapping before continuing this feature.", 409);
             }
-            if (!prior) db.prepare("INSERT OR IGNORE INTO factory_configuration VALUES (?, ?, ?, ?, ?, ?)")
-                .run(config.id, app.registry.project.id, hash(localValue), JSON.stringify(localValue),
-                    JSON.stringify({ channel: "web", reference: "shared-cache" }), config.createdAt);
+            const sharedValue = sharedConfiguration(localValue);
             const serializedLocal = JSON.stringify(localValue);
-            const existingMapping = db.prepare("SELECT configuration_id, mappings_json FROM factory_local_configuration WHERE project_id=?").get(app.registry.project.id);
-            if (!existingMapping || existingMapping.configuration_id !== config.id || existingMapping.mappings_json !== serializedLocal) {
-                db.prepare("INSERT INTO factory_local_configuration VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET configuration_id=excluded.configuration_id, mappings_json=excluded.mappings_json")
-                    .run(app.registry.project.id, config.id, serializedLocal);
-            }
+            runImmediateTransaction(db, () => {
+                if (!prior) db.prepare("INSERT OR IGNORE INTO factory_configuration VALUES (?, ?, ?, ?, ?, ?)")
+                    .run(config.id, app.registry.project.id, hash(sharedValue), JSON.stringify(sharedValue),
+                        JSON.stringify({ channel: "web", reference: "shared-cache" }), config.createdAt);
+                app.lifecycle.store.saveLocalRepoBindings(localValue!);
+                const existingMapping = db.prepare("SELECT configuration_id, mappings_json FROM factory_local_configuration WHERE project_id=?").get(app.registry.project.id);
+                if (!existingMapping || existingMapping.configuration_id !== config.id || existingMapping.mappings_json !== serializedLocal) {
+                    db.prepare("INSERT INTO factory_local_configuration VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET configuration_id=excluded.configuration_id, mappings_json=excluded.mappings_json")
+                        .run(app.registry.project.id, config.id, serializedLocal);
+                }
+            });
         }
         app.registry.importShared(snapshot.feature);
-        const local = app.lifecycle.store.state(snapshot.feature.id);
-        const state = { ...snapshot.state, executions: local.executions, sessionBinding: local.sessionBinding || null,
-            controls: local.controls, schedule: local.schedule, progress: local.progress,
-            events: [...snapshot.state.events, ...local.events.filter((entry) => entry.kind.startsWith("workflow_"))] };
-        const serializedState = JSON.stringify(state);
-        const existingState = db.prepare("SELECT content_json FROM factory_state WHERE feature_id=?").get(snapshot.feature.id);
-        if (!existingState || existingState.content_json !== serializedState) {
-            db.prepare("INSERT INTO factory_state VALUES (?, 1, ?) ON CONFLICT(feature_id) DO UPDATE SET content_json=excluded.content_json, version=version+1")
-                .run(snapshot.feature.id, serializedState);
-        }
-        db.exec("CREATE TABLE IF NOT EXISTS shared_features (feature_id TEXT PRIMARY KEY, target_json TEXT NOT NULL, record_json TEXT NOT NULL)");
-        const serializedRecord = JSON.stringify(record);
-        db.prepare("INSERT INTO shared_features VALUES (?, ?, ?) ON CONFLICT(feature_id) DO UPDATE SET target_json=excluded.target_json, record_json=excluded.record_json")
-            .run(snapshot.feature.id, JSON.stringify(record.target), serializedRecord);
+        runImmediateTransaction(db, () => {
+            const local = app.lifecycle.store.state(snapshot.feature.id);
+            const state = { ...snapshot.state, executions: local.executions, sessionBinding: local.sessionBinding || null,
+                controls: local.controls, schedule: local.schedule, progress: local.progress,
+                events: [...snapshot.state.events, ...local.events.filter((entry) => entry.kind.startsWith("workflow_"))] };
+            const serializedState = JSON.stringify(state);
+            const existingState = db.prepare("SELECT content_json FROM factory_state WHERE feature_id=?").get(snapshot.feature.id);
+            if (!existingState || existingState.content_json !== serializedState) {
+                db.prepare("INSERT INTO factory_state VALUES (?, 1, ?) ON CONFLICT(feature_id) DO UPDATE SET content_json=excluded.content_json, version=version+1")
+                    .run(snapshot.feature.id, serializedState);
+            }
+            db.exec("CREATE TABLE IF NOT EXISTS shared_features (feature_id TEXT PRIMARY KEY, target_json TEXT NOT NULL, record_json TEXT NOT NULL)");
+            const serializedRecord = JSON.stringify(record);
+            db.prepare("INSERT INTO shared_features VALUES (?, ?, ?) ON CONFLICT(feature_id) DO UPDATE SET target_json=excluded.target_json, record_json=excluded.record_json")
+                .run(snapshot.feature.id, JSON.stringify(record.target), serializedRecord);
+        });
     }
 
     snapshot(app: Application, featureId: string, lock: SharedSnapshot["lock"] = null): SharedSnapshot {
@@ -406,7 +420,7 @@ export class SharedAuthority {
             await this.releaseFailedRun(featureId, priorLockId);
         }
         const current = await this.pull(featureId);
-        if (!current) throw new FactoryError("publish_required", "Publish the reviewed draft to an ADO Feature before starting shared stages.", 409);
+        if (!current) throw new FactoryError("publish_required", "Publish the reviewed draft to an existing ADO Feature or create a new ADO Feature (target: { create: true }) before starting shared stages.", 409);
         if (current.snapshot.lock) throw new FactoryError("shared_busy", "Another shared operation owns this feature. Inspect it; never take over an active run automatically.", 409);
         const actor = await this.provider.identity(current.target);
         const saved = await this.provider.write(current.target, current, { ...current.snapshot,

@@ -94,9 +94,22 @@ coding tasks have separate usage.
 ### Team authority and publication
 
 Private drafts may remain local. Before approval, deliberately `publish_feature`
-to an **existing ADO Feature work item**. This creates a new shared successor from
-the current requirements; old local approvals/artifacts remain historical and are
-not silently promoted into team authority. Feature creation itself is not automated.
+(exact keys: `kind`, `featureId`, `target`, optional `approve`, `startDesign`,
+`limits` — no `expectedRevision` or `requestId`) to either an **existing ADO
+Feature work item** (`target: { workItemId, ... }`) or a **new ADO Feature**
+(`target: { create: true }`, using the configured ADO boards org/project/area
+path or explicit overrides). When no Feature ID is provided, chat asks one
+single-field `ask_user` string question (`oneOf: [{ const: "create_new", title:
+"Create a new ADO Feature (Recommended)" }]`, `default: "create_new"`) rather
+than splitting into multiple paginated fields, so the user can either create a
+new Feature or type an existing numeric Feature ID on that same screen. When
+publishing a design-ready local draft, chat defaults to `approve: true,
+startDesign: true` on `publish_feature` (unless the user explicitly asked for
+publish-only) to immediately present one combined confirmation card (`"Publish,
+approve scope, and start design?"`) without asking a redundant pre-flight Yes/No
+question via `ask_user`. Publishing creates a new shared successor from the
+current requirements; old local approvals/artifacts remain historical and are not
+silently promoted into team authority.
 
 ADO versioned JSON attachments contain the canonical requirements, artifacts,
 decisions and provider-operation receipts. Each update uses the work-item revision
@@ -639,7 +652,7 @@ All JSON commands include a `kind`:
 | `report_progress` | `featureId`, `expectedRevision`, stable `requestId`, `progress` (`stage`, `status`, `summary`, `expectedOutput`, `nextStep`; waiting status also requires `question` with `text`, `whyNeeded`, `recommendation`) |
 | `configure` | `configuration` |
 | `update_shared_references` | `featureId`; separately confirm reference-only publication to this feature's exact shared revision |
-| `publish_feature` | `featureId`, `target: {organization,project,workItemId}`; confirmed new shared successor |
+| `publish_feature` | Exact keys: `featureId`, `target: {organization,project,workItemId}` or `target: {create: true, organization?, project?, areaPath?, iterationPath?}`, optional `approve`, `startDesign`, `limits` (no `expectedRevision` or `requestId`); default to `approve: true, startDesign: true` for design-ready drafts (unless publish-only was requested) to present one combined publish + approve + start-design confirmation card without a separate Yes/No prompt |
 | `open_shared_feature` | `target: {organization,project,workItemId}` |
 | `list_shared_features` | No fields; uses configured ADO organization/project |
 | `release_shared_claim` | `featureId`, `claimId`, `reason`; confirmed recovery, not native cancellation |

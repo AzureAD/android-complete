@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { adoObserverFixture, fixture } from "./helpers.ts";
 import test from "node:test";
@@ -1153,4 +1153,167 @@ test("GitHub PR publication applies default changelog:* labels without overwriti
             base.cleanup();
         }
     }
+});
+
+test("ExternalProvider.ensureLocalRepository clones missing repos in isolation, seeds from main checkout, no-ops existing checkouts, and fails closed on unsafe paths", async () => {
+    const f = fixture();
+    try {
+        const gitSync = (cwd: string, ...args: string[]) =>
+            execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+        const initRepo = (dir: string, branch = "dev") => {
+            mkdirSync(dir, { recursive: true });
+            gitSync(dir, "init", "-b", branch);
+            gitSync(dir, "config", "user.email", "test@example.com");
+            gitSync(dir, "config", "user.name", "Test User");
+            writeFileSync(path.join(dir, "README.md"), `repo ${path.basename(dir)}\n`);
+            gitSync(dir, "add", ".");
+            gitSync(dir, "commit", "-m", "initial");
+        };
+
+        // Bare upstream repositories for real dissociated cloning.
+        const upstreamCommon = path.join(f.directory, "upstream-common.git");
+        const srcCommon = path.join(f.directory, "src-common");
+        initRepo(srcCommon, "dev");
+        gitSync(f.directory, "clone", "--bare", srcCommon, upstreamCommon);
+
+        const upstreamBroker = path.join(f.directory, "upstream-broker.git");
+        const srcBroker = path.join(f.directory, "src-broker");
+        initRepo(srcBroker, "dev");
+        gitSync(f.directory, "clone", "--bare", srcBroker, upstreamBroker);
+
+        // Initialize main workspace and a linked worktree to exercise --reference-if-able seeding.
+        initRepo(f.workspace, "main");
+        const linkedWorktree = path.join(f.directory, "linked-wt");
+        gitSync(f.workspace, "worktree", "add", "-b", "wt-branch", linkedWorktree);
+
+        // Place a matching local seed for `broker` inside the main checkout.
+        const mainBrokerSeed = path.join(f.workspace, "broker");
+        gitSync(f.workspace, "clone", "--quiet", upstreamBroker, mainBrokerSeed);
+        gitSync(mainBrokerSeed, "remote", "set-url", "origin", "https://github.com/example/broker.git");
+
+        const cloneInvocations: { args: string[]; env?: NodeJS.ProcessEnv; timeoutMs?: number }[] = [];
+        const runner: CommandRunner = {
+            run: async (command, args, options = {}) => {
+                if (command === "gh" && args[0] === "auth" && args[1] === "token") return "fixture-token";
+                if (command === "git" && args[0] === "clone") {
+                    cloneInvocations.push({ args: [...args], env: options.env, timeoutMs: options.timeoutMs });
+                    const rewritten = args.map((arg) =>
+                        arg === "https://github.com/example/common.git" ? upstreamCommon
+                            : arg === "https://github.com/example/broker.git" ? upstreamBroker
+                                : arg);
+                    return systemRunner.run("git", rewritten, options);
+                }
+                return systemRunner.run(command, args, options);
+            },
+        };
+        const provider = new ExternalProvider(runner);
+
+        const commonRepo: RepositoryTarget = {
+            provider: "github", hostname: "github.com", slug: "example/common",
+            baseBranch: "dev", account: "fixture-user", localPath: "common",
+        };
+        const brokerRepo: RepositoryTarget = {
+            provider: "github", hostname: "github.com", slug: "example/broker",
+            baseBranch: "dev", account: "fixture-user", localPath: "broker",
+        };
+
+        // 1. Missing repo in linked worktree clones cleanly in isolation without a seed.
+        const clonedCommon = await provider.ensureLocalRepository(commonRepo, linkedWorktree);
+        assert.equal(clonedCommon, realpathSync(path.join(linkedWorktree, "common")));
+        assert.equal(existsSync(path.join(clonedCommon, ".git")), true);
+        assert.equal(cloneInvocations.length, 1);
+        assert.equal(cloneInvocations[0]!.timeoutMs, 300_000);
+        assert.equal(cloneInvocations[0]!.env?.GIT_TERMINAL_PROMPT, "0");
+        assert.equal(cloneInvocations[0]!.env?.GIT_CONFIG_COUNT, "3");
+        assert.equal(cloneInvocations[0]!.env?.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
+        assert.match(String(cloneInvocations[0]!.env?.GIT_CONFIG_VALUE_0), /^AUTHORIZATION: basic /);
+        assert.equal(cloneInvocations[0]!.env?.GIT_CONFIG_KEY_2, "core.longpaths");
+        assert.equal(cloneInvocations[0]!.env?.GIT_CONFIG_VALUE_2, "true");
+        assert.deepEqual(cloneInvocations[0]!.args.slice(0, 3), ["clone", "-c", "core.longpaths=true"]);
+        assert.equal(gitSync(clonedCommon, "config", "--local", "--get", "core.longpaths"), "true");
+        assert.ok(cloneInvocations[0]!.args.includes("--no-hardlinks"));
+        assert.ok(!cloneInvocations[0]!.args.includes("--recurse-submodules"));
+        assert.ok(!cloneInvocations[0]!.args.includes("--reference-if-able"));
+
+        // 2. Existing checkout is a no-op (does not re-clone).
+        const existingCommon = await provider.ensureLocalRepository(commonRepo, linkedWorktree);
+        assert.equal(existingCommon, clonedCommon);
+        assert.equal(cloneInvocations.length, 1);
+
+        // 3. Missing repo with a verified matching seed in main checkout uses --reference-if-able + --dissociate.
+        const clonedBroker = await provider.ensureLocalRepository(brokerRepo, linkedWorktree);
+        assert.equal(clonedBroker, realpathSync(path.join(linkedWorktree, "broker")));
+        assert.equal(existsSync(path.join(clonedBroker, ".git")), true);
+        assert.equal(cloneInvocations.length, 2);
+        assert.deepEqual(cloneInvocations[1]!.args.slice(0, 3), ["clone", "-c", "core.longpaths=true"]);
+        assert.equal(cloneInvocations[1]!.env?.GIT_CONFIG_COUNT, "3");
+        assert.equal(cloneInvocations[1]!.env?.GIT_CONFIG_KEY_2, "core.longpaths");
+        assert.equal(cloneInvocations[1]!.env?.GIT_CONFIG_VALUE_2, "true");
+        assert.equal(gitSync(clonedBroker, "config", "--local", "--get", "core.longpaths"), "true");
+        assert.ok(cloneInvocations[1]!.args.includes("--reference-if-able"));
+        assert.ok(cloneInvocations[1]!.args.includes(realpathSync(mainBrokerSeed)));
+        assert.ok(cloneInvocations[1]!.args.includes("--dissociate"));
+        assert.equal(existsSync(path.join(clonedBroker, ".git", "objects", "info", "alternates")), false,
+            "dissociated clone must not keep alternates pointing at main checkout");
+
+        // 4. Reject path traversal and non-empty non-git directory without deleting user files.
+        await assert.rejects(
+            () => provider.ensureLocalRepository({ ...commonRepo, localPath: "../escaped" }, linkedWorktree),
+            (error: unknown) => error instanceof FactoryError && error.code === "source_repository_outside_workspace",
+        );
+        const nonEmptyDir = path.join(linkedWorktree, "occupied");
+        mkdirSync(nonEmptyDir);
+        const userFile = path.join(nonEmptyDir, "notes.txt");
+        writeFileSync(userFile, "keep-me");
+        await assert.rejects(
+            () => provider.ensureLocalRepository({ ...commonRepo, localPath: "occupied" }, linkedWorktree),
+            (error: unknown) => error instanceof FactoryError && error.code === "local_repository_invalid",
+        );
+        assert.equal(existsSync(userFile), true, "non-empty non-git directory must never be deleted");
+
+        // 5. Empty directory without .git is cleanly replaced by clone.
+        const emptyDir = path.join(linkedWorktree, "empty-slot");
+        mkdirSync(emptyDir);
+        const clonedIntoEmpty = await provider.ensureLocalRepository({ ...commonRepo, localPath: "empty-slot" }, linkedWorktree);
+        assert.equal(clonedIntoEmpty, realpathSync(emptyDir));
+        assert.equal(existsSync(path.join(clonedIntoEmpty, ".git")), true);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("ExternalProvider.preflight treats failed optional referenceRepositories as warnings while keeping delivery repositories fail-closed", async () => {
+    const provider = new ExternalProvider({
+        run: async (command, args) => {
+            if (command === "az") return "ado-token";
+            if (command === "gh" && args[0] === "auth") return "fixture-token";
+            if (command === "gh" && args[0] === "api") {
+                const endpoint = args.at(-1)!;
+                if (endpoint === "user") return JSON.stringify({ id: 7, login: "fixture-user" });
+                if (endpoint === "repos/example/missing-ref") {
+                    throw new FactoryError("provider_command_failed", "404 Not Found", 502);
+                }
+                if (endpoint.endsWith("/branches/dev")) return JSON.stringify({ name: "dev" });
+                return JSON.stringify({ full_name: endpoint.replace(/^repos\//, "") });
+            }
+            throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+        },
+    }, async () => Response.json({ name: "Product Backlog Item" }));
+
+    const cfg: Configuration = {
+        ...config(),
+        repositories: {
+            broker: { provider: "github", hostname: "github.com", slug: "example/broker", baseBranch: "dev", account: "fixture-user", localPath: "broker" },
+        },
+        referenceRepositories: {
+            optionalRef: { provider: "github", hostname: "github.com", slug: "example/missing-ref", baseBranch: "dev", account: "fixture-user", localPath: "missing-ref" },
+        },
+    };
+    const result = object(await provider.preflight(cfg), "Preflight");
+    const refs = result.referenceRepositories as Record<string, unknown>[];
+    assert.equal(refs.length, 1);
+    assert.equal(refs[0]!.key, "optionalRef");
+    assert.equal(refs[0]!.verified, false);
+    assert.equal(refs[0]!.optional, true);
+    assert.match(String(refs[0]!.warning), /404 Not Found/);
 });

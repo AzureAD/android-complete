@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { Application } from "../core/application.ts";
@@ -13,7 +13,8 @@ import { nextStep } from "../core/progress.ts";
 import { hash } from "../core/lifecycle-store.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "../providers/provider.ts";
 import { applyLocalFiles, buildDesignSourceManifest, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
-import { repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
+import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
+import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
 import { digest, pairRevision, riskCategories, rubric, sections, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import { rubric as codingRubric } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { renderObserverDescription, runPrObserver } from "../../../.github/extensions/CodeFeature/observer.mjs";
@@ -166,12 +167,13 @@ function harness(app: Application, execution: Execution) {
     const journal = new Map<string, Json>();
     const labels: string[] = [];
     const checkpoints: string[] = [];
+    const phases: string[] = [];
     const stage0 = app.lifecycle.stage0(app.registry.list()[0]!.id);
     const revision = Object.values(execution.sourcePins)[0]?.split(":")[0] || "";
     const context: FactoryContext = {
         args: { featureId: app.registry.list()[0]!.id, executionId: execution.id }, runId: randomUUID(),
         session: { sessionId: execution.sessionId },
-        phase: () => undefined, log: () => undefined,
+        phase: (title) => { phases.push(title); }, log: () => undefined,
         pause: async (key) => { checkpoints.push(key); throw new Checkpoint(key); },
         step: async (key, producer, options) => {
             if (options?.volatile) return producer();
@@ -346,7 +348,7 @@ function harness(app: Application, execution: Execution) {
             throw new Error(`Unexpected model task: ${label}`);
         },
     };
-    return { context, labels, checkpoints };
+    return { context, labels, checkpoints, phases };
 }
 
 async function finished(app: Application, featureId: string, execution: Execution, action: () => Promise<Json>) {
@@ -1206,6 +1208,12 @@ test("Stage 3 defaults to local coding mode and runs the multi-round builder <->
         const resultItems = result.items as Record<string, unknown>[];
         assert.equal(resultItems[0]?.observerStatus, "ready-for-human-merge", "implementRun must automatically continue into runPrObserver until ready-for-human-merge");
         assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), "// baseline\n");
+        const declaredImplementPhases = implementWorkflow.meta.phases.map((entry) => entry.title);
+        assert.ok(h.phases.length > 0);
+        for (const emitted of h.phases) {
+            assert.ok(declaredImplementPhases.includes(emitted), `undeclared implement phase emitted: ${emitted}`);
+        }
+        assert.deepEqual(h.phases, declaredImplementPhases);
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
@@ -1855,6 +1863,11 @@ test("Stage 3 remote PR mode runs the independent reviewer loop and posts feedba
         assert.equal(items[0]?.status, "review_passed");
         assert.equal(items[0]?.roundsCompleted, 2);
         assert.equal(nextStep(app.lifecycle.store.view(feature.id), gates()).action?.command?.workflow, "monitor");
+        const declaredImplementPhases = implementWorkflow.meta.phases.map((entry) => entry.title);
+        assert.ok(h.phases.length > 0);
+        for (const emitted of h.phases) {
+            assert.ok(declaredImplementPhases.includes(emitted), `undeclared remote implement phase emitted: ${emitted}`);
+        }
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
@@ -1895,7 +1908,11 @@ test("remote review remains pending while awaiting a PR or updated head and pres
                 return review;
             };
             const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, { provider })), "Remote review result");
-            return { execution, result, item: (result.items as Record<string, unknown>[])[0]!, labels };
+            const declaredImplementPhases = implementWorkflow.meta.phases.map((entry) => entry.title);
+            for (const emitted of h.phases) {
+                assert.ok(declaredImplementPhases.includes(emitted), `undeclared remote review phase emitted: ${emitted}`);
+            }
+            return { execution, result, item: (result.items as Record<string, unknown>[])[0]!, labels, phases: h.phases };
         };
         const waitingForPr = await runReview();
         assert.equal(waitingForPr.result.outcome, "implementation_pending");
@@ -2250,5 +2267,296 @@ test("designRun normalizes prior Stage-1 evidence via parseEvidenceOutput before
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
         app.close(); f.cleanup();
+    }
+});
+
+test("designRun supplies hostProvenance for approval verification and wires native from-draft continuation", async () => {
+    const f = fixture();
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    try {
+        initializeRepository(f.workspace);
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "design-host-prov-cont", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+
+        // First run: worker omits approvalVerification -> hostProvenance stamps it deterministically.
+        const execution1 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const h1 = harness(app, execution1);
+        const baseAgent1 = h1.context.agent;
+        let sawHostVerifiedGuidance = false;
+        const extractField = (prompt: string, field: string): string | undefined => {
+            const match = prompt.match(new RegExp(`"${field}"\\s*:\\s*"([^"]+)"`));
+            return match?.[1];
+        };
+        h1.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label.endsWith("Repository evidence")) {
+                sawHostVerifiedGuidance = /already host-verified/i.test(prompt);
+                const res = await baseAgent1(prompt, options) as Record<string, Json>;
+                const { approvalVerification: _dropped, ...withoutApproval } = res;
+                return withoutApproval;
+            }
+            if (label.endsWith("Design author")) {
+                const res = await baseAgent1(prompt, options) as Record<string, Json>;
+                return { ...res, evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest };
+            }
+            if (label.endsWith("Independent design reviewer")) {
+                const res = await baseAgent1(prompt, options) as Record<string, Json>;
+                return {
+                    ...res,
+                    designDigest: extractField(prompt, "designDigest") ?? res.designDigest,
+                    evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest,
+                    pairRevision: extractField(prompt, "pairRevision") ?? res.pairRevision,
+                };
+            }
+            return baseAgent1(prompt, options);
+        };
+        const res1 = object(await finished(app, feature.id, execution1, () => designRun(h1.context, { provider })), "Host-provenance design result");
+        assert.equal(res1.outcome, "design_ready_for_review", JSON.stringify(res1));
+        assert.equal(sawHostVerifiedGuidance, true);
+        assert.ok(h1.labels.some((label) => label.endsWith("Repository evidence")));
+        assert.ok(h1.labels.some((label) => label.endsWith("Design author")));
+
+        // Add design feedback and re-run -> native from-draft continuation skips Repository evidence and runs Design revision.
+        app.lifecycle.feedback(feature.id, "design", String(res1.artifactId), "Clarify rollback path.");
+        const execution2 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const h2 = harness(app, execution2);
+        const baseAgent2 = h2.context.agent;
+        h2.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label.endsWith("Repository evidence")) {
+                throw new Error("Repository evidence must not run when native continuation has validated evidence and draft");
+            }
+            if (label.endsWith("Design revision")) {
+                const res = await baseAgent2(prompt, options) as Record<string, Json>;
+                return { ...res, evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest };
+            }
+            if (label.endsWith("Independent design reviewer")) {
+                const res = await baseAgent2(prompt, options) as Record<string, Json>;
+                return {
+                    ...res,
+                    designDigest: extractField(prompt, "designDigest") ?? res.designDigest,
+                    evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest,
+                    pairRevision: extractField(prompt, "pairRevision") ?? res.pairRevision,
+                };
+            }
+            return baseAgent2(prompt, options);
+        };
+        const res2 = object(await finished(app, feature.id, execution2, () => designRun(h2.context, { provider })), "From-draft continuation result");
+        assert.equal(res2.outcome, "design_ready_for_review", JSON.stringify(res2));
+        assert.ok(!h2.labels.some((label) => label.endsWith("Repository evidence")));
+        assert.ok(!h2.labels.some((label) => label.endsWith("Design author")));
+        assert.ok(h2.labels.some((label) => label.endsWith("Design revision")));
+        const savedArtifact = app.lifecycle.store.latest(feature.id, "design");
+        assert.equal((savedArtifact?.content as Record<string, Json>)?.continuationMode, "from-draft");
+
+        // Revise requirement text while keeping the same requirement ID (R1) and identical sourceManifest pins ->
+        // automatic continuation MUST NOT fire; Stage 1 Repository evidence must run fresh with older evidence only as advisory context.
+        const revised = app.execute({
+            kind: "revise_requirements",
+            featureId: feature.id,
+            expectedRevision: feature.current.id,
+            input: {
+                ...requirements(),
+                requirements: [{ id: "R1", text: "Require explicit nonce binding on every passkey challenge." }],
+            },
+        }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: revised.current.id }, actor,
+            { granted: true, revisionId: revised.current.id, actor });
+        const execution3 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const h3 = harness(app, execution3);
+        const baseAgent3 = h3.context.agent;
+        let sawAdvisoryPriorEvidence = false;
+        h3.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label.endsWith("Repository evidence")) {
+                sawAdvisoryPriorEvidence = /EARLIER Stage 0 requirements revision/i.test(prompt);
+                return baseAgent3(prompt, options);
+            }
+            if (label.endsWith("Design author")) {
+                const res = await baseAgent3(prompt, options) as Record<string, Json>;
+                return { ...res, evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest };
+            }
+            if (label.endsWith("Independent design reviewer")) {
+                const res = await baseAgent3(prompt, options) as Record<string, Json>;
+                return {
+                    ...res,
+                    designDigest: extractField(prompt, "designDigest") ?? res.designDigest,
+                    evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest,
+                    pairRevision: extractField(prompt, "pairRevision") ?? res.pairRevision,
+                };
+            }
+            return baseAgent3(prompt, options);
+        };
+        const res3 = object(await finished(app, feature.id, execution3, () => designRun(h3.context, { provider })), "Revised-requirements design result");
+        assert.equal(res3.outcome, "design_ready_for_review", JSON.stringify(res3));
+        assert.ok(h3.labels.some((label) => label.endsWith("Repository evidence")), "Stage 1 must run fresh when requirementsRevision changed");
+        assert.ok(h3.labels.some((label) => label.endsWith("Design author")));
+        assert.equal(sawAdvisoryPriorEvidence, true);
+        const revisedArtifact = app.lifecycle.store.latest(feature.id, "design");
+        assert.equal((revisedArtifact?.content as Record<string, Json>)?.continuationMode, "fresh");
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("ensureWorkspaceRepositories, sourcePins, sourceReceipt, and buildDesignSourceManifest auto-clone missing repos and treat optional referenceRepositories as non-blocking", async () => {
+    const f = fixture();
+    try {
+        const rootRevision = initializeRepository(f.workspace);
+        const presentRefDir = path.join(f.workspace, "ref-present");
+        mkdirSync(presentRefDir);
+        const presentRefRevision = initializeRepository(presentRefDir, "// present reference\n");
+
+        const cloneAttempts: string[] = [];
+        const provider: Provider = Object.assign(new FakeProvider(), {
+            ensureLocalRepository: async (repo: RepositoryTarget, workspace: string) => {
+                cloneAttempts.push(repo.localPath);
+                if (repo.localPath === "ref-unavailable") {
+                    throw new FactoryError("provider_command_failed", "optional reference unavailable", 502);
+                }
+                const target = path.resolve(workspace, repo.localPath);
+                if (existsSync(path.join(target, ".git"))) return target;
+                mkdirSync(target, { recursive: true });
+                initializeRepository(target, `// cloned ${repo.localPath}\n`);
+                return target;
+            },
+        });
+        const app = new Application({ ...f.options, provider });
+        try {
+            const cfg: Configuration = {
+                ...config(),
+                repositories: {
+                    common: { ...config().repositories.common!, localPath: "common" },
+                },
+                referenceRepositories: {
+                    presentRef: { ...config().repositories.common!, slug: "example/ref-present", localPath: "ref-present" },
+                    clonedRef: { ...config().repositories.common!, slug: "example/ref-cloned", localPath: "ref-cloned" },
+                    unavailableRef: { ...config().repositories.common!, slug: "example/ref-unavailable", localPath: "ref-unavailable" },
+                },
+            };
+            app.lifecycle.configure(cfg, actor);
+
+            // Delivery repo missing before provisioning still fails closed in sourcePins.
+            await assert.rejects(
+                () => sourcePins(app.lifecycle),
+                (error: unknown) => error instanceof FactoryError && error.code === "source_repository_missing",
+            );
+
+            // Preflight silently provisions missing repos and gracefully records unavailable optional references.
+            const preflightResult = await app.dispatch({ kind: "preflight" }, actor);
+            const provisioning = object(preflightResult.provisioning, "Provisioning summary");
+            const clonedAliases = (provisioning.cloned as { alias: string }[]).map((entry) => entry.alias);
+            const existingAliases = (provisioning.existing as { alias: string }[]).map((entry) => entry.alias);
+            const skippedRefs = provisioning.skippedReferences as { alias: string; reason: string }[];
+            assert.deepEqual(clonedAliases, ["common", "clonedRef"]);
+            assert.deepEqual(existingAliases, ["presentRef"]);
+            assert.equal(skippedRefs.length, 1);
+            assert.equal(skippedRefs[0]!.alias, "unavailableRef");
+            assert.match(skippedRefs[0]!.reason, /optional reference unavailable/);
+
+            // With unavailableRef still absent on disk, sourcePins, buildDesignSourceManifest, sourceReceipt, and sourceInventory all succeed.
+            const pins = await sourcePins(app.lifecycle);
+            const manifest = buildDesignSourceManifest(app.lifecycle, { sourcePins: pins });
+            assert.deepEqual(manifest.map((entry) => entry.repository), ["common", "clonedRef", "presentRef", "android-complete"]);
+            assert.equal(manifest.find((entry) => entry.repository === "presentRef")?.revision, presentRefRevision);
+            assert.equal(manifest.find((entry) => entry.repository === "android-complete")?.revision, rootRevision);
+
+            const feature = app.execute({ kind: "create_feature", requestId: "optional-ref-receipt", input: requirements() }, actor);
+            app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+                { granted: true, revisionId: feature.current.id, actor });
+            const execution = app.lifecycle.begin(feature.id, "design", actor, pins);
+            const receipt = await sourceReceipt(app.lifecycle, execution, path.join(f.workspace, "common"));
+            assert.ok(receipt);
+            assert.deepEqual(receipt.repositories, ["common"]);
+            const inventory = await sourceInventory(app.lifecycle, execution, feature.id);
+            assert.equal(inventory.repositories.length, 4);
+
+            // Optional reference pointing outside workspace still fails closed with source_repository_outside_workspace.
+            app.lifecycle.configure({
+                ...cfg,
+                referenceRepositories: {
+                    escapedRef: { ...config().repositories.common!, slug: "example/escaped", localPath: "../outside" },
+                },
+            }, actor);
+            await assert.rejects(
+                () => sourcePins(app.lifecycle),
+                (error: unknown) => error instanceof FactoryError && error.code === "source_repository_outside_workspace",
+            );
+
+            // Delivery repo failure in ensureWorkspaceRepositories still fails closed.
+            const failingProvider: Provider = Object.assign(new FakeProvider(), {
+                ensureLocalRepository: async () => {
+                    throw new FactoryError("provider_command_failed", "delivery clone failed", 502);
+                },
+            });
+            const app2 = new Application({ ...f.options, provider: failingProvider });
+            try {
+                app2.lifecycle.configure({
+                    ...config(),
+                    repositories: {
+                        missingDelivery: { ...config().repositories.common!, localPath: "missing-delivery" },
+                    },
+                }, actor);
+                await assert.rejects(
+                    () => ensureWorkspaceRepositories(app2.lifecycle),
+                    /delivery clone failed/,
+                );
+            } finally {
+                app2.close();
+            }
+        } finally {
+            app.close();
+        }
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("designRun emits only declared designWorkflow.meta.phases titles while preserving store execution phase", async () => {
+    const f = fixture();
+    const app = new Application({ ...f.options, provider: new FakeProvider() });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "design-phases", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const pins = await sourcePins(app.lifecycle);
+        const declared = designWorkflow.meta.phases.map((entry) => entry.title);
+
+        // Fresh designRun emits all 5 declared phase titles in exact order and preserves rich store phase label.
+        const firstExec = app.lifecycle.begin(feature.id, "design", actor, pins);
+        const first = harness(app, firstExec);
+        const firstResult = object(await finished(app, feature.id, firstExec, () => designRun(first.context)), "Fresh design result");
+        assert.equal(firstResult.outcome, "design_ready_for_review");
+        assert.deepEqual(first.phases, declared);
+        assert.equal(app.lifecycle.store.execution(feature.id, firstExec.id).phase, "Ready for human design review");
+
+        // Continuation designRun (reusing prior evidence + design) also emits only declared phase titles with zero phantom phases.
+        app.lifecycle.feedback(feature.id, "design", String(firstResult.artifactId), "Clarify rollout details.");
+        const secondExec = app.lifecycle.begin(feature.id, "design", actor, pins);
+        const second = harness(app, secondExec);
+        const secondResult = object(await finished(app, feature.id, secondExec, () => designRun(second.context)), "Continuation design result");
+        assert.equal(secondResult.outcome, "design_ready_for_review");
+        assert.deepEqual(second.phases, declared);
+        assert.equal(app.lifecycle.store.execution(feature.id, secondExec.id).phase, "Ready for human design review");
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close();
+        f.cleanup();
     }
 });

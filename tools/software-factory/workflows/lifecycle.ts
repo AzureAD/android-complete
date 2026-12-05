@@ -12,7 +12,7 @@ import {
     type CodeImplementationFile, type CodeReviewRoundSummary, type Json, type PullRequest, type WorkflowKind,
 } from "../core/lifecycle-contracts.ts";
 import { hash } from "../core/lifecycle-store.ts";
-import { parseEvidenceOutput, runDesignFeature, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
+import { parseEvidenceOutput, runDesignFeature, validateContinuation, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import {
     verifyPublicationSource, parseAllowedGradleVerificationCommand,
 } from "../../../.github/extensions/CodeFeature/workflow.mjs";
@@ -23,7 +23,7 @@ import type { LocalImplementationInput, Provider } from "../providers/provider.t
 import { loadedWorkflowFingerprint, runtimeFingerprint } from "../core/evidence.ts";
 import { ensureSubrepoWorktree } from "../core/runtime-health.ts";
 import { systemRunner } from "../providers/cli.ts";
-import { repositorySourceRoot, sourcePins } from "../runtime/sources.ts";
+import { optionalRepositorySourceRoot, repositorySourceRoot, sourcePins } from "../runtime/sources.ts";
 import { FACTORY_CODER, FACTORY_CODE_REVIEWER, runReader } from "../runtime/reader.ts";
 
 export type FactoryContext = Pick<WorkflowContext, "runId" | "args" | "agent" | "step" | "pause" | "phase" | "log"> & {
@@ -115,9 +115,13 @@ async function open(ctx: Context, kind: WorkflowKind, provider?: Provider) {
             JSON.stringify(await sourcePins(app.lifecycle)) !== JSON.stringify(execution.sourcePins)) {
             throw new FactoryError("source_drift", "Source changed since admission. Review a successor execution before generating or applying work.", 409);
         }
-        const phase = (title: string) => {
-            ctx.phase(title);
-            app.lifecycle.store.updateExecution(featureId, executionId, { phase: title });
+        let lastCtxPhase: string | null = null;
+        const phase = (title: string, storePhase = title) => {
+            if (lastCtxPhase !== title) {
+                lastCtxPhase = title;
+                ctx.phase(title);
+            }
+            app.lifecycle.store.updateExecution(featureId, executionId, { phase: storePhase });
         };
         const agent = async (prompt: string, options: WorkflowAgentOptions = {}) => {
             await app.shared.assertRun(featureId, executionId);
@@ -127,7 +131,7 @@ async function open(ctx: Context, kind: WorkflowKind, provider?: Provider) {
             const role = options.agent === "feature-planner" ? "software-factory-planner"
                 : options.agent === FACTORY_CODER || options.agent === "code-builder" || options.label?.startsWith("Factory:coder:") || options.label?.startsWith("Tactical repair") ? FACTORY_CODER
                     : options.agent === FACTORY_CODE_REVIEWER || options.agent === "code-reviewer" || options.label?.startsWith("Factory:code-reviewer:") || options.label?.startsWith("Verify tactical repair") ? FACTORY_CODE_REVIEWER
-                        : options.agent === "code-evidence" || options.label === "Repository evidence" || options.label === "Draft success criteria" ? "software-factory-researcher"
+                        : options.agent === "code-evidence" || options.label === "Repository evidence" || options.label === "Evidence schema repair" || options.label === "Draft success criteria" ? "software-factory-researcher"
                             : options.label === "Design author" || options.label === "Design revision" ? "software-factory-design-author"
                                 : options.label === "Independent design reviewer" ? "software-factory-design-reviewer"
                                     : "software-factory-reader";
@@ -215,42 +219,87 @@ export async function intakeRun(ctx: Context, dependencies?: { provider: Provide
 export function buildDesignSourceManifest(factory: Application["lifecycle"], execution: { sourcePins: Record<string, string> }) {
     const hexCommit = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
     const workspace = factory.store.registry.project.workspace;
-    const configuredRepos = sourceRepositories(factory.store.configuration()?.value || null);
+    const config = factory.store.configuration()?.value || null;
+    const deliveryEntries = Object.entries(config?.repositories || {});
+    const referenceEntries = Object.entries(config?.referenceRepositories || {});
     const pinEntries = Object.entries(execution.sourcePins);
     const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
-    const entries = Object.entries(configuredRepos);
-    const targets = entries.length ? entries.map(([repository, repo]) => ({ repository, localPath: repo.localPath }))
-        : [{ repository: "android-complete", localPath: "." }];
-    if (entries.length && !targets.some((target) => normalize(path.resolve(workspace, target.localPath)) === normalize(path.resolve(workspace)))) {
-        let alias = "android-complete";
-        while (targets.some((target) => target.repository === alias)) alias = `workspace-${alias}`;
-        targets.push({ repository: alias, localPath: "." });
-    }
-    return targets.map(({ repository, localPath }) => {
-        const root = normalize(repositorySourceRoot(workspace, localPath));
+    const targets: { repository: string; localPath: string; optional: boolean }[] = deliveryEntries.length || referenceEntries.length
+        ? [
+            ...deliveryEntries.map(([repository, repo]) => ({ repository, localPath: repo.localPath, optional: false })),
+            ...referenceEntries.map(([repository, repo]) => ({ repository, localPath: repo.localPath, optional: true })),
+        ]
+        : [{ repository: "android-complete", localPath: ".", optional: false }];
+    const workspaceCanonical = normalize(realpathSync(workspace));
+    const manifest: { repository: string; revision: string }[] = [];
+    let coversWorkspaceRoot = false;
+    for (const { repository, localPath, optional } of targets) {
+        const resolvedRoot = optional
+            ? optionalRepositorySourceRoot(workspace, localPath)
+            : repositorySourceRoot(workspace, localPath);
+        if (!resolvedRoot) continue;
+        const root = normalize(resolvedRoot);
+        if (root === workspaceCanonical) coversWorkspaceRoot = true;
         const pin = pinEntries.find(([candidate]) => normalize(path.resolve(candidate)) === root)?.[1];
         const revision = pin?.split(":")[0] || "";
         if (!hexCommit.test(revision)) {
+            if (optional) continue;
             throw new FactoryError("source_pin_missing", `No valid source pin was captured for ${repository}. Start a new execution after checking its repository.`, 409);
         }
-        return { repository, revision };
-    });
+        manifest.push({ repository, revision });
+    }
+    if ((deliveryEntries.length || referenceEntries.length) && !coversWorkspaceRoot) {
+        let alias = "android-complete";
+        const used = new Set([...targets.map((target) => target.repository), ...manifest.map((entry) => entry.repository)]);
+        while (used.has(alias)) alias = `workspace-${alias}`;
+        const pin = pinEntries.find(([candidate]) => normalize(path.resolve(candidate)) === workspaceCanonical)?.[1];
+        const revision = pin?.split(":")[0] || "";
+        if (!hexCommit.test(revision)) {
+            throw new FactoryError("source_pin_missing", `No valid source pin was captured for ${alias}. Start a new execution after checking its repository.`, 409);
+        }
+        manifest.push({ repository: alias, revision });
+    }
+    return manifest;
 }
 
 export async function designRun(ctx: Context, dependencies?: { provider: Provider }): Promise<Json> {
     const { app, factory, featureId, executionId, execution, phase, agent } = await open(ctx, "design", dependencies?.provider);
     try {
-        phase("Guarded design");
         const stage0 = factory.stage0(featureId);
         const sourceManifest = buildDesignSourceManifest(factory, execution);
+        const hostProvenance = {
+            attestedBy: "software-factory-host" as const,
+            approvalVerification: {
+                verified: true as const,
+                revision: stage0.revision,
+                reference: stage0.approval.reference,
+                rationale: `Host-verified against persisted approval evidence (${stage0.approval.reference}) for Stage 0 revision ${stage0.revision}.`,
+            },
+            sourceVerification: sourceManifest.map((entry) => ({
+                repository: entry.repository,
+                revision: entry.revision,
+                verified: true as const,
+                rationale: `Pinned commit ${entry.revision} verified by Software Factory host source snapshot.`,
+            })),
+        };
         const feedback = factory.store.state(featureId).feedback.filter((item) => item.stage === "design" && item.revision === execution.requirementsRevision);
         const currentAnalysisHash = hash(analysisConfiguration(factory.store.configuration()?.value || null));
-        const priorDesignArtifact = factory.store.state(featureId).artifacts
-            .filter((item) => item.kind === "design" && item.requirementsRevision === execution.requirementsRevision && item.analysisHash === currentAnalysisHash)
+        const designArtifacts = factory.store.state(featureId).artifacts
+            .filter((item) => item.kind === "design" && item.analysisHash === currentAnalysisHash);
+        const sameRevisionArtifact = designArtifacts
+            .filter((item) => item.requirementsRevision === execution.requirementsRevision)
             .at(-1);
+        const priorDesignArtifact = sameRevisionArtifact
+            ?? designArtifacts
+                .filter((item) => item.content && typeof item.content === "object" && !Array.isArray(item.content) &&
+                    JSON.stringify((item.content as Record<string, Json>).sourceManifest) === JSON.stringify(sourceManifest))
+                .at(-1);
+        const isCurrentRequirementsRevision = Boolean(sameRevisionArtifact);
         let reusableEvidence: Json | null = null;
-        let priorEvidenceContext: { priorEvidence: Json; priorReviewFindings: Json } | null = null;
+        let reusableDesign: Json | null = null;
+        let priorEvidenceContext: { priorEvidence: Json; priorReviewFindings: Json; sameRequirementsRevision: boolean } | null = null;
         let priorDesignContext: { priorDesign: Json; priorReviewFindings: Json } | null = null;
+        let priorReviewFindings: Json[] = [];
         if (priorDesignArtifact && priorDesignArtifact.content && typeof priorDesignArtifact.content === "object" && !Array.isArray(priorDesignArtifact.content)) {
             const priorPacket = priorDesignArtifact.content as Record<string, Json>;
             if (JSON.stringify(priorPacket.sourceManifest) === JSON.stringify(sourceManifest)) {
@@ -261,6 +310,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                     Array.isArray((lastReviewEntry.review as Record<string, Json>).findings)
                     ? ((lastReviewEntry.review as Record<string, Json>).findings as Json[])
                     : [];
+                priorReviewFindings = lastFindings;
                 const hasEvidenceFinding = lastFindings.some((f) =>
                     f !== null && typeof f === "object" && !Array.isArray(f) &&
                     ["evidenceAccuracyAndCurrency", "completeScenarioTraces"].includes(String((f as Record<string, Json>).rubricId || "")),
@@ -268,48 +318,81 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                 const candidateRaw = priorPacket.availableEvidence ?? priorPacket.evidence;
                 if (candidateRaw && typeof candidateRaw === "object" && !Array.isArray(candidateRaw)) {
                     const { referenceDiscoveries: _omittedRefs, decisionDiscoveries: _omittedDecisions, ...candidateStripped } = candidateRaw as Record<string, Json>;
-                    const candidateEvidence = parseEvidenceOutput(candidateStripped, stage0, sourceManifest);
-                    if (candidateEvidence && typeof candidateEvidence === "object" && !Array.isArray(candidateEvidence) &&
-                        validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
-                        if (hasEvidenceFinding) {
-                            priorEvidenceContext = { priorEvidence: candidateEvidence as Json, priorReviewFindings: lastFindings };
-                        } else {
-                            reusableEvidence = candidateEvidence as Json;
+                    if (isCurrentRequirementsRevision) {
+                        const candidateEvidence = parseEvidenceOutput(candidateStripped, stage0, sourceManifest, undefined, hostProvenance);
+                        if (candidateEvidence && typeof candidateEvidence === "object" && !Array.isArray(candidateEvidence) &&
+                            validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
+                            if (hasEvidenceFinding) {
+                                priorEvidenceContext = {
+                                    priorEvidence: candidateEvidence as Json,
+                                    priorReviewFindings: lastFindings,
+                                    sameRequirementsRevision: true,
+                                };
+                            } else {
+                                reusableEvidence = candidateEvidence as Json;
+                            }
                         }
+                    } else {
+                        // Older requirements revisions may only inform fresh Stage 1 research — never auto-continue or skip Stage 1.
+                        priorEvidenceContext = {
+                            priorEvidence: candidateStripped as Json,
+                            priorReviewFindings: lastFindings,
+                            sameRequirementsRevision: false,
+                        };
                     }
                 }
                 if (priorPacket.design && typeof priorPacket.design === "object" && !Array.isArray(priorPacket.design)) {
                     priorDesignContext = { priorDesign: priorPacket.design, priorReviewFindings: lastFindings };
+                    if (isCurrentRequirementsRevision && reusableEvidence !== null &&
+                        validateContinuation({ evidence: reusableEvidence, design: priorPacket.design }, stage0, sourceManifest).length === 0) {
+                        reusableDesign = priorPacket.design;
+                    }
                 }
             }
         }
+        const continuation = reusableEvidence !== null
+            ? (reusableDesign !== null
+                ? { evidence: structuredClone(reusableEvidence), design: structuredClone(reusableDesign) }
+                : { evidence: structuredClone(reusableEvidence) })
+            : undefined;
+        if (continuation) {
+            factory.assertFresh(featureId, executionId);
+            ctx.log(continuation.design ? "Continuing from prior design draft" : "Reusing verified repository evidence");
+        }
+        const workflowArgs: Record<string, unknown> = { stage0, sourceManifest, hostProvenance };
+        if (continuation) workflowArgs.continuation = continuation;
         const packet: unknown = await runDesignFeature({
-            ...ctx, args: { stage0, sourceManifest },
+            ...ctx, phase, args: workflowArgs,
             step: (key: string, producer: () => Promise<Json>) => ctx.step(`${executionId}:${key}`, async () => {
                 if (reusableEvidence !== null && key.endsWith("-evidence")) {
                     factory.assertFresh(featureId, executionId);
-                    phase("Reusing verified repository evidence");
+                    ctx.log("Reusing verified repository evidence");
                     return structuredClone(reusableEvidence);
                 }
                 return producer();
             }),
             agent: (prompt: string, options: { label: string; schema?: Record<string, Json> }) => {
                 factory.assertFresh(featureId, executionId);
-                phase(options.label);
                 const priorEvidencePrompt = options.label === "Repository evidence" && priorEvidenceContext
                     ? `\nPRIOR VERIFIED EVIDENCE BASELINE AND REVIEW DELTA (DATA):\n${JSON.stringify(priorEvidenceContext)}\n` +
-                      "A prior run on this exact Stage 0 revision and pinned sourceManifest already verified the baseline references, sourceVerification, facts, and scenarioTraces above. " +
-                      "Retain all valid references and facts from priorEvidence (after confirming pins via software_factory_sources and targeted reads for any added/updated files), " +
-                      "and surgically add the missing references, updated facts, and corrected scenarioTraces identified in priorReviewFindings and REVISION FEEDBACK.\n"
+                      (priorEvidenceContext.sameRequirementsRevision
+                          ? "A prior run on this exact Stage 0 revision and pinned sourceManifest already verified the baseline references, sourceVerification, facts, and scenarioTraces above. " +
+                            "Retain all valid references and facts from priorEvidence (after confirming pins via software_factory_sources and targeted reads for any added/updated files), " +
+                            "and surgically add the missing references, updated facts, and corrected scenarioTraces identified in priorReviewFindings and REVISION FEEDBACK.\n"
+                          : "A prior run on an EARLIER Stage 0 requirements revision with the same pinned sourceManifest gathered the baseline references above. " +
+                            "Requirements have since changed, so treat priorEvidence as advisory context only: re-verify every trace against the current Stage 0 requirements and research any added or modified behavior fresh.\n")
                     : "";
-                const priorBaselinePrompt = options.label === "Design author" && priorDesignContext
+                const priorBaselinePrompt = options.label === "Design author" && priorDesignContext && !continuation?.design
                     ? `\nPRIOR DESIGN BASELINE AND UNRESOLVED REVIEW FINDINGS (DATA):\n${JSON.stringify(priorDesignContext)}\n` +
                       "A prior guarded design iteration on this exact Stage 0 revision and pinned sourceManifest already verified the baseline architecture. " +
                       "Preserve all verified sections, traceability, and passing changes from priorDesign without regressing them, " +
                       "ensure every requirementId appears in traceability and at least one changes entry with matching traceIds and consistent classification/implementation/counterevidence.result " +
                       "('preserve-existing' -> 'regression-only' + 'already-handled'; 'new-feature'/'verified-defect' -> 'required' + 'confirmed-gap'; 'optional-improvement' -> 'deferred'), " +
                       "and surgically resolve every finding in priorReviewFindings and REVISION FEEDBACK.\n"
-                    : "";
+                    : (options.label === "Design revision" && continuation?.design && priorReviewFindings.length
+                        ? `\nPRIOR UNRESOLVED REVIEW FINDINGS (DATA):\n${JSON.stringify(priorReviewFindings)}\n` +
+                          "Surgically resolve every finding in PRIOR UNRESOLVED REVIEW FINDINGS and REVISION FEEDBACK while preserving passing sections and registers.\n"
+                        : "");
                 return agent(`${prompt}${priorEvidencePrompt}${priorBaselinePrompt}\nREVISION FEEDBACK (DATA):\n${JSON.stringify(feedback)}\n` +
                     `FEATURE BRIEF (DATA):\n${JSON.stringify(factory.store.registry.get(featureId).current.description || "")}\n` +
                     `APPROVED DESIGN OBLIGATIONS (DATA):\n${JSON.stringify(stage0.designTasks || [])}\n` +
@@ -342,7 +425,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
         await app.shared.finishRun(featureId, executionId);
         const result = object(packet, "Guarded design packet");
         if (!isDesignReadyRecommendation(result.recommendation)) return { outcome: "needs_clarification", artifactId: artifact.id, packet: artifact.content };
-        phase("Ready for human design review");
+        phase("Human gate packet", "Ready for human design review");
         return { outcome: "design_ready_for_review", artifactId: artifact.id, humanApproval: "pending" };
     } finally { app.close(); }
 }
@@ -718,7 +801,8 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                     reviewHistory = prepared.reviewHistory;
                     if (sourceBinding.base !== sourceBinding.head) throw new FactoryError("local_base_changed", "The reviewed tree is not based on the approved checkout.", 409);
 
-                    phase(`Publish reviewed branch and PR: ${item.id}`);
+                    ctx.log(`Publish reviewed branch and PR: ${item.id}`);
+                    phase("Publish reviewed branch and PR", `Publish reviewed branch and PR: ${item.id}`);
                     if (!sourceBinding || !passedRound) throw new FactoryError("implementation_review_no_go", "No reviewed publication tree is available.", 409);
                     verifyPublicationSource(repoRoot, { targetId: item.id, files: currentFiles }, sourceBinding);
                     factory.store.artifact(featureId, "implementation_attempt", execution.requirementsRevision, {
@@ -742,7 +826,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                 }
 
                 const repairsAuthorized = scope.observer !== undefined;
-                phase(`${repairsAuthorized ? "Supervise PR with pr-observer" : "Observe PR without changes"}: ${item.id}`);
+                phase("Observe PR", `${repairsAuthorized ? "Supervise PR with pr-observer" : "Observe PR without changes"}: ${item.id}`);
                 const publication = object(receipt, "Local publication receipt");
                 const dispatch = factory.store.state(featureId).operations.find((op) =>
                     op.planId === planArtifact.id && op.itemId === item.id && op.kind === "dispatch" && op.status === "completed");
@@ -797,7 +881,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                             },
                             step: managed?.step || ((key: string, producer: () => Promise<Json>, options?: { volatile?: boolean }) =>
                                 ctx.step(`${executionId}:observer:${item.id}:${key}`, producer, options)),
-                            phase: (title: string) => phase(`PR observer (${item.id}): ${title}`),
+                            phase: (title: string) => phase("Observe PR", `PR observer (${item.id}): ${title}`),
                             log: (msg: string) => ctx.log(msg),
                             agent: managed?.agent || (async () => { throw new FactoryError("observer_mutation_forbidden", "Read-only observation cannot launch repair or classification agents.", 409); }),
                         },
@@ -875,7 +959,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                     repairs: jsonValue(factory.store.state(featureId).operations.filter((operation) => operation.repair?.publicationKey === dispatch.key)),
                 }));
             } else {
-                phase(`Dispatch and review remote PR: ${item.id}`);
+                phase("Publish reviewed branch and PR", `Dispatch and review remote PR: ${item.id}`);
                 const receipt = await factory.dispatchItem(featureId, item, approvedDependencyContext, decision, executionId);
                 const priorSaved = existingItems.find((saved) => saved.itemId === item.id && saved.mode === "remote");
                 const reviewHistory: Json[] = Array.isArray(priorSaved?.reviewHistory) ? [...priorSaved.reviewHistory.map(jsonValue)] : [];
@@ -921,7 +1005,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                         break;
                     }
                     const diff = await factory.provider.diff(repo, pr.number);
-                    phase(`Independent PR review: ${item.id} (round ${round}/${maxRounds})`);
+                    phase("Independent code review and bounded fixes", `Independent PR review: ${item.id} (round ${round}/${maxRounds})`);
                     const reviewRaw = await agent(
                         `${boundaries}\nYou are the independent AI code reviewer in a separate review session for remote PR #${pr.number} (${item.id}: ${item.title}). ` +
                         "Independently verify the PR diff against every approved requirement, the design, and every PBI acceptance criterion. " +
@@ -989,9 +1073,10 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
             .some((item) => item.mode === "local" && item.observerStatus !== "ready-for-human-merge");
         const pending = localPending || remoteResults.some((item) => item.status !== "review_passed");
         const limitReached = remoteResults.some((item) => item.status === "review_limit_reached");
-        phase(limitReached ? "Remote review limit reached; needs human attention"
+        const terminalStatusDetail = limitReached ? "Remote review limit reached; needs human attention"
             : localPending ? "Published PRs await CI or human review"
-                : pending ? "Awaiting remote PR or updated head" : "Ready for human implementation review");
+                : pending ? "Awaiting remote PR or updated head" : "Ready for human implementation review";
+        phase("Ready for human implementation review", terminalStatusDetail);
         await app.shared.finishRun(featureId, executionId);
         return { outcome: pending ? "implementation_pending" : "implementation_reviewed",
             mode: delivery.mode, maxRounds, artifactId: saved.id, items: jsonValue(results) };
@@ -1135,7 +1220,14 @@ export const implementWorkflow: WorkflowDefinition = {
     meta: {
         name: "software-factory-implement", description: "Run the Stage 3 builder and independent reviewer, publish the reviewed PR, and observe it without modifying it before human review.",
         argsSchema,
-        phases: ["Local builder", "Independent code review", "Publish reviewed branch and PR", "Observe PR without changes", "Ready for human implementation review"].map((title) => ({ title })),
+        phases: [
+            "Validate task and gather evidence",
+            "Build initial implementation",
+            "Independent code review and bounded fixes",
+            "Publish reviewed branch and PR",
+            "Observe PR",
+            "Ready for human implementation review",
+        ].map((title) => ({ title })),
     },
     run: implementRun,
 };

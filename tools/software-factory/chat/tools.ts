@@ -244,10 +244,16 @@ export function createChatTools(
             noteDecision(app, preview, provenance, status, summary, suffix, progressRevision, question);
         if (reviewedScope && hash(preview.scope) !== reviewedScope) throw new FactoryError("stale_review", "The reviewed scope changed. Present the updated review before requesting another decision.", 409);
         if (invocation.agentId && preview.command.kind === "report_progress") {
-            throw new FactoryError("worker_progress_forbidden", "Native workers report through their workflow. Conversational progress belongs to the top-level chat.", 403);
+            const featureId = typeof preview.command.featureId === "string" ? preview.command.featureId : null;
+            const hasActiveRun = featureId
+                ? app.lifecycle.store.state(featureId).executions.some((run) => ["starting", "running", "paused"].includes(run.status))
+                : false;
+            if (hasActiveRun) {
+                throw new FactoryError("worker_progress_forbidden", "Native workers report through their workflow while an execution is active. Conversational progress belongs to the top-level chat.", 403);
+            }
         }
         if (preview.consentKey) {
-            if (invocation.agentId) throw new FactoryError("worker_approval_forbidden", "Background workers cannot authorize Software Factory actions.", 403);
+            if (invocation.agentId) throw new FactoryError("worker_approval_forbidden", "Background workers cannot authorize Software Factory actions. Return control to the top-level chat and invoke software_factory_* tools directly instead of delegating software-factory via task.", 403);
             const sessionMode = await resolveHostMode(host());
             if (sessionMode === "autopilot" && AUTOPILOT_ELIGIBLE_COMMANDS.has(String(preview.command.kind))) {
                 const autopilotActor: Actor = { ...provenance, reference: `autopilot:${provenance.reference}` };
@@ -272,6 +278,14 @@ export function createChatTools(
             note("waiting_for_user", `Waiting for your decision: ${preview.decision!.title}.`, "decision-pending");
             const decisionSeq = ++activeDecisionSeq;
             const handleDecision = async (decision: Awaited<ReturnType<typeof requestDecision>>, background = false): Promise<Record<string, unknown>> => {
+                if (decision === "cancelled") {
+                    note("idle", "The decision form was dismissed or could not be displayed (for example, if this session tab was in the background). Nothing new was approved or started.", "decision-cancelled");
+                    return {
+                        outcome: "not_approved",
+                        cancelled: true,
+                        message: "The host cancelled or could not display the decision form (for example, if this session was in the background when the prompt was sent or the dialog was dismissed). Nothing new was approved or started. Do not claim the user chose to pause; tell the user the confirmation form did not display or complete and offer to reopen it once they are viewing this session.",
+                    };
+                }
                 if (decision === "not_now") {
                     note("idle", "You chose to pause this decision. Nothing new was approved or started.", "decision-paused");
                     return { outcome: "not_approved", message: "Paused on the user's choice. State plainly that nothing new was approved or started; do not reopen the form." };
@@ -418,7 +432,7 @@ export function createChatTools(
             parameters: schema({ reviewId: string }),
             handler: async (args, invocation) => {
                 const provenance = actor(invocation);
-                if (invocation.agentId) throw new FactoryError("worker_approval_forbidden", "Background workers cannot present user decision forms.", 403);
+                if (invocation.agentId) throw new FactoryError("worker_approval_forbidden", "Background workers cannot present user decision forms. Return control to the top-level chat and invoke software_factory_* tools directly instead of delegating software-factory via task.", 403);
                 const input = object(args, "Arguments");
                 exactKeys(input, ["reviewId"], "Arguments");
                 const id = text(input.reviewId, "Review ID");
@@ -499,7 +513,7 @@ export function createChatTools(
         },
         {
             name: "software_factory_command",
-            description: "Run a Software Factory command. Save private drafts; publish_feature to an existing ADO Feature, list_shared_features or open_shared_feature for team continuation. Start intake/design/plan/implement/monitor as separate stage workflows that end before human review. Approve exact scopes, then separately create_backlog or dispatch_work (which defaults to local coding with an independent reviewer loop in this Copilot CLI/app session). Remote dispatch only submits coding tasks; start the implement workflow separately to review available PRs and possibly post feedback. Also revise, recover/release inspected shared claims, control/reconcile runs and import/export. Genuine host confirmation is mandatory for approval, publication and paid work. Use preview and get_feature first.",
+            description: "Run a Software Factory command. Save private drafts; publish_feature accepts exact keys { kind: \"publish_feature\", featureId, target: { workItemId, ... } or { create: true }, approve?, startDesign?, limits? } (no expectedRevision or requestId). When publishing a design-ready local draft, default to approve: true, startDesign: true on publish_feature (unless the user explicitly asked to only publish without approving or starting design) to immediately present ONE combined confirmation card (\"Publish, approve scope, and start design?\") instead of back-to-back publish_feature -> approve_requirements -> start_workflow cards — never ask a separate \"Publish, approve scope, and start design in one step?\" Yes/No question via ask_user. When the user has not already supplied an ADO Feature ID, ask ONE single-field ask_user string question with oneOf: [{ const: \"create_new\", title: \"Create a new ADO Feature (Recommended)\" }] and default: \"create_new\" (never split into two properties, so the user can either click to create a new Feature or type an existing numeric ADO Feature ID in the custom-answer input on that same screen). Use list_shared_features or open_shared_feature for team continuation. Start intake/design/plan/implement/monitor as separate stage workflows that end before human review. Approve exact scopes, then separately create_backlog or dispatch_work (which defaults to local coding with an independent reviewer loop in this Copilot CLI/app session). Remote dispatch only submits coding tasks; start the implement workflow separately to review available PRs and possibly post feedback. Also revise (request_revision is only for human-directed design/plan feedback, never an unannounced retry after a NO-GO or validation failure—always explain the failure in chat first), recover/release inspected shared claims, control/reconcile runs and import/export. Genuine host confirmation is mandatory for approval, publication and paid work. Use preview and get_feature first.",
             parameters: schema({ command: { type: "object" } }),
             handler: (args, invocation) => command(object(args, "Arguments").command, invocation),
         },

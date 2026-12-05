@@ -1,11 +1,20 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { startServer } from "../server/server.ts";
+import {
+    databasePathHash,
+    findRunningStudioInstance,
+    startServer,
+    studioInstanceLockPath,
+    studioStartupClaimPath,
+    workspacePathHash,
+    type StudioInstanceIdentity,
+} from "../server/server.ts";
+import { Application } from "../core/application.ts";
 import { buildFeatureContextPack, type QaResponder } from "../server/qa.ts";
 import { MAX_COMMAND_BYTES } from "../core/contracts.ts";
 import { actor, transportFixture as fixture, requirements } from "./helpers.ts";
@@ -802,5 +811,163 @@ test("server returns 503 server_closing cleanly if SQLite closes during shutdown
         assert.equal(body.error.code, "server_closing");
     } finally {
         await f.cleanup();
+    }
+});
+
+test("single-instance Studio lock discovers healthy instance via /api/health, overwrites stale locks, serializes concurrent startups, and isolates distinct workspaces", async () => {
+    const f = fixture();
+    const assets = path.join(f.directory, "assets");
+    mkdirSync(assets);
+    writeFileSync(path.join(assets, "index.html"), "<!doctype html><title>Software Factory</title>");
+    const identity: StudioInstanceIdentity = {
+        databasePath: f.app.registry.databasePath,
+        projectId: f.app.registry.project.id,
+        workspace: f.app.registry.project.workspace,
+    };
+    const lockFile = studioInstanceLockPath(identity);
+    const claimFile = studioStartupClaimPath(identity);
+    try {
+        // Seed a stale instance lock pointing at an unreachable port + a stale .lock claim from a dead PID; both must be recovered cleanly.
+        writeFileSync(lockFile, JSON.stringify({
+            pid: 999999,
+            port: 1,
+            url: "http://127.0.0.1:1",
+            projectId: identity.projectId,
+            workspace: identity.workspace,
+            workspaceHash: workspacePathHash(identity.workspace),
+            databasePath: identity.databasePath,
+            databaseHash: databasePathHash(identity.databasePath),
+            startedAt: "2026-01-01T00:00:00.000Z",
+        }));
+        writeFileSync(claimFile, JSON.stringify({
+            pid: 999999,
+            token: "stale-claim-token",
+            createdAt: "2026-01-01T00:00:00.000Z",
+        }));
+        assert.equal(await findRunningStudioInstance(identity, 300), null);
+
+        // Concurrent startups for the same workspace+DB serialize on the exclusive claim: one binds, the other reuses it without overwriting the lock.
+        const [first, second] = await Promise.all([
+            startServer({ application: f.app, assets, instanceLock: true }),
+            startServer({ application: f.app, assets, instanceLock: true }),
+        ]);
+        const owner = first.reused ? second : first;
+        const reused = first.reused ? first : second;
+        try {
+            assert.equal(owner.reused, false);
+            assert.equal(reused.reused, true);
+            assert.equal(reused.url, owner.url);
+            assert.equal(reused.port, owner.port);
+            assert.equal(existsSync(claimFile), false, "startup claim must be released after startup completes");
+            assert.ok(existsSync(lockFile));
+            const rawLock = JSON.parse(readFileSync(lockFile, "utf8")) as {
+                pid: number; port: number; url: string; projectId: string; databaseHash: string; workspaceHash: string;
+            };
+            assert.equal(rawLock.pid, process.pid);
+            assert.equal(rawLock.port, owner.port);
+            assert.equal(rawLock.url, owner.url);
+            assert.equal(rawLock.projectId, identity.projectId);
+            assert.equal(rawLock.databaseHash, databasePathHash(identity.databasePath));
+            assert.equal(rawLock.workspaceHash, workspacePathHash(identity.workspace));
+
+            // Closing the reused handle must be a no-op and must not stop the owner or remove its lock.
+            await reused.close();
+            assert.ok(existsSync(lockFile));
+
+            // /api/health returns databaseHash, projectId, and workspaceHash without leaking local filesystem paths.
+            const healthRes = await fetch(`${owner.url}/api/health`);
+            assert.equal(healthRes.status, 200);
+            const healthText = await healthRes.text();
+            assert.ok(!healthText.includes(f.app.registry.databasePath));
+            assert.ok(!healthText.includes(f.directory));
+            const health = JSON.parse(healthText) as {
+                ok: boolean; status: string; port: number; databaseHash: string; workspaceHash: string; projectId: string;
+            };
+            assert.equal(health.ok, true);
+            assert.equal(health.status, "ok");
+            assert.equal(health.port, owner.port);
+            assert.equal(health.databaseHash, databasePathHash(identity.databasePath));
+            assert.equal(health.workspaceHash, workspacePathHash(identity.workspace));
+            assert.equal(health.projectId, identity.projectId);
+
+            // Live discovery returns the active instance for the same identity, and null for a different DB or different workspace.
+            const discovered = await findRunningStudioInstance(identity, 1000);
+            assert.ok(discovered);
+            assert.equal(discovered.url, owner.url);
+            assert.equal(await findRunningStudioInstance({ ...identity, databasePath: path.join(f.directory, "other.sqlite") }, 300), null);
+
+            // Launching Studio from a second workspace sharing the SAME database must NOT attach to the first workspace's Studio.
+            const secondWorkspace = path.join(f.directory, "workspace-b");
+            mkdirSync(secondWorkspace);
+            const secondApp = new Application({ database: f.database, workspace: secondWorkspace });
+            try {
+                const secondIdentity: StudioInstanceIdentity = {
+                    databasePath: secondApp.registry.databasePath,
+                    projectId: secondApp.registry.project.id,
+                    workspace: secondApp.registry.project.workspace,
+                };
+                assert.equal(await findRunningStudioInstance(secondIdentity, 300), null);
+                const secondServer = await startServer({ application: secondApp, assets, instanceLock: true });
+                try {
+                    assert.equal(secondServer.reused, false);
+                    assert.notEqual(secondServer.port, owner.port);
+                    const secondHealth = await (await fetch(`${secondServer.url}/api/health`)).json() as { projectId: string; workspaceHash: string };
+                    assert.equal(secondHealth.projectId, secondIdentity.projectId);
+                    assert.equal(secondHealth.workspaceHash, workspacePathHash(secondIdentity.workspace));
+                    assert.notEqual(secondHealth.projectId, identity.projectId);
+                    assert.equal((await findRunningStudioInstance(secondIdentity, 1000))?.url, secondServer.url);
+                    assert.equal((await findRunningStudioInstance(identity, 1000))?.url, owner.url);
+                } finally {
+                    await secondServer.close();
+                }
+            } finally {
+                secondApp.close();
+            }
+        } finally {
+            await owner.close();
+        }
+        assert.equal(existsSync(lockFile), false);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("server.close() rejects new requests with 503 server_closing and drains in-flight requests cleanly", async () => {
+    const f = await setup();
+    let releaseSlowFeatures: (() => void) | undefined;
+    let notifyEntered: (() => void) | undefined;
+    const entered = new Promise<void>((resolve) => { notifyEntered = resolve; });
+    const origFeatures = f.app.features.bind(f.app);
+    f.app.features = async () => {
+        notifyEntered?.();
+        await new Promise<void>((resolve) => { releaseSlowFeatures = resolve; });
+        return origFeatures();
+    };
+    try {
+        const inFlightPromise = fetch(`${f.server.url}/api/features`, { headers: f.headers });
+        await entered;
+
+        let closeFinished = false;
+        const closePromise = f.server.close().then(() => { closeFinished = true; });
+
+        // Give close() a tick to enter closing state while in-flight request is still held.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        assert.equal(closeFinished, false);
+
+        // New requests while closing receive 503 server_closing.
+        const rejectedRes = await fetch(`${f.server.url}/api/health`);
+        assert.equal(rejectedRes.status, 503);
+        const rejectedBody = await rejectedRes.json() as { error: { code: string } };
+        assert.equal(rejectedBody.error.code, "server_closing");
+
+        // Release the in-flight request; it completes with 200 and shutdown finishes cleanly.
+        releaseSlowFeatures?.();
+        const inFlightRes = await inFlightPromise;
+        assert.equal(inFlightRes.status, 200);
+        await closePromise;
+        assert.equal(closeFinished, true);
+    } finally {
+        releaseSlowFeatures?.();
+        f.cleanup();
     }
 });
