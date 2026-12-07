@@ -112,7 +112,6 @@ phases:
       - { id: review_times, name: "Maintain review-times table", kind: human_action, depends_on: [approvals] }
 
   - id: cleanup
-    checklist_phase: 10
     name: "Machine Cleanup & Teardown"
     depends_on: [partner]
     steps:

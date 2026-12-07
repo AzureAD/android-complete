@@ -1,5 +1,5 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
-# Phase 10 cleanup: remove local Windows Scheduled Tasks registered by install-autostart.ps1.
+# Phase 8 cleanup: remove local Windows Scheduled Tasks registered by install-autostart.ps1.
 [CmdletBinding()]
 param(
     [int]$Port = 4317,

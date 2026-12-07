@@ -90,7 +90,7 @@ try {
 Write-Host "Registered scheduled tasks for ${currentUser}:" -ForegroundColor Green
 Write-Host "  1. $AutoStartTaskName (AtLogOn -> http://localhost:$Port)"
 Write-Host "  2. $WakeDrainTaskName (Daily at $($Slots -join ', ') with WakeToRun; AC wake timers enabled)"
-Write-Host "To remove later (Phase 10 cleanup), run:"
+Write-Host "To remove later (Phase 8 cleanup), run:"
 Write-Host "  powershell -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'uninstall-autostart.ps1')`""
 
 if ($StartNow) {

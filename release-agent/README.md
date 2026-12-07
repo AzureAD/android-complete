@@ -32,9 +32,9 @@ Running `.\setup\verify-env.ps1` (or `.\start-console.cmd` for the first time) a
 
 **Requirements for locked-PC runs:** keep the laptop **plugged in (AC power)**, **locked** (not shut down, hibernated, or signed out), and signed into corporate VPN / `az login` / Agency.
 
-### Phase 10 Cleanup (After Your Release Finishes)
+### Phase 8 Cleanup (After Your Release Finishes)
 
-When your monthly release rotation is complete (Phase 10 `cleanup.remove_local_autostart`), unregister both scheduled tasks from your machine:
+When your monthly release rotation is complete (Phase 8 `cleanup.remove_local_autostart`), unregister both scheduled tasks from your machine:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup\uninstall-autostart.ps1

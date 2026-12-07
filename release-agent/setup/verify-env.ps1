@@ -101,4 +101,4 @@ if ($RtcLine -and $RtcLine.ToString() -match '0x0+1\b') {
 
 Write-Host "`nReady! Release Console will auto-start at logon and wake on AC power for 07:00-19:00/2h drains." -ForegroundColor Cyan
 Write-Host "Start or open immediately anytime via: .\start-console.cmd" -ForegroundColor Cyan
-Write-Host "When your release finishes (Phase 10), clean up scheduled tasks via: .\setup\uninstall-autostart.ps1" -ForegroundColor DarkGray
+Write-Host "When your release finishes (Phase 8), clean up scheduled tasks via: .\setup\uninstall-autostart.ps1" -ForegroundColor DarkGray

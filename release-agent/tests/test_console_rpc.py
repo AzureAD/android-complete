@@ -400,9 +400,9 @@ def test_board_snapshot_classifies_step_types_and_scheduled_transitions():
     assert by_p2["rc_report_gate"]["auto_drainable"] is False
     assert by_p2["rc_report_gate"]["status"] == "scheduled"
 
-    p10 = next(p for p in snap["phases"] if p["id"] == "cleanup")
-    assert p10["num"] == 10
-    assert any(s["id"] == "remove_local_autostart" for s in p10["steps"])
+    p8 = next(p for p in snap["phases"] if p["id"] == "cleanup")
+    assert p8["num"] == 8
+    assert any(s["id"] == "remove_local_autostart" for s in p8["steps"])
 
 
 def test_console_rpc_drain_auto_finalizes_awaiting_host_work(monkeypatch):
