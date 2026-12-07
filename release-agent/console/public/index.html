@@ -95,6 +95,9 @@
           </div>
 
           <div class="header-actions">
+            <button id="openAiDrawerBtn" type="button" class="btn btn-ai" title="Open AI Assistance slide-over panel">
+              ✨ AI Assistance
+            </button>
             <button id="changeCcdBtn" type="button" class="btn hidden" title="Change or reconcile Code Complete Day on ADO Pipeline 3155">
               📅 Change CCD
             </button>
@@ -150,43 +153,46 @@
           </div>
         </div>
 
-        <!-- Split Workspace: Left = Octagonal Entry Gate + Phase 0–7 Board, Right = Contextual Step Inspector + Scoped ACP Drawer -->
+        <!-- Split Workspace: Left = Octagonal Entry Gate + Phase 0–10 Board, Right = Full-Height Step Inspector -->
         <div id="releaseSplitWorkspace" class="workspace-split">
           <div id="boardPane" class="board-pane"></div>
 
           <div class="inspector-pane">
             <div id="inspectorContent" class="inspector-scroll"></div>
-
-            <!-- Unified Contextual Copilot Panel -->
-            <div class="acp-drawer">
-              <div class="acp-drawer-header">
-                <div class="acp-drawer-title-group">
-                  <strong>Contextual Copilot</strong>
-                  <span id="acpContextBadge" class="acp-context-pill" title="Live release &amp; step context automatically attached to your prompts">No step selected</span>
-                </div>
-                <div class="acp-drawer-status-group">
-                  <select id="acpModelSelect" class="control-select control-select-xs" title="Agency Copilot model">
-                    <option value="auto">Model: Auto</option>
-                  </select>
-                  <span id="acpActiveSkill" class="acp-active-skill">Idle</span>
-                  <button id="acpClearLogBtn" type="button" class="btn-ghost btn-xs" title="Start a fresh conversation for this release">New Chat</button>
-                </div>
-              </div>
-              <div id="acpLog" class="acp-log md-body">
-                Ask anything about this release or the selected step. Live context is attached automatically, and Copilot selects the right skill on its own (read-only by default).
-              </div>
-              <form id="acpDrawerForm" class="form-row" style="margin-top:0">
-                <input
-                  id="acpDrawerInput"
-                  class="input"
-                  placeholder="Ask Contextual Copilot about this release or selected step..."
-                  autocomplete="off"
-                />
-                <button id="acpDrawerSendBtn" type="submit" class="btn btn-ai">Send</button>
-              </form>
-            </div>
           </div>
         </div>
+
+        <!-- Slide-Over AI Assistance Drawer (full-height, leaves Release Board navigable on the left) -->
+        <aside id="acpSlideDrawer" class="acp-drawer" aria-label="AI Assistance" aria-hidden="true">
+          <div class="acp-drawer-header">
+            <div class="acp-drawer-title-group">
+              <strong class="acp-drawer-title">✨ AI Assistance</strong>
+              <span id="acpContextBadge" class="acp-context-pill" title="Live release &amp; step context automatically attached to your prompts">No step selected</span>
+            </div>
+            <div class="acp-drawer-status-group">
+              <select id="acpModelSelect" class="control-select control-select-xs" title="Agency Copilot model">
+                <option value="auto">Model: Auto</option>
+              </select>
+              <span id="acpActiveSkill" class="acp-active-skill">Idle</span>
+              <button id="acpClearLogBtn" type="button" class="btn-ghost btn-xs" title="Start a fresh conversation for this release">New Chat</button>
+              <button id="acpWideToggleBtn" type="button" class="btn-ghost btn-xs" title="Toggle wide reading mode">⤢</button>
+              <button id="acpCloseBtn" type="button" class="btn-ghost btn-xs" title="Close AI Assistance (Esc)">✕</button>
+            </div>
+          </div>
+          <div id="acpQuickBar" class="acp-quick-bar"></div>
+          <div id="acpLog" class="acp-log md-body">
+            Click the quick action above or ask anything about this release or selected step (read-only by default).
+          </div>
+          <form id="acpDrawerForm" class="form-row acp-drawer-form">
+            <input
+              id="acpDrawerInput"
+              class="input"
+              placeholder="Ask AI Assistance about this release or selected step..."
+              autocomplete="off"
+            />
+            <button id="acpDrawerSendBtn" type="submit" class="btn btn-ai">Send</button>
+          </form>
+        </aside>
 
         <!-- Drain Journal & Next Email Forecast View -->
         <div id="drainJournalPane" class="journal-pane hidden"></div>

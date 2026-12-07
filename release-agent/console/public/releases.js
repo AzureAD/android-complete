@@ -165,8 +165,13 @@ export class ReleasesController {
       drainJournalPane: document.getElementById('drainJournalPane'),
       boardPane: document.getElementById('boardPane'),
       inspectorContent: document.getElementById('inspectorContent'),
+      openAiDrawerBtn: document.getElementById('openAiDrawerBtn'),
+      acpSlideDrawer: document.getElementById('acpSlideDrawer'),
+      acpCloseBtn: document.getElementById('acpCloseBtn'),
+      acpWideToggleBtn: document.getElementById('acpWideToggleBtn'),
       acpContextBadge: document.getElementById('acpContextBadge'),
       acpModelSelect: document.getElementById('acpModelSelect'),
+      acpQuickBar: document.getElementById('acpQuickBar'),
       acpActiveSkill: document.getElementById('acpActiveSkill'),
       acpClearLogBtn: document.getElementById('acpClearLogBtn'),
       acpLog: document.getElementById('acpLog'),
@@ -207,6 +212,26 @@ export class ReleasesController {
     this._reloadScheduled = false;
     this.copilotByRelease = new Map();
     this._renderedCopilotReleaseId = null;
+    this.aiDrawerOpen = false;
+  }
+
+  openAiDrawer({ focusInput = false } = {}) {
+    if (!this.els.acpSlideDrawer) return;
+    this.aiDrawerOpen = true;
+    this.els.acpSlideDrawer.classList.add('open');
+    this.els.acpSlideDrawer.setAttribute('aria-hidden', 'false');
+    if (this.els.openAiDrawerBtn) this.els.openAiDrawerBtn.classList.add('active-pill');
+    if (focusInput && this.els.acpDrawerInput) {
+      setTimeout(() => this.els.acpDrawerInput.focus(), 120);
+    }
+  }
+
+  closeAiDrawer() {
+    if (!this.els.acpSlideDrawer) return;
+    this.aiDrawerOpen = false;
+    this.els.acpSlideDrawer.classList.remove('open');
+    this.els.acpSlideDrawer.setAttribute('aria-hidden', 'true');
+    if (this.els.openAiDrawerBtn) this.els.openAiDrawerBtn.classList.remove('active-pill');
   }
 
   async init() {
@@ -1389,6 +1414,7 @@ export class ReleasesController {
     if (!sel) {
       this.els.inspectorContent.innerHTML = '';
       this._updateCopilotContextBadge(null);
+      this._renderCopilotQuickBar(null);
       return;
     }
 
@@ -1398,6 +1424,7 @@ export class ReleasesController {
       this._renderStepInspector(sel.phase, sel.step);
     }
     this._updateCopilotContextBadge(sel);
+    this._renderCopilotQuickBar(sel);
     if (this._renderedCopilotReleaseId !== this.activeReleaseId) {
       this._renderedCopilotReleaseId = this.activeReleaseId;
       this._renderCopilotThread();
@@ -1417,24 +1444,68 @@ export class ReleasesController {
   }
 
   _buildCopilotContext(sel = this._findSelection()) {
-    const snap = this.activeSnapshot;
+    const snap = this.snapshot;
     const lines = [];
     if (snap) {
-      const schedSlot = this.scheduler?.enabled ? this.scheduler.nextSlot || '' : 'disabled';
-      lines.push(
-        `Release: ${snap.release_id} | CCD: ${snap.ccd || 'unset'} | Profile: ${snap.active_profile || 'test'} | Progress: ${snap.done}/${snap.total} (${snap.percent}%) | Auto-Drain next slot: ${schedSlot}`
+      const schedSlot = this.scheduler?.enabled
+        ? `${this.scheduler.nextSlot || 'scheduled'} (last: ${this.scheduler.lastSlotKey || 'none'})`
+        : 'disabled';
+      const curPhase = (snap.phases || []).find(
+        (p) => p.visual_state === 'current' || p.visual_state === 'blocked'
       );
-      const versions = snap.top_cards?.versions || snap.versions;
-      if (versions && typeof versions === 'object') {
+      lines.push(
+        `Release Run: ${snap.release_id} | CCD: ${snap.ccd || 'unset'} | Profile: ${
+          snap.active_profile || 'test'
+        } | Owner: ${snap.owner_email || 'unset'} | Progress: ${snap.done}/${snap.total} (${snap.percent}%)${
+          snap.halted ? ` | HALTED (${snap.halt_reason || 'paused'})` : ''
+        }`
+      );
+      lines.push(
+        `Entry Gate: ${snap.entry_gate?.signed ? 'Signed Off' : snap.entry_gate?.summary || 'Open'} | Active Phase: ${
+          curPhase ? `P${curPhase.num} ${curPhase.name} (${curPhase.visual_state}, ${curPhase.done}/${curPhase.total})` : 'none'
+        } | Auto-Drain: ${schedSlot}`
+      );
+
+      const tc = snap.top_cards || {};
+      const pipeParts = [];
+      if (tc.orchestrator_pipeline?.primary && tc.orchestrator_pipeline.primary !== 'Not yet triggered') {
+        pipeParts.push(`Orchestrator ${tc.orchestrator_pipeline.primary} (${tc.orchestrator_pipeline.chip?.text || ''})`);
+      }
+      if (tc.mrwp?.ecs?.label) pipeParts.push(`MRWP ${tc.mrwp.ecs.label}`);
+      if (tc.mrwp?.local?.label) pipeParts.push(`MRWP ${tc.mrwp.local.label}`);
+      if (tc.auth_build_ecs?.primary && tc.auth_build_ecs.primary !== '—') {
+        pipeParts.push(`Auth Build ${tc.auth_build_ecs.primary} (${tc.auth_build_ecs.sub || ''})`);
+      }
+      if (tc.auth_ui_tests?.primary && tc.auth_ui_tests.primary !== '—') {
+        pipeParts.push(`Auth UI ${tc.auth_ui_tests.primary}`);
+      }
+      if (pipeParts.length) lines.push(`Pipelines: ${pipeParts.join(' | ')}`);
+
+      const versions = tc.sdk_versions?.items || tc.versions || snap.versions;
+      if (Array.isArray(versions)) {
+        const verParts = versions
+          .filter((v) => v?.value && v.value !== '—' && v.value !== 'TBD')
+          .map((v) => `${v.label}=${v.value}`);
+        if (verParts.length) lines.push(`Versions: ${verParts.join(', ')}`);
+      } else if (versions && typeof versions === 'object') {
         const verParts = Object.entries(versions)
           .filter(([, v]) => v && typeof v === 'string')
           .map(([k, v]) => `${k}=${v}`);
         if (verParts.length) lines.push(`Versions: ${verParts.join(', ')}`);
       }
+
+      const lastRun = snap.drain_journal?.runs?.[0];
+      if (lastRun) {
+        lines.push(
+          `Latest Drain Run: ${lastRun.run_id || ''} (${lastRun.trigger || 'scheduled'}, slot=${
+            lastRun.expected_slot || 'n/a'
+          }, status=${lastRun.status || ''})`
+        );
+      }
     }
 
     let badgeText = snap ? `Release ${snap.release_id}` : 'No step selected';
-    let contextKey = `${snap?.release_id || ''}`;
+    let contextKey = `${snap?.release_id || ''}|${snap?.done || 0}`;
 
     if (sel?.kind === 'readiness' && sel.item) {
       const it = sel.item;
@@ -1448,10 +1519,19 @@ export class ReleasesController {
       badgeText = `${stepKey} · ${st.status}`;
       contextKey += `|${stepKey}|${st.status}|${st.note || ''}|${st.diagnosis?.headline || ''}`;
       lines.push(`Selected Step: ${stepKey} — ${st.name}`);
-      lines.push(`Status: ${st.status} (${st.step_type_label || st.kind || 'step'})`);
+      lines.push(
+        `Status: ${st.status} (${st.step_type_label || st.kind || 'step'})${
+          st.completed_at ? ` | Completed: ${st.completed_at}${st.by ? ` by ${st.by}` : ''}` : ''
+        }`
+      );
       if (st.note) lines.push(`Note: ${st.note}`);
+      if (Array.isArray(st.depends_on) && st.depends_on.length) {
+        lines.push(`Depends On: ${st.depends_on.join(', ')}`);
+      }
       if (st.diagnosis?.headline) {
-        lines.push(`Diagnosis: ${st.diagnosis.headline}${st.diagnosis.root_cause ? ` — ${st.diagnosis.root_cause}` : ''}`);
+        lines.push(
+          `Diagnosis: ${st.diagnosis.headline}${st.diagnosis.root_cause ? ` — ${st.diagnosis.root_cause}` : ''}`
+        );
       }
       if (Array.isArray(st.links) && st.links.length) {
         const linkSummary = st.links
@@ -1459,6 +1539,19 @@ export class ReleasesController {
           .map((l) => `${l.name || l.label || 'link'}: ${l.url}`)
           .join(' ; ');
         lines.push(`Links: ${linkSummary}`);
+      }
+      if (st.data && typeof st.data === 'object') {
+        const compactData = {};
+        for (const [k, v] of Object.entries(st.data)) {
+          if (k === 'skill_reports' || k === 'ai_diagnosis' || v === null || v === undefined || v === '') continue;
+          if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+            compactData[k] = v;
+          }
+        }
+        const keys = Object.keys(compactData);
+        if (keys.length) {
+          lines.push(`Step Data: ${JSON.stringify(compactData).slice(0, 500)}`);
+        }
       }
     }
 
@@ -1474,6 +1567,95 @@ export class ReleasesController {
     const ctx = this._buildCopilotContext(sel);
     this.els.acpContextBadge.textContent = ctx.badgeText;
     this.els.acpContextBadge.title = ctx.summary || 'Live release & step context';
+  }
+
+  _defaultQuickAction(sel) {
+    if (!sel) return null;
+    if (sel.kind === 'readiness') {
+      const it = sel.item;
+      return {
+        label: '🧭 Troubleshoot Readiness Check',
+        skill: 'release-orchestrator',
+        phase: 'readiness',
+        step: it?.id || 'gate',
+        prompt: `Inspect and troubleshoot pre-release readiness check ${it?.id || ''} (${
+          it?.message || 'Entry Gate'
+        }) — read-only, do not execute or mutate state.`,
+      };
+    }
+    const phase = sel.phase;
+    const step = sel.step;
+    const stepKey = step.key || `${phase.id}.${step.id}`;
+    if (step.status === 'blocked') {
+      return {
+        label: '🩺 Diagnose This Blocker',
+        skill: 'release-helper',
+        phase: phase.id,
+        step: step.id,
+        prompt: `Diagnose why release ${this.activeReleaseId} step ${stepKey} (${step.name}) is blocked and explain the exact next step — read-only, do not execute, drain, or send anything.`,
+      };
+    }
+    if (phase.id === 'monitor' || String(step.id || '').startsWith('prod_') || String(step.id || '').startsWith('bake_')) {
+      return {
+        label: '📊 Generate Release Health Report',
+        skill: 'release-monitoring-report',
+        phase: phase.id,
+        step: step.id,
+        prompt: `Generate a version-over-version release health report for release ${this.activeReleaseId} step ${stepKey} (${step.name}) — read-only.`,
+      };
+    }
+    return {
+      label: '🔍 Investigate This Step',
+      skill: 'release-orchestrator',
+      phase: phase.id,
+      step: step.id,
+      prompt: `Inspect and explain release ${this.activeReleaseId} step ${stepKey} (${step.name}) — read-only, do not execute, drain, or send anything.`,
+    };
+  }
+
+  _renderCopilotQuickBar(sel) {
+    if (!this.els.acpQuickBar) return;
+    const qa = this._defaultQuickAction(sel);
+    const savedReports =
+      sel?.kind === 'step' && Array.isArray(sel.step?.data?.skill_reports)
+        ? sel.step.data.skill_reports
+        : [];
+
+    if (!qa && savedReports.length === 0) {
+      this.els.acpQuickBar.innerHTML = '';
+      return;
+    }
+
+    const btnHtml = qa
+      ? `<button
+          type="button"
+          class="btn btn-ai btn-xs"
+          data-run-skill="${escapeHtml(qa.skill)}"
+          data-skill-phase="${escapeHtml(qa.phase)}"
+          data-skill-step="${escapeHtml(qa.step)}"
+          data-skill-prompt="${escapeHtml(qa.prompt)}"
+        >${escapeHtml(qa.label)}</button>`
+      : '';
+
+    const reportsHtml = savedReports.length
+      ? `<div class="acp-saved-reports">
+          ${savedReports
+            .slice(-3)
+            .reverse()
+            .map((rep) => {
+              const href = normalizeReportHref(rep.url);
+              const label = rep.skill ? `/${rep.skill} report` : 'Saved AI Report';
+              return href
+                ? `<a class="mini-chip" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(
+                    rep.at || ''
+                  )}">📄 ${escapeHtml(label)} ↗</a>`
+                : '';
+            })
+            .join('')}
+        </div>`
+      : '';
+
+    this.els.acpQuickBar.innerHTML = btnHtml + reportsHtml;
   }
 
   _renderCopilotThread() {
@@ -1610,7 +1792,7 @@ export class ReleasesController {
         }
         ${linksHtml}
         ${faqsHtml}
-        <div class="guide-footer">Stuck or seeing an unexpected result? Use <strong>AI Assistance</strong> or <strong>Contextual Copilot</strong> below.</div>
+        <div class="guide-footer">Stuck or seeing an unexpected result? Click <strong>✨ AI Assistance</strong> in the top bar.</div>
       </div>
     `;
   }
@@ -1847,26 +2029,6 @@ export class ReleasesController {
             `
             : ''
         }
-      </div>
-
-      <div class="ai-card">
-        <div class="card-title" style="color:#c7d2fe">
-          <span>✨ AI Assistance</span>
-        </div>
-        <div class="skill-chips">
-          <button
-            type="button"
-            class="btn btn-ai"
-            data-run-skill="release-orchestrator"
-            data-skill-phase="readiness"
-            data-skill-step="${escapeHtml(item?.id || 'gate')}"
-            data-skill-prompt="${escapeHtml(
-              `Inspect and troubleshoot pre-release readiness check ${item?.id || ''} (${item?.message || 'Entry Gate'}) — read-only, do not execute or mutate state.`
-            )}"
-          >
-            🧭 Troubleshoot Readiness Check (/release-orchestrator)
-          </button>
-        </div>
       </div>
     `;
   }
@@ -2381,84 +2543,6 @@ export class ReleasesController {
           </div>
         </div>
       </div>
-
-      <div class="ai-card">
-        <div class="card-title" style="color:#c7d2fe">
-          <span>✨ AI Assistance</span>
-        </div>
-        <div style="font-size:12px;color:#cbd5e1">
-          Run a release skill scoped to <code>${escapeHtml(stepKey)}</code> (read-only by default):
-        </div>
-        <div class="skill-chips">
-          ${recSkills
-            .map(
-              (sk) => `
-                <button
-                  type="button"
-                  class="btn btn-ai"
-                  data-run-skill="${escapeHtml(sk.skill)}"
-                  data-skill-phase="${escapeHtml(phase.id)}"
-                  data-skill-step="${escapeHtml(step.id)}"
-                  data-skill-prompt="${escapeHtml(sk.prompt || '')}"
-                >
-                  ${escapeHtml(sk.label || `/${sk.skill}`)}
-                </button>
-              `
-            )
-            .join('')}
-          ${additionalSkills
-            .map(
-              (sk) => `
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-xs"
-                  data-run-skill="${escapeHtml(sk.skill)}"
-                  data-skill-phase="${escapeHtml(phase.id)}"
-                  data-skill-step="${escapeHtml(step.id)}"
-                  data-skill-prompt="${escapeHtml(
-                    `Inspect and explain release ${this.activeReleaseId} step ${stepKey} (${step.name}) — read-only, do not execute, drain, or send anything. ${step.note || ''}`.trim()
-                  )}"
-                >
-                  ${escapeHtml(sk.short)}
-                </button>
-              `
-            )
-            .join('')}
-        </div>
-
-        ${
-          savedReports.length
-            ? `<div class="saved-report-list">
-                <div class="field-label" style="margin:0;color:#c7d2fe">Saved AI Reports (${savedReports.length}):</div>
-                ${savedReports
-                  .slice()
-                  .reverse()
-                  .map((rep) => {
-                    const href = normalizeReportHref(rep.url);
-                    return `
-                      <div class="saved-report-item">
-                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                          <span class="badge badge-purple">/${escapeHtml(rep.skill || 'copilot')}</span>
-                          <span style="font-size:11px;color:var(--text-muted)">${escapeHtml(rep.at || '')}</span>
-                        </div>
-                        <div style="margin-top:4px;color:#e2e8f0">${escapeHtml(
-                          String(rep.summary || '').slice(0, 280)
-                        )}</div>
-                        ${
-                          href
-                            ? `<div style="margin-top:4px"><a href="${escapeHtml(
-                                href
-                              )}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">📄 Open Generated HTML Report ↗</a></div>`
-                            : ''
-                        }
-                      </div>
-                    `;
-                  })
-                  .join('')}
-              </div>`
-            : ''
-        }
-      </div>
     `;
   }
 
@@ -2545,6 +2629,7 @@ export class ReleasesController {
     if (!this.els.acpLog || !this.els.acpDrawerSendBtn || !this.els.acpActiveSkill) {
       return;
     }
+    this.openAiDrawer();
     if (!this.activeReleaseId || this.skillStreaming) return;
     this.skillStreaming = true;
     this.els.acpDrawerSendBtn.disabled = true;
@@ -3483,6 +3568,44 @@ export class ReleasesController {
           prompt = (slashMatch[2] || '').trim();
         }
         await this.runScopedSkill({ skill, prompt, phase, step });
+      });
+    }
+
+    if (this.els.openAiDrawerBtn) {
+      this.els.openAiDrawerBtn.addEventListener('click', () => {
+        if (this.aiDrawerOpen) this.closeAiDrawer();
+        else this.openAiDrawer({ focusInput: true });
+      });
+    }
+
+    if (this.els.acpCloseBtn) {
+      this.els.acpCloseBtn.addEventListener('click', () => this.closeAiDrawer());
+    }
+
+    if (this.els.acpWideToggleBtn && this.els.acpSlideDrawer) {
+      this.els.acpWideToggleBtn.addEventListener('click', () => {
+        const isWide = this.els.acpSlideDrawer.classList.toggle('wide');
+        this.els.acpWideToggleBtn.textContent = isWide ? '⇥' : '⤢';
+        this.els.acpWideToggleBtn.title = isWide ? 'Restore default drawer width' : 'Expand wide reading mode';
+      });
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.aiDrawerOpen) {
+        this.closeAiDrawer();
+      }
+    });
+
+    if (this.els.acpQuickBar) {
+      this.els.acpQuickBar.addEventListener('click', async (e) => {
+        const skillBtn = e.target.closest('[data-run-skill]');
+        if (!skillBtn) return;
+        await this.runScopedSkill({
+          skill: skillBtn.dataset.runSkill,
+          phase: skillBtn.dataset.skillPhase,
+          step: skillBtn.dataset.skillStep,
+          prompt: skillBtn.dataset.skillPrompt,
+        });
       });
     }
 

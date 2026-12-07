@@ -416,7 +416,7 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Static UI serves Releases Mission Control shell with unified Contextual Copilot (no left Chats/Skills tabs)
+    // 1. Static UI serves Releases Mission Control shell with unified AI Assistance panel (no left Chats/Skills tabs)
     const htmlRes = await fetch(`${baseUrl}/`);
     assert.equal(htmlRes.status, 200);
     const htmlText = await htmlRes.text();
@@ -424,7 +424,8 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
     assert.match(htmlText, /data-tab="mcps"/);
     assert.doesNotMatch(htmlText, /data-tab="chats"/);
     assert.doesNotMatch(htmlText, /data-tab="skills"/);
-    assert.match(htmlText, /Contextual Copilot/);
+    assert.match(htmlText, /AI Assistance/);
+    assert.match(htmlText, /id="acpQuickBar"/);
     assert.match(htmlText, /id="acpModelSelect"/);
     assert.match(htmlText, /id="acpContextBadge"/);
 
