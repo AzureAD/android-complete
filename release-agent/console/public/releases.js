@@ -171,6 +171,7 @@ export class ReleasesController {
       acpWideToggleBtn: document.getElementById('acpWideToggleBtn'),
       acpContextBadge: document.getElementById('acpContextBadge'),
       acpModelSelect: document.getElementById('acpModelSelect'),
+      acpHistorySelect: document.getElementById('acpHistorySelect'),
       acpQuickBar: document.getElementById('acpQuickBar'),
       acpActiveSkill: document.getElementById('acpActiveSkill'),
       acpClearLogBtn: document.getElementById('acpClearLogBtn'),
@@ -239,11 +240,27 @@ export class ReleasesController {
     this._wireLiveRefresh();
     this.renderAlertsPill();
 
-    // 1. Hydrate cached release list + snapshot from IndexedDB immediately
-    const [cachedIndex, lastReleaseId] = await Promise.all([
+    // 1. Hydrate cached release list, snapshot, and saved AI Assistance sessions from IndexedDB immediately
+    const [cachedIndex, lastReleaseId, savedCopilot] = await Promise.all([
       kvGet('releasesIndex', null),
       kvGet('activeReleaseId', null),
+      kvGet('copilotSessionsByRelease', null),
     ]);
+    if (savedCopilot && typeof savedCopilot === 'object') {
+      for (const [rid, bucket] of Object.entries(savedCopilot)) {
+        if (bucket && Array.isArray(bucket.threads)) {
+          this.copilotByRelease.set(rid, {
+            activeId: bucket.activeId || bucket.threads[0]?.id || null,
+            threads: bucket.threads.map((t) => ({
+              ...t,
+              messages: Array.isArray(t.messages)
+                ? t.messages.map((m) => ({ ...m, streaming: false }))
+                : [],
+            })),
+          });
+        }
+      }
+    }
     if (cachedIndex) {
       this.releases = cachedIndex.releases || [];
       this.candidates = cachedIndex.candidates || [];
@@ -1431,16 +1448,101 @@ export class ReleasesController {
     }
   }
 
-  _getCopilotThread(releaseId = this.activeReleaseId) {
+  _getCopilotBucket(releaseId = this.activeReleaseId) {
     const key = releaseId || '__default__';
     if (!this.copilotByRelease.has(key)) {
+      const id = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       this.copilotByRelease.set(key, {
-        sessionId: null,
-        lastContextKey: null,
-        messages: [],
+        activeId: id,
+        threads: [
+          {
+            id,
+            title: 'Current session',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            sessionId: null,
+            lastContextKey: null,
+            messages: [],
+          },
+        ],
       });
     }
-    return this.copilotByRelease.get(key);
+    const bucket = this.copilotByRelease.get(key);
+    if (!Array.isArray(bucket.threads) || bucket.threads.length === 0) {
+      const id = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      bucket.threads = [
+        {
+          id,
+          title: 'Current session',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          sessionId: null,
+          lastContextKey: null,
+          messages: [],
+        },
+      ];
+      bucket.activeId = id;
+    }
+    return bucket;
+  }
+
+  _getCopilotThread(releaseId = this.activeReleaseId) {
+    const bucket = this._getCopilotBucket(releaseId);
+    const found = bucket.threads.find((t) => t.id === bucket.activeId);
+    if (found) return found;
+    bucket.activeId = bucket.threads[0].id;
+    return bucket.threads[0];
+  }
+
+  _persistCopilotThreads() {
+    const out = {};
+    for (const [rid, bucket] of this.copilotByRelease.entries()) {
+      const nonEmptyOrActive = (bucket.threads || [])
+        .filter((t) => t.id === bucket.activeId || (Array.isArray(t.messages) && t.messages.length > 0))
+        .slice(0, 20)
+        .map((t) => ({
+          id: t.id,
+          title: t.title || 'Session',
+          createdAt: t.createdAt || new Date().toISOString(),
+          updatedAt: t.updatedAt || new Date().toISOString(),
+          sessionId: t.sessionId || null,
+          lastContextKey: t.lastContextKey || null,
+          messages: (t.messages || []).slice(-40).map((m) => ({
+            role: m.role,
+            text: String(m.text || '').slice(0, 12000),
+            contextLabel: m.contextLabel || '',
+            modelId: m.modelId || '',
+            tools: Array.isArray(m.tools) ? m.tools.slice(-8) : [],
+          })),
+        }));
+      out[rid] = { activeId: bucket.activeId, threads: nonEmptyOrActive };
+    }
+    kvSet('copilotSessionsByRelease', out).catch(() => {});
+  }
+
+  _renderCopilotHistorySelect() {
+    const selEl = this.els.acpHistorySelect;
+    if (!selEl) return;
+    const bucket = this._getCopilotBucket();
+    const visible = bucket.threads.filter(
+      (t) => t.id === bucket.activeId || (Array.isArray(t.messages) && t.messages.length > 0)
+    );
+    if (visible.length <= 1) {
+      selEl.classList.add('hidden');
+      selEl.innerHTML = '';
+      return;
+    }
+    selEl.classList.remove('hidden');
+    selEl.innerHTML = visible
+      .map((t) => {
+        const dt = t.updatedAt
+          ? new Date(t.updatedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+          : '';
+        const label = `${(t.title || 'Session').slice(0, 28)}${dt ? ` · ${dt}` : ''}`;
+        return `<option value="${escapeHtml(t.id)}">${escapeHtml(label)}</option>`;
+      })
+      .join('');
+    selEl.value = bucket.activeId;
   }
 
   _buildCopilotContext(sel = this._findSelection()) {
@@ -1659,6 +1761,7 @@ export class ReleasesController {
   }
 
   _renderCopilotThread() {
+    this._renderCopilotHistorySelect();
     if (!this.els.acpLog) return;
     const thread = this._getCopilotThread();
     if (!thread.messages.length) {
@@ -2646,6 +2749,10 @@ export class ReleasesController {
     const label = effectiveSkill ? `/${effectiveSkill}` : 'Copilot';
     this.els.acpActiveSkill.textContent = `Running ${label}…`;
 
+    if (!thread.messages.length) {
+      thread.title = (prompt || displayPrompt || 'Session').replace(/\s+/g, ' ').trim().slice(0, 48);
+    }
+    thread.updatedAt = new Date().toISOString();
     thread.messages.push({
       role: 'user',
       text: displayPrompt,
@@ -2659,6 +2766,7 @@ export class ReleasesController {
       streaming: true,
     };
     thread.messages.push(assistantMsg);
+    this._persistCopilotThreads();
     this._renderCopilotThread();
 
     try {
@@ -2750,6 +2858,8 @@ export class ReleasesController {
       this.els.acpActiveSkill.textContent = 'Error';
     } finally {
       assistantMsg.streaming = false;
+      thread.updatedAt = new Date().toISOString();
+      this._persistCopilotThreads();
       this.skillStreaming = false;
       this.els.acpDrawerSendBtn.disabled = false;
     }
@@ -3609,13 +3719,40 @@ export class ReleasesController {
       });
     }
 
+    if (this.els.acpHistorySelect) {
+      this.els.acpHistorySelect.addEventListener('change', () => {
+        const bucket = this._getCopilotBucket();
+        const chosenId = this.els.acpHistorySelect.value;
+        if (bucket.threads.some((t) => t.id === chosenId)) {
+          bucket.activeId = chosenId;
+          this._persistCopilotThreads();
+          this._renderCopilotThread();
+        }
+      });
+    }
+
     if (this.els.acpClearLogBtn) {
       this.els.acpClearLogBtn.addEventListener('click', () => {
-        const thread = this._getCopilotThread();
-        thread.sessionId = null;
-        thread.lastContextKey = null;
-        thread.messages = [];
+        const bucket = this._getCopilotBucket();
+        const cur = this._getCopilotThread();
+        if (cur.messages.length > 0) {
+          const id = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          bucket.threads.unshift({
+            id,
+            title: 'New session',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            sessionId: null,
+            lastContextKey: null,
+            messages: [],
+          });
+          bucket.activeId = id;
+        } else {
+          cur.sessionId = null;
+          cur.lastContextKey = null;
+        }
         if (this.els.acpActiveSkill) this.els.acpActiveSkill.textContent = 'Idle';
+        this._persistCopilotThreads();
         this._renderCopilotThread();
       });
     }
