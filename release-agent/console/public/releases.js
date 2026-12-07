@@ -2224,6 +2224,118 @@ export class ReleasesController {
     const additionalSkills = ALL_CO_PROCESSOR_SKILLS.filter((s) => !recNames.has(s.skill));
     const savedReports = Array.isArray(step.data?.skill_reports) ? step.data.skill_reports : [];
 
+    const isFinished = step.status === 'done' || step.status === 'skipped';
+    const hasLiveDetails = Boolean(step.note || linksHtml || step.completed_at);
+    const formatActor = (byVal) => {
+      if (!byVal) return '';
+      const v = String(byVal).trim();
+      const low = v.toLowerCase();
+      if (['agent', 'external', 'auto', 'release-drainer', 'release-drainer-mcp', 'localization-automation'].includes(low)) {
+        return 'Release Console (automated)';
+      }
+      if (low === 'human' || low === 'owner') return 'Release Owner';
+      return v;
+    };
+    const formatTimestamp = (iso) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      return d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+    };
+
+    const resolveDepStep = (depRaw) => {
+      const raw = String(depRaw || '').trim();
+      if (!raw) return null;
+      const [depPhaseId, depStepId] = raw.includes('.') ? raw.split('.', 2) : [phase.id, raw];
+      const depPhase = (this.snapshot?.phases || []).find((p) => p.id === depPhaseId);
+      const depStep = (depPhase?.steps || []).find((s) => s.id === depStepId);
+      const key = `${depPhaseId}.${depStepId}`;
+      return {
+        key,
+        name: depStep?.name || raw,
+        status: depStep?.status || 'pending',
+      };
+    };
+
+    const depChipsHtml =
+      Array.isArray(step.depends_on) && step.depends_on.length
+        ? `<div style="display:flex;flex-wrap:wrap;gap:6px">${step.depends_on
+            .map(resolveDepStep)
+            .filter(Boolean)
+            .map((dep) => {
+              const tone =
+                dep.status === 'done' || dep.status === 'skipped'
+                  ? 'ok'
+                  : dep.status === 'blocked'
+                    ? 'danger'
+                    : dep.status === 'in_flight' || dep.status === 'ready'
+                      ? 'active'
+                      : '';
+              return `<button type="button" class="mini-chip ${tone}" style="cursor:pointer" data-jump-step="${escapeHtml(
+                dep.key
+              )}" title="Jump to ${escapeHtml(dep.key)}">${statusIconHtml(dep.status)} ${escapeHtml(
+                dep.name
+              )}</button>`;
+            })
+            .join('')}</div>`
+        : '';
+
+    const evidenceRows = [];
+    if (isFinished) {
+      evidenceRows.push(
+        `<div class="kv-key">Outcome</div><div class="kv-val">${step.status === 'skipped' ? 'Skipped' : 'Completed'}</div>`
+      );
+      if (step.by) {
+        evidenceRows.push(
+          `<div class="kv-key">Performed By</div><div class="kv-val">${escapeHtml(formatActor(step.by))}</div>`
+        );
+      }
+      if (step.completed_at) {
+        evidenceRows.push(
+          `<div class="kv-key">Completed At</div><div class="kv-val" title="${escapeHtml(step.completed_at)}">${escapeHtml(
+            formatTimestamp(step.completed_at)
+          )}</div>`
+        );
+      }
+    }
+    if (step.note) {
+      evidenceRows.push(
+        `<div class="kv-key">${isFinished ? 'Summary' : 'Latest Update'}</div><div class="kv-val">${escapeHtml(
+          step.note
+        )}</div>`
+      );
+    }
+    if (linksHtml) {
+      evidenceRows.push(
+        `<div class="kv-key">Artifacts &amp; Links</div><div class="kv-val">${linksHtml}</div>`
+      );
+    }
+    if (depChipsHtml) {
+      evidenceRows.push(
+        `<div class="kv-key">Depends On</div><div class="kv-val">${depChipsHtml}</div>`
+      );
+    }
+
+    const cardTitle = isFinished
+      ? 'Completion Details'
+      : hasLiveDetails
+        ? 'Latest Activity'
+        : 'Prerequisites';
+
+    const evidenceCardHtml =
+      evidenceRows.length > 0
+        ? `
+          <div class="card">
+            <div class="card-title">
+              <span>${cardTitle}</span>
+            </div>
+            <div class="kv-grid">
+              ${evidenceRows.join('')}
+            </div>
+          </div>
+        `
+        : '';
+
     this.els.inspectorContent.innerHTML = `
       <div class="inspector-header">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
@@ -2238,42 +2350,8 @@ export class ReleasesController {
       ${diagHtml}
       ${remedHtml}
       ${transitionHtml}
+      ${evidenceCardHtml}
       ${knowledgeHtml}
-
-      <div class="card">
-        <div class="card-title">
-          <span>Live Evidence</span>
-          <span>release-state.json</span>
-        </div>
-        <div class="kv-grid">
-          <div class="kv-key">Step Status</div>
-          <div class="kv-val">${escapeHtml(step.status)} (raw: ${escapeHtml(step.raw_status || 'pending')})</div>
-          <div class="kv-key">Step Type</div>
-          <div class="kv-val">${escapeHtml(step.step_type_label || step.kind)}${step.write_command ? ` · <code>${escapeHtml(step.write_command)}</code>` : ''}</div>
-          <div class="kv-key">Live Note</div>
-          <div class="kv-val">${escapeHtml(step.note || '—')}</div>
-          ${
-            step.depends_on?.length
-              ? `<div class="kv-key">Depends On</div><div class="kv-val">${escapeHtml(step.depends_on.join(', '))}</div>`
-              : ''
-          }
-          ${
-            !step.time_ready && (step.available_at || step.unavailable_reason)
-              ? `<div class="kv-key">Availability</div><div class="kv-val">${escapeHtml(
-                  step.unavailable_reason || step.available_at || ''
-                )}</div>`
-              : ''
-          }
-          ${
-            step.completed_at
-              ? `<div class="kv-key">Completed</div><div class="kv-val">${escapeHtml(step.completed_at)}${
-                  step.by ? ` · by ${escapeHtml(step.by)}` : ''
-                }</div>`
-              : ''
-          }
-          ${linksHtml ? `<div class="kv-key">Artifacts &amp; Links</div><div class="kv-val">${linksHtml}</div>` : ''}
-        </div>
-      </div>
 
       <div class="card">
         <div class="card-title">
@@ -3159,6 +3237,21 @@ export class ReleasesController {
 
     // Right Inspector click delegation
     this.els.inspectorContent.addEventListener('click', async (e) => {
+      const jumpStepBtn = e.target.closest('[data-jump-step]');
+      if (jumpStepBtn && this.snapshot) {
+        const key = jumpStepBtn.dataset.jumpStep;
+        if (key) {
+          this.selectedKey = key;
+          const phaseId = key.split('.')[0];
+          if (phaseId) this._ensureExpandedSet(this.snapshot).add(phaseId);
+          this.renderBoard();
+          this.renderInspector();
+          const row = this.els.boardPane.querySelector(`[data-select-step="${CSS.escape(key)}"]`);
+          if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+        return;
+      }
+
       const sel = this._findSelection();
       if (!sel) return;
 
