@@ -6,21 +6,43 @@ Deterministic monthly release orchestrator (`Phases 0–7`, 64 steps) for Androi
 
 ---
 
-## Quick Start (Hermetic Corporate Windows Setup)
+## Quick Start (One-Time Corporate Windows Setup)
 
 No Docker or Scout installation is required. Dependencies are pinned in `requirements.lock` (Python `3.12`) and the Console PWA uses pure Node.js `>= 20` built-ins (`0` runtime npm packages) so behavior is identical across every corporate machine while preserving native Windows WAM/SSO access to `agency.exe`, `az`, and `gh`.
 
 ```powershell
 cd C:\repos\android-complete\release-agent
 
-# 1. Verify corporate CLIs & sync pinned isolated .venv
-pwsh -ExecutionPolicy Bypass -File .\setup\verify-env.ps1
+# 1. One-time setup: verify CLIs, sync pinned .venv, and register auto-start + locked-PC wake-drain tasks
+powershell -ExecutionPolicy Bypass -File .\setup\verify-env.ps1
 
-# 2. Start the Release Console PWA on http://localhost:4317
+# 2. Launch the Release Console PWA on http://localhost:4317 (after this, it auto-starts at logon)
 .\start-console.cmd
 ```
 
 In Edge or Chrome, click **Install App** in the header to install the Console as a standalone desktop app.
+
+### Automatic Daily Launch & Locked-PC Execution
+
+Running `.\setup\verify-env.ps1` (or `.\start-console.cmd` for the first time) automatically invokes `.\setup\install-autostart.ps1`, which configures:
+
+1. **`AndroidReleaseConsole-AutoStart`** *(At Logon)* — starts `http://localhost:4317/` silently in the background whenever you sign into Windows, so you never have to run `start-console.cmd` each morning.
+2. **`AndroidReleaseConsole-WakeDrain`** *(Daily `07:00, 09:00, 11:00, 13:00, 15:00, 17:00, 19:00`, `WakeToRun = True`)* — runs `.\setup\wake-drain.ps1`, waking the PC from Modern Standby, ensuring `:4317` is running, and triggering `POST /api/releases/scheduler/tick` (logged to `..\.release-runs\autostart.log`).
+3. **AC Wake Timers (`RTCWAKE = Enable`)** — enables Windows wake timers on AC power only (battery remains disabled) so scheduled drains fire on time while your laptop is locked.
+
+**Requirements for locked-PC runs:** keep the laptop **plugged in (AC power)**, **locked** (not shut down, hibernated, or signed out), and signed into corporate VPN / `az login` / Agency.
+
+### Phase 10 Cleanup (After Your Release Finishes)
+
+When your monthly release rotation is complete (Phase 10 `cleanup.remove_local_autostart`), unregister both scheduled tasks from your machine:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup\uninstall-autostart.ps1
+# Optional: also stop the running local Console daemon on port 4317
+powershell -ExecutionPolicy Bypass -File .\setup\uninstall-autostart.ps1 -StopServer
+```
+
+> Pass `-SkipAutoStart` to `.\setup\verify-env.ps1` if you only want to sync `.venv` without registering scheduled tasks.
 
 ---
 

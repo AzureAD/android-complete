@@ -8,7 +8,8 @@
 [CmdletBinding()]
 param(
   [switch]$CheckOnly,
-  [switch]$Dev
+  [switch]$Dev,
+  [switch]$SkipAutoStart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,4 +75,30 @@ foreach ($CliName in @('az', 'gh')) {
   }
 }
 
-Write-Host "`nReady! Start the Release Console PWA anytime via: .\start-console.cmd" -ForegroundColor Cyan
+# 5. Auto-Start + Locked-PC Wake-Drain Scheduled Tasks (07:00-19:00/2h)
+$InstallAutoStart = Join-Path $PSScriptRoot 'install-autostart.ps1'
+if (-not $CheckOnly -and -not $SkipAutoStart -and (Test-Path $InstallAutoStart)) {
+  Write-Host "  [..] Configuring Windows auto-start & locked-PC wake-drain scheduled tasks ..." -ForegroundColor Yellow
+  & $InstallAutoStart
+} else {
+  foreach ($TaskName in @('AndroidReleaseConsole-AutoStart', 'AndroidReleaseConsole-WakeDrain')) {
+    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($t) {
+      $wake = if ($t.Settings.WakeToRun) { ' (WakeToRun=True)' } else { '' }
+      Write-Host "  [OK] Scheduled task: $TaskName [$($t.State)]$wake" -ForegroundColor Green
+    } else {
+      Write-Host "  [WARN] Scheduled task missing: $TaskName (run .\setup\install-autostart.ps1)" -ForegroundColor Yellow
+    }
+  }
+}
+
+$RtcLine = (& powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE 2>$null | Select-String 'Current AC Power Setting Index' | Select-Object -First 1)
+if ($RtcLine -and $RtcLine.ToString() -match '0x0+1\b') {
+  Write-Host "  [OK] Windows AC Wake Timers (RTCWAKE): Enabled" -ForegroundColor Green
+} else {
+  Write-Host "  [WARN] Windows AC Wake Timers (RTCWAKE) not enabled (run .\setup\install-autostart.ps1)" -ForegroundColor Yellow
+}
+
+Write-Host "`nReady! Release Console will auto-start at logon and wake on AC power for 07:00-19:00/2h drains." -ForegroundColor Cyan
+Write-Host "Start or open immediately anytime via: .\start-console.cmd" -ForegroundColor Cyan
+Write-Host "When your release finishes (Phase 10), clean up scheduled tasks via: .\setup\uninstall-autostart.ps1" -ForegroundColor DarkGray
