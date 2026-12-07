@@ -362,7 +362,8 @@ def test_concurrent_morning_drain_and_interactive_session_never_collide_or_doubl
             sent_calls.append((server, tool_name))
         return {"id": f"msg-{len(sent_calls)}", "status": "ok"}
 
-    monkeypatch.setattr(deliver_cmd, "call_mcp_tool", slow_mcp_caller)
+    from orchestrator import delivery_runner
+    monkeypatch.setattr(delivery_runner, "call_mcp_tool", slow_mcp_caller)
     monkeypatch.setattr(
         mocks,
         "load_step_defaults",
@@ -507,7 +508,7 @@ def test_entry_gate_surfaces_one_time_drainer_setup_and_never_repeats(tmp_path, 
         "--slug",
         "release-drainer",
         "--id",
-        "scout-drainer-2h",
+        "release-drainer-2h",
         "--json",
     )
     rec = json.loads(rec_out)

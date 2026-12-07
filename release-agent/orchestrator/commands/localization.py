@@ -114,7 +114,7 @@ def _attach_run(args, orch, build, *, authorization=None):
     orch.settle_execution(
         "ccd", L.ID, args.execution_id,
         Done(f"Queued localization build #{build_id}.",
-             by="scout",
+             by="external",
              links=[{"name": f"Localization build #{build_id}", "url": run_url}]),
         data=data)
     C.save_state(orch.state, args.runs_root, args.release)
@@ -182,26 +182,34 @@ def _owner_label(st) -> str:
     return st.owner_name or (st.owner_email or "release owner").split("@", 1)[0]
 
 
-def _owner_scout_message(st, decision: dict, decision_kind: str) -> str:
+def _owner_alert_email(st, decision: dict, decision_kind: str) -> dict:
+    from html import escape
     pr_id = decision["pr_id"]
     pr_url = decision["pr_url"]
     owner = _owner_label(st)
+    merge_dl = L.CONFIG.get("merge_deadline_label", "4:00 PM Los Angeles time")
+    omit_dl = L.CONFIG.get("omission_deadline_label", "6:00 PM Los Angeles time")
     if decision_kind == "announce_pr":
-        return (
-            f"**Localization PR ready for review — {st.release_id}**\n\n"
-            f"{owner} — the localization pipeline created translations PR {pr_url}. "
-            f"Please review and merge it by {L.CONFIG.get('merge_deadline_label', '4:00 PM Los Angeles time')}. "
-            f"If it is still unmerged at {L.CONFIG.get('omission_deadline_label', '6:00 PM Los Angeles time')}, "
-            "localization will be omitted and the release will continue without these translated strings."
+        subject = f"[Action needed] Localization PR #{pr_id} ready for review — {st.release_id}"
+        body = (
+            f"<p><b>Localization PR ready for review — {escape(str(st.release_id))}</b></p>"
+            f"<p>{escape(owner)} — the localization pipeline created translations PR "
+            f"<a href=\"{escape(pr_url, quote=True)}\">{escape(pr_url)}</a>. "
+            f"Please review and merge it by <b>{escape(merge_dl)}</b>. "
+            f"If it is still unmerged at <b>{escape(omit_dl)}</b>, localization will be omitted "
+            "and the release will continue without these translated strings.</p>"
         )
-    return (
-        f"**Localization PR still unmerged — translated strings at risk**\n\n"
-        f"PR #{pr_id} for {st.release_id} was not merged by "
-        f"{L.CONFIG.get('merge_deadline_label', '4:00 PM Los Angeles time')}. "
-        f"The release remains on schedule. {owner} — please merge it by "
-        f"{L.CONFIG.get('omission_deadline_label', '6:00 PM Los Angeles time')}; "
-        "otherwise localization will be omitted and these translated strings will not be included in this release."
-    )
+    else:
+        subject = f"[Action needed] Localization PR #{pr_id} still unmerged — {st.release_id}"
+        body = (
+            f"<p><b>Localization PR still unmerged — translated strings at risk</b></p>"
+            f"<p><a href=\"{escape(pr_url, quote=True)}\">PR #{escape(str(pr_id))}</a> for "
+            f"{escape(str(st.release_id))} was not merged by {escape(merge_dl)}. "
+            f"The release remains on schedule. {escape(owner)} — please merge it by "
+            f"<b>{escape(omit_dl)}</b>; otherwise localization will be omitted and these "
+            "translated strings will not be included in this release.</p>"
+        )
+    return {"to": [st.owner_email], "subject": subject, "body": body, "isHtml": True}
 
 
 def cmd_check_localization(args):
@@ -302,7 +310,7 @@ def cmd_check_localization(args):
     if d == "failed":
         step.data["last_checked"] = now.isoformat()
         orch.apply_outcome(
-            permit, Blocked(decision["note"], links=decision["links"], by="scout"),
+            permit, Blocked(decision["note"], links=decision["links"], by="external"),
             data=step.data)
         C.save_state(st, args.runs_root, args.release)
         C.emit(args.runs_root, args.release, f"[attention] localization: {decision['note']}",
@@ -360,7 +368,7 @@ def cmd_check_localization(args):
                kind="localization")
     elif d in ("merged", "complete_none"):
         orch.apply_outcome(
-            permit, Done(decision["note"], by="scout", links=decision.get("links", step.links)),
+            permit, Done(decision["note"], by="external", links=decision.get("links", step.links)),
             data=step.data)
         C.save_state(orch.state, args.runs_root, args.release)
         C.emit(args.runs_root, args.release, f"[ok] localization: {decision['note']}",
@@ -413,10 +421,10 @@ def cmd_check_localization(args):
                          decision.get("email") if d == "timeout" else decision["chat"],
                          completion)
         ]
-        if d in ("announce_pr", "warn_unmerged"):
+        if d in ("announce_pr", "warn_unmerged") and st.owner_email:
             items.append(D.descriptor(
-                st, f"{checkpoint}:owner", scope, "m_send_teams_message",
-                {"message": _owner_scout_message(st, decision, d)}, {}))
+                st, f"{checkpoint}:owner", scope, "workiq_send_email",
+                _owner_alert_email(st, decision, d), {}))
         decision["notifications"] = [D.offer(orch, item) for item in items]
         C.save_state(st, args.runs_root, args.release)
         if getattr(args, "deliver", False) and not getattr(args, "as_of", None) and not getattr(args, "now", None):

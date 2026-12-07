@@ -300,6 +300,11 @@ def _sign_rs256_key_vault(
     )
     if code == 200 and isinstance(body, dict) and body.get("value"):
         return str(body["value"])
+    if code in (0, 401, 403):
+        raise RuntimeError(
+            f"Key Vault remote RS256 sign failed ({detail}) — ensure you are connected to MSFT VPN "
+            f"and signed in via `az login`"
+        )
     raise RuntimeError(f"Key Vault remote RS256 sign failed ({detail})")
 
 

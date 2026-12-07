@@ -44,7 +44,7 @@ def _orch(tmp_path, *, execution="parallel", effect_mode=None, recovery="frozen"
 
     modules = {
         "slow": SimpleNamespace(
-            ID="slow", KIND="scout" if external else "agent", build=observe_slow,
+            ID="slow", KIND="external" if external else "agent", build=observe_slow,
             **({} if external else {"EFFECT_MODE": effect_mode or "read_only"}),
         ),
     }

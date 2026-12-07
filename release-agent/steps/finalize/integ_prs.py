@@ -37,7 +37,7 @@ from tools import pipelines as PL
 from tools.coordinates import coords
 
 ID = "integ_prs"
-KIND = "scout"
+KIND = "external"
 NAME = 'Auto-create integration PRs'
 REQUIRED_TOOLS = ('gh', 'az')
 REQUIRES_APPROVAL = False
@@ -150,8 +150,8 @@ def pr_body(repo_key, kind, br, pbi_id):
         checks = "- [ ] <add details>"
     return (f"## {repo_key} — {'Integration' if kind=='integration' else 'Freeze'}\n"
             f"{ab}\n### What this PR does\n{what}\n\n"
-            f"### Scout automation (release-agent · integ_prs)\n{checks}\n\n"
-            f"<!-- Scout-generated. Edit freely. -->\n")
+            f"### Release Orchestrator automation (release-agent · integ_prs)\n{checks}\n\n"
+            f"<!-- Release-Orchestrator-generated. Edit freely. -->\n")
 
 # --------------------------------------------------------------------------- planning
 def _plan_repo(context, repo_key, version):
@@ -321,7 +321,7 @@ KNOWLEDGE = {'summary': 'Auto-open the 8 release integration/freeze PRs across t
             'Orchestrator reached the GitHub release-notes gate and captured the final build '
             'outputs. It independently confirms every required source and target branch exists '
             'before offering the checked write preview.\n',
- 'who': 'Scout does the work (an agent step). The release owner reviews the preview and '
+ 'who': 'Release Orchestrator does the work (an agent step). The release owner reviews the preview and '
         'triggers the write. One shared PBI is created and referenced (AB#<id>) in every PR '
         'body.\n',
  'where': ['common: github.com/AzureAD/microsoft-authentication-library-common-for-android',

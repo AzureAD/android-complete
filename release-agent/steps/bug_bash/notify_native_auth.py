@@ -7,14 +7,14 @@ Engineer — from the release-engineer schedule — telling them the bug bash is
 them to run their Native Auth tests at their earliest convenience, and to send the release
 owner a confirmation when they finish. It is fired once and done — no poller, no automation.
 
-Scout-assisted (skill-driven), three tiers:
+External-assisted, three tiers:
   1. RESOLVE — read the Native Auth Release Engineer for <release month> from the schedule
-     doc (link below). The inline NATIVE_AUTH_RE hint seeds the likely alias; the skill
+     doc (link below). The inline NATIVE_AUTH_RE hint seeds the likely alias; auto-resolution
      confirms/overrides it from the live doc.
-  2. SEND — resolve that engineer's UPN (workiq_search_people) and send them the 1:1 Teams
-     message (workiq_send_chat_message / SendMessageToUser) with the text the engine composed.
+  2. SEND — resolve that engineer's UPN in Entra via Agency WorkIQ and send them the 1:1 Teams
+     message (SendMessageToUser) with the text the engine composed.
   3. HUMAN FALLBACK — if the engineer can't be resolved, ask the owner who the Native Auth RE
-     is (m_ask_user), or hold the step.
+     is, or hold the step.
 
 The skill records completion through notification claim/result with a verified engineer;
 unresolved identity stays pending for owner review.
@@ -38,7 +38,7 @@ from steps.bug_bash.send_invite import sent_notification, source_matches, gate_p
 from orchestrator.step_context import MISSING
 
 ID = "notify_native_auth"
-KIND = "scout"
+KIND = "external"
 NAME = 'Notify the Native Auth release engineer'
 REQUIRED_TOOLS = ('microsoft_teams', 'workiq')
 REQUIRES_APPROVAL = False
@@ -186,7 +186,7 @@ def build(context: StepContext[BuildParameters]):
         f"--deliver --json`). Python reads `{SCHEDULE_DOC}` ({hint_txt}), verifies the UPN in Entra via "
         f"Copilot Agency WorkIQ, and sends the 1:1 Teams notification directly via Copilot Agency Teams MCP.\n"
         f"2. EXPLICIT OVERRIDE / HUMAN FALLBACK: If auto-resolution returns `needs_gather`, ask the owner "
-        f"for the Native Auth RE's email via `m_ask_user` and run "
+        f"for the Native Auth RE's email and run "
         f"`deliver-step --release {context.release.release_id} --phase bug_bash --step notify_native_auth "
         f"--param engineer=<verified-UPN> --param \"engineer_source=<schedule-or-owner-evidence>\" --json`. "
         f"Do not guess an unverified alias.")
@@ -269,7 +269,7 @@ KNOWLEDGE = {'summary': 'One-shot Teams ping to the Native Auth release engineer
          'asking them to run their Native Auth tests at their earliest convenience, and to '
          'send the release owner a confirmation when done. Fired once and done — no '
          'poller/automation.\n',
- 'who': 'Scout runs it during `next` (a scout step). It resolves the Native Auth RE for the '
+ 'who': 'Release Orchestrator runs it during `next` (an external step). It resolves the Native Auth RE for the '
         'release month from the schedule doc (an inline hint seeds the likely alias; the skill '
         'confirms against the live doc), resolves their UPN (workiq_search_people), and sends '
         'a 1:1 Teams message through the notification contract '

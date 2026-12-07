@@ -1,7 +1,7 @@
 """Step: `native_auth_signoff` — the release owner attests they received the Native Auth
 team's sign-off (Phase 3, bug_bash).
 
-Pure human attestation — there is NO outbound action for Scout to take. The Native Auth
+Pure human attestation — there is NO outbound action for Release Orchestrator to take. The Native Auth
 release engineer was notified in `notify_native_auth` (and their name captured there); they
 run their own tests and report sign-off back to the owner. Here the release owner simply
 CONFIRMS that sign-off was received. No message is sent. The source binding records
@@ -84,15 +84,15 @@ KNOWLEDGE = {'summary': "The release owner attests they received the Native Auth
          "the Native Auth team. The engineer's name is reused from notify_native_auth (where "
          'they were notified), so the prompt names who to expect the sign-off from; nothing is '
          're-collected here.\n',
- 'who': 'The release owner attests. Scout takes no action — there is nothing to run.',
+ 'who': 'The release owner attests. Release Orchestrator takes no action — there is nothing to run.',
  'how': 'The step holds with a confirmation prompt naming the Native Auth RE from '
         'notify_native_auth. The owner does NOT touch the engine — once the sign-off has come '
-        'in, they tell Scout and Scout clears the step (`done --step native_auth_signoff`). If '
+        'in, they tell Release Orchestrator and Release Orchestrator clears the step (`done --step native_auth_signoff`). If '
         "it hasn't arrived yet, leave it holding.\n",
  'faqs': [{'q': 'What is this confirming?',
            'a': "That the release owner received the Native Auth team's sign-off — the "
                 'confirmation the RE (named in notify_native_auth) was asked to send back.'},
-          {'q': "Why isn't Scout doing this one?",
+          {'q': "Why isn't Release Orchestrator doing this one?",
            'a': "There's no outbound action or new data to capture — it's an attestation the "
-                "release owner makes, like the preflight vitals check. Scout can't receive the "
+                "release owner makes, like the preflight vitals check. Release Orchestrator can't receive the "
                 "sign-off on the owner's behalf."}]}

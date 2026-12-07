@@ -1,123 +1,61 @@
-# Release Agent
+# Android Release Agent & Mission Control Console
 
-An Android release assistant with automatic guided progression by default. The
-Python engine owns classification, facts, business dependencies, provider receipts
-and release gates; the skill executes eligible work and collects genuine decisions.
+Deterministic monthly release orchestrator (`Phases 0–7`, 64 steps) for Android Auth SDKs (`Common`, `MSAL`, `Broker`) and Microsoft Authenticator, paired with a zero-dependency local-first **Release Console PWA** (`release-agent/console/`).
 
-**New standard:** state schema **5**, execution contract **4**. Older runs are not
-migrated or rewritten. Use `inspect-state` for read-only version diagnostics and
-retain old bundles separately. Never change a version stamp or reset a live run
-to make it load.
+**State standard:** state schema **5**. Runs are stored outside the repo tree in `C:\repos\android-complete\.release-runs\<release>\release-state.json` (gitignored).
 
-## Install or refresh the Scout skill
+---
 
-From this directory, refresh an existing installation without rerunning machine
-setup:
+## Quick Start (Hermetic Corporate Windows Setup)
+
+No Docker or Scout installation is required. Dependencies are pinned in `requirements.lock` (Python `3.12`) and the Console PWA uses pure Node.js `>= 20` built-ins (`0` runtime npm packages) so behavior is identical across every corporate machine while preserving native Windows WAM/SSO access to `agency.exe`, `az`, and `gh`.
 
 ```powershell
-pwsh .\setup\bootstrap.ps1 -SkillOnly
+cd C:\repos\android-complete\release-agent
+
+# 1. Verify corporate CLIs & sync pinned isolated .venv
+pwsh -ExecutionPolicy Bypass -File .\setup\verify-env.ps1
+
+# 2. Start the Release Console PWA on http://localhost:4317
+.\start-console.cmd
 ```
 
-This overwrites the installed instructions and reference resources from **this
-checkout**, verifies every copied file with SHA-256, and prints the source and
-destination. It also creates or updates Scout's local skill registry record,
-including the instruction body. Existing IDs, creation times, disabled settings
-and unrelated skill records are preserved; registry changes are atomic and retain
-the previous file as a backup. Files alone no longer count as successful registration.
-The default destination is
-`%USERPROFILE%\.scout\m-skills\release-agent`; use `-ScoutRoot` for a different
-existing profile or `-ScoutSkillsDir` for its skills directory.
+In Edge or Chrome, click **Install App** in the header to install the Console as a standalone desktop app.
 
-Reopen **Extensions > Skills** in Scout and verify that `release-agent` is listed
-and enabled; do not infer recognition from a copied folder alone. Start a **new
-conversation** afterward, since copying files does not replace instructions
-already loaded into an ongoing conversation. `-SkillOnly`
-does not check/install Python or Agency, register MCP servers, change connections,
-or restart the application.
+---
 
-The regular `pwsh .\setup\bootstrap.ps1` also refreshes the skill **first**, then
-continues full infrastructure setup. A later prerequisite failure still returns
-a nonzero exit code, but no longer prevents the skill copy. `-SkipSkillInstall`
-opts out and cannot be combined with `-SkillOnly`. Disabled skills or unreadable
-registration metadata are reported explicitly, not silently enabled/repaired.
+## Architecture Highlights
 
-## Automatic guided progression (default)
+1. **Persistent Release Mission Control (`release-agent/console/`):**
+   - Replaces chat-printed Markdown status tables with a live SSE-driven split-pane board:
+     - **Top 6 Telemetry & Pipeline Cards:** (1) Release Orchestrator Pipeline, (2) MRWP (`Local` & `ECS`) + Current Version `v(N)`, (3) Authenticator Build (`ECS`), (4) Authenticator UI Testing, (5) SDK & App Versions (`Broker`, `MSAL`, `Common`, `Auth App`), and (6) Play Store Rollout (`Beta → 5% → 25% → 50% → 100%`).
+     - **Octagonal `⬡ Entry Gate`:** Day-0 environment, permission, and Key Vault signer readiness checks directly above `P0`.
+     - **Color-Coded Phases `P0–P7`:** Emerald green (`Completed`), Sky cyan (`Current`), Warm amber (`Next`), and Slate (`Upcoming`).
+     - **Zero-LLM Deterministic Controls:** 1-click `Approve Gate`, `Preview & Execute Write` (`review_hash`-fenced), `Skip`, `Complete Manually`, `TEST` vs `PROD` profile toggle, and dynamic `Rerun` parameter forms execute in `<100ms` via a warm Python `console-rpc --stdio` worker.
+2. **Scoped Repo Skill Co-Processors (via Warm `agency copilot --acp`):**
+   - Each step surfaces context-bound buttons that launch existing `.github/skills/*` (`/release-monitoring-report`, `/incident-investigator`, `/release-helper`, `/codebase-researcher`, `/kusto-analyst`, `/test-planner`, `/pbi-creator`) in isolated ACP sessions pre-populated with exact build IDs & versions, saving generated report links back onto the step.
+3. **Native Scheduler & Direct Copilot Agency MCP (`orchestrator/agency_mcp.py`):**
+   - The Console's built-in scheduler (`07:00–19:00/2h`, persisted in `.release-runs/console-scheduler.json`) runs deterministic Python `drain --deliver` ticks.
+   - Owner alerts deliver via **Email** (`agency.exe mcp mail`) + **Console Web Notifications**. Agency **Teams MCP** is used strictly for workflow team/channel posts (automatically redirected to `SendMessageToSelf` under the default `test` profile).
 
-Run commands from this directory. `paths --json` resolves installation/run paths.
+See [AGENTS.md](AGENTS.md) and [docs/phases/](docs/phases/) for complete architecture and phase-by-phase runbook documentation.
 
-```powershell
-python -m orchestrator.cli init --release 2026-12 --owner-email owner@example.test --timezone America/Los_Angeles --json
-python -m orchestrator.cli status --release 2026-12
-python -m orchestrator.cli status --release 2026-12 --details
-python -m orchestrator.cli task --release 2026-12 --phase preflight --step cg
-```
+---
 
-While the agent is present, it executes all currently eligible agent-owned steps,
-including host-assisted steps, and continues across phases without asking you to
-say "next" after each result. A pending human step does not stop independent work.
-It pauses only for genuine input/approval/repair, a scheduled or external wait,
-or completion. **After exhausting eligible work, it always prints the existing
-full status table before a user question or wait handoff.**
-
-Starting/resuming a release, rerunning a step, recording a fact or completing an
-owner action resumes that guided flow. Status-only, explanation/setup-only and
-explicit "only this step" requests remain scoped.
-
-The low-level CLI commands below stay atomic so tools can safely consume one
-actual result at a time. The conversation adapter continues with `next --json`
-and `work_dispatch`. Task/result JSON exposes the automatic-progression policy,
-continuation queue and handoff cues; a settled report contains `display_markdown`
-for the full table. Tool output alone is not proof the owner saw it.
-
-The pipeline runs as a single **unified state-driven hybrid model**: chat
-sessions and optional background accelerators (the `release-drainer` worker running
-`07:00-19:00/2h`) share one `.state.lock`-serialized, claim-fenced state machine.
-Disabling or deleting background automations never blocks or breaks progression.
-Initialization records context, not proof a release executed. Status remains local/read-only.
-
-See [AGENTS.md](AGENTS.md) for the concise architecture & phase-topology reference.
+## CLI Reference (Run from `release-agent/`)
 
 | Intent | Command | Scope |
 |---|---|---|
-| Inspect | `status [--details] [--json]` | Read the local brief or full checklist |
-| Command guide / launcher | `commands [--release <id>] [--json]` | Contextual cheat-sheet and `/release-agent` menu |
+| Console JSON-RPC bridge | `console-rpc --stdio` or `console-rpc --op snapshot --release <id>` | Warm stdio / single-shot JSON API backing the Console PWA |
+| Inspect status | `status [--details] [--json]` | Read local release status |
 | Inspect / switch profile | `environment` / `set-profile --profile test\|prod` | View or switch `test` (safe pre-launch) vs `prod` targets |
-| Execute one task | `task --phase <p> --step <s> [--retry]` | The selected operation, not sibling work |
-| Start a fresh attempt | `rerun --phase <p> --step <s> --reason "<why>" [--param key=value]` | New validated inputs; original outputs/receipts retained |
+| Execute one task | `task --phase <p> --step <s> [--retry]` | Run or reconcile the selected step |
+| Start a fresh attempt | `rerun --phase <p> --step <s> --reason "<why>" [--param key=value]` | Evict stale downstream evidence and re-run with new inputs |
 | Complete outside the tool | `complete-manually --phase <p> --step <s> --note "<what was done>"` | Owner-attested completion of any non-gate task |
-| Waive a task | `skip --phase <p> --step <s> --reason "<why>" --json` | Any non-gate task, including blocked/out-of-order work |
-| Inspect attempts | `task-history --phase <p> --step <s> [--details]` | Read-only prior inputs, results, resources and receipts |
-| Record a fact | `record-fact --phase <p> --step <s> --note "<owner statement>" --json` | Persist the confirmation without advancing |
-| Continue release | `next --deliver --json` | Drain eligible steps + auto-deliver silent notifications |
-| Scheduled / manual drain | `drain [--deliver] [--json]` / `drain-log` | Unified drainer tick, journal, and paced owner CTAs |
-| Failure diagnosis | `diagnose [--phase <p> --step <s>]` | Extract pipeline/step failure evidence and triage |
-| Retry after repair | `next --retry` or the task's checked continuation | Reconcile once; never blindly replay an uncertain write |
-| Diagnose a version | `inspect-state --release <id>` | Inspect metadata without loading executable state |
-
-Use the subcommand's `--help` for actual parameters. Read-only previews do not
-authorize sends, uploads, approval submissions, or other provider mutations.
-
-## Small outcomes, not a recovery ceremony
-
-Tasks expose `done`, `needs_input`, `waiting`, or `failed`. Host-assisted results
-also return the exact `kind`, tool, payload, and owning follow-up.
-
-- **Done:** state the result/link and verification provenance.
-- **Needs input:** identify the specific missing decision, consent, or external repair.
-- **Waiting:** identify what is awaited and when/how it will be checked.
-- **Failed:** explain the cause, verified partial results, and supported recovery.
-
-Before an owner prompt or wait, use `status --details --handoff --json` and print
-its full `display_markdown` table as normal Markdown. If automatic work remains,
-continue it first. Exact `--hold-step` reasons identify host operations that need
-actual input/consent/recovery while allowing other independent work to finish.
-A status-only request does not authorize an approval or drain the work queue.
-
-`next` defaults to pending-only work. It does not automatically retry failed reads;
-interrupted running/in-flight engine effects use their owning reconciliation protocol
-once, while blocked effects need an explicit repair/retry. The skill finishes
-independent eligible work, then stops at an unchanged failure/no-progress boundary
-with the status table rather than looping until the owner intervenes.
+| Waive a task | `skip --phase <p> --step <s> --reason "<why>" --json` | Waive any non-gate task with audit trail |
+| Scheduled / manual drain | `drain [--deliver] [--json]` / `drain-log` | Advance ready steps, reconcile in-flight runs, and send owner email CTAs |
+| Failure diagnosis | `diagnose [--phase <p> --step <s>]` | Extract pipeline/step failure evidence and RC-parity-safe triage |
+| Inspect state version | `inspect-state --release <id> --json` | Inspect metadata without loading executable state |
 `task --retry` can explicitly recheck a completed read-only operation. Identical
 business facts preserve downstream work and frozen evidence; a real change
 invalidates only declared consumers. This never repeats completed external effects.

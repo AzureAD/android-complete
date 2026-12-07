@@ -21,7 +21,6 @@ from orchestrator.delivery_retention import (
 TRANSPORTS = {
     "workiq_send_email": ("email", ("to",)),
     "workiq_send_chat_message": ("teams", ("chatId",)),
-    "m_send_teams_message": ("teams", ("owner",)),
     "microsoft_teams-SendMessageToChannel": ("teams", ("teamId", "channelId")),
     "microsoft_teams-SendMessageToUser": ("teams", ("userIdOrUpn",)),
     "workiq_create_event": ("calendar", ("attendees",)),
@@ -413,8 +412,7 @@ PROTOCOL = (
     "(preview only, `permission_to_send: false`). Finalize sent records with empty completion_status; "
     "surface claimed/uncertain records for owner recovery (never replay). Claim eligible prepared/not_sent "
     "items via `notification claim --release <release> --id <id> --hash <hash> --executor <session-id>`, "
-    "send ONLY when `permission_to_send: true` using the exact returned tool/payload (verify signed-in "
-    "user matches owner for `m_send_teams_message`), then immediately acknowledge via "
+    "send ONLY when `permission_to_send: true` using the exact returned tool/payload, then immediately acknowledge via "
     "`notification result --release <release> --id <id> --execution-id <id> --outcome sent "
     "--evidence <provider-evidence> [--receipt-file <json>]` (`not_sent` only on positive proof nothing "
     "sent; timeouts are `uncertain`)."

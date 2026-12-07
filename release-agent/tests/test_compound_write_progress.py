@@ -328,9 +328,9 @@ def test_normal_continue_exposes_checked_adapter_not_generic_override(compound, 
     current.status = status
     state.set_step("finalize", I.ID, current)
     report = orch.status_report()
-    assert I.ID in report["scout_pending"]
+    assert I.ID in report["external_pending"]
     assert report["action"] is None
-    assert report["current_steps"][0]["state"] == "scout"
+    assert report["current_steps"][0]["state"] == "external"
     assert not report["active_phase"]["steps"][0]["needs_owner"]
     task, = report["work_dispatch"]["pending_work"]
     assert task["key"] == f"finalize.{I.ID}" and task["continuation"]

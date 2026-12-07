@@ -18,7 +18,7 @@ def test_optional_required_field_is_rejected():
     with pytest.raises(ValueError, match="unsupported field 'required'"):
         ReadinessGate({"items": [
             {"id": "capability", "text": "Optional connection", "verify": "auto",
-             "source": "scout", "required": False},
+             "source": "external", "required": False},
         ]}, state)
 
     with pytest.raises(WorkflowConfigError, match="unsupported field 'required'"):
@@ -304,26 +304,24 @@ def test_readiness_prompt_always_includes_full_current_table_without_mutation(
     assert asdict(st) == before
 
 
-def test_start_continues_scout_checks_after_only_python_verification():
-    """Python `verify()` evaluates all 7 Python/Agency checks (`build_access`, `mcp_servers`,
-    `m365_access`, `teams_notify`, `adx_access`, `oncall_now`, `play_console_api`), leaving only `ccd_confirmed`."""
+def test_start_continues_external_checks_after_only_python_verification():
+    """Python `verify()` evaluates all 8 Python/Agency checks (`build_access`, `ccd_confirmed`,
+    `mcp_servers`, `m365_access`, `teams_notify`, `adx_access`, `oncall_now`, `play_console_api`),
+    leaving only human attestations."""
     from orchestrator import render
     st, orch = _orch(signed=False)
+    before = render.attest_prompt_payload(orch.gate.checklist(), st.release_id)
+    assert before["next_action"] == "run_auto_checks"
+    assert before["continue_automatically"] and not before["ready"]
+    assert "answers" not in before
+    assert "ccd_confirmed" in {item["id"] for item in before["pending_auto_checks"]}
+
     orch.gate.verify()
-    payload = render.attest_prompt_payload(orch.gate.checklist(), st.release_id)
-    assert payload["next_action"] == "run_auto_checks"
-    assert payload["continue_automatically"] and not payload["ready"]
-    assert "answers" not in payload
-    assert {item["id"] for item in payload["pending_auto_checks"]} == {
-        "ccd_confirmed"}
-    assert all(item["source"] == "scout" and item["verifier"]
-               for item in payload["pending_auto_checks"])
-    assert payload["failed_auto_checks"] == []
-    _pass_scout_checks(orch)
     ready = render.attest_prompt_payload(orch.gate.checklist(), st.release_id)
     assert ready["next_action"] == "attest" and ready["ready"]
     assert ready["pending_auto_checks"] == [] and not ready["continue_automatically"]
-    assert ready["display_markdown"] != payload["display_markdown"]
+    assert ready["failed_auto_checks"] == []
+    assert ready["display_markdown"] != before["display_markdown"]
     assert not orch.gate.signed
 
 
@@ -332,9 +330,11 @@ def test_auto_failure_does_not_hide_independent_pending_checks():
     st, orch = _orch(signed=False)
     orch.gate.verify()
     orch.gate.record_check("oncall_now", "fail", "Read permission denied")
+    st.readiness_items.pop("ccd_confirmed", None)
     payload = render.attest_prompt_payload(orch.gate.checklist(), st.release_id)
     assert payload["failed_auto_checks"] == ["oncall_now"]
     assert len(payload["pending_auto_checks"]) == 1
+    assert payload["pending_auto_checks"][0]["id"] == "ccd_confirmed"
     assert "oncall_now" not in {item["id"] for item in payload["pending_auto_checks"]}
     assert payload["next_action"] == "run_auto_checks" and payload["continue_automatically"]
     assert "answers" not in payload
@@ -440,18 +440,32 @@ def test_passing_auto_plus_attest_clears_gate():
 
 # ---- scout-assisted auto verifier (ICM on-call) ----
 
-def test_verify_skips_scout_assisted_item():
-    """The Python verify() runs Python/Agency verifiers (`build_access`, `teams_notify`, `adx_access`, `oncall_now`)
-    while leaving `source: scout` items (`ccd_confirmed`) pending until recorded."""
+def test_verify_skips_external_item():
+    """Python verify() runs all native verifiers (`build_access`, `ccd_confirmed`, `teams_notify`,
+    `adx_access`, `oncall_now`), while leaving any `source: external` items pending until recorded."""
+    from orchestrator.readiness import ReadinessGate
+
     _stub_build_defs("pass")
     st = ReleaseState(release_id="t")
     orch = Orchestrator(CONFIG, st)
     orch.gate.verify()
     assert st.readiness_items["build_access"]["status"] == "pass"
+    assert st.readiness_items["ccd_confirmed"]["status"] == "pass"
     assert st.readiness_items["teams_notify"]["status"] == "pass"
     assert st.readiness_items["adx_access"]["status"] == "pass"
     assert st.readiness_items["oncall_now"]["status"] == "pass"
-    assert st.readiness_items.get("ccd_confirmed", {}).get("status", "pending") == "pending"
+
+    st_ext = ReleaseState(release_id="t-ext")
+    gate_ext = ReadinessGate(
+        {"items": [
+            {"id": "build_access", "text": "Build defs", "verify": "auto", "verifier": "build_defs"},
+            {"id": "ext_probe", "text": "External check", "verify": "auto", "source": "external", "verifier": "custom"},
+        ]},
+        st_ext,
+    )
+    gate_ext.verify()
+    assert st_ext.readiness_items["build_access"]["status"] == "pass"
+    assert st_ext.readiness_items.get("ext_probe", {}).get("status", "pending") == "pending"
 
 
 def test_verify_mcp_servers_is_host_agnostic_without_scout_directory(tmp_path, monkeypatch):
@@ -483,6 +497,7 @@ def test_record_check_pass_then_sign_clears_gate():
     orch.gate.verify()
     _pass_m365_check(orch)
     orch.gate.record_check("teams_notify", "pass", "teams reachable")
+    orch.gate.record_check("ccd_confirmed", "fail", "CCD conflict pending")
     orch.gate.sign()                       # everything but ccd_confirmed satisfied
     assert not orch.gate.signed
     orch.gate.record_check("ccd_confirmed", "pass", "CCD reconciled")
@@ -586,7 +601,7 @@ def test_generic_record_and_reservation_cannot_bypass_gate():
     st, orch = _orch()
     _advance_to_first_gate(orch)
     with pytest.raises(ValueError, match="record-step cannot complete a human gate"):
-        orch.record_scout_step("bug_bash", "bugbash_complete", "pass")
+        orch.record_external_step("bug_bash", "bugbash_complete", "pass")
     reserved = orch.reserve_step(
         "bug_bash",
         "bugbash_complete",
@@ -655,11 +670,11 @@ def test_release_drainer_prompt_drives_unified_drain():
     """`release-drainer` uses the unified `drain` command with direct Python Agency MCP delivery."""
     from orchestrator import automations as A
     by = {a["slug"]: a for a in A.plan(CONFIG, "2026-09", "2026-09-09")["automations"]}
-    assert "drain --release 2026-09 --trigger scheduled --deliver --json" in by["release-drainer"]["prompt"]
-    assert "scout_bot_cta" not in by["release-drainer"]["prompt"]
+    assert "drain --release 2026-09 --trigger scheduled --deliver --json" in by["release-drainer"]["command"]
+    assert by["release-drainer"]["daily_window"] == "07:00-19:00/2h"
 
 
-def test_status_headline_prefers_gate_over_scout_pending():
+def test_status_headline_prefers_gate_over_external_pending():
     from orchestrator import render
     report = {
         "release_id": "r",
@@ -678,12 +693,12 @@ def test_status_headline_prefers_gate_over_scout_pending():
         "scheduled": None,
         "action": None,
         "gate": {"phase": "finalize", "phase_name": "Finalize", "step": "publish", "step_name": "Publish gate"},
-        "scout_pending": ["wiki_payload"],
+        "external_pending": ["wiki_payload"],
         "phases": [],
         "current_steps": [{
             "id": "wiki_payload",
             "name": "Create wiki",
-            "state": "scout",
+            "state": "external",
             "note": None,
             "gate": False,
             "reminder": False,
@@ -693,7 +708,7 @@ def test_status_headline_prefers_gate_over_scout_pending():
     }
     view = render.status_view(report)
     assert "Next: your decision" in view
-    assert "Scout action pending" not in view
+    assert "Automated work remains" not in view
 
 
 
@@ -904,16 +919,16 @@ def test_timed_step_gated_until_fire_time(monkeypatch):
     # By default (state-driven hybrid model), CCD steps are immediately eligible at 07:00 on CCD.
     r0 = _ccd_active(datetime(2026, 8, 26, 7, 0, tzinfo=tz)).status_report()
     assert r0["active_phase"]["id"] == "ccd" and r0["active_phase"]["due"]
-    assert "final_reminder" in r0["scout_pending"]
+    assert "final_reminder" in r0["external_pending"]
 
     # When a step explicitly configures `fire_at_local`, it remains gated until that time.
     monkeypatch.setitem(final_reminder.CONFIG, "fire_at_local", "09:00")
     r = _ccd_active(datetime(2026, 8, 26, 8, 0, tzinfo=tz)).status_report()
-    assert "final_reminder" not in r["scout_pending"]
+    assert "final_reminder" not in r["external_pending"]
     r2 = _ccd_active(datetime(2026, 8, 26, 9, 0, tzinfo=tz)).status_report()
-    assert "final_reminder" in r2["scout_pending"]
+    assert "final_reminder" in r2["external_pending"]
     r3 = _ccd_active(datetime(2026, 8, 27, 1, 0, tzinfo=tz)).status_report()
-    assert "final_reminder" in r3["scout_pending"]
+    assert "final_reminder" in r3["external_pending"]
 
 
 

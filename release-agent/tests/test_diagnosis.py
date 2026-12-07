@@ -150,7 +150,7 @@ def test_pipeline_block_pauses_cta_for_ai_diagnosis_then_delivers_enriched_cta_a
     assert "&j=job-1&t=tsk-1" in ft["task_log_url"]
     assert any("Tag msal-8.5.0 already exists" in ln for ln in ft["log_excerpt"])
 
-    # 3) Scout records AI triage via `record-diagnosis`, then finalizes the drain run.
+    # 3) Record AI triage via `record-diagnosis`, then finalize the drain run.
     det_lnk = diag_ev["deterministic_brief"]["links"][0]
     assert cli.main([
         "--config", CONFIG,
@@ -177,21 +177,17 @@ def test_pipeline_block_pauses_cta_for_ai_diagnosis_then_delivers_enriched_cta_a
     )
     assert finalized["finalized"] is True
     cta_items = [e for e in sent_emails if e["id"].startswith("drain-cta:")]
-    assert len(cta_items) == 2
-    email_item = next(e for e in cta_items if e["id"].endswith(":email"))
-    teams_item = next(e for e in cta_items if e["id"].endswith(":teams"))
+    assert len(cta_items) == 1
+    email_item = cta_items[0]
+    assert email_item["id"].endswith(":email")
     email_html = email_item["payload"]["body"]
     assert "AI Root-Cause Triage" in email_html
     assert "Tag collision (`msal-8.5.0`)" in email_html
     assert "get_next_version.py" in email_html
     assert "&amp;j=job-1&amp;t=tsk-1" in email_html
+    assert "scout_bot_cta" not in finalized
 
-    bot_msg = teams_item["payload"]["message"]
-    assert "🤖 AI Triage (HIGH confidence)" in bot_msg
-    assert "Tag collision (`msal-8.5.0`)" in bot_msg
-    assert finalized["scout_bot_cta"] is None
-
-    # `/release-agent status` also displays the recorded AI triage under Actionable fixes!
+    # `status` also displays the recorded AI triage under Actionable fixes!
     _, orch_after = C.load_orch(str(tmp_path), rid, CONFIG, t1)
     status_md = R.status_view(orch_after.status_report())
     assert "**🤖 AI Triage (HIGH confidence):** Tag collision (`msal-8.5.0`)" in status_md
@@ -284,7 +280,7 @@ def test_rc_test_failures_cluster_overlap_and_embed_into_rc_report_before_send(t
         ("phase", "build_verify.rc_report_notify"),
     ]
 
-    # 3) Record AI diagnosis on `rc_report_gate` and verify `--finalize-run --deliver` sends BOTH Teams DM & HTML email in Python!
+    # 3) Record AI diagnosis on `rc_report_gate` and verify `--finalize-run --deliver` sends the HTML email in Python!
     DIAG.record_step_diagnosis(
         str(tmp_path),
         rid,
@@ -311,10 +307,8 @@ def test_rc_test_failures_cluster_overlap_and_embed_into_rc_report_before_send(t
     assert r_fin["finalized"] is True
     saved_after = C.load_state(str(tmp_path), rid)
     assert saved_after.is_done("build_verify", "rc_report_notify")
-    rc_teams = next(c for c in sent_mcp_calls if c["server"] == "teams" and "RC verification summary" in c["args"]["content"])
-    rc_mail = next(c for c in sent_mcp_calls if c["server"] == "mail" and "RCTest Failure Triage" in c["args"]["body"].replace(" ", "") or "RC Test Failure Triage" in c["args"].get("body", ""))
-    assert "🤖 AI Triage (HIGH confidence)" in rc_teams["args"]["content"]
-    assert "3/4 Broker UI failures caused by LabUser HTTP 429" in rc_teams["args"]["content"]
+    rc_mail = next(c for c in sent_mcp_calls if c["server"] == "mail" and "RC Test Failure Triage" in c["args"].get("body", ""))
+    assert "3/4 Broker UI failures caused by LabUser HTTP 429" in rc_mail["args"]["body"]
     assert "RC Test Failure Triage" in rc_mail["args"]["body"]
     assert "LabUserManager API returned HTTP 429" in rc_mail["args"]["body"]
 

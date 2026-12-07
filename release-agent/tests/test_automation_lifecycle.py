@@ -66,7 +66,7 @@ def test_identical_prepare_preserves_entire_entry_and_changed_intent_rejects(tmp
     with pytest.raises(ValueError, match="Cannot change"):
         reg.prepare(provider["name"], release="2026-09", slug="worker",
                     steps=[], schedule=provider["schedule"],
-                    cleanup_when="release_done", spec={**provider, "prompt": "Changed"})
+                    cleanup_when="release_done", spec={**provider, "command": "Changed"})
     assert reg.get(key=entry["key"]) == entry
 
 
@@ -110,18 +110,19 @@ def test_exact_claim_args_hash_binding_and_no_second_create(tmp_path):
     deletion = reg.claim_delete("worker", "cleaner")
     reg.delete_result("worker", deletion["attempt_id"], "uncertain", json.dumps(provider))
     stored = (tmp_path / "2026-09" / "_automations.json").read_text(encoding="utf-8")
-    assert provider["prompt"] not in stored
-    assert '"provider_spec"' not in stored and '"prompt"' not in stored
-    assert '"model"' not in stored and '"browserHeadless"' not in stored
+    assert provider["command"] not in stored
+    assert '"provider_spec"' not in stored and '"command"' not in stored
     assert all(a["evidence"].startswith("sha256:") for a in reg.get(key=entry["key"])["attempts"])
 
 
 @pytest.mark.parametrize("change", [
-    {"prompt": "Different"}, {"oneShot": True}, {"enabled": False},
-    {"model": "other"}, {"teamsNotify": "always"}, {"browserHeadless": False},
-    {"description": "Different"}, {"conditionCheckInterval": 30},
-    {"steps": [{"label": "Step", "prompt": "Different"}]},
-    {"schedule": "every 3 hours"},
+    {"command": "Different"},
+    {"oneShot": True},
+    {"enabled": False},
+    {"description": "Different"},
+    {"daily_window": "08:00-18:00/2h"},
+    {"steps": [{"label": "Step", "command": "Different"}]},
+    {"schedule": "cron: 0 */3 * * *"},
 ])
 def test_every_provider_setting_bound_and_mismatch_cannot_adopt(tmp_path, change):
     reg = AutomationRegistry(str(tmp_path))
@@ -272,7 +273,7 @@ def test_owner_absence_recovery_requires_quiescence_and_fresh_zero_read(tmp_path
     with pytest.raises(ValueError, match="Owner confirmation"):
         reg.confirm_absent(entry["key"], observed(), "checked")
     recovered = reg.confirm_absent(
-        entry["key"], observed(), provider["prompt"], owner_confirmed=True, no_inflight=True)
+        entry["key"], observed(), provider["command"], owner_confirmed=True, no_inflight=True)
     assert recovered["status"] == "prepared" and recovered["id"] is None
     assert recovered["attempts"][-1]["evidence"].startswith("sha256:")
     assert reconcile(reg, entry, provider)["permission_to_create"]
@@ -353,7 +354,7 @@ def test_cli_full_spec_required_and_exact_invocation_returned(tmp_path, capsys):
     provider = spec()
     base = ["--runs-root", str(tmp_path), "automation"]
     common = ["--release", "2026-09", "--slug", "custom", "--json"]
-    metadata = ["--name", "Worker", "--schedule", "every 1 hour", "--cleanup-when", "release_done"]
+    metadata = ["--name", "Worker", "--schedule", "cron: 0 * * * *", "--cleanup-when", "release_done"]
     assert cli.main(base + ["prepare"] + common + metadata) == 1
     capsys.readouterr()
     explicit = ["--spec-json", json.dumps(provider)]
@@ -407,7 +408,7 @@ def test_cli_spec_file_is_read_only_and_not_copied(tmp_path, capsys, encoding):
     original = reviewed.read_bytes()
     base = ["--runs-root", str(tmp_path), "automation", "prepare",
             "--release", "2026-09", "--slug", "custom", "--json",
-            "--name", "Worker", "--schedule", "every 1 hour", "--cleanup-when", "release_done",
+            "--name", "Worker", "--schedule", "cron: 0 * * * *", "--cleanup-when", "release_done",
             "--spec-file", str(reviewed)]
     assert cli.main(base) == 0
     capsys.readouterr()
@@ -429,4 +430,4 @@ def test_cli_spec_file_is_read_only_and_not_copied(tmp_path, capsys, encoding):
     capsys.readouterr()
     assert reviewed.read_bytes() == original
     assert observations.read_bytes() == observed_original
-    assert spec()["prompt"] not in (tmp_path / "2026-09" / "_automations.json").read_text()
+    assert spec()["command"] not in (tmp_path / "2026-09" / "_automations.json").read_text()

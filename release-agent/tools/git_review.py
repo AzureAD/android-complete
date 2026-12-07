@@ -251,7 +251,7 @@ def plan_ri(root, head, base, target):
             email = _git(root, "config", "user.email", env=_environment(isolated=False)).decode().strip()
             if not name or not email or any(c in name + email for c in "\r\n<>"):
                 raise ValueError("Configure a valid local Git author before review")
-            message = f"Scout: sync with {target}; revert build.gradle (keep {target} dynamic)"
+            message = f"Release Orchestrator: sync with {target}; revert build.gradle (keep {target} dynamic)"
             ident = f"{name} <{email}> {timestamp} +0000"
             raw = (f"tree {tree}\n" + "".join(f"parent {p}\n" for p in parents)
                    + f"author {ident}\ncommitter {ident}\n\n{message}\n")

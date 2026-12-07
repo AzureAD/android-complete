@@ -47,7 +47,7 @@ from tools import testplans as T
 from tools.pipelines.auth_app import auth_build_url
 
 ID = "send_invite"
-KIND = "scout"
+KIND = "external"
 NAME = 'Schedule Bug Bash + send Teams invite'
 REQUIRED_TOOLS = ('workiq',)
 REQUIRES_APPROVAL = True
@@ -331,7 +331,7 @@ def build(context: StepContext):
         record_as=ID,
         summary=f"Schedule the {month_year} Bug Bash ({when_note}) + invite {len(recipients)} "
                 f"recipient(s) ({rnote}). This is a proposed slot, not availability or OOF evidence. "
-                "Scout must verify a future booking and recipient consent before claiming this exact "
+                "Release Orchestrator must verify a future booking and recipient consent before claiming this exact "
                 "payload; unknown availability stays unresolved, never assume anyone is free or away. "
                 "Save the returned event (including id) with "
                 "notification result --receipt-file so chat activation can bind to this meeting.",
@@ -350,7 +350,7 @@ KNOWLEDGE = {'summary': 'Schedule the combined Bug Bash and send the Teams meeti
          "and the Auth App section (test suite + real ECS build pipeline from the latest RC's "
          'auth.build.run_id, using the msazure/One URL helper). Rendered from '
          'templates/bug-bash-invite.html (edit the file to restyle).\n',
- 'who': 'Scout composes it automatically during `next` (a scout step → workiq_create_event). '
+ 'who': 'Release Orchestrator composes it automatically during `next` (an external step → workiq_create_event). '
         'Recipients are the Android Identity DL + the Dublin CIAM alias; redirect for a test '
         'with the send_to knob (keeps the send real, points it at you).\n',
  'how': 'When: reached after 3pm or on a weekend → next business morning at 09:00; before 3pm '

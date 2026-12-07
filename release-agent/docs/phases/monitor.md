@@ -20,7 +20,8 @@ Each `bake_*` step (`LONG_RUNNING_IN_FLIGHT = True`, `RECHECK_WHEN_BLOCKED = Tru
    - **Active Release IcMs (team 78848):** any active Sev 0-2 or version-attributed IcM immediately
      transitions `bake_*` to `Blocked` (`HOLD`) with emergency halt guidance.
    - **Google Play Console API (`tools/play_console.py` — live via [OSGS #65536890](https://dev.azure.com/microsoft/OSGS/_workitems/edit/65536890)):** signs a short-lived Google OAuth JWT
-     remotely inside Azure Key Vault (`mobilebuildvault`) via `az login` using the non-secret `monitoring.play_console_kv`
+     remotely inside Azure Key Vault (`mobilebuildvault`) via `az login` (**requires MSFT VPN / corporate network**;
+     off-VPN returns `HTTP 401`) using the non-secret `monitoring.play_console_kv`
      coordinates in `config/coordinates.yaml` (with optional env/local overrides), checking track
      review state (`NOT_APPROVED` -> immediate `HOLD`) and user-perceived ANR rate (`>= 0.47%` ->
      immediate `HOLD`, clamped to Google's `America/Los_Angeles` daily Vitals freshness boundary).
@@ -38,3 +39,4 @@ Each `bake_*` step (`LONG_RUNNING_IN_FLIGHT = True`, `RECHECK_WHEN_BLOCKED = Tru
 
 Every promotion preview embeds the preceding `bake_*` scorecard, Play Console / App Center / ADX links,
 and a reminder to run `/release-monitoring-report` for a full Kusto + App Center deep-dive before approving.
+

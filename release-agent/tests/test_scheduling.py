@@ -34,7 +34,7 @@ def _engine(tmp_path, steps, *, execution="parallel", anchor=None, fire=None, st
             return control["outcome"]
 
         module = SimpleNamespace(
-            ID=sid, KIND="agent" if kind == "auto" else "scout", build=build,
+            ID=sid, KIND="agent" if kind == "auto" else "external", build=build,
             CONFIG={"fire_at_local": fire[sid]} if fire and sid in fire else {},
         )
         if kind == "auto":
@@ -100,7 +100,7 @@ def _parity(orch):
         selection.focus_hold.step_id if selection.focus_hold else None
     )
     assert report["pending_human"] == list(selection.pending_human)
-    assert report["scout_pending"] == orch.scout_pending_steps() == list(selection.scout_pending)
+    assert report["external_pending"] == orch.external_pending_steps() == list(selection.external_pending)
     assert (orch.state.steps, orch.state.gate_decisions) == before
     return selection
 
@@ -188,9 +188,9 @@ def test_timed_new_work_including_mocks_uses_one_readiness_boundary(
         assert selection.runnable[0].step.id == "timed"
         assert orch.step_once().kind == "ran"
         assert calls == ([] if mocked else [("timed", "build")])
-        assert not selection.scout_pending
+        assert not selection.external_pending
     else:
-        assert selection.scout_pending == ("timed",)
+        assert selection.external_pending == ("timed",)
         assert orch.step_once().kind == "reminder" and not calls
 
 
@@ -243,7 +243,7 @@ def test_external_inflight_is_a_wait_but_new_poll_requires_time_permission(
         assert selection.focus_hold.kind == "in_flight"
     else:
         assert selection.focus_hold is None
-    assert not selection.scout_pending
+    assert not selection.external_pending
     assert not _eligible(orch, TransitionIntent.PREPARE, "external").allowed
     if reserved:
         assert not _eligible(orch, TransitionIntent.RESERVE, "external").allowed
@@ -353,7 +353,7 @@ def test_refresh_and_refresh_reservation_use_shared_phase_time_not_new_work_comp
     selection = _parity(orch)
     assert selection.step("phase", "observation").complete
     assert not selection.step("phase", "observation").prerequisites_met
-    assert not selection.scout_pending
+    assert not selection.external_pending
     assert not _eligible(orch, TransitionIntent.PREPARE, "observation").allowed
     for intent in (TransitionIntent.REFRESH, TransitionIntent.RESERVE):
         assert not _eligible(orch, intent, "observation").allowed
@@ -377,16 +377,16 @@ def test_refresh_and_refresh_reservation_use_shared_phase_time_not_new_work_comp
     assert not calls
 
 
-def test_focus_prefers_human_over_external_block_and_wait_without_hiding_scout_pending(tmp_path):
+def test_focus_prefers_human_over_external_block_and_wait_without_hiding_external_pending(tmp_path):
     orch, _, _, _ = _engine(tmp_path, [
-        _step("waiting", "external", pollable=True), _step("scout", "external"),
+        _step("waiting", "external", pollable=True), _step("ext_work", "external"),
         _step("blocked", "external"), _step("human", "human_action"),
     ])
     orch.state.set_step("phase", "waiting", StepState(status="in_flight"))
     orch.state.set_step("phase", "blocked", StepState(status="blocked"))
     selection = _parity(orch)
     assert selection.focus_hold.step_id == "blocked" and selection.focus_hold.owner == "human"
-    assert selection.scout_pending == ("scout",)
+    assert selection.external_pending == ("ext_work",)
     assert _eligible(orch, TransitionIntent.PREPARE, "blocked").allowed
     assert orch.step_once().step == "blocked"
 
@@ -433,6 +433,6 @@ def test_new_poll_requires_owning_phase_frontier(tmp_path):
     orch.state.set_step("phase", "poll", StepState(status="in_flight"))
     selection = _parity(orch)
     assert selection.frontier.id == "earlier"
-    assert not selection.scout_pending and not selection.runnable
+    assert not selection.external_pending and not selection.runnable
     assert not _eligible(orch, TransitionIntent.POLL, "poll").allowed
     assert not _eligible(orch, TransitionIntent.PREPARE, "poll").allowed

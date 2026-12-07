@@ -9,7 +9,7 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "beta_play_store"
-KIND = "scout"
+KIND = "external"
 NAME = 'Start 100% Beta - Play Store (release-owner approval)'
 REQUIRED_TOOLS = ('az',)
 REQUIRES_APPROVAL = True
@@ -56,7 +56,7 @@ def manager_approval(
         if not approver:
             raise ValueError(
                 "A release cannot start on Friday. Keep this step held, or obtain manager "
-                "approval and attest to Scout who approved the Friday override.")
+                "approval and attest to Release Orchestrator who approved the Friday override.")
         return approver
     if approver:
         raise ValueError("Manager override evidence is accepted only for a Friday start.")
@@ -93,7 +93,7 @@ KNOWLEDGE = {'summary': 'Start 100% Beta - Play Store with release-owner approva
          'prepares the exact `100% Beta - Play Store` stage start. Unlike the earlier Phase-5 '
          'stage starts, this write is never automation-approved: the release owner must review '
          'and approve its exact build, stage and review hash.\n',
- 'who': 'The release owner approves the exact checked write. Scout may execute it only when '
+ 'who': 'The release owner approves the exact checked write. Release Orchestrator may execute it only when '
         '`--approved-by` exactly matches `state.owner_email` and that owner is the account '
         'currently signed in to Azure CLI. On Friday, the release must remain held unless a '
         'manager has explicitly approved the Friday override and the authenticated release '

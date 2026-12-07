@@ -99,7 +99,7 @@ KNOWLEDGE = {'summary': 'Verify MSAL / Common / Common4j are live on Maven Centr
          'Common4j has no separate version — it publishes at the Common version. All three '
          'present -> done; not-yet-present -> in-progress (poll); a network error that blocks '
          "the check -> blocked (so it's surfaced, not assumed as 'not published').\n",
- 'who': 'Scout (an agent step) — read-only anonymous HTTPS to Maven Central; no auth needed.',
+ 'who': 'Release Orchestrator (an agent step) — read-only anonymous HTTPS to Maven Central; no auth needed.',
  'where': ['Common4j: https://repo1.maven.org/maven2/com/microsoft/identity/common4j/',
            'Common:   https://repo1.maven.org/maven2/com/microsoft/identity/common/',
            'MSAL:     https://repo1.maven.org/maven2/com/microsoft/identity/client/msal/'],

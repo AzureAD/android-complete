@@ -170,7 +170,7 @@ def test_identify_auth_build_blocks_when_no_run_found():
     result = identify_auth_build.build(replace(ctx, services=replace(ctx.services, pipelines=pipelines)))
     assert isinstance(result, Blocked)
     assert "no final Authenticator build found" in result.reason
-    assert "email and Scout" in result.reason
+    assert "email and Release Console" in result.reason
 
 
 def test_signoff_start_prepares_checked_stage_start():

@@ -21,7 +21,7 @@ class WorkflowConfigError(ValueError):
 
 _MODULE_KIND_TO_STEP_KIND = {
     "agent": "auto",
-    "scout": "external",
+    "external": "external",
     "human": "human_action",
     "attest": "attestation",
     "gate": "approval_gate",
@@ -309,7 +309,7 @@ class WorkflowDefinition:
                     )
                     else "agent"
                 )
-                source = "scout" if kind == StepKind.EXTERNAL else None
+                source = "external" if kind == StepKind.EXTERNAL else None
                 _validate_compatibility_metadata(
                     phase_id, step_id, raw_step, kind, owner, source
                 )

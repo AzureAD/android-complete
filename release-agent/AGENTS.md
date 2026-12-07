@@ -6,16 +6,16 @@
 
 ## 1. Current Project Status & Live Integrations
 
-- **Production-Ready v2 Engine (`8 phases`, `64 steps`, `100%` `config/knowledge.yaml` SOP coverage):**
-  - Phases `0`–`6` (`preflight`, `ccd`, `build_verify`, `bug_bash`, `finalize`, `rollout_start`, `monitor`) have full provider-backed automation, owner-approved checked writes, and `rerun` / `skip` / `complete-manually` controls. Phase `7` (`partner`) has curated EngHub runbook coverage (`config/knowledge.yaml` + `skill/reference/phases/partner.md`) and a documented Tier 1 / Tier 2 automation roadmap (Section 4).
-  - **Uniform `--json` CLI surface** across all commands, packaged in `release-agent/pyproject.toml` and gated in CI via `.github/workflows/release-agent-ci.yml` (`python -m pytest --validation-suite=full -q`).
+- **Production-Ready v2 Engine + Co-located Release Console PWA (`8 phases`, `64 steps`, `100%` `config/knowledge.yaml` SOP coverage, zero Scout dependencies):**
+  - Phases `0`–`6` (`preflight`, `ccd`, `build_verify`, `bug_bash`, `finalize`, `rollout_start`, `monitor`) have full provider-backed automation, owner-approved checked writes, and `rerun` / `skip` / `complete-manually` controls. Phase `7` (`partner`) has curated EngHub runbook coverage (`config/knowledge.yaml` + `docs/phases/partner.md`) and a documented Tier 1 / Tier 2 automation roadmap (Section 4).
+  - **Local-First Release Console PWA (`release-agent/console/`, `start-console.cmd`, `:4317`):** Zero-npm-dependency Node 22 server + IndexedDB PWA connected to a warm Python `console-rpc --stdio` worker (`orchestrator/commands/console_rpc.py` + `orchestrator/board_view.py`), featuring the 6 top telemetry/pipeline/version/rollout cards, Octagonal `⬡ Entry Gate`, state-colored `P0–P7` phases, live `.release-runs/` SSE + Web Notifications, native `07:00–19:00/2h` auto-drain scheduler, and scoped ACP `/<skill>` co-processors.
+  - **Hermetic Native Packaging & CI:** Pinned in `release-agent/.python-version` (`3.12`), `requirements.lock` / `requirements-dev.lock`, `setup/verify-env.ps1`, and `release-agent/pyproject.toml`, gated in CI via `.github/workflows/release-agent-ci.yml` (both `pytest --validation-suite=full` and `node --test`).
 - **Google Play Console Read-Only API is LIVE (`OSGS #65536890` Completed):**
-  - `tools/play_console.py` signs short-lived Google OAuth2 JWTs remotely inside Azure Key Vault (`mobilebuildvault` / `GooglePlay-ReleaseMonitor-ReadOnly-SA`, non-secret coordinates in `config/coordinates.yaml` → `monitoring.play_console_kv`) via `az login` with **zero private keys on disk**.
+  - `tools/play_console.py` signs short-lived Google OAuth2 JWTs remotely inside Azure Key Vault (`mobilebuildvault` / `GooglePlay-ReleaseMonitor-ReadOnly-SA`, non-secret coordinates in `config/coordinates.yaml` → `monitoring.play_console_kv`) via `az login` with **zero private keys on disk**. **Requires MSFT VPN / corporate network** (`mobilebuildvault` is network-restricted and returns `HTTP 401` when off-VPN).
   - Verified live `200 OK` against both `androidpublisher/v3` (`tracks/{alpha,beta,production}/releases`) and `playdeveloperreporting/v1beta1` (`anrRateMetricSet` & `crashRateMetricSet`).
   - **Freshness boundary invariant:** Google Play Developer Reporting evaluates `DAILY` `timelineSpec.endTime` in `America/Los_Angeles` (`freshnessInfo.latestEndTime`); `fetch_vitals_rates` defaults to Pacific date and auto-clamps to Google's reported freshness date on `HTTP 400` lag.
 - **Host-Agnostic Entry Gate (`config/readiness.yaml` — `8 [auto]` + `4 [attest]` = `12` mandatory items):**
-  - **7 Python `[auto]` verifiers (`verify`):** `build_access` (`az`), `mcp_servers` (`agency.exe --version`, zero `~/.scout` file dependency), `m365_access` (`agency mcp workiq`), `teams_notify` (`agency mcp teams` `GetUserPresence`, `opt_out: true` email-only fallback), `adx_access` (`agency mcp kusto`), `oncall_now` (`agency mcp icm` team `78848`), and `play_console_api` (Key Vault RS256 sign + live Play Publisher & Vitals check).
-  - **1 CLI `[auto]` check:** `ccd_confirmed` (`check-ccd` vs pipeline `3155` — pure Python CLI, zero Scout tool dependency).
+  - **8 Python `[auto]` verifiers (`verify`):** `build_access` (`az`), `ccd_confirmed` (reconciles release CCD vs pipeline `3155` override and temporal viability), `mcp_servers` (`agency.exe --version`, zero `~/.scout` file dependency), `m365_access` (`agency mcp workiq`), `teams_notify` (`agency mcp teams` `GetUserPresence`, `opt_out: true` email-only fallback), `adx_access` (`agency mcp kusto`), `oncall_now` (`agency mcp icm` team `78848`), and `play_console_api` (Key Vault RS256 sign + live Play Publisher & Vitals check).
   - **4 human `[attest]` items:** `play_console_access` (browser dashboard sign-in for Policy status, What's New, and manual halts), `oncall_window` (`CCD-7` → `CCD+14`), `saw_ame`, and `yubikey`.
 
 ---
@@ -29,13 +29,105 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 - **No `execution_mode` split (`interactive` vs `unattended` / `set-mode`):** Unified into a single state-driven hybrid model serialized via `<runs-root>/<release>/.state.lock` and pre-IO claims (`delivery.claim` / `write_review.authorize`).
 - **No `morning-step-drain`, `push-reminders`, or dedicated CCD crons:** Consolidated into a single release-wide automation (`release-drainer`, running `07:00-19:00/2h` via `drain --deliver`).
 - **All external M365, Kusto, and IcM operations run via Copilot Agency directly from Python (`orchestrator/agency_mcp.py`):** Outbound notifications (`mail`, `teams`, `calendar`), M365 Graph reads (`workiq`), ADX telemetry queries (`kusto` — Entry Gate `adx_access`, Phase 2 `telemetry_verify`, Phase 6 `rollout_signals`), and IcM lookups (`icm` — Entry Gate `oncall_now`, Phase 3 `distribute-tests --auto-roster/--auto-oce`, Phase 6 `rollout_signals`) all talk directly to `agency.exe mcp <server>` over persistent stdio JSON-RPC pipes without Scout LLM tool popups.
-- **No `node-runner.exe` wrapper or primary `workiq.cmd` CLI reads:** `orchestrator/structured_fetch.py` uses a persistent `agency.exe mcp workiq` (`AgencyMcpSession`) stdio pipe as primary and falls back to `node.exe + workiq-wrapper.cjs + workiq.exe` only if `agency.exe` is unavailable.
+- **All Scout dependencies retired completely:** `KIND = "scout"`, `scout_pending`, `record_scout_step`, `m_send_teams_message` / `scout_bot`, `~/.scout` config/wrappers, `setup/bootstrap.ps1`, and per-turn chat Markdown status tables are permanently retired. Step modules use `KIND = "external"`, owner alerts deliver via Email (`agency.exe mcp mail`) + Console Web Notifications, and Agency Teams MCP is used strictly for workflow team/channel posts (redirected to `SendMessageToSelf` in `test` profile).
+- **No `node-runner.exe` wrapper or `workiq.cmd` CLI reads:** `orchestrator/structured_fetch.py` uses a persistent `agency.exe mcp workiq` (`AgencyMcpSession`) stdio pipe exclusively.
 - **No `hotfix` or `close` phases:** Removed from `config/phases.yaml`; the release concludes cleanly after Phase 6 (`monitor`) and Phase 7 (`partner`).
 - **No `reopen`, `rc-retriggered`, or `activate` CLI commands:** Unified onto a single owner/agent CLI command (`rerun --release <id> --phase <p> --step <s> --reason "..." [--param k=v]`), which invalidates declared downstream consumers and evicts stale cached `pipeline_runs`, `versions`, and `broker_test_plan` evidence automatically.
 
 ---
 
-## 3. Core Engine & Configuration Contracts
+## 3. System Architecture & Layer Boundaries
+
+```mermaid
+flowchart TB
+    subgraph UI["Release Console PWA (release-agent/console/, :4317)"]
+        PWA["public/ (index.html, releases.js, app.js, styles.css, db.js)<br/>Top 6 Cards · ⬡ Entry Gate · P0–P7 Board · Upfront Task Guides · SSE"]
+        NODE["src/server.mjs (Node 22, zero npm deps)<br/>HTTP/SSE API · Native 07:00–19:00/2h Scheduler · fs.watch"]
+        BRIDGE["src/release-bridge.mjs & src/acp-bridge.mjs<br/>Warm stdio JSON-RPC pipe + Scoped ACP /skill co-processors"]
+        PWA <--> NODE
+        NODE <--> BRIDGE
+    end
+
+    subgraph CMD["CLI & RPC Entrypoints (orchestrator/cli.py + orchestrator/commands/)"]
+        RPC["console_rpc.py (console-rpc --stdio)"]
+        CLICMD["32 CLI subcommands<br/>(drain, status, rerun, approve, distribute, set-ccd, ...)"]
+    end
+
+    subgraph CORE["Deterministic Engine (orchestrator/)"]
+        ENGINE["engine.py (Orchestrator) · workflow.py · handlers.py<br/>CSafeLoader + SHA-256/stat workflow & handler caches"]
+        PROJ["projection.py (StateProjection, zero-deepcopy step_complete)<br/>transitions.py · authority.py · effects.py · invariants.py"]
+        GATE["readiness.py (ReadinessGate) · m365_capabilities.py"]
+        BOARD["board_view.py (build_board_snapshot)<br/>Pure read-only UI projection + get_knowledge() hydration"]
+        KNOW["knowledge.py (get_knowledge) · environment.py · schedule.py"]
+        SAFE["write_review.py · delivery.py · locking.py · state.py<br/>drain.py · diagnosis.py · status_email.py · agency_mcp.py"]
+    end
+
+    subgraph DOMAIN["Step Modules & Verifiers"]
+        STEPS["steps/&lt;phase&gt;/&lt;step&gt;.py (64 single-source modules)<br/>Co-located ID/KIND/PARAMETERS/WRITES/KNOWLEDGE"]
+        PHASES["phases/readiness_verifiers.py<br/>7 Python [auto] Entry Gate verifiers"]
+    end
+
+    subgraph TOOLS["Pure Provider & Domain Tools (tools/ & tools/pipelines/)"]
+        TMOD["pipelines/* · play_console.py · distribution.py · git_review.py<br/>oneauth.py · prs.py · testplans.py · rollout_signals.py · coordinates.py"]
+    end
+
+    subgraph DATA["Config & Persisted State"]
+        CFG["config/ (11 YAML files)<br/>phases · readiness · knowledge · coordinates · environment<br/>notifications · distribution · automations · schedule · announcement_cc · requirements"]
+        STATE[".release-runs/&lt;release&gt;/<br/>release-state.json · .state.lock · drain-runs.jsonl · _automations.json"]
+    end
+
+    subgraph EXT["External Providers"]
+        PROVIDERS["az CLI (ADO REST + Key Vault RS256) · gh CLI · git<br/>agency.exe mcp (mail, teams, workiq, kusto, icm) · Google Play API"]
+    end
+
+    BRIDGE <--> RPC
+    RPC --> BOARD
+    RPC --> ENGINE
+    CLICMD --> ENGINE
+    ENGINE --> PROJ
+    ENGINE --> GATE
+    ENGINE --> SAFE
+    BOARD --> KNOW
+    BOARD --> ENGINE
+    ENGINE --> STEPS
+    GATE --> PHASES
+    STEPS --> TMOD
+    PHASES --> TMOD
+    ENGINE --> CFG
+    KNOW --> CFG
+    TMOD --> CFG
+    SAFE <--> STATE
+    SAFE --> PROVIDERS
+    TMOD --> PROVIDERS
+```
+
+### Strict Layer Import Rules (Enforced by `tests/test_architecture.py`)
+- **`tools/`** is the bottom layer: **never** imports `steps` or `orchestrator`.
+- **`orchestrator/`** (core): **never** imports `orchestrator.commands` or `steps.<submodule>` directly (resolves step modules dynamically via `steps.get_step` / `HandlerResolver`).
+- **`orchestrator/board_view.py`**: pure read-only projection over `Orchestrator`, `ReadinessGate`, `evidence_store`, and `knowledge` — never mutates state or calls provider writes.
+- **Zero circular dependencies** across `orchestrator`, `orchestrator.commands`, `steps`, `phases`, and `tools`.
+
+---
+
+## 4. Reusable APIs, Existing Data & Console Contracts (Do NOT Reinvent)
+
+Before writing new helpers or loaders, reuse these existing canonical entrypoints:
+
+| Need | Canonical API / Source | Important Notes / Gotchas |
+|---|---|---|
+| **Step & Readiness Runbooks / Instructions / FAQs** | `orchestrator.knowledge.get_knowledge(phase_id, step_id)` + `config/knowledge.yaml` | Covers **all 12 `readiness.<id>` items** and **all 64 `<phase>.<step>` steps** (YAML base + step-module `KNOWLEDGE` overlay). **There is NO `load_knowledge()` function** — always call `get_knowledge(phase_id, step_id)`. |
+| **Console Board Snapshot** | `orchestrator.board_view.build_board_snapshot(orch, runs_root=..., config_path=...)` | Hydrates top 6 cards, `entry_gate` (`auto_done/total`, `attest_done/total`, `verified_at`, `required_tools`, `window`, merged `links`, `knowledge`), and all `phases[].steps[]` (`knowledge`, `diagnosis`, `remediation`, `parameter_fields`, `recommended_skills`). |
+| **Static Coordinates (ADO orgs, defs, Teams chats, Key Vault)** | `tools.coordinates.coords` + `config/coordinates.yaml` | Single source for pipeline IDs (`3155`, `2828`, `2519`, `475778`, `444678`, `397224`, `405133`), Teams chats, and `monitoring.play_console_kv`. |
+| **Distribution / Roster Config** | `tools.distribution.load_config()` + `config/distribution.yaml` | Cached by `(abs_path, mtime_ns, size)` with `yaml.CSafeLoader`. Do not open `distribution.yaml` manually. |
+| **Environment Profile Routing (`test` vs `prod`)** | `orchestrator.environment` + `config/environment.yaml` | Controls recipients, `[TEST] ` prefixes, Teams `"self"` redirect, and `step_defaults` (always `{}` in `prod`). |
+| **Copilot Agency MCP Calls** | `orchestrator.agency_mcp.AgencyMcpSession` | Persistent stdio JSON-RPC pipe to `agency.exe mcp <mail\|teams\|workiq\|kusto\|icm>`. |
+| **Checked Writes & Delivery Claims** | `orchestrator.write_review` & `orchestrator.delivery` | Pre-IO hash-bound preview/execute (`review_hash`), `.state.lock` fencing, and idempotent notification receipts. |
+| **Hot-Path Engine Performance** | `orchestrator/engine.py`, `orchestrator/handlers.py`, `orchestrator/projection.py` | `engine.py` caches compiled `(normalized_tpl, workflow)` by `(sha256, id(resolver))` using `yaml.CSafeLoader`; `handlers.py` caches `StepHandler` per step keyed by module callable IDs + `CONFIG["fire_at_local"]` (monkeypatch-safe); `projection.py` reads raw step `status` directly in `step_complete()` without `deepcopy()`. |
+| **Release Console UX Invariants** | `console/public/releases.js` & `console/public/styles.css` | (1) **Never add a bulk "Attest All" button** — each manual readiness attestation must be confirmed individually. (2) Keep **Readiness Actions** ("Verify All Auto Checks" vs "Verify Pending Only") clearly explained inline. (3) Surface **📖 Task Guide & Instructions** upfront above Actions for both readiness checks and workflow steps. (4) After editing Python `board_view.py` / `console_rpc.py`, **restart `start-console.cmd`** (warm stdio worker) and hard-refresh the browser (`Ctrl+Shift+R`). |
+
+---
+
+## 5. Core Engine & Configuration Contracts
 
 ### Single-Source Step Modules (`steps/<phase>/<step>.py`)
 - `config/phases.yaml` defines **only** workflow topology (`id`, `depends_on`, phase `available` anchors, and inline `name`/`kind` for pure YAML `human_action`/`approval_gate` steps).
@@ -58,17 +150,17 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 ### Unified Partner Status Emails (`config/notifications.yaml` + `orchestrator/status_email.py`)
 - One unified template/channel config drives all 5 partner SDK email touchpoints: Phase 0 `preflight.notice`, Phase 1 `ccd.final_reminder`, 24h status heartbeats across `build_verify` / `bug_bash` / `finalize`, and `finalize.final_status_email`.
 
-### Inline Tool Output Budget (`< 20 KB`)
-- Keep `skill/SKILL.md` `<= 17.5 KB` and `status --details --handoff --json` `< 20 KB` (enforced in `tests/test_contract.py`) so Copilot CLI never offloads `m_get_skill` or `display_markdown` to temp files or wraps tables in ```` ```markdown ```` fences.
-- After editing `skill/`, always sync Scout via `pwsh -ExecutionPolicy Bypass -File setup\bootstrap.ps1 -SkillOnly`.
+### Layer & Output Contracts
+- `tests/test_architecture.py` enforces strict zero-leak layer direction (`orchestrator` never imports `orchestrator.commands` or `steps.<submodule>`; `tools` never imports `steps` or `orchestrator`; zero cross-layer cycles).
+- Keep `status --details --handoff --json` `< 20 KB` (enforced in `tests/test_contract.py`).
 
 ---
 
-## 4. Current Phase & Step Topology (`config/phases.yaml`)
+## 6. Current Phase & Step Topology (`config/phases.yaml`)
 
 | Phase | Anchor | Steps & Key Dependencies |
 |---|---|---|
-| **0. `preflight`** | `CCD-7` | `notice`, `flight_reminder`, `lockdown` (CCOA browser SSO scrape), `breaking`, `cg`, `oneauth_access`, `cron` (Calendar Checker def **`3155`**), `vitals` (`confirm_reminders` removed). |
+| **0. `preflight`** | `CCD-7` | `notice`, `flight_reminder`, `lockdown` (Change Manager CCOA REST API via `az login`; requires **MSFT VPN**), `breaking`, `cg`, `oneauth_access`, `cron` (Calendar Checker def **`3155`**), `vitals` (`confirm_reminders` removed). |
 | **1. `ccd`** | `CCD` | `final_reminder`, `pr_reminder` (2-point Code Reviews message; localization cutoff point removed), `localization` (def `405133`), `localization_pr` (tracks PR merge; depends on `localization`). |
 | **2. `build_verify`** | `CCD+1` | `checker_fired` (`3155`) → `orchestrator_health` (`2828`) → `mrwp_ecs` & `mrwp_local` (`2519`); `auth_ecs` (`475778` APK build, depends on `mrwp_ecs`) unlocks `telemetry_verify` (ADX) and `auth_ecs_ui` (`444678` Firebase UI tests, `stage_completion` + `pass-any` across `Attempt N` runs) → `rc_report_notify` → `rc_report_gate` (enforces separate `>=90%` across all 3 UI legs; `--override-threshold --comment` required to accept confirmed lab flake). |
 | **3. `bug_bash`** | after P2 | `clone_plans_broker`, `clone_plans_auth` → `ui_test_status` → `distribute_tests` → `send_invite` → `activate_chat` → `bugbash_updates` & `notify_native_auth` → `native_auth_signoff` → `bugbash_complete` (`ui_failures` removed). |
@@ -79,7 +171,7 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 
 ---
 
-## 5. Phase 7 (`partner`) Next-Wave Automation Roadmap
+## 7. Phase 7 (`partner`) Next-Wave Automation Roadmap
 
 All 6 Phase 7 SOPs have been audited against `authenticator/.pipelines/AndroidRelease.yml` (`397224`) for future automation:
 - **Tier 1 (No new external infra needed):**
@@ -93,7 +185,7 @@ All 6 Phase 7 SOPs have been audited against `authenticator/.pipelines/AndroidRe
 
 ---
 
-## 6. Active Rehearsal Snapshot (`2026-12` on Disk)
+## 8. Active Rehearsal Snapshot (`2026-12` on Disk)
 
 - **State location:** `C:\repos\android-complete\.release-runs\2026-12\release-state.json` (`active_profile: test`, owner `pedroro@microsoft.com`).
 - **Current position:** Phase 2 `build_verify` (`8/9` steps done), holding at `build_verify.rc_report_gate` (`threshold_blocked: true`).
@@ -104,12 +196,33 @@ All 6 Phase 7 SOPs have been audited against `authenticator/.pipelines/AndroidRe
 
 ---
 
-## 7. Quick Verification Commands
+## 9. Quick Verification & Test Performance
 
 ```powershell
 Set-Location C:\repos\android-complete\release-agent
 python -m orchestrator.cli environment
-python -m pytest tests/test_contract.py tests/test_build_verify.py tests/test_status_email.py -q --tb=short
-# Reserve full/core suites (~7m) for pre-PR or CI checks:
-python -m pytest tests --validation-suite=core -q
+
+# Fast targeted run (~5–15s):
+python -m pytest tests/test_contract.py tests/test_architecture.py tests/test_console_rpc.py -q --tb=short
+
+# Core suite in parallel via pytest-xdist (~55s for 2,356 tests; down from ~7m serial):
+python -m pytest tests --validation-suite=core -n auto -q
+
+# Full CI suite (3,540 tests in parallel):
+python -m pytest --validation-suite=full -n auto -q
+
+# Zero-dependency Node 22 Console tests (~3.3s for 14 tests):
+Set-Location C:\repos\android-complete\release-agent\console
+node --test test/*.test.mjs
 ```
+
+### Test Suite Architecture Notes
+- **Parallel-safe (`pytest-xdist` pinned in `requirements-dev.lock` & CI `.github/workflows/release-agent-ci.yml`):** Always use `monkeypatch` (never unguarded module mutations) and `tmp_path` for filesystem tests.
+- **Session-scoped Git templates:** `tests/test_oneauth_merge_review.py` (`_oneauth_template`) and `tests/test_git_write_review.py` (`_checkout_template`) build real local Git fixtures once per worker and clone them per test via `shutil.copytree` (rewriting `.git/config` remote URLs with Windows-escaped backslashes), avoiding ~1,100+ redundant `git.exe` setup launches.
+- **Keep `status --details --handoff --json` `< 20 KB`** (enforced in `tests/test_contract.py`).
+
+---
+
+## 10. Deferred Enhancements / Backlog Notes
+
+- **Background Console Daemon (Windows Task Scheduler):** Currently `release-agent\start-console.cmd` (`node console/src/server.mjs`) must stay running in an open terminal for the Release Console PWA (`:4317`) and its in-process `07:00–19:00/2h` Auto-Drain scheduler to remain alive. Future task: add a lightweight `setup/install-background-service.ps1` script to register a hidden Windows Task Scheduler job on user logon so the console & Auto-Drain survive terminal close and reboots without keeping a console window open.

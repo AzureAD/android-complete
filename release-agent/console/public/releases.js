@@ -1,0 +1,3290 @@
+import { saveCachedSnapshot, getCachedSnapshot, kvGet, kvSet } from './db.js';
+import { escapeHtml, renderMarkdown } from './markdown.js';
+
+const ALL_CO_PROCESSOR_SKILLS = [
+  { skill: 'release-orchestrator', short: '/release-orchestrator' },
+  { skill: 'release-monitoring-report', short: '/release-monitoring-report' },
+  { skill: 'incident-investigator', short: '/incident-investigator' },
+  { skill: 'release-helper', short: '/release-helper' },
+  { skill: 'codebase-researcher', short: '/codebase-researcher' },
+  { skill: 'kusto-analyst', short: '/kusto-analyst' },
+  { skill: 'test-planner', short: '/test-planner' },
+  { skill: 'pbi-creator', short: '/pbi-creator' },
+];
+
+export function showToast(message, tone = 'ok', durationMs = 3600) {
+  const container = document.getElementById('toastContainer');
+  if (!container) return;
+  const div = document.createElement('div');
+  div.className = `toast-item ${tone === 'danger' ? 'danger' : tone === 'warn' ? 'warn' : ''}`.trim();
+  div.textContent = message;
+  container.appendChild(div);
+  setTimeout(() => {
+    div.remove();
+  }, durationMs);
+}
+
+function statusIconHtml(status) {
+  switch (status) {
+    case 'done':
+      return '<span style="color:var(--success)">✔</span>';
+    case 'skipped':
+      return '<span style="color:var(--text-muted)">⏭</span>';
+    case 'blocked':
+      return '<span style="color:var(--danger)">✖</span>';
+    case 'gate':
+      return '<span style="color:var(--accent)">◉</span>';
+    case 'in_flight':
+    case 'running':
+      return '<span style="color:var(--warning)">⟳</span>';
+    case 'ready':
+      return '<span style="color:var(--accent)">⏱</span>';
+    case 'scheduled':
+      return '<span style="color:var(--text-muted)">🕒</span>';
+    default:
+      return '<span style="color:var(--text-muted)">○</span>';
+  }
+}
+
+function stepBadgeMeta(status, step = null, scheduler = null) {
+  if (status === 'done') return { cls: 'ready', text: 'COMPLETED' };
+  if (status === 'skipped') return { cls: 'sched', text: 'SKIPPED' };
+  if (status === 'blocked') return { cls: 'blocked', text: 'BLOCKED' };
+  if (status === 'in_flight') return { cls: 'test', text: 'IN FLIGHT' };
+  if (status === 'gate') {
+    if (step?.step_type === 'approval_gate' || step?.is_gate) return { cls: 'gate', text: 'APPROVAL GATE' };
+    if (step?.step_type === 'checked_write' || step?.write_command) {
+      return { cls: 'gate', text: 'CHECKED WRITE — AWAITING APPROVAL' };
+    }
+    if (step?.step_type === 'human_action' || step?.is_human) {
+      return { cls: 'gate', text: 'OWNER ACTION / ATTESTATION' };
+    }
+    return { cls: 'gate', text: 'AWAITING APPROVAL' };
+  }
+  if (status === 'ready') {
+    if (scheduler?.enabled) return { cls: 'sched', text: 'SCHEDULED FOR AUTO-DRAIN' };
+    return { cls: 'ready', text: 'READY TO DRAIN' };
+  }
+  if (status === 'scheduled') {
+    const dt = step?.available_at ? ` · OPENS ${step.available_at}` : '';
+    return { cls: 'sched', text: `SCHEDULED${dt}` };
+  }
+  return { cls: 'sched', text: 'PENDING' };
+}
+
+function formatNextTickShort(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function phaseVisualPill(visualState) {
+  switch (visualState) {
+    case 'completed':
+      return { cls: 'state-completed', pillCls: 'pill-completed', text: 'Completed' };
+    case 'blocked':
+      return { cls: 'state-blocked', pillCls: 'pill-blocked', text: 'Blocked' };
+    case 'current':
+      return { cls: 'state-current', pillCls: 'pill-current', text: 'Current Phase' };
+    case 'next':
+      return { cls: 'state-next', pillCls: 'pill-next', text: 'Next Phase' };
+    default:
+      return { cls: 'state-upcoming', pillCls: 'pill-upcoming', text: 'Upcoming' };
+  }
+}
+
+function chipToneClass(tone) {
+  if (tone === 'ok') return 'ok';
+  if (tone === 'active') return 'active';
+  if (tone === 'danger' || tone === 'fail') return 'danger';
+  if (tone === 'version' || tone === 'ver') return 'ver';
+  return '';
+}
+
+function normalizeReportHref(url) {
+  if (!url) return null;
+  const s = String(url).trim();
+  if (/^https?:\/\//i.test(s) || s.startsWith('/api/releases/report')) return s;
+  return `/api/releases/report?path=${encodeURIComponent(s.replace(/^file:\/\/\/?/i, ''))}`;
+}
+
+export class ReleasesController {
+  constructor({ fetchJson, onSelectReleaseView, onRunSkillInChat }) {
+    this.fetchJson = fetchJson;
+    this.onSelectReleaseView = onSelectReleaseView;
+    this.onRunSkillInChat = onRunSkillInChat;
+
+    this.releases = [];
+    this.candidates = [];
+    this.activeProfile = 'test';
+    this.scheduler = {
+      enabled: true,
+      window: '07:00-19:00/2h',
+      lastRunAt: null,
+      nextSlot: '07:00',
+    };
+    this.activeReleaseId = null;
+    this.snapshot = null;
+    this.selectedKey = null;
+    this.activeSubTab = 'board'; // 'board' | 'journal'
+
+    // UI expansion & transient preview caches
+    this.expandedPhasesByRelease = new Map(); // releaseId -> Set<phaseId | 'readiness'>
+    this.previewByStepKey = new Map(); // `${releaseId}:${stepKey}` -> preview object
+    this.alertsEnabled = localStorage.getItem('releaseConsoleAlertsEnabled') !== 'false';
+    this.eventSource = null;
+    this.actionBusy = false;
+    this.skillStreaming = false;
+
+    this.els = {
+      releaseCountBadge: document.getElementById('releaseCountBadge'),
+      releaseList: document.getElementById('releaseList'),
+      newReleaseQuickBtn: document.getElementById('newReleaseQuickBtn'),
+      emptyCreateReleaseBtn: document.getElementById('emptyCreateReleaseBtn'),
+      releasesMain: document.getElementById('releasesMain'),
+      releaseHeader: document.getElementById('releaseHeader'),
+      releaseHeaderId: document.getElementById('releaseHeaderId'),
+      releaseCcdLabel: document.getElementById('releaseCcdLabel'),
+      profileBadgeBtn: document.getElementById('profileBadgeBtn'),
+      schedulerToggleBtn: document.getElementById('schedulerToggleBtn'),
+      browserAlertsBtn: document.getElementById('browserAlertsBtn'),
+      changeCcdBtn: document.getElementById('changeCcdBtn'),
+      drainReadyBtn: document.getElementById('drainReadyBtn'),
+      forceReverifyBtn: document.getElementById('forceReverifyBtn'),
+      haltResumeBtn: document.getElementById('haltResumeBtn'),
+      releasesOfflineBanner: document.getElementById('releasesOfflineBanner'),
+      topCardsStrip: document.getElementById('topCardsStrip'),
+      releaseSubTabs: document.getElementById('releaseSubTabs'),
+      subTabBoardBtn: document.getElementById('subTabBoardBtn'),
+      subTabJournalBtn: document.getElementById('subTabJournalBtn'),
+      journalRunCountBadge: document.getElementById('journalRunCountBadge'),
+      releasesEmptyState: document.getElementById('releasesEmptyState'),
+      releaseSplitWorkspace: document.getElementById('releaseSplitWorkspace'),
+      drainJournalPane: document.getElementById('drainJournalPane'),
+      boardPane: document.getElementById('boardPane'),
+      inspectorContent: document.getElementById('inspectorContent'),
+      acpContextBadge: document.getElementById('acpContextBadge'),
+      acpModelSelect: document.getElementById('acpModelSelect'),
+      acpActiveSkill: document.getElementById('acpActiveSkill'),
+      acpClearLogBtn: document.getElementById('acpClearLogBtn'),
+      acpLog: document.getElementById('acpLog'),
+      acpDrawerForm: document.getElementById('acpDrawerForm'),
+      acpDrawerInput: document.getElementById('acpDrawerInput'),
+      acpDrawerSendBtn: document.getElementById('acpDrawerSendBtn'),
+      newReleaseModal: document.getElementById('newReleaseModal'),
+      newReleaseCloseBtn: document.getElementById('newReleaseCloseBtn'),
+      newReleaseCancelBtn: document.getElementById('newReleaseCancelBtn'),
+      newReleaseForm: document.getElementById('newReleaseForm'),
+      releaseCandidatesGrid: document.getElementById('releaseCandidatesGrid'),
+      initCcdInput: document.getElementById('initCcdInput'),
+      initCcdPickerBtn: document.getElementById('initCcdPickerBtn'),
+      initCcdDatePicker: document.getElementById('initCcdDatePicker'),
+      initReconcileCcdCheck: document.getElementById('initReconcileCcdCheck'),
+      initReleaseProgress: document.getElementById('initReleaseProgress'),
+      initReleaseProgressText: document.getElementById('initReleaseProgressText'),
+      initReleaseError: document.getElementById('initReleaseError'),
+      newReleaseSubmitBtn: document.getElementById('newReleaseSubmitBtn'),
+      setCcdModal: document.getElementById('setCcdModal'),
+      setCcdCloseBtn: document.getElementById('setCcdCloseBtn'),
+      setCcdCancelBtn: document.getElementById('setCcdCancelBtn'),
+      setCcdForm: document.getElementById('setCcdForm'),
+      setCcdContextBanner: document.getElementById('setCcdContextBanner'),
+      setCcdInput: document.getElementById('setCcdInput'),
+      setCcdPickerBtn: document.getElementById('setCcdPickerBtn'),
+      setCcdDatePicker: document.getElementById('setCcdDatePicker'),
+      setCcdDefaultCheck: document.getElementById('setCcdDefaultCheck'),
+      setCcdReasonInput: document.getElementById('setCcdReasonInput'),
+      setCcdProgress: document.getElementById('setCcdProgress'),
+      setCcdProgressText: document.getElementById('setCcdProgressText'),
+      setCcdError: document.getElementById('setCcdError'),
+      setCcdConfirmBtn: document.getElementById('setCcdConfirmBtn'),
+    };
+    this.initInProgress = false;
+    this.setCcdInProgress = false;
+    this._lastFocusRefreshAt = 0;
+    this._reloadScheduled = false;
+    this.copilotByRelease = new Map();
+    this._renderedCopilotReleaseId = null;
+  }
+
+  async init() {
+    this._wireEvents();
+    this._wireLiveRefresh();
+    this.renderAlertsPill();
+
+    // 1. Hydrate cached release list + snapshot from IndexedDB immediately
+    const [cachedIndex, lastReleaseId] = await Promise.all([
+      kvGet('releasesIndex', null),
+      kvGet('activeReleaseId', null),
+    ]);
+    if (cachedIndex) {
+      this.releases = cachedIndex.releases || [];
+      this.candidates = cachedIndex.candidates || [];
+      this.activeProfile = cachedIndex.active_profile || 'test';
+      if (cachedIndex.scheduler) this.scheduler = cachedIndex.scheduler;
+      this.renderSidebarList();
+      this.renderHeader();
+    }
+    if (lastReleaseId) {
+      const cachedSnap = await getCachedSnapshot(lastReleaseId);
+      if (cachedSnap) {
+        this.activeReleaseId = lastReleaseId;
+        this._applySnapshot(cachedSnap, { preserveSelection: false });
+      }
+    }
+
+    // 2. Sync live from backend & connect SSE
+    await this.refreshIndex();
+    this.connectSse();
+  }
+
+  _wireLiveRefresh() {
+    const refreshIfStale = () => {
+      const now = Date.now();
+      if (now - this._lastFocusRefreshAt < 3000) return;
+      this._lastFocusRefreshAt = now;
+      this.refreshIndex().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        refreshIfStale();
+      }
+    });
+    window.addEventListener('focus', () => {
+      refreshIfStale();
+    });
+  }
+
+  connectSse() {
+    if (this.eventSource) {
+      try {
+        this.eventSource.close();
+      } catch {}
+    }
+    const qs = this.activeReleaseId ? `?release=${encodeURIComponent(this.activeReleaseId)}` : '';
+    const es = new EventSource(`/api/releases/events${qs}`);
+    this.eventSource = es;
+
+    let sseOpenedOnce = false;
+    es.onopen = () => {
+      if (sseOpenedOnce) {
+        this.refreshIndex().catch(() => {});
+      }
+      sseOpenedOnce = true;
+    };
+
+    es.addEventListener('assets_updated', (e) => {
+      if (this._reloadScheduled) return;
+      this._reloadScheduled = true;
+      let file = '';
+      try {
+        file = JSON.parse(e.data)?.file || '';
+      } catch {}
+      showToast(`Console UI updated${file ? ` (${file})` : ''} — reloading…`, 'ok', 1500);
+      setTimeout(() => {
+        window.location.reload();
+      }, 300);
+    });
+
+    es.addEventListener('snapshot', (e) => {
+      try {
+        const payload = JSON.parse(e.data);
+        if (payload.scheduler) this.scheduler = payload.scheduler;
+        if (payload.snapshot && payload.snapshot.release_id === this.activeReleaseId) {
+          this._applySnapshot(payload.snapshot, { preserveSelection: true });
+        }
+      } catch {}
+    });
+
+    es.addEventListener('release_updated', (e) => {
+      try {
+        const payload = JSON.parse(e.data);
+        if (payload.scheduler) {
+          this.scheduler = payload.scheduler;
+          this.renderHeader();
+        }
+        if (payload.snapshot) {
+          this._upsertSidebarSummaryFromSnapshot(payload.snapshot);
+          saveCachedSnapshot(payload.snapshot).catch(() => {});
+          if (payload.release_id === this.activeReleaseId) {
+            this._applySnapshot(payload.snapshot, { preserveSelection: true });
+          }
+        } else {
+          this.refreshIndex().catch(() => {});
+        }
+      } catch {}
+    });
+
+    es.addEventListener('owner_alert', (e) => {
+      try {
+        const alert = JSON.parse(e.data);
+        this._handleOwnerAlert(alert);
+      } catch {}
+    });
+
+    es.addEventListener('scheduler_tick', (e) => {
+      try {
+        const payload = JSON.parse(e.data);
+        if (payload.scheduler) {
+          this.scheduler = payload.scheduler;
+          this.renderHeader();
+          this.renderBoard();
+          if (this.activeBoardTab === 'journal') this.renderDrainJournal();
+        }
+        if (Array.isArray(payload.drainedReleases) && payload.drainedReleases.length > 0) {
+          showToast(
+            `⏱ Auto-Drain slot ${payload.slot || ''} completed for ${payload.drainedReleases
+              .map((d) => d.release_id)
+              .join(', ')}`
+          );
+        }
+      } catch {}
+    });
+  }
+
+  _handleOwnerAlert(alert) {
+    const tone = alert.kind === 'blocked' ? 'danger' : 'warn';
+    showToast(`${alert.title} — ${alert.body}`, tone, 6000);
+
+    if (
+      this.alertsEnabled &&
+      typeof window.Notification !== 'undefined' &&
+      Notification.permission === 'granted'
+    ) {
+      try {
+        const notif = new Notification(alert.title, {
+          body: alert.body,
+          icon: '/icons/icon-192.png',
+          tag: `${alert.release_id}:${alert.key}:${alert.status}`,
+        });
+        notif.onclick = () => {
+          window.focus();
+          this.onSelectReleaseView?.();
+          this.selectRelease(alert.release_id, alert.key).catch(() => {});
+          notif.close();
+        };
+      } catch {
+        // Ignore desktop notification failure
+      }
+    }
+  }
+
+  async refreshIndex() {
+    try {
+      const data = await this.fetchJson('/api/releases');
+      this.els.releasesOfflineBanner.classList.add('hidden');
+      this.releases = Array.isArray(data.releases) ? data.releases : [];
+      this.candidates = Array.isArray(data.candidates) ? data.candidates : [];
+      if (data.active_profile) this.activeProfile = data.active_profile;
+      if (data.scheduler) this.scheduler = data.scheduler;
+      await kvSet('releasesIndex', data);
+
+      this.renderSidebarList();
+      this.renderHeader();
+
+      const targetId =
+        this.activeReleaseId && this.releases.some((r) => r.release_id === this.activeReleaseId)
+          ? this.activeReleaseId
+          : this.releases[0]?.release_id || null;
+
+      if (targetId) {
+        await this.selectRelease(targetId, this.selectedKey);
+      } else {
+        this.activeReleaseId = null;
+        this.snapshot = null;
+        this.renderEmptyVsBoard();
+      }
+    } catch {
+      this.els.releasesOfflineBanner.classList.remove('hidden');
+      this.renderEmptyVsBoard();
+    }
+  }
+
+  async selectRelease(releaseId, preferredKey = null) {
+    if (!releaseId) return;
+    const switchedRelease = this.activeReleaseId !== releaseId;
+    this.activeReleaseId = releaseId;
+    await kvSet('activeReleaseId', releaseId);
+    this.renderSidebarList();
+
+    try {
+      const res = await this.fetchJson(`/api/releases/${encodeURIComponent(releaseId)}`);
+      if (res.scheduler) this.scheduler = res.scheduler;
+      if (res.snapshot) {
+        await saveCachedSnapshot(res.snapshot);
+        this._applySnapshot(res.snapshot, {
+          preserveSelection: !switchedRelease,
+          preferredKey,
+        });
+      }
+      if (switchedRelease) {
+        this.connectSse();
+      }
+    } catch (err) {
+      const cached = await getCachedSnapshot(releaseId);
+      if (cached) {
+        this.els.releasesOfflineBanner.classList.remove('hidden');
+        this._applySnapshot(cached, { preserveSelection: false, preferredKey });
+      } else {
+        showToast(`Could not load release ${releaseId}: ${err.message}`, 'danger');
+      }
+    }
+  }
+
+  _upsertSidebarSummaryFromSnapshot(snap) {
+    const entry = {
+      release_id: snap.release_id,
+      ccd: snap.ccd,
+      owner_email: snap.owner_email,
+      lifecycle_status: snap.lifecycle_status,
+      halted: snap.halted,
+      percent: snap.percent,
+      done: snap.done,
+      total: snap.total,
+      updated_at: snap.updated_at,
+    };
+    const idx = this.releases.findIndex((r) => r.release_id === snap.release_id);
+    if (idx === -1) this.releases.unshift(entry);
+    else this.releases[idx] = { ...this.releases[idx], ...entry };
+    this.renderSidebarList();
+  }
+
+  _ensureExpandedSet(snap) {
+    const rid = snap.release_id;
+    if (!this.expandedPhasesByRelease.has(rid)) {
+      const initial = new Set();
+      if (!snap.entry_gate?.signed) {
+        initial.add('readiness');
+      }
+      for (const p of snap.phases || []) {
+        const hasAttention = (p.steps || []).some((s) => s.status === 'blocked' || s.status === 'gate');
+        if (p.visual_state === 'current' || p.visual_state === 'blocked' || hasAttention) {
+          initial.add(p.id);
+        }
+      }
+      this.expandedPhasesByRelease.set(rid, initial);
+    }
+    return this.expandedPhasesByRelease.get(rid);
+  }
+
+  _isValidKeyInSnapshot(snap, key) {
+    if (!key) return false;
+    if (key === 'readiness') return true;
+    if (key.startsWith('readiness.')) {
+      const id = key.slice('readiness.'.length);
+      return Boolean(snap.entry_gate?.items?.some((it) => it.id === id));
+    }
+    for (const p of snap.phases || []) {
+      for (const s of p.steps || []) {
+        if ((s.key || `${p.id}.${s.id}`) === key) return true;
+      }
+    }
+    return false;
+  }
+
+  _applySnapshot(snap, { preserveSelection = true, preferredKey = null } = {}) {
+    this.snapshot = snap;
+    if (snap.active_profile) this.activeProfile = snap.active_profile;
+    this._upsertSidebarSummaryFromSnapshot(snap);
+
+    const expanded = this._ensureExpandedSet(snap);
+
+    if (preferredKey && this._isValidKeyInSnapshot(snap, preferredKey)) {
+      this.selectedKey = preferredKey;
+    } else if (!preserveSelection || !this._isValidKeyInSnapshot(snap, this.selectedKey)) {
+      this.selectedKey = snap.focus_key || 'readiness';
+    }
+
+    // Ensure phase containing selectedKey is expanded when explicitly navigated
+    if (preferredKey) {
+      if (preferredKey.startsWith('readiness')) expanded.add('readiness');
+      else {
+        const phaseId = preferredKey.split('.')[0];
+        if (phaseId) expanded.add(phaseId);
+      }
+    }
+
+    this.renderEmptyVsBoard();
+    this.renderHeader();
+    this.renderTopCards();
+    this.renderBoard();
+    this.renderInspector();
+    this.renderDrainJournal();
+  }
+
+  setSubTab(tab) {
+    this.activeSubTab = tab === 'journal' ? 'journal' : 'board';
+    this.renderEmptyVsBoard();
+    if (this.activeSubTab === 'journal') {
+      this.renderDrainJournal();
+    }
+  }
+
+  renderEmptyVsBoard() {
+    const hasRelease = Boolean(this.snapshot);
+    const showJournal = hasRelease && this.activeSubTab === 'journal';
+    this.els.releasesEmptyState.classList.toggle('hidden', hasRelease);
+    this.els.topCardsStrip.classList.toggle('hidden', !hasRelease);
+    this.els.releaseSubTabs?.classList.toggle('hidden', !hasRelease);
+    this.els.releaseSplitWorkspace.classList.toggle('hidden', !hasRelease || showJournal);
+    this.els.drainJournalPane?.classList.toggle('hidden', !showJournal);
+    if (this.els.subTabBoardBtn && this.els.subTabJournalBtn) {
+      this.els.subTabBoardBtn.classList.toggle('active', !showJournal);
+      this.els.subTabBoardBtn.setAttribute('aria-selected', String(!showJournal));
+      this.els.subTabJournalBtn.classList.toggle('active', showJournal);
+      this.els.subTabJournalBtn.setAttribute('aria-selected', String(showJournal));
+    }
+    if (this.els.journalRunCountBadge) {
+      const count = this.snapshot?.drain_journal?.runs?.length || 0;
+      this.els.journalRunCountBadge.textContent = String(count);
+    }
+  }
+
+  /* ---------------- Sidebar Releases List ---------------- */
+
+  renderSidebarList() {
+    this.els.releaseCountBadge.textContent = String(this.releases.length);
+    if (this.releases.length === 0) {
+      this.els.releaseList.innerHTML = `
+        <div class="toolbar-hint" style="padding:12px">
+          No releases in <code>.release-runs/</code> yet. Click <strong>+ Release</strong> to initialize one.
+        </div>
+      `;
+      return;
+    }
+
+    this.els.releaseList.innerHTML = this.releases
+      .map((rel) => {
+        const isSelected = rel.release_id === this.activeReleaseId;
+        const snapForRel = isSelected && this.snapshot ? this.snapshot : null;
+        const pct = Number(snapForRel?.percent ?? rel.percent ?? 0);
+        const done = snapForRel?.done ?? rel.done ?? 0;
+        const total = snapForRel?.total ?? rel.total ?? 0;
+        const ownerAlias = String(rel.owner_email || snapForRel?.owner_email || 'unassigned').split('@')[0];
+
+        let badgeCls = 'sched';
+        let badgeTxt = rel.lifecycle_status || 'Scheduled';
+
+        if (snapForRel?.halted || rel.lifecycle_status === 'halted') {
+          badgeCls = 'blocked';
+          badgeTxt = 'Halted';
+        } else if (pct >= 100 || rel.lifecycle_status === 'completed' || rel.lifecycle_status === 'complete') {
+          badgeCls = 'ready';
+          badgeTxt = 'Complete';
+        } else if (snapForRel) {
+          const blockedCnt = (snapForRel.phases || []).reduce(
+            (acc, p) => acc + (p.steps || []).filter((s) => s.status === 'blocked').length,
+            0
+          );
+          const gateCnt = (snapForRel.phases || []).reduce(
+            (acc, p) => acc + (p.steps || []).filter((s) => s.status === 'gate').length,
+            0
+          );
+          if (!snapForRel.entry_gate?.signed) {
+            badgeCls = snapForRel.entry_gate?.blocked ? 'blocked' : 'gate';
+            badgeTxt = 'Entry Gate';
+          } else if (blockedCnt > 0) {
+            badgeCls = 'blocked';
+            badgeTxt = `${blockedCnt} Blocked`;
+          } else if (gateCnt > 0) {
+            badgeCls = 'gate';
+            badgeTxt = `${gateCnt} Gate Ready`;
+          } else {
+            badgeCls = 'ready';
+            badgeTxt = `${done}/${total}`;
+          }
+        }
+
+        return `
+          <div class="release-card ${isSelected ? 'selected' : ''}" data-select-release="${escapeHtml(rel.release_id)}">
+            <div class="release-card-top">
+              <span>${escapeHtml(rel.release_id)}</span>
+              <span class="badge ${badgeCls}">${escapeHtml(badgeTxt)}</span>
+            </div>
+            <div class="release-card-meta">
+              CCD ${escapeHtml(rel.ccd || 'TBD')} · Owner: ${escapeHtml(ownerAlias)} (${done}/${total})
+            </div>
+            <div class="mini-bar">
+              <span class="${pct >= 100 ? 'complete' : ''}" style="width:${Math.max(0, Math.min(100, pct))}%"></span>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  /* ---------------- Header & Top 6 Strip ---------------- */
+
+  renderAlertsPill() {
+    const perm = typeof window.Notification !== 'undefined' ? Notification.permission : 'unsupported';
+    let label = '🔕 Alerts: Off';
+    let active = false;
+    if (perm === 'denied') {
+      label = '🔕 Alerts: Blocked';
+    } else if (this.alertsEnabled && perm === 'granted') {
+      label = '🔔 Browser Alerts: On';
+      active = true;
+    } else if (this.alertsEnabled && perm === 'default') {
+      label = '🔔 Enable Browser Alerts';
+    }
+    this.els.browserAlertsBtn.textContent = label;
+    this.els.browserAlertsBtn.classList.toggle('active-pill', active);
+  }
+
+  renderHeader() {
+    const snap = this.snapshot;
+    this.els.releaseHeaderId.textContent = snap ? snap.release_id : 'Releases';
+    if (snap) {
+      const haltedSuffix = snap.halted ? ` · ⏸ HALTED (${snap.halt_reason || 'Paused'})` : '';
+      this.els.releaseCcdLabel.textContent = `CCD ${snap.ccd || 'TBD'} · ${snap.done}/${snap.total} (${snap.percent}%)${haltedSuffix}`;
+    } else {
+      this.els.releaseCcdLabel.textContent = 'No active release selected';
+    }
+
+    const isProd = String(this.activeProfile || 'test').toLowerCase() === 'prod';
+    this.els.profileBadgeBtn.className = `badge ${isProd ? 'prod' : 'test'}`;
+    this.els.profileBadgeBtn.textContent = isProd
+      ? '🟢 PROD PROFILE (Live Team Channels & DLs)'
+      : '🧪 TEST PROFILE (Owner Emails + PWA Alerts Only)';
+
+    const sched = this.scheduler || {};
+    if (sched.enabled) {
+      this.els.schedulerToggleBtn.textContent = `⏱ Auto-Drain: ${sched.window || '07:00-19:00/2h'} (Next ${
+        sched.nextSlot || '07:00'
+      })`;
+      this.els.schedulerToggleBtn.classList.add('active-pill');
+    } else {
+      this.els.schedulerToggleBtn.textContent = `⏸ Auto-Drain: Off (${sched.window || '07:00-19:00/2h'})`;
+      this.els.schedulerToggleBtn.classList.remove('active-pill');
+    }
+
+    this.els.drainReadyBtn.disabled = !snap || this.actionBusy || snap.halted;
+    if (this.els.forceReverifyBtn) {
+      const showForceReverify = Boolean(
+        snap &&
+          !snap.entry_gate?.signed &&
+          snap.lifecycle_status !== 'completed' &&
+          snap.lifecycle_status !== 'complete' &&
+          snap.lifecycle_status !== 'cancelled'
+      );
+      this.els.forceReverifyBtn.classList.toggle('hidden', !showForceReverify);
+      this.els.forceReverifyBtn.disabled = !showForceReverify || this.actionBusy || Boolean(snap?.halted);
+    }
+    this.els.haltResumeBtn.disabled = !snap || this.actionBusy;
+    if (this.els.changeCcdBtn) {
+      const now = new Date();
+      const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+        now.getDate()
+      ).padStart(2, '0')}`;
+      const ccdItem = (snap?.entry_gate?.items || []).find((i) => i.id === 'ccd_confirmed');
+      const canEditCcd = Boolean(
+        snap &&
+          snap.lifecycle_status !== 'completed' &&
+          snap.lifecycle_status !== 'complete' &&
+          snap.lifecycle_status !== 'cancelled' &&
+          (!snap.ccd || todayIso <= snap.ccd || snap.ccd_conflict || (ccdItem && !ccdItem.satisfied))
+      );
+      this.els.changeCcdBtn.classList.toggle('hidden', !canEditCcd);
+      this.els.changeCcdBtn.disabled = !canEditCcd || this.actionBusy;
+    }
+    if (snap?.halted) {
+      this.els.haltResumeBtn.className = 'btn btn-success';
+      this.els.haltResumeBtn.textContent = '▶ Resume';
+    } else {
+      this.els.haltResumeBtn.className = 'btn btn-danger';
+      this.els.haltResumeBtn.textContent = '⏸ Halt';
+    }
+  }
+
+  renderTopCards() {
+    const tc = this.snapshot?.top_cards;
+    if (!tc) {
+      this.els.topCardsStrip.innerHTML = '';
+      return;
+    }
+
+    const c1 = tc.orchestrator_pipeline || {};
+    const c2 = tc.mrwp || {};
+    const c3 = tc.auth_build_ecs || {};
+    const c4 = tc.auth_ui_testing || {};
+    const c5 = tc.sdk_versions || { items: [] };
+    const c6 = tc.play_rollout || { rings: [] };
+
+    const renderPrimaryLink = (primary, url) => {
+      const txt = escapeHtml(primary || '—');
+      if (url) {
+        return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${txt} ↗</a>`;
+      }
+      return txt;
+    };
+
+    const renderLaneChip = (lane) => {
+      if (!lane) return '';
+      const cls = `mini-chip ${chipToneClass(lane.tone)}`.trim();
+      const label = escapeHtml(lane.label || '');
+      if (lane.url) {
+        return `<a class="${cls}" href="${escapeHtml(lane.url)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      }
+      return `<span class="${cls}">${label}</span>`;
+    };
+
+    this.els.topCardsStrip.innerHTML = `
+      <!-- 1. Release Orchestrator -->
+      <div class="artifact-tile">
+        <div class="artifact-label">
+          <span>1. Release Orchestrator</span>
+          <span class="mini-chip ${chipToneClass(c1.chip?.tone)}">${escapeHtml(c1.chip?.text || 'Pending')}</span>
+        </div>
+        <div class="artifact-val">${renderPrimaryLink(c1.primary, c1.url)}</div>
+        <div class="artifact-sub">
+          <span>${escapeHtml(c1.sub || '')}</span>
+          ${c1.rc_iteration ? `<span class="mini-chip ver">RC${escapeHtml(String(c1.rc_iteration))}</span>` : ''}
+        </div>
+      </div>
+
+      <!-- 2. MRWP (Local & ECS) -->
+      <div class="artifact-tile">
+        <div class="artifact-label">
+          <span>2. MRWP (Local &amp; ECS)</span>
+          <span class="mini-chip ver">${escapeHtml(c2.chip?.text || 'v(N): TBD')}</span>
+        </div>
+        <div class="artifact-sub" style="margin-top:5px">
+          ${renderLaneChip(c2.ecs)}
+          ${renderLaneChip(c2.local)}
+        </div>
+      </div>
+
+      <!-- 3. Auth Build (ECS) -->
+      <div class="artifact-tile">
+        <div class="artifact-label">
+          <span>3. Auth Build (ECS)</span>
+          <span class="mini-chip ${chipToneClass(c3.chip?.tone)}">${escapeHtml(c3.chip?.text || 'Pending')}</span>
+        </div>
+        <div class="artifact-val">${renderPrimaryLink(c3.primary, c3.url)}</div>
+        <div class="artifact-sub"><span>${escapeHtml(c3.sub || '')}</span></div>
+      </div>
+
+      <!-- 4. Auth UI Testing -->
+      <div class="artifact-tile">
+        <div class="artifact-label">
+          <span>4. Auth UI Testing</span>
+          <span class="mini-chip ${chipToneClass(c4.chip?.tone)}">${escapeHtml(c4.chip?.text || 'Pending')}</span>
+        </div>
+        <div class="artifact-val">${renderPrimaryLink(c4.primary, c4.url)}</div>
+        <div class="artifact-sub"><span>${escapeHtml(c4.sub || '')}</span></div>
+      </div>
+
+      <!-- 5. SDK & App Versions -->
+      <div class="artifact-tile">
+        <div class="artifact-label"><span>5. SDK &amp; App Versions</span></div>
+        <div class="artifact-sub" style="margin-top:4px;gap:4px">
+          ${(c5.items || [])
+            .map((it) => `<span class="mini-chip ver">${escapeHtml(it.name)} ${escapeHtml(it.version || '—')}</span>`)
+            .join('')}
+        </div>
+      </div>
+
+      <!-- 6. Play Store Rollout -->
+      <div class="artifact-tile">
+        <div class="artifact-label">
+          <span>6. Play Store Rollout</span>
+          <span class="mini-chip ${chipToneClass(c6.chip?.tone)}">${escapeHtml(c6.chip?.text || 'Pre-Rollout')}</span>
+        </div>
+        <div class="ring-dots">
+          ${(c6.rings || [])
+            .map((r) => `<span class="ring-pill ${escapeHtml(r.state || 'pending')}">${escapeHtml(r.label)}</span>`)
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  /* ---------------- Left Board (Legend + Octagon Entry Gate + Phases P0–P7) ---------------- */
+
+  renderBoard() {
+    const snap = this.snapshot;
+    if (!snap) {
+      this.els.boardPane.innerHTML = '';
+      return;
+    }
+
+    const expanded = this._ensureExpandedSet(snap);
+    const gate = snap.entry_gate || { signed: false, active: true, items: [], summary: '' };
+    const gateOpen = expanded.has('readiness');
+    const gateWrapCls = gate.blocked ? 'gate-blocked' : gate.active ? 'gate-active' : '';
+    const gateSwatchColor = gate.blocked
+      ? 'var(--danger)'
+      : gate.active
+        ? 'var(--warning)'
+        : 'var(--success)';
+
+    const legendHtml = `
+      <div class="phase-legend">
+        <span class="legend-swatch"><span class="swatch-oct" style="background:${gateSwatchColor}"></span>Entry Gate (Octagon)</span>
+        <span class="legend-swatch"><span class="swatch-dot" style="background:var(--success)"></span>Completed</span>
+        <span class="legend-swatch"><span class="swatch-dot" style="background:var(--danger)"></span>Blocked</span>
+        <span class="legend-swatch"><span class="swatch-dot" style="background:var(--accent)"></span>Current</span>
+        <span class="legend-swatch"><span class="swatch-dot" style="background:var(--warning)"></span>Next</span>
+        <span class="legend-swatch"><span class="swatch-dot" style="background:#475569"></span>Upcoming</span>
+      </div>
+    `;
+
+    const octagonHtml = `
+      <div class="octagon-gate-wrap ${gateWrapCls}">
+        <div class="octagon-gate-inner">
+          <div class="phase-head" data-toggle-entry-gate="1" title="Click to expand/collapse all ${
+            (gate.items || []).length
+          } readiness checks">
+            <div class="phase-head-left">
+              <span class="octagon-badge">⬡</span>
+              <span>Entry Gate · Environment &amp; Access Readiness</span>
+            </div>
+            <div class="phase-head-right">
+              <span class="phase-state-pill ${
+                gate.blocked ? 'pill-next' : gate.active ? 'pill-next' : 'pill-completed'
+              }">${gate.signed ? 'Signed Off' : gate.blocked ? 'Attention' : 'Gate Active'}</span>
+              <span class="phase-count">${escapeHtml(gate.summary || `${gate.done || 0} / ${gate.total || 0}`)} ${
+                gateOpen ? '▾' : '▸'
+              }</span>
+            </div>
+          </div>
+          ${
+            gateOpen && (gate.items || []).length > 0
+              ? `<div class="step-list">
+                  ${(gate.items || [])
+                    .map((it) => {
+                      const key = `readiness.${it.id}`;
+                      const selected = this.selectedKey === key ? 'selected' : '';
+                      const sub = it.message || (it.verify === 'attest' ? 'Owner attestation required' : 'Automated environment check');
+                      return `
+                        <div class="step-row ${selected}" data-select-step="${escapeHtml(key)}">
+                          <div class="step-icon">${statusIconHtml(it.status)}</div>
+                          <div>
+                            <div class="step-title">${escapeHtml(it.name)}</div>
+                            <div class="step-sub">${escapeHtml(sub)}</div>
+                          </div>
+                          <div class="step-id-tag">${escapeHtml(it.id)}</div>
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+
+    const phasesHtml = (snap.phases || [])
+      .map((p) => {
+        const vMeta = phaseVisualPill(p.visual_state);
+        const isOpen = expanded.has(p.id);
+        const numDisplay = p.visual_state === 'completed' ? '✔' : `P${p.num}`;
+        const blockedCount = (p.steps || []).filter((s) => s.status === 'blocked').length;
+        const gateCount = (p.steps || []).filter((s) => s.status === 'gate').length;
+        const queuedCount = (p.steps || []).filter((s) => s.status === 'ready').length;
+        const extraCounts = [];
+        if (blockedCount > 0) extraCounts.push(`${blockedCount} blocked`);
+        if (queuedCount > 0) extraCounts.push(`${queuedCount} queued for drain`);
+        if (gateCount > 0) extraCounts.push(`${gateCount} awaiting action`);
+        const countSummary = [`${p.done} / ${p.total}`, ...extraCounts].join(' · ');
+
+        return `
+          <div class="phase-block ${vMeta.cls}">
+            <div class="phase-head" data-toggle-phase="${escapeHtml(p.id)}">
+              <div class="phase-head-left">
+                <span class="phase-num">${escapeHtml(numDisplay)}</span>
+                <span>P${escapeHtml(String(p.num))} · ${escapeHtml(p.name)}</span>
+              </div>
+              <div class="phase-head-right">
+                <span class="phase-state-pill ${vMeta.pillCls}">${escapeHtml(vMeta.text)}</span>
+                <span class="phase-count">${escapeHtml(countSummary)} ${isOpen ? '▾' : '▸'}</span>
+              </div>
+            </div>
+            ${
+              isOpen
+                ? `<div class="step-list">
+                    ${(p.steps || [])
+                      .map((st) => {
+                        const key = st.key || `${p.id}.${st.id}`;
+                        const selected = this.selectedKey === key ? 'selected' : '';
+                        const sub = this._stepBoardSubtitle(p, st);
+                        const typeShort = st.step_type_short || st.kind || '';
+                        return `
+                          <div class="step-row ${selected}" data-select-step="${escapeHtml(key)}">
+                            <div class="step-icon">${statusIconHtml(st.status)}</div>
+                            <div>
+                              <div class="step-title">${escapeHtml(st.name)}</div>
+                              <div class="step-sub">${escapeHtml(sub)}</div>
+                            </div>
+                            <div class="step-id-tag">
+                              ${typeShort ? `<span class="step-type-chip">${escapeHtml(typeShort)}</span>` : ''}
+                              <span>${escapeHtml(st.id)}</span>
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join('')}
+                  </div>`
+                : ''
+            }
+          </div>
+        `;
+      })
+      .join('');
+
+    this.els.boardPane.innerHTML = legendHtml + octagonHtml + phasesHtml;
+  }
+
+  renderDrainJournal() {
+    const pane = this.els.drainJournalPane;
+    if (!pane) return;
+    const snap = this.snapshot;
+    const j = snap?.drain_journal;
+    if (!snap || !j) {
+      pane.innerHTML = '';
+      return;
+    }
+
+    const profile = String(j.profile || snap.active_profile || 'test').toLowerCase();
+    const isTestProfile = profile === 'test';
+    const nextNotif = j.next_notification || {};
+    const owner = j.owner_cta || {};
+    const partner = j.partner_status || {};
+    const upcomingSteps = Array.isArray(j.upcoming_step_notifications) ? j.upcoming_step_notifications : [];
+    const completedSteps = Array.isArray(j.completed_steps) ? j.completed_steps : [];
+    const deliveries = Array.isArray(j.recent_deliveries) ? j.recent_deliveries : [];
+    const runs = Array.isArray(j.runs) ? j.runs : [];
+    const nextSlotLabel = this.scheduler?.nextSlot || formatNextTickShort(this.scheduler?.nextRunAt) || '';
+
+    const fmtTimestamp = (iso) => {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso).replace('T', ' ').slice(0, 19);
+      return d.toLocaleString([], { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    };
+
+    const fmtRecipients = (list) =>
+      Array.isArray(list) && list.length
+        ? list.map((addr) => `<code>${escapeHtml(addr)}</code>`).join(', ')
+        : '<span style="color:var(--text-muted)">Not configured</span>';
+
+    const ownerTone =
+      owner.status === 'active_hold' ? 'warn' : owner.status === 'paused' ? 'danger' : 'ok';
+    const ownerPillText =
+      owner.status === 'active_hold'
+        ? 'Active Hold — Will Notify Owner'
+        : owner.status === 'paused'
+          ? 'Paused'
+          : 'Standby (No Active Holds)';
+
+    const partnerTone =
+      partner.status === 'active'
+        ? 'active'
+        : partner.status === 'completed'
+          ? 'ok'
+          : partner.status === 'paused'
+            ? 'danger'
+            : '';
+    const partnerPillText =
+      partner.status === 'active'
+        ? 'Active (Phases 2–4 Heartbeat)'
+        : partner.status === 'completed'
+          ? 'Completed'
+          : partner.status === 'paused'
+            ? 'Paused'
+            : 'Upcoming (Starts at Phase 2)';
+
+    const upcomingRowsHtml = upcomingSteps.length
+      ? `<table class="journal-table">
+          <thead>
+            <tr>
+              <th>Step</th>
+              <th>Purpose / Audience</th>
+              <th>Channel</th>
+              <th>Actual Recipient(s)</th>
+              <th>When / Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${upcomingSteps
+              .map((s) => {
+                const redir = s.redirected
+                  ? `<div class="journal-sub">Prod target: ${escapeHtml((s.intended_to || []).join(', '))}</div>`
+                  : '';
+                const when = s.available_at
+                  ? `${escapeHtml(s.status)} · ${escapeHtml(s.available_at)}`
+                  : escapeHtml(s.status);
+                return `
+                  <tr>
+                    <td>
+                      <button type="button" class="journal-link-btn" data-jump-step="${escapeHtml(s.key)}">
+                        P${escapeHtml(String(s.phase_num))} · ${escapeHtml(s.name)}
+                      </button>
+                      <div class="journal-sub"><code>${escapeHtml(s.key)}</code>${s.requires_approval ? ' · approval required' : ''}</div>
+                    </td>
+                    <td>${escapeHtml(s.audience || '')}</td>
+                    <td><span class="mini-chip">${escapeHtml(s.channel || 'Email')}</span></td>
+                    <td>${fmtRecipients(s.actual_to)}${redir}</td>
+                    <td><span class="mini-chip">${when}</span></td>
+                  </tr>
+                `;
+              })
+              .join('')}
+          </tbody>
+        </table>`
+      : '<div class="toolbar-hint">All workflow notification steps have already been completed.</div>';
+
+    const completedStepsHtml = completedSteps.length
+      ? `<table class="journal-table">
+          <thead>
+            <tr>
+              <th>Completed At</th>
+              <th>Step</th>
+              <th>Type</th>
+              <th>By</th>
+              <th>Result / Note</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${completedSteps
+              .map(
+                (c) => `
+                  <tr>
+                    <td class="mono-cell">${escapeHtml(fmtTimestamp(c.completed_at))}</td>
+                    <td>
+                      <button type="button" class="journal-link-btn" data-jump-step="${escapeHtml(c.key)}">
+                        P${escapeHtml(String(c.phase_num))} · ${escapeHtml(c.name)}
+                      </button>
+                      <div class="journal-sub"><code>${escapeHtml(c.key)}</code></div>
+                    </td>
+                    <td><span class="mini-chip">${escapeHtml(c.step_type_short || 'Auto')}</span></td>
+                    <td><span class="mini-chip ok">${escapeHtml(c.by || c.status)}</span></td>
+                    <td>${escapeHtml(String(c.note || '').slice(0, 180) || '—')}</td>
+                  </tr>
+                `
+              )
+              .join('')}
+          </tbody>
+        </table>`
+      : '<div class="toolbar-hint">No workflow steps have completed yet.</div>';
+
+    const deliveriesHtml = deliveries.length
+      ? `<table class="journal-table">
+          <thead>
+            <tr>
+              <th>Sent At</th>
+              <th>Channel</th>
+              <th>Status</th>
+              <th>Notification / Subject</th>
+              <th>Recipient(s)</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${deliveries
+              .map(
+                (d) => `
+                  <tr>
+                    <td class="mono-cell">${escapeHtml(fmtTimestamp(d.at))}</td>
+                    <td><span class="mini-chip">${escapeHtml(d.channel || 'Email')}</span></td>
+                    <td><span class="mini-chip ${d.status === 'sent' ? 'ok' : ''}">${escapeHtml(d.status)}</span></td>
+                    <td>
+                      ${
+                        d.step_key
+                          ? `<button type="button" class="journal-link-btn" data-jump-step="${escapeHtml(d.step_key)}">${escapeHtml(
+                              d.subject || d.id
+                            )}</button>`
+                          : escapeHtml(d.subject || d.id)
+                      }
+                      ${d.note ? `<div class="journal-sub">${escapeHtml(d.note)}</div>` : ''}
+                    </td>
+                    <td>${fmtRecipients(d.to)}</td>
+                  </tr>
+                `
+              )
+              .join('')}
+          </tbody>
+        </table>`
+      : '<div class="toolbar-hint">No notifications have been sent for this release yet.</div>';
+
+    const runsHtml = runs.length
+      ? `<table class="journal-table">
+          <thead>
+            <tr>
+              <th>Date &amp; Time (Local)</th>
+              <th>2h Slot / Trigger</th>
+              <th>Result</th>
+              <th>Automated Steps Run</th>
+              <th>Email Sent / Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${runs
+              .map((r) => {
+                const stTone =
+                  r.status === 'advanced'
+                    ? 'ok'
+                    : r.status === 'interrupted' || r.status === 'error'
+                      ? 'danger'
+                      : r.waiting_blocked > 0
+                        ? 'warn'
+                        : '';
+                const dur = typeof r.duration_ms === 'number' ? ` · ${r.duration_ms}ms` : '';
+                const prog =
+                  r.entered_done != null && r.exited_done != null && r.phase_total != null
+                    ? `${r.entered_done}→${r.exited_done}/${r.phase_total}`
+                    : '—';
+                const slotTime = r.expected_slot ? String(r.expected_slot).slice(11, 16) : '';
+                const execChips = r.executed_steps?.length
+                  ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">${r.executed_steps
+                      .map((st) => `<span class="mini-chip ok">✔ ${escapeHtml(st)}</span>`)
+                      .join('')}</div>`
+                  : '<div class="journal-sub">No new automated steps needed</div>';
+                const emailParts = [];
+                if (r.notification?.sent) {
+                  emailParts.push(
+                    `<div><span class="mini-chip ok">Owner Email Sent</span> ${escapeHtml(
+                      r.notification.subject || r.notification.reason
+                    )}</div>`
+                  );
+                } else if (r.notification?.due) {
+                  emailParts.push(
+                    `<div><span class="mini-chip warn">Owner Email Due</span> ${escapeHtml(
+                      r.notification.reason
+                    )}</div>`
+                  );
+                }
+                if (r.partner_status?.sent) {
+                  emailParts.push(
+                    `<div><span class="mini-chip ok">Partner Email Sent</span> ${escapeHtml(
+                      r.partner_status.subject || r.partner_status.reason
+                    )}</div>`
+                  );
+                }
+                const emailCell = emailParts.length
+                  ? emailParts.join('')
+                  : `<span class="mini-chip">${escapeHtml(r.notification?.reason || 'no_email_needed')}</span>`;
+                return `
+                  <tr>
+                    <td class="mono-cell">
+                      ${escapeHtml(fmtTimestamp(r.started_at))}
+                      <div class="journal-sub">${escapeHtml(dur.replace(/^ · /, ''))}</div>
+                    </td>
+                    <td>
+                      <span class="mini-chip ${r.trigger === 'scheduled' ? 'active' : ''}">${escapeHtml(
+                        r.trigger === 'scheduled' && slotTime ? `2h Auto (${slotTime})` : r.trigger
+                      )}</span>
+                    </td>
+                    <td><span class="mini-chip ${stTone}">${escapeHtml(r.status || 'unknown')}</span></td>
+                    <td>
+                      <strong>${escapeHtml(r.phase_name || '—')}</strong> (${escapeHtml(prog)})
+                      ${execChips}
+                    </td>
+                    <td>${emailCell}</td>
+                  </tr>
+                `;
+              })
+              .join('')}
+          </tbody>
+        </table>`
+      : '<div class="toolbar-hint">No 2-hour Auto-Drain runs recorded yet in <code>drain-runs.jsonl</code>. Click <strong>▶ Drain Ready Steps</strong> to run one now.</div>';
+
+    const slots = Array.isArray(this.scheduler?.slots) && this.scheduler.slots.length
+      ? this.scheduler.slots
+      : ['07:00', '09:00', '11:00', '13:00', '15:00', '17:00', '19:00'];
+    const lastSlotTime = this.scheduler?.lastSlotKey ? String(this.scheduler.lastSlotKey).split('@')[1] : '';
+    const slotPillsHtml = slots
+      .map((sl) => {
+        const isNext = sl === nextSlotLabel;
+        const isLast = sl === lastSlotTime;
+        const cls = isNext ? 'active' : isLast ? 'ok' : '';
+        const tag = isNext ? ' · Next' : isLast ? ' · Last' : '';
+        return `<span class="mini-chip ${cls}">${escapeHtml(sl)}${tag}</span>`;
+      })
+      .join(' ');
+
+    pane.innerHTML = `
+      <div class="journal-header-banner">
+        <div>
+          <strong>2-Hour Auto-Drain Schedule:</strong>
+          <span class="badge ${this.scheduler?.enabled ? 'ready' : 'sched'}" style="margin-left:6px">
+            ${this.scheduler?.enabled ? '⏱ Active' : '⏸ Paused'} (${escapeHtml(this.scheduler?.window || '07:00-19:00/2h')})
+          </span>
+          <span class="badge ${isTestProfile ? 'test' : 'prod'}" style="margin-left:6px">
+            ${isTestProfile ? '🧪 TEST Profile (Redirected to Owner)' : '🚀 PROD Profile'}
+          </span>
+        </div>
+        <div class="toolbar-hint">
+          Last 2h run: <code>${escapeHtml(fmtTimestamp(this.scheduler?.lastRunAt))}</code>
+          ${nextSlotLabel ? ` · Next 2h run: <code>${escapeHtml(nextSlotLabel)}</code>` : ''}
+        </div>
+        <div style="width:100%;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <span style="font-size:11px;color:var(--text-muted)">Today's slots:</span>
+          ${slotPillsHtml}
+        </div>
+      </div>
+
+      <div class="card transition-card tone-sched">
+        <div class="card-title" style="color:var(--accent)">
+          <span>📨 Next Notification to Be Sent</span>
+          <span class="mini-chip active">${escapeHtml(nextNotif.channel || '—')}</span>
+        </div>
+        <div class="kv-grid">
+          <div class="kv-key">What</div>
+          <div class="kv-val"><strong>${escapeHtml(nextNotif.title || '—')}</strong></div>
+          <div class="kv-key">Where (Actual To)</div>
+          <div class="kv-val">${fmtRecipients(nextNotif.actual_to)}${
+            nextNotif.redirected && nextNotif.intended_to?.length
+              ? ` <span class="mini-chip">Prod: ${escapeHtml(nextNotif.intended_to.join(', '))}</span>`
+              : ''
+          }</div>
+          <div class="kv-key">Next Expected Time</div>
+          <div class="kv-val"><strong>${escapeHtml(
+            nextNotif.next_at && /^\d{4}-\d{2}-\d{2}T/.test(nextNotif.next_at)
+              ? fmtTimestamp(nextNotif.next_at)
+              : nextNotif.next_at || (nextSlotLabel ? `Next 2h Auto-Drain (${nextSlotLabel})` : 'On next drain')
+          )}</strong></div>
+          <div class="kv-key">Trigger / Reason</div>
+          <div class="kv-val">${escapeHtml(nextNotif.when || '—')}</div>
+        </div>
+      </div>
+
+      <div class="journal-forecast-grid">
+        <div class="card">
+          <div class="card-title">
+            <span>🔔 Release Owner Alert Email (CTA)</span>
+            <span class="mini-chip ${ownerTone}">${escapeHtml(ownerPillText)}</span>
+          </div>
+          <div class="kv-grid">
+            <div class="kv-key">Recipient (To)</div>
+            <div class="kv-val">${fmtRecipients(owner.to)}</div>
+            <div class="kv-key">Last Sent</div>
+            <div class="kv-val">${owner.last_sent_at ? escapeHtml(fmtTimestamp(owner.last_sent_at)) : '<span style="color:var(--text-muted)">Not yet sent</span>'}</div>
+            <div class="kv-key">Next Expected</div>
+            <div class="kv-val">${escapeHtml(
+              owner.next_at && /^\d{4}-\d{2}-\d{2}T/.test(owner.next_at)
+                ? fmtTimestamp(owner.next_at)
+                : owner.next_at || 'Only if a hold occurs'
+            )}</div>
+            <div class="kv-key">Why / Cadence</div>
+            <div class="kv-val">${escapeHtml(owner.when || '—')}</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>📣 Partner Progress Email (24h Heartbeat)</span>
+            <span class="mini-chip ${partnerTone}">${escapeHtml(partnerPillText)}</span>
+          </div>
+          <div class="kv-grid">
+            <div class="kv-key">Actual To (${escapeHtml(profile.toUpperCase())})</div>
+            <div class="kv-val">${fmtRecipients(partner.actual_to)}</div>
+            ${
+              partner.redirected
+                ? `<div class="kv-key">Prod Target DL</div><div class="kv-val">${fmtRecipients(partner.intended_to)} <span class="mini-chip">redirected in test</span></div>`
+                : ''
+            }
+            <div class="kv-key">Last Sent</div>
+            <div class="kv-val">${partner.last_sent_at ? escapeHtml(fmtTimestamp(partner.last_sent_at)) : '<span style="color:var(--text-muted)">Not yet sent</span>'}</div>
+            <div class="kv-key">Next Expected</div>
+            <div class="kv-val">${escapeHtml(partner.next_at || '—')}</div>
+            <div class="kv-key">Why / Cadence</div>
+            <div class="kv-val">${escapeHtml(partner.when || '—')}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>📜 2-Hour Auto-Drain Run Log (<code>drain-runs.jsonl</code>)</span>
+          <span>Last ${runs.length} run(s)</span>
+        </div>
+        ${runsHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>✅ Emails &amp; Teams Messages Already Sent</span>
+          <span>${deliveries.length} sent</span>
+        </div>
+        ${deliveriesHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>✔ Automated &amp; Completed Steps Ledger</span>
+          <span>${completedSteps.length} completed</span>
+        </div>
+        ${completedStepsHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>📬 Upcoming Workflow Notification Steps</span>
+          <span>${upcomingSteps.length} remaining</span>
+        </div>
+        ${upcomingRowsHtml}
+      </div>
+    `;
+  }
+
+  /* ---------------- Right Contextual Inspector ---------------- */
+
+  _findSelection() {
+    const snap = this.snapshot;
+    if (!snap) return null;
+
+    if (!this.selectedKey || this.selectedKey === 'readiness') {
+      const firstUnsat = (snap.entry_gate?.items || []).find((it) => !it.satisfied) || snap.entry_gate?.items?.[0] || null;
+      return { kind: 'readiness', gate: snap.entry_gate, item: firstUnsat };
+    }
+
+    if (this.selectedKey.startsWith('readiness.')) {
+      const id = this.selectedKey.slice('readiness.'.length);
+      const item = (snap.entry_gate?.items || []).find((it) => it.id === id) || null;
+      return { kind: 'readiness', gate: snap.entry_gate, item };
+    }
+
+    for (const phase of snap.phases || []) {
+      for (const step of phase.steps || []) {
+        const key = step.key || `${phase.id}.${step.id}`;
+        if (key === this.selectedKey) {
+          return { kind: 'step', phase, step };
+        }
+      }
+    }
+
+    return { kind: 'readiness', gate: snap.entry_gate, item: snap.entry_gate?.items?.[0] || null };
+  }
+
+  renderInspector() {
+    const sel = this._findSelection();
+    if (!sel) {
+      this.els.inspectorContent.innerHTML = '';
+      this._updateCopilotContextBadge(null);
+      return;
+    }
+
+    if (sel.kind === 'readiness') {
+      this._renderReadinessInspector(sel.gate, sel.item);
+    } else {
+      this._renderStepInspector(sel.phase, sel.step);
+    }
+    this._updateCopilotContextBadge(sel);
+    if (this._renderedCopilotReleaseId !== this.activeReleaseId) {
+      this._renderedCopilotReleaseId = this.activeReleaseId;
+      this._renderCopilotThread();
+    }
+  }
+
+  _getCopilotThread(releaseId = this.activeReleaseId) {
+    const key = releaseId || '__default__';
+    if (!this.copilotByRelease.has(key)) {
+      this.copilotByRelease.set(key, {
+        sessionId: null,
+        lastContextKey: null,
+        messages: [],
+      });
+    }
+    return this.copilotByRelease.get(key);
+  }
+
+  _buildCopilotContext(sel = this._findSelection()) {
+    const snap = this.activeSnapshot;
+    const lines = [];
+    if (snap) {
+      const schedSlot = this.scheduler?.enabled ? this.scheduler.nextSlot || '' : 'disabled';
+      lines.push(
+        `Release: ${snap.release_id} | CCD: ${snap.ccd || 'unset'} | Profile: ${snap.active_profile || 'test'} | Progress: ${snap.done}/${snap.total} (${snap.percent}%) | Auto-Drain next slot: ${schedSlot}`
+      );
+      const versions = snap.top_cards?.versions || snap.versions;
+      if (versions && typeof versions === 'object') {
+        const verParts = Object.entries(versions)
+          .filter(([, v]) => v && typeof v === 'string')
+          .map(([k, v]) => `${k}=${v}`);
+        if (verParts.length) lines.push(`Versions: ${verParts.join(', ')}`);
+      }
+    }
+
+    let badgeText = snap ? `Release ${snap.release_id}` : 'No step selected';
+    let contextKey = `${snap?.release_id || ''}`;
+
+    if (sel?.kind === 'readiness' && sel.item) {
+      const it = sel.item;
+      badgeText = `Entry Gate · ${it.id} (${it.status})`;
+      contextKey += `|readiness.${it.id}|${it.status}|${it.message || ''}`;
+      lines.push(`Selected Entry Gate check: readiness.${it.id} — ${it.name}`);
+      lines.push(`Status: ${it.status}${it.message ? ` | Detail: ${it.message}` : ''}`);
+    } else if (sel?.kind === 'step' && sel.step) {
+      const st = sel.step;
+      const stepKey = st.key || `${sel.phase.id}.${st.id}`;
+      badgeText = `${stepKey} · ${st.status}`;
+      contextKey += `|${stepKey}|${st.status}|${st.note || ''}|${st.diagnosis?.headline || ''}`;
+      lines.push(`Selected Step: ${stepKey} — ${st.name}`);
+      lines.push(`Status: ${st.status} (${st.step_type_label || st.kind || 'step'})`);
+      if (st.note) lines.push(`Note: ${st.note}`);
+      if (st.diagnosis?.headline) {
+        lines.push(`Diagnosis: ${st.diagnosis.headline}${st.diagnosis.root_cause ? ` — ${st.diagnosis.root_cause}` : ''}`);
+      }
+      if (Array.isArray(st.links) && st.links.length) {
+        const linkSummary = st.links
+          .slice(0, 4)
+          .map((l) => `${l.name || l.label || 'link'}: ${l.url}`)
+          .join(' ; ');
+        lines.push(`Links: ${linkSummary}`);
+      }
+    }
+
+    return {
+      badgeText,
+      contextKey,
+      summary: lines.join('\n'),
+    };
+  }
+
+  _updateCopilotContextBadge(sel) {
+    if (!this.els.acpContextBadge) return;
+    const ctx = this._buildCopilotContext(sel);
+    this.els.acpContextBadge.textContent = ctx.badgeText;
+    this.els.acpContextBadge.title = ctx.summary || 'Live release & step context';
+  }
+
+  _renderCopilotThread() {
+    if (!this.els.acpLog) return;
+    const thread = this._getCopilotThread();
+    if (!thread.messages.length) {
+      this.els.acpLog.innerHTML =
+        '<div class="toolbar-hint">Ask anything about this release or the selected step. Live context is attached automatically, and Copilot selects the right skill on its own (read-only by default).</div>';
+      return;
+    }
+    this.els.acpLog.innerHTML = thread.messages
+      .map((msg) => {
+        if (msg.role === 'user') {
+          return `
+            <div class="acp-turn acp-turn-user">
+              <div class="acp-turn-meta">
+                <span>You</span>
+                ${msg.contextLabel ? `<span>${escapeHtml(msg.contextLabel)}</span>` : ''}
+              </div>
+              <div>${escapeHtml(msg.text)}</div>
+            </div>
+          `;
+        }
+        const toolsHtml =
+          Array.isArray(msg.tools) && msg.tools.length
+            ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px">${msg.tools
+                .slice(-6)
+                .map((t) => {
+                  const cls = t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'danger' : 'active';
+                  return `<span class="mini-chip ${cls}">${escapeHtml(t.title)}</span>`;
+                })
+                .join('')}</div>`
+            : '';
+        const bodyHtml = msg.text
+          ? renderMarkdown(msg.text)
+          : msg.streaming
+            ? '<span class="toolbar-hint">Thinking…</span>'
+            : '';
+        return `
+          <div class="acp-turn acp-turn-assistant">
+            <div class="acp-turn-meta">
+              <span>Copilot${msg.modelId ? ` · ${escapeHtml(msg.modelId)}` : ''}</span>
+              <span>${msg.streaming ? 'Running…' : 'Done'}</span>
+            </div>
+            ${toolsHtml}
+            <div>${bodyHtml}</div>
+          </div>
+        `;
+      })
+      .join('');
+    this.els.acpLog.scrollTop = this.els.acpLog.scrollHeight;
+  }
+
+  _renderTaskGuideCard(know, { keyLabel = '', fallbackWhat = '', fallbackHow = '' } = {}) {
+    const summary = know?.summary || '';
+    const what = know?.what || fallbackWhat || '';
+    const how = know?.how || fallbackHow || '';
+    const who = know?.who || '';
+    const where = Array.isArray(know?.where) ? know.where.filter(Boolean) : [];
+    const links = Array.isArray(know?.links) ? know.links.filter((l) => l?.url) : [];
+    const faqs = Array.isArray(know?.faqs) ? know.faqs.filter((f) => f?.q || f?.a) : [];
+
+    if (!summary && !what && !how && !where.length && !links.length && !faqs.length) {
+      return '';
+    }
+
+    const linksHtml = links.length
+      ? `<div class="guide-links">
+          ${links
+            .map(
+              (l) =>
+                `<a class="mini-chip" href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+                  l.name || l.label || l.url
+                )} ↗</a>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+    const faqsHtml = faqs.length
+      ? `<details class="guide-faq">
+          <summary>Frequently Asked Questions (${faqs.length})</summary>
+          <ul class="guide-list">
+            ${faqs
+              .map(
+                (f) =>
+                  `<li><strong>${escapeHtml(f.q || '')}</strong><div class="md-body">${renderMarkdown(
+                    String(f.a || '')
+                  )}</div></li>`
+              )
+              .join('')}
+          </ul>
+        </details>`
+      : '';
+
+    return `
+      <div class="card guide-card">
+        <div class="card-title">
+          <span>📖 Task Guide &amp; Instructions</span>
+          ${keyLabel ? `<span style="font-family:var(--font-mono);font-size:10.5px">${escapeHtml(keyLabel)}</span>` : ''}
+        </div>
+        ${summary ? `<div class="guide-summary">${escapeHtml(summary)}</div>` : ''}
+        ${
+          how
+            ? `<div class="guide-how">
+                <div class="guide-label">How to carry this out</div>
+                <div class="md-body">${renderMarkdown(String(how))}</div>
+              </div>`
+            : ''
+        }
+        ${
+          what && what.trim() !== summary.trim()
+            ? `<div class="guide-section">
+                <div class="guide-label">What &amp; Why</div>
+                <div class="md-body">${renderMarkdown(String(what))}</div>
+              </div>`
+            : ''
+        }
+        ${
+          where.length
+            ? `<div class="guide-section">
+                <div class="guide-label">Where to check</div>
+                <ul class="guide-list">${where
+                  .map((w) => `<li class="md-body">${renderMarkdown(String(w))}</li>`)
+                  .join('')}</ul>
+              </div>`
+            : ''
+        }
+        ${who ? `<div class="guide-meta"><strong>Owner / Responsibility:</strong> ${escapeHtml(who)}</div>` : ''}
+        ${linksHtml}
+        ${faqsHtml}
+        <div class="guide-footer">Stuck or seeing an unexpected result? Use <strong>AI Assistance</strong> or <strong>Contextual Copilot</strong> below.</div>
+      </div>
+    `;
+  }
+
+  _readinessStatusPill(item) {
+    if (!item) return '<span class="mini-chip">—</span>';
+    const raw = String(item.raw_status || 'pending').toLowerCase();
+    if (raw === 'pass') return '<span class="mini-chip ok">✔ Passed</span>';
+    if (raw === 'attested') return '<span class="mini-chip ok">✔ Attested</span>';
+    if (raw === 'degraded' || raw === 'skipped') return '<span class="mini-chip warn">⚠ Waived / Degraded</span>';
+    if (raw === 'fail' || raw === 'blocked' || raw === 'declined' || raw === 'unable') {
+      return `<span class="mini-chip danger">✖ ${escapeHtml(raw.charAt(0).toUpperCase() + raw.slice(1))}</span>`;
+    }
+    if (raw === 'needs_input') return '<span class="mini-chip warn">? Needs Input</span>';
+    if (item.verify === 'attest') return '<span class="mini-chip active">⬡ Awaiting Attestation</span>';
+    return '<span class="mini-chip">◷ Pending Verification</span>';
+  }
+
+  _renderReadinessInspector(gate, item) {
+    const badgeCls = gate?.signed ? 'ready' : gate?.blocked ? 'blocked' : 'gate';
+    const badgeTxt = gate?.signed
+      ? 'OCTAGON ENTRY GATE — SIGNED OFF'
+      : `OCTAGON ENTRY GATE — ${gate?.summary || 'ACTIVE'}`;
+
+    const autoSummary =
+      typeof gate?.auto_total === 'number'
+        ? `<span class="mini-chip ${gate.auto_done === gate.auto_total ? 'ok' : ''}">Auto ${gate.auto_done}/${gate.auto_total}</span>`
+        : '';
+    const attestSummary =
+      typeof gate?.attest_total === 'number'
+        ? `<span class="mini-chip ${gate.attest_done === gate.attest_total ? 'ok' : 'active'}">Attest ${gate.attest_done}/${gate.attest_total}</span>`
+        : '';
+
+    const itemLinksHtml = (item?.links || [])
+      .filter((l) => l?.url)
+      .map(
+        (l) =>
+          `<a class="mini-chip" href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+            l.name || l.label || l.url
+          )} ↗</a>`
+      )
+      .join(' ');
+
+    const toolsHtml = (item?.required_tools || []).length
+      ? item.required_tools.map((t) => `<span class="mini-chip">${escapeHtml(t)}</span>`).join(' ')
+      : '<span style="color:var(--text-muted)">None (human check)</span>';
+
+    const checksHtml = (item?.checks || []).length
+      ? `<div class="evidence-checks">
+          ${item.checks
+            .map((ch) => {
+              const ok = ch.ok || ch.status === 'pass' || ch.satisfied;
+              const failed = ch.ok === false || ch.status === 'fail';
+              const tone = ok ? 'ok' : failed ? 'danger' : '';
+              const sym = ok ? '✔' : failed ? '✖' : '•';
+              const label = ch.url
+                ? `<a href="${escapeHtml(ch.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+                    ch.name || ch.id || 'check'
+                  )} ↗</a>`
+                : escapeHtml(ch.name || ch.id || 'check');
+              return `<div class="evidence-check-row ${tone}">
+                <span class="evidence-check-sym">${sym}</span>
+                <div class="evidence-check-body">
+                  <strong>${label}</strong>
+                  ${ch.message || ch.detail ? `<span class="evidence-check-detail">${escapeHtml(ch.message || ch.detail)}</span>` : ''}
+                </div>
+              </div>`;
+            })
+            .join('')}
+        </div>`
+      : '';
+
+    const emptyResultMsg =
+      item?.verify === 'attest'
+        ? 'Awaiting your manual confirmation after reviewing the instructions below.'
+        : 'Not yet verified — run an automated check below to capture live evidence.';
+
+    const verifiedAtText = item?.verified_at
+      ? `${escapeHtml(item.verified_at)}${item.source ? ` · via ${escapeHtml(item.source)}` : ''}`
+      : '<span style="color:var(--text-muted)">Not yet recorded</span>';
+
+    const windowText =
+      item?.window?.start && item?.window?.end
+        ? `${escapeHtml(item.window.start)} → ${escapeHtml(item.window.end)}`
+        : '';
+
+    const guideHtml = item
+      ? this._renderTaskGuideCard(item.knowledge, {
+          keyLabel: `readiness.${item.id}`,
+          fallbackWhat: item.text || '',
+          fallbackHow: item.detail || '',
+        })
+      : '';
+
+    const autoTotal = typeof gate?.auto_total === 'number' ? gate.auto_total : 8;
+
+    this.els.inspectorContent.innerHTML = `
+      <div class="inspector-header">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted)">
+            ⬡ Pre-Release Entry Gate · ${escapeHtml(item ? `readiness.${item.id}` : 'readiness')}
+          </span>
+          <span class="badge ${badgeCls}">${escapeHtml(badgeTxt)}</span>
+        </div>
+        <h3>${escapeHtml(item ? item.name : 'Environment, Permissions & Signer Readiness Gate')}</h3>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Readiness Gate Evidence</span>
+          <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${autoSummary}${attestSummary}</span>
+        </div>
+        <div class="kv-grid">
+          <div class="kv-key">Gate Progress</div>
+          <div class="kv-val">${
+            gate?.signed
+              ? `<span class="mini-chip ok">Signed Off</span> ${escapeHtml(gate.signed_at || '')}`
+              : `Open (${escapeHtml(gate?.summary || '')}) — unlocks Phase 0 once all checks are satisfied`
+          }</div>
+          ${
+            item
+              ? `
+                <div class="kv-key">Check Status</div>
+                <div class="kv-val">${this._readinessStatusPill(item)}</div>
+                <div class="kv-key">Check Type</div>
+                <div class="kv-val">${
+                  item.verify === 'attest'
+                    ? 'Manual Owner Attestation'
+                    : 'Automated Pre-Flight Check'
+                }${item.opt_out ? ' <span class="mini-chip">Opt-out / waiver allowed</span>' : ''}</div>
+                <div class="kv-key">Latest Result</div>
+                <div class="kv-val">${
+                  item.message
+                    ? escapeHtml(item.message)
+                    : `<span style="color:var(--text-muted)">${escapeHtml(emptyResultMsg)}</span>`
+                }</div>
+                <div class="kv-key">Last Checked</div>
+                <div class="kv-val">${verifiedAtText}</div>
+                ${
+                  windowText
+                    ? `<div class="kv-key">Release Window</div><div class="kv-val">${windowText}</div>`
+                    : ''
+                }
+                <div class="kv-key">Required Tools</div>
+                <div class="kv-val" style="display:flex;gap:5px;flex-wrap:wrap">${toolsHtml}</div>
+                ${
+                  item.depends_on?.length
+                    ? `<div class="kv-key">Depends On</div><div class="kv-val">${escapeHtml(
+                        item.depends_on.join(', ')
+                      )}</div>`
+                    : ''
+                }
+                ${
+                  item.override?.reason
+                    ? `<div class="kv-key">Override Note</div><div class="kv-val">${escapeHtml(
+                        item.override.reason
+                      )}</div>`
+                    : ''
+                }
+                ${
+                  itemLinksHtml
+                    ? `<div class="kv-key">Quick Links</div><div class="kv-val" style="display:flex;gap:6px;flex-wrap:wrap">${itemLinksHtml}</div>`
+                    : ''
+                }
+              `
+              : ''
+          }
+        </div>
+        ${checksHtml ? `<div style="margin-top:10px">${checksHtml}</div>` : ''}
+      </div>
+
+      ${guideHtml}
+
+      <div class="card">
+        <div class="card-title"><span>Readiness Actions</span></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${
+            item && item.verify === 'auto'
+              ? `<button type="button" class="btn btn-primary" data-gate-rerun="${escapeHtml(item.id)}">
+                  ↻ Re-run "${escapeHtml(item.name)}"
+                </button>`
+              : ''
+          }
+          ${
+            item && item.id === 'ccd_confirmed'
+              ? `<button type="button" class="btn btn-success" data-open-set-ccd="1">
+                  📅 Reconcile / Set CCD (Pipeline 3155)
+                </button>`
+              : ''
+          }
+          ${
+            item && item.verify === 'attest'
+              ? `<button type="button" class="btn btn-success" data-gate-attest="${escapeHtml(item.id)}">
+                  ${item.satisfied ? '↻ Re-attest' : '⬡ Attest'} "${escapeHtml(item.name)}"
+                </button>`
+              : ''
+          }
+        </div>
+
+        <ul class="action-help-list">
+          ${
+            item && item.verify === 'attest'
+              ? `<li><strong>${item.satisfied ? 'Re-attest' : 'Attest'} "${escapeHtml(item.name)}":</strong> Confirms this individual check after you have personally verified the steps in the Task Guide above.</li>`
+              : item && item.verify === 'auto'
+                ? `<li><strong>Re-run "${escapeHtml(item.name)}":</strong> Re-verifies only this check right now without re-running the other ${autoTotal - 1} automated checks.</li>`
+                : `<li>Select a readiness check on the left to inspect or re-run it.</li>`
+          }
+        </ul>
+
+        ${
+          item && !item.satisfied
+            ? `
+              <div style="margin-top:12px">
+                <label class="field-label" for="readinessNoteInput">Attestation / Waiver / Manual Verification Note:</label>
+                <div class="form-row" style="margin-top:4px">
+                  <input
+                    id="readinessNoteInput"
+                    class="input"
+                    placeholder="Reason or verification note for ${escapeHtml(item.id)}..."
+                  />
+                  ${
+                    item.opt_out || item.status === 'blocked'
+                      ? `<button type="button" class="btn" data-gate-resolve="${escapeHtml(
+                          item.id
+                        )}" data-resolve-mode="waived">Waive Item</button>`
+                      : ''
+                  }
+                  <button type="button" class="btn" data-gate-resolve="${escapeHtml(
+                    item.id
+                  )}" data-resolve-mode="manual">✓ Complete Manually</button>
+                </div>
+              </div>
+            `
+            : ''
+        }
+      </div>
+
+      <div class="ai-card">
+        <div class="card-title" style="color:#c7d2fe">
+          <span>✨ AI Assistance</span>
+        </div>
+        <div class="skill-chips">
+          <button
+            type="button"
+            class="btn btn-ai"
+            data-run-skill="release-orchestrator"
+            data-skill-phase="readiness"
+            data-skill-step="${escapeHtml(item?.id || 'gate')}"
+            data-skill-prompt="${escapeHtml(
+              `Inspect and troubleshoot pre-release readiness check ${item?.id || ''} (${item?.message || 'Entry Gate'}) — read-only, do not execute or mutate state.`
+            )}"
+          >
+            🧭 Troubleshoot Readiness Check (/release-orchestrator)
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  _stepBoardSubtitle(phase, step) {
+    if (step.diagnosis?.headline) return step.diagnosis.headline;
+    if (step.note) return step.note;
+    const sched = this.scheduler;
+    const nextTick = formatNextTickShort(sched?.nextRunAt);
+    if (step.status === 'ready') {
+      if (sched?.enabled) {
+        return nextTick
+          ? `Scheduled for Auto-Drain (next ${nextTick}) · or run now`
+          : `Scheduled for Auto-Drain (${sched.window || '07:00-19:00/2h'}) · or run now`;
+      }
+      return 'Ready — click ▶ Drain Ready Steps to run (Auto-Drain is off)';
+    }
+    if (step.status === 'scheduled') {
+      const opens = step.available_at || phase?.opens;
+      const behavior = step.auto_drainable ? 'auto-drains when open' : 'owner action when open';
+      return opens ? `Scheduled · opens ${opens} (${behavior})` : step.unavailable_reason || 'Scheduled for later window';
+    }
+    if (step.status === 'gate') {
+      if (step.step_type === 'approval_gate') return 'Awaiting your approve / deny decision';
+      if (step.step_type === 'checked_write') return 'Awaiting preview & confirmation to execute';
+      return 'Awaiting your manual completion / attestation';
+    }
+    if (step.status === 'in_flight') {
+      return 'In progress — monitored automatically by Auto-Drain';
+    }
+    if (!this.snapshot?.entry_gate?.signed) {
+      return 'Waiting for Entry Gate sign-off';
+    }
+    if (step.depends_on?.length) {
+      return `Waiting on ${step.depends_on.join(', ')}`;
+    }
+    return step.step_type_label || step.kind || '';
+  }
+
+  _renderStepTransitionCard(phase, step) {
+    if (step.status === 'done' || step.status === 'skipped' || step.status === 'blocked') {
+      return '';
+    }
+    const sched = this.scheduler;
+    const nextTick = formatNextTickShort(sched?.nextRunAt);
+    const typeLabel = step.step_type_label || step.kind || 'Step';
+
+    if (step.status === 'ready') {
+      const schedCopy = sched?.enabled
+        ? `Queued for <strong>Auto-Drain</strong> (${escapeHtml(sched.window || '07:00-19:00/2h')}${
+            nextTick ? `, next tick around <code>${escapeHtml(nextTick)}</code>` : ''
+          }). You don't need to wait — click below to run ready automated steps right now.`
+        : `This <strong>${escapeHtml(typeLabel)}</strong> is ready to execute now. Auto-Drain is currently off; click below to run ready steps immediately.`;
+      return `
+        <div class="card transition-card tone-sched">
+          <div class="card-title" style="color:var(--accent)">
+            <span>⏱ ${sched?.enabled ? 'Scheduled for Auto-Drain' : 'Ready to Drain'}</span>
+            <span class="mini-chip active">${escapeHtml(typeLabel)}</span>
+          </div>
+          <div style="font-size:12.5px;color:#e2e8f0;line-height:1.45">${schedCopy}</div>
+          <div style="margin-top:8px">
+            <button type="button" class="btn btn-primary" data-step-drain-now="1">▶ Run Now (Drain Ready Steps)</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (step.status === 'scheduled') {
+      const opens = step.available_at || phase?.opens || 'its scheduled date';
+      const afterOpen = step.auto_drainable
+        ? 'Once the window opens, Auto-Drain will run it automatically (or you can trigger it with Drain Ready Steps).'
+        : 'Once the window opens, it will wait for your explicit owner action or approval.';
+      return `
+        <div class="card transition-card tone-muted">
+          <div class="card-title">
+            <span>🕒 Scheduled Window · Opens ${escapeHtml(opens)}</span>
+            <span class="mini-chip">${escapeHtml(typeLabel)}</span>
+          </div>
+          <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45">
+            ${escapeHtml(step.unavailable_reason || `Not available before ${opens}.`)} ${escapeHtml(afterOpen)}
+          </div>
+        </div>
+      `;
+    }
+
+    if (step.status === 'gate') {
+      return `
+        <div class="card transition-card tone-gate">
+          <div class="card-title" style="color:var(--warning)">
+            <span>◉ Waiting on Owner Action</span>
+            <span class="mini-chip warn">${escapeHtml(typeLabel)}</span>
+          </div>
+          <div style="font-size:12.5px;color:#fef3c7;line-height:1.45">
+            This step will <strong>not</strong> execute automatically. Review the Task Guide below and complete it via <strong>Step Actions</strong>.
+          </div>
+        </div>
+      `;
+    }
+
+    if (step.status === 'in_flight') {
+      return `
+        <div class="card transition-card tone-sched">
+          <div class="card-title" style="color:var(--accent)">
+            <span>⟳ In Progress (Monitored Automatically)</span>
+            <span class="mini-chip active">${escapeHtml(typeLabel)}</span>
+          </div>
+          <div style="font-size:12.5px;color:#e2e8f0;line-height:1.45">
+            Auto-Drain reconciles this in-flight step automatically on each pass. Click <strong>▶ Drain Ready Steps</strong> to check status immediately.
+          </div>
+        </div>
+      `;
+    }
+
+    // pending (waiting on Entry Gate or upstream dependencies)
+    const waitReason = !this.snapshot?.entry_gate?.signed
+      ? 'Sign off all 12 Pre-Release Entry Gate checks to unlock Phase 0.'
+      : step.depends_on?.length
+        ? `Waiting on upstream prerequisite(s): ${step.depends_on.join(', ')}.`
+        : 'Waiting on earlier phase completion.';
+    return `
+      <div class="card transition-card tone-muted">
+        <div class="card-title">
+          <span>⏳ Waiting on Prerequisites</span>
+          <span class="mini-chip">${escapeHtml(typeLabel)}</span>
+        </div>
+        <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45">${escapeHtml(waitReason)}</div>
+      </div>
+    `;
+  }
+
+  _renderStepInspector(phase, step) {
+    const badge = stepBadgeMeta(step.status, step, this.scheduler);
+    const vMeta = phaseVisualPill(phase.visual_state);
+    const stepKey = step.key || `${phase.id}.${step.id}`;
+    const cacheKey = `${this.activeReleaseId}:${stepKey}`;
+    const cachedPreview = this.previewByStepKey.get(cacheKey) || step.execution?.preview || null;
+    const reviewHash = cachedPreview?.review_hash || step.data?.review_hash || '';
+
+    const linksList = [...(step.links || [])];
+    if (Array.isArray(step.diagnosis?.links)) {
+      for (const dl of step.diagnosis.links) {
+        if (dl?.url && !linksList.some((x) => x.url === dl.url)) linksList.push(dl);
+      }
+    }
+    const linksHtml = linksList
+      .filter((l) => l?.url)
+      .map((l) => {
+        const href = normalizeReportHref(l.url);
+        return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+          l.name || l.label || l.url
+        )} ↗</a>`;
+      })
+      .join(' · ');
+
+    // Diagnosis card (shown when blocked or when deterministic/AI diagnosis exists)
+    const diag = step.diagnosis;
+    const diagHtml = diag
+      ? `
+        <div class="card danger-card">
+          <div class="card-title" style="color:#fca5a5">
+            <span>🩺 Root-Cause Diagnosis (${escapeHtml(diag.source || 'deterministic')})</span>
+            <span class="mini-chip danger">${escapeHtml(diag.failure_nature || diag.confidence || 'blocker')}</span>
+          </div>
+          <div style="font-weight:650;margin-bottom:4px">${escapeHtml(diag.headline || '')}</div>
+          <div style="font-size:12.5px;color:#e2e8f0;margin-bottom:6px">${escapeHtml(diag.root_cause || '')}</div>
+          ${
+            Array.isArray(diag.evidence) && diag.evidence.length
+              ? `<div class="preview-box" style="margin-top:6px">${diag.evidence
+                  .map((b) => `• ${escapeHtml(b)}`)
+                  .join('\n')}</div>`
+              : ''
+          }
+          ${
+            Array.isArray(diag.recommended_actions) && diag.recommended_actions.length
+              ? `<div style="margin-top:8px;font-size:12px;color:#cbd5e1">
+                  <strong>Recommended:</strong> ${diag.recommended_actions.map((a) => escapeHtml(a)).join(' · ')}
+                </div>`
+              : ''
+          }
+        </div>
+      `
+      : '';
+
+    // Remediation card
+    const remed = step.remediation;
+    const remedHtml =
+      remed && (remed.system || remed.how_to_fix)
+        ? `
+          <div class="card remed-card">
+            <div class="card-title" style="color:var(--warning)">
+              <span>🛠 Remediation Hint${remed.system ? ` · ${escapeHtml(remed.system)}` : ''}</span>
+            </div>
+            <div style="font-size:12.5px;color:#fef3c7">${escapeHtml(remed.how_to_fix || '')}</div>
+          </div>
+        `
+        : '';
+
+    // Context-sensitive primary deterministic controls
+    const thresholdBlocked = Boolean(
+      step.gate_view?.threshold_blocked ||
+        (Array.isArray(step.gate_view?.below_threshold_legs) && step.gate_view.below_threshold_legs.length > 0)
+    );
+    const isOrchestratorGate = step.approval_command === 'approve-orchestrator-gate';
+    const isCheckedWrite = Boolean(
+      !step.auto_drainable && (step.write_command || (step.is_notification && step.requires_approval))
+    );
+    const isDistributeTests = step.write_command === 'distribute-tests';
+    const supportsManagerOverride =
+      Boolean(step.write_command) && !isDistributeTests && step.write_command.includes('play-store');
+
+    let specificControlsHtml = '';
+
+    if (step.is_gate) {
+      const legsWarn = Array.isArray(step.gate_view?.below_threshold_legs)
+        ? `<div class="inline-error" style="margin-bottom:8px">
+            Threshold warning (&lt;90%): ${escapeHtml(
+              step.gate_view.below_threshold_legs
+                .map((l) => (typeof l === 'string' ? l : l.leg || l.name || JSON.stringify(l)))
+                .join(', ')
+            )}
+          </div>`
+        : thresholdBlocked
+          ? `<div class="inline-error" style="margin-bottom:8px">Gate threshold blocked — explicit override + comment required.</div>`
+          : '';
+
+      specificControlsHtml = `
+        <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle)">
+          <div class="field-label">Approval Gate Decision</div>
+          ${legsWarn}
+          ${
+            cachedPreview
+              ? `<div class="preview-box" style="margin-bottom:8px">${escapeHtml(
+                  JSON.stringify(cachedPreview, null, 2)
+                )}</div>`
+              : ''
+          }
+          <input id="gateCommentInput" class="input" placeholder="Approval / denial audit comment..." value="Approved in Release Console" />
+          ${
+            thresholdBlocked
+              ? `<label class="toggle-pill" style="margin-top:8px">
+                  <input id="gateOverrideThresholdInput" type="checkbox" />
+                  <span>Override &lt;90% suite threshold (<code>override_threshold</code>)</span>
+                </label>`
+              : ''
+          }
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            ${
+              isOrchestratorGate
+                ? `<button type="button" class="btn" data-step-preview-gate="1">👁 Preview Exact Gate</button>`
+                : ''
+            }
+            <button type="button" class="btn btn-success" data-step-approve-gate="1" data-review-hash="${escapeHtml(
+              reviewHash
+            )}">
+              ✓ Approve Gate${reviewHash ? ` (${escapeHtml(reviewHash.slice(0, 8))})` : ''}
+            </button>
+            <button type="button" class="btn btn-danger" data-step-deny-gate="1">✖ Deny Gate</button>
+          </div>
+        </div>
+      `;
+    } else if (isCheckedWrite) {
+      const previewText = cachedPreview
+        ? typeof cachedPreview === 'string'
+          ? cachedPreview
+          : cachedPreview.summary && !cachedPreview.assignments && !cachedPreview.payload
+            ? `${cachedPreview.summary}\n\n${JSON.stringify(cachedPreview, null, 2)}`
+            : JSON.stringify(cachedPreview, null, 2)
+        : 'Click "👁 Preview Exact Write" to inspect the exact payload and compute its review_hash before executing.';
+
+      specificControlsHtml = `
+        <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle)">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <span class="field-label" style="margin:0">Checked Write / Notification Approval</span>
+            ${
+              reviewHash
+                ? `<span class="mini-chip ok">review_hash: ${escapeHtml(reviewHash.slice(0, 10))}</span>`
+                : `<span class="mini-chip">Not yet previewed</span>`
+            }
+          </div>
+          <div class="preview-box">${escapeHtml(previewText)}</div>
+          ${
+            isDistributeTests
+              ? `<div style="margin-top:8px">
+                  <label class="field-label" for="writeOofInput">Optional OOF Engineer Aliases (comma-separated):</label>
+                  <input id="writeOofInput" class="input" placeholder="e.g. sarahm,chenw" />
+                </div>`
+              : ''
+          }
+          ${
+            supportsManagerOverride
+              ? `<div style="margin-top:8px">
+                  <label class="field-label" for="writeManagerApprovedInput">Optional Friday Guardrail Manager Approval (<code>manager_approved_by</code>):</label>
+                  <input id="writeManagerApprovedInput" class="input" placeholder="Only needed on Fridays (e.g. manager@microsoft.com)" />
+                </div>`
+              : ''
+          }
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+            <button type="button" class="btn" data-step-preview-write="1">👁 Preview Exact Write</button>
+            <button type="button" class="btn btn-success" data-step-execute-write="1" data-review-hash="${escapeHtml(
+              reviewHash
+            )}">
+              🚀 Confirm &amp; Execute${reviewHash ? ` (${escapeHtml(reviewHash.slice(0, 8))})` : ''}
+            </button>
+          </div>
+        </div>
+      `;
+    } else if (step.is_human) {
+      specificControlsHtml = `
+        <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle)">
+          <label class="field-label" for="humanCompleteNoteInput">Human Action / Attestation Completion Note:</label>
+          <div class="form-row" style="margin-top:4px">
+            <input id="humanCompleteNoteInput" class="input" placeholder="Record verification note or sign-off detail..." />
+            <button type="button" class="btn btn-success" data-step-record-human="1">✓ Record Completed</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // Dynamic Rerun Parameter Inputs (`step.parameter_fields`)
+    const paramFields = Array.isArray(step.parameter_fields) ? step.parameter_fields : [];
+    const rerunParamsHtml = paramFields.length
+      ? `<div class="form-grid-2" style="margin-top:6px">
+          ${paramFields
+            .map(
+              (f) => `
+                <div>
+                  <label class="field-label" for="rerunParam_${escapeHtml(f.name)}">
+                    <code>${escapeHtml(f.name)}</code>${f.required ? ' *' : ''} ${
+                      f.description ? `— ${escapeHtml(f.description)}` : ''
+                    }
+                  </label>
+                  <input
+                    id="rerunParam_${escapeHtml(f.name)}"
+                    class="input"
+                    data-rerun-param="${escapeHtml(f.name)}"
+                    placeholder="${escapeHtml(f.cli_name || f.name)}"
+                  />
+                </div>
+              `
+            )
+            .join('')}
+        </div>`
+      : '';
+
+    // Upfront Task Guide & Instructions (`step.knowledge`)
+    const knowledgeHtml = this._renderTaskGuideCard(step.knowledge, { keyLabel: stepKey });
+    const transitionHtml = this._renderStepTransitionCard(phase, step);
+
+    // Scoped Repo Skill Co-Processors (`step.recommended_skills` + 7 core skills + saved `skill_reports`)
+    const recSkills = Array.isArray(step.recommended_skills) ? step.recommended_skills : [];
+    const recNames = new Set(recSkills.map((s) => s.skill));
+    const additionalSkills = ALL_CO_PROCESSOR_SKILLS.filter((s) => !recNames.has(s.skill));
+    const savedReports = Array.isArray(step.data?.skill_reports) ? step.data.skill_reports : [];
+
+    this.els.inspectorContent.innerHTML = `
+      <div class="inspector-header">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted)">
+            Phase ${escapeHtml(String(phase.num))} (${escapeHtml(vMeta.text)}) · ${escapeHtml(stepKey)}
+          </span>
+          <span class="badge ${badge.cls}">${escapeHtml(badge.text)}</span>
+        </div>
+        <h3>${escapeHtml(step.name)}</h3>
+      </div>
+
+      ${diagHtml}
+      ${remedHtml}
+      ${transitionHtml}
+      ${knowledgeHtml}
+
+      <div class="card">
+        <div class="card-title">
+          <span>Live Evidence</span>
+          <span>release-state.json</span>
+        </div>
+        <div class="kv-grid">
+          <div class="kv-key">Step Status</div>
+          <div class="kv-val">${escapeHtml(step.status)} (raw: ${escapeHtml(step.raw_status || 'pending')})</div>
+          <div class="kv-key">Step Type</div>
+          <div class="kv-val">${escapeHtml(step.step_type_label || step.kind)}${step.write_command ? ` · <code>${escapeHtml(step.write_command)}</code>` : ''}</div>
+          <div class="kv-key">Live Note</div>
+          <div class="kv-val">${escapeHtml(step.note || '—')}</div>
+          ${
+            step.depends_on?.length
+              ? `<div class="kv-key">Depends On</div><div class="kv-val">${escapeHtml(step.depends_on.join(', '))}</div>`
+              : ''
+          }
+          ${
+            !step.time_ready && (step.available_at || step.unavailable_reason)
+              ? `<div class="kv-key">Availability</div><div class="kv-val">${escapeHtml(
+                  step.unavailable_reason || step.available_at || ''
+                )}</div>`
+              : ''
+          }
+          ${
+            step.completed_at
+              ? `<div class="kv-key">Completed</div><div class="kv-val">${escapeHtml(step.completed_at)}${
+                  step.by ? ` · by ${escapeHtml(step.by)}` : ''
+                }</div>`
+              : ''
+          }
+          ${linksHtml ? `<div class="kv-key">Artifacts &amp; Links</div><div class="kv-val">${linksHtml}</div>` : ''}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Step Actions</span>
+        </div>
+
+        ${specificControlsHtml}
+
+        <!-- Universal Rerun with Dynamic Parameter Fields -->
+        <div>
+          <div class="field-label">
+            ↻ Rerun Step${paramFields.length ? ' (with optional parameter overrides)' : ''}:
+          </div>
+          ${rerunParamsHtml}
+          <div class="form-row">
+            <button type="button" class="btn btn-primary" data-step-rerun="1">↻ Rerun Step</button>
+          </div>
+        </div>
+
+        <!-- Universal Owner Escape Hatches -->
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle)">
+          <div class="field-label">Owner Manual Override / Skip:</div>
+          <div class="form-row">
+            <input id="ownerOverrideNoteInput" class="input" placeholder="Audit note / skip reason..." />
+            <button type="button" class="btn" data-step-complete-manual="1">✓ Mark Completed Manually</button>
+            <button type="button" class="btn" data-step-skip="1">⏭ Skip Step</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="ai-card">
+        <div class="card-title" style="color:#c7d2fe">
+          <span>✨ AI Assistance</span>
+        </div>
+        <div style="font-size:12px;color:#cbd5e1">
+          Run a release skill scoped to <code>${escapeHtml(stepKey)}</code> (read-only by default):
+        </div>
+        <div class="skill-chips">
+          ${recSkills
+            .map(
+              (sk) => `
+                <button
+                  type="button"
+                  class="btn btn-ai"
+                  data-run-skill="${escapeHtml(sk.skill)}"
+                  data-skill-phase="${escapeHtml(phase.id)}"
+                  data-skill-step="${escapeHtml(step.id)}"
+                  data-skill-prompt="${escapeHtml(sk.prompt || '')}"
+                >
+                  ${escapeHtml(sk.label || `/${sk.skill}`)}
+                </button>
+              `
+            )
+            .join('')}
+          ${additionalSkills
+            .map(
+              (sk) => `
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  data-run-skill="${escapeHtml(sk.skill)}"
+                  data-skill-phase="${escapeHtml(phase.id)}"
+                  data-skill-step="${escapeHtml(step.id)}"
+                  data-skill-prompt="${escapeHtml(
+                    `Inspect and explain release ${this.activeReleaseId} step ${stepKey} (${step.name}) — read-only, do not execute, drain, or send anything. ${step.note || ''}`.trim()
+                  )}"
+                >
+                  ${escapeHtml(sk.short)}
+                </button>
+              `
+            )
+            .join('')}
+        </div>
+
+        ${
+          savedReports.length
+            ? `<div class="saved-report-list">
+                <div class="field-label" style="margin:0;color:#c7d2fe">Saved AI Reports (${savedReports.length}):</div>
+                ${savedReports
+                  .slice()
+                  .reverse()
+                  .map((rep) => {
+                    const href = normalizeReportHref(rep.url);
+                    return `
+                      <div class="saved-report-item">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                          <span class="badge badge-purple">/${escapeHtml(rep.skill || 'copilot')}</span>
+                          <span style="font-size:11px;color:var(--text-muted)">${escapeHtml(rep.at || '')}</span>
+                        </div>
+                        <div style="margin-top:4px;color:#e2e8f0">${escapeHtml(
+                          String(rep.summary || '').slice(0, 280)
+                        )}</div>
+                        ${
+                          href
+                            ? `<div style="margin-top:4px"><a href="${escapeHtml(
+                                href
+                              )}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">📄 Open Generated HTML Report ↗</a></div>`
+                            : ''
+                        }
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  /* ---------------- RPC Actions & Scoped Skill Runner ---------------- */
+
+  _setInspectorBusy(busy, label = '', triggerBtn = null) {
+    const container = this.els.inspectorContent;
+    if (!container) return;
+    const existing = container.querySelector('.action-busy-bar');
+    if (existing) existing.remove();
+
+    const actionSelector =
+      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-rerun], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
+    for (const btn of container.querySelectorAll(actionSelector)) {
+      btn.disabled = Boolean(busy);
+    }
+
+    if (busy) {
+      const bar = document.createElement('div');
+      bar.className = 'action-busy-bar';
+      bar.setAttribute('role', 'status');
+      bar.setAttribute('aria-live', 'polite');
+      bar.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(
+        label || 'Running action…'
+      )}</span>`;
+      container.prepend(bar);
+    }
+
+    if (triggerBtn && triggerBtn.isConnected) {
+      if (busy) {
+        if (!triggerBtn.dataset.origHtml) {
+          triggerBtn.dataset.origHtml = triggerBtn.innerHTML;
+        }
+        triggerBtn.classList.add('is-loading');
+        triggerBtn.disabled = true;
+        triggerBtn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span> ${escapeHtml(
+          label || 'Running…'
+        )}`;
+      } else if (triggerBtn.dataset.origHtml) {
+        triggerBtn.innerHTML = triggerBtn.dataset.origHtml;
+        delete triggerBtn.dataset.origHtml;
+        triggerBtn.classList.remove('is-loading');
+        triggerBtn.disabled = false;
+      }
+    }
+  }
+
+  async runAction(method, params = {}, successToast = null, { triggerBtn = null, busyLabel = null } = {}) {
+    if (!this.activeReleaseId || this.actionBusy) return null;
+    const label = busyLabel || `Running ${method.replace(/_/g, ' ')}…`;
+    this.actionBusy = true;
+    this.renderHeader();
+    this._setInspectorBusy(true, label, triggerBtn);
+    try {
+      const res = await this.fetchJson(`/api/releases/${encodeURIComponent(this.activeReleaseId)}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ method, ...params }),
+      });
+
+      if (res.snapshot) {
+        await saveCachedSnapshot(res.snapshot);
+        this._applySnapshot(res.snapshot, { preserveSelection: true });
+      }
+
+      if (res.ok === false) {
+        const msg = res.error || res.result?.error || res.preview?.error || `${method} reported an issue`;
+        showToast(msg, 'danger', 5000);
+      } else if (successToast) {
+        showToast(successToast, 'ok');
+      }
+      return res;
+    } catch (err) {
+      showToast(`${method} failed: ${err.message}`, 'danger', 5000);
+      return null;
+    } finally {
+      this.actionBusy = false;
+      this._setInspectorBusy(false, '', triggerBtn);
+      this.renderHeader();
+    }
+  }
+
+  async runScopedSkill({ skill = '', prompt = '', phase = '', step = '' }) {
+    if (!this.els.acpLog || !this.els.acpDrawerSendBtn || !this.els.acpActiveSkill) {
+      return;
+    }
+    if (!this.activeReleaseId || this.skillStreaming) return;
+    this.skillStreaming = true;
+    this.els.acpDrawerSendBtn.disabled = true;
+
+    const thread = this._getCopilotThread();
+    const ctx = this._buildCopilotContext();
+    const shouldAttachContext = !thread.sessionId || thread.lastContextKey !== ctx.contextKey;
+    const contextSummary = shouldAttachContext ? ctx.summary : '';
+    const effectiveSkill = skill || (!thread.sessionId ? 'release-orchestrator' : '');
+    const selectedModel = this.els.acpModelSelect?.value || null;
+    const modelId = selectedModel && selectedModel !== 'auto' ? selectedModel : null;
+
+    const displayPrompt = skill ? `/${skill}${prompt ? ` ${prompt}` : ''}` : prompt;
+    const label = effectiveSkill ? `/${effectiveSkill}` : 'Copilot';
+    this.els.acpActiveSkill.textContent = `Running ${label}…`;
+
+    thread.messages.push({
+      role: 'user',
+      text: displayPrompt,
+      contextLabel: shouldAttachContext ? ctx.badgeText : '',
+    });
+    const assistantMsg = {
+      role: 'assistant',
+      text: '',
+      tools: [],
+      modelId: modelId || selectedModel || '',
+      streaming: true,
+    };
+    thread.messages.push(assistantMsg);
+    this._renderCopilotThread();
+
+    try {
+      const res = await fetch(`/api/releases/${encodeURIComponent(this.activeReleaseId)}/skill-run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          skill: effectiveSkill,
+          prompt,
+          phase,
+          step,
+          sessionId: thread.sessionId,
+          modelId,
+          contextSummary,
+        }),
+      });
+
+      if (!res.ok || !res.body) {
+        const errObj = await res.json().catch(() => ({}));
+        throw new Error(errObj.error || `HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+
+        let sep;
+        while ((sep = buf.indexOf('\n\n')) !== -1) {
+          const block = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          let evtName = 'message';
+          let dataStr = '';
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event:')) evtName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          const payload = JSON.parse(dataStr);
+
+          if (evtName === 'started') {
+            if (payload.sessionId) thread.sessionId = payload.sessionId;
+            if (payload.modelId) assistantMsg.modelId = payload.modelId;
+            thread.lastContextKey = ctx.contextKey;
+            this._renderCopilotThread();
+          } else if (evtName === 'session_switched' && payload.sessionId) {
+            thread.sessionId = payload.sessionId;
+          } else if (evtName === 'chunk') {
+            assistantMsg.text += payload.text || '';
+            this._renderCopilotThread();
+          } else if (evtName === 'tool_call') {
+            assistantMsg.tools.push({
+              id: payload.toolCallId,
+              title: payload.title || 'tool',
+              status: payload.status || 'running',
+            });
+            this._renderCopilotThread();
+          } else if (evtName === 'tool_call_update') {
+            const found = assistantMsg.tools.find((t) => t.id === payload.toolCallId);
+            if (found && payload.status) found.status = payload.status;
+            this._renderCopilotThread();
+          } else if (evtName === 'done') {
+            assistantMsg.streaming = false;
+            if (payload.reportUrl) {
+              assistantMsg.text += `\n\n**[📄 Open Generated HTML Report](${window.location.origin}${payload.reportUrl})**`;
+            }
+            this._renderCopilotThread();
+            if (payload.snapshot) {
+              await saveCachedSnapshot(payload.snapshot);
+              this._applySnapshot(payload.snapshot, { preserveSelection: true });
+            }
+            this.els.acpActiveSkill.textContent = 'Idle';
+          } else if (evtName === 'error') {
+            assistantMsg.streaming = false;
+            assistantMsg.text += `\n\n> **Error:** ${payload.message || 'Copilot request failed'}`;
+            this._renderCopilotThread();
+            this.els.acpActiveSkill.textContent = 'Error';
+          }
+        }
+      }
+    } catch (err) {
+      assistantMsg.streaming = false;
+      assistantMsg.text = `> **Error:** ${err.message}`;
+      this._renderCopilotThread();
+      this.els.acpActiveSkill.textContent = 'Error';
+    } finally {
+      assistantMsg.streaming = false;
+      this.skillStreaming = false;
+      this.els.acpDrawerSendBtn.disabled = false;
+    }
+  }
+
+  /* ---------------- New Release Modal ---------------- */
+
+  openNewReleaseModal() {
+    this.els.initReleaseError.classList.add('hidden');
+    this.els.initReleaseProgress.classList.add('hidden');
+    if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.checked = true;
+    const allCands = this.candidates || [];
+    const recIdx = Math.max(
+      0,
+      allCands.findIndex((c) => c.recommended)
+    );
+    const cands = allCands.slice(recIdx, recIdx + 2);
+    const defaultCand = cands[0] || null;
+
+    if (defaultCand?.ccd) {
+      this.els.initCcdInput.value = defaultCand.ccd;
+    } else {
+      const now = new Date();
+      this.els.initCcdInput.value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+        now.getDate()
+      ).padStart(2, '0')}`;
+    }
+
+    this.els.releaseCandidatesGrid.innerHTML = cands.length
+      ? cands
+          .map(
+            (c, idx) => `
+              <button
+                type="button"
+                class="candidate-card ${c.ccd === this.els.initCcdInput.value ? 'selected' : ''}"
+                data-pick-ccd="${escapeHtml(c.ccd || '')}"
+              >
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                  <strong style="font-family:var(--font-mono)">${escapeHtml(c.ccd || c.release_id)}</strong>
+                  ${idx === 0 ? '<span class="mini-chip ok">Default</span>' : '<span class="mini-chip">Next Month</span>'}
+                </div>
+                <div style="font-size:11.5px;color:var(--text-secondary);margin-top:3px">
+                  ${escapeHtml(c.ship_label || c.label || '')} · ${escapeHtml(c.ccd_pretty || `CCD ${c.ccd || ''}`)}
+                </div>
+              </button>
+            `
+          )
+          .join('')
+      : `<div class="toolbar-hint">Pick a Code Complete Day (YYYY-MM-DD) below.</div>`;
+
+    this.els.newReleaseModal.classList.remove('hidden');
+  }
+
+  closeNewReleaseModal() {
+    if (this.initInProgress) return;
+    this.els.newReleaseModal.classList.add('hidden');
+  }
+
+  /* ---------------- Change / Reconcile CCD Modal ---------------- */
+
+  openSetCcdModal() {
+    const snap = this.snapshot;
+    if (!snap || !this.els.setCcdModal) return;
+    this.els.setCcdError.classList.add('hidden');
+    this.els.setCcdProgress.classList.add('hidden');
+    this.els.setCcdDefaultCheck.checked = false;
+    this.els.setCcdInput.disabled = false;
+    if (this.els.setCcdPickerBtn) this.els.setCcdPickerBtn.disabled = false;
+    this.els.setCcdInput.value = snap.ccd || '';
+    this.els.setCcdReasonInput.value = snap.ccd_conflict
+      ? `Reconcile pipeline 3155 override (${snap.ccd_conflict}) with planned CCD ${snap.ccd}`
+      : 'Update Code Complete Day in Release Console';
+
+    const conflictHtml = snap.ccd_conflict
+      ? ` · <strong style="color:var(--warning)">Pipeline 3155 override: ${escapeHtml(snap.ccd_conflict)}</strong>`
+      : '';
+    this.els.setCcdContextBanner.innerHTML =
+      `Release <code>${escapeHtml(snap.release_id)}</code> · Current CCD: <strong>${escapeHtml(
+        snap.ccd || 'unset'
+      )}</strong> (${escapeHtml(snap.ccd_source || 'default')})${conflictHtml}`;
+
+    this.els.setCcdModal.classList.remove('hidden');
+  }
+
+  closeSetCcdModal() {
+    if (this.setCcdInProgress) return;
+    this.els.setCcdModal?.classList.add('hidden');
+  }
+
+  async _runSetCcd() {
+    if (this.setCcdInProgress || !this.activeReleaseId) return;
+    const useDefault = Boolean(this.els.setCcdDefaultCheck.checked);
+    const dateVal = this.els.setCcdInput.value.trim();
+    const reason = this.els.setCcdReasonInput.value.trim();
+
+    if (!reason) {
+      this.els.setCcdError.textContent = 'An audit reason is required.';
+      this.els.setCcdError.classList.remove('hidden');
+      return;
+    }
+    if (!useDefault && !/^\d{4}-\d{2}-\d{2}$/.test(dateVal)) {
+      this.els.setCcdError.textContent = 'Enter a valid YYYY-MM-DD date or check "Reset to default".';
+      this.els.setCcdError.classList.remove('hidden');
+      return;
+    }
+
+    this.setCcdInProgress = true;
+    this.els.setCcdError.classList.add('hidden');
+    this.els.setCcdProgressText.textContent = 'Writing CCD override to ADO Pipeline 3155 and refreshing Entry Gate…';
+    this.els.setCcdProgress.classList.remove('hidden');
+    this.els.setCcdConfirmBtn.disabled = true;
+    this.els.setCcdCancelBtn.disabled = true;
+    this.els.setCcdCloseBtn.disabled = true;
+    this.els.setCcdInput.disabled = true;
+    this.els.setCcdDefaultCheck.disabled = true;
+    if (this.els.setCcdPickerBtn) this.els.setCcdPickerBtn.disabled = true;
+
+    try {
+      const res = await this.fetchJson(`/api/releases/${encodeURIComponent(this.activeReleaseId)}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          method: 'set_ccd',
+          date: useDefault ? undefined : dateVal,
+          default: useDefault,
+          reason,
+          confirm: true,
+        }),
+      });
+      if (res.ok === false) {
+        const errMsg = res.error || res.result?.message || res.result?.error || 'Failed to update CCD on Pipeline 3155.';
+        this.els.setCcdError.textContent = errMsg;
+        this.els.setCcdError.classList.remove('hidden');
+        return;
+      }
+      if (res.snapshot) {
+        this._applySnapshot(res.snapshot, { preserveSelection: true });
+        await saveCachedSnapshot(res.snapshot).catch(() => {});
+      }
+      this.setCcdInProgress = false;
+      this.closeSetCcdModal();
+      showToast(`CCD updated to ${res.snapshot?.ccd || dateVal} on Pipeline 3155`);
+    } catch (err) {
+      this.els.setCcdError.textContent = err.message;
+      this.els.setCcdError.classList.remove('hidden');
+    } finally {
+      this.setCcdInProgress = false;
+      this.els.setCcdProgress.classList.add('hidden');
+      this.els.setCcdConfirmBtn.disabled = false;
+      this.els.setCcdCancelBtn.disabled = false;
+      this.els.setCcdCloseBtn.disabled = false;
+      this.els.setCcdDefaultCheck.disabled = false;
+      const isDef = Boolean(this.els.setCcdDefaultCheck.checked);
+      this.els.setCcdInput.disabled = isDef;
+      if (this.els.setCcdPickerBtn) this.els.setCcdPickerBtn.disabled = isDef;
+    }
+  }
+
+  /* ---------------- Event Listeners ---------------- */
+
+  _wireEvents() {
+    this.els.releaseList.addEventListener('click', (e) => {
+      const card = e.target.closest('[data-select-release]');
+      if (!card) return;
+      this.onSelectReleaseView?.();
+      this.selectRelease(card.dataset.selectRelease);
+    });
+
+    this.els.newReleaseQuickBtn.addEventListener('click', () => this.openNewReleaseModal());
+    this.els.emptyCreateReleaseBtn.addEventListener('click', () => this.openNewReleaseModal());
+    this.els.newReleaseCloseBtn.addEventListener('click', () => this.closeNewReleaseModal());
+    this.els.newReleaseCancelBtn.addEventListener('click', () => this.closeNewReleaseModal());
+    this.els.newReleaseModal.addEventListener('click', (e) => {
+      if (e.target === this.els.newReleaseModal) this.closeNewReleaseModal();
+    });
+
+    this.els.changeCcdBtn?.addEventListener('click', () => this.openSetCcdModal());
+    this.els.setCcdCloseBtn?.addEventListener('click', () => this.closeSetCcdModal());
+    this.els.setCcdCancelBtn?.addEventListener('click', () => this.closeSetCcdModal());
+    this.els.setCcdModal?.addEventListener('click', (e) => {
+      if (e.target === this.els.setCcdModal) this.closeSetCcdModal();
+    });
+    this.els.setCcdDefaultCheck?.addEventListener('change', () => {
+      const isDef = Boolean(this.els.setCcdDefaultCheck.checked);
+      this.els.setCcdInput.disabled = isDef;
+      if (this.els.setCcdPickerBtn) this.els.setCcdPickerBtn.disabled = isDef;
+      this.els.setCcdPreviewBox.classList.add('hidden');
+    });
+    this.els.setCcdPickerBtn?.addEventListener('click', () => {
+      if (this.setCcdInProgress || this.els.setCcdDefaultCheck.checked || !this.els.setCcdDatePicker) return;
+      const cur = this.els.setCcdInput.value.trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(cur)) this.els.setCcdDatePicker.value = cur;
+      if (typeof this.els.setCcdDatePicker.showPicker === 'function') {
+        this.els.setCcdDatePicker.showPicker();
+      } else {
+        this.els.setCcdDatePicker.click();
+      }
+    });
+    this.els.setCcdDatePicker?.addEventListener('change', () => {
+      const picked = this.els.setCcdDatePicker.value;
+      if (!picked) return;
+      this.els.setCcdInput.value = picked;
+      this.els.setCcdPreviewBox.classList.add('hidden');
+    });
+    this.els.setCcdForm?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      this._runSetCcd();
+    });
+
+    this.els.releaseCandidatesGrid.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-pick-ccd]');
+      if (!btn || this.initInProgress) return;
+      if (btn.dataset.pickCcd) this.els.initCcdInput.value = btn.dataset.pickCcd;
+      for (const el of this.els.releaseCandidatesGrid.querySelectorAll('.candidate-card')) {
+        el.classList.toggle('selected', el === btn);
+      }
+    });
+
+    this.els.initCcdInput.addEventListener('input', () => {
+      const chosen = this.els.initCcdInput.value.trim();
+      for (const el of this.els.releaseCandidatesGrid.querySelectorAll('.candidate-card')) {
+        el.classList.toggle('selected', el.dataset.pickCcd === chosen);
+      }
+    });
+
+    this.els.initCcdPickerBtn?.addEventListener('click', () => {
+      if (this.initInProgress || !this.els.initCcdDatePicker) return;
+      const cur = this.els.initCcdInput.value.trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(cur)) this.els.initCcdDatePicker.value = cur;
+      if (typeof this.els.initCcdDatePicker.showPicker === 'function') {
+        this.els.initCcdDatePicker.showPicker();
+      } else {
+        this.els.initCcdDatePicker.click();
+      }
+    });
+
+    this.els.initCcdDatePicker?.addEventListener('change', () => {
+      const picked = this.els.initCcdDatePicker.value;
+      if (!picked) return;
+      this.els.initCcdInput.value = picked;
+      this.els.initCcdInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    this.els.newReleaseForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (this.initInProgress) return;
+      const ccd = this.els.initCcdInput.value.trim();
+      if (!ccd) return;
+
+      let detectedTz;
+      try {
+        detectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+      } catch {
+        detectedTz = undefined;
+      }
+
+      this.initInProgress = true;
+      const reconcileCcd = Boolean(this.els.initReconcileCcdCheck?.checked);
+      this.els.initReleaseError.classList.add('hidden');
+      this.els.initReleaseProgressText.textContent = reconcileCcd
+        ? `Initializing ${ccd}, reconciling Pipeline 3155, and running Entry Gate checks…`
+        : `Initializing ${ccd} and running Entry Gate checks (ADO, Agency MCP, M365, Teams, ADX, IcM, Play Console)…`;
+      this.els.initReleaseProgress.classList.remove('hidden');
+      this.els.newReleaseSubmitBtn.disabled = true;
+      this.els.newReleaseSubmitBtn.innerHTML = '<span class="spin-inline" aria-hidden="true">⟳</span> Initializing &amp; Verifying…';
+      this.els.newReleaseCancelBtn.disabled = true;
+      this.els.newReleaseCloseBtn.disabled = true;
+      this.els.initCcdInput.disabled = true;
+      if (this.els.initCcdPickerBtn) this.els.initCcdPickerBtn.disabled = true;
+      if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.disabled = true;
+
+      try {
+        const res = await this.fetchJson('/api/releases/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            release: ccd,
+            ccd,
+            timezone: detectedTz,
+            reconcile_ccd: reconcileCcd,
+          }),
+        });
+        const newId = res.snapshot?.release_id || res.result?.release_id || ccd;
+        this.initInProgress = false;
+        this.closeNewReleaseModal();
+        this.onSelectReleaseView?.();
+        await this.refreshIndex();
+        if (newId) await this.selectRelease(newId);
+        const snapAfter = this.snapshot || res.snapshot;
+        if (res.reconcile_ccd && res.reconcile_ccd.ok === false) {
+          const recErr = res.reconcile_ccd.error || res.reconcile_ccd.message || 'Pipeline 3155 update failed';
+          this.selectedKey = 'gate:ccd_confirmed';
+          this.renderBoard();
+          this.renderInspector();
+          this.openSetCcdModal();
+          showToast(`Initialized ${newId}, but Pipeline 3155 reconciliation failed: ${recErr}`, 'error');
+        } else if (snapAfter?.ccd_conflict) {
+          this.selectedKey = 'gate:ccd_confirmed';
+          this.renderBoard();
+          this.renderInspector();
+          this.openSetCcdModal();
+          showToast(
+            `Initialized ${newId} — Pipeline 3155 override (${snapAfter.ccd_conflict}) differs from ${snapAfter.ccd}; please reconcile.`,
+            'warning'
+          );
+        } else if (res.reconcile_ccd?.ok) {
+          showToast(`Initialized release ${newId} and reconciled Pipeline 3155 to ${snapAfter?.ccd || ccd}`);
+        } else {
+          showToast(`Initialized release ${newId}`);
+        }
+      } catch (err) {
+        this.els.initReleaseError.textContent = err.message;
+        this.els.initReleaseError.classList.remove('hidden');
+      } finally {
+        this.initInProgress = false;
+        this.els.initReleaseProgress.classList.add('hidden');
+        this.els.newReleaseSubmitBtn.disabled = false;
+        this.els.newReleaseSubmitBtn.textContent = 'Initialize & Verify Gate';
+        this.els.newReleaseCancelBtn.disabled = false;
+        this.els.newReleaseCloseBtn.disabled = false;
+        this.els.initCcdInput.disabled = false;
+        if (this.els.initCcdPickerBtn) this.els.initCcdPickerBtn.disabled = false;
+        if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.disabled = false;
+      }
+    });
+
+    // Profile toggle (with confirmation when switching to PROD)
+    this.els.profileBadgeBtn.addEventListener('click', async () => {
+      const isProd = String(this.activeProfile || 'test').toLowerCase() === 'prod';
+      const target = isProd ? 'test' : 'prod';
+      if (target === 'prod') {
+        const ok = window.confirm(
+          'Switch delivery profile to PROD?\n\nIn PROD mode, emails and Teams announcements go to live engineering DLs and channels instead of owner-only test routing.'
+        );
+        if (!ok) return;
+      }
+      try {
+        const res = await this.fetchJson('/api/releases/profile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ profile: target, release: this.activeReleaseId }),
+        });
+        this.activeProfile = target;
+        if (res.snapshot) {
+          this._applySnapshot(res.snapshot, { preserveSelection: true });
+        } else {
+          this.renderHeader();
+        }
+        showToast(`Switched active profile to ${target.toUpperCase()}`);
+      } catch (err) {
+        showToast(`Profile switch failed: ${err.message}`, 'danger');
+      }
+    });
+
+    // Auto-Drain Scheduler toggle
+    this.els.schedulerToggleBtn.addEventListener('click', async () => {
+      const nextEnabled = !this.scheduler?.enabled;
+      try {
+        const res = await this.fetchJson('/api/releases/scheduler', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: nextEnabled }),
+        });
+        if (res.scheduler) this.scheduler = res.scheduler;
+        this.renderHeader();
+        showToast(nextEnabled ? 'Enabled 07:00–19:00/2h Auto-Drain scheduler' : 'Paused Auto-Drain scheduler');
+      } catch (err) {
+        showToast(`Scheduler update failed: ${err.message}`, 'danger');
+      }
+    });
+
+    // Browser Web Notifications permission toggle
+    this.els.browserAlertsBtn.addEventListener('click', async () => {
+      if (typeof window.Notification === 'undefined') {
+        showToast('Browser Web Notifications are not supported in this browser.', 'warn');
+        return;
+      }
+      if (Notification.permission === 'default') {
+        const perm = await Notification.requestPermission();
+        this.alertsEnabled = perm === 'granted';
+      } else if (Notification.permission === 'granted') {
+        this.alertsEnabled = !this.alertsEnabled;
+      } else {
+        showToast('Browser notifications are blocked in site settings.', 'warn');
+        return;
+      }
+      localStorage.setItem('releaseConsoleAlertsEnabled', String(this.alertsEnabled));
+      this.renderAlertsPill();
+      showToast(this.alertsEnabled ? '🔔 Browser Owner Alerts enabled' : '🔕 Browser Owner Alerts muted');
+    });
+
+    // Drain Ready Steps
+    this.els.drainReadyBtn.addEventListener('click', async () => {
+      await this.runAction('drain', { deliver: true }, 'Completed Python drain pass', {
+        triggerBtn: this.els.drainReadyBtn,
+        busyLabel: 'Draining ready steps…',
+      });
+    });
+
+    // Force Re-verify Auto Checks (non-standard recovery / refresh action with confirmation)
+    this.els.forceReverifyBtn?.addEventListener('click', async () => {
+      const autoTotal = typeof this.snapshot?.entry_gate?.auto_total === 'number'
+        ? this.snapshot.entry_gate.auto_total
+        : 8;
+      const ok = window.confirm(
+        `Force Re-verify Auto Checks is a non-standard action.\n\n` +
+          `It re-runs ALL ${autoTotal} automated readiness checks from scratch — including checks that already passed (which can overwrite prior pass results if a live service or VPN is currently unreachable).\n\n` +
+          `Use this only to retry a failed check after fixing access/auth or to force-refresh live evidence. Continue?`
+      );
+      if (!ok) return;
+      await this.runAction(
+        'verify_readiness',
+        { pending_only: false },
+        'Force re-verified all automated readiness checks',
+        { triggerBtn: this.els.forceReverifyBtn, busyLabel: 'Re-verifying all auto checks…' }
+      );
+    });
+
+    // Halt / Resume
+    this.els.haltResumeBtn.addEventListener('click', async () => {
+      if (!this.snapshot) return;
+      const isHalted = Boolean(this.snapshot.halted);
+      const verb = isHalted ? 'resume' : 'halt';
+      const reason = window.prompt(
+        isHalted ? 'Reason for resuming release:' : 'Reason for halting release:',
+        isHalted ? 'Resumed by release owner in Release Console' : 'Paused by release owner in Release Console'
+      );
+      if (reason === null) return;
+      await this.runAction(verb, { reason }, isHalted ? 'Release resumed' : 'Release halted');
+    });
+
+    // Sub-tab switcher: Release Board vs Drain Journal & Emails
+    this.els.releaseSubTabs?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-release-subtab]');
+      if (btn) {
+        this.setSubTab(btn.dataset.releaseSubtab);
+      }
+    });
+
+    // Jump from Drain Journal upcoming notification row back to that step on the Release Board
+    this.els.drainJournalPane?.addEventListener('click', (e) => {
+      const jump = e.target.closest('[data-jump-step]');
+      if (!jump || !this.snapshot) return;
+      this.selectedKey = jump.dataset.jumpStep;
+      const phaseId = this.selectedKey.split('.')[0];
+      if (phaseId) {
+        const exp = this._ensureExpandedSet(this.snapshot);
+        exp.add(phaseId);
+      }
+      this.setSubTab('board');
+      this.renderBoard();
+      this.renderInspector();
+    });
+
+    // Left Board click delegation
+    this.els.boardPane.addEventListener('click', (e) => {
+      const gateHead = e.target.closest('[data-toggle-entry-gate]');
+      if (gateHead && this.snapshot) {
+        const set = this._ensureExpandedSet(this.snapshot);
+        if (set.has('readiness')) set.delete('readiness');
+        else set.add('readiness');
+        if (!this.selectedKey?.startsWith('readiness')) {
+          const firstItem = (this.snapshot.entry_gate?.items || []).find((i) => !i.satisfied) || this.snapshot.entry_gate?.items?.[0];
+          this.selectedKey = firstItem ? `readiness.${firstItem.id}` : 'readiness';
+        }
+        this.renderBoard();
+        this.renderInspector();
+        return;
+      }
+
+      const phaseHead = e.target.closest('[data-toggle-phase]');
+      if (phaseHead && this.snapshot) {
+        const pid = phaseHead.dataset.togglePhase;
+        const set = this._ensureExpandedSet(this.snapshot);
+        if (set.has(pid)) set.delete(pid);
+        else set.add(pid);
+        this.renderBoard();
+        return;
+      }
+
+      const stepRow = e.target.closest('[data-select-step]');
+      if (stepRow) {
+        this.selectedKey = stepRow.dataset.selectStep;
+        this.renderBoard();
+        this.renderInspector();
+      }
+    });
+
+    // Right Inspector click delegation
+    this.els.inspectorContent.addEventListener('click', async (e) => {
+      const sel = this._findSelection();
+      if (!sel) return;
+
+      // Readiness Gate actions
+      if (e.target.closest('[data-open-set-ccd]')) {
+        this.openSetCcdModal();
+        return;
+      }
+
+      const rerunGateBtn = e.target.closest('[data-gate-rerun]');
+      if (rerunGateBtn) {
+        const itemId = rerunGateBtn.dataset.gateRerun;
+        const itemObj = (this.snapshot?.entry_gate?.items || []).find((i) => i.id === itemId);
+        const displayName = itemObj?.name || itemId;
+        await this.runAction(
+          'verify_readiness',
+          { item: itemId, pending_only: false },
+          `Re-ran readiness check "${displayName}"`,
+          { triggerBtn: rerunGateBtn, busyLabel: `Re-running "${displayName}"…` }
+        );
+        return;
+      }
+
+      const attestBtn = e.target.closest('[data-gate-attest]');
+      if (attestBtn) {
+        const note = document.getElementById('readinessNoteInput')?.value?.trim() || 'Attested in Release Console';
+        const itemId = attestBtn.dataset.gateAttest;
+        await this.runAction(
+          'attest_readiness',
+          { item: itemId, note },
+          `Attested ${itemId}`,
+          { triggerBtn: attestBtn, busyLabel: 'Recording attestation…' }
+        );
+        return;
+      }
+
+      const resolveBtn = e.target.closest('[data-gate-resolve]');
+      if (resolveBtn) {
+        const item = resolveBtn.dataset.gateResolve;
+        const mode = resolveBtn.dataset.resolveMode || 'manual';
+        const note =
+          document.getElementById('readinessNoteInput')?.value?.trim() || 'Confirmed manually in Release Console';
+        await this.runAction(
+          'resolve_readiness_item',
+          { item, mode, reason: note, note },
+          `Resolved readiness check ${item}`
+        );
+        return;
+      }
+
+      // Scoped Skill Co-Processor launch
+      const skillBtn = e.target.closest('[data-run-skill]');
+      if (skillBtn) {
+        await this.runScopedSkill({
+          skill: skillBtn.dataset.runSkill,
+          phase: skillBtn.dataset.skillPhase,
+          step: skillBtn.dataset.skillStep,
+          prompt: skillBtn.dataset.skillPrompt,
+        });
+        return;
+      }
+
+      if (sel.kind !== 'step') return;
+      const { phase, step } = sel;
+      const stepKey = step.key || `${phase.id}.${step.id}`;
+      const cacheKey = `${this.activeReleaseId}:${stepKey}`;
+
+      // Drain Ready Steps directly from a ready step's transition card
+      const drainNowBtn = e.target.closest('[data-step-drain-now]');
+      if (drainNowBtn) {
+        await this.runAction('drain', { deliver: true }, 'Completed Python drain pass', {
+          triggerBtn: drainNowBtn,
+          busyLabel: 'Draining ready steps…',
+        });
+        return;
+      }
+
+      // Preview Orchestrator Gate
+      if (e.target.closest('[data-step-preview-gate]')) {
+        const comment = document.getElementById('gateCommentInput')?.value?.trim() || 'Approved in Release Console';
+        const res = await this.runAction('approve_gate', {
+          phase: phase.id,
+          step: step.id,
+          comment,
+          preview: true,
+        });
+        if (res?.preview) {
+          this.previewByStepKey.set(cacheKey, res.preview);
+          this.renderInspector();
+          showToast('Gate preview ready');
+        }
+        return;
+      }
+
+      // Approve Gate
+      const approveGateBtn = e.target.closest('[data-step-approve-gate]');
+      if (approveGateBtn) {
+        const comment = document.getElementById('gateCommentInput')?.value?.trim() || 'Approved in Release Console';
+        const overrideThreshold = Boolean(document.getElementById('gateOverrideThresholdInput')?.checked);
+        const reviewHash = approveGateBtn.dataset.reviewHash || undefined;
+        await this.runAction(
+          'approve_gate',
+          {
+            phase: phase.id,
+            step: step.id,
+            comment,
+            override_threshold: overrideThreshold,
+            review_hash: reviewHash,
+          },
+          `Approved gate ${stepKey}`
+        );
+        return;
+      }
+
+      // Deny Gate
+      if (e.target.closest('[data-step-deny-gate]')) {
+        const comment = document.getElementById('gateCommentInput')?.value?.trim() || 'Denied in Release Console';
+        await this.runAction('deny_gate', { phase: phase.id, step: step.id, comment }, `Denied gate ${stepKey}`);
+        return;
+      }
+
+      // Preview Write
+      if (e.target.closest('[data-step-preview-write]')) {
+        const oof = document.getElementById('writeOofInput')?.value?.trim() || undefined;
+        const managerApprovedBy = document.getElementById('writeManagerApprovedInput')?.value?.trim() || undefined;
+        const res = await this.runAction('preview_write', {
+          phase: phase.id,
+          step: step.id,
+          oof,
+          manager_approved_by: managerApprovedBy,
+        });
+        if (res?.preview) {
+          this.previewByStepKey.set(cacheKey, res.preview);
+          this.renderInspector();
+          showToast('Exact write preview prepared');
+        }
+        return;
+      }
+
+      // Execute Write
+      const execWriteBtn = e.target.closest('[data-step-execute-write]');
+      if (execWriteBtn) {
+        const oof = document.getElementById('writeOofInput')?.value?.trim() || undefined;
+        const managerApprovedBy = document.getElementById('writeManagerApprovedInput')?.value?.trim() || undefined;
+        const reviewHash = execWriteBtn.dataset.reviewHash || undefined;
+        const res = await this.runAction(
+          'execute_write',
+          {
+            phase: phase.id,
+            step: step.id,
+            review_hash: reviewHash,
+            oof,
+            manager_approved_by: managerApprovedBy,
+          },
+          `Executed ${stepKey}`
+        );
+        if (res?.ok) this.previewByStepKey.delete(cacheKey);
+        return;
+      }
+
+      // Record Human Action Completed
+      if (e.target.closest('[data-step-record-human]')) {
+        const note =
+          document.getElementById('humanCompleteNoteInput')?.value?.trim() || 'Completed in Release Console';
+        await this.runAction('complete_manually', { phase: phase.id, step: step.id, note }, `Recorded ${stepKey} done`);
+        return;
+      }
+
+      // Universal Rerun Step with dynamic parameter_fields
+      if (e.target.closest('[data-step-rerun]')) {
+        const params = {};
+        for (const inp of this.els.inspectorContent.querySelectorAll('[data-rerun-param]')) {
+          const val = inp.value.trim();
+          if (val) params[inp.dataset.rerunParam] = val;
+        }
+        await this.runAction(
+          'rerun_step',
+          { phase: phase.id, step: step.id, reason: 'Re-run requested from Release Console', params },
+          `Re-ran ${stepKey} and drained ready work`
+        );
+        return;
+      }
+
+      // Universal Mark Completed Manually
+      if (e.target.closest('[data-step-complete-manual]')) {
+        const typed = document.getElementById('ownerOverrideNoteInput')?.value?.trim();
+        const note =
+          typed || window.prompt(`Audit note for marking ${stepKey} completed manually:`, 'Completed manually in Release Console');
+        if (note === null) return;
+        await this.runAction(
+          'complete_manually',
+          { phase: phase.id, step: step.id, note: note.trim() || 'Completed manually in Release Console' },
+          `Marked ${stepKey} completed manually`
+        );
+        return;
+      }
+
+      // Universal Skip Step
+      if (e.target.closest('[data-step-skip]')) {
+        const typed = document.getElementById('ownerOverrideNoteInput')?.value?.trim();
+        const reason =
+          typed || window.prompt(`Audit reason for skipping ${stepKey}:`, 'Skipped by release owner in Release Console');
+        if (reason === null) return;
+        await this.runAction(
+          'skip_step',
+          { phase: phase.id, step: step.id, reason: reason.trim() || 'Skipped by release owner in Release Console' },
+          `Skipped ${stepKey}`
+        );
+      }
+    });
+
+    // Contextual ACP Drawer freeform / slash submit (when drawer is present)
+    if (this.els.acpDrawerForm) {
+      this.els.acpDrawerForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const raw = this.els.acpDrawerInput.value.trim();
+        if (!raw || this.skillStreaming) return;
+        this.els.acpDrawerInput.value = '';
+
+        const sel = this._findSelection();
+        const phase = sel?.kind === 'step' ? sel.phase.id : 'readiness';
+        const step = sel?.kind === 'step' ? sel.step.id : sel?.item?.id || 'gate';
+
+        let skill = '';
+        let prompt = raw;
+        const slashMatch = raw.match(/^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/);
+        if (slashMatch) {
+          skill = slashMatch[1];
+          prompt = (slashMatch[2] || '').trim();
+        }
+        await this.runScopedSkill({ skill, prompt, phase, step });
+      });
+    }
+
+    if (this.els.acpClearLogBtn) {
+      this.els.acpClearLogBtn.addEventListener('click', () => {
+        const thread = this._getCopilotThread();
+        thread.sessionId = null;
+        thread.lastContextKey = null;
+        thread.messages = [];
+        if (this.els.acpActiveSkill) this.els.acpActiveSkill.textContent = 'Idle';
+        this._renderCopilotThread();
+      });
+    }
+  }
+}

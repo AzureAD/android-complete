@@ -9,12 +9,12 @@ from urllib.parse import urlparse
 from orchestrator.step_context import StepContext
 
 from orchestrator import delivery
-from orchestrator.outcomes import NeedsSkill, Blocked
+from orchestrator.outcomes import NeedsHuman, Blocked
 from steps.bug_bash.send_invite import delivered_invite, gate_preconditions
 from tools.bugbash_meeting import meeting_chat_id, manual_matches, native_matches
 
 ID = "activate_chat"
-KIND = "scout"
+KIND = "human"
 NAME = 'Activate the Bug Bash meeting chat + store its id'
 REQUIRED_TOOLS = ('workiq', 'microsoft_teams')
 REQUIRES_APPROVAL = False
@@ -111,7 +111,7 @@ def build(context: StepContext):
         "(`agency mcp workiq` + `agency mcp teams`). "
         "If Teams has not materialized the meeting thread yet (or returns an opaque join URL / 403 / 404), "
         "DO NOT spend multiple turns retrying or fighting Playwright on Teams Web: on the FIRST missing-thread "
-        "or access failure, stop retrying and immediately ask the owner via m_ask_user to activate the chat "
+        "or access failure, stop retrying and immediately ask the owner to activate the chat "
         "manually and share the link:\n"
         "  1. Open the Bug Bash meeting invite in Outlook or Teams Calendar and click 'Chat with participants' "
         "(send a quick 'Bug Bash chat ready' message if needed so Teams materializes the thread).\n"
@@ -128,15 +128,9 @@ def build(context: StepContext):
         f"`bugbash-progress --release {context.release.release_id}` without reopening chat "
         "or replaying notifications."
     )
-    return NeedsSkill(
-        tool="record-bugbash-chat",
-        payload={"release": context.release.release_id,
-                 "followup_command": f"record-bugbash-chat --release {context.release.release_id} --auto",
-                 "_gather": {"meeting_topic": invite["subject"], "event_id": invite["event_id"],
-                             "instructions": instructions}},
-        record_as=ID,
-        summary=f"Bind the exact meeting chat for '{invite['subject']}' (native evidence or owner-confirmed link)",
-        note="awaiting event-bound chat verification",
+    return NeedsHuman(
+        f"Activate and bind the Bug Bash meeting chat for '{invite['subject']}' "
+        f"(event {invite['event_id']}).\n{instructions}",
     )
 
 KNOWLEDGE = {'summary': "Bind the exact sent invitation's chat through native connectors or an "
@@ -150,7 +144,7 @@ KNOWLEDGE = {'summary': "Bind the exact sent invitation's chat through native co
          "month's chat, a topic-only match or a pasted thread id is not proof. An explicit "
          'owner-confirmed Teams link is a separate supported recovery mode: it records '
          'owner-attested identity, not independent provider verification.\n',
- 'who': 'Scout gathers exact read-only native connector observations as the organizer. If '
+ 'who': 'Release Orchestrator gathers exact read-only native connector observations as the organizer. If '
         "Teams has not exposed the thread, open that exact calendar event's Chat pane with "
         'Playwright or ask the owner to do so, then retry. On the FIRST auth/access failure, '
         'stop unchanged retries and offer owner-confirmed chat-link recovery, manual posting, '

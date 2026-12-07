@@ -5,7 +5,7 @@ engineers: every PR required for this release must be MERGED today before the br
 is cut automatically at 11:00 PM; and if a required PR won't make it, request either a
 CCD delay or a post-CCD cherry-pick (both need Moumita's approval).
 
-Posting to Teams needs the WorkIQ MCP the engine can't reach, so this is a `scout`
+Posting to Teams needs the WorkIQ MCP the engine can't reach, so this is an `external`
 step: `build()` resolves the message + target and returns a
 NeedsSkill(workiq_send_chat_message). Target chat resolves from `config/environment.yaml`
 (`self` in `test`, Android Core Team in `prod`). See EXTERNAL-REFERENCES.md
@@ -22,7 +22,7 @@ from steps.lib.context import release_ctx, resolve_chat_target, SELF_CHAT_ID
 from tools.coordinates import coords
 
 ID = "pr_reminder"
-KIND = "scout"
+KIND = "external"
 NAME = 'Remind Code Reviews chat of the CCD PR-merge deadline'
 REQUIRED_TOOLS = ('workiq',)
 REQUIRES_APPROVAL = False
@@ -98,7 +98,7 @@ KNOWLEDGE = {
         "PR won't make the cut, to request a CCD delay or a post-CCD cherry-pick.\n"
     ),
     'who': (
-        'Scout posts it automatically on CCD (via the optional 7:00 AM morning drain or the '
+        'Release Orchestrator posts it automatically on CCD (via the optional 7:00 AM morning drain or the '
         'next interactive session). CCD-delay and cherry-pick requests must be approved by '
         'Moumita Ghosh (moghosh@microsoft.com).\n'
     ),

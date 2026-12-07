@@ -1,0 +1,461 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+"""Warm JSON-RPC stdio worker + single-shot JSON API for `release-agent/console`.
+
+Provides a fast, zero-LLM-token control plane for the local-first Release Console PWA:
+  * Single-shot: `python -m orchestrator.cli console-rpc --op snapshot --release 2026-12`
+  * Persistent stdio: `python -m orchestrator.cli console-rpc --stdio`
+
+All mutating operations acquire the release file lock (`C.state_lock`) and return
+structured JSON alongside an up-to-date `board_snapshot` when applicable.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+from typing import Any
+
+from orchestrator import automations as auto_plan
+from orchestrator import board_view
+from orchestrator import cli_common as C
+from orchestrator import discovery
+from orchestrator import drain as drain_mod
+from orchestrator import environment as env_mod
+from orchestrator import schedule
+
+
+def _invoke_cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
+    """Run an internal CLI verb in-process while capturing stdout/stderr safely."""
+    from orchestrator import cli as cli_mod
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        try:
+            code = int(cli_mod.main(argv) or 0)
+        except SystemExit as exc:
+            code = int(exc.code) if isinstance(exc.code, int) else 1
+    raw = out_buf.getvalue().strip()
+    err_txt = err_buf.getvalue().strip()
+    parsed: dict[str, Any] = {}
+    if raw:
+        try:
+            val = json.loads(raw)
+            parsed = val if isinstance(val, dict) else {"result": val}
+        except json.JSONDecodeError:
+            parsed = {"message": raw}
+    if err_txt and "error" not in parsed:
+        parsed["stderr"] = err_txt
+    if code != 0 and "error" not in parsed:
+        parsed["error"] = parsed.get("summary") or parsed.get("message") or err_txt or f"Command exited with {code}"
+    return code, parsed
+
+
+def _load_snapshot(runs_root: str, config_path: str, release: str) -> dict[str, Any]:
+    with C.state_lock(runs_root, release):
+        _, orch = C.load_orch(runs_root, release, config_path)
+        snap = board_view.build_board_snapshot(orch, runs_root=runs_root, config_path=config_path)
+        snap["recent_drains"] = drain_mod.read_drain_runs(runs_root, release, limit=5)
+        return snap
+
+
+def handle_rpc(
+    method: str,
+    params: dict[str, Any] | None,
+    *,
+    runs_root: str,
+    config_path: str,
+) -> dict[str, Any]:
+    """Dispatch a single Console RPC operation and return a JSON-serializable dict."""
+    p = dict(params or {})
+    base_flags = ["--runs-root", runs_root, "--config", config_path]
+
+    if method == "ping":
+        return {"ok": True, "service": "release-console-rpc"}
+
+    if method == "list_releases":
+        entries = discovery.scan_releases(runs_root) if hasattr(discovery, "scan_releases") else []
+        if not entries and os.path.isdir(runs_root):
+            for name in sorted(os.listdir(runs_root), reverse=True):
+                sp = C.state_path(runs_root, name)
+                if os.path.isfile(sp):
+                    try:
+                        with C.state_lock(runs_root, name):
+                            _, orch = C.load_orch(runs_root, name, config_path)
+                            snap = board_view.build_board_snapshot(orch, runs_root=runs_root, config_path=config_path)
+                            entries.append({
+                                "release_id": snap["release_id"],
+                                "ccd": snap["ccd"],
+                                "owner_email": snap["owner_email"],
+                                "lifecycle_status": snap["lifecycle_status"],
+                                "percent": snap["percent"],
+                                "done": snap["done"],
+                                "total": snap["total"],
+                                "updated_at": snap["updated_at"],
+                            })
+                    except Exception as exc:  # noqa: BLE001
+                        entries.append({"release_id": name, "lifecycle_status": "error", "error": str(exc)})
+        prof_name, prof = env_mod.load_profile(config_path)
+        all_candidates = schedule.preview_releases(None, 3)
+        rec_idx = next((i for i, c in enumerate(all_candidates) if c.get("recommended")), 0)
+        candidates = all_candidates[rec_idx : rec_idx + 2]
+        slots = [f"{h:02d}:{m:02d}" for h, m in auto_plan.daily_window_slots("07:00-19:00/2h")]
+        return {
+            "ok": True,
+            "active_profile": prof_name,
+            "profile_summary": {
+                "subject_prefix": (prof.get("emails") or {}).get("subject_prefix", ""),
+                "teams_mode": "self" if prof_name != "prod" else "live",
+            },
+            "schedule_window": "07:00-19:00/2h",
+            "schedule_slots": slots,
+            "releases": entries,
+            "candidates": candidates,
+        }
+
+    if method == "set_profile":
+        profile = str(p.get("profile") or "").strip().lower()
+        code, out = _invoke_cli_json([*base_flags, "set-profile", "--profile", profile, "--json"])
+        if code != 0:
+            return {"ok": False, **out}
+        rel = str(p.get("release") or "").strip()
+        snap = _load_snapshot(runs_root, config_path, rel) if rel and os.path.isfile(C.state_path(runs_root, rel)) else None
+        return {"ok": True, "result": out, "snapshot": snap}
+
+    if method == "init_release":
+        argv = [*base_flags, "init", "--json"]
+        ccd_val = str(p.get("ccd") or "").strip()
+        rel_val = str(p.get("release") or ccd_val).strip()
+        if rel_val:
+            argv.extend(["--release", rel_val])
+        if ccd_val:
+            argv.extend(["--ccd", ccd_val])
+        if p.get("owner_email"):
+            argv.extend(["--owner-email", str(p["owner_email"]).strip()])
+        if p.get("timezone"):
+            argv.extend(["--timezone", str(p["timezone"]).strip()])
+        code, out = _invoke_cli_json(argv)
+        if code != 0:
+            return {"ok": False, **out}
+        rid = out.get("release_id") or rel_val
+        reconcile_out = None
+        if p.get("reconcile_ccd") and rid and (out.get("ccd_conflict") or out.get("ccd_source") == "manual"):
+            reconcile_argv = [
+                *base_flags,
+                "set-ccd",
+                "--release",
+                str(rid),
+                "--reason",
+                f"Reconcile Pipeline 3155 override with initialized CCD {out.get('ccd') or ccd_val}",
+                "--confirm",
+            ]
+            if out.get("ccd_source") == "default":
+                reconcile_argv.append("--default")
+            else:
+                reconcile_argv.extend(["--date", str(out.get("ccd") or ccd_val)])
+            rec_code, rec_res = _invoke_cli_json(reconcile_argv)
+            reconcile_out = {"ok": rec_code == 0, **(rec_res if isinstance(rec_res, dict) else {"raw": str(rec_res)})}
+            if rec_code != 0:
+                try:
+                    C.elog(runs_root, str(rid)).log(
+                        "ccd_reconcile_failed",
+                        ccd=str(out.get("ccd") or ccd_val),
+                        error=str(reconcile_out.get("error") or reconcile_out.get("message") or ""),
+                    )
+                except Exception:
+                    pass
+        if p.get("auto_verify", True) and rid:
+            _invoke_cli_json([*base_flags, "verify", "--release", str(rid), "--pending-only"])
+        snap = _load_snapshot(runs_root, config_path, str(rid)) if rid else None
+        resp = {"ok": True, "result": out, "snapshot": snap}
+        if reconcile_out is not None:
+            resp["reconcile_ccd"] = reconcile_out
+        return resp
+
+    release = str(p.get("release") or C.effective_release(runs_root, None) or "").strip()
+    if not release:
+        return {"ok": False, "error": "A `release` ID is required."}
+
+    if method == "snapshot":
+        if not os.path.isfile(C.state_path(runs_root, release)):
+            return {"ok": False, "error": f"Release '{release}' not found."}
+        return {"ok": True, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "verify_readiness":
+        argv = [*base_flags, "verify", "--release", release]
+        items = p.get("items") or ([p["item"]] if p.get("item") else [])
+        for it in items:
+            argv.extend(["--item", str(it)])
+        if p.get("pending_only"):
+            argv.append("--pending-only")
+        code, out = _invoke_cli_json(argv)
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "attest_readiness":
+        items = p.get("items") or ([p["item"]] if p.get("item") else [])
+        argv = [*base_flags, "sign", "--release", release]
+        for it in items:
+            argv.extend(["--item", str(it)])
+        if p.get("note"):
+            argv.extend(["--note", str(p["note"])])
+        code, out = _invoke_cli_json(argv)
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "resolve_readiness_item":
+        item = str(p.get("item") or "").strip()
+        mode = str(p.get("mode") or "manual").strip()
+        verb = "waive-readiness" if mode == "waived" else "complete-readiness-manually"
+        flag = "--reason" if mode == "waived" else "--note"
+        reason = str(p.get("reason") or p.get("note") or "Confirmed manually in Release Console")
+        code, out = _invoke_cli_json([*base_flags, verb, "--release", release, "--item", item, flag, reason])
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "set_ccd":
+        use_default = bool(p.get("default"))
+        date_val = str(p.get("date") or "").strip()
+        reason = str(p.get("reason") or "Reconciled CCD in Release Console").strip()
+        confirm = bool(p.get("confirm"))
+        argv = [*base_flags, "set-ccd", "--release", release, "--reason", reason]
+        if use_default:
+            argv.append("--default")
+        elif date_val:
+            argv.extend(["--date", date_val])
+        else:
+            return {"ok": False, "error": "Provide `date` (YYYY-MM-DD) or `default: true`."}
+        if confirm:
+            argv.append("--confirm")
+        code, out = _invoke_cli_json(argv)
+        return {
+            "ok": code == 0,
+            "preview": not confirm,
+            "result": out,
+            "snapshot": _load_snapshot(runs_root, config_path, release),
+        }
+
+    if method == "drain":
+        argv = [*base_flags, "drain", "--release", release, "--json"]
+        if p.get("deliver", True):
+            argv.append("--deliver")
+        if p.get("trigger") == "scheduled":
+            argv.insert(0, "--scheduled")
+        code, out = _invoke_cli_json(argv)
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "approve_gate":
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        comment = str(p.get("comment") or "Approved in Release Console")
+        # Check whether this gate uses `approve-orchestrator-gate`
+        with C.state_lock(runs_root, release):
+            _, orch = C.load_orch(runs_root, release, config_path)
+            s_def = orch.workflow.step(phase, step) if (phase and step) else None
+            approval_cmd = s_def.approval_command if s_def else None
+
+        if approval_cmd == "approve-orchestrator-gate":
+            if p.get("preview"):
+                code, out = _invoke_cli_json([
+                    *base_flags, "approve-orchestrator-gate", "--release", release,
+                    "--phase", phase, "--step", step, "--comment", comment, "--preview",
+                ])
+                return {"ok": code == 0, "preview": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+            r_hash = str(p.get("review_hash") or "").strip()
+            if not r_hash:
+                code_p, prev = _invoke_cli_json([
+                    *base_flags, "approve-orchestrator-gate", "--release", release,
+                    "--phase", phase, "--step", step, "--comment", comment, "--preview",
+                ])
+                if code_p != 0 or not prev.get("review_hash"):
+                    return {"ok": False, "error": prev.get("error") or "Could not preview orchestrator gate", "preview": prev}
+                r_hash = str(prev["review_hash"])
+            code, out = _invoke_cli_json([
+                *base_flags, "approve-orchestrator-gate", "--release", release,
+                "--phase", phase, "--step", step, "--comment", comment, "--review-hash", r_hash,
+            ])
+            return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+        argv = [*base_flags, "approve", "--release", release, "--comment", comment, "--json"]
+        if p.get("override_threshold"):
+            argv.append("--override-threshold")
+        code, out = _invoke_cli_json(argv)
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "deny_gate":
+        comment = str(p.get("comment") or "Denied in Release Console")
+        code, out = _invoke_cli_json([*base_flags, "deny", "--release", release, "--comment", comment, "--json"])
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "preview_write":
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        with C.state_lock(runs_root, release):
+            _, orch = C.load_orch(runs_root, release, config_path)
+            s_def = orch.workflow.step(phase, step)
+            handler = orch.handlers.get(phase, step)
+            write_cmd = s_def.write_command if s_def else None
+            is_notif = bool(handler.notification)
+        if is_notif:
+            argv = [*base_flags, "step-action", "--release", release, "--phase", phase, "--step", step]
+            for k, v in (p.get("params") or {}).items():
+                if v is not None and str(v).strip() != "":
+                    argv.extend(["--param", f"{k}={v}"])
+            code, out = _invoke_cli_json(argv)
+            return {"ok": code == 0, "preview": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+        if write_cmd:
+            argv = [*base_flags, write_cmd, "--release", release, "--preview"]
+            if write_cmd == "distribute-tests":
+                argv = [*base_flags, "distribute-tests", "--release", release, "--auto-roster", "--auto-oce", "--json"]
+                if p.get("oof"):
+                    argv.extend(["--oof", str(p["oof"])])
+            elif p.get("manager_approved_by"):
+                argv.extend(["--manager-approved-by", str(p["manager_approved_by"])])
+            code, out = _invoke_cli_json(argv)
+            return {"ok": code == 0, "preview": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+        return {"ok": False, "error": f"Step {phase}.{step} has no previewable write command."}
+
+    if method == "execute_write":
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        with C.state_lock(runs_root, release):
+            _, orch = C.load_orch(runs_root, release, config_path)
+            s_def = orch.workflow.step(phase, step)
+            handler = orch.handlers.get(phase, step)
+            write_cmd = s_def.write_command if s_def else None
+            is_notif = bool(handler.notification)
+        if is_notif:
+            argv = [*base_flags, "deliver-step", "--release", release, "--phase", phase, "--step", step, "--approved", "--json"]
+            for k, v in (p.get("params") or {}).items():
+                if v is not None and str(v).strip() != "":
+                    argv.extend(["--param", f"{k}={v}"])
+            code, out = _invoke_cli_json(argv)
+            return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+        if write_cmd:
+            r_hash = str(p.get("review_hash") or "").strip()
+            argv = [*base_flags, write_cmd, "--release", release]
+            if write_cmd == "distribute-tests":
+                argv.extend(["--auto-roster", "--auto-oce", "--apply", "--json"])
+                if p.get("oof"):
+                    argv.extend(["--oof", str(p["oof"])])
+                if r_hash:
+                    argv.extend(["--review-hash", r_hash])
+            else:
+                if r_hash:
+                    argv.extend(["--review-hash", r_hash])
+                if p.get("manager_approved_by"):
+                    argv.extend(["--manager-approved-by", str(p["manager_approved_by"])])
+            code, out = _invoke_cli_json(argv)
+            return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+        return {"ok": False, "error": f"Step {phase}.{step} has no executable write command."}
+
+    if method == "rerun_step":
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        reason = str(p.get("reason") or "Re-run requested from Release Console").strip()
+        argv = [
+            *base_flags, "rerun", "--release", release,
+            "--phase", phase, "--step", step, "--reason", reason,
+            "--prior-writer-stopped",
+        ]
+        for k, v in (p.get("params") or {}).items():
+            if v is not None and str(v).strip() != "":
+                argv.extend(["--param", f"{k}={v}"])
+        code, out = _invoke_cli_json(argv)
+        if code == 0 and p.get("auto_drain", True):
+            _invoke_cli_json([*base_flags, "drain", "--release", release, "--deliver", "--json"])
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "skip_step":
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        reason = str(p.get("reason") or "Skipped by release owner in Release Console").strip()
+        code, out = _invoke_cli_json([
+            *base_flags, "skip", "--release", release,
+            "--phase", phase, "--step", step, "--reason", reason, "--json",
+        ])
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "complete_manually":
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        note = str(p.get("note") or "Completed manually in Release Console").strip()
+        with C.state_lock(runs_root, release):
+            _, orch = C.load_orch(runs_root, release, config_path)
+            s_def = orch.workflow.step(phase, step)
+            is_human = bool(s_def and (s_def.is_human_action or s_def.kind.value == "attestation"))
+        if is_human:
+            argv = [*base_flags, "done", "--release", release, "--phase", phase, "--step", step, "--note", note, "--json"]
+        else:
+            argv = [*base_flags, "complete-manually", "--release", release, "--phase", phase, "--step", step, "--note", note]
+            for url in (p.get("links") or []):
+                if isinstance(url, str) and url.strip():
+                    argv.extend(["--evidence", url.strip()])
+        code, out = _invoke_cli_json(argv)
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method in ("halt", "resume"):
+        reason = str(p.get("reason") or f"{method.title()} from Release Console").strip()
+        code, out = _invoke_cli_json([*base_flags, method, "--release", release, "--reason", reason, "--json"])
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "record_skill_report":
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        skill_name = str(p.get("skill") or "").strip()
+        summary = str(p.get("summary") or "").strip()
+        report_url = str(p.get("url") or "").strip()
+        with C.state_lock(runs_root, release):
+            st, orch = C.load_orch(runs_root, release, config_path)
+            rec = st.get_step(phase, step)
+            reports = list((rec.data or {}).get("skill_reports") or [])
+            reports.append({
+                "skill": skill_name,
+                "summary": summary[:2000],
+                "url": report_url or None,
+                "at": schedule.utc_now_iso(),
+            })
+            links = [{"name": f"/{skill_name} report", "url": report_url}] if report_url else None
+            orch.annotate_step(phase, step, data={"skill_reports": reports[-10:]}, links=links)
+            C.save_state(st, runs_root, release)
+        return {"ok": True, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    return {"ok": False, "error": f"Unknown console RPC method: {method!r}"}
+
+
+def cmd_console_rpc(args) -> int:
+    runs_root = args.runs_root
+    config_path = args.config
+    if getattr(args, "stdio", False):
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            req_id = None
+            try:
+                req = json.loads(line)
+                req_id = req.get("id")
+                method = str(req.get("method") or "")
+                params = req.get("params") if isinstance(req.get("params"), dict) else {}
+                result = handle_rpc(method, params, runs_root=runs_root, config_path=config_path)
+                resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
+            except Exception as exc:  # noqa: BLE001
+                resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        return 0
+
+    params = json.loads(args.params) if getattr(args, "params", None) else {}
+    if getattr(args, "release", None):
+        params.setdefault("release", args.release)
+    out = handle_rpc(args.op, params, runs_root=runs_root, config_path=config_path)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out.get("ok") else 1
+
+
+def register(sub) -> None:
+    sp = sub.add_parser("console-rpc", help="JSON-RPC stdio / single-shot bridge for Release Console PWA")
+    sp.add_argument("--stdio", action="store_true", help="Run persistent newline-delimited JSON-RPC loop on stdio")
+    sp.add_argument("--op", default="ping", help="Single-shot operation name")
+    sp.add_argument("--release", default=None, help="Target release ID")
+    sp.add_argument("--params", default=None, help="JSON object string of operation parameters")
+    sp.set_defaults(func=cmd_console_rpc)

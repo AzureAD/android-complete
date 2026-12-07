@@ -354,7 +354,7 @@ def test_engine_holds_until_actual_assignments_and_testers_are_valid(state, inpu
         "bug_bash", step.ID, "test-executor",
         write_review={"hash": _review_hash(state, inputs), "approved_by": "test-reviewer"})
     execution_id = orch.step_execution("bug_bash", step.ID)["id"]
-    assert orch.record_scout_step(
+    assert orch.record_external_step(
         "bug_bash", step.ID, "pass", outcome.note,
         execution_id=execution_id).kind == "ran"
     assert state.is_done("bug_bash", step.ID) and "plan" not in data(state)

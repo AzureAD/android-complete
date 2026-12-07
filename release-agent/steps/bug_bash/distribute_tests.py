@@ -74,7 +74,7 @@ from orchestrator.authority import OwnStepData
 
 EVIDENCE = (OwnStepData(),)
 ID = "distribute_tests"
-KIND = "scout"
+KIND = "external"
 NAME = 'Distribute bug-bash tests across the team'
 REQUIRED_TOOLS = ('az', 'workiq')
 REQUIRES_APPROVAL = True
@@ -499,12 +499,12 @@ KNOWLEDGE = {'summary': 'Validate live Current Tester distribution and apply onl
          'reference the same shared case. Monthly investigations are never balanced as manual '
          'work, including after their points are resolved.\n',
  'who': 'The release owner supplies availability (never calendar/presence/automatic OOF '
-        'lookup). Scout asks "Is anyone OOF for this Bug Bash?" before the first preview; '
+        'lookup). Release Orchestrator asks "Is anyone OOF for this Bug Bash?" before the first preview; '
         'without an explicit answer the agent blocks and exposes only eligible names/verified '
         'UPNs. The release owner, resolved primary OCE, Jia Le He, Moumita Ghosh and Veena '
         'Soman are removed BEFORE availability choices are shown. An unresolved OCE blocks '
-        'without exposing candidates; Scout must resolve it, not ask the user to exclude it as '
-        'OOF. After that, Scout validates live ADO during `next` (an agent step), holding on '
+        'without exposing candidates; the orchestrator must resolve it, not ask the user to exclude it as '
+        'OOF. After that, the orchestrator validates live ADO during `next` (an agent step), holding on '
         'mismatches and completing only when ADO is correct. Applying reviewed corrections is '
         'a separate, explicit action that changes only Testers in the two release suites. '
         'Outcomes, completed results and shared tags are not changed by assignment '
@@ -512,7 +512,7 @@ KNOWLEDGE = {'summary': 'Validate live Current Tester distribution and apply onl
  'how': 'First resolve the current primary OCE using the ICM team configured in '
         'readiness.yaml, then run `distribute-tests --release <id> --oce <verified-upn> '
         '--json` to expose filtered candidates. For missing roster evidence, use the '
-        'discovered structured fetch route (actual MCP OR native CLI/workiq-read) for '
+        'discovered structured fetch route (Agency MCP `workiq` / `workiq-read`) for '
         "/groups?$filter=mail eq '<configured-email>'&$select=id,displayName,mail&$top=100, "
         'then '
         '/groups/<returned-id>/members?$select=id,displayName,userPrincipalName,mail&$top=100 '
@@ -522,7 +522,7 @@ KNOWLEDGE = {'summary': 'Validate live Current Tester distribution and apply onl
         'identities are accepted. Missing/denied evidence holds, never restore the removed '
         'remote registration or try another identity/transport after denial. No Azure CLI '
         'Graph or people-search substitution. Never guess the on-call UPN or silently omit '
-        'that exclusion. Ask the owner with m_ask_user: "Is anyone OOF for this Bug Bash?" '
+        'that exclusion. Prompt the owner: "Is anyone OOF for this Bug Bash?" '
         'with "Nobody is OOF" or "Exclude people"; stop and wait. For "Exclude people", show '
         'the candidate list and ask for actual names or verified UPNs (free-text), then stop '
         'and wait again. Resolve exact names uniquely against the roster; ambiguous/unknown '
@@ -579,7 +579,7 @@ KNOWLEDGE = {'summary': 'Validate live Current Tester distribution and apply onl
           {'q': 'Who is excluded?',
            'a': 'Always: jialh (Jia Le He), moghosh (Moumita Ghosh), veenasoman (Veena Soman). '
                 'The release owner and resolved primary OCE are also removed before showing '
-                'availability choices. Missing OCE means no candidate list until Scout '
+                'availability choices. Missing OCE means no candidate list until the orchestrator '
                 'resolves it. Owner-confirmed OOF removes additional eligible people per '
                 'release; Shahzaib is not a permanent exclusion. Nobody is OOF must be '
                 'explicitly confirmed too.'},

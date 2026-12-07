@@ -1,8 +1,8 @@
-"""Machine-scoped structured WorkIQ reads; no release discovery or mutations."""
+"""Machine-scoped structured WorkIQ reads via Agency MCP (`agency.exe mcp workiq`)."""
 import json
 import subprocess
 
-from orchestrator import infra, structured_fetch
+from orchestrator import structured_fetch
 
 
 def cmd_workiq_read(args):
@@ -10,7 +10,7 @@ def cmd_workiq_read(args):
         if getattr(args, "preset", None) == "roster":
             from orchestrator import m365_capabilities as M
             bundle = M.fetch_live_roster_bundle(
-                args.account, scout_root=args.scout_root, workiq_path=args.workiq_path)
+                args.account, agency_exe=getattr(args, "agency_path", None))
             payload = json.dumps(bundle, indent=2)
             if getattr(args, "output_file", None):
                 with open(args.output_file, "w", encoding="utf-8") as out:
@@ -26,13 +26,15 @@ def cmd_workiq_read(args):
         if getattr(args, "route_file", None):
             with open(args.route_file, encoding="utf-8-sig") as stream:
                 discovered = json.load(stream)
-            if not isinstance(discovered, dict) or discovered.get("kind") != "cli":
-                raise ValueError("Route file must contain the actual verified CLI discovery descriptor")
+            if not isinstance(discovered, dict) or discovered.get("kind") != "agency_mcp":
+                raise ValueError("Route file must contain a verified Agency WorkIQ discovery descriptor")
         result = structured_fetch.read(
-            infra.scout_profile_root(args.scout_root), args.account, args.entity_url,
-            preferred=args.workiq_path, discovered=discovered,
-            prefer_agency=(not args.scout_root and not args.workiq_path and not args.route_file))
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            args.account,
+            args.entity_url,
+            discovered=discovered,
+            agency_exe=getattr(args, "agency_path", None),
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({"error": str(exc), "permission_to_write": False}))
         return 1
     payload = json.dumps(result, indent=2)
@@ -46,9 +48,8 @@ def cmd_workiq_read(args):
 
 
 def register(sub):
-    parser = sub.add_parser("workiq-read", help="Read an exact entity or preset bundle through native WorkIQ fetch")
-    parser.add_argument("--scout-root", help="Actual Scout profile used for launcher discovery")
-    parser.add_argument("--workiq-path", help="Actual existing WorkIQ launcher if discovery is unresolved")
+    parser = sub.add_parser("workiq-read", help="Read an exact entity or preset bundle through Agency WorkIQ MCP")
+    parser.add_argument("--agency-path", default=None, help="Explicit agency.exe path if PATH/default discovery fails")
     parser.add_argument("--account", required=True, help="Verified signed-in release-owner address")
     parser.add_argument("--entity-url", default=None, help="Exact Graph-relative read URL")
     parser.add_argument("--preset", choices=["roster"], default=None,

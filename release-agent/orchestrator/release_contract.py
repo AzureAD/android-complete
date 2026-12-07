@@ -7,10 +7,10 @@ from enum import Enum
 class HoldKind(str, Enum):
     ACTION = "action"
     DENIED = "denied"
+    EXTERNAL = "external"
     GATE = "gate"
     IN_FLIGHT = "in_flight"
     SCHEDULED = "scheduled"
-    SCOUT = "scout"
     WAITING = "waiting"
 
 

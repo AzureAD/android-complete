@@ -14,7 +14,7 @@ from steps.lib import templating as T
 from steps.lib.context import release_ctx, resolve_recipients
 
 ID = "notice"
-KIND = "scout"
+KIND = "external"
 NAME = 'Send early release notice'
 REQUIRED_TOOLS = ('workiq',)
 REQUIRES_APPROVAL = False

@@ -18,14 +18,14 @@ def test_auto_two_types_only():
     assert types["adx_access"] == "auto"
     for iid in ("play_console_access", "saw_ame", "yubikey", "oncall_window"):
         assert types[iid] == "attest"
-    # Python/Agency-verified items have source=None; only Scout-host checks carry source="scout"
+    # Python/Agency-verified items have source=None; only external checks carry source="external"
     src = {it["id"]: it.get("source") for it in chk["items"]}
     assert src["oncall_now"] is None
     assert src["adx_access"] is None
     assert src["m365_access"] is None
     assert src["build_access"] is None
     assert src["teams_notify"] is None
-    assert src["ccd_confirmed"] == "scout"
+    assert src["ccd_confirmed"] is None
     # adx_access exposes the cluster coords for the skill to query
     adx = next(i for i in chk["items"] if i["id"] == "adx_access")
     assert adx["cluster_uri"] and adx["database"]
@@ -158,7 +158,7 @@ def test_holds_at_first_hold():
     actions = orch.run_until_gate()
     assert actions[-1].kind == "gate"
     assert actions[-1].step == "rc_report_gate"
-    assert sum(1 for a in actions if a.kind == "ran") == 11
+    assert sum(1 for a in actions if a.kind == "ran") == 13
 
 
 def test_bug_bash_posts_progress_before_native_auth_notice():
@@ -253,10 +253,10 @@ def test_full_flow_replay_completes():
         status = report["status"]
         if status == "holding_gate":
             _approve_replay_gate(orch)
-        elif report.get("scout_pending"):
+        elif report.get("external_pending"):
             phase = report["current_phase"]
-            for step in list(report["scout_pending"]):
-                orch.record_scout_step(phase, step, "pass", f"{step} done (replay)")
+            for step in list(report["external_pending"]):
+                orch.record_external_step(phase, step, "pass", f"{step} done (replay)")
         elif status == "awaiting_action":
             orch.complete_step(note="done (replay)")
         guard += 1
@@ -345,7 +345,7 @@ def test_eventlog_per_release_and_captures_interaction():
     with tempfile.TemporaryDirectory() as tmp:
         el = EventLog(tmp, "2026-10")
         el.log("release_started", mode="real")
-        el.scout_said("Readiness gate — confirm items?", kind="prompt",
+        el.agent_said("Readiness gate — confirm items?", kind="prompt",
                       options=["All confirmed", "I AM on-call"])
         el.user_said("All confirmed", kind="choice", choice="A")
         el.log("gate_approved", phase="preflight", step="flag_freeze",
@@ -354,7 +354,7 @@ def test_eventlog_per_release_and_captures_interaction():
         assert len(events) == 4
         # interaction captured with sources
         srcs = {e["source"] for e in events}
-        assert {"engine", "scout", "user"} <= srcs
+        assert {"engine", "agent", "user"} <= srcs
         # per-release file only (no aggregate attribute)
         assert el.path.endswith(os.path.join("2026-10", "events.jsonl"))
         s = summarize(events)
@@ -423,7 +423,7 @@ def test_eventlog_never_raises_on_bad_path():
     from orchestrator.eventlog import EventLog
     el = EventLog("\x00::invalid::", "x")
     el.log("release_started")   # must silently no-op, not raise
-    el.scout_said("x"); el.user_said("y")
+    el.agent_said("x"); el.user_said("y")
 
 
 
@@ -532,137 +532,98 @@ def test_reminder_holds_until_done():
 
 
 
-# ---- infra preflight (CLIs + MCP registration into Scout config) ----
+# ---- infra preflight (host-agnostic CLIs + Agency MCP verification) ----
 
 def test_infra_kusto_known_services_multicluster():
     """A kusto-style entry with known_services_from builds --known-services from
     the data list (so adding clusters is data-only, no code change)."""
     from orchestrator import infra
     import json, sys as _sys
-    with tempfile.TemporaryDirectory() as tmp:
-        cfg = os.path.join(tmp, "m-mcp-servers.json")
-        with open(cfg, "w", encoding="utf-8") as fh:
-            json.dump({"servers": {}}, fh)
-        orig = infra.scout_mcp_config_path
-        infra.scout_mcp_config_path = lambda: cfg
-        try:
-            req = {
-                "mcp_servers": [{
-                    "id": "kusto", "name": "Kusto MCP", "scout_key": "kusto",
-                    "provider": f'"{_sys.executable}" --version',
-                    "command": _sys.executable, "args": ["mcp", "kusto"],
-                    "known_services_from": "kusto_clusters",
-                }],
-                "kusto_clusters": [
-                    {"service_uri": "https://a.kusto.windows.net", "default_database": "db1", "description": "A"},
-                    {"service_uri": "https://b.kusto.windows.net", "default_database": "db2", "description": "B"},
-                ],
-            }
-            infra.ensure_mcp_servers(req, register=True)
-            args = json.load(open(cfg, encoding="utf-8"))["servers"]["kusto"]["config"]["args"]
-            assert "--known-services" in args
-            known = json.loads(args[args.index("--known-services") + 1])
-            assert [k["service_uri"] for k in known] == [
-                "https://a.kusto.windows.net", "https://b.kusto.windows.net"]
-        finally:
-            infra.scout_mcp_config_path = orig
+    req = {
+        "mcp_servers": [{
+            "id": "kusto", "name": "Kusto MCP",
+            "provider": f'"{_sys.executable}" --version',
+            "command": _sys.executable, "args": ["mcp", "kusto"],
+            "known_services_from": "kusto_clusters",
+        }],
+        "kusto_clusters": [
+            {"service_uri": "https://a.kusto.windows.net", "default_database": "db1", "description": "A"},
+            {"service_uri": "https://b.kusto.windows.net", "default_database": "db2", "description": "B"},
+        ],
+    }
+    res = infra.check_mcp_servers(req)
+    assert res[0]["status"] == "present"
+    args = res[0]["args"]
+    assert "--known-services" in args
+    known = json.loads(args[args.index("--known-services") + 1])
+    assert [k["service_uri"] for k in known] == [
+        "https://a.kusto.windows.net", "https://b.kusto.windows.net"]
 
 
-
-
-def test_infra_scout_missing_blocks_registration(monkeypatch=None):
-    """When Scout isn't installed, infra.run reports scout_missing and does NOT
-    register MCP servers (there's no config to write to)."""
+def test_infra_agency_missing_blocks_setup():
+    """When Agency CLI isn't installed, infra.run reports launcher_missing and requests --agency-path."""
     from orchestrator import infra
-    import os as _os
-    orig = infra.os.path.isdir
-    # force ~/.scout to look absent
-    infra.os.path.isdir = lambda p: False if p.endswith(".scout") else orig(p)
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            reqp = os.path.join(tmp, "requirements.yaml")
-            with open(reqp, "w", encoding="utf-8") as fh:
-                fh.write("requirements: []\n"
-                         "mcp_servers:\n"
-                         "  - id: icm\n    name: ICM\n    scout_key: icm\n"
-                         "    provider: 'python --version'\n    command: python\n    args: []\n")
-            rep = infra.run(reqp, register=True)
-            assert rep["scout_present"] is False
-            assert rep["ok"] is False
-            assert rep["mcp_servers"][0]["status"] == "scout_missing"
-    finally:
-        infra.os.path.isdir = orig
-
-
-
-
-def test_infra_registers_missing_mcp():
-    """infra.ensure_mcp_servers adds a missing server (whose launcher exists) into
-    a Scout config, backing it up, reports 'registered'; a second pass is 'present'."""
-    from orchestrator import infra
-    import json, sys as _sys
     with tempfile.TemporaryDirectory() as tmp:
-        cfg = os.path.join(tmp, "m-mcp-servers.json")
-        with open(cfg, "w", encoding="utf-8") as fh:
-            json.dump({"servers": {}}, fh)
-        orig = infra.scout_mcp_config_path
-        infra.scout_mcp_config_path = lambda: cfg
-        try:
-            req = {"mcp_servers": [{
-                "id": "demo", "name": "Demo MCP", "scout_key": "demo",
-                "provider": f'"{_sys.executable}" --version',
-                "command": _sys.executable, "args": ["-m", "demo"],
-            }]}
-            assert infra.ensure_mcp_servers(req, register=False)[0]["status"] == "would_register"
-            r1 = infra.ensure_mcp_servers(req, register=True)
-            assert r1[0]["status"] == "registered"
-            d = json.load(open(cfg, encoding="utf-8"))
-            assert "demo" in d["servers"]
-            assert d["servers"]["demo"]["config"]["command"] == _sys.executable
-            assert any(f.startswith("m-mcp-servers.json.bak-") for f in os.listdir(tmp))
-            assert infra.ensure_mcp_servers(req, register=True)[0]["status"] == "present"
-        finally:
-            infra.scout_mcp_config_path = orig
+        missing_exe = os.path.join(tmp, "missing-agency.exe")
+        reqp = os.path.join(tmp, "requirements.yaml")
+        with open(reqp, "w", encoding="utf-8") as fh:
+            fh.write("requirements: []\n"
+                     "mcp_servers:\n"
+                     "  - id: icm\n    name: ICM\n    launcher: agency\n"
+                     f"    command: '{missing_exe}'\n    args: ['mcp', 'icm']\n"
+                     "    tools: [get_my_icm_context]\n")
+        rep = infra.run(reqp, agency_path=missing_exe)
+        assert rep["agency_path"] is None
+        assert rep["ok"] is False
+        assert rep["mcp_servers"][0]["status"] == "launcher_missing"
+        assert rep["path_requests"][0]["flag"] == "--agency-path"
 
 
-
-
-def test_infra_registers_declared_tools_allowlist():
-    """A server declaring a `tools` list is registered WITH it (Scout drops
-    command-based servers whose allowlist is empty); no `tools` → []."""
+def test_infra_checks_command_mcp_presence():
+    """infra.check_mcp_servers verifies a command MCP server without writing host dotfiles."""
     from orchestrator import infra
-    import json, sys as _sys
-    with tempfile.TemporaryDirectory() as tmp:
-        cfg = os.path.join(tmp, "m-mcp-servers.json")
-        with open(cfg, "w", encoding="utf-8") as fh:
-            json.dump({"servers": {}}, fh)
-        orig = infra.scout_mcp_config_path
-        infra.scout_mcp_config_path = lambda: cfg
-        try:
-            req = {"mcp_servers": [
-                {"id": "teams", "name": "Teams MCP", "scout_key": "teams",
-                 "provider": f'"{_sys.executable}" --version',
-                 "command": _sys.executable, "args": ["-m", "teams"],
-                 "tools": ["CreateChat", "AddChatMember", "SendMessageToChat"]},
-                {"id": "bare", "name": "Bare MCP", "scout_key": "bare",
-                 "provider": f'"{_sys.executable}" --version',
-                 "command": _sys.executable, "args": ["-m", "bare"]},
-            ]}
-            infra.ensure_mcp_servers(req, register=True)
-            d = json.load(open(cfg, encoding="utf-8"))
-            assert d["servers"]["teams"]["tools"] == ["CreateChat", "AddChatMember", "SendMessageToChat"]
-            assert d["servers"]["bare"]["tools"] == []      # no declaration → empty
-        finally:
-            infra.scout_mcp_config_path = orig
+    import sys as _sys
+    req = {"mcp_servers": [{
+        "id": "demo", "name": "Demo MCP",
+        "provider": f'"{_sys.executable}" --version',
+        "command": _sys.executable, "args": ["-m", "demo"],
+    }]}
+    r1 = infra.check_mcp_servers(req)
+    assert r1[0]["status"] == "present"
+    assert r1[0]["command"] == _sys.executable
+    assert r1[0]["args"] == ["-m", "demo"]
 
 
+def test_infra_checks_declared_tools_allowlist():
+    """A server declaring a `tools` list preserves it; missing readiness_tools report capabilities_missing."""
+    from orchestrator import infra
+    import sys as _sys
+    req = {"mcp_servers": [
+        {"id": "teams", "name": "Teams MCP",
+         "provider": f'"{_sys.executable}" --version',
+         "command": _sys.executable, "args": ["-m", "teams"],
+         "readiness_tools": ["CreateChat"],
+         "tools": ["CreateChat", "AddChatMember", "SendMessageToChat"]},
+        {"id": "bare", "name": "Bare MCP",
+         "provider": f'"{_sys.executable}" --version',
+         "command": _sys.executable, "args": ["-m", "bare"]},
+        {"id": "incomplete", "name": "Incomplete MCP",
+         "provider": f'"{_sys.executable}" --version',
+         "command": _sys.executable, "args": ["-m", "inc"],
+         "readiness_tools": ["RequiredTool"],
+         "tools": ["OtherTool"]},
+    ]}
+    res = {r["id"]: r for r in infra.check_mcp_servers(req)}
+    assert res["teams"]["status"] == "present"
+    assert res["teams"]["tools"] == ["CreateChat", "AddChatMember", "SendMessageToChat"]
+    assert res["bare"]["status"] == "present"
+    assert res["bare"]["tools"] == []
+    assert res["incomplete"]["status"] == "capabilities_missing"
 
 
 def test_all_command_mcps_ship_nonempty_tool_allowlists():
     """GUARDRAIL: every command-based MCP in requirements.yaml must ship a NON-EMPTY
-    `tools` allowlist — an empty list risks Scout silently dropping the server on a
-    first-load hiccup. (Builtins auto-discover and are exempt, but requirements.yaml
-    also lists HTTP servers, which use host discovery instead.)"""
+    `tools` allowlist."""
     from orchestrator import infra
     root = os.path.dirname(os.path.abspath(__file__))
     req = infra.load_requirements(os.path.join(os.path.dirname(root), "config", "requirements.yaml"))
@@ -670,37 +631,25 @@ def test_all_command_mcps_ship_nonempty_tool_allowlists():
         if m.get("type", "command") != "command":
             continue
         tools = m.get("tools") or []
-        assert len(tools) >= 1, f"MCP '{m.get('scout_key')}' has an empty tools allowlist"
+        assert len(tools) >= 1, f"MCP '{m.get('id')}' has an empty tools allowlist"
     # spot-check the ones we care about
-    by = {m["scout_key"]: m for m in req["mcp_servers"]}
+    by = {m["id"]: m for m in req["mcp_servers"]}
     assert "get_on_call_schedule_by_team_id" in by["icm"]["tools"]   # readiness.oncall_now
     assert "kusto_query" in by["kusto"]["tools"]                     # readiness.adx_access
     assert "sharepoint" not in by                                    # SharePoint upload step removed
 
 
-
-
-def test_infra_provider_missing_not_registered():
-    """If the launcher/provider is absent, infra must NOT register a broken server."""
+def test_infra_provider_missing_not_ready():
+    """If the launcher/provider is absent, infra reports provider_missing / launcher_missing."""
     from orchestrator import infra
-    import json
     with tempfile.TemporaryDirectory() as tmp:
-        cfg = os.path.join(tmp, "m-mcp-servers.json")
-        with open(cfg, "w", encoding="utf-8") as fh:
-            json.dump({"servers": {}}, fh)
-        orig = infra.scout_mcp_config_path
-        infra.scout_mcp_config_path = lambda: cfg
-        try:
-            req = {"mcp_servers": [{
-                "id": "ghost", "name": "Ghost MCP", "scout_key": "ghost",
-                "provider": "nonexistent-launcher-xyz --version",
-                "command": os.path.join(tmp, "nope.exe"), "args": [],
-            }]}
-            r = infra.ensure_mcp_servers(req, register=True)
-            assert r[0]["status"] in ("provider_missing", "launcher_missing")
-            assert "ghost" not in json.load(open(cfg, encoding="utf-8"))["servers"]
-        finally:
-            infra.scout_mcp_config_path = orig
+        req = {"mcp_servers": [{
+            "id": "ghost", "name": "Ghost MCP",
+            "provider": "nonexistent-launcher-xyz --version",
+            "command": os.path.join(tmp, "nope.exe"), "args": [],
+        }]}
+        r = infra.check_mcp_servers(req)
+        assert r[0]["status"] in ("provider_missing", "launcher_missing")
 
 
 
@@ -858,22 +807,22 @@ def test_failing_agent_requires_skip_override_not_done():
 # ---- notification channels (email + Teams) ----
 
 def test_notifications_config_defaults_and_target():
-    """Missing file → email only, Teams off. Default target is the Scout bot; an
-    explicit chat id passes through."""
+    """Missing file → email only, Teams off. Teams requires an explicit chatId when enabled."""
     from orchestrator import notifications as N
+    import pytest
     cfg = N.load_config("no/such/phases.yaml")     # file absent → defaults
     assert cfg["channels"] == {"email": True, "teams": False}
-    # Scout-bot delivery (default + aliases)
-    for t in ("scout", "self", "me", "owner", "bot"):
-        d = N.teams_delivery({"channels": {"teams": True}, "teams": {"target": t}}, "<b>x</b>", "x")
-        assert d["via"] == "scout_bot" and d["text"] == "x"
+    # Non-chatId targets are rejected when Teams delivery is enabled
+    for t in ("", "self", "me", "owner", "bot"):
+        with pytest.raises(ValueError, match="chatId"):
+            N.teams_delivery({"channels": {"teams": True}, "teams": {"target": t}}, "<b>x</b>", "x")
     # explicit chat id → workiq html chat block
     d2 = N.teams_delivery({"channels": {"teams": True}, "teams": {"target": "19:abc@thread.v2"}},
                           "<b>hi</b>", "hi")
     assert d2["via"] == "chat" and d2["chatId"] == "19:abc@thread.v2"
     assert d2["contentType"] == "html" and "hi" in d2["content"]
     # teams off → no delivery
-    assert N.teams_delivery({"channels": {"teams": False}, "teams": {"target": "scout"}}, "h", "m") is None
+    assert N.teams_delivery({"channels": {"teams": False}, "teams": {"target": ""}}, "h", "m") is None
 
 
 # ---- Phase 2 (build_verify) — RC pipeline verification ----
@@ -925,18 +874,18 @@ def test_stage_completion_uses_latest_stage_attempt():
 
 
 def test_agent_steps_render_as_automatic_not_pending():
-    """UX contract: engine-run agent steps ('auto') read IDENTICALLY to skill-run scout
-    steps — 'Scout runs this — automatic', 🤖 — so a human never sees a confusing
+    """UX contract: engine-run agent steps ('auto') read IDENTICALLY to external
+    steps — 'Orchestrator runs this — automatic', 🤖 — so a human never sees a confusing
     'Pending' next to 'automatic' for work that needs no action. 'Pending' stays distinct
     (a human step still to come)."""
     from orchestrator import render
-    assert render._STEP_STATE_WORD["auto"] == render._STEP_STATE_WORD["scout"] == \
-        "Scout runs this — automatic"
-    assert render._STEP_ICON["auto"] == render._STEP_ICON["scout"] == "🤖"
+    assert render._STEP_STATE_WORD["auto"] == render._STEP_STATE_WORD["external"] == \
+        "Orchestrator runs this — automatic"
+    assert render._STEP_ICON["auto"] == render._STEP_ICON["external"] == "🤖"
     assert render._STEP_STATE_WORD["pending"] != render._STEP_STATE_WORD["auto"]
 
     # And the classifier tags the (pending, engine-run) build_verify agent steps as 'auto',
-    # the scout email as 'scout', never 'pending'. Force Phases 0-1 done so build_verify is
+    # the external email as 'external', never 'pending'. Force Phases 0-1 done so build_verify is
     # the current phase with its steps still pending.
     from orchestrator.state import StepState
     st, orch = _mock_orch({}, as_of="2026-07-09")     # build_verify anchor CCD+1 → due
@@ -956,9 +905,10 @@ def test_agent_steps_render_as_automatic_not_pending():
     steps_mid = {s["id"]: s for s in orch.status_report()["current_steps"]}
     assert steps_mid["telemetry_verify"]["state"] == "auto"
     assert steps_mid["rc_report_notify"]["state"] == "pending"
+    orch.state.set_step("build_verify", "auth_ecs_ui", StepState(status="done", by="test"))
     orch.state.set_step("build_verify", "telemetry_verify", StepState(status="done", by="test"))
     steps_after = {s["id"]: s for s in orch.status_report()["current_steps"]}
-    assert steps_after["rc_report_notify"]["state"] == "scout"
+    assert steps_after["rc_report_notify"]["state"] == "external"
 
 
 
@@ -1222,27 +1172,25 @@ def test_init_captures_owner_timezone(monkeypatch):
 
 
 
-def test_scout_pending_exposed_and_action_is_not_scout():
-    """REGRESSION GUARD: pending scout steps are surfaced in `scout_pending` for the
-    skill to run, and are NEVER the `action` (user-hold) cue nor announced as an
-    'Action needed now' in the digest — that's what made scout steps silently stall."""
+def test_external_pending_exposed_and_action_is_not_external():
+    """REGRESSION GUARD: pending external steps are surfaced in `external_pending`,
+    and are NEVER the `action` (user-hold) cue nor announced as an
+    'Action needed now' in the digest."""
     from orchestrator import render
     st, orch = _orch(signed=False)
     _pass_scout_checks(orch); orch.gate.sign()
     orch.run_until_gate()
     rep = orch.status_report()
-    assert set(rep["scout_pending"]) == {"notice", "flight_reminder", "lockdown"}
-    # action (if any) is a genuine user hold, never a scout step
+    assert set(rep["external_pending"]) == {"notice", "flight_reminder"}
+    # action (if any) is a genuine user hold, never an external step
     if rep["action"]:
-        assert rep["action"]["step"] not in ("notice", "flight_reminder", "lockdown")
+        assert rep["action"]["step"] not in ("notice", "flight_reminder")
 
 
-
-
-def test_current_steps_label_scout_not_user_action():
-    """REGRESSION: a scout step that is the current cursor under awaiting_action must
-    render as 'Scout runs this' — NOT 'Do this — then mark done' (a human reminder).
-    All three Phase-1 (ccd) steps are scout, so none should look like a user to-do."""
+def test_current_steps_label_external_not_user_action():
+    """REGRESSION: an external step that is the current cursor under awaiting_action must
+    render as 'Orchestrator runs this' — NOT 'Do this — then mark done' (a human reminder).
+    All Phase-1 (ccd) external steps render as automatic, never a user to-do."""
     from datetime import date
     from orchestrator import render
     _stub_build_defs("pass")
@@ -1253,37 +1201,33 @@ def test_current_steps_label_scout_not_user_action():
     orch.run_until_gate()
     r = orch.status_report()
     assert r["current_phase"] == "ccd"
-    # every current step is automatic/scout/pending — never a human 'reminder'
+    # every current step is automatic/external/pending — never a human 'reminder'
     for s in r["current_steps"]:
-        assert s["state"] in ("scout", "auto", "pending"), f"{s['id']} state={s['state']}"
+        assert s["state"] in ("external", "auto", "pending"), f"{s['id']} state={s['state']}"
         assert s["reminder"] is False
     # and it's never surfaced as a user action
     assert r["action"] is None
-    assert r["scout_pending"] == [
+    assert r["external_pending"] == [
         s.id for s in orch.workflow.phase("ccd").steps
         if s.kind.value == "external" and not s.depends_on
     ]
-    # the rendered current-phase table says 'Scout runs this', never 'Do this'
+    # the rendered current-phase table says 'Orchestrator runs this', never 'Do this'
     view = render.status_view(r)
-    assert "Scout work remains" in view or "Scout action pending" in view
+    assert "Automated work remains" in view
     assert "Action needed from you" not in view
-    assert "Scout runs this" in view
+    assert "Orchestrator runs this" in view
     assert "Do this — then mark done" not in view
 
 
-
-
-def test_scout_pending_empty_when_all_scout_done():
-    """Once the skill has run every scout step, scout_pending is empty."""
-    st, orch = _orch()   # _orch clears phase-0 scout + ccd scout via helpers
+def test_external_pending_empty_when_all_external_done():
+    """Once every external step has run, external_pending is empty."""
+    st, orch = _orch()   # _orch clears phase-0 + ccd external steps via helpers
     orch.run_until_gate()
-    assert orch.status_report()["scout_pending"] == []
+    assert orch.status_report()["external_pending"] == []
 
 
-
-
-def test_scout_steps_declare_outbound_effect():
-    """Every notification/write scout step in Phases 0-1 carries outbound=True, while a
+def test_external_steps_declare_outbound_effect():
+    """Every notification/write external step in Phases 0-1 carries outbound=True, while a
     local gather-then-decide step like lockdown carries outbound=False."""
     from orchestrator.outcomes import as_dict
     import steps as _steps
@@ -1346,7 +1290,7 @@ def test_terminal_step_dispatch_does_not_rebuild_payload(tmp_path, capsys, monke
             st = ReleaseState(release_id=rid, ccd="2026-09-09")
             Orchestrator(CONFIG, st, step_defaults={})
             st.set_step(phase, sid, StepState(status=status, completed_at="original",
-                                            note="original evidence", by="scout",
+                                            note="original evidence", by="external",
                                             links=[{"name": "receipt", "url": "https://example.com/receipt"}],
                                             data={"message_id": "original"}))
             path = tmp_path / rid / "release-state.json"
@@ -1406,35 +1350,33 @@ def test_engine_preserves_terminal_records_until_explicit_reopen():
         st = ReleaseState(release_id="replay")
         _ready_state(st)
         original = StepState(status=status, completed_at="original", note="evidence",
-                             by="scout", data={"message_id": "123"})
+                             by="external", data={"message_id": "123"})
         st.set_step("preflight", "notice", original)
         orch = Orchestrator(CONFIG, st, step_defaults={})
         before = deepcopy(st.steps)
         assert orch.complete_step("preflight", "notice", "replace").kind == "idle"
-        assert orch.record_scout_step("preflight", "notice", "pass", "replace").kind == "idle"
-        assert orch.record_scout_step("preflight", "notice", "attention", "late failure").kind == "idle"
+        assert orch.record_external_step("preflight", "notice", "pass", "replace").kind == "idle"
+        assert orch.record_external_step("preflight", "notice", "attention", "late failure").kind == "idle"
         assert st.steps == before
         orch.reopen_step("preflight", "notice", "Explicit retry")
         assert orch.completed_step_outcome("preflight", "notice") is None
-        assert orch.record_scout_step("preflight", "notice", "pass", "New execution").kind == "ran"
-
-
+        assert orch.record_external_step("preflight", "notice", "pass", "New execution").kind == "ran"
 
 
 def test_parallel_autos_run_despite_pending_holds():
-    """Independent auto steps (breaking/cg/cron) complete even while scout/attest
+    """Independent auto steps (breaking/cg/cron) complete even while external/attest
     steps are still holding — a hold no longer blocks its siblings."""
     st, orch = _orch(signed=False)
     _pass_scout_checks(orch)
     orch.gate.sign()
-    # nothing cleared: notice/flight/lockdown (scout) + vitals (attest) all hold
+    # nothing cleared: notice/flight/lockdown (external) + vitals (attest) all hold
     orch.run_until_gate()
     # yet the independent auto agents ran to completion
     for sid in ("breaking", "cg", "cron"):
         assert st.is_done("preflight", sid), sid
     report = orch.status_report()
     assert report["pending_human"] == ["preflight.vitals"]
-    assert set(report["scout_pending"]) == {"notice", "flight_reminder", "lockdown"}
+    assert set(report["external_pending"]) == {"notice", "flight_reminder"}
 
 
 
@@ -1466,7 +1408,7 @@ def test_oneauth_write_access_probe():
     finally:
         P._ado_rest_get, P._ado_rest_send = og, os_
     assert granted, d
-    assert "user/pedroro/scout-oneauth-access-check" in calls[0]["name"]
+    assert "user/pedroro/release-agent-oneauth-access-check" in calls[0]["name"]
     assert calls[0]["newObjectId"] == tip                 # create -> tip
     assert calls[-1]["newObjectId"] == "0" * 40           # cleanup -> delete
 
@@ -1496,17 +1438,15 @@ def test_local_mock_blocks_agent_step():
 
 
 
-def test_local_mock_completes_scout_step():
-    """A mock `outcome: done` on a scout step auto-resolves it during `next` — the
-    skill is never asked to send — while other scout steps still hold."""
+def test_local_mock_completes_external_step():
+    """A mock `outcome: done` on an external step auto-resolves it during `next` —
+    while other external steps still hold."""
     st, orch = _mock_orch({"preflight.notice": {"outcome": "done", "note": "mocked send"}})
     orch.run_until_gate()
     assert st.is_done("preflight", "notice")
     assert "preflight.notice" not in orch.status_report()["pending_human"]
     assert st.get_step("preflight", "notice").note == "mocked send"
-    assert "flight_reminder" in orch.status_report()["scout_pending"]
-
-
+    assert "flight_reminder" in orch.status_report()["external_pending"]
 
 
 def test_local_mock_applies_to_later_phases():
@@ -1518,7 +1458,7 @@ def test_local_mock_applies_to_later_phases():
     _clear_phase0_scout(orch)          # advance out of Phase 0
     orch.run_until_gate()
     assert st.get_step("ccd", "final_reminder").status == "blocked"
-    assert "final_reminder" not in orch.status_report()["scout_pending"]  # blocked mock
+    assert "final_reminder" not in orch.status_report()["external_pending"]  # blocked mock
     assert "ccd.final_reminder" in orch.status_report()["pending_human"]
     assert st.get_step("ccd", "final_reminder").note == "mocked P1"
 
@@ -1537,15 +1477,15 @@ def test_local_mock_input_feeds_real_logic():
     assert "preflight.cg" in orch.status_report()["pending_human"]
 
 
-def test_parallel_auto_block_keeps_independent_scout_work_eligible():
-    """A CG block must not hide unrelated browser/notification work from the skill."""
+def test_parallel_auto_block_keeps_independent_external_work_eligible():
+    """A CG block must not hide unrelated browser/notification work."""
     st, orch = _mock_orch({"preflight.cg": {"alerts": [
         {"severity": "critical", "alertState": "active", "title": "CVE-2026-1"}]}},
         as_of="2026-07-01")
     orch.run_until_gate()
     report = orch.status_report()
     assert st.get_step("preflight", "cg").status == "blocked"
-    assert {"notice", "flight_reminder", "lockdown"} <= set(report["scout_pending"])
+    assert {"notice", "flight_reminder"} <= set(report["external_pending"])
 
 
 def test_phase0_human_confirmations_are_ordered_last():
@@ -1766,32 +1706,30 @@ def test_step_modules_and_config_stay_in_sync():
     assert discovered, "no step modules discovered — auto-discovery broke"
     for key, mod in discovered.items():
         assert isinstance(getattr(mod, "ID", None), str) and mod.ID
-        assert getattr(mod, "KIND", None) in ("agent", "scout", "human", "attest", "gate"), key
+        assert getattr(mod, "KIND", None) in ("agent", "external", "human", "attest", "gate"), key
         assert callable(getattr(mod, "build", None)), key
     catalog = HandlerCatalog.compile(workflow, steps.get_step)
     assert set(catalog.handler_by_key) == set(workflow.step_by_key)
 
 
-
-
-def test_pending_scout_step_is_not_a_user_action():
-    """A pending scout step (Scout scrapes/sends it, e.g. lockdown) must NOT render
-    as 'Your action' — it's Scout's automatic work. It shows status 'scout' and is
+def test_pending_external_step_is_not_a_user_action():
+    """A pending external step (e.g. notice) must NOT render
+    as 'Your action' — it's automatic work. It shows status 'external' and is
     not flagged needs_owner. Only when it BLOCKS does it become a user task."""
-    st, orch = _mock_orch({})            # nothing mocked; lockdown holds as scout
+    st, orch = _mock_orch({})            # nothing mocked; notice holds as external
     orch.run_until_gate()
-    ld = next(s for s in orch.status_report()["active_phase"]["steps"]
-              if s["id"] == "lockdown")
-    assert ld["status"] == "scout" and not ld["needs_owner"]
+    nt = next(s for s in orch.status_report()["active_phase"]["steps"]
+              if s["id"] == "notice")
+    assert nt["status"] == "external" and not nt["needs_owner"]
     # attest steps ARE user tasks (contrast) — still flagged
     vt = next(s for s in orch.status_report()["active_phase"]["steps"]
               if s["id"] == "vitals")
     assert vt["needs_owner"]
-    # a scout step recorded as attention (overlap) DOES become a user task
-    orch.record_scout_step("preflight", "lockdown", "attention", "CCOA overlap — shift CCD")
-    ld2 = next(s for s in orch.status_report()["active_phase"]["steps"]
-               if s["id"] == "lockdown")
-    assert ld2["status"] == "blocked" and ld2["needs_owner"]
+    # an external step recorded as attention DOES become a user task
+    orch.record_external_step("preflight", "notice", "attention", "Delivery failed — review")
+    nt2 = next(s for s in orch.status_report()["active_phase"]["steps"]
+               if s["id"] == "notice")
+    assert nt2["status"] == "blocked" and nt2["needs_owner"]
 
 
 

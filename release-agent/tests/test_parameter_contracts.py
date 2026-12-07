@@ -31,7 +31,7 @@ class Inputs:
 
 def _input_handler(**overrides):
     return _catalog(_module(
-        KIND="scout", EFFECT_MODE=None, PARAMETERS={"build": Inputs},
+        KIND="external", EFFECT_MODE=None, PARAMETERS={"build": Inputs},
         build=lambda ctx: NeedsSkill("fake_tool", payload={"message": ctx.parameters.message}),
         **overrides), kind="external").get("phase", "work")
 
@@ -269,7 +269,7 @@ def test_real_catalog_compiles_models_without_binding_any_provider(monkeypatch):
     NeedsSkill("tool", payload=[]), NeedsSkill("tool", outbound="yes"),
 ])
 def test_bad_build_results_are_step_and_role_specific(value):
-    handler = _catalog(_module(KIND="scout", EFFECT_MODE=None, build=lambda ctx, result=value: result),
+    handler = _catalog(_module(KIND="external", EFFECT_MODE=None, build=lambda ctx, result=value: result),
                        kind="external").get("phase", "work")
     with pytest.raises(HandlerContractError, match="phase.work build: invalid return"):
         handler.build(_context(handler))
@@ -308,7 +308,7 @@ def test_effect_capability_return_contracts(role, result):
 
 def test_invalid_step_action_params_fail_before_services_evidence_and_guard(tmp_path, monkeypatch):
     calls = []
-    module = SimpleNamespace(ID="check", KIND="scout", build=lambda ctx: calls.append(ctx) or Done())
+    module = SimpleNamespace(ID="check", KIND="external", build=lambda ctx: calls.append(ctx) or Done())
     orch = _orch(tmp_path, lambda p, s: module if s == "check" else None, _config("external"))
     monkeypatch.setattr(orch, "step_action_guard", lambda *_: pytest.fail("must validate parameters first"))
     monkeypatch.setattr("orchestrator.service_adapters.production_services",
@@ -327,7 +327,7 @@ def test_cli_rejects_empty_duplicate_and_malformed_names(pairs):
 
 def test_changed_parameters_change_the_exact_notification_review_hash(tmp_path):
     module = SimpleNamespace(
-        ID="check", KIND="scout", NOTIFICATION=True, PARAMETERS={"build": Inputs},
+        ID="check", KIND="external", NOTIFICATION=True, PARAMETERS={"build": Inputs},
         build=lambda ctx: NeedsSkill(
             "workiq_send_chat_message", payload={"chatId": "verified-chat", "content": ctx.parameters.message},
             record_as="check", outbound=True),

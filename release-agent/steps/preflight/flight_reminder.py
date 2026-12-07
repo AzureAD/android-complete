@@ -3,7 +3,7 @@
 Four checklist reminders (local flights · flight pre-mortems · user-facing
 strings by CCD-7 · feature-flag freeze / default-OFF review) folded into ONE
 Teams message to the Android Core Team. Posting to Teams needs the WorkIQ MCP the
-engine can't reach, so this is a `scout` step: `build()` resolves the message +
+engine can't reach, so this is an `external` step: `build()` resolves the message +
 target and returns a NeedsSkill(workiq_send_chat_message) for the skill to send.
 
 Posts to the configured Android Core Team target from `config/environment.yaml`
@@ -21,7 +21,7 @@ from steps.lib.context import release_ctx, resolve_chat_target, SELF_CHAT_ID
 from tools.coordinates import coords
 
 ID = "flight_reminder"
-KIND = "scout"
+KIND = "external"
 NAME = 'Send feature-owner reminders (flights · strings · flag-freeze)'
 REQUIRED_TOOLS = ('workiq',)
 REQUIRES_APPROVAL = False
@@ -91,7 +91,7 @@ KNOWLEDGE = {'summary': 'Post the combined feature-owner reminders to the Androi
  'what': 'One Teams message with four reminders as code complete approaches: update local '
          'flights, write flight pre-mortem docs, merge user-facing strings by CCD-7, and '
          'complete the feature-flag freeze / default-OFF review.\n',
- 'how': 'Scout uses `notification prepare --release <id> --source step --phase preflight '
+ 'how': 'Release Orchestrator uses `notification prepare --release <id> --source step --phase preflight '
         '--step flight_reminder`, reviews and claims the hash, posts only the claimed payload, '
         'then acknowledges with `notification result`. A raw preview is not send permission. '
         'Under `active_profile: test` in `config/environment.yaml`, posts go to self-chat.\n',

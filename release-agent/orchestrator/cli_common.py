@@ -158,7 +158,7 @@ def emit(runs_root: str, release: str, text: str, kind: str = "message", options
     so we don't bloat events.jsonl with repeated multi-KB table snapshots."""
     print(text)
     try:
-        elog(runs_root, release).scout_said(
+        elog(runs_root, release).agent_said(
             log_text if log_text is not None else text, kind=kind, options=options)
     except Exception:
         pass
@@ -176,7 +176,7 @@ def log_actions(el: EventLog, actions, state=None):
     When `state` is provided, phase/step events are enriched with the step's recorded
     OUTCOME — `status` (done/blocked/skipped) and `note` (the actual result or block
     reason) — so the event log is self-contained and queryable without scraping the
-    rendered `scout_output` blobs. A step that ran but recorded a block is logged as
+    rendered `agent_output` blobs. A step that ran but recorded a block is logged as
     `step_blocked` (not `step_ran`) so failures are directly filterable."""
     events = {
         "ran": "step_ran", "gate": "gate_hold", "reminder": "reminder_hold",

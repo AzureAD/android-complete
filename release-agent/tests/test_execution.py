@@ -331,7 +331,7 @@ def test_parallel_phase_waits_on_reserved_step_without_running_it(run):
     assert orch.reserve_step("preflight", "notice", action, "A").kind == "needs_skill"
     result = orch.run_until_gate()[-1]
     assert result.kind == "waiting" and result.step == "notice"
-    assert orch.scout_pending_steps() == []
+    assert orch.external_pending_steps() == []
 
 
 def test_direct_engine_reservation_enforces_ownership(run):
@@ -343,11 +343,11 @@ def test_direct_engine_reservation_enforces_ownership(run):
     before = copy.deepcopy(st.steps)
     assert orch.reserve_step("ccd", sid, action, "B").kind == "blocked"
     with pytest.raises(ValueError, match="owning execution"):
-        orch.record_scout_step("ccd", sid, "pass")
+        orch.record_external_step("ccd", sid, "pass")
     with pytest.raises(ValueError, match="owning execution"):
-        orch.record_scout_step("ccd", sid, "pass", refresh=True)
+        orch.record_external_step("ccd", sid, "pass", refresh=True)
     assert st.steps == before
-    assert sid not in orch.scout_pending_steps()
+    assert sid not in orch.external_pending_steps()
 
 
 def test_interrupted_execution_never_instructs_an_automatic_repeat(run, capsys):

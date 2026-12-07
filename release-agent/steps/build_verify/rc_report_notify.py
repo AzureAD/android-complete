@@ -1,7 +1,7 @@
-"""Post the RC verification summary and pipeline links directly from captured evidence.
+"""Email the rich HTML RC verification report directly from captured Phase-2 evidence.
 
-Composes the RC summary directly from captured Phase-2 pipeline evidence without any
-SharePoint upload step. Confirmed delivery stores report_lineage and gate_preconditions
+Composes the RC verification report directly from captured Phase-2 pipeline evidence without
+any SharePoint upload step. Confirmed delivery stores report_lineage and gate_preconditions
 in this step's data; quality recommendations never auto-approve or veto the human gate.
 """
 from __future__ import annotations
@@ -12,9 +12,9 @@ from orchestrator.step_context import StepContext
 from steps.build_verify import rc_report as R, _rc_report_rendering as H
 
 ID = "rc_report_notify"
-KIND = "scout"
-NAME = 'Post RC verification report summary to Teams'
-REQUIRED_TOOLS = ('microsoft_teams', 'workiq')
+KIND = "external"
+NAME = 'Send RC verification report to release owner'
+REQUIRED_TOOLS = ('workiq',)
 REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
@@ -51,18 +51,13 @@ def build(context: StepContext):
         tv_line = ""
 
     matches = list(lineage["source_matches"])
-    runs_text = "\n".join(f"- [{item['name']}]({item['url']})" for item in links)
 
     # Embed stored AI diagnosis (or deterministic test-cluster brief) when RC suites have failures.
-    diag_md = ""
     diag_html = ""
     gate_step = context.evidence.step("build_verify", "rc_report_gate")
     stored_diag = (gate_step.data or {}).get("ai_diagnosis") if gate_step else None
     if isinstance(stored_diag, dict) and stored_diag.get("headline"):
         from orchestrator import diagnosis as DIAG
-        md_lines = DIAG.format_diagnosis_markdown(stored_diag, indent="")
-        if md_lines:
-            diag_md = "\n".join(md_lines) + "\n\n"
         diag_html = DIAG.format_diagnosis_html(stored_diag, title_prefix="RC Test Failure Triage")
     else:
         failures = ((model.get("ui_evidence") or {}).get("failures")) or []
@@ -81,51 +76,40 @@ def build(context: StepContext):
                         "diagnosis_kind": "rc_test_failures",
                         "test_clusters": clusters,
                     })
-                    md_lines = DIAG.format_diagnosis_markdown(det, indent="")
-                    if md_lines:
-                        diag_md = "\n".join(md_lines) + "\n\n"
                     diag_html = DIAG.format_diagnosis_html(det, title_prefix="RC Test Failure Triage")
             except Exception:
                 pass
 
-    message = (
-        f"**Release {context.release.release_id} - RC verification summary**\n\n"
-        f"Summary: MRWP ECS: {ecs['headline']}; MRWP Local: {local['headline']}; "
-        f"Authenticator ECS: {_auth_summary(model, auth)}.\n"
-        + (f"{tv_line}\n" if tv_line else "")
-        + "\n"
-        + diag_md
-        + (f"Pipeline runs:\n{runs_text}\n\n" if runs_text else "")
-        + "Full HTML RC verification report has also been emailed to you. "
-        + "Review the results and decide `rc_report_gate` (`approve` or `deny`)."
+    summary_banner = (
+        f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
+        f"<b>Summary:</b> MRWP ECS: {escape(ecs['headline'])}; "
+        f"MRWP Local: {escape(local['headline'])}; "
+        f"Authenticator ECS: {escape(_auth_summary(model, auth))}.</p>"
     )
     tv_html = (
         f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
         f"<b>{escape(tv_line)}</b></p>"
         if tv_line else ""
     )
-    email_html = html + tv_html + diag_html
+    email_html = summary_banner + html + tv_html + diag_html
     completion = {
         "kind": "step",
         "record_as": ID,
         "status": "pass",
-        "note": f"RC verification summary + HTML report sent to {to}",
+        "note": f"HTML RC verification report emailed to {to}",
         "links": links,
         "data": {"report_lineage": lineage, "gate_preconditions": matches},
     }
     return NeedsSkill(
-        tool="m_send_teams_message",
+        tool="workiq_send_email",
         payload={
-            "message": message,
-            "_also_email": {
-                "to": [to],
-                "subject": subject,
-                "body": email_html,
-                "isHtml": True,
-            },
+            "to": [to],
+            "subject": subject,
+            "body": email_html,
+            "isHtml": True,
         },
         record_as=ID,
-        summary=f"Post the RC verification summary to Teams and email the full HTML report ({to})",
+        summary=f"Email the full HTML RC verification report to {to}",
         note=completion["note"],
         outbound=True,
         notification={
@@ -144,22 +128,17 @@ def evict_evidence(state) -> None:
         prune_empty_rc_tail(state)
 
 
-KNOWLEDGE = {'summary': 'Send the RC verification summary to Teams and email the full HTML RC report '
-            'to the release owner.',
- 'what': 'This step sends a concise Teams summary DM to the release owner with the '
-         'consolidated RC verification summary (MRWP ECS, MRWP Local, and Authenticator ECS) '
-         'plus direct pipeline run links, and emails the full HTML RC report directly after '
-         'telemetry_verify completes.\n',
- 'who': 'Python delivers both the Teams DM and HTML email directly via Copilot Agency MCP '
+KNOWLEDGE = {'summary': 'Email the full HTML RC verification report to the release owner.',
+ 'what': 'This step emails the consolidated HTML RC verification report (MRWP ECS, MRWP Local, '
+         'Authenticator ECS, Kusto telemetry summary, failure triage, and direct pipeline run '
+         'links) to the release owner right after telemetry_verify completes.\n',
+ 'who': 'Python delivers the HTML email directly via Copilot Agency MCP (`agency.exe mcp mail`) '
         'to state.owner_email. It is a personal owner notification, not a broad team post.\n',
- 'where': ["The release owner's Teams self-chat / DM and mailbox."],
+ 'where': ["The release owner's Outlook mailbox."],
  'how': 'Run deliver-step --release <id> --phase build_verify --step rc_report_notify --json '
-        '(or next --release <id> --deliver --json) so Python delivers both notifications '
+        '(or next --release <id> --deliver --json) so Python delivers the email '
         'silently via Copilot Agency MCP and records completion.\n',
- 'faqs': [{'q': 'Why is the Teams message short?',
-           'a': 'The Teams message gives the high-level gate status, failure clusters, and direct '
-                'pipeline run links while the companion email carries the full HTML table.'},
-          {'q': 'Who receives it?', 'a': 'The release owner on record, via Teams + Outlook email.'},
-          {'q': 'Does posting the summary approve the RC quality gate?',
-           'a': 'No. It only confirms delivery of the RC summary. The next step, '
+ 'faqs': [{'q': 'Who receives it?', 'a': 'The release owner on record, via Outlook email.'},
+          {'q': 'Does sending the report approve the RC quality gate?',
+           'a': 'No. It only confirms delivery of the RC report. The next step, '
                 'build_verify.rc_report_gate, remains a separate owner decision.'}]}

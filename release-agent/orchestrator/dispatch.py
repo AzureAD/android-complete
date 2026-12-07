@@ -54,7 +54,7 @@ def phase_plan(orch, selection, readiness):
             "instruction": "Run pending engine work once; do not retry recorded failures or poll in-flight work in a tight loop.",
         })
         seen.add(step.key)
-    for sid in selection.scout_pending:
+    for sid in selection.external_pending:
         step = selection.frontier.step(sid)
         record = selection.step(step.phase_id, sid)
         continuation = bool(orch.step_execution(step.phase_id, sid).get("write_progress"))
@@ -69,7 +69,7 @@ def phase_plan(orch, selection, readiness):
         )
         pending.append({
             "key": step.key, "phase": step.phase_id, "step": sid,
-            "name": step.name, "kind": "scout",
+            "name": step.name, "kind": "external",
             "requires_approval": step.requires_approval,
             "outbound_notification": is_notification,
             "depends_on": list(step.depends_on),
@@ -85,16 +85,16 @@ def phase_plan(orch, selection, readiness):
                 if step.requires_approval else (
                     "PYTHON AUTO-DELIVERY (`requires_approval: false`): Run `command` (`deliver-step ... --json`) "
                     "or `next --release " + release + " --deliver --json` directly in PowerShell. Python sends "
-                    "silently via Agency MCP and records completion — NEVER call `workiq_send_*` or `m_ask_user`!"
+                    "silently via Agency MCP and records completion — NEVER call `workiq_send_*` or prompt the owner!"
                     if is_notification else
                     "SILENT AUTOMATED TASK (`requires_approval: false`): Execute silently (`step-action` -> "
-                    "gather/execute -> followup/record command). Do NOT call `m_ask_user` and do NOT pause!"
+                    "gather/execute -> followup/record command) without pausing for owner confirmation!"
                 )
             ),
         })
-    # Order: engine steps -> non-send Scout gather/write steps (e.g. lockdown) -> outbound notifications -> requires_approval:true
+    # Order: engine steps -> non-send external gather/write steps (e.g. lockdown) -> outbound notifications -> requires_approval:true
     pending.sort(key=lambda item: (
-        1 if item.get("kind") == "scout" else 0,
+        1 if item.get("kind") == "external" else 0,
         1 if item.get("requires_approval") else 0,
         1 if item.get("outbound_notification") else 0,
     ))
@@ -130,7 +130,7 @@ def phase_plan(orch, selection, readiness):
         "next_action": action, "continue_automatically": bool(pending),
         "may_return_to_user": not pending,
         "instruction": (
-            "Scout must exhaust every eligible independent task before returning or asking for an owner decision. "
+            "The orchestrator must exhaust every eligible independent task before returning or asking for an owner decision. "
             "A sibling block or pending gate is not a dispatch veto. Execute the queue, re-read status after each "
             "result, and discover newly eligible work. Do not retry blocked/unknown actions or bypass consent."
             if pending else
@@ -147,9 +147,9 @@ def handoff_plan(plan, holds):
     queued = {item["key"]: item for item in plan["pending_work"]}
     for value in holds or ():
         key, sep, reason = value.partition("=")
-        if (not sep or key not in queued or queued[key]["kind"] != "scout"
+        if (not sep or key not in queued or queued[key]["kind"] != "external"
                 or key in reasons or not reason.strip()):
-            raise ValueError("--hold-step requires a unique queued Scout key=actual input/consent/recovery reason")
+            raise ValueError("--hold-step requires a unique queued external key=actual input/consent/recovery reason")
         reasons[key] = reason.strip()
     if not reasons:
         return plan
@@ -350,7 +350,7 @@ def owner_prompt_payload(report: dict) -> dict | None:
                 "answers": [
                     {
                         "title": "Share Teams chat link (manual activation)",
-                        "description": "Paste the copied Teams meeting-chat link so Scout extracts & binds the chat ID (`record-bugbash-chat --chat-link`).",
+                        "description": "Paste the copied Teams meeting-chat link so the orchestrator extracts & binds the chat ID (`record-bugbash-chat --chat-link`).",
                         "action": "provide-chat-link",
                     },
                     {
@@ -459,9 +459,9 @@ def owner_prompt_payload(report: dict) -> dict | None:
             else (step_note or primary_url)
         )
         question = (
-            f"Blocked step '{action.get('step_name')}' on release {rid}: {note_with_link} — how should Scout proceed?"
+            f"Blocked step '{action.get('step_name')}' on release {rid}: {note_with_link} — how should the orchestrator proceed?"
             if note_with_link
-            else f"How should Scout handle blocked step '{action.get('step_name')}' for release {rid}?"
+            else f"How should the orchestrator handle blocked step '{action.get('step_name')}' for release {rid}?"
         )
         return {
             "ready": True,
@@ -555,9 +555,8 @@ def decorate_handoff_contract(report: dict) -> dict:
         owner_prompt["display_before_prompt"] = True
         report["owner_prompt"] = owner_prompt
         report["prompt_instruction"] = (
-            "MANDATORY NEXT TOOL CALL: After pasting `display_markdown` raw in your reply, "
-            "call `m_ask_user` immediately in this same turn using `owner_prompt.question` and "
-            "`owner_prompt.answers` — NEVER end the turn without `m_ask_user` when `owner_prompt.ready` is true!"
+            "After rendering `display_markdown` raw in your reply, present `owner_prompt.question` "
+            "and `owner_prompt.answers` directly to the release owner for confirmation."
         )
     else:
         report.pop("owner_prompt", None)

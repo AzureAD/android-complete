@@ -253,6 +253,8 @@ def test_cli_next_deliver_flag_drains_auto_and_notifications(tmp_path, monkeypat
         "drain_auto_notifications",
         runner_mod.drain_auto_notifications,
     )
+    from tools import ccoa as CCOA
+    monkeypatch.setattr(CCOA, "fetch_ccoa_periods", lambda **_kw: (True, [], ""))
 
     st = ReleaseState(
         release_id="2026-11",
@@ -268,7 +270,7 @@ def test_cli_next_deliver_flag_drains_auto_and_notifications(tmp_path, monkeypat
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert len(payload["delivered_notifications"]) == 2
-    assert payload["scout_pending"] == ["lockdown"]
+    assert payload["external_pending"] == []
     assert sent == [("mail", "SendEmailWithAttachments"), ("teams", "SendMessageToSelf")]
 
 

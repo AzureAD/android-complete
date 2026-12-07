@@ -114,9 +114,8 @@ def cmd_automation(args):
 
 
 def _dispatch_automation(args):
-    """Track Scout automations the orchestrator provisions, so they can be torn
-    down at release close. This only records ids + step linkage — the skill does the
-    actual Scout create/delete via m_create_automation / m_delete_automation."""
+    """Track release automations and scheduler state so they can be torn down
+    cleanly at release close."""
     if getattr(args, "ensure", False) and args.action != "reconcile-create":
         raise ValueError("--ensure belongs only to reconcile-create")
     reg = AutomationRegistry(args.runs_root, getattr(args, "release", None))
@@ -424,20 +423,18 @@ def drainer_setup_hint(runs_root: str, release: str, config_path: str, state) ->
         "slug": "release-drainer",
         "name": worker["name"],
         "schedule": worker["schedule"],
+        "daily_window": worker["daily_window"],
+        "slots": worker.get("slots", []),
+        "command": worker["command"],
         "optional": True,
         "provider_spec": worker["provider_spec"],
         "plan_command": f"automation plan --release {release} --slug release-drainer --json",
-        "record_command": f"automation record-setup --release {release} --slug release-drainer --id <created-id> --json",
+        "record_command": f"automation record-setup --release {release} --slug release-drainer --id <scheduler-id> --json",
         "skip_command": f"automation record-setup --release {release} --slug release-drainer --skipped \"<reason>\" --json",
         "instruction": (
-            "Integrated one-time setup (runs 7:00 AM–7:00 PM every 2h from Entry Gate until release completion): "
-            "call `m_list_automations` — if an automation named "
-            f"`{worker['name']}` already exists, record its ID with `record_command`; otherwise "
-            "call `m_create_automation` passing EVERY field of `provider_spec` VERBATIM — especially "
-            f"`schedule: \"{worker['schedule']}\"` (MUST keep the exact `cron: ...` string; NEVER rewrite "
-            "into natural-language words like 'every 2 hours from 7am to 7pm', which `m_create_automation` "
-            "rejects!) and `prompt` verbatim — then record the returned ID with `record_command`. Only run "
-            "`skip_command` if `m_create_automation` itself is unavailable or denied (non-blocking)."
+            "Background release drainer runs automatically every 2h from 07:00 to 19:00 in the "
+            f"Release Console scheduler (`{worker['schedule']}`) from Entry Gate until release completion. "
+            "Record native scheduler registration with `record_command` or skip non-blockingly with `skip_command`."
         ),
     }
 
@@ -490,7 +487,7 @@ def register(sub):
         "confirm-absent", "abandon-prepared", "claim-delete", "delete-result",
         "register", "list", "deregister", "sync", "obligations", "cleanup",
     ])
-    au.add_argument("--id", default=None, help="Scout automation id")
+    au.add_argument("--id", default=None, help="Automation identifier")
     au.add_argument("--name", default="", help="Reviewed automation name (for prepare)")
     au.add_argument("--release", default=None, help="Release scope (omit + --shared for machine-wide)")
     au.add_argument("--shared", action="store_true", help="Mark as shared/persistent (not torn down per release)")

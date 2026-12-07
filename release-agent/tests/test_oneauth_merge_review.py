@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import date
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from types import SimpleNamespace
 
@@ -74,9 +75,11 @@ class Permit:
         self.validations += 1
 
 
-@pytest.fixture
-def oneauth(tmp_path, monkeypatch):
-    root, remote = tmp_path / "checkout", tmp_path / "remote.git"
+@pytest.fixture(scope="session")
+def _oneauth_template(tmp_path_factory):
+    """Build the real bare remote + checkout ONCE per worker; each test copies it."""
+    base_dir = tmp_path_factory.mktemp("oneauth_template")
+    root, remote = base_dir / "checkout", base_dir / "remote.git"
     root.mkdir()
     remote.mkdir()
     git(remote, "init", "--quiet", "--bare", "--template=")
@@ -111,6 +114,27 @@ def oneauth(tmp_path, monkeypatch):
     base = commit(root, "base changes")
     git(root, "remote", "add", "origin", str(remote))
     git(root, "push", "--quiet", "origin", head_name, base_name)
+    return SimpleNamespace(
+        root=root, remote=remote, initial=initial, head=head, base=base,
+        head_name=head_name, base_name=base_name, paths=paths,
+    )
+
+
+@pytest.fixture
+def oneauth(_oneauth_template, tmp_path, monkeypatch):
+    root, remote = tmp_path / "checkout", tmp_path / "remote.git"
+    shutil.copytree(_oneauth_template.root, root)
+    shutil.copytree(_oneauth_template.remote, remote)
+    cfg_path = root / ".git" / "config"
+    old_escaped = str(_oneauth_template.remote).replace("\\", "\\\\")
+    new_escaped = str(remote).replace("\\", "\\\\")
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    cfg_text = cfg_text.replace(old_escaped, new_escaped)
+    cfg_text = cfg_text.replace(_oneauth_template.remote.as_posix(), remote.as_posix())
+    cfg_path.write_text(cfg_text, encoding="utf-8")
+    initial, head, base = _oneauth_template.initial, _oneauth_template.head, _oneauth_template.base
+    head_name, base_name = _oneauth_template.head_name, _oneauth_template.base_name
+    paths = dict(_oneauth_template.paths)
     repository = {"org": "https://example.test", "project": "Reviewed", "repository": "OneAuth"}
     for key, constant in (("org", "ORG"), ("project", "PROJECT"), ("repository", "REPO")):
         monkeypatch.setattr(OA, constant, repository[key])

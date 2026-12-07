@@ -1,11 +1,10 @@
 # Release Orchestrator — external dependency manifest (single source of truth).
 #
-# Lists everything the tool needs on a machine, so a DIFFERENT release engineer
-# can verify their setup is complete. `bootstrap.ps1` reads this file and checks
-# each entry (or, for MCP servers, prints them for the engineer to confirm in Scout).
+# Lists everything the Release Orchestrator and Release Console need on a machine,
+# so any release engineer can verify their setup is complete via `python -m orchestrator.cli infra`.
 #
-# KEEP THIS UPDATED: whenever a feature or phase agent introduces a new dependency
-# (a CLI, a Python package, or an MCP server), add it here in the same change.
+# KEEP THIS UPDATED: whenever a feature or phase introduces a new dependency
+# (a CLI, a Python package, or an Agency MCP server), add it here in the same change.
 #
 # Entry fields:
 #   id           unique short id
@@ -14,7 +13,7 @@
 #   required_by  which part(s) of the tool need it (traceability)
 #   check        shell command that succeeds (exit 0) when present   [cli/python/host]
 #   install      how to install it (shown when the check fails)      [cli/python/host]
-#   note         guidance (used for `mcp` entries — not shell-checkable)
+#   note         guidance (used for `mcp` entries)
 
 requirements:
   - id: python
@@ -73,32 +72,26 @@ requirements:
     check: "cmd /c \"where agency >nul 2>&1 || \"%APPDATA%\\agency\\CurrentVersion\\agency.exe\" --version\""
     install: "Install the Agency platform: https://aka.ms/agency, or supply its existing executable with --agency-path. PATH and per-user default locations are candidates, not required install paths."
 
-# MCP servers the skill needs inside Scout. Unlike CLIs these live in Scout's own
-# config (~/.scout/m-mcp-servers.json) and load at startup — so `bootstrap.ps1`
-# REGISTERS any missing ones (create-if-absent, backing up the file first) and then
-# tells the engineer to RESTART Scout for them to load. Each entry:
-#   id          short id
+# Agency CLI MCP servers invoked directly over stdio (`agency.exe mcp <server>`)
+# by the Release Orchestrator. Each entry declares:
+#   id          short server id
 #   name        human name
-#   scout_key   the key to use under "servers" in m-mcp-servers.json
-#   provider    a shell check that the launcher exists (so we don't register a broken server)
-#   command     absolute launcher path (supports %APPDATA% etc.; expanded at register time)
+#   provider    shell check that the launcher exists
+#   command     default launcher path (supports %APPDATA% etc.)
 #   args        launcher args
-#   launcher    "agency": discover explicit path, PATH, existing entries, then
-#               the per-user command default; ask for a path when none exists
+#   launcher    "agency": discover explicit path, PATH, then per-user default
 #   required_by which part(s) of the tool need it
+#   tools       declared allowlist of supported tools (read-only subset for ECS)
 #   note        guidance
 mcp_servers:
   - id: icm
     name: "ICM MCP server (on-call / incidents)"
-    scout_key: icm
     launcher: agency
     provider: "cmd /c \"%APPDATA%\\agency\\CurrentVersion\\agency.exe --version\""
     command: "%APPDATA%\\agency\\CurrentVersion\\agency.exe"
     args: ["mcp", "icm"]
     required_by: [readiness.oncall_now, on-call lookups]
     readiness_tools: [get_on_call_schedule_by_team_id, get_my_icm_context]
-    # Populated allowlist (Scout auto-discovers on a good first load, but an empty
-    # list risks a first-load DROP for command servers — so ship the tools).
     tools:
       - get_contact_by_id
       - get_incident_details_by_id
@@ -138,11 +131,10 @@ mcp_servers:
       - get_impacted_s500_customers
       - search_incidents
       - get_impacted_subscription_count
-    note: "Provided by the Agency CLI. After registering, RESTART Scout so it loads; then Scout auto-discovers the ICM tools."
+    note: "Provided by the Agency CLI (`agency.exe mcp icm`)."
 
   - id: kusto
     name: "Kusto / ADX MCP server (query telemetry)"
-    scout_key: kusto
     launcher: agency
     provider: "cmd /c \"%APPDATA%\\agency\\CurrentVersion\\agency.exe --version\""
     command: "%APPDATA%\\agency\\CurrentVersion\\agency.exe"
@@ -153,8 +145,6 @@ mcp_servers:
     known_services_from: kusto_clusters
     required_by: [monitoring/ADX dashboards, Play vitals, crash metrics, readiness.adx_access]
     readiness_tools: [kusto_query]
-    # Populated allowlist (non-empty avoids a first-load DROP; Scout still discovers
-    # any additional tools the MCP advertises). readiness.adx_access needs kusto_query.
     tools:
       - kusto_query
       - kusto_command
@@ -169,21 +159,17 @@ mcp_servers:
       - kusto_deeplink_from_query
       - kusto_get_shots
       - kusto_known_services
-    note: "Provided by the Agency CLI (uvx microsoft-fabric-rti-mcp). After registering, RESTART Scout. Add clusters under kusto_clusters."
+    note: "Provided by the Agency CLI (`agency.exe mcp kusto`). Add clusters under kusto_clusters."
 
   - id: teams
     name: "Microsoft Teams MCP server (Agency — group chats + rich messaging)"
-    scout_key: microsoft_teams
-    aliases: [teams]
+    aliases: [microsoft_teams]
     launcher: agency
     provider: "cmd /c \"%APPDATA%\\agency\\CurrentVersion\\agency.exe --version\""
     command: "%APPDATA%\\agency\\CurrentVersion\\agency.exe"
     args: ["mcp", "teams"]
-    required_by: [Teams notification gaps, group-chat creation, rich Teams messaging]
+    required_by: [Teams workflow channel/chat posts, group-chat membership reads]
     readiness_tools: [GetChat, ListChatMembers, SendMessageToUser, SendMessageToChannel]
-    # CRITICAL: command-based servers read this allowlist STATICALLY — an empty list
-    # makes Scout silently DROP the server. These are the 36 Agency Teams tools
-    # (namespaced microsoft_teams-* once loaded). Keep this populated.
     tools:
       - ListTeams
       - ListChats
@@ -221,22 +207,18 @@ mcp_servers:
       - GetUserPresence
       - SearchTeamsMessages
       - SearchTeamMessagesQueryParameters
-    note: "Provided by the Agency CLI (agency mcp teams). Fills Teams gaps WorkIQ lacks (group-chat creation, add members, channel posts). After registering, RESTART Scout. NOT auto-approved — Teams writes prompt for confirmation; see docs/teams-mcp-setup.md."
+    note: "Provided by the Agency CLI (`agency.exe mcp teams`) for workflow team/channel posts."
 
   - id: ecs
     name: "ECS MCP server (Experimentation & Configuration Service)"
-    scout_key: ecs
     launcher: agency
     provider: "cmd /c \"%APPDATA%\\agency\\CurrentVersion\\agency.exe --version\""
     command: "%APPDATA%\\agency\\CurrentVersion\\agency.exe"
     args: ["mcp", "ecs"]
     required_by: [ECS configuration lookups, feature-flag / rollout status, experiment status checks]
-    # CRITICAL: command-based servers read this allowlist STATICALLY — an empty list
-    # makes Scout silently DROP the server. This is the READ-ONLY subset (64 of the 118
-    # ECS tools): get_*/search_*/preview_* + the no-apply validate_* (compute only). ALL 54
-    # mutating tools (create/update/delete/replace/change/set/bypass/execute/convert, plus the
-    # env-gated validators that POST to ECS) are intentionally EXCLUDED so the autonomous
-    # release agent can never change ECS. Add write tools here only with a deliberate decision.
+    # READ-ONLY subset (64 of the 118 ECS tools): get_*/search_*/preview_* + the no-apply
+    # validate_* (compute only). ALL 54 mutating tools are intentionally EXCLUDED so the
+    # release agent can never mutate ECS.
     tools:
       - get_server_info
       - health_check
@@ -302,7 +284,7 @@ mcp_servers:
       - validate_ecs_default_feature_config_change
       - validate_ecs_default_features_change
       - validate_ecs_experiment_treatments_change
-    note: "Provided by the Agency CLI (agency mcp ecs). EntraID auth (automatic). READ-ONLY tool set (64 of 118; all ECS writes excluded). After registering, RESTART Scout so it loads; then Scout auto-discovers the ECS tools."
+    note: "Provided by the Agency CLI (`agency.exe mcp ecs`). EntraID auth (automatic). READ-ONLY tool set (64 of 118; all ECS writes excluded)."
 
 # Kusto/ADX clusters the tool queries (data — infra wires these into the kusto MCP
 # via --known-services). Add an entry per cluster we use.
@@ -311,18 +293,13 @@ kusto_clusters:
     default_database: "d496be22d62a46b0a3cf67ea2e736fd8"
     description: "ID shared EastUS2 (idsharedeus2) — Android release telemetry"
 
-# Enforced by infra/bootstrap: setup needs fresh actual-tool inventory (--tools-file)
-# plus a discovered structured_fetch route (exposed MCP OR existing native CLI).
-# Keep CLI descriptors separate from available_tools; never invent a loaded tool.
-# Required capabilities share release-entry validation; this is not documentation-only.
-# Native WorkIQ authentication remains host-owned. The removed custom remote
-# WorkIQ registration stays removed. Tool inventory/fetch --help is not access proof.
-# Discover per selected existing Scout profile (bin\workiq.cmd or actual PATH),
-# with explicit --workiq-path guidance if no supported launcher/version exists.
-# workiq-read preserves the Scout runner/wrapper argv; no raw-binary bypass,
-# shell URL interpolation, author-specific paths, tokens or alternate identity.
+# Microsoft 365 & Teams connector contract via Copilot Agency CLI (`agency.exe mcp <server>`).
+# Tool/launcher availability is distinct from authenticated resource access proof:
+# release entry verifies owner profile/calendar, distribution roster, and Teams chat
+# membership via `m365_capabilities` (`agency.exe mcp workiq`), while send authorization
+# is enforced per owning write step.
 m365_connectors:
-  calendar_mail_files: "Agency MCP (`mail` / `workiq`) primary + Scout structured workiq_* fallback"
+  calendar_mail_files: "Agency MCP (`agency mcp mail` / `agency mcp calendar` / `agency mcp workiq`)"
   teams: "Agency Microsoft Teams MCP (`agency mcp teams`)"
-  directory: "Required logical workiq.fetch via Agency MCP (`agency mcp workiq`) primary or discovered native WorkIQ CLI/workiq-read fallback; exact configured mail-group lookup and all members pages, never people search or WorkIQ Ask"
-  readiness: "Verified automatically by run-checks via Agency MCP (`agency mcp workiq`) primary or native WorkIQ CLI fallback profile/calendar/roster/chat probes"
+  directory: "Structured `workiq.fetch` via Agency MCP (`agency mcp workiq`) — exact configured mail-group lookup and all member pages, never people search or WorkIQ Ask"
+  readiness: "Verified automatically at the readiness entry gate via Agency MCP (`agency mcp workiq`) profile/calendar/roster/chat probes"

@@ -1,7 +1,7 @@
 """Notification channel configuration (`config/notifications.yaml`).
 
 `config/notifications.yaml` declares active owner CTA channels (`email`, `teams`),
-the Teams target (`scout` bot DM or explicit chat ID), and partner status email metadata.
+an optional explicit Teams `chatId` target, and partner status email metadata.
 """
 from __future__ import annotations
 
@@ -9,13 +9,9 @@ import os
 
 import yaml
 
-# Conservative default when the file is absent: email only (today's behavior),
-# Teams off. Adding the file with channels.teams: true opts in. Teams target
-# defaults to the Scout bot.
-_DEFAULTS = {"channels": {"email": True, "teams": False}, "teams": {"target": "scout"}}
-
-# Aliases that all mean "the Scout Teams bot" (delivered via m_send_teams_message).
-_SCOUT_ALIASES = {None, "scout", "scout_bot", "bot", "self", "me", "owner"}
+# Default when the file is absent: email on, Teams off (Email + Release Console PWA
+# handle owner alerts; Teams is only used if an explicit group/chat ID is configured).
+_DEFAULTS = {"channels": {"email": True, "teams": False}, "teams": {"target": ""}}
 
 
 def notifications_path(config_path: str) -> str:
@@ -46,11 +42,14 @@ def load_config(config_path: str) -> dict:
     tm = {**_DEFAULTS["teams"], **(doc.get("teams") or {})}
     if any(not isinstance(v, bool) for v in ch.values()):
         raise ValueError("Notification channel flags must be booleans")
-    if not isinstance(tm.get("target"), str) or not tm["target"].strip():
-        raise ValueError("Notification Teams target must be a non-empty string")
+    if not isinstance(tm.get("target"), str):
+        raise ValueError("Notification Teams target must be a string")
+    target = tm["target"].strip()
+    if ch.get("teams") and (not target or ":" not in target):
+        raise ValueError("Notification Teams target must be an explicit non-empty Teams chatId when channels.teams is true")
     return {**doc, "channels": {"email": ch.get("email", True),
-                         "teams": ch.get("teams", False)},
-            "teams": tm}
+                                "teams": ch.get("teams", False)},
+            "teams": {"target": target}}
 
 
 def channels(cfg: dict) -> dict:
@@ -83,30 +82,21 @@ def partner_recipients(config_path: str | None = None) -> list[str]:
 
 
 def teams_target(cfg: dict) -> str:
-    """The configured Teams target string ('scout' or an explicit chat id)."""
-    return (cfg.get("teams") or {}).get("target", "scout")
-
-
-def _is_scout_bot(target) -> bool:
-    return target in _SCOUT_ALIASES
+    """The configured explicit Teams chat ID (or empty string when unset)."""
+    return str((cfg.get("teams") or {}).get("target") or "").strip()
 
 
 def teams_delivery(cfg: dict, html: str, message: str, markdown: str = None):
-    """How to deliver the Teams copy, or None if Teams is off.
+    """How to deliver an optional Teams chat copy, or None if Teams is off.
 
-    Scout bot (default):
-        {"via": "scout_bot", "text": <markdown digest>}
-        → the automation calls m_send_teams_message(message=text). The Scout bot
-          renders markdown and collapses single newlines, so we send the markdown
-          digest (blank-line paragraphs / bullets), NOT the plain-text one.
     Explicit chat id:
         {"via": "chat", "chatId": <id>, "content": <html>, "contentType": "html"}
-        → the automation calls workiq_send_chat_message(**block).
+        → delivered via `workiq_send_chat_message`.
     """
     if not channels(cfg).get("teams"):
         return None
     target = teams_target(cfg)
-    if _is_scout_bot(target):
-        return {"via": "scout_bot", "text": markdown or message}
+    if not target or ":" not in target:
+        raise ValueError("Teams delivery requires an explicit non-empty Teams chatId")
     return {"via": "chat", "chatId": target,
             "content": html or f"<pre>{message}</pre>", "contentType": "html"}

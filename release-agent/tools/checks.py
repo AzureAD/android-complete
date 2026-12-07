@@ -79,7 +79,7 @@ def current_az_user(timeout: int = 20):
 #
 # Later phases push a PR to the OneAuth repo, whose branch policy requires
 # 'user/<alias>/<branch-name>'. The only reliable proof of write access is to actually
-# CREATE such a branch — so this creates a throwaway 'user/<alias>/scout-oneauth-access-check'
+# CREATE such a branch — so this creates a throwaway 'user/<alias>/release-agent-oneauth-access-check'
 # ref and immediately deletes it. Success => write access; a create rejection / 403 => none.
 ONEAUTH_ORG = coords.org_url("oneauth")
 ONEAUTH_PROJECT = coords.project("oneauth")
@@ -100,13 +100,13 @@ def oneauth_write_access(
     repo=ONEAUTH_REPO,
 ):
     """Probe write access to the OneAuth repo by CREATING (then deleting) a
-    'user/<alias>/scout-oneauth-access-check' branch off master. Returns (granted, detail):
+    'user/<alias>/release-agent-oneauth-access-check' branch off master. Returns (granted, detail):
     granted is True only after acknowledged creation AND cleanup. A stale exact
     probe ref is removable only if it still matches the current master tip."""
     from tools import pipelines as P
     base = f"{org}/{project}/_apis/git/repositories/{repo}"
-    ref = f"refs/heads/user/{alias}/scout-oneauth-access-check"
-    ref_filter = f"heads/user/{alias}/scout-oneauth-access-check"
+    ref = f"refs/heads/user/{alias}/release-agent-oneauth-access-check"
+    ref_filter = f"heads/user/{alias}/release-agent-oneauth-access-check"
 
     ok, refs, d = P._ado_rest_get(f"{base}/refs?filter=heads/master&api-version=7.1", timeout)
     if not ok:

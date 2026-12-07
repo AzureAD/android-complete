@@ -8,7 +8,7 @@ single source of truth populated at Phase 2 (build_verify.orchestrator_health) �
 never re-discovers them.
 
 Posting a ROOT channel message needs the `microsoft_teams` MCP (WorkIQ only supports channel
-REPLIES), which the deterministic engine can't call — so this is a `scout` step: `build()`
+REPLIES), which the deterministic engine can't call — so this is an `external` step: `build()`
 composes the message + target and returns NeedsSkill(microsoft_teams-SendMessageToChannel),
 which the skill executes, then records the step.
 
@@ -35,7 +35,7 @@ from orchestrator.step_context import MISSING
 from tools.coordinates import coords
 
 ID = "release_announcement"
-KIND = "scout"
+KIND = "external"
 NAME = "Announce the release in the 'General' Teams channel"
 REQUIRED_TOOLS = ('microsoft_teams',)
 REQUIRES_APPROVAL = False
@@ -261,7 +261,7 @@ KNOWLEDGE = {'summary': "Post the release-complete announcement to the 'General'
          "Year> Release') with a small SDK version table (Common / MSAL / Broker) and a cc "
          'line. A root channel POST (not a reply), so partner teams see the completed build '
          'numbers in one place.\n',
- 'who': 'Scout composes and posts it (a scout step); the release owner owns the '
+ 'who': 'Release Orchestrator composes and posts it (an external step); the release owner owns the '
         'content/recipients. Versions come from state.versions (the single source of truth '
         'populated at Phase 2) — the step never re-discovers them.\n',
  'where': ["Team be33b3e7-c501-4225-9413-3b88046f3eb3, channel 'General' "

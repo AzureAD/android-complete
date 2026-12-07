@@ -77,3 +77,5 @@ __pycache__/
 
 # Personal local environment overrides for release-agent (local testing only)
 release-agent/config/environment.local.yaml
+release-agent/.venv/
+

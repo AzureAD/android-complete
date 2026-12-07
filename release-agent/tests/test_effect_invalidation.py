@@ -68,7 +68,7 @@ def _orch(tmp_path, *, mode="transactional", recovery="frozen", source_kind="hum
         ID="effect", KIND="agent", EFFECT_MODE=mode, EFFECT_RECOVERY=recovery,
         EVIDENCE=(OwnStepData(),), build=build, prepare_effect=prepare, execute=execute, reconcile=reconcile)
     observer = SimpleNamespace(
-        ID="source", KIND="scout", WRITE_COMMAND=write_command,
+        ID="source", KIND="external", WRITE_COMMAND=write_command,
         EVIDENCE=(OwnStepData(), VersionEvidence()), build=build)
     path = tmp_path / "workflow.yaml"
     path.write_text(yaml.safe_dump({"phases": phases}), encoding="utf-8")

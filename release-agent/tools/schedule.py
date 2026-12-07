@@ -118,7 +118,7 @@ def default_target_month(release_id: str, ccd: Optional[str] = None) -> Optional
     if not release_id or not str(release_id).strip():
         return None
     parts = str(release_id).strip().split("-")
-    if len(parts) != 2:
+    if len(parts) not in (2, 3):
         return None
     try:
         year, month = int(parts[0]), int(parts[1])

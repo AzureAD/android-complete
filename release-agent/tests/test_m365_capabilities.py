@@ -163,12 +163,18 @@ def test_owner_ccd_and_target_changes_invalidate_capability_reads(monkeypatch):
     assert not next(item for item in orch.gate.checklist()["items"] if item["id"] == "m365_access")["satisfied"]
 
 
-def test_registered_but_disabled_or_toolless_mcp_is_not_ready(tmp_path, monkeypatch):
+def test_mcp_server_with_missing_readiness_tools_is_not_ready(tmp_path):
     from orchestrator import infra
-    path = tmp_path / "m-mcp-servers.json"
-    monkeypatch.setattr(infra, "scout_mcp_config_path", lambda: str(path))
-    req = {"mcp_servers": [{"id": "teams", "tools": ["GetChat", "ListChatMembers"]}]}
-    for entry in ({"tools": []}, {"tools": ["GetChat"]}, {"tools": [{}]},
-                  {"enabled": False, "tools": ["GetChat", "ListChatMembers"]}):
-        path.write_text(json.dumps({"servers": {"teams": entry}}), encoding="utf-8")
-        assert infra.ensure_mcp_servers(req, register=False)[0]["status"] == "capabilities_missing"
+
+    fake_agency = tmp_path / "agency.exe"
+    fake_agency.write_bytes(b"MZ")
+    for tools in ([], ["GetChat"], [{}]):
+        req = {
+            "mcp_servers": [{
+                "id": "teams",
+                "launcher": "agency",
+                "readiness_tools": ["GetChat", "ListChatMembers"],
+                "tools": tools,
+            }]
+        }
+        assert infra.check_mcp_servers(req, agency_path=str(fake_agency))[0]["status"] == "capabilities_missing"

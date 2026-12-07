@@ -125,18 +125,16 @@ def test_on_demand_obligation_remains_optional_and_non_blocking():
     assert satisfied["active"] == ["release-drainer"]
 
 
-def test_release_drainer_prompt_drains_journals_and_never_resurrects():
+def test_release_drainer_native_command_and_slots():
     from orchestrator import automations as A
 
     by = {item["slug"]: item for item in A.plan(
         CONFIG, "2026-09", "2026-09-09",
         owner_timezone="America/Los_Angeles")["automations"]}
-    prompt = by["release-drainer"]["prompt"]
-    assert "drain --release 2026-09 --trigger scheduled --deliver --json" in prompt
-    assert "drain-runs.jsonl" in prompt
-    assert "scout_bot_cta" not in prompt
-    assert "reconcile-create --ensure" not in prompt
-    assert "never recreate or re-enable" in prompt
+    spec = by["release-drainer"]
+    assert "drain --release 2026-09 --trigger scheduled --deliver --json" in spec["command"]
+    assert spec["slots"] == ["07:00", "09:00", "11:00", "13:00", "15:00", "17:00", "19:00"]
+    assert "prompt" not in spec
 
 
 def test_automation_names_follow_standard_format():
@@ -225,14 +223,13 @@ def test_registry_requires_cleanup_rule():
                 "No lifecycle", release="2026-09", slug="x", spec={})
 
 
-def test_generated_prompts_run_central_cleanup():
+def test_drainer_specs_expose_native_cli_command_and_schedule():
     from orchestrator import automations as A
     plan = A.plan(CONFIG, "2026-09", "2026-09-09", owner_timezone="America/Los_Angeles")
     for spec in plan["automations"]:
-        assert "automation cleanup --release 2026-09 --json" in spec["prompt"]
-        assert "m_delete_automation" in spec["prompt"]
-        assert "permission_to_delete" in spec["prompt"]
-        assert "delete-result" in spec["prompt"]
+        assert "drain --release 2026-09 --trigger scheduled --deliver --json" in spec["command"]
+        assert spec["provider_spec"]["command"] == spec["command"]
+        assert spec["provider_spec"]["daily_window"] == "07:00-19:00/2h"
 
 
 def test_cleanup_command_returns_registered_ids_without_mutating_registry(capsys):

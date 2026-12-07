@@ -7,13 +7,13 @@ log travels with it.
 
 What it must capture to be useful for debugging: not just the engine commands,
 but the actual INTERACTION —
-  * what Scout presented to the engineer (prompts, the rendered checklist, options)
+  * what the orchestrator presented to the engineer (prompts, the rendered checklist, options)
   * what the engineer chose / typed (their input)
   * the engine's own events (steps, gate holds, decisions with drivers)
 
 Each line is one JSON object:
   { ts, release_id, actor, source, event, ... }
-  source: "engine" (deterministic engine action) | "scout" (agent output) | "user" (engineer input)
+  source: "engine" (deterministic engine action) | "agent" (assistant output) | "user" (engineer input)
 
 Logging is best-effort and MUST never break or alter the interaction.
 """
@@ -51,17 +51,17 @@ class EventLog:
             pass  # logging must never break the flow
         return rec
 
-    # convenience wrappers for the interaction layer (called by the skill via CLI)
-    def scout_said(self, text: str, kind: str = "message", options=None) -> dict:
-        return self.log("scout_output", source="scout", kind=kind, text=text, options=options)
+    # convenience wrappers for the interaction layer (called via CLI)
+    def agent_said(self, text: str, kind: str = "message", options=None) -> dict:
+        return self.log("agent_output", source="agent", kind=kind, text=text, options=options)
 
     def user_said(self, text: str, kind: str = "input", choice=None) -> dict:
         return self.log("user_input", source="user", kind=kind, text=text, choice=choice)
 
     def qa(self, question: str, answer: str, phase=None, step=None) -> dict:
-        """A free-form question the engineer asked about a step and Scout's answer.
+        """A free-form question the engineer asked about a step and the answer.
         One record captures both sides so the log shows the real interaction."""
-        return self.log("step_qa", source="scout", kind="qa", question=question,
+        return self.log("step_qa", source="agent", kind="qa", question=question,
                         answer=answer, phase=phase, step=step)
 
     def read(self, limit: int = None) -> list:
@@ -91,7 +91,7 @@ def summarize(events: list) -> dict:
     for e in events:
         by_event[e.get("event")] = by_event.get(e.get("event"), 0) + 1
         by_source[e.get("source")] = by_source.get(e.get("source"), 0) + 1
-        if e.get("source") in ("scout", "user"):
+        if e.get("source") in ("agent", "user"):
             interactions += 1
         if e.get("event") == "step_qa":
             qas += 1

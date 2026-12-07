@@ -15,7 +15,7 @@ It reads pipeline 475778 (`AndroidBuildBroker1ES`) on `state.versions.authentica
 
 If no run is found, the step blocks (`RECHECK_WHEN_BLOCKED = True`) for release-owner
 investigation; `release-drainer` re-checks automatically and contacts the owner by
-email and Scout. Once `identify_auth_build` completes, three steps become eligible in
+email and Release Orchestrator. Once `identify_auth_build` completes, three steps become eligible in
 parallel:
 - `tag_authenticator` (auto idempotent git tag on `final_auth.commit`)
 - `wiki_payload` (`create-payload-wiki` in IdentityWiki)
@@ -34,9 +34,9 @@ the Android Build Release run in msazure/One pipeline 397224 for
 
 Selection is deterministic:
 
-- When pipeline 397224 exposes a pipeline-resource link to AndroidBuildBroker1ES, Scout
+- When pipeline 397224 exposes a pipeline-resource link to AndroidBuildBroker1ES, Release Orchestrator
   matches that resource to `state.pipeline_runs.final_auth.authenticator_build_id`.
-- Until that resource link exists, Scout falls back to the newest pipeline-397224 run on
+- Until that resource link exists, Release Orchestrator falls back to the newest pipeline-397224 run on
   the Authenticator release branch.
 - After Release Sign Off starts, every downstream stage is pinned to the build ID in
   its completed prerequisite's durable run link; a newer pipeline run cannot redirect
@@ -70,8 +70,9 @@ any other reviewer, verifies that owner is signed in to Azure CLI, and rejects
 
 **Friday policy:** determine Friday in the release owner's timezone. A release cannot
 start on Friday by default. Keep the step held and tell the owner why. Only after the
-owner confirms manager approval may Scout accept the manager identity via
+owner confirms manager approval may Release Orchestrator accept the manager identity via
 `step-action ... --param manager_approved_by=<manager>` and pass the identical value as
 `--manager-approved-by <manager>` in both preview and execution. The date and manager
 identity are bound into the review hash. This is an authenticated release-owner
 attestation; the manager is not separately authenticated or stored as a two-party receipt.
+

@@ -72,7 +72,7 @@ def test_existing_invitation_adoption_preserves_provenance_without_sending(tmp_p
     assert invite["event_id"] == value["event_id"] and invite["adoption_hash"]
     assert "notification_id" not in invite
     assert not saved.notification_deliveries
-    assert A.build(context(saved)).kind == "needs_skill"
+    assert A.build(context(saved)).kind == "needs_human"
     conditions = A.binding_preconditions(context(saved), invite)
     assert any(item["path"] == ["steps", "bug_bash.send_invite", "data", "external_adoption"]
                for item in conditions)

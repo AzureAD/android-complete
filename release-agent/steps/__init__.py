@@ -1,14 +1,14 @@
 """Package of co-located step handlers — the single home for a step.
 
 Each step is ONE module under `steps/<phase>/<step>.py` that fully defines it:
-its `ID`, `KIND`, how it `build`s its outcome (an agent action, a scout NeedsSkill
+its `ID`, `KIND`, how it `build`s its outcome (an agent action, an external NeedsSkill
 payload, or a human prompt), plus its knobs / knowledge / config. There is NO
 hand-maintained registry — steps are AUTO-DISCOVERED by scanning the package, so
 adding a step can never "forget" to register it.
 
 Contract a step module exposes:
     ID: str                     # step id (matches config/phases.yaml)
-    KIND: str                   # 'agent' | 'scout' | 'human' | 'attest' | 'gate'
+    KIND: str                   # 'agent' | 'external' | 'human' | 'attest' | 'gate'
     def build(context: StepContext) -> Outcome # immutable inputs, typed evidence updates
     # agent steps also declare EFFECT_MODE; effectful agents declare EFFECT_RECOVERY,
     # prepare_effect and execute; transactional agents additionally declare reconcile.

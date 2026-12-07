@@ -457,7 +457,7 @@ def _mrwp_next_steps(model) -> str:
             "Use the MRWP ECS/Local suite cards above to identify the failing suite(s), "
             "exact failing titles, and source run/result links.",
             "If the owner judges these failures flaky, re-run the failed RC test run(s), "
-            f"then run `rerun --release {release} --phase build_verify --step orchestrator_health --reason \"...\"` so Scout tracks "
+            f"then run `rerun --release {release} --phase build_verify --step orchestrator_health --reason \"...\"` so the orchestrator tracks "
             "the newest RC and re-applies the gate.",
             "If this is a product bug, patch/cherry-pick through the broker release process; "
             f"after the orchestrator creates a fresh RC, run `rerun --release {release} --phase build_verify --step orchestrator_health --reason \"...\"`.",

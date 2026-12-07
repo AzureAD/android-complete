@@ -41,15 +41,24 @@ from tools import testplans as T
 _CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config")
 ORG = T.ORG
 PROJECT = T.PROJECT
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_CONFIG_CACHE: dict[tuple[str, int, int], dict] = {}
 
 
 # ----------------------------------------------------------------- config
 
 def load_config(path: str = None) -> dict:
     """The parsed config/distribution.yaml."""
-    p = path or os.path.join(_CONFIG_DIR, "distribution.yaml")
+    p = os.path.abspath(path or os.path.join(_CONFIG_DIR, "distribution.yaml"))
+    st = os.stat(p)
+    key = (p, st.st_mtime_ns, st.st_size)
+    cached = _CONFIG_CACHE.get(key)
+    if cached is not None:
+        return cached
     with open(p, "r", encoding="utf-8") as fh:
-        return yaml.safe_load(fh) or {}
+        data = yaml.load(fh, Loader=_YAML_LOADER) or {}
+    _CONFIG_CACHE[key] = data
+    return data
 
 
 def oncall_team(readiness_path: str = None):

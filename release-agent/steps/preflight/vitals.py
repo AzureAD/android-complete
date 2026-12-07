@@ -1,7 +1,7 @@
 """Step: `vitals` — attest Play Console vitals & policy reviewed (Phase 0, S9).
 
 Play Console has no API for Policy issues/warnings (the Reporting API covers only
-technical vitals; the Console UI is behind a Google login Scout can't automate), so
+technical vitals; the Console UI is behind a Google login Release Orchestrator can't automate), so
 this is a human attestation. No engine action and no MCP call → a `NeedsHuman`
 outcome: `build()` returns the exact prompt for the owner to review and confirm; on
 confirmation the skill clears it with `done --step vitals`.

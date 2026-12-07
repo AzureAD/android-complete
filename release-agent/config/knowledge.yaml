@@ -10,7 +10,7 @@ readiness.build_access:
     passes only if BOTH are accessible.
 
     '
-  who: 'Scout verifies it automatically (a Python verifier — no user action) as long as you''re signed
+  who: 'Release Orchestrator verifies it automatically (a Python verifier — no user action) as long as you''re signed
     into az with access to both orgs.
 
     '
@@ -36,22 +36,22 @@ readiness.ccd_confirmed:
     whole run. Two hard checks (either BLOCKS): the CCD must be FUTURE-DATED — a past CCD (e.g. a current-month
     release whose 2nd-Wednesday default already passed) can''t be code-completed — and it must AGREE with
     pipeline 3155''s override. Plus one advisory: if the CCD leaves Phase 0 (CCD-7→CCD) with less than
-    its normal 7-day window, Scout WARNS about the compressed prep window but lets you proceed.
+    its normal 7-day window, Release Orchestrator WARNS about the compressed prep window but lets you proceed.
 
     '
-  who: 'Scout runs the check (`check-ccd`, reads the pipeline via az). On a past CCD or a differing pipeline
-    override, Scout shows you the options and YOU decide the real date; Scout writes it with `set-ccd`.
-    On a compressed Phase 0 window Scout warns and you choose to proceed or move the CCD out. If the pipeline
+  who: 'Release Orchestrator runs the check (`check-ccd`, reads the pipeline via az). On a past CCD or a differing pipeline
+    override, it shows you the options and YOU decide the real date; the orchestrator writes it with `set-ccd`.
+    On a compressed Phase 0 window it warns and you choose to proceed or move the CCD out. If the pipeline
     can''t be read, you confirm the CCD manually (attest fallback).
 
     '
   where:
   - 'CCD override variable — Broker pipeline (Engineering #3155): https://identitydivision.visualstudio.com/Engineering/_build?definitionId=3155'
-  how: 'Scout runs `check-ccd --json` and acts on the status: `past` → the CCD is before today; reschedule
+  how: 'Release Orchestrator runs `check-ccd --json` and acts on the status: `past` → the CCD is before today; reschedule
     to a future date with `set-ccd --date <future> --confirm` (adopt a future pipeline override if one
     exists), re-check. `conflict` → pipeline override differs; pick which is right, `set-ccd`, re-check.
     `unreadable` → confirm the CCD by hand (attest). `match` → record the item pass. On `compressed: true`
-    (any non-past status) Scout warns that Phase 0 has only `runway_days` of the normal 7 and lets you
+    (any non-past status) Release Orchestrator warns that Phase 0 has only `runway_days` of the normal 7 and lets you
     proceed or move the CCD.
 
     '
@@ -64,21 +64,21 @@ readiness.ccd_confirmed:
     a: The phase schedule is computed from the CCD. If the pipeline is building to a different date than
       the orchestrator thinks, every reminder, gate, and deadline is off. Reconciling once up front keeps
       them in lockstep.
-  - q: My CCD is only a couple of days out and Scout warned about Phase 0 — is that a blocker?
-    a: No. Phase 0 normally runs CCD-7→CCD (7 days). A nearer CCD squeezes that window, so Scout flags
+  - q: My CCD is only a couple of days out and the orchestrator warned about Phase 0 — is that a blocker?
+    a: No. Phase 0 normally runs CCD-7→CCD (7 days). A nearer CCD squeezes that window, so the orchestrator flags
       how many prep days remain, but you can still proceed (e.g. for a hotfix) or move the CCD out with
       set-ccd.
   - q: The pipeline has no override — is that a problem?
     a: No. No override means the pipeline uses the same 2nd-Wednesday default the orchestrator does, so
       they already agree — that's a `match` (as long as the date is still in the future).
-  - q: Scout couldn't read the pipeline — can I still proceed?
+  - q: The orchestrator couldn't read the pipeline — can I still proceed?
     a: 'Yes. On an unreadable pipeline the item falls back to attestation: you confirm the CCD manually
-      and Scout records it with a note. It never silently passes.'
+      and the orchestrator records it with a note. It never silently passes.'
 readiness.mcp_servers:
   summary: Copilot Agency MCP runtime (`agency.exe`) is installed and healthy.
-  what: 'Confirms `agency.exe` is installed and responds to `--version`. Because Python invokes
+  what: 'Confirms `agency.exe` is installed and responds to `--version`. Python invokes
     `agency.exe mcp <server>` directly over stdio for ICM, Kusto/ADX, Teams, Mail, Calendar, and
-    WorkIQ, this check is completely host-agnostic and does not require `~/.scout/m-mcp-servers.json`.
+    WorkIQ without requiring any per-host MCP configuration file on disk.
 
     '
   who: 'Python verifies it automatically during `verify`.
@@ -99,25 +99,16 @@ readiness.m365_access:
     existing native CLI. Azure CLI login and MCP registration alone do not prove these capabilities.
 
     '
-  who: 'Scout runs the read-only tools from m365-capabilities and records their exact responses. Only
-    validated account/argument/time/target-bound evidence can pass.
+  who: 'Python runs the read-only probes directly via Agency MCP (`agency mcp workiq`) during `verify`
+    and records validated account/argument/time/target-bound evidence.
 
     '
-  how: 'Run m365-capabilities --release <id>. Execute the exact supported native WorkIQ and Agency Teams
-    reads. Inspect actual tools first; load agency-workiq-workiq instructions if useful. If MCP fetch
-    is absent, use infra --json discovery of the selected profile''s existing WorkIQ launcher
-    and fetch --help. Execute exact planned Graph-relative URLs with workiq-read --scout-root <selected-existing-profile>
-    [--workiq-path <existing-workiq-launcher>] --account <verified-owner> --entity-url ''<exact URL>''.
-    Preserve the Scout wrapper argv, never shell-interpolate a URL or bypass its runner. Help is syntax
-    proof, not access proof. Save the listed canonical observations and actual available_tools mapping,
-    with the CLI structured_fetch descriptor separate, in a temporary file, then record-check --item m365_access
-    --status pass --evidence-file <file>. Missing/disabled tools, denied paths, partial results, wrong
-    accounts or stale observations hold before the release starts. Never invent an absent tool or use
-    another identity/path to evade a policy denial. Correct host authentication/connector setup and rerun.
-    Future Bug Bash event/chat access must still be verified when those resources exist; initial read
-    probes do not grant send/upload permission. A compact routing recipe saved under the selected profile
-    records account/targets/actual route/how-to only, no secrets/private responses/roster. Rediscover
-    and reread on future setup; that cache is never a durable permission or pass.
+  how: 'Run `verify --release <id>` (or `m365-capabilities --release <id>`). Python executes exact planned
+    Graph-relative URLs directly via `agency.exe mcp workiq` (`workiq-read --account <verified-owner>
+    --entity-url ''<exact URL>''`). Missing/disabled tools, denied paths, partial results, wrong accounts,
+    or stale observations hold before the release starts. Never switch identity/path to evade a policy denial.
+    Future Bug Bash event/chat access is still verified when those resources exist; initial read probes do
+    not grant send/upload permission.
 
     '
   faqs:
@@ -156,7 +147,8 @@ readiness.teams_notify:
 readiness.adx_access:
   summary: You can query the ADX release-telemetry cluster.
   what: 'Confirms you can query the ADX release dashboard''s backing Kusto cluster (used for monitoring
-    / Play vitals / crash metrics later in the release). Scout runs a `print 1` probe against the cluster.
+    / Play vitals / crash metrics later in the release). Python runs a `print 1` probe against the cluster
+    via `agency.exe mcp kusto`.
 
     '
   who: 'The skill runs it (Kusto MCP — the engine can''t reach the MCP) and records pass/fail. Fully verified
@@ -199,29 +191,33 @@ readiness.oncall_now:
     a: Primary on-call is expected to be responsive to incidents; combining it with release duty risks
       both. It's a required (non-opt-out) check.
 readiness.play_console_api:
-  summary: Read-only Google Play Console APIs (Publisher v3 + Android Vitals) are accessible via Azure Key Vault remote signing.
+  summary: Read-only Google Play Console APIs (Publisher v3 + Android Vitals) are accessible via Azure Key Vault remote signing (requires MSFT VPN).
   what: 'Python signs a short-lived Google OAuth2 JWT remotely inside Azure Key Vault (`mobilebuildvault` /
     `GooglePlay-ReleaseMonitor-ReadOnly-SA`) using your `az login` identity—with zero private key on disk—and
     verifies live `200 OK` access to both `androidpublisher/v3` (release review/lifecycle state) and
     `playdeveloperreporting/v1beta1` (user-perceived ANR & crash rates) for `com.azure.authenticator`.
-    Used automatically in Phase 6 (`monitor.bake_*`) ring-bake scorecards.
+    Requires an active **MSFT VPN** (or corporate network) connection because `mobilebuildvault` is
+    network-restricted. Used automatically in Phase 6 (`monitor.bake_*`) ring-bake scorecards.
 
     '
   who: Automated — verified directly in Python (`tools/play_console.py`).
   where:
-  - 'Key Vault key: https://mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA (configured in `config/coordinates.yaml` -> `monitoring.play_console_kv`)'
+  - 'Key Vault key: https://mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA (configured in `config/coordinates.yaml` -> `monitoring.play_console_kv`; requires MSFT VPN)'
   - 'Google Play Console app: `com.azure.authenticator`'
-  how: 'Runs automatically during `verify`. If it fails with `AUTH` or `Key Vault remote RS256 sign failed`,
-    ensure `az login` is signed into the corporate tenant with Key Vault Crypto User / `keys/sign` permission
-    on `mobilebuildvault`.
+  how: 'Runs automatically during `verify`. If it fails with `AUTH` or `Key Vault remote RS256 sign failed`
+    (especially `HTTP 401` or `HTTP 403`): first confirm you are connected to **MSFT VPN** (or corporate
+    network), then ensure `az login` is signed into the corporate tenant with Key Vault Crypto User /
+    `keys/sign` permission on `mobilebuildvault`, and re-run this check.
 
     '
   links:
   - name: OSGS #65536890 (Play Console Read-Only SA)
     url: https://dev.azure.com/microsoft/OSGS/_workitems/edit/65536890
   faqs:
+  - q: Why did it fail with "Key Vault remote RS256 sign failed (HTTP 401)"?
+    a: Most commonly you are not connected to MSFT VPN (or the corporate network). Azure Key Vault `mobilebuildvault` requires MSFT VPN for remote RS256 signing. Connect to MSFT VPN, confirm `az login` is signed into the corporate tenant, and re-run the check.
   - q: Do I need a local JSON key file on disk?
-    a: No. Non-secret Key Vault coordinates live in `config/coordinates.yaml` (`monitoring.play_console_kv`), and signing happens server-side inside `mobilebuildvault`.
+    a: No. Non-secret Key Vault coordinates live in `config/coordinates.yaml` (`monitoring.play_console_kv`), and signing happens server-side inside `mobilebuildvault` (over MSFT VPN).
   - q: Why is there still a separate 'Play Console access' attestation?
     a: The API is read-only and Google exposes no API for Policy status (`preflight.vitals`). Browser access is still needed for Policy checks, What's New text (`upload_whats_new`), and emergency manual halts.
 readiness.play_console_access:
@@ -244,18 +240,18 @@ readiness.play_console_access:
   - name: How to access Google Play Console
     url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/how-to-access-google-play-console
   faqs:
-  - q: Why can't Scout verify this?
-    a: Play Console is behind Google auth, which Scout can't automate — so you attest.
+  - q: Why can't Release Orchestrator verify this?
+    a: Play Console UI Policy pages are behind interactive Google auth, which cannot be queried via API — so you attest.
   - q: How do I get access?
     a: Follow the 'How to access Google Play Console' doc (linked). Then open the dashboard to confirm.
 readiness.oncall_window:
   summary: You're not scheduled on-call during the release window.
   what: 'You ATTEST you are NOT scheduled Android on-call at any point across the release window — CCD-7
     through CCD+14 (the full stabilization period). This is the future counterpart to oncall_now (which
-    only checks today); Scout can only see the current rotation, so you confirm the upcoming window.
+    only checks today); the orchestrator only inspects the current rotation, so you confirm the upcoming window.
 
     '
-  who: You confirm it — Scout can't reliably read the future rotation.
+  who: You confirm it — the orchestrator cannot reliably read future rotation swaps.
   where:
   - 'On-call schedule: https://aka.ms/androidoncall (team: Auth Client Android Shield). Check your shifts
     across the window.'
@@ -265,8 +261,8 @@ readiness.oncall_window:
     '
   faqs:
   - q: Why is this separate from 'Not on-call now'?
-    a: oncall_now is auto (Scout reads today's roster); this is attest because Scout can't see the future
-      schedule reliably.
+    a: oncall_now is auto (the orchestrator reads today's roster); this is attest because future
+      schedule rotations must be confirmed by you.
   - q: What's the window?
     a: CCD-7 to CCD+14 — pre-flight through the rollout / monitoring tail.
 readiness.saw_ame:
@@ -276,7 +272,7 @@ readiness.saw_ame:
     privileged release actions.
 
     '
-  who: You confirm it — Scout can't verify SAW/AME sign-in.
+  who: You confirm it — the orchestrator cannot verify SAW/AME sign-in.
   where:
   - 'SAW: https://aka.ms/saw'
   how: 'Log into SAW (link below), confirm the desktop loads, and sign in with your AME credentials, then
@@ -288,12 +284,12 @@ readiness.saw_ame:
     url: https://aka.ms/saw
   faqs:
   - q: Why is SAW/AME needed?
-    a: Privileged release steps must run from the secure admin workstation with AME credentials — Scout
-      can't prove that, so you attest.
+    a: Privileged release steps must run from the secure admin workstation with AME credentials — the
+      orchestrator cannot prove that, so you attest.
 readiness.yubikey:
   summary: You have a YubiKey in hand.
   what: 'You ATTEST you physically have your YubiKey — the hardware security key required for the release''s
-    privileged sign-ins. Scout can''t verify a physical device, so you confirm.
+    privileged sign-ins. The orchestrator cannot verify a physical device, so you confirm.
 
     '
   who: You confirm it — it's a physical device.
@@ -366,12 +362,12 @@ partner.china:
 
     '
   who: 'The release owner uploads the final Authenticator APKs to the China stores and records completion
-    in Scout (`done --release <id> --phase partner --step china --note "..." --json`).
+    in Release Console (`done --release <id> --phase partner --step china --note "..." --json`).
 
     '
   how: 'Follow the step-by-step China store upload guide linked below using the signed release APKs from
     the final Authenticator release build (`state.pipeline_runs.final_auth`), then confirm completion
-    to Scout.
+    in Release Console.
 
     '
   links:
@@ -387,7 +383,7 @@ partner.samsung:
 
     '
   how: 'Sign in to the Samsung Galaxy Store Seller Portal per the runbook below, upload the final signed
-    Authenticator APKs, submit for review, and confirm submission to Scout.
+    Authenticator APKs, submit for review, and confirm submission in Release Console.
 
     '
   links:
@@ -425,7 +421,7 @@ partner.teams_dev:
 
     '
   how: 'Open the Teams Devices Authenticator Release channel, fill in the version and payload details
-    from the Announcement Template, publish the post, and confirm completion to Scout.
+    from the Announcement Template, publish the post, and confirm completion in Release Console.
 
     '
   links:
@@ -464,7 +460,7 @@ partner.review_times:
     '
   how: 'Open the Table of Google Play Console Review Times doc via EngHub source edit PR, add a row for
     this release''s Alpha/Beta/Production and partner store review turnaround times, and confirm completion
-    to Scout.
+    in Release Console.
 
     '
   links:

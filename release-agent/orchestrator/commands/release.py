@@ -24,12 +24,13 @@ def cmd_init(args):
             else:
                 print(err)
             return 1
-        expected_rid = f"{chosen_ccd.year:04d}-{chosen_ccd.month:02d}"
+        expected_month_rid = f"{chosen_ccd.year:04d}-{chosen_ccd.month:02d}"
+        expected_date_rid = chosen_ccd.isoformat()
         if not getattr(args, "release", None):
-            args.release = expected_rid
-        elif args.release != expected_rid:
-            msg = (f"Release id '{args.release}' does not match elected release date {chosen_ccd.isoformat()} "
-                   f"(expected --release {expected_rid}).")
+            args.release = expected_month_rid
+        elif args.release not in (expected_month_rid, expected_date_rid):
+            msg = (f"Release id '{args.release}' does not match elected release date {expected_date_rid} "
+                   f"(expected --release {expected_date_rid} or {expected_month_rid}).")
             if getattr(args, "json", False):
                 print(_json.dumps({"initialized": False, "release_id": args.release, "error": msg}, indent=2))
             else:
@@ -244,8 +245,8 @@ def cmd_next(args):
             else:
                 break
     if getattr(args, "json", False):
-        # Advance, then emit the same report as `status --json` (carries scout_pending) so a
-        # caller can advance + read the pending scout steps in ONE call.
+        # Advance, then emit the same report as `status --json` (carries external_pending) so a
+        # caller can advance + read the pending external steps in ONE call.
         report = _compact_cli_report(decorate_handoff_contract(orch.status_report()))
         if delivered:
             report["delivered_notifications"] = delivered
@@ -332,7 +333,7 @@ def cmd_done(args):
         msg = act.message
         if "done is only for human non-gate actions" in msg and getattr(args, "phase", None) and getattr(args, "step", None):
             msg += (
-                f" To mark an automated/Scout step completed manually, run: "
+                f" To mark an automated/external step completed manually, run: "
                 f"`complete-manually --release {args.release} --phase {args.phase} "
                 f"--step {args.step} --note \"{args.note or 'Completed manually'}\"` "
                 f"(or `skip --release {args.release} --phase {args.phase} --step {args.step} --reason \"...\"`)."
@@ -512,7 +513,7 @@ def register(sub):
     n.add_argument("--release", required=True)
     n.add_argument("--as-of", default=None, help="Simulated clock (YYYY-MM-DD); default today")
     n.add_argument("--json", action="store_true",
-                   help="After advancing, print the status report as JSON (carries scout_pending).")
+                   help="After advancing, print the status report as JSON (carries external_pending).")
     n.add_argument("--pending-only", action="store_true",
                    help="Drain fresh work without automatically retrying failed, owned or in-flight steps")
     n.add_argument("--retry", action="store_false", dest="pending_only",

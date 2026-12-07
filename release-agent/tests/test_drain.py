@@ -339,7 +339,7 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
         sent_calls.append({"server": server, "tool": tool_name, "args": arguments})
         return {"id": f"msg-{len(sent_calls)}", "status": "ok"}
 
-    # 1. Wed 09:00 AM — First time hold is seen -> immediate CTA (`immediate_new_hold`), BOTH email + Teams DM sent directly in Python!
+    # 1. Wed 09:00 AM — First time hold is seen -> immediate CTA (`immediate_new_hold`), email sent directly in Python!
     d1 = D.run_drain(
         str(tmp_path), rid, CONFIG,
         now=datetime(2026, 9, 9, 9, 0, tzinfo=LA),
@@ -348,18 +348,18 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     )
     assert d1["notification"]["sent"] is True
     assert d1["notification"]["reason"] == "immediate_new_hold"
-    assert set(d1["notification"]["channels"]) == {"email", "teams"}
+    assert set(d1["notification"]["channels"]) == {"email"}
     assert d1["risk"]["level"] == "normal"
-    assert d1["scout_bot_cta"] is None
-    assert len(sent_calls) == 2
-    teams_call = next(c for c in sent_calls if c["server"] == "teams")
-    teams_html = teams_call["args"]["content"]
+    assert "scout_bot_cta" not in d1
+    assert len(sent_calls) == 1
+    mail_call = next(c for c in sent_calls if c["server"] == "mail")
+    mail_html = mail_call["args"]["body"]
     # Friendly step name + phase-scoped progress (`7 of 8 phase steps complete`), NEVER raw `preflight.vitals` ID!
-    assert "Confirm Play Console vitals &amp; policy status reviewed" in teams_html
-    assert "preflight.vitals" not in teams_html
-    assert "7 of 8 phase steps complete" in teams_html
-    assert "Pre-flight &amp; Code Complete Checklist (7/8)" in teams_html
-    assert "/release-agent" in teams_html
+    assert "Confirm Play Console vitals &amp; policy status reviewed" in mail_html
+    assert "preflight.vitals" not in mail_html
+    assert "7 of 8 phase steps complete" in mail_html
+    assert "Pre-flight &amp; Code Complete Checklist (7/8)" in mail_html
+    assert "Release Console" in mail_html
 
     # 2. Wed 11:05 AM -> suppressed (`paced_normal_cooldown`)!
     d2 = D.run_drain(
@@ -370,8 +370,8 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     )
     assert d2["notification"]["sent"] is False
     assert d2["notification"]["reason"] == "paced_normal_cooldown"
-    assert d2["scout_bot_cta"] is None
-    assert len(sent_calls) == 2
+    assert "scout_bot_cta" not in d2
+    assert len(sent_calls) == 1
 
     # 3. Thu 07:00 AM (+10h business time: Wed 09:00->19:00 = 10h) -> `attention` (`8-24h`), sends morning CTA!
     d3 = D.run_drain(
@@ -383,7 +383,7 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     assert d3["risk"]["level"] == "attention"
     assert d3["notification"]["sent"] is True
     assert d3["notification"]["reason"] == "attention_twice_daily"
-    assert len(sent_calls) == 4
+    assert len(sent_calls) == 2
 
     # 4. Thu 03:00 PM (+18h business time, 8h since 7 AM) -> `attention` sends 2nd daily slot at 3 PM!
     d4 = D.run_drain(
@@ -394,7 +394,7 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     )
     assert d4["risk"]["level"] == "attention"
     assert d4["notification"]["sent"] is True
-    assert len(sent_calls) == 6
+    assert len(sent_calls) == 3
 
     # 5. Fri 11:00 AM (>24h business time: 10h Wed + 12h Thu + 4h Fri = 26h) -> `stalled` (`escalated_stalled_4h`)!
     d5 = D.run_drain(
@@ -406,6 +406,7 @@ def test_cta_pacing_immediate_then_cooldown_then_escalates_and_resets_on_ack_hol
     assert d5["risk"]["level"] == "stalled"
     assert d5["notification"]["sent"] is True
     assert d5["notification"]["reason"] == "escalated_stalled_4h"
+    assert len(sent_calls) == 4
     mail_calls = [c for c in sent_calls if c["server"] == "mail"]
     assert "Stalled" in mail_calls[-1]["args"]["subject"]
 
@@ -513,51 +514,28 @@ def test_scheduled_drain_on_unsigned_entry_gate_runs_python_verifiers_and_finali
     ]) == 0
     capsys.readouterr()
 
-    # Step 1: `--scheduled drain` while Entry Gate is unsigned -> runs Python verifiers & returns Scout host checks!
-    assert cli.main([
-        "--scheduled",
-        "--runs-root", str(tmp_path),
-        "drain",
-        "--release", rid,
-        "--trigger", "scheduled",
-        "--now", datetime(2026, 11, 18, 9, 0, tzinfo=LA).isoformat(),
-        "--json",
-    ]) == 0
-    first = json.loads(capsys.readouterr().out)
-    assert first["status"] == "awaiting_host_work"
-    assert first["finalized"] is False
-    host_ids = {item["id"] for item in first["pending_host_work"]}
-    assert host_ids == {"ccd_confirmed"}
-    assert all(item["probe"] and item["command"] for item in first["pending_host_work"])
+    # Step 1: `--scheduled drain` while Entry Gate is unsigned -> runs all 8 Python verifiers directly!
+    import phases.readiness_verifiers as _rv_mod
+    from phases.readiness_verifiers import VerifyResult as _VR
 
-    # Simulate Scout recording the remaining host check + an Agency Kusto failure on adx_access
-    for iid, st_val, detail in (
-        ("ccd_confirmed", "pass", "CCD reconciled"),
-        ("adx_access", "fail", "Kusto connector unavailable"),
-    ):
+    orig_kusto = _rv_mod.REGISTRY["kusto_access"]
+    _rv_mod.REGISTRY["kusto_access"] = lambda _item, _state=None: _VR("fail", "Kusto connector unavailable", [])
+    try:
         assert cli.main([
             "--scheduled",
             "--runs-root", str(tmp_path),
-            "record-check",
+            "drain",
             "--release", rid,
-            "--item", iid,
-            "--status", st_val,
-            "--detail", detail,
+            "--trigger", "scheduled",
+            "--now", datetime(2026, 11, 18, 9, 0, tzinfo=LA).isoformat(),
+            "--json",
         ]) == 0
-    capsys.readouterr()
-
-    # Step 2: `--finalize-run <run_id>` -> writes `drain-runs.jsonl` with 1 `blocked` (`adx_access`) + 4 `human_input` attestations!
-    assert cli.main([
-        "--scheduled",
-        "--runs-root", str(tmp_path),
-        "drain",
-        "--release", rid,
-        "--finalize-run", first["run_id"],
-        "--now", datetime(2026, 11, 18, 9, 1, tzinfo=LA).isoformat(),
-        "--json",
-    ]) == 0
+    finally:
+        _rv_mod.REGISTRY["kusto_access"] = orig_kusto
     finalized = json.loads(capsys.readouterr().out)
+    assert finalized["status"] == "advanced_then_parked"
     assert finalized["finalized"] is True
+    assert finalized["pending_host_work"] == []
     assert finalized["entered"]["phase"] == "readiness"
     assert finalized["waiting"]["blocked_count"] == 1
     assert finalized["waiting"]["human_input_count"] == 4
@@ -722,7 +700,7 @@ def test_phase2_fixes_ccd_filtering_inprogress_orchestrator_telemetry_and_html_r
         tv_out = TV.build(_ctx(st, inputs={"rows": 42}))
     assert tv_out.kind == "done" and "6.2611.1234" in tv_out.note and "42 row(s)" in tv_out.note
 
-    # 5. `rc_report_notify` includes `Telemetry (Kusto)` line AND attaches companion HTML email!
+    # 5. `rc_report_notify` includes `Telemetry (Kusto)` line directly in its HTML email!
     from tests._harness import _ready_for_rc_report, _seed_rc_pipeline
     st2 = ReleaseState(release_id="2026-11", ccd="2026-11-19", owner_email="owner@example.test")
     _ready_for_rc_report(st2)
@@ -734,11 +712,11 @@ def test_phase2_fixes_ccd_filtering_inprogress_orchestrator_telemetry_and_html_r
     ))
     orch = Orchestrator(CONFIG, st2, step_defaults={}, as_of=date(2026, 11, 20))
     prep = prepare_step(SimpleNamespace(phase="build_verify", step="rc_report_notify", release="2026-11"), st2, orch)
-    assert "Telemetry (Kusto): 42 row(s) for APK 6.2611.1234" in prep["mcp_arguments"]["message"]
+    assert "Telemetry (Kusto): 42 row(s) for APK 6.2611.1234" in prep["mcp_arguments"]["body"]
     assert "_also_email" not in prep["mcp_arguments"]
-    assert [n["tool"] for n in prep["notifications"]] == ["m_send_teams_message", "workiq_send_email"]
-    assert prep["notifications"][1]["payload"]["isHtml"] is True
-    assert "Telemetry (Kusto): 42 row(s)" in prep["notifications"][1]["payload"]["body"]
+    assert [n["tool"] for n in prep["notifications"]] == ["workiq_send_email"]
+    assert prep["notifications"][0]["payload"]["isHtml"] is True
+    assert "Telemetry (Kusto): 42 row(s)" in prep["notifications"][0]["payload"]["body"]
 
 
 

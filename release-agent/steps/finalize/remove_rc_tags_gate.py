@@ -103,7 +103,7 @@ def prepare_approval(context: StepContext[ApprovalParameters]):
         expected_stage=STAGE,
         expected_stage_id=STAGE_ID,
         comment=context.parameters.comment,
-        default_comment="Approved via Scout (release-agent remove_rc_tags_gate).",
+        default_comment="Approved via Release Orchestrator (release-agent remove_rc_tags_gate).",
     )
 
 def submit_approval(context: StepContext) -> tuple[bool, str]:
@@ -118,11 +118,11 @@ KNOWLEDGE = {'summary': "1-click approve the Release Orchestrator's parked 'Remo
             'triggers publish.',
  'what': 'After Phase 3, the Release Orchestrator (def 2828) runs and PARKS at a manual '
          "approval on its 'Remove RC Tags' stage. This step is the human's 1-click approval of "
-         'that gate: Scout finds the orchestrator run for the release, detects the parked '
+         'that gate: Release Orchestrator finds the orchestrator run for the release, detects the parked '
          'stage + its pending approval, and shows a brief. When the release owner APPROVES, '
-         'Scout submits the real ADO pipeline approval, which un-parks the orchestrator into '
+         'the orchestrator submits the real ADO pipeline approval, which un-parks the orchestrator into '
          'the publish stages.\n',
- 'who': 'The release owner decides (approve / deny). Scout runs the discovery and, on '
+ 'who': 'The release owner decides (approve / deny). Release Orchestrator runs the discovery and, on '
         'approval, submits the ADO approval automatically via the pipeline approvals API — no '
         'manual portal click needed.\n',
  'how': 'Preview `approve-orchestrator-gate --release <id> --preview --comment "<comment>"`. '
@@ -143,7 +143,7 @@ KNOWLEDGE = {'summary': "1-click approve the Release Orchestrator's parked 'Remo
  'links': [{'name': 'Release Orchestrator pipeline YAML',
             'url': 'https://identitydivision.visualstudio.com/Engineering/_git/AuthClientAndroidPipelines?path=/production/monthly-release/release-orchestrator.yml'}],
  'faqs': [{'q': 'What exactly happens when I approve?',
-           'a': "Scout submits the ADO approval on the orchestrator's 'Remove RC Tags' stage. "
+           'a': "Release Orchestrator submits the ADO approval on the orchestrator's 'Remove RC Tags' stage. "
                 'The orchestrator then removes RC tags and publishes: internal artifacts to '
                 'the ADO Maven feed, MSAL/Common to Maven Central, creates '
                 'release-integration/<version> branches, updates the pipeline variables '

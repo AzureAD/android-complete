@@ -308,14 +308,14 @@ def _collect_pending_host_work(
     config_path: Optional[str] = None,
     deliver: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return `requires_approval: false` Scout/MCP host tasks remaining in this drain turn.
+    """Return `requires_approval: false` external/MCP host tasks remaining in this drain turn.
 
     Includes:
-      1. Readiness Scout auto-checks (`oncall_now`, `adx_access`, `teams_notify`, `ccd_confirmed`).
-      2. Non-approval Scout phase steps (`preflight.lockdown`, `ccd.localization`).
+      1. Readiness external auto-checks (`ccd_confirmed`).
+      2. Non-approval external phase steps (`preflight.lockdown`, `ccd.localization`).
       3. Automatic pre-CTA AI failure diagnoses (`scope: "ai_diagnosis"`) for newly blocked
          pipeline/telemetry steps or `<100%` RC test failures — ordered BEFORE CTA finalize
-         so CTA Email/Teams notifications include the AI root-cause & action brief.
+         so CTA Email notifications include the AI root-cause & action brief.
     """
     if orch.state.halt or orch.state.cancellation:
         return []
@@ -338,7 +338,7 @@ def _collect_pending_host_work(
                 "input_command": item.get("input_command"),
             }
             for item in pending
-            if item.get("source") == "scout"
+            if item.get("source") == "external"
         ]
     rep = orch.status_report()
     pending_work = (rep.get("work_dispatch") or {}).get("pending_work") or []
@@ -679,7 +679,7 @@ def render_cta_messages(
     actionable: list[dict[str, Any]],
     risk: dict[str, Any],
 ) -> tuple[str, str, str]:
-    """Return `(subject, scout_markdown, email_html)` for a Release Drainer Call-to-Action.
+    """Return `(subject, cta_markdown, email_html)` for a Release Drainer Call-to-Action.
 
     Uses phase-scoped progress (`3 of 4 phase steps complete` + current-phase checklist)
     and human-friendly step names everywhere (never raw `<phase>.<step>` IDs).
@@ -770,8 +770,8 @@ def render_cta_messages(
 
     focus_names = ", ".join(f"**{i.get('name') or i['step']}**" for i in actionable[:2])
     md_lines.append(
-        f"\n👉 **Next step:** Open **Scout** and run `/release-agent` (`continue` for release `{state.release_id}`) "
-        f"to resolve {focus_names or 'the pending step(s)'}."
+        f"\n👉 **Next step:** Open **Release Console** (http://localhost:4317) "
+        f"to resolve {focus_names or 'the pending step(s)'} for release `{state.release_id}`."
     )
     markdown_body = "\n".join(md_lines)
 
@@ -860,9 +860,9 @@ def render_cta_messages(
         f"(<b>{escape(phase_progress)}</b>)</div>"
         f"{risk_html}</div>"
         f"{drained_html}{checklist_html}{blocked_html}{human_html}"
-        "<p style=\"margin-top:16px;\"><b>Call to Action:</b> Open <b>Scout</b> and run "
-        f"<code>/release-agent</code> (<code>continue</code> for release <code>{escape(str(state.release_id))}</code>) "
-        "to resolve the pending step(s).</p></div>"
+        "<p style=\"margin-top:16px;\"><b>Call to Action:</b> Open "
+        "<a href=\"http://localhost:4317\"><b>Release Console</b> (http://localhost:4317)</a> "
+        f"to resolve the pending step(s) for release <code>{escape(str(state.release_id))}</code>.</p></div>"
     )
     return subject, markdown_body, email_html
 
@@ -881,11 +881,11 @@ def _unsent_cta_descriptors(orch, sig: str) -> list[dict[str, Any]]:
 
 
 def _cta_channels(config_path: str) -> dict[str, bool]:
-    """Load configured channels; default to BOTH Teams + Email when unconfigured."""
+    """Load configured channels; default to Email only when unconfigured."""
     p = notif.notifications_path(config_path)
     if os.path.isfile(p):
         return notif.channels(notif.load_config(config_path))
-    return {"email": True, "teams": True}
+    return {"email": True, "teams": False}
 
 
 def evaluate_risk_and_cta(
@@ -899,7 +899,7 @@ def evaluate_risk_and_cta(
     now_utc: datetime,
     deliver: bool = False,
     mcp_caller: MCPCaller | None = None,
-) -> tuple[dict[str, Any], dict[str, Any], Optional[dict[str, Any]]]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Evaluate Idle-Stall + External-Cutoff risk and stage/deliver due CTA notifications."""
     state = orch.state
     selection = orch.scheduling()
@@ -914,7 +914,6 @@ def evaluate_risk_and_cta(
                 "reason": selection.status,
             },
             {"sent": False, "due": False, "reason": f"release_{selection.status}", "channels": []},
-            None,
         )
 
     actionable = _actionable_waiting_items(waiting)
@@ -930,7 +929,6 @@ def evaluate_risk_and_cta(
                 "reason": "no_actionable_hold",
             },
             {"sent": False, "due": False, "reason": "no_actionable_hold", "channels": []},
-            None,
         )
 
     sig = _hold_signature(actionable)
@@ -1054,9 +1052,8 @@ def evaluate_risk_and_cta(
                         "reason": "retried_unsent_cta",
                         "channels": retried_channels,
                     },
-                    None,
                 )
-        return risk, {"sent": False, "due": False, "reason": cta_reason, "channels": []}, None
+        return risk, {"sent": False, "due": False, "reason": cta_reason, "channels": []}
 
     if deliver and getattr(orch, "_clock_now", None) is None:
         from orchestrator import diagnosis as DIAG
@@ -1075,7 +1072,7 @@ def evaluate_risk_and_cta(
     ch = _cta_channels(config_path)
     ncfg = notif.load_config(config_path) if os.path.isfile(notif.notifications_path(config_path)) else {
         "channels": ch,
-        "teams": {"target": "scout"},
+        "teams": {"target": ""},
     }
     subject, md_text, html_text = render_cta_messages(
         state, snapshot, executed_steps, actionable, risk
@@ -1090,7 +1087,6 @@ def evaluate_risk_and_cta(
     }
 
     sent_channels: list[str] = []
-    scout_bot_cta: Optional[dict[str, Any]] = None
 
     if not deliver:
         planned_channels = [
@@ -1101,7 +1097,6 @@ def evaluate_risk_and_cta(
         return (
             risk,
             {"sent": False, "due": True, "reason": cta_reason, "channels": planned_channels},
-            None,
         )
 
     python_descriptors: list[dict[str, Any]] = []
@@ -1119,26 +1114,15 @@ def evaluate_risk_and_cta(
     if ch.get("teams"):
         t_block = notif.teams_delivery(ncfg, html_text, md_text, md_text)
         if t_block:
-            if t_block["via"] == "scout_bot":
-                python_descriptors.append(
-                    D.descriptor(
-                        state,
-                        f"{logical_base}:teams",
-                        scope,
-                        "m_send_teams_message",
-                        {"message": t_block["text"]},
-                    )
+            python_descriptors.append(
+                D.descriptor(
+                    state,
+                    f"{logical_base}:teams",
+                    scope,
+                    "workiq_send_chat_message",
+                    {k: v for k, v in t_block.items() if k != "via"},
                 )
-            else:
-                python_descriptors.append(
-                    D.descriptor(
-                        state,
-                        f"{logical_base}:teams",
-                        scope,
-                        "workiq_send_chat_message",
-                        {k: v for k, v in t_block.items() if k != "via"},
-                    )
-                )
+            )
 
     eligible_py = [d for d in python_descriptors if D.available(orch, d)]
     C.save_state(state, runs_root, state.release_id)
@@ -1174,7 +1158,6 @@ def evaluate_risk_and_cta(
             "channels": sent_channels,
             "subject": subject,
         },
-        scout_bot_cta,
     )
 
 
@@ -1200,6 +1183,53 @@ def _should_recheck_step(step, rec) -> bool:
         and step.effect_mode == EffectMode.READ_ONLY
         and getattr(mod, "RECHECK_WHEN_BLOCKED", False)
     )
+
+
+def _auto_launch_localization_if_ready(
+    runs_root: str,
+    release: str,
+    config_path: str,
+    st,
+    orch,
+) -> bool:
+    """Automatically queue `ccd.localization` during live drain without requiring owner approval."""
+    selection = orch.scheduling()
+    if not selection.frontier or selection.frontier.id != "ccd" or not selection.phase("ccd").due:
+        return False
+    loc_ready = next((s for s in selection.steps if s.definition.key == "ccd.localization"), None)
+    if loc_ready is None or loc_ready.complete or not loc_ready.prerequisites_met or not loc_ready.time_ready:
+        return False
+    rec = st.get_step("ccd", "localization")
+    if rec.status != "pending":
+        return False
+
+    import contextlib
+    import io
+    from types import SimpleNamespace
+    from orchestrator.commands import localization as loc_cmd
+
+    args = SimpleNamespace(
+        runs_root=runs_root,
+        release=release,
+        config=config_path,
+        as_of=None,
+        dry_run=False,
+        execute=True,
+        auto_approve=True,
+        approved_by=None,
+        review_hash=None,
+        execution_id=None,
+        executor="release-drainer",
+        branch=None,
+        source_version=None,
+        variable=[],
+        started_at=None,
+        run_url=None,
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        loc_cmd.cmd_launch_localization(args)
+    return True
 
 
 def _drain_python_loop(
@@ -1243,6 +1273,10 @@ def _drain_python_loop(
                 defer_rc_report_for_ai_diagnosis=defer_rc_report_for_ai_diagnosis,
             )
             if delivered:
+                st, orch = C.load_orch(runs_root, release, config_path, now or as_of)
+
+        if deliver and now is None and as_of is None:
+            if _auto_launch_localization_if_ready(runs_root, release, config_path, st, orch):
                 st, orch = C.load_orch(runs_root, release, config_path, now or as_of)
 
         # Reconcile any eligible `in_flight` or declaratively `RECHECK_WHEN_BLOCKED` step at most once.
@@ -1425,14 +1459,13 @@ def run_drain(
                 + (" --deliver" if deliver else "")
                 + " --json"
             ),
-            "scout_bot_cta": None,
         }
 
     after_statuses = _status_map(orch)
     executed_steps = _diff_executed_steps(before_statuses, after_statuses, friendly_names)
     exited = capture_snapshot(orch)
     waiting = classify_waiting(orch, now_utc, runs_root=runs_root, config_path=config_path)
-    risk, notif_summary, scout_bot_cta = evaluate_risk_and_cta(
+    risk, notif_summary = evaluate_risk_and_cta(
         orch,
         exited,
         executed_steps,
@@ -1498,7 +1531,6 @@ def run_drain(
         **record,
         "finalized": True,
         "pending_host_work": [],
-        "scout_bot_cta": scout_bot_cta,
     }
 
 

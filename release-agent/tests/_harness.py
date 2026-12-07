@@ -79,6 +79,7 @@ def _m365_verifier_result(status="pass"):
 
 _rv.REGISTRY = {
     "build_defs": _bd_result("pass"),
+    "ccd_confirmed": _bd_result("pass"),
     "mcp_servers": _bd_result("pass"),
     "m365_capabilities": _m365_verifier_result("pass"),
     "teams_notify": _bd_result("pass"),
@@ -99,6 +100,10 @@ def _recent_iso():
 
 
 _SAFE_AGENTS = {
+    "preflight.lockdown": {
+        "outcome": "done",
+        "note": "No Production CCOA lockdown overlaps the release window (test).",
+    },
     "preflight.cg": {"alerts": []},                                     # → 0 active → pass
     "preflight.oneauth_access": {
         "outcome": "done",
@@ -300,51 +305,50 @@ def _gate_decision(step, decision="approved", comment=None):
 
 
 def _clear_notice(orch):
-    """Record the scout-assisted `notice` step as pass (skill sent the email)."""
-    orch.record_scout_step("preflight", "notice", "pass", "test: notice sent")
+    """Record the external `notice` step as pass."""
+    orch.record_external_step("preflight", "notice", "pass", "test: notice sent")
 
 
 
 def _clear_lockdown(orch):
-    """Record the CCOA lockdown scout-step as pass (no overlap) — mirrors the skill
-    running the browser check. Needed for the phase flow to advance past this step."""
-    orch.record_scout_step("preflight", "lockdown", "pass", "test: no CCOA overlap")
+    """Record the CCOA lockdown auto step as pass (no overlap)."""
+    orch.state.set_step("preflight", "lockdown", StepState(status="done", note="test: no CCOA overlap", by="agent"))
 
 
 
 def _clear_phase0_scout(orch):
-    """Clear ALL Phase-0 human/scout holds dynamically from workflow config."""
+    """Clear ALL Phase-0 human/external holds dynamically from workflow config."""
     for step_def in orch.workflow.phase("preflight").steps:
         if step_def.kind.value == "external":
-            orch.record_scout_step("preflight", step_def.id, "pass", f"test: {step_def.id} completed")
+            orch.record_external_step("preflight", step_def.id, "pass", f"test: {step_def.id} completed")
         elif step_def.is_human_action:
             orch.complete_step("preflight", step_def.id, f"test: {step_def.id} confirmed")
 
 
 
 def _clear_ccd_scout(orch):
-    """Clear all Phase-1 scout comms/trigger holds dynamically from workflow config."""
+    """Clear all Phase-1 external comms/trigger holds dynamically from workflow config."""
     for step_def in orch.workflow.phase("ccd").steps:
         orch.state.set_step(
             "ccd", step_def.id,
-            StepState(status="done", note=f"test: {step_def.id} completed", by="scout"),
+            StepState(status="done", note=f"test: {step_def.id} completed", by="external"),
         )
 
 
 
 def _clear_early_phase0_scout(orch):
-    """Clear the first two Phase-0 scout holds (notice + flight_reminder) but LEAVE
+    """Clear the first two Phase-0 external holds (notice + flight_reminder) but LEAVE
     vitals holding — so the flow stays IN Phase 0 with progress + a hold."""
     _clear_notice(orch)
-    orch.record_scout_step("preflight", "flight_reminder", "pass", "test: reminders posted")
+    orch.record_external_step("preflight", "flight_reminder", "pass", "test: reminders posted")
 
 
 
 def _drain_phase0_scout_only(orch):
-    """Run all Phase-0 SCOUT steps dynamically while leaving human holds open."""
+    """Run all Phase-0 EXTERNAL steps dynamically while leaving human holds open."""
     for step_def in orch.workflow.phase("preflight").steps:
         if step_def.kind.value == "external":
-            orch.record_scout_step("preflight", step_def.id, "pass", f"test: {step_def.id} completed")
+            orch.record_external_step("preflight", step_def.id, "pass", f"test: {step_def.id} completed")
 
 
 

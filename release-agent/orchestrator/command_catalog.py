@@ -49,6 +49,7 @@ COMMAND_MODULES = (
     CommandModule("preview_cmd"),
     CommandModule("help_cmd"),
     CommandModule("environment_cmd"),
+    CommandModule("console_rpc"),
 )
 
 APPROVAL_COMMANDS = frozenset(verb for item in COMMAND_MODULES for verb in item.approvals)

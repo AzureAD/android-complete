@@ -11,25 +11,48 @@ from tests.test_m365_capabilities import evidence
 
 
 RID = "2026-11"
-SCOUT_IDS = {"ccd_confirmed"}
+EXTERNAL_IDS = {"ccd_confirmed"}
 
 
-def call(capsys, root, *args):
-    code = cli.main(["--runs-root", str(root), *args])
+def _config_with_external_ccd(tmp_path):
+    """Clone config/*.yaml with `ccd_confirmed` marked `source: external`
+    so persisted external-probe dispatch tests continue exercising the external queue contract."""
+    import shutil, yaml
+    from pathlib import Path
+
+    cfg_dir = tmp_path / "_ext_cfg"
+    cfg_dir.mkdir(exist_ok=True)
+    src_dir = Path(CONFIG).parent
+    for yml in src_dir.glob("*.yaml"):
+        shutil.copy2(yml, cfg_dir / yml.name)
+    data = yaml.safe_load((src_dir / "readiness.yaml").read_text(encoding="utf-8"))
+    for it in data.get("items", []):
+        if it.get("id") == "ccd_confirmed":
+            it["source"] = "external"
+    (cfg_dir / "readiness.yaml").write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return str(cfg_dir / "phases.yaml")
+
+
+def call(capsys, root, *args, config=None):
+    prefix = ["--runs-root", str(root)]
+    if config:
+        prefix += ["--config", str(config)]
+    code = cli.main([*prefix, *args])
     return code, capsys.readouterr().out
 
 
-def start(capsys, root, monkeypatch):
+def start(capsys, root, monkeypatch, *, config=None):
     from tools import checks
     _stub_build_defs("pass")
     monkeypatch.setattr(checks, "read_pipeline_variable",
                         lambda *args, **kwargs: (True, None, "offline provider fixture"))
     code, out = call(capsys, root, "init", "--release", RID, "--json",
-                     "--owner-email", "owner@example.test", "--timezone", "America/Los_Angeles")
+                     "--owner-email", "owner@example.test", "--timezone", "America/Los_Angeles",
+                     config=config)
     assert code == 0
     payload = json.loads(out)
     assert payload["readiness_dispatch"]["continue_automatically"]
-    code, _ = call(capsys, root, "verify", "--release", RID, "--pending-only")
+    code, _ = call(capsys, root, "verify", "--release", RID, "--pending-only", config=config)
     assert code == 0
     state = C.load_state(str(root), RID)
     from tests._automation import seed_driver
@@ -41,9 +64,10 @@ def start(capsys, root, monkeypatch):
     "checklist", "checklist-json", "checklist-verify", "attest", "attest-json",
     "status", "status-json", "next", "next-json", "resume", "verify",
 ])
-def test_test5_python_only_state_cannot_hide_scout_queue(
+def test_test5_python_only_state_cannot_hide_external_queue(
         tmp_path, monkeypatch, capsys, surface):
-    start(capsys, tmp_path, monkeypatch)
+    ext_cfg = _config_with_external_ccd(tmp_path)
+    start(capsys, tmp_path, monkeypatch, config=ext_cfg)
     command = surface.split("-")[0]
     args = [command, "--release", RID]
     if surface.endswith("-json"):
@@ -54,20 +78,20 @@ def test_test5_python_only_state_cannot_hide_scout_queue(
         args = ["checklist", "--release", RID, "--attest-prompt"]
         if surface.endswith("-json"):
             args.append("--json")
-    code, out = call(capsys, tmp_path, *args)
+    code, out = call(capsys, tmp_path, *args, config=ext_cfg)
     assert code == 0
     if surface.endswith("-json"):
         payload = json.loads(out)
         plan = payload if command == "attest" else payload[
             "dispatch" if command == "checklist" else "readiness_dispatch"]
-        assert {item["id"] for item in plan["pending_auto_checks"]} == SCOUT_IDS
+        assert {item["id"] for item in plan["pending_auto_checks"]} == EXTERNAL_IDS
         assert plan["continue_automatically"] and not plan["may_return_to_user"]
     elif command == "status":
         assert "Required:" in out and "| | Type | Item | Status |" not in out
     else:
-        assert "Scout must exhaust all runnable readiness checks" in out
-        assert "Scout queue (not owner tasks)" in out
-        for iid in SCOUT_IDS:
+        assert "The orchestrator must exhaust all runnable readiness checks" in out
+        assert "Automated queue (not owner tasks)" in out
+        for iid in EXTERNAL_IDS:
             assert f"`{iid}`" in out
         if command != "verify":
             assert "| | Type | Item | Status |" in out
@@ -77,17 +101,18 @@ def test_test5_python_only_state_cannot_hide_scout_queue(
     }
     assert not saved.steps and not saved.notification_deliveries
     assert call(capsys, tmp_path, "checklist", "--release", RID,
-                "--attest-prompt", "--handoff", "--json")[0] == 2
+                "--attest-prompt", "--handoff", "--json", config=ext_cfg)[0] == 2
 
 
 @pytest.mark.parametrize("outcome", ["pass", "needs_input", "fail"])
 def test_persisted_host_dispatch_exhausts_every_probe_before_handoff(
         tmp_path, monkeypatch, capsys, outcome):
-    start(capsys, tmp_path, monkeypatch)
+    ext_cfg = _config_with_external_ccd(tmp_path)
+    start(capsys, tmp_path, monkeypatch, config=ext_cfg)
     executed = []
     while True:
         code, out = call(capsys, tmp_path, "checklist", "--release", RID,
-                         "--attest-prompt", "--handoff", "--json")
+                         "--attest-prompt", "--handoff", "--json", config=ext_cfg)
         payload = json.loads(out)
         if code == 0:
             break
@@ -102,7 +127,7 @@ def test_persisted_host_dispatch_exhausts_every_probe_before_handoff(
         kwargs = []
         actual = outcome if iid == "ccd_confirmed" else "pass"
         if "command" in probe:
-            rc, observed = call(capsys, tmp_path, *shlex.split(probe["command"]))
+            rc, observed = call(capsys, tmp_path, *shlex.split(probe["command"]), config=ext_cfg)
             assert rc == 0 and isinstance(json.loads(observed), dict)
         elif iid == "silent_perms":
             assert probe == {"tool": "m_get_settings", "arguments": {}}
@@ -127,9 +152,9 @@ def test_persisted_host_dispatch_exhausts_every_probe_before_handoff(
         code, _ = call(capsys, tmp_path, "record-check", "--release", RID,
                         "--item", iid, "--status", actual,
                         "--detail", "offline probe result; explicit date decision needed" if actual == "needs_input"
-                        else "offline probe result", *kwargs)
+                        else "offline probe result", *kwargs, config=ext_cfg)
         assert code == 0
-    assert set(executed) == SCOUT_IDS and len(executed) == 1
+    assert set(executed) == EXTERNAL_IDS and len(executed) == 1
     assert payload["may_return_to_user"] and not payload["continue_automatically"]
     assert payload["progression_policy"] == "automatic_until_input_or_wait"
     assert payload["display_before_prompt"]
@@ -141,7 +166,7 @@ def test_persisted_host_dispatch_exhausts_every_probe_before_handoff(
     assert payload["input_required_auto_checks"] == (["ccd_confirmed"] if outcome == "needs_input" else [])
     saved = C.load_state(str(tmp_path), RID)
     assert not saved.steps and not saved.gate_decisions and not saved.notification_deliveries
-    assert not C.load_orch(str(tmp_path), RID, CONFIG)[1].gate.signed
+    assert not C.load_orch(str(tmp_path), RID, ext_cfg)[1].gate.signed
     assert len([line for line in payload["display_markdown"].splitlines() if line.startswith("|")]) == 14
     if outcome == "pass":
         assert set(payload["confirm_items"]) == {
@@ -207,9 +232,9 @@ def test_readiness_exhaustion_preserves_release_holds(hold):
     assert plan["continue_automatically"] == (hold == "decline")
     assert plan["may_return_to_user"] == (hold != "decline")
     if hold == "decline":
-        assert "Scout must exhaust" in render.status_view(report)
+        assert "The orchestrator must exhaust" in render.status_view(report)
     else:
-        assert "Scout queue" not in render.status_view(report)
+        assert "Automated queue" not in render.status_view(report)
 
 
 def test_pending_only_python_dispatch_does_not_replay_failed_verifier():
@@ -229,15 +254,16 @@ def test_no_readiness_configuration_has_no_artificial_probe_queue():
 
 def test_plain_handoff_refuses_pending_work_and_complete_decline_is_not_an_attestation(
         tmp_path, monkeypatch, capsys):
-    start(capsys, tmp_path, monkeypatch)
-    code, out = call(capsys, tmp_path, "checklist", "--release", RID, "--handoff")
-    assert code == 2 and "Scout queue" in out
-    st, orch = C.load_orch(str(tmp_path), RID, CONFIG)
+    ext_cfg = _config_with_external_ccd(tmp_path)
+    start(capsys, tmp_path, monkeypatch, config=ext_cfg)
+    code, out = call(capsys, tmp_path, "checklist", "--release", RID, "--handoff", config=ext_cfg)
+    assert code == 2 and "Automated queue" in out
+    st, orch = C.load_orch(str(tmp_path), RID, ext_cfg)
     _pass_scout_checks(orch)
     orch.gate.decline(["yubikey"])
     C.save_state(st, str(tmp_path), RID)
     code, out = call(capsys, tmp_path, "checklist", "--release", RID,
-                     "--attest-prompt", "--handoff")
+                     "--attest-prompt", "--handoff", config=ext_cfg)
     assert code == 0 and "| | Type | Item | Status |" in out
     assert "Your confirmation needed" not in out and "blocked" in out
 

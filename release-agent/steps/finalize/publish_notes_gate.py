@@ -81,7 +81,7 @@ def prepare_approval(context: StepContext[ApprovalParameters]):
         expected_stage=STAGE,
         expected_stage_id=STAGE_ID,
         comment=context.parameters.comment,
-        default_comment="Approved via Scout (release-agent publish_notes_gate).",
+        default_comment="Approved via Release Orchestrator (release-agent publish_notes_gate).",
     )
 
 def submit_approval(context: StepContext) -> tuple[bool, str]:
@@ -95,11 +95,11 @@ def reconcile_approval(context: StepContext) -> tuple[bool, str]:
 KNOWLEDGE = {'summary': "1-click approve the orchestrator's SECOND gate — 'Publish GitHub Release Notes'.",
  'what': 'After the integration PRs merge, the Release Orchestrator (def 2828) parks at a '
          "SECOND manual approval — the 'Publish GitHub Release Notes' stage. This step is the "
-         "human's 1-click approval of that gate: on approval Scout submits the real ADO "
+         "human's 1-click approval of that gate: on approval Release Orchestrator submits the real ADO "
          'pipeline approval, which publishes the GitHub release notes for MSAL and Common. It '
          "is the sibling of remove_rc_tags_gate (the first gate, 'Remove RC Tags') and runs "
          'later in the phase.\n',
- 'who': 'The release owner decides (approve / deny). Scout runs the discovery and, on '
+ 'who': 'The release owner decides (approve / deny). Release Orchestrator runs the discovery and, on '
         'approval, submits the ADO approval automatically. STAGE-SPECIFIC: it only ever '
         "approves the 'Publish GitHub Release Notes' stage — if the orchestrator is parked at "
         "any other stage the submit is refused, so it can't approve the wrong gate.\n",

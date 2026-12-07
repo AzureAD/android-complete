@@ -375,7 +375,7 @@ KNOWLEDGE = {'summary': 'Create the Authenticator release folder with Manual Tes
          'switching layouts requires an explicit fresh rerun. P3S3/downstream require '
          'completed current fill/live points. This step stops after creating and validating '
          'the hierarchy; no outcomes or Testers.\n',
- 'who': 'Scout runs it automatically during `next` (an agent step, via the ADO test-suite '
+ 'who': 'Release Orchestrator runs it automatically during `next` (an agent step, via the ADO test-suite '
         'create API).',
  'how': 'Freeze layout auth-manual-automated-v1, RC/APK/test-build identities, sorted mapped '
         'case IDs and both exact queries before writes. Every parent/child POST has its own '

@@ -327,7 +327,7 @@ def ensure_plan(release_id, name, record, checkpoint, *, stored_id=MISSING_ID,
         elif len(candidates) > 1:
             return False, None, ("Multiple Broker plans match this release: "
                                  + ", ".join(str(p["id"]) for p in candidates)
-                                 + ". Tell Scout which existing plan to retain; nothing was created.")
+                                 + ". Select which existing plan to retain via `broker-plan`; nothing was created.")
         elif candidates:
             pid = candidates[0]["id"]
         elif record and record.get("status") != "retry_authorized":

@@ -46,16 +46,16 @@ def _execution_guidance(execution: dict, status=None) -> str:
         return ("Do not repeat automatically. Reconcile the previous action, or explicitly request "
                 "a fresh attempt/manual closure after confirming the prior runner stopped.")
     if execution.get("approval"):
-        return ("Scout needs to check the existing pipeline approval. "
+        return ("The orchestrator needs to check the existing pipeline approval. "
                 "It will recover that decision rather than submit another approval.")
     if execution.get("write_progress"):
-        return ("Continue with the same checked command. Scout verifies saved receipts and "
+        return ("Continue with the same checked command. The orchestrator verifies saved receipts and "
                 "reviews only remaining actions. Owner-confirmed manual results/completion "
                 "are supported; never clear ownership or blindly retry unknown writes.")
     if execution.get("write_review"):
-        return ("Scout is checking the previous write's outcome before another attempt. "
+        return ("The orchestrator is checking the previous write's outcome before another attempt. "
                 "An unknown result will not be repeated.")
-    return ("Another release session owns this action. Scout needs to check its outcome "
+    return ("Another release session owns this action. The orchestrator needs to check its outcome "
             "before starting another attempt.")
 
 
@@ -117,12 +117,12 @@ def readiness_followup(chk: dict, release_id: str) -> str:
     plan = chk.get("dispatch") or dispatch_plan(chk, release_id)
     lines = [plan["instruction"]]
     if plan["pending_auto_checks"]:
-        lines.append("**Scout queue (not owner tasks):**")
+        lines.append("**Automated queue (not owner tasks):**")
         for item in plan["pending_auto_checks"]:
-            lines.append(f"- `{item['id']}`: queued for Scout verification")
+            lines.append(f"- `{item['id']}`: queued for automated verification")
     if plan["next_action"] != "complete":
-        lines.append("Readiness continues through the AI agent until all Scout checks are exhausted.")
-        lines.append("Scout may still need to finish executable checks before control can return to you.")
+        lines.append("Readiness continues until all automated checks are exhausted.")
+        lines.append("The orchestrator may still need to finish executable checks before control can return to you.")
     return "\n".join(lines)
 
 
@@ -136,7 +136,7 @@ def readiness_table(chk: dict, release_id: str) -> str:
         "",
         _cell(chk["instructions"]),
         "",
-        "**Type legend:** `[auto]` Scout verifies · `[attest]` you confirm",
+        "**Type legend:** `[auto]` orchestrator verifies · `[attest]` you confirm",
         "",
         "| | Type | Item | Status |",
         "|---|---|---|---|",
@@ -161,7 +161,7 @@ def readiness_table(chk: dict, release_id: str) -> str:
         if win and win.get("start") and win.get("end"):
             detail = f"{detail} (window: {win['start']} → {win['end']})".strip()
         if stale:
-            detail += " — prior evidence no longer matches this release; Scout must recheck."
+            detail += " — prior evidence no longer matches this release; the orchestrator must recheck."
         elif status in ("fail", "unable", "degraded", "needs_input") and it.get("message"):
             detail = f"{detail} — {it['message']}".strip(" —")
         item_cell = f"**{_cell(label)}** — {_cell(detail)}"
@@ -250,7 +250,7 @@ def _attest_prompt_block(chk: dict) -> str:
 
 
 # Short "can't satisfy" card title + one-line description per attest item, so the
-# m_ask_user card is self-describing alongside the mandatory full checklist.
+# attestation prompt card is self-describing alongside the mandatory full checklist.
 _ATTEST_CARD = {
     "play_console_access": ("I can't open Play Console", "Play Console dashboard doesn't load"),
     "oncall_window":       ("I'm on-call during the window", "Scheduled Android on-call during the release window"),
@@ -345,17 +345,17 @@ _STATE_LABEL = {
 }
 _PHASE_ICON = {"done": "✅", "current": "⏸", "pending": "⬜", "scheduled": "📅"}
 _STEP_ICON = {"done": "✅", "gate": "⏸", "reminder": "📌", "scheduled": "📅",
-              "pending": "⬜", "skipped": "⏭️", "scout": "🤖", "auto": "🤖", "blocked": "⛔",
+              "pending": "⬜", "skipped": "⏭️", "external": "🤖", "auto": "🤖", "blocked": "⛔",
               "in_flight": "⏳", "running": "⏳"}
 _STEP_STATE_WORD = {"done": "Done", "gate": "Awaiting your approval",
                     "reminder": "Do this — then mark done", "scheduled": "Not open yet",
                     "pending": "Pending", "skipped": "Skipped",
-                    # 'auto' (engine-run agent step) and 'scout' (skill-run MCP step) are BOTH
-                    # Scout's automatic work — shown identically so the human sees one message
+                    # 'auto' (engine-run agent step) and 'external' (MCP/CLI step) are BOTH
+                    # automatic orchestrator work — shown identically so the human sees one message
                     # (no action needed), never a confusing "Pending" next to "automatic".
-                    "auto": "Scout runs this — automatic",
-                    "scout": "Scout runs this — automatic", "blocked": "Blocked — needs you",
-                    "in_flight": "Work in progress — Scout is polling",
+                    "auto": "Orchestrator runs this — automatic",
+                    "external": "Orchestrator runs this — automatic", "blocked": "Blocked — needs you",
+                    "in_flight": "Work in progress — orchestrator is polling",
                     "running": "Execution reserved — do not repeat"}
 
 
@@ -398,7 +398,7 @@ def work_followup(plan: dict) -> str:
             if command:
                 lines.append(f"- **{_cell(label)}** — run `{command}`.")
             else:
-                lines.append(f"- **{_cell(label)}** — queued for Scout execution.")
+                lines.append(f"- **{_cell(label)}** — queued for automated execution.")
     for item in plan.get("deferred_work", []):
         lines.append(f"- `{item['key']}` remains incomplete: {_cell(item['reason'])} (host-reported hold).")
     held = plan.get("held_work") or []
@@ -415,7 +415,7 @@ def work_followup(plan: dict) -> str:
             else:
                 lines.append(f"- `{key}` is `{status}`{tail}.")
     if plan.get("pending_work") or plan.get("deferred_work"):
-        lines.append("Scout must finish these actions before control can return to you.")
+        lines.append("The orchestrator must finish these actions before control can return to you.")
     return "\n".join(lines)
 
 
@@ -524,7 +524,7 @@ def status_view(r: dict) -> str:
         lines.append(f"📅 **Scheduled** — **{sc['phase_name']}** opens **{sc.get('opens','')}** "
                      f"({when}). Nothing to do yet.")
     elif (r.get("work_dispatch") or {}).get("continue_automatically"):
-        lines.append("🤖 **Scout work remains — continue before an owner decision.** "
+        lines.append("🤖 **Automated work remains — continue before an owner decision.** "
                      "Independent tasks are still eligible; the owner-facing hold does not stop them.")
     elif r.get("action"):
         a = r["action"]
@@ -550,11 +550,11 @@ def status_view(r: dict) -> str:
         else:
             lines.append(f"⏸ **Next: your decision** — approve or deny **{g['step_name']}** "
                          f"(Phase {_phase_num(r, g['phase'])} · {g['phase_name']}) through the AI agent.")
-    elif r.get("scout_pending"):
-        pending = set(r.get("scout_pending") or [])
+    elif r.get("external_pending"):
+        pending = set(r.get("external_pending") or [])
         step = next((s for s in r.get("current_steps", []) if s.get("id") in pending), None)
-        name = step["name"] if step else next(iter(pending), "Scout work")
-        lines.append(f"🤖 **Scout action pending** — Scout needs to run: **{name}** "
+        name = step["name"] if step else next(iter(pending), "external work")
+        lines.append(f"🤖 **External action pending** — Release Orchestrator needs to run: **{name}** "
                      f"({r.get('current_phase_name') or 'current phase'}).")
     elif r["status"] == "complete":
         lines.append("✔ **Release complete.** All phases done.")
@@ -625,7 +625,7 @@ def status_view(r: dict) -> str:
             lines.extend(DIAG.format_diagnosis_markdown(gate_step_row["ai_diagnosis"], indent=""))
 
     # 2) Phase map (overview). Icon is prefixed onto the Phase name (no separate
-    # empty-header icon column — that renders with a huge gap in Scout's tables).
+    # empty-header icon column — that renders with a huge gap in markdown tables).
     if r.get("phases"):
         lines += ["", "### Phases", "| # | Phase | Done |", "|---|---|---|"]
         for p in r["phases"]:
@@ -651,11 +651,11 @@ def status_view(r: dict) -> str:
         for s in r["current_steps"]:
             icon = _STEP_ICON.get(s["state"], "⬜")
             word = (
-                "Scout — approval needed"
-                if s["state"] == "scout" and s.get("requires_approval")
+                "Orchestrator — approval needed"
+                if s["state"] == "external" and s.get("requires_approval")
                 else _STEP_STATE_WORD.get(s["state"], s["state"])
             )
-            tag = " 🚦" if s["gate"] or (s["state"] == "scout" and s.get("requires_approval")) else (" 📌" if s.get("reminder") else "")
+            tag = " 🚦" if s["gate"] or (s["state"] == "external" and s.get("requires_approval")) else (" 📌" if s.get("reminder") else "")
             detail = step_detail(s)
             lines.append(f"| {icon} {s['name']}{tag} | {word} | {detail} |")
 

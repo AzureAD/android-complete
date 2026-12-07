@@ -39,14 +39,17 @@ def cmd_checklist(args):
                kind="readiness_attest_prompt")
         return code
     # canonical, consistent display block (the template) — same for every engineer.
-    # This records emitted output, not proof that Scout pasted it into the conversation.
+    # This records emitted output, not proof that the host pasted it into the conversation.
     C.emit(args.runs_root, args.release, render.readiness_table(chk, args.release), kind="readiness_checklist")
     return code
 
 
 def cmd_verify(args):
     st, orch = C.load_orch(args.runs_root, args.release, args.config)
-    chk = orch.gate.verify(pending_only=getattr(args, "pending_only", False))
+    chk = orch.gate.verify(
+        pending_only=getattr(args, "pending_only", False),
+        item_ids=getattr(args, "item", None) or None,
+    )
     C.save_state(st, args.runs_root, args.release)
     C.elog(args.runs_root, args.release).log(
         "readiness_verified",
@@ -94,10 +97,8 @@ def cmd_sign(args):
         hint = drainer_setup_hint(args.runs_root, args.release, args.config, st)
         if hint is not None:
             print(
-                f"  Optional 7 AM–7 PM release drainer setup: run `{hint['plan_command']}`, create "
-                f"`{hint['name']}` ({hint['schedule']}) via `m_create_automation` (or reuse if present), "
-                f"and record with `{hint['record_command']}` (or `{hint['skip_command']}` if unavailable), "
-                "then proceed immediately to `next --deliver`."
+                f"  Optional 7 AM–7 PM release drainer ({hint['schedule']}): Release Console "
+                f"runs `{hint['name']}` automatically in the background (or run `next --deliver`)."
             )
     else:
         pending = [i["id"] for i in chk["items"] if not i["satisfied"]]
@@ -128,9 +129,7 @@ def cmd_decline(args):
 
 
 def cmd_record_check(args):
-    """Record the result of a scout-assisted auto readiness check (source: scout),
-    e.g. the ICM on-call lookup. The skill runs the check via its MCP tools and
-    calls this to store the pass/fail result in the engine."""
+    """Record the result of an external auto readiness check (source: external)."""
     st, orch = C.load_orch(args.runs_root, args.release, args.config)
     evidence = None
     if getattr(args, "evidence_file", None):
@@ -216,7 +215,7 @@ def cmd_m365_capabilities(args):
 def register(sub):
     c = sub.add_parser("checklist", help="Show the readiness entry-gate checklist")
     c.add_argument("--release", required=True)
-    c.add_argument("--verify", action="store_true", help="Run Python verifiers only; Scout probes remain host-executed")
+    c.add_argument("--verify", action="store_true", help="Run Python verifiers only; external probes remain host-executed")
     c.add_argument("--attest-prompt", dest="attest_prompt", action="store_true",
                    help="Emit the full checklist and readiness handoff/question from the same snapshot")
     c.add_argument("--json", action="store_true")
@@ -224,16 +223,18 @@ def register(sub):
                    help="Refuse a final handoff (exit 2) while automatic probes remain executable")
     c.set_defaults(func=cmd_checklist)
 
-    v = sub.add_parser("verify", help="Run Python readiness verifiers and report the remaining Scout queue")
+    v = sub.add_parser("verify", help="Run Python readiness verifiers and report the remaining external queue")
     v.add_argument("--release", required=True)
+    v.add_argument("--item", action="append", default=[],
+                   help="Verify only the specified readiness item id(s)")
     v.add_argument("--pending-only", action="store_true",
                    help="Dispatch only unperformed/invalidated checks; do not retry recorded failures")
     v.set_defaults(func=cmd_verify)
 
     rc = sub.add_parser("record-check",
-                        help="Record a scout-assisted auto check result (e.g. ICM on-call)")
+                        help="Record an external auto check result")
     rc.add_argument("--release", required=True)
-    rc.add_argument("--item", required=True, help="Readiness item id (must be a source:scout auto item)")
+    rc.add_argument("--item", required=True, help="Readiness item id (must be a source:external auto item)")
     rc.add_argument("--status", required=True, choices=["pass", "fail", "degraded", "needs_input"],
                     help="Actual result, consent/input hold, or explicit opt-out (degraded)")
     rc.add_argument("--detail", default="", help="Short evidence/summary (e.g. 'not in roster')")

@@ -42,9 +42,8 @@ items:
   - id: ccd_confirmed
     label: "CCD reconciled with pipeline"
     text: "The Code Complete Date is valid and reconciled with the pipeline (no unresolved override)"
-    detail: "Scout validates the CCD end-to-end: an unconfirmed past default blocks until rescheduled, and it must agree with pipeline 3155's override (a differing override blocks until reconciled). Because every phase is CCD-relative, a wrong CCD misaligns the whole release. If the CCD leaves Phase 0 (CCD-7→CCD) with less than its normal 7-day window, Scout warns about the compressed prep window and still lets you proceed."
+    detail: "Release Orchestrator validates the CCD end-to-end: an unconfirmed past default blocks until rescheduled, and it must agree with pipeline 3155's override (a differing override blocks until reconciled). Because every phase is CCD-relative, a wrong CCD misaligns the whole release. If the CCD leaves Phase 0 (CCD-7→CCD) with less than its normal 7-day window, the orchestrator warns about the compressed prep window and still lets you proceed."
     verify: auto
-    source: scout
     verifier: ccd_confirmed
     depends_on: []
     required_tools: [az]
@@ -52,7 +51,7 @@ items:
   - id: mcp_servers
     label: "Copilot Agency MCP runtime"
     text: "Copilot Agency CLI (`agency.exe`) is installed and healthy (provides ICM, Kusto, Teams, Mail, Calendar & WorkIQ MCPs directly to Python)"
-    detail: "Python verifies `agency.exe --version` directly without requiring `~/.scout/m-mcp-servers.json`."
+    detail: "Python verifies `agency.exe --version` directly on the local machine."
     verify: auto
     verifier: mcp_servers
     depends_on: []
@@ -102,7 +101,7 @@ items:
   - id: play_console_api
     label: "Play Console API"
     text: "Read-only Google Play Console APIs (Publisher + Vitals) are accessible via Azure Key Vault signing"
-    detail: "Python signs a short-lived Google OAuth JWT inside Azure Key Vault (`mobilebuildvault`) via `az login` and verifies live read access to `com.azure.authenticator` tracks and Android Vitals."
+    detail: "Python signs a short-lived Google OAuth JWT inside Azure Key Vault (`mobilebuildvault`) via `az login` (requires MSFT VPN) and verifies live read access to `com.azure.authenticator` tracks and Android Vitals."
     verify: auto
     verifier: play_console_api
     depends_on: []

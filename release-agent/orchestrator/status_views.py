@@ -52,24 +52,24 @@ class StatusViewMixin:
                 stp = self.state.get_step(phase["id"], sid)
                 s_done = selection.step(phase["id"], sid).complete
                 s_blocked = stp.status == "blocked"
-                continuing = sid in selection.scout_pending and bool(
+                continuing = sid in selection.external_pending and bool(
                     (stp.execution or {}).get("write_progress"))
                 s_inflight = stp.status == "in_flight"
                 kind = self._step_kind(s)
                 is_gate = kind == "gate"
                 is_rem = self._is_reminder(s)
-                is_scout = kind == "scout"
+                is_external = kind == "external"
                 is_attest = kind == "attest"
                 if s_done:
                     status = "skipped" if stp.status == "skipped" else "done"
                 elif continuing:
-                    status = "scout"
+                    status = "external"
                 elif s_blocked:
                     status = "blocked"
                 elif stp.status == "running":
                     status = "running"
                 elif s_inflight:
-                    status = "in_flight"       # pipeline run still executing — Scout polling
+                    status = "in_flight"       # pipeline run still executing — orchestrator polling
                 elif not selection.step(phase["id"], sid).prerequisites_met:
                     status = "pending"
                 elif is_gate:
@@ -78,12 +78,12 @@ class StatusViewMixin:
                     status = "confirm"
                 elif is_rem:
                     status = "action"          # a human to-do — the user must act
-                elif is_scout:
-                    status = "scout"           # Scout runs it automatically (scrape/send via MCP)
+                elif is_external:
+                    status = "external"        # orchestrator runs it automatically (scrape/send via MCP)
                 else:
                     status = "auto"
-                # needs_owner = a genuine USER task. A pending scout step is Scout's
-                # automatic work (not the user's) until it BLOCKS (s_blocked), so it is
+                # needs_owner = a genuine USER task. A pending external step is automatic
+                # work (not the user's) until it BLOCKS (s_blocked), so it is
                 # NOT flagged — only gates, reminders, attests, and blocks are.
                 s_ready = selection.step(phase["id"], sid)
                 needs = bool((is_gate or is_rem or is_attest or s_blocked) and not s_done and not continuing
@@ -188,23 +188,23 @@ class StatusViewMixin:
         for s in current_phase_obj["steps"]:
             rec = self.state.steps.get(self.state.key(current_phase_obj["id"], s["id"]), {}) or {}
             kind = self._step_kind(s)
-            is_scout = kind == "scout"
+            is_external = kind == "external"
             step_readiness = selection.step(current_phase_obj["id"], s["id"])
             if rec.get("status") == "skipped" and step_readiness.complete:
                 s_state = "skipped"
             elif step_readiness.complete:
                 s_state = "done"
-            elif s["id"] in selection.scout_pending and (rec.get("execution") or {}).get("write_progress"):
-                s_state = "scout"
+            elif s["id"] in selection.external_pending and (rec.get("execution") or {}).get("write_progress"):
+                s_state = "external"
             elif rec.get("status") == "running":
                 s_state = "running"
             elif rec.get("status") == "blocked":
                 s_state = "blocked"          # a step hit a real problem — needs the owner
             elif rec.get("status") == "in_flight":
-                s_state = "in_flight"        # pipeline run still executing — Scout is polling
+                s_state = "in_flight"        # pipeline run still executing — orchestrator is polling
             elif not phase_due or not step_readiness.time_ready:
                 # The phase hasn't opened yet — show EVERY not-yet-run step uniformly as
-                # "Not open yet" (this check precedes gate/scout/auto so scout steps don't
+                # "Not open yet" (this check precedes gate/external/auto so external steps don't
                 # mislabel as "automatic" in an unopened phase — that mix is confusing).
                 s_state = "scheduled"
             elif not step_readiness.prerequisites_met:
@@ -213,8 +213,8 @@ class StatusViewMixin:
                   and current_phase_obj["id"] == hold.phase_id
                   and hold.kind in ("gate", "denied")):
                 s_state = "blocked" if hold.kind == "denied" else "gate"
-            elif is_scout:
-                s_state = "scout"            # Scout's automatic work — never a user "do this"
+            elif is_external:
+                s_state = "external"         # orchestrator's automatic work — never a user "do this"
             elif (hold and s["id"] == hold.step_id
                   and current_phase_obj["id"] == hold.phase_id
                   and projected_status == "awaiting_action"):
@@ -222,7 +222,7 @@ class StatusViewMixin:
             elif self._is_reminder(s):
                 s_state = "pending"          # a human step queued behind a dependency
             else:
-                s_state = "auto"             # an agent step Scout runs itself — no user action
+                s_state = "auto"             # an agent step the orchestrator runs itself — no user action
             out.append({
                 "id": s["id"], "name": s["name"],
                 "requires_approval": bool(s.get("requires_approval", kind == "gate")),
@@ -317,7 +317,7 @@ class StatusViewMixin:
                 "phases": [], "current_phase": None, "current_phase_name": None,
                 "current_step": None, "current_step_name": None, "current_steps": [],
                 "gate": None, "action": None, "scheduled": None, "active_phase": None,
-                "scout_pending": [], "pending_human": [],
+                "external_pending": [], "pending_human": [],
                 "gate_decisions": len(self.state.gate_decisions) if isinstance(self.state.gate_decisions, list) else 0,
                 "pipeline_runs": {}, "updated_at": self.state.updated_at,
                 "invariant_violations": [v.as_dict() for v in violations],
@@ -349,33 +349,32 @@ class StatusViewMixin:
                     if extra:
                         gate.update(extra)
         elif projected_status == LifecycleStatus.AWAITING_ACTION.value and current_hold:
-            # A scout step is the SKILL's work (run via step-action), not a USER action —
+            # An external step is automated work (run via step-action), not a USER action —
             # never surface it as `action` (which the digest reads as "Action needed now").
             phase = next((p for p in self.config["phases"]
                           if p["id"] == current_hold.phase_id), None)
             cur = next((s for s in (phase or {}).get("steps", [])
                         if s["id"] == current_hold.step_id), None) if current_hold.step_id else None
-            is_scout_focus = bool(cur and self._step_kind(cur) == "scout")
+            is_external_focus = bool(cur and self._step_kind(cur) == "external")
             cur_blocked = (self.state.get_step(current_hold.phase_id, current_hold.step_id).status
                            == "blocked") if current_hold.step_id else False
             if current_hold.reason == "compound_continuation":
                 cur_blocked = False
-            if not is_scout_focus or cur_blocked:
+            if not is_external_focus or cur_blocked:
                 action = self._hold_view(current_phase_name, current_step_name, selection)
         scheduled = self._scheduled_view(selection)
 
         chk = self.gate.checklist()
         active_phase = self._active_phase_report(selection)
-        # Scout steps ready for the SKILL to execute (perform the MCP send/scrape, then
-        # record-step). They are NOT user holds — the skill drains these itself; only if
-        # a scout step records 'attention' does it become a blocked user task.
+        # External steps ready to execute (perform the MCP send/scrape, then
+        # record-step). They are NOT user holds — only if an external step records
+        # 'attention' does it become a blocked user task.
         # GATED ON PHASE DUE: a phase that hasn't reached its anchor (e.g. Code Complete
-        # Day before the CCD) must expose NO pending scout work — otherwise the autonomous
-        # automation would drain those steps early, running CCD-day comms ahead of the CCD.
+        # Day before the CCD) must expose NO pending external work — otherwise the autonomous
+        # drainer would drain those steps early, running CCD-day comms ahead of the CCD.
         # ALSO GATED ON fire_at_local: a timed step (e.g. the 09:00 CCD comms) is excluded
-        # until its wall-clock time arrives, so the every-hour worker doesn't fire it early
-        # — its dedicated cron automation runs it at the pinned time.
-        scout_pending = list(selection.scout_pending)
+        # until its wall-clock time arrives.
+        external_pending = list(selection.external_pending)
         from orchestrator.dispatch import phase_plan, decorate_handoff_contract
         work_dispatch = phase_plan(self, selection, chk)
         from orchestrator import environment as _env_mod
@@ -428,7 +427,7 @@ class StatusViewMixin:
             "action": action,
             "scheduled": scheduled,
             "active_phase": active_phase,
-            "scout_pending": scout_pending,
+            "external_pending": external_pending,
             "pending_human": list(selection.pending_human),
             "gate_decisions": len(self.state.gate_decisions),
             "pipeline_runs": evidence_store.summarize(

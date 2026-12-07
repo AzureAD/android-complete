@@ -37,9 +37,9 @@ def orch(tmp_path, monkeypatch):
 def email(orch, channel="email", logical="example:2026-09-09"):
     return D.descriptor(
         orch.state, logical, {"kind": "phase", "phase": "ccd", "date": "2026-09-09"},
-        "workiq_send_email" if channel == "email" else "m_send_teams_message",
+        "workiq_send_email" if channel == "email" else "workiq_send_chat_message",
         {"to": ["owner@example.com"], "subject": "Subject", "body": "Payload", "isHtml": False}
-        if channel == "email" else {"message": "Payload"})
+        if channel == "email" else {"chatId": "19:team@thread.v2", "content": "Payload"})
 
 
 def acknowledge(orch, item, outcome="sent"):
@@ -495,10 +495,8 @@ def test_release_drainer_cleanup_scope(orch):
 def test_generated_worker_contract_cannot_omit_lifecycle():
     for spec in automations.plan(C.DEFAULT_CONFIG, "2026-09", "2026-09-09")["automations"]:
         assert spec["cleanup_when"]
-        assert "notification claim --release 2026-09" in spec["prompt"]
-        assert "finally" in spec["prompt"]
-        assert "permission_to_delete" in spec["prompt"]
-        assert "delete-result" in spec["prompt"]
+        assert "drain --release 2026-09 --trigger scheduled --deliver --json" in spec["command"]
+        assert spec["daily_window"] == "07:00-19:00/2h"
 
 
 @pytest.mark.parametrize("fail_save_at", [1, 2])
@@ -721,10 +719,9 @@ def test_outbound_notification_steps_declare_contract():
 def test_release_wide_prompt_pins_all_advancement_and_cleanup():
     from orchestrator import automations
     specs = {item["slug"]: item for item in automations.plan(C.DEFAULT_CONFIG, "2026-09", "2026-09-09")["automations"]}
-    block = specs["release-drainer"]["prompt"]
-    for command in ("drain --release 2026-09 --trigger scheduled --deliver --json", "automation cleanup"):
-        assert command in block
-    assert "finally" in block and "never recreate or re-enable" in block
+    spec = specs["release-drainer"]
+    assert "drain --release 2026-09 --trigger scheduled --deliver --json" in spec["command"]
+    assert spec["cleanup_when"] == "release_done"
 
 
 def test_no_delivery_done_revalidates_instead_of_inventing_receipt(orch, tmp_path, monkeypatch, capsys):

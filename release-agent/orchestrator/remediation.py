@@ -70,7 +70,7 @@ def step_remediation(
         "how_to_fix": fix,
         "complete_manually_command": (
             f"complete-manually --release {rid} --phase {phase_id} --step {step_id} "
-            "--note \"Completed manually outside Scout\""
+            "--note \"Completed manually outside Release Orchestrator\""
         ),
         "skip_command": (
             f"skip --release {rid} --phase {phase_id} --step {step_id} "
@@ -186,8 +186,8 @@ def _classify_external_fix(
                 "Microsoft Teams — Bug Bash Meeting Chat",
                 f"{clean_reason} Manual fallback (no Playwright needed): 1) Open the Bug Bash invite in "
                 "Outlook/Teams Calendar and click 'Chat with participants' (send a quick message if needed "
-                "to create the thread). 2) Click '...' -> 'Copy link' on the chat/message. 3) Share that "
-                f"Teams link with Scout (`record-bugbash-chat --release {release_id} --chat-link <url>`) "
+                "to create the thread). 2) Click '...' -> 'Copy link' on the chat/message. 3) Record that "
+                f"Teams link with Release Orchestrator (`record-bugbash-chat --release {release_id} --chat-link <url>`) "
                 "to store the `19:meeting_...@thread.v2` chat ID for `bugbash_updates`.",
             )
         if step_id == "integ_prs_merged":
@@ -225,7 +225,7 @@ def _classify_external_fix(
             "Microsoft Teams — Bug Bash Meeting Chat",
             "Manual fallback (no Playwright needed): 1) Open the Bug Bash invite in Outlook/Teams Calendar "
             "and click 'Chat with participants' (send a quick message if needed so Teams creates the thread). "
-            "2) Click '...' -> 'Copy link' on the chat/message. 3) Share that Teams URL with Scout "
+            "2) Click '...' -> 'Copy link' on the chat/message. 3) Record that Teams URL with Release Orchestrator "
             f"(`record-bugbash-chat --release {release_id} --chat-link <url>`) to bind the meeting chat ID.",
         )
     if step_id == "oneauth_access" or "tf401027" in low or "createbranch" in low:
@@ -244,13 +244,13 @@ def _classify_external_fix(
         return (
             "Azure Data Explorer (Kusto)",
             f"Verify access to the ADX release dashboard ({ADX_DASHBOARD_URL}) and ensure "
-            "the `kusto` MCP server is connected in Scout Settings → MCP Servers.",
+            "`agency.exe mcp kusto` is signed in and reachable, then retry.",
         )
     if step_id == "oncall_now" or "icm" in low or tool == "icm":
         return (
             "IcM On-Call Schedule (`icm` MCP)",
-            f"Check the Android on-call schedule ({ONCALL_URL}) and verify the `icm` MCP "
-            "server is connected in Scout Settings → MCP Servers.",
+            f"Check the Android on-call schedule ({ONCALL_URL}) and verify `agency.exe mcp icm` "
+            "is signed in and reachable, then retry.",
         )
     if tool == "agency_mcp" or "agency mcp" in low or "agency cli" in low:
         return (
@@ -260,19 +260,17 @@ def _classify_external_fix(
     if tool == "microsoft_teams" or "microsoft_teams" in low or "session not found" in low:
         return (
             "Microsoft Teams MCP Connector",
-            "Open Scout Settings → MCP Servers → `microsoft_teams` and click Reconnect "
-            "(or restart Scout), then retry.",
+            "Verify `agency.exe mcp teams` is reachable and signed in via Entra WAM SSO, then retry.",
         )
     if tool == "workiq" or "workiq" in low or "m365" in low:
         return (
             "Microsoft 365 / WorkIQ Connector",
-            "Ensure Microsoft 365 (WorkIQ) is signed in and enabled in Scout Settings → "
-            "Permissions / Connectors, then retry.",
+            "Ensure `agency.exe mcp workiq` / `mail` is signed in via Entra WAM SSO, then retry.",
         )
     if tool == "playwright" or "playwright" in low or step_id == "lockdown":
         return (
             "Playwright Browser Connector (Edge SSO)",
-            "Ensure Playwright browser tools are enabled in Scout Settings → Permissions "
+            "Ensure Playwright browser tools are enabled in your AI host "
             "(or inspect the target page manually in Edge and record the result).",
         )
     if tool == "gh" or "github" in low:

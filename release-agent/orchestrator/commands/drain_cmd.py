@@ -149,7 +149,7 @@ def register(sub) -> None:
     dr.add_argument(
         "--deliver",
         action="store_true",
-        help="Deliver auto-notifications and due CTA emails via Agency MCP and stage Scout bot CTA",
+        help="Deliver auto-notifications and due CTA emails via Agency MCP",
     )
     dr.add_argument("--now", default=None, help="Simulated ISO-8601 timestamp with TZ (preview/test only)")
     dr.add_argument("--as-of", default=None, help="Simulated YYYY-MM-DD date (preview/test only)")

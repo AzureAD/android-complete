@@ -33,7 +33,7 @@ from orchestrator.step_context import MISSING
 from tools import oneauth as OA
 
 ID = "oneauth_common_pr"
-KIND = "scout"
+KIND = "external"
 NAME = 'Ingest published Common into OneAuth (PR to dev)'
 REQUIRED_TOOLS = ('az',)
 REQUIRES_APPROVAL = False
@@ -132,7 +132,7 @@ KNOWLEDGE = {'summary': 'Ingest the published final Common version into OneAuth 
          '(com.microsoft.identity:common maven version in deps/cgmanifest.json), the '
          "deps/README.md 'MSAL Android Common' table row, and a new '(Android) Ingest "
          "AndroidCommon <ver>' CHANGELOG.md bullet — then opens a PR into `dev`.\n",
- 'who': 'Scout composes a read-only advisory, then the scheduled checked command executes the '
+ 'who': 'Release Orchestrator composes a read-only advisory, then the scheduled checked command executes the '
         'release-owned write. Its current exact plan hash, provider identities and single '
         'attempt are checkpointed and fenced even when --auto-approve is used.\n',
  'where': ['repo: OneAuth — office.visualstudio.com/OneAuth/_git/OneAuth '
@@ -165,4 +165,4 @@ KNOWLEDGE = {'summary': 'Ingest the published final Common version into OneAuth 
                 'state.versions.msal.'},
           {'q': 'What if the merge conflicts?',
            'a': 'The step holds (attention) and surfaces it — a human resolves the '
-                'dev->ingestion merge, then re-runs. Scout never force-merges.'}]}
+                'dev->ingestion merge, then re-runs. Release Orchestrator never force-merges.'}]}

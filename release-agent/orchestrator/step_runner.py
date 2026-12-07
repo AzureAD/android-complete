@@ -166,7 +166,7 @@ def prepare_step(args, st, orch):
                         "contract": "two_step",
                         "preauthorized_by_user": False,
                         "step_1_send": (
-                            f"Preview `mcp_arguments` in chat and ask the user via `m_ask_user` before calling "
+                            f"Preview `mcp_arguments` for the release owner and get explicit owner confirmation before calling "
                             f"`deliver-step --release {args.release} --phase {args.phase} --step {args.step} --approved --json` "
                             f"(or `{n0['tool']}` + `record-step`)."
                         ),
@@ -180,7 +180,7 @@ def prepare_step(args, st, orch):
                         "step_1_send": (
                             f"PYTHON AUTO-DELIVERY (`requires_approval: false`): Run `{out['execute_command']}` "
                             f"in PowerShell right now. Python delivers and records this notification automatically "
-                            f"via Agency MCP — NEVER call `{n0['tool']}` or `m_ask_user`!"
+                            f"via Agency MCP — NEVER call `{n0['tool']}` directly!"
                         ),
                     }
                 )
@@ -233,7 +233,7 @@ def prepare_step(args, st, orch):
             out["manual_escape_commands"] = {
                 "complete_manually": (
                     f"complete-manually --release {args.release} --phase {args.phase} "
-                    f"--step {args.step} --note \"Completed manually outside Scout\""
+                    f"--step {args.step} --note \"Completed manually outside Release Orchestrator\""
                 ),
                 "skip": (
                     f"skip --release {args.release} --phase {args.phase} "
@@ -248,7 +248,7 @@ def prepare_step(args, st, orch):
     if isinstance(out.get("payload"), dict) and out["payload"].get("_gather"):
         out["gather_protocol"] = {
             "note": (
-                "This is a 2-hop gather-then-decide task (`status: waiting` means Scout must "
+                "This is a 2-hop gather-then-decide task (`status: waiting` means the orchestrator must "
                 "perform `_gather` right now, NOT that the step failed!). Execute `_gather` "
                 "(e.g. Playwright browser navigate+snapshot, Kusto query, or MCP read), then "
                 "run `payload.followup_command` with the gathered data."

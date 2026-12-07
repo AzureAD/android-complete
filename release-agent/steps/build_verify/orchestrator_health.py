@@ -231,7 +231,7 @@ KNOWLEDGE = {'summary': 'Confirm the Release Orchestrator is healthy and parked 
          "Branches, Trigger RC Testing — all succeeded, and that it is PAUSED at 'Remove RC "
          "Tags' (a manual approval the owner clears in a LATER phase). This step never "
          'approves that gate. Reports the RC versions (Common/MSAL/Broker).\n',
- 'who': 'Scout verifies it automatically (read-only). If a pre-gate stage failed, the RELEASE '
+ 'who': 'Release Orchestrator verifies it automatically (read-only). If a pre-gate stage failed, the RELEASE '
         "ENGINEER follows the failed stage's guidance + the recovery TSG, retries the stage, "
         'then reruns this step. Approving Remove RC Tags is a separate, later step — not '
         'here.\n',

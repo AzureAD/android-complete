@@ -31,8 +31,26 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install runtime & test dependencies
-        run: python -m pip install --upgrade pip pyyaml tzdata tzlocal pytest
+      - name: Install hermetic pinned runtime & test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.lock
 
       - name: Run full release-agent validation suite
-        run: python -m pytest --validation-suite=full -q
+        run: python -m pytest --validation-suite=full -n auto -q
+
+  console-test:
+    name: Release Console PWA Tests (Windows / Node 22)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: release-agent/console
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Run zero-dependency Console & Release Bridge tests
+        run: node --test test/*.test.mjs
+

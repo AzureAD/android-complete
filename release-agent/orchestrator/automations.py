@@ -1,9 +1,8 @@
-"""Per-release unified automation planning + cleanup (`release-drainer`).
+"""Per-release unified background scheduler planning + cleanup (`release-drainer`).
 
 `config/automations.yaml` declares the optional per-release `release-drainer`
-accelerator (`daily_window: "07:00-19:00/2h"`, `cleanup_when: release_done`).
-This module validates definitions, compiles the Scout cron schedule + prompt,
-and computes provisioning/cleanup plans without calling Scout APIs directly.
+schedule (`daily_window: "07:00-19:00/2h"`, `cleanup_when: release_done`) executed
+natively by the Release Console scheduler (or external cron runner).
 """
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ from datetime import datetime, time as _time, timezone
 import yaml
 
 import steps as steps_pkg
-from orchestrator import delivery, schedule
+from orchestrator import schedule
 
 _CLEANUP_RULES = {"release_done", "manual"}
 
@@ -58,14 +57,21 @@ def _definition_document(config_path: str) -> dict:
             doc = yaml.safe_load(fh)
     except (OSError, yaml.YAMLError) as exc:
         raise ValueError("Cannot read canonical automation definitions") from exc
-    if (not isinstance(doc, dict) or doc.get("version") != 2
-            or set(doc) != {"version", "provider_defaults", "automations"}
-            or not isinstance(doc["automations"], list)
-            or not doc["automations"]
-            or any(not isinstance(d, dict) or not isinstance(d.get("slug"), str)
-                   or not d["slug"].strip() or not isinstance(d.get("steps", []), list)
-                   or any(not isinstance(step, str) for step in d.get("steps", []))
-                   for d in doc["automations"])):
+    if (
+        not isinstance(doc, dict)
+        or doc.get("version") != 2
+        or set(doc) != {"version", "automations"}
+        or not isinstance(doc["automations"], list)
+        or not doc["automations"]
+        or any(
+            not isinstance(d, dict)
+            or not isinstance(d.get("slug"), str)
+            or not d["slug"].strip()
+            or not isinstance(d.get("steps", []), list)
+            or any(not isinstance(step, str) for step in d.get("steps", []))
+            for d in doc["automations"]
+        )
+    ):
         raise ValueError("Invalid canonical automation definitions; explicit version-2 data required")
     return doc
 
@@ -75,15 +81,6 @@ def load_defs(config_path: str) -> list:
         {**dict(item), "steps": list(item.get("steps") or ())}
         for item in _definition_document(config_path)["automations"]
     ]
-
-
-def _provider_defaults(config_path: str) -> dict:
-    defaults = _definition_document(config_path)["provider_defaults"]
-    if not isinstance(defaults, dict) or set(defaults) != {
-        "model", "enabled", "triggerType", "conditionCheckInterval", "browserHeadless", "teamsNotify",
-    }:
-        raise ValueError("Canonical provider_defaults require exactly the explicit supported flags")
-    return defaults
 
 
 def phase_label(config_path: str, phase_id: str) -> str:
@@ -122,7 +119,7 @@ def validate(config_path: str) -> list:
     slugs = set()
     allowed_keys = {
         "slug", "label", "phase", "scope", "steps",
-        "daily_window", "cleanup_when", "purpose", "prompt_kind",
+        "daily_window", "cleanup_when", "purpose",
     }
     for d in defs:
         slug = d.get("slug", "?")
@@ -135,8 +132,6 @@ def validate(config_path: str) -> list:
             problems.append(
                 f"automation '{slug}' has invalid/missing daily_window {d.get('daily_window')!r} (expected HH:MM-HH:MM/<N>h)"
             )
-        if d.get("prompt_kind") != "release-drainer":
-            problems.append(f"automation '{slug}' must use prompt_kind 'release-drainer'")
         rules = _cleanup_rules(d.get("cleanup_when"))
         if not rules or not all(_valid_cleanup_rule(rule) for rule in rules):
             problems.append(f"automation '{slug}' has invalid/missing cleanup_when")
@@ -159,7 +154,7 @@ def _daily_window_cron(
     scheduler_timezone=None,
     now=None,
 ) -> str:
-    """Compile a recurring daily window (`07:00-19:00/2h`) into Scout's cron schedule."""
+    """Compile a recurring daily window (`07:00-19:00/2h`) into a standard cron schedule."""
     parsed = _parse_daily_window(window_spec)
     if parsed is None:
         raise ValueError(f"Invalid daily_window specification: {window_spec!r}")
@@ -182,61 +177,19 @@ def _daily_window_cron(
     return f"cron: {','.join(map(str, mins))} {','.join(map(str, hrs))} * * *"
 
 
-def _prompt_for(release: str) -> str:
-    """Build the unified `release-drainer` instruction prompt."""
-    cleanup = (
-        f"\nFinally run `automation cleanup --release {release} --json`. For each removal "
-        f"IN ORDER, claim it with `automation claim-delete --id <id> --executor <session> "
-        f"--json`; call `m_delete_automation` only when permission_to_delete is true, then "
-        f"record `automation delete-result --id <id> --attempt-id <attempt> --outcome "
-        f"deleted|not_deleted|uncertain --evidence <provider evidence>`. Never delete or "
-        f"deregister without a durable claim. STOP the cleanup loop on any barrier, "
-        f"error or uncertain deletion; retain the recovery worker. Terminal ID-less "
-        f"intents need owner-reviewed abandon-prepared with fresh absence evidence. "
-        f"This is a finally block: execute it even on silence, stopped work, or errors. "
-        f"Halts suspend, not delete."
-    )
-    protocol = (
-        "Pass global `--scheduled` before every mutating or scheduled CLI subcommand so execution "
-        "serializes cleanly on `<runs-root>/<release>/.state.lock` with interactive sessions. "
-        "Attempt each operation at most once per unchanged progress snapshot.\n"
-        + delivery.PROTOCOL.replace("<release>", release)
-        + "\nInspect `work_dispatch` after each result: sibling failures/gates do not cancel independent "
-        "pending_work. Drain only eligible non-approval work; before finishing, run "
-        f"`status --release {release} --handoff --json --no-pipeline-check` (using "
-        "`--hold-step phase.step=<actual-reason>` only after exhausting independent work). "
-        "Never resurrect or recreate automations that the owner disabled or deleted."
-    )
-    return (
-        f"Release {release} — Unified Release Drainer (runs every 2h from 7:00 AM to 7:00 PM).\n"
-        f"1. Run `python -m orchestrator.cli --scheduled drain --release {release} --trigger scheduled --deliver --json` "
-        "(drains Python `auto` steps, reconciles `in_flight` steps, and delivers `requires_approval: false` "
-        "notifications via Agency MCP — NEVER call `workiq_send_*`, `m_send_teams_message`, or `m_ask_user`).\n"
-        "2. Inspect `pending_host_work` IN ORDER:\n"
-        "   - `scope: \"readiness\"` or `\"phase\"`: execute each non-approval item ONCE via its owning command "
-        "(e.g. Entry Gate `check-ccd`, `preflight.lockdown`, `launch-localization --execute --auto-approve`). "
-        "Never start `requires_approval: true` writes.\n"
-        "   - `scope: \"ai_diagnosis\"`: run `diagnose_command` (`diagnose --json`); if `timeline_fetched` is "
-        "false or deeper lines are needed, inspect ADO build logs read-only (`pipelines_build` + `pipelines_build_log`, "
-        "following `queue-build.ps1` child builds). Record via `record-diagnosis` with exact failed stage/task "
-        "`--headline`, log-backed `--root-cause`, and concrete `--action` (parroted summaries are rejected; never "
-        "retry builds or mutate branches during diagnosis).\n"
-        f"   - Finalize with `python -m orchestrator.cli --scheduled drain --release {release} --finalize-run <run_id> --deliver --json` "
-        "(writes `drain-runs.jsonl` and delivers Email + Teams CTA notifications directly in Python via Agency MCP with embedded AI diagnosis).\n"
-        + protocol + cleanup
-    )
+def drainer_command_for(release: str) -> str:
+    """Canonical native CLI command executed by the Release Console background drainer."""
+    return f"python -m orchestrator.cli --scheduled drain --release {release} --trigger scheduled --deliver --json"
 
 
 def plan(config_path: str, release: str, ccd: str, *, owner_timezone=None,
          scheduler_timezone=None, now=None) -> dict:
-    """Concrete provisioning specs for a release (`{release, ccd, problems, automations:[...]}`)."""
+    """Concrete native scheduler specs for a release (`{release, ccd, problems, automations:[...]}`)."""
     problems = validate(config_path)
     defs = load_defs(config_path)
-    defaults = _provider_defaults(config_path)
     scheduler_timezone = scheduler_timezone or schedule.detect_local_tz()
     ccd_date = schedule.parse_date(ccd) if ccd else None
     weekday = ccd_date.strftime("%A") if ccd_date else None
-    agent_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
     out = []
     for d in defs:
@@ -247,6 +200,7 @@ def plan(config_path: str, release: str, ccd: str, *, owner_timezone=None,
         label = d.get("label", slug)
         scope = d.get("scope") or phase_label(config_path, d.get("phase"))
         name = automation_name(release, scope, label)
+        slots = []
         try:
             sched = _daily_window_cron(
                 daily_window,
@@ -254,26 +208,25 @@ def plan(config_path: str, release: str, ccd: str, *, owner_timezone=None,
                 scheduler_timezone=scheduler_timezone,
                 now=now,
             )
+            slots = [f"{h:02d}:{m:02d}" for h, m in daily_window_slots(daily_window)]
         except ValueError as exc:
             sched = None
             entry_problems.append(str(exc))
 
-        prompt = (
-            f"Work from the authoritative release-agent root: {agent_root}. "
-            "All command fragments below mean `python -m orchestrator.cli` in this root. "
-            "Use ONE authoritative runs directory, never a copied release snapshot.\n"
-            "Automations are optional non-blocking accelerators: never recreate or re-enable "
-            "automations that the owner disabled or deleted, never repeat uncertain creation/deletion, "
-            "and never start `requires_approval: true` writes without live owner consent.\n"
-            + _prompt_for(release)
-        )
+        cmd = drainer_command_for(release)
         from orchestrator.registry import provider_spec
         prov_spec = None
         if sched:
             try:
                 prov_spec = provider_spec({
-                    **defaults, "name": name, "description": d.get("purpose", ""),
-                    "prompt": prompt, "schedule": sched, "oneShot": False,
+                    "name": name,
+                    "description": d.get("purpose", ""),
+                    "command": cmd,
+                    "schedule": sched,
+                    "daily_window": daily_window,
+                    "enabled": True,
+                    "oneShot": False,
+                    "triggerType": "schedule",
                 })
             except ValueError as exc:
                 entry_problems.append(str(exc))
@@ -283,17 +236,17 @@ def plan(config_path: str, release: str, ccd: str, *, owner_timezone=None,
             "phase": d.get("phase"),
             "steps": s_steps,
             "kind": "release-level",
-            "prompt_kind": d.get("prompt_kind"),
             "purpose": d.get("purpose", ""),
             "fire_at": daily_window,
             "daily_window": daily_window,
+            "slots": slots,
             "ccd_date": ccd_date.isoformat() if ccd_date else None,
             "weekday": weekday,
             "schedule": sched,
+            "command": cmd,
             "one_shot": False,
             "optional": True,
             "cleanup_when": d.get("cleanup_when"),
-            "prompt": prompt,
             "provider_spec": prov_spec,
             "problems": entry_problems,
             "registration": {

@@ -1,22 +1,22 @@
 """Step outcomes — the ONE uniform return contract for every release step.
 
 Historically the engine had two disjoint mechanisms: `agent` steps returned a
-`StepResult` and were run in-process, while `scout` steps had no runner at all —
-the engine just held, and the skill did the work via ad-hoc `prepare-X` commands
-scattered across `orchestrator/commands/`. That split is why adding a scout step
+`StepResult` and were run in-process, while `external` steps had no runner at all —
+the engine just held, and the caller did the work via ad-hoc `prepare-X` commands
+scattered across `orchestrator/commands/`. That split is why adding an external step
 touched ~6 files.
 
 This module gives EVERY step one vocabulary. A step handler returns exactly one
-of these, and the engine/skill react uniformly:
+of these, and the engine/host react uniformly:
 
     Done       — the step is complete (an agent did it, or nothing to do).
     Blocked    — an agent hit a real problem the owner must resolve.
     InProgress — underlying work is still running; retain ownership and poll later.
     NeedsHuman — a person must confirm/act (attestation or reminder).
-    NeedsSkill — scout-assisted: the SKILL must run `tool` with `payload` (an MCP
-                 call the engine can't make), then record the step. The step
-                 DESCRIBES the action as data, so the skill executor is generic —
-                 no per-step instructions in the skill's reference docs.
+    NeedsSkill — external-assisted: run `tool` with `payload` (an MCP/CLI
+                 call outside the deterministic engine), then record the step. The step
+                 DESCRIBES the action as data, so the executor is generic —
+                 no per-step instructions in reference docs.
 
 Auto handlers return AutoOutcome directly from build(context), execute(context), or
 reconcile(context). The engine rejects other return types before applying an outcome.
@@ -104,23 +104,21 @@ class NeedsHuman:
 
 @dataclass
 class NeedsSkill:
-    """A scout-assisted action the SKILL must execute (an MCP/browser call the
-    deterministic engine can't make), described as data so the skill is generic.
+    """An external action executed via MCP/CLI/browser outside the deterministic
+    engine, described as data so execution is generic.
 
-      tool       — the skill tool/verb to run, e.g. 'workiq_send_email',
+      tool       — the tool/verb to run, e.g. 'workiq_send_email',
                    'workiq_send_chat_message', or a follow-up engine command name.
       payload    — kwargs for that tool (already resolved: recipients, subject,
-                   html body, chat target, …). The skill passes it through.
+                   html body, chat target, …).
       record_as  — owning step; notifications complete through claim/result, other
                     work uses record-step or its domain follow-up.
       summary    — a one-line human description ('email the code-complete notice
-                   to <n> recipients') for the skill to show / log.
+                   to <n> recipients') to show / log.
       note       — optional detail stored with the recorded step.
       outbound   — True when performing this action sends something EXTERNAL
                    (an email, a Teams post, a pipeline trigger) as opposed to a
-                   local follow-up engine command (e.g. check-lockdown). When an
-                   automation runs the step headless, an outbound action gets a
-                   courtesy copy to the owner's Scout DM so they see what went out.
+                   local follow-up engine command (e.g. check-lockdown).
     """
     tool: str
     payload: dict = field(default_factory=dict)

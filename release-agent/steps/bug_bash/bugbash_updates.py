@@ -74,7 +74,7 @@ from steps.bug_bash.activate_chat import stored_chat_id, chat_state_matches
 from steps.bug_bash.ui_results import completed_result
 
 ID = "bugbash_updates"
-KIND = "scout"
+KIND = "external"
 NAME = 'Post bug-bash progress updates (active until marked complete)'
 REQUIRED_TOOLS = ('az', 'workiq')
 REQUIRES_APPROVAL = False
@@ -397,7 +397,7 @@ def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, 
     import json
     import os
     import tempfile
-    from orchestrator import delivery as _deliv, infra, structured_fetch as F
+    from orchestrator import delivery as _deliv, structured_fetch as F
 
     ctx = orch.context("bug_bash", ID)
     chat_id = stored_chat_id(ctx)
@@ -423,15 +423,12 @@ def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, 
             for m in members_list if isinstance(m, dict) and m.get("email")
         }
         dir_obs = []
-        resolved_root = infra.scout_profile_root(None)
         for upn, info in sorted((progress.get("owners") or {}).items()):
             if (info or {}).get("remaining", 0) > 0 and upn.casefold() not in known_emails:
                 dir_obs.append(
                     F.read(
-                        resolved_root,
                         st.owner_email,
                         BB.mention_directory_path(upn),
-                        prefer_agency=True,
                     )
                 )
         if dir_obs:
@@ -490,7 +487,7 @@ KNOWLEDGE = {'summary': 'Post periodic bug-bash progress updates to the meeting 
          'user IDs. Unknown/nonmember owners or lookup failures block preparation instead of '
          'silently sending plain email addresses. Both initial and periodic paths send '
          'matching HTML at-tags and canonical mentions metadata unchanged through notification '
-         'claim. Scout supplies a fresh account/argument-bound Teams ListChatMembers or native '
+         'claim. Release Orchestrator supplies a fresh account/argument-bound Teams ListChatMembers or native '
          'workiq_get_chat observation envelope for the exact chat; raw legacy member JSON is '
          'not proof. Optional directory_observations link actual assigned UPNs to member GUIDs '
          'when SMTP differs: use the discovered structured fetch route for the exact '

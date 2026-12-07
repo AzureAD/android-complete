@@ -153,19 +153,25 @@ def cmd_record_bugbash_chat(args):
               "recovery now, or owner-reviewed manual posting with bugbash-progress. "
               "Never create another invitation or infer delivery.")
         return 1
-    orch.apply_outcome(
-        permit,
-        Done(f"Bug Bash chat {'owner-confirmed' if chat_link else 'native-connector-verified'} "
-             f"for event {invite['event_id']}: {meeting['chat_id']}", by="scout"),
-        data={
-            "chat_id": meeting["chat_id"],
-            "invite": invite,
-            "meeting": meeting,
-            "confirmed_at" if chat_link else "verified_at": delivery.now_iso(),
-            "gate_preconditions": activate_chat.binding_preconditions(
-                orch.context("bug_bash", "activate_chat", permit=permit), invite),
-        },
+    note = (
+        f"Bug Bash chat {'owner-confirmed' if chat_link else 'native-connector-verified'} "
+        f"for event {invite['event_id']}: {meeting['chat_id']}"
     )
+    chat_data = {
+        "chat_id": meeting["chat_id"],
+        "invite": invite,
+        "meeting": meeting,
+        "confirmed_at" if chat_link else "verified_at": delivery.now_iso(),
+        "gate_preconditions": activate_chat.binding_preconditions(
+            orch.context("bug_bash", "activate_chat", permit=permit), invite),
+    }
+    res = orch.complete_step("bug_bash", "activate_chat", note)
+    if res.kind == "blocked":
+        print(f"Chat binding blocked: {res.message}")
+        return 1
+    rec = orch.state.get_step("bug_bash", "activate_chat")
+    rec.data = chat_data
+    orch.state.set_step("bug_bash", "activate_chat", rec)
     C.save_state(orch.state, args.runs_root, args.release)
     C.emit(args.runs_root, args.release,
            f"[ok] activate_chat: {'owner-attested' if chat_link else 'native-connector-verified'} "

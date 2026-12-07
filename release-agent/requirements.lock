@@ -1,0 +1,4 @@
+# Hermetic pinned runtime dependencies for Android Release Orchestrator (Python 3.12)
+PyYAML==6.0.3
+tzdata==2026.3
+tzlocal==5.4.4

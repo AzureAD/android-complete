@@ -15,6 +15,7 @@ import json as _json
 
 from orchestrator import cli_common as C
 from orchestrator.outcomes import Blocked, Done
+from orchestrator.transitions import TransitionIntent
 from steps.preflight.lockdown import CONFIG as LOCKDOWN_CFG, overlapping_periods, decide, release_window  # noqa: F401 (re-export)
 
 
@@ -40,10 +41,8 @@ def cmd_check_lockdown(args):
     if completed:
         C.emit(args.runs_root, args.release, completed.note, kind="lockdown")
         return 0
-    permit = orch.authorize_outcome(
-        orch.step_action_intent("preflight", "lockdown"), "preflight", "lockdown",
-    )
-    outcome = Done(detail, by="scout") if status == "pass" else Blocked(detail, by="scout")
+    permit = orch.authorize_outcome(TransitionIntent.EXECUTE, "preflight", "lockdown")
+    outcome = Done(detail, by="agent") if status == "pass" else Blocked(detail, by="agent")
     orch.apply_outcome(permit, outcome)
     C.save_state(orch.state, args.runs_root, args.release)
     tag = "ok" if status == "pass" else "attention"

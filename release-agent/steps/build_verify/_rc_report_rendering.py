@@ -518,7 +518,7 @@ def rc_email_plain(model, ctx, gate, auth, next_action) -> str:
                  f"(at least one Passed and Failed attempt, in any order; counted once as passed):")
         L += [f"  - {t}" for t in recovered]
         L.append("")
-    L.append("— Release Orchestrator (Scout)")
+    L.append("— Android Release Orchestrator")
     return "\n".join(L)
 
 
@@ -823,5 +823,5 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
       {_next_html(next_action)}
     </td></tr>
   </table>
-  <p style="color:#98a2b3;font-size:12px;">&mdash; Release Orchestrator (Scout)</p>
+  <p style="color:#98a2b3;font-size:12px;">&mdash; Android Release Orchestrator</p>
 </div>"""

@@ -6,7 +6,7 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "signoff_start"
-KIND = "scout"
+KIND = "external"
 NAME = 'Start Release Sign Off'
 REQUIRED_TOOLS = ('az',)
 REQUIRES_APPROVAL = False
@@ -36,9 +36,9 @@ KNOWLEDGE = {'summary': 'Start the Authenticator Release Sign Off stage in pipel
  'what': 'Locates the Android Build Release run for this Authenticator release in msazure/One '
          "pipeline 397224 and starts the stage named 'Release Sign Off'. Today the matching "
          'run is selected by the Authenticator release branch; when pipeline 397224 is '
-         'resource-linked to AndroidBuildBroker1ES, Scout prefers the run whose pipeline '
+         'resource-linked to AndroidBuildBroker1ES, Release Orchestrator prefers the run whose pipeline '
          'resource matches `state.pipeline_runs.final_auth.authenticator_build_id`.\n',
- 'who': 'Scout performs the checked ADO stage-start write. It is not a human approval gate: '
+ 'who': 'Release Orchestrator performs the checked ADO stage-start write. It is not a human approval gate: '
         'the stage start runs through `start-release-signoff`, which recomputes the target, '
         'checkpoints the current plan hash and sends one Run-stage request.\n',
  'where': ['signoff pipeline: msazure/One Android Build Release definition 397224',
@@ -59,5 +59,5 @@ KNOWLEDGE = {'summary': 'Start the Authenticator Release Sign Off stage in pipel
                 '475778?',
            'a': 'Pipeline 475778 supplies the app build/version evidence. Pipeline 397224 is '
                 'the Release Sign Off pipeline/stage. Once 397224 links to '
-                'AndroidBuildBroker1ES as a resource, Scout matches the 397224 run back to the '
+                'AndroidBuildBroker1ES as a resource, Release Orchestrator matches the 397224 run back to the '
                 'captured 475778 build id.'}]}

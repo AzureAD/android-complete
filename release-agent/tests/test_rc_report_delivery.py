@@ -33,20 +33,24 @@ def test_rc_report_notify_builds_directly_without_sharepoint_publish(ready):
     assert orch.workflow.step("build_verify", "rc_report_publish") is None
     args = Namespace(phase="build_verify", step="rc_report_notify", release=st.release_id)
     out = prepare_step(args, st, orch)
-    assert out["tool"] == "m_send_teams_message"
+    assert out["tool"] == "workiq_send_email"
     assert "permission_to_send" not in out
     assert out["ready_to_execute"] is True
-    assert "MRWP ECS:" in out["mcp_arguments"]["message"]
-    assert "MRWP Local:" in out["mcp_arguments"]["message"]
+    assert out["mcp_arguments"]["to"] == ["test@example.com"]
+    assert out["mcp_arguments"]["isHtml"] is True
+    assert "MRWP ECS:" in out["mcp_arguments"]["body"]
+    assert "MRWP Local:" in out["mcp_arguments"]["body"]
+    assert "_also_email" not in out["mcp_arguments"]
+    assert len(out["notifications"]) == 1
+    assert out["notifications"][0]["tool"] == "workiq_send_email"
     assert out["execution_protocol"]["contract"] == "python_direct_delivery"
     assert "deliver-step" in out["execute_command"]
     assert "record-step" in out["complete_command"]
 
 
 def test_deliver_one_step_completes_rc_report_notify_directly_via_agency_mcp(ready, tmp_path):
-    """`deliver_one_step` delivers BOTH the Teams summary DM (`m_send_teams_message` -> `SendMessageToSelf`)
-    and the companion HTML RC report email (`workiq_send_email` -> `SendEmailWithAttachments`) directly
-    in Python without returning `awaiting_scout_bot` or stalling."""
+    """`deliver_one_step` delivers the rich HTML RC verification report directly via
+    `workiq_send_email` (`SendEmailWithAttachments`) and records report_lineage + gate_preconditions."""
     from orchestrator.commands.deliver_cmd import deliver_one_step
 
     st, _ = ready
@@ -66,11 +70,12 @@ def test_deliver_one_step_completes_rc_report_notify_directly_via_agency_mcp(rea
         mcp_caller=fake_mcp,
     )
     assert res["status"] == "done"
-    assert [c["server"] for c in calls] == ["teams", "mail"]
-    assert calls[0]["tool"] == "SendMessageToSelf"
-    assert "<b>Release 2026-08 - RC verification summary</b>" in calls[0]["args"]["content"]
-    assert "<a href=" in calls[0]["args"]["content"]
-    assert calls[1]["tool"] == "SendEmailWithAttachments"
+    assert [c["server"] for c in calls] == ["mail"]
+    assert calls[0]["tool"] == "SendEmailWithAttachments"
+    assert calls[0]["args"]["to"] == ["test@example.com"]
+    assert calls[0]["args"]["contentType"] == "HTML"
+    assert "MRWP ECS:" in calls[0]["args"]["body"]
+    assert "<a href=" in calls[0]["args"]["body"]
 
     saved = C.load_state(str(tmp_path), st.release_id)
     assert saved.is_done("build_verify", "rc_report_notify")
@@ -88,14 +93,14 @@ def test_two_step_contract_completes_rc_notify_and_unlocks_human_gate(ready, tmp
         "--phase", "build_verify", "--step", "rc_report_notify",
     ]) == 0
     action = json.loads(capsys.readouterr().out)
-    assert action["tool"] == "m_send_teams_message"
-    assert action["mcp_arguments"]["message"]
+    assert action["tool"] == "workiq_send_email"
+    assert action["mcp_arguments"]["body"]
 
     assert cli.main([
         "--runs-root", str(tmp_path),
         "record-step", "--release", st.release_id,
         "--phase", "build_verify", "--step", "rc_report_notify",
-        "--status", "pass", "--detail", "Sent RC verification summary to Scout bot",
+        "--status", "pass", "--detail", "Emailed HTML RC verification report",
     ]) == 0
     capsys.readouterr()
 

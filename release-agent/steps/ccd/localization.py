@@ -48,7 +48,7 @@ from orchestrator import schedule
 from tools.coordinates import coords
 
 ID = "localization"
-KIND = "scout"
+KIND = "external"
 NAME = 'Trigger localization pipeline (OneLoc)'
 REQUIRED_TOOLS = ('az',)
 REQUIRES_APPROVAL = False
@@ -568,7 +568,7 @@ KNOWLEDGE = {
         "`ccd.localization_pr` then inspects the build, locates any generated translations PR, "
         "and verifies that it is merged (or confirms no PR was required)."),
     "who": (
-        "Scout runs the whole flow automatically (trigger + poll + notify/post). The "
+        "Release Orchestrator runs the whole flow automatically (trigger + poll + notify/post). The "
         "release engineer steps in for failed runs, unrecognized/no-change output, "
         "the 3-hour timeout email, or to "
         "review/merge the posted translations PR. The final inclusion cutoff is "
@@ -577,7 +577,7 @@ KNOWLEDGE = {
         "Pipeline run: https://dev.azure.com/msazure/One/_build?definitionId=405133 (open the OneLocBuild@3 task log).",
         "The PR id appears in that log as: Pull request created with ID '<n>'.",
         "Resulting PR: https://msazure.visualstudio.com/DefaultCollection/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequests",
-        "If createPR was enabled and no PR appears in the complete log, Scout posts the no-strings result to Code reviews.",
+        "If createPR was enabled and no PR appears in the complete log, Release Orchestrator posts the no-strings result to Code reviews.",
         "Reads use az (the ADO MCP is bound to identitydivision/Engineering and can't reach msazure/One): az pipelines build show for status; az devops invoke --area build --resource timeline to find the OneLocBuild@3 log id; then --resource logs to read it.",
     ],
     "how": (
@@ -586,7 +586,7 @@ KNOWLEDGE = {
         "or follow the manual localization steps in the doc below. Old run evidence is "
         "preserved in previous_runs when the new receipt is recorded. Once the "
         "PR is posted to Code reviews, review and merge it into the release branch. "
-        "If the no-strings notice is posted, no PR action is needed and Scout completes the step. "
+        "If the no-strings notice is posted, no PR action is needed and Release Orchestrator completes the step. "
         "Notifications use prepare/claim/result with persisted progress bindings. "
         "Verified recovery cancels a stale timeout; a delayed receipt "
         "is retained without blocking recovered work. A confirmed merge completes the "
@@ -599,9 +599,9 @@ KNOWLEDGE = {
     ],
     "faqs": [
         {"q": "What happens if the pipeline hangs?",
-         "a": "After 3 hours Scout emails the release engineer to check the run or do the manual localization steps (see the doc link)."},
-        {"q": "How does Scout find the PR to post?",
-         "a": "After confirming the run succeeded, it reads the full OneLocBuild@3 task log (via az devops invoke against msazure/One) for the line \"Pull request created with ID '<n>'\" and uses the PR URL printed there. If the same complete log shows /createpr: True and no PR line, Scout posts a no-strings notice to Code reviews and completes the step."},
+         "a": "After 3 hours Release Orchestrator emails the release engineer to check the run or do the manual localization steps (see the doc link)."},
+        {"q": "How does Release Orchestrator find the PR to post?",
+         "a": "After confirming the run succeeded, it reads the full OneLocBuild@3 task log (via az devops invoke against msazure/One) for the line \"Pull request created with ID '<n>'\" and uses the PR URL printed there. If the same complete log shows /createpr: True and no PR line, Release Orchestrator posts a no-strings notice to Code reviews and completes the step."},
         {"q": "When does the localization step finish?",
          "a": "Done requires positive run success plus a confirmed merged PR, a successful complete createPR=true run whose log generated no PR, or owner-reviewed no-change proof when the log does not expose createPR. Missing results/logs or unrecognized output escalate after 3 hours; failed/canceled or createPR=false runs block. A known unmerged PR warns Code reviews at 4 PM Los Angeles and is skipped/omitted at 6 PM. Confirmed merge takes precedence over omission."},
         {"q": "Why not the ADO MCP?",

@@ -634,8 +634,8 @@ def test_build_verify_rc_report_notify_builds_summary_payload():
     _seed_auth(st)
 
     out = as_dict(_invoke(_steps.get_step("build_verify", "rc_report_notify").build, st))
-    assert out["kind"] == "needs_skill" and out["tool"] == "m_send_teams_message"
-    assert "1678863" in out["payload"]["message"]
+    assert out["kind"] == "needs_skill" and out["tool"] == "workiq_send_email"
+    assert "1678863" in out["payload"]["body"]
     assert out["record_as"] == "rc_report_notify" and out["outbound"] is True
 
 
@@ -791,12 +791,12 @@ def test_rc_report_notify_includes_summary_and_pipeline_links():
 
     out = as_dict(_invoke(_steps.get_step("build_verify", "rc_report_notify").build, st))
 
-    assert out["kind"] == "needs_skill" and out["tool"] == "m_send_teams_message"
-    message = out["payload"]["message"]
-    assert ("Summary: MRWP ECS: 95.0% pass (UI+Stress); MRWP Local: 95.0% pass (UI+Stress); "
-            "Authenticator ECS: pass (97.0% lowest-suite pass).") in message
-    assert "Pipeline runs:" in message
-    assert "Teams" in out["summary"]
+    assert out["kind"] == "needs_skill" and out["tool"] == "workiq_send_email"
+    body = out["payload"]["body"]
+    assert ("<b>Summary:</b> MRWP ECS: 95.0% pass (UI+Stress); MRWP Local: 95.0% pass (UI+Stress); "
+            "Authenticator ECS: pass (97.0% lowest-suite pass).") in body
+    assert "1678863" in body and "1678864" in body
+    assert "Email" in out["summary"]
     assert out["record_as"] == "rc_report_notify" and out["outbound"] is True
 
 
@@ -805,8 +805,8 @@ def test_rc_report_notify_has_step_knowledge():
 
     k = kb.get_knowledge("build_verify", "rc_report_notify")
 
-    assert k and "Teams" in k["summary"]
-    assert "summary" in k["what"]
+    assert k and "Email" in k["summary"]
+    assert "RC verification report" in k["what"]
 
 
 def test_rc_report_email_shows_retry_warning():

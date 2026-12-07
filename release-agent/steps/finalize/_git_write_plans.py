@@ -220,7 +220,7 @@ def _output(value, outputs):
 
 
 _PR_TITLE_AB_SUFFIX = re.compile(r"\s+\[?AB#\d+\]?\s*$")
-_PR_BODY_COMMENT = re.compile(r"<!--\s*Scout-generated\. Edit freely\.\s*-->")
+_PR_BODY_COMMENT = re.compile(r"<!--\s*Release-Orchestrator-generated\. Edit freely\.\s*-->")
 _PR_BODY_AB_LINK = re.compile(r"\[AB#(\d+)\]\(https?://[^)\s]+\)")
 _PR_BODY_WICLOSE = re.compile(r"(?im)^[ \t]*WIClose\s*:?\s*https?://\S+/_workitems/edit/(\d+)[ \t]*$")
 _PR_BODY_AB_LINE = re.compile(r"(?m)^[ \t]*AB#(\d+)[ \t]*$")

@@ -147,7 +147,7 @@ def current_layouts(monkeypatch, tmp_path, request):
         "      - {id: ui_test_status, name: Fill results and Current Tester, kind: auto, "
         "owner: agent, effect_mode: idempotent, effect_recovery: match_current}\n"
         "      - {id: distribute_tests, name: Distribute Current Testers, kind: external, "
-        "owner: agent, source: scout, write_command: distribute-tests, repeatable: true}\n"
+        "owner: agent, source: external, write_command: distribute-tests, repeatable: true}\n"
         "      - {id: ui_failures, name: Review failures, kind: human_action, owner: human}\n",
         encoding="utf-8")
     if options.get("full_phase"):

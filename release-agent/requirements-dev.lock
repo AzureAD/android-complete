@@ -1,0 +1,5 @@
+# Hermetic pinned runtime + test dependencies for Android Release Orchestrator (Python 3.12)
+-r requirements.lock
+pytest==9.1.1
+pytest-xdist==3.8.0
+execnet==2.1.2

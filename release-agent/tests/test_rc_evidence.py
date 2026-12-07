@@ -97,13 +97,13 @@ def test_report_prominent_consolidated_recommendation(
     assert html.count("<strong>Next:</strong>") == 1 and plain.count("NEXT:") == 1
     assert html.index("<strong>Next:</strong>") > html.index("Authenticator ECS")
     if auth_failed:
-        assert "Authenticator ECS did not clear" in action
+        assert "did not clear the quality gate" in action
         assert not gate["blocking"] and auth["blocking"]
         assert "Open the Authenticator ECS UI-test run" in action
         assert "https://msazure.visualstudio.com/One/_build/results?buildId=" in action
         assert "Monthly UI failures are not mapped to ADO test-plan cases" in action
         assert "rerun --release" in action and "--step auth_ecs" in action
-        assert "step-action --release" in action and "--step rc_report_notify" in action
+        assert "--step auth_ecs_ui" in action
         assert "Cherry%252DPick-to-Android-Release-Instructions.md" in action
         assert "href='https://msazure.visualstudio.com/One/_build/results?buildId=" in html
     if mrwp_failed >= 20:
@@ -214,8 +214,9 @@ def test_evaluated_auth_failures_reportable_when_prerequisites_settled(ready, fa
     assert rc_report.report_readiness(model)["ready"]
     assert rc_report.auth_report_gate(model)["blocking"]
     out = _invoke(rc_report_notify.build, ready)
-    assert out.kind == "needs_skill" and "Authenticator ECS: hold" in out.payload["message"]
-    assert "RC verified" not in out.payload["message"]
+    assert out.kind == "needs_skill" and out.tool == "workiq_send_email"
+    assert "HOLD" in out.payload["subject"] and "STOP / HOLD" in out.payload["body"]
+    assert "RC verified" not in out.payload["subject"]
 
 
 def test_gate_uses_unrounded_counts(ready):
@@ -261,11 +262,17 @@ def test_new_partial_rc_cannot_reuse_previous_complete_rc(ready):
 
 
 def test_auth_inflight_test_is_not_captured():
-    st, orch = _bv_state({"build_verify.auth_ecs": {
-        "auth_build": {"build_id": 123, "rc": 1, "status": "completed", "result": "succeeded"},
-        "test_build": 124, "test_status": "inProgress", "suites": {}}})
-    assert _bv_build(orch, st, "auth_ecs")["kind"] == "in_progress"
-    assert not K.latest_rc(_context(st)).get("auth")
+    st, orch = _bv_state({
+        "build_verify.auth_ecs": {
+            "auth_build": {"build_id": 123, "rc": 1, "status": "completed", "result": "succeeded"},
+        },
+        "build_verify.auth_ecs_ui": {
+            "test_build": 124, "test_status": "inProgress", "suites": {},
+        },
+    })
+    assert _bv_build(orch, st, "auth_ecs")["kind"] == "done"
+    assert _bv_build(orch, st, "auth_ecs_ui")["kind"] == "in_progress"
+    assert not K.latest_rc(_context(st)).get("auth", {}).get("test")
 
 
 def test_mrwp_missing_summary_retries_instead_of_finishing():
@@ -366,20 +373,21 @@ def test_capture_dependencies_hold_both_independent_children(ready):
     orch = Orchestrator(CONFIG, ready, step_defaults={})
     # Reopening `mrwp_ecs` invalidates `auth_ecs` -> `telemetry_verify` -> `rc_report_notify`.
     assert orch.reopen("build_verify", "mrwp_ecs", "Recapture current ECS RC").changed
-    assert orch.scout_pending_steps() == []
+    assert orch.external_pending_steps() == []
     assert orch.step_action_guard("build_verify", "rc_report_notify").kind == "blocked"
     # Reopening `mrwp_local` as well ensures `rc_report_notify` requires `mrwp_local`, `auth_ecs`, AND `telemetry_verify`.
     assert orch.reopen("build_verify", "mrwp_local", "Recapture current Local RC").changed
     orch.skip_step("build_verify", "mrwp_ecs", "Verified externally")
-    assert orch.scout_pending_steps() == []
+    assert orch.external_pending_steps() == []
     orch.skip_step("build_verify", "auth_ecs", "Verified externally")
-    # `auth_ecs` is done -> `telemetry_verify` (`auto`) unblocks alongside `mrwp_local`, while `rc_report_notify` waits on both!
-    assert [c.step.id for c in orch.scheduling().runnable] == ["mrwp_local", "telemetry_verify"]
+    # `auth_ecs` is done -> `auth_ecs_ui` and `telemetry_verify` (`auto`) unblock alongside `mrwp_local`, while `rc_report_notify` waits!
+    assert [c.step.id for c in orch.scheduling().runnable] == ["mrwp_local", "auth_ecs_ui", "telemetry_verify"]
     assert orch.step_action_guard("build_verify", "rc_report_notify").kind == "blocked"
+    orch.skip_step("build_verify", "auth_ecs_ui", "Verified externally")
     orch.skip_step("build_verify", "mrwp_local", "Verified externally")
     assert [c.step.id for c in orch.scheduling().runnable] == ["telemetry_verify"]
     orch.skip_step("build_verify", "telemetry_verify", "Owner override")
-    assert orch.scout_pending_steps() == ["rc_report_notify"]
+    assert orch.external_pending_steps() == ["rc_report_notify"]
 
 
 def test_phase_zero_parallel_uses_only_explicit_dependencies(ready):
@@ -388,7 +396,7 @@ def test_phase_zero_parallel_uses_only_explicit_dependencies(ready):
                         step_defaults={"preflight.flight_reminder": {"outcome": "done"}})
     phase = orch.config["phases"][0]
     assert phase["execution"] == "parallel"
-    assert "flight_reminder" not in orch.scout_pending_steps()
+    assert "flight_reminder" not in orch.external_pending_steps()
     assert orch.step_action_guard("preflight", "flight_reminder") is None
     orch.step_once()
     assert ready.is_done("preflight", "flight_reminder")
@@ -397,7 +405,7 @@ def test_phase_zero_parallel_uses_only_explicit_dependencies(ready):
     step = next(s for s in phase["steps"] if s["id"] == "flight_reminder")
     step["depends_on"] = ["notice"]
     adopt_test_revision(orch)
-    assert "flight_reminder" not in orch.scout_pending_steps()
+    assert "flight_reminder" not in orch.external_pending_steps()
     assert orch.step_action_guard("preflight", "flight_reminder").kind == "blocked"
     orch.skip_step("preflight", "notice", "Owner override")
     assert orch.step_action_guard("preflight", "flight_reminder") is None
@@ -409,7 +417,7 @@ def test_sequential_engine_respects_explicit_dependencies_and_mocks(ready):
     phase = next(p for p in orch.config["phases"] if p["id"] == "build_verify")
     phase["execution"] = "sequential"
     telemetry = next(s for s in phase["steps"] if s["id"] == "telemetry_verify")
-    assert "rc_report_notify" not in orch.scout_pending_steps()
+    assert "rc_report_notify" not in orch.external_pending_steps()
     telemetry["depends_on"] = ["rc_report_notify"]
     with pytest.raises(WorkflowConfigError, match="cannot depend on later step"):
         orch.step_once()

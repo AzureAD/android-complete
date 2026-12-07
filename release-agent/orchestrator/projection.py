@@ -92,10 +92,10 @@ class SchedulingResult:
         )
 
     @property
-    def scout_pending(self) -> tuple[str, ...]:
+    def external_pending(self) -> tuple[str, ...]:
         return tuple(
             hold.step_id for hold in self.action_holds
-            if hold.kind == "scout" and hold.step_id
+            if hold.kind == HoldKind.EXTERNAL.value and hold.step_id
             and (self.step(hold.phase_id, hold.step_id).status == "pending"
                  or hold.reason == "compound_continuation")
         )
@@ -141,10 +141,11 @@ class StateProjection:
         return bool(decision and decision.get("decision") == "approved")
 
     def step_complete(self, step: StepDefinition) -> bool:
-        record = self.state.get_step(step.phase_id, step.id)
+        raw = self.state.steps.get(f"{step.phase_id}.{step.id}")
+        status = raw.get("status", "pending") if raw else "pending"
         if step.is_gate:
-            return record.status == "done" and self.gate_approved(step)
-        return record.status in ("done", "skipped")
+            return status == "done" and self.gate_approved(step)
+        return status in ("done", "skipped")
 
     def owner_task_problem(self, step: Optional[StepDefinition]) -> str:
         """Explicit task requests ignore schedule/frontier, never business or approval prerequisites."""
@@ -313,7 +314,7 @@ class StateProjection:
                     if (hold := self._step_hold(item.definition)) is not None
                 ]
                 actions.extend(
-                    HoldProjection(HoldKind.SCOUT.value, frontier.id, item.definition.id, "scout",
+                    HoldProjection(HoldKind.EXTERNAL.value, frontier.id, item.definition.id, "external",
                                    "compound_continuation")
                     for item in eligible
                     if item.time_ready and item.reserved and item.definition.write_command
@@ -387,7 +388,7 @@ class StateProjection:
         record = self.state.get_step(step.phase_id, step.id)
         if record.status == "in_flight":
             return HoldProjection(
-                HoldKind.IN_FLIGHT.value, step.phase_id, step.id, "scout",
+                HoldKind.IN_FLIGHT.value, step.phase_id, step.id, "external",
                 "underlying work running")
         if step.is_gate:
             decision = self.latest_gate_decision(step)
@@ -407,7 +408,7 @@ class StateProjection:
         if step.kind in (StepKind.HUMAN_ACTION, StepKind.ATTESTATION):
             return HoldProjection(HoldKind.ACTION.value, step.phase_id, step.id, "human")
         if step.kind == StepKind.EXTERNAL:
-            return HoldProjection(HoldKind.SCOUT.value, step.phase_id, step.id, "scout")
+            return HoldProjection(HoldKind.EXTERNAL.value, step.phase_id, step.id, "external")
         return None
 
     def _execution(self, step: StepDefinition) -> dict:

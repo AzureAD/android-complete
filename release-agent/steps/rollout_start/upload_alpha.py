@@ -5,7 +5,7 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "upload_alpha"
-KIND = "scout"
+KIND = "external"
 NAME = 'Start Upload Alpha - Google Play'
 REQUIRED_TOOLS = ('az',)
 REQUIRES_APPROVAL = False
@@ -32,7 +32,7 @@ KNOWLEDGE = {'summary': 'Start the Authenticator Upload Alpha - Google Play stag
  'what': 'Locates the exact Android Build Release run recorded by Release Sign Off and starts '
          "stage `Upload_To_Alpha_GPS` ('Upload Alpha - Google Play'), which uploads the signed "
          'production APKs to the Google Play Alpha track (0% user fraction).\n',
- 'who': 'Scout performs the checked ADO stage-start write. It is not a human approval gate: '
+ 'who': 'Release Orchestrator performs the checked ADO stage-start write. It is not a human approval gate: '
         '`start-upload-alpha` recomputes the target, checkpoints the current plan hash and '
         'sends one Run-stage request.\n',
  'where': ['pipeline: msazure/One Android Build Release definition 397224',

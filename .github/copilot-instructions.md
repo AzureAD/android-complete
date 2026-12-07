@@ -15,7 +15,7 @@ The **android-complete** repository contains multiple sub-repositories as separa
 * **Common** - Shared utilities, helpers, and IPC logic
 * **OneAuth** - Library owned by another team (consumed by 1P apps like Teams, Outlook)
 * **1ES-Pipelines** - Production CI/CD pipeline YAML (releases, hotfixes, validation, publishing)
-* **release-agent** - Python-driven monthly Android Release Orchestrator (`Phases 0–7`, Copilot Agency MCP integration, Google Play Console Key Vault monitoring, and `/release-agent` skill — read `release-agent/AGENTS.md` first when working on it)
+* **release-agent** - Python-driven monthly Android Release Orchestrator + local-first Release Console PWA (`Phases 0–7`, `release-agent/console/`, Copilot Agency MCP integration, Google Play Console Key Vault monitoring, and `/release-orchestrator` skill — read `release-agent/AGENTS.md` first when working on it)
 
 **Important:** When asked a question, **always search across ALL repositories** to provide comprehensive answers. Code may be duplicated or shared across these sub-repos.
 

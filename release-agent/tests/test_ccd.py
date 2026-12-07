@@ -166,7 +166,6 @@ def ccd_replay(tmp_path, monkeypatch, capsys):
     transports = {
         "workiq_send_email": Mock(return_value={"accepted": True}),
         "workiq_send_chat_message": Mock(return_value={"id": "synthetic-chat-receipt"}),
-        "m_send_teams_message": Mock(return_value={"accepted": True}),
     }
 
     def deliver(item, interrupt=False):
@@ -214,7 +213,7 @@ def ccd_replay(tmp_path, monkeypatch, capsys):
 def test_ccd_phase_replay_without_waiting_or_running_preflight(ccd_replay, scenario):
     client = ccd_replay
     output = client.result("next", "--json")
-    assert output["status"] == "scheduled" and output["scout_pending"] == []
+    assert output["status"] == "scheduled" and output["external_pending"] == []
     assert all(not client.load().is_done("ccd", sid)
                for sid in ("final_reminder", "pr_reminder", "localization"))
     client.at("2026-09-09T07:00:00-07:00")
@@ -227,7 +226,7 @@ def test_ccd_phase_replay_without_waiting_or_running_preflight(ccd_replay, scena
         client.deliver(item, interrupt=sid == "final_reminder" and scenario == "no_strings")
         assert client.load().is_done("ccd", sid)
     next_on_ccd = client.result("next", "--json")
-    assert "localization" in next_on_ccd["scout_pending"]
+    assert "localization" in next_on_ccd["external_pending"]
     assert not client.load().get_step("ccd", "localization").execution
 
     action = client.result("step-action", "--phase", "ccd", "--step", "localization")
@@ -363,27 +362,91 @@ def _localization_execution():
 
 
 
-def test_ccd_confirmed_is_required_scout_item():
-    """ccd_confirmed (source: scout) is a REQUIRED, non-opt_out auto item: Python
-    verify() must not touch it, and the gate stays shut until the skill records it."""
+def test_ccd_confirmed_is_required_python_auto_item():
+    """ccd_confirmed is a REQUIRED, non-opt_out Python-verified auto item: Python
+    verify() evaluates it directly, and the gate stays shut if it fails."""
     _stub_build_defs("pass")
     st = ReleaseState(release_id="t")
     orch = Orchestrator(CONFIG, st)
     orch.gate.verify()
-    assert st.readiness_items.get("ccd_confirmed", {}).get("status", "pending") == "pending"
+    assert st.readiness_items.get("ccd_confirmed", {}).get("status") == "pass"
     cc = next(i for i in orch.gate.checklist()["items"] if i["id"] == "ccd_confirmed")
-    assert cc["verify"] == "auto" and cc["source"] == "scout" and not cc.get("opt_out")
-    # everything else satisfied but ccd_confirmed → gate still closed
-    orch.gate.record_check("oncall_now", "pass", "not on-call")
-    orch.gate.record_check("adx_access", "pass", "can query")
-    orch.gate.record_check("silent_perms", "pass", "auto-approved")
-    orch.gate.record_check("teams_notify", "pass", "teams reachable")
+    assert cc["verify"] == "auto" and cc["source"] is None and not cc.get("opt_out")
+    # Failing ccd_confirmed keeps the gate closed even when all attestations are signed
+    orch.gate.record_check("ccd_confirmed", "fail", "Pipeline override differs from CCD")
     orch.gate.sign()
     assert not orch.gate.signed
     orch.gate.record_check("ccd_confirmed", "pass", "CCD reconciled with pipeline")
     assert orch.gate.signed
     # 'degraded' is rejected — it's not an opt-out item (a wrong CCD must block)
     assert "error" in orch.gate.record_check("ccd_confirmed", "degraded", "nope")
+
+
+def test_verify_ccd_confirmed_evaluates_all_statuses(monkeypatch):
+    """Real `verify_ccd_confirmed` returns pass on match and fail with clear message/checks
+    on conflict, past, unreadable, and unset."""
+    from datetime import date
+    from orchestrator import board_view, schedule
+    from phases import readiness_verifiers as RV
+    from tools import checks
+
+    monkeypatch.setattr(schedule, "today", lambda: date(2026, 12, 4))
+
+    # 1. match -> pass
+    monkeypatch.setattr(checks, "read_pipeline_variable", lambda *a, **k: (True, "", "no override"))
+    st_match = ReleaseState(release_id="2026-12", ccd="2026-12-09", ccd_source="default")
+    res_match = RV.verify_ccd_confirmed({}, st_match)
+    assert res_match.status == "pass"
+    assert "reconciled with the pipeline" in res_match.message
+    assert st_match.ccd_conflict is None
+    assert len(res_match.details) == 2 and all(d["ok"] for d in res_match.details)
+
+    # 2. conflict -> fail + updates state.ccd_conflict
+    monkeypatch.setattr(checks, "read_pipeline_variable", lambda *a, **k: (True, "2026-12-04", "override set"))
+    st_conflict = ReleaseState(release_id="2026-12", ccd="2026-12-09", ccd_source="default")
+    res_conflict = RV.verify_ccd_confirmed({}, st_conflict)
+    assert res_conflict.status == "fail"
+    assert "2026-12-04" in res_conflict.message and "DIFFERS" in res_conflict.message
+    assert st_conflict.ccd_conflict == "2026-12-04"
+    assert any(not d["ok"] for d in res_conflict.details)
+
+    # 3. past -> fail
+    monkeypatch.setattr(checks, "read_pipeline_variable", lambda *a, **k: (True, "", "no override"))
+    st_past = ReleaseState(release_id="2026-12", ccd="2026-12-01", ccd_source="default")
+    res_past = RV.verify_ccd_confirmed({}, st_past)
+    assert res_past.status == "fail"
+    assert "PAST" in res_past.message
+
+    # 4. unreadable -> fail
+    monkeypatch.setattr(checks, "read_pipeline_variable", lambda *a, **k: (False, None, "az login expired"))
+    st_unreadable = ReleaseState(release_id="2026-12", ccd="2026-12-09", ccd_source="default")
+    res_unreadable = RV.verify_ccd_confirmed({}, st_unreadable)
+    assert res_unreadable.status == "fail"
+    assert "az login expired" in res_unreadable.message
+
+    # 5. unset -> fail
+    st_unset = ReleaseState(release_id="custom", ccd=None)
+    res_unset = RV.verify_ccd_confirmed({}, st_unset)
+    assert res_unset.status == "fail"
+    assert "No CCD set" in res_unset.message
+
+    # 6. board_view maps fail / needs_input / unable to 'blocked' and pass to 'done'
+    st_bv = ReleaseState(release_id="2026-12", ccd="2026-12-09", ccd_source="default")
+    orch = Orchestrator(CONFIG, st_bv)
+    orch.gate.record_check("ccd_confirmed", "fail", "Pipeline override differs")
+    snap_fail = board_view.build_board_snapshot(orch)
+    ccd_item = next(i for i in snap_fail["entry_gate"]["items"] if i["id"] == "ccd_confirmed")
+    assert ccd_item["status"] == "blocked" and ccd_item["raw_status"] == "fail"
+
+    orch.gate.record_check("ccd_confirmed", "needs_input", "Choose CCD date")
+    snap_ni = board_view.build_board_snapshot(orch)
+    ccd_ni = next(i for i in snap_ni["entry_gate"]["items"] if i["id"] == "ccd_confirmed")
+    assert ccd_ni["status"] == "blocked" and ccd_ni["raw_status"] == "needs_input"
+
+    orch.gate.record_check("ccd_confirmed", "pass", "CCD reconciled")
+    snap_pass = board_view.build_board_snapshot(orch)
+    ccd_pass = next(i for i in snap_pass["entry_gate"]["items"] if i["id"] == "ccd_confirmed")
+    assert ccd_pass["status"] == "done" and ccd_pass["raw_status"] == "pass"
 
 
 
@@ -676,7 +739,7 @@ def test_localization_command_lifecycle_wait_announce_escalate_then_merge():
         assert done.status == "done" and done.data["build_id"] == "176407869"
 
 
-def test_localization_pr_ready_also_notifies_owner_scout_bot(tmp_path, capsys, monkeypatch):
+def test_localization_pr_ready_also_notifies_owner_email(tmp_path, capsys, monkeypatch):
     from argparse import Namespace
     import json
     from orchestrator import environment as mocks
@@ -700,25 +763,25 @@ def test_localization_pr_ready_also_notifies_owner_scout_bot(tmp_path, capsys, m
 
     notifications = out["notifications"]
     assert [n["tool"] for n in notifications] == [
-        "workiq_send_chat_message", "m_send_teams_message"]
+        "workiq_send_chat_message", "workiq_send_email"]
     assert notifications[0]["completion"]["stamp"] == ["pr_announced_at"]
     owner_copy = notifications[1]
-    assert owner_copy["target"] == {"owner": "pedroro@microsoft.com"}
+    assert owner_copy["target"] == {"to": ["pedroro@microsoft.com"]}
     assert owner_copy["completion"] == {}
-    assert "Localization PR ready for review — 2026-09" in owner_copy["payload"]["message"]
+    assert "Localization PR ready for review — 2026-09" in owner_copy["payload"]["body"]
     assert (
         "https://msazure.visualstudio.com/DefaultCollection/One/_git/"
         "AD-MFA-phonefactor-phoneApp-android/pullrequest/16790317"
-    ) in owner_copy["payload"]["message"]
-    assert "4:00 PM Los Angeles time" in owner_copy["payload"]["message"]
-    assert "6:00 PM Los Angeles time" in owner_copy["payload"]["message"]
+    ) in owner_copy["payload"]["body"]
+    assert "4:00 PM Los Angeles time" in owner_copy["payload"]["body"]
+    assert "6:00 PM Los Angeles time" in owner_copy["payload"]["body"]
 
     _ack_notifications(str(tmp_path), rid, args.now, notifications)
     announced = C.load_state(str(tmp_path), rid).get_step("ccd", "localization")
     assert announced.data["pr_announced_at"]
 
 
-def test_localization_unmerged_warning_also_notifies_owner_scout_bot(
+def test_localization_unmerged_warning_also_notifies_owner_email(
         tmp_path, capsys, monkeypatch):
     from argparse import Namespace
     import json
@@ -750,13 +813,13 @@ def test_localization_unmerged_warning_also_notifies_owner_scout_bot(
 
     notifications = out["notifications"]
     assert [n["tool"] for n in notifications] == [
-        "workiq_send_chat_message", "m_send_teams_message"]
+        "workiq_send_chat_message", "workiq_send_email"]
     assert notifications[0]["completion"]["stamp"] == ["merge_deadline_alert_at"]
     owner_copy = notifications[1]
-    assert owner_copy["target"] == {"owner": "pedroro@microsoft.com"}
+    assert owner_copy["target"] == {"to": ["pedroro@microsoft.com"]}
     assert owner_copy["completion"] == {}
-    assert "Localization PR still unmerged" in owner_copy["payload"]["message"]
-    assert "6:00 PM Los Angeles time" in owner_copy["payload"]["message"]
+    assert "Localization PR still unmerged" in owner_copy["payload"]["body"]
+    assert "6:00 PM Los Angeles time" in owner_copy["payload"]["body"]
 
     _ack_notifications(str(tmp_path), rid, args.now, notifications)
     warned = C.load_state(str(tmp_path), rid).get_step("ccd", "localization")
@@ -930,7 +993,7 @@ def test_localization_command_omits_unmerged_pr_at_6pm():
 
         assert lc.cmd_check_localization(CK) == 0
         omitted = C.load_state(d, rid).get_step("ccd", "localization")
-        assert omitted.status == "skipped" and omitted.by == "scout"
+        assert omitted.status == "skipped" and omitted.by == "external"
         assert "not merged by 6:00 PM Los Angeles time" in omitted.note
         assert omitted.links and omitted.data["pr_id"] == "16790317"
 
@@ -977,7 +1040,7 @@ def test_localization_poll_target_is_available_from_cli(capsys):
 
 
 def test_localization_inflight_is_not_retriggered_by_release_worker():
-    """Once the run is recorded, localization drops out of scout_pending."""
+    """Once the run is recorded, localization drops out of external_pending."""
     from datetime import date
     _stub_build_defs("pass")
     st = ReleaseState(release_id="2026-09", ccd="2026-09-09", ccd_source="confirmed")
@@ -990,7 +1053,7 @@ def test_localization_inflight_is_not_retriggered_by_release_worker():
     st.set_step("ccd", "localization", step)
 
     assert orch.current_phase_id() == "ccd"
-    assert "localization" not in orch.scout_pending_steps()
+    assert "localization" not in orch.external_pending_steps()
 
 
 
@@ -1059,10 +1122,10 @@ def test_unified_release_drainer_reconciles_ccd_localization_pr_and_journals(ccd
 
 
 
-def test_ccd_phase_not_due_before_ccd_and_no_scout_pending():
+def test_ccd_phase_not_due_before_ccd_and_no_external_pending():
     """REGRESSION (Phase 1 ran early): the ccd phase (Code Complete Day) is anchored to
-    CCD, so before the CCD it holds as 'scheduled' AND exposes NO scout_pending — the
-    autonomous automation drains scout steps off scout_pending, so a non-empty list here
+    CCD, so before the CCD it holds as 'scheduled' AND exposes NO external_pending — the
+    autonomous automation drains external steps off external_pending, so a non-empty list here
     would fire the CCD-day comms (final_reminder / pr_reminder / localization) days early."""
     from datetime import date
     _stub_build_defs("pass")
@@ -1073,14 +1136,14 @@ def test_ccd_phase_not_due_before_ccd_and_no_scout_pending():
     r = orch.status_report()
     # Phase 1 holds scheduled (opens on the CCD), nothing drained
     assert r["status"] == "scheduled"
-    assert r["scout_pending"] == [], r["scout_pending"]
+    assert r["external_pending"] == [], r["external_pending"]
     assert next(p["done"] for p in r["phases"] if p["id"] == "ccd") == 0
-    # advance the clock to the CCD → Phase 1 opens and its initial scout steps become pending
+    # advance the clock to the CCD → Phase 1 opens and its initial external steps become pending
     orch.as_of = date(2026, 8, 26)
     orch.run_until_gate()
     r2 = orch.status_report()
     assert r2["current_phase"] == "ccd"
-    assert r2["scout_pending"] == [
+    assert r2["external_pending"] == [
         s.id for s in orch.workflow.phase("ccd").steps
         if s.kind.value == "external" and not s.depends_on
     ]

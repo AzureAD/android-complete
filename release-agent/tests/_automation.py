@@ -1,13 +1,17 @@
-"""Complete, offline provider fixtures; never calls Scout."""
+"""Complete, offline native scheduler fixtures."""
 from datetime import datetime, timezone
 
 
-def spec(name="Worker", schedule="every 1 hour", **changes):
+def spec(name="Worker", schedule="cron: 0 * * * *", **changes):
     return {
-        "name": name, "description": "Test worker", "prompt": "Reviewed test prompt",
-        "schedule": schedule, "model": "auto", "enabled": True, "oneShot": False,
-        "triggerType": "schedule", "conditionCheckInterval": 15,
-        "browserHeadless": True, "teamsNotify": "never", **changes,
+        "name": name,
+        "description": "Test worker",
+        "command": "python -m orchestrator.cli --scheduled drain --trigger scheduled --deliver --json",
+        "schedule": schedule,
+        "enabled": True,
+        "oneShot": False,
+        "triggerType": "schedule",
+        **changes,
     }
 
 

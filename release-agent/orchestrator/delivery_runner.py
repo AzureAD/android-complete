@@ -49,10 +49,10 @@ def finish(orch, notification_id):
                     if kind == "step"
                     else completion.get("execution_id")
                 )
-                orch.record_scout_step(pid, sid, completion.get("status", "pass"),
-                                       completion.get("note", "Notification delivered"),
-                                       execution_id=execution_id,
-                                       refresh=bool(completion.get("refresh")))
+                orch.record_external_step(pid, sid, completion.get("status", "pass"),
+                                          completion.get("note", "Notification delivered"),
+                                          execution_id=execution_id,
+                                          refresh=bool(completion.get("refresh")))
                 step = st.get_step(pid, sid)
             data = dict(completion.get("data", {}))
             for key in completion.get("stamp", []):
@@ -63,7 +63,7 @@ def finish(orch, notification_id):
                 sid,
                 data=data,
                 links=completion.get("links") if "links" in completion else None,
-                by="scout" if kind in ("step", "step_result") else None,
+                by="external" if kind in ("step", "step_result") else None,
             )
         elif kind == "step_data" and scope["kind"] == "phase" and step.status == "done":
             # A recurring phase-owned worker can outlive its initial trigger step.
@@ -483,7 +483,7 @@ def drain_auto_notifications(
         if not selection.frontier:
             break
         progressed = False
-        candidate_ids = list(selection.scout_pending)
+        candidate_ids = list(selection.external_pending)
         for s_ready in selection.steps:
             s_def = s_ready.definition
             if (

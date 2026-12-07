@@ -45,7 +45,7 @@ def engine(tmp_path, phase, *, execution="parallel"):
     modules = {
         "scan": SimpleNamespace(ID="scan", KIND="agent", EFFECT_MODE="read_only", build=scan),
         "dependent": SimpleNamespace(ID="dependent", KIND="agent", EFFECT_MODE="read_only", build=dependent),
-        "gather": SimpleNamespace(ID="gather", KIND="scout", build=lambda _context:
+        "gather": SimpleNamespace(ID="gather", KIND="external", build=lambda _context:
             NeedsSkill(tool="fixture_read", payload={}, record_as="gather")),
     }
     st = ReleaseState(release_id="r", timezone="UTC")
@@ -68,12 +68,12 @@ def test_all_phase_names_share_dispatch_without_crossing_real_gates(tmp_path, ph
     assert not plan["permission_to_execute"] and not plan["permission_to_send"]
     assert orch.state == before and not calls
     if execution == "parallel":
-        assert "Scout work remains" in render.status_view(report)
+        assert "Automated work remains" in render.status_view(report)
         assert "Next: your decision" not in render.status_view(report)
         orch.run_until_gate(pending_only=True)
         assert calls == ["scan"]
         assert {item["step"] for item in orch.status_report()["work_dispatch"]["pending_work"]} == {"gather"}
-        orch.record_scout_step(phase, "gather", "pass", "actual fixture read")
+        orch.record_external_step(phase, "gather", "pass", "actual fixture read")
         assert {item["step"] for item in orch.status_report()["work_dispatch"]["pending_work"]} == {"dependent"}
         orch.run_until_gate(pending_only=True)
         assert calls == ["scan", "dependent"]
@@ -94,7 +94,7 @@ def test_actual_phase_config_queue_matches_scheduler_and_frontier(phase):
         candidate.step.key for candidate in selection.runnable
         if selection.step(phase, candidate.step.id).status == "pending"
         and not selection.step(phase, candidate.step.id).reserved and not candidate.recovery
-    } | {f"{phase}.{sid}" for sid in selection.scout_pending
+    } | {f"{phase}.{sid}" for sid in selection.external_pending
          if selection.step(phase, sid).status == "pending" and not selection.step(phase, sid).reserved}
     assert {item["key"] for item in report["work_dispatch"]["pending_work"]} == expected
     assert report["work_dispatch"]["may_return_to_user"] == (not expected)
@@ -141,12 +141,12 @@ def test_global_holds_precede_independent_phase_dispatch(tmp_path, hold):
     assert not report["work_dispatch"]["pending_work"]
     assert report["work_dispatch"]["may_return_to_user"]
     assert report["work_dispatch"]["next_action"] == "resolve_release_hold"
-    assert "Scout work remains" not in render.status_view(report)
+    assert "Automated work remains" not in render.status_view(report)
     orch.run_until_gate(pending_only=True)
     assert not calls
 
 
-def test_transient_scout_input_holds_cannot_hide_unattempted_engine_work(tmp_path):
+def test_transient_external_input_holds_cannot_hide_unattempted_engine_work(tmp_path):
     orch, _ = engine(tmp_path, "phase")
     plan = orch.status_report()["work_dispatch"]
     before = deepcopy(orch.state)
@@ -155,9 +155,9 @@ def test_transient_scout_input_holds_cannot_hide_unattempted_engine_work(tmp_pat
     assert [item["step"] for item in result["pending_work"]] == ["scan"]
     assert result["deferred_work"][0]["verification"] == "host_reported_not_provider_verified"
     assert orch.state == before
-    with pytest.raises(ValueError, match="queued Scout"):
+    with pytest.raises(ValueError, match="queued external"):
         handoff_plan(plan, ["phase.scan=Skip this engine work"])
-    with pytest.raises(ValueError, match="queued Scout"):
+    with pytest.raises(ValueError, match="queued external"):
         handoff_plan(plan, ["phase.dependent=Not yet eligible"])
     orch.run_until_gate(pending_only=True)
     result = handoff_plan(orch.status_report()["work_dispatch"], ["phase.gather=Need actual browser sign-in"])
@@ -185,7 +185,7 @@ def seed_test6(root):
     st = ReleaseState(release_id="2026-12", ccd="2026-12-09",
                       owner_email="owner@example.test", timezone="UTC")
     _active_phase(st, "preflight")
-    for sid in ("breaking", "oneauth_access", "cron"):
+    for sid in ("lockdown", "breaking", "oneauth_access", "cron"):
         st.set_step("preflight", sid, StepState(status="done", note="already observed"))
     st.set_step("preflight", "cg", StepState(status="blocked", note="actual CG alerts"))
     C.save_state(st, str(root), st.release_id)
@@ -211,10 +211,10 @@ def test_persisted_test6_guard_refuses_cg_handoff_before_independent_tasks(tmp_p
         report = json.loads(output)
         assert report["action"]["step"] == "cg"
         plan = report["work_dispatch"]
-        assert {item["step"] for item in plan["pending_work"]} == {"notice", "flight_reminder", "lockdown"}
+        assert {item["step"] for item in plan["pending_work"]} == {"notice", "flight_reminder"}
         assert not plan["may_return_to_user"]
     else:
-        assert "Scout work remains" in output and "Next actions before owner handoff:" in output
+        assert "Automated work remains" in output and "Next actions before owner handoff:" in output
         assert "Mark it done when complete" not in output
     assert path.read_bytes() == before
 
@@ -228,15 +228,14 @@ def test_step_action_exposes_cross_phase_queue(tmp_path, monkeypatch, capsys):
                      "--phase", "preflight", "--step", "vitals"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert {item["step"] for item in result["work_dispatch"]["pending_work"]} == {
-        "notice", "flight_reminder", "lockdown"}
+        "notice", "flight_reminder"}
     assert not result["work_dispatch"]["may_return_to_user"]
 
 
 @pytest.mark.parametrize("holds,code", [
     ([], 2),
     (["preflight.notice=Need actual send approval"], 2),
-    (["preflight.notice=Need actual send approval", "preflight.flight_reminder=Need actual post approval",
-      "preflight.lockdown=Need actual browser sign-in"], 0),
+    (["preflight.notice=Need actual send approval", "preflight.flight_reminder=Need actual post approval"], 0),
     (["preflight.cg=Do not run"], 1),
     (["preflight.notice="], 1),
     (["preflight.notice=first", "preflight.notice=duplicate"], 1),
@@ -257,7 +256,7 @@ def test_guarded_cli_input_boundaries_never_mutate_or_hide_independent_work(
         plan = result["work_dispatch"]
         assert plan["may_return_to_user"] == (code == 0)
         assert not plan["permission_to_send"] and not plan["permission_to_execute"]
-        assert len(plan["pending_work"]) + len(plan["deferred_work"]) == 3
+        assert len(plan["pending_work"]) + len(plan["deferred_work"]) == 2
         assert not C.load_state(str(tmp_path), st.release_id).notification_deliveries
         if code == 0:
             view = render.status_view(result)
@@ -352,7 +351,7 @@ def test_guided_progression_continues_across_phases_until_the_actual_human_gate(
                 return Done("Read completed")
             return SimpleNamespace(ID=step, KIND="agent", EFFECT_MODE="read_only", build=scan)
         if step == "host":
-            return SimpleNamespace(ID=step, KIND="scout", build=lambda context:
+            return SimpleNamespace(ID=step, KIND="external", build=lambda context:
                                    NeedsSkill("fixture_read", record_as="host", outbound=False))
         return None
 
@@ -363,7 +362,7 @@ def test_guided_progression_continues_across_phases_until_the_actual_human_gate(
     assert calls == ["first"] and followup["continue_automatically"]
     assert [item["step"] for item in followup["work_dispatch"]["pending_work"]] == ["host"]
     assert "owner_prompt" not in followup
-    orch.record_scout_step("first", "host", "pass", "Actual host read")
+    orch.record_external_step("first", "host", "pass", "Actual host read")
     assert C.guided_followup(orch)["must_continue_automatic_work"]
     orch.run_until_gate()
     report = orch.status_report()
@@ -429,7 +428,7 @@ def test_non_blocking_exhaustive_execution_isolates_tool_failures_and_reports_al
             return SimpleNamespace(ID=sid, KIND="agent", EFFECT_MODE="read_only", build=ok)
         if sid == "mcp_notify":
             return SimpleNamespace(
-                ID=sid, KIND="scout", NOTIFICATION=True,
+                ID=sid, KIND="external", NOTIFICATION=True,
                 build=lambda _ctx: NeedsSkill("microsoft_teams-SendMessageToChannel", record_as=sid),
             )
         return None
@@ -465,7 +464,7 @@ def test_status_view_renders_contextual_quick_commands_footer_by_state(tmp_path)
     from datetime import date
     st = seed_test6(tmp_path)
     orch = Orchestrator(CONFIG, st, step_defaults={}, as_of=date(2026, 12, 2))
-    # Mark pending scout steps done so queue is exhausted and handoff is active
+    # Mark pending external steps done so queue is exhausted and handoff is active
     for sid in ("notice", "flight_reminder", "lockdown"):
         st.set_step("preflight", sid, StepState(status="done", note="ok"))
     active_report = orch.status_report()
@@ -553,7 +552,7 @@ def test_checkpoint_owner_prompts_preserve_seamless_auto_resume(tmp_path):
     assert "Open Google Play Console" in hp["question"] and "Open Google Play Console" in hp["prompt"]
     assert "Open Google Play Console" in human_report["display_markdown"]
     assert "Tell the AI agent when complete" not in human_report["display_markdown"]
-    assert "m_ask_user" in human_report["prompt_instruction"]
+    assert "owner_prompt.question" in human_report["prompt_instruction"]
 
 
 def test_cli_status_and_next_json_are_multiline_compact_and_under_inline_cap(tmp_path, capsys):
@@ -573,6 +572,6 @@ def test_cli_status_and_next_json_are_multiline_compact_and_under_inline_cap(tmp
     assert "active_phase" not in parsed
     assert parsed["owner_prompt"]["step"] == "vitals"
     assert "Open Google Play Console" in parsed["owner_prompt"]["question"]
-    assert "m_ask_user" in parsed["prompt_instruction"]
+    assert "owner_prompt.question" in parsed["prompt_instruction"]
 
 

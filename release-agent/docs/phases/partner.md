@@ -21,3 +21,4 @@ All 6 steps are human-owned actions (`kind: human_action`). When the release own
    - Confirm third-party store approvals (may take a few days), then send the final Authenticator release notice email (`To: MAuthenticatorRel@microsoft.com`, `Cc: windevxeng@microsoft.com`) using the [Release Notice Email Template](https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/release-notice-email-template).
 6. **`review_times` — Maintain review-times table** *(depends on `approvals`)*
    - Record this release's Google Play Console and partner-store review durations in the [Table of Google Play Console Review Times](https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/table-of-google-play-console-review-times).
+

@@ -1,6 +1,6 @@
 """Step: `final_status_email` — send the CLOSING partner status email (Phase 4, finalize).
 
-Scout-assisted: `build()` composes the closing email (the Phase-4-complete snapshot) and returns
+External step: `build()` composes the closing email (the Phase-4-complete snapshot) and returns
 NeedsSkill(workiq_send_email); Python's Agency MCP delivery (`deliver-step` / `next --deliver`)
 sends it silently and records completion.
 
@@ -16,7 +16,7 @@ from orchestrator.step_context import MISSING
 
 STATUS_EMAIL = True
 ID = "final_status_email"
-KIND = "scout"
+KIND = "external"
 NAME = 'Send the closing partner status email'
 REQUIRED_TOOLS = ('workiq',)
 REQUIRES_APPROVAL = False
@@ -83,7 +83,7 @@ def build(context: StepContext):
 KNOWLEDGE = {'summary': 'Send the closing partner status email when Phase 4 completes.',
  'what': 'Terminal Phase-4 step that sends the Phase-4-complete partner status email '
          'summarizing finalized versions, Maven publishing, and rollout readiness.\n',
- 'who': 'Scout composes it and delivers it automatically in Python via Agency MCP to the release '
+ 'who': 'Release Orchestrator composes it and delivers it automatically in Python via Agency MCP to the release '
         "DLs (`emails.partner_status` in `config/environment.yaml`). Under `active_profile: test`, "
         'emails route exclusively to `@owner` with `[TEST]` subject prefix; `send_to` remains an '
         'explicit per-step recipient override.\n',

@@ -116,7 +116,7 @@ KNOWLEDGE = {'summary': 'Verify the GitHub release notes are published for Broke
          "the release versions — it's the GitHub complement to verify_pub (which checks Maven "
          "Central). Each release is tagged 'v<version>': Broker @ state.versions.broker, MSAL "
          '@ state.versions.msal, Common @ state.versions.common.\n',
- 'who': "Scout (an agent step) — read-only `gh release view` (uses the machine's gh auth).",
+ 'who': "Release Orchestrator (an agent step) — read-only `gh release view` (uses the machine's gh auth).",
  'where': ['Broker: msft.ghe.com/security/ad-accounts-for-android (GitHub Enterprise) — '
            'v<broker>',
            'MSAL:   github.com/AzureAD/microsoft-authentication-library-for-android — v<msal>',

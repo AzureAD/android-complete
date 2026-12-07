@@ -30,7 +30,7 @@ def _public(tmp_path, *, mode=None):
         return control["verify"](context)
 
     step = {"id": "job", "name": "Job", "kind": "external"}
-    module = SimpleNamespace(ID="job", KIND="scout", build=lambda _: Done())
+    module = SimpleNamespace(ID="job", KIND="external", build=lambda _: Done())
     if mode:
         recovery = "frozen" if mode == "transactional" else "match_current"
         step.update(kind="auto", effect_mode=mode, effect_recovery=recovery)

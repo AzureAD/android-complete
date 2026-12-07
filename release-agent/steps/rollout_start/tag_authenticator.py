@@ -172,7 +172,7 @@ KNOWLEDGE = {'summary': "Tag the Auth App's released commit with its version (no
          'EXACT commit the final Authenticator build (AndroidBuildBroker1ES, def 475778) was '
          'built from — build.sourceVersion — on the release branch, not merely the branch '
          'head.\n',
- 'who': 'Scout does it (an agent step). There is NO preview/execute — the tag is created when '
+ 'who': 'Release Orchestrator does it (an agent step). There is NO preview/execute — the tag is created when '
         'the step is reached. It writes to the Authenticator repo (msazure/One, '
         'AD-MFA-phonefactor-phoneApp-android).\n',
  'where': ['repo: msazure/One AD-MFA-phonefactor-phoneApp-android (config/coordinates.yaml '
@@ -201,4 +201,4 @@ KNOWLEDGE = {'summary': "Tag the Auth App's released commit with its version (no
                 'tagging the built commit is deterministic even if commits land afterward.'},
           {'q': 'Where does the version come from?',
            'a': 'The final pipeline-475778 run carries the app version in its build number; '
-                "Scout parses that exact run — it doesn't compute or guess the version."}]}
+                "Release Orchestrator parses that exact run — it doesn't compute or guess the version."}]}

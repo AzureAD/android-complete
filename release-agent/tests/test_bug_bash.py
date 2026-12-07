@@ -744,14 +744,14 @@ def test_activate_chat_composes_needs_skill():
     from tests._meeting import seed_invite
     seed_invite(st)
     out = as_dict(_invoke(_steps.get_step("bug_bash", "activate_chat").build, st))
-    assert out["kind"] == "needs_skill" and out["tool"] == "record-bugbash-chat"
-    g = out["payload"]["_gather"]
-    assert g["meeting_topic"] == "August 2026 Release Bug Bash"
-    assert "m_ask_user" in g["instructions"]
-    assert "Chat with participants" in g["instructions"] and "Copy link" in g["instructions"]
-    assert "--chat-link" in g["instructions"] and "--confirm-activated" in g["instructions"]
-    assert "record-bugbash-chat --release 2026-08" in out["payload"]["followup_command"]
-    assert _steps.get_step("bug_bash", "activate_chat").KIND == "scout"
+    assert out["kind"] == "needs_human"
+    prompt = out["prompt"]
+    assert "August 2026 Release Bug Bash" in prompt
+    assert "ask the owner" in prompt
+    assert "Chat with participants" in prompt and "Copy link" in prompt
+    assert "--chat-link" in prompt and "--confirm-activated" in prompt
+    assert "record-bugbash-chat --release 2026-08" in prompt
+    assert _steps.get_step("bug_bash", "activate_chat").KIND == "human"
 
 
 
@@ -811,7 +811,7 @@ def test_record_bugbash_chat_stores_verified_id_and_marks_done(monkeypatch):
 
 
 def test_notify_native_auth_composes_needs_skill():
-    """notify_native_auth is a scout step: NeedsSkill with the RE-resolution instructions,
+    """notify_native_auth is an external step: NeedsSkill with the RE-resolution instructions,
     the composed message (linking the Native Auth suite + asking for a confirmation), and the
     recorder follow-up. Seeds the Aug 2026 RE hint from the schedule."""
     import steps as _steps
@@ -822,9 +822,9 @@ def test_notify_native_auth_composes_needs_skill():
     assert out["payload"]["engineer_hint"] == "mmizrak"              # August 2026 from schedule
     assert "planId=3730001" in out["payload"]["content"]            # links the Broker plan
     assert "confirmation" in out["payload"]["content"].lower()
-    assert "notification prepare --release 2026-08" in out["payload"]["_gather"]["instructions"]
+    assert "deliver-step --release 2026-08" in out["payload"]["_gather"]["instructions"]
     assert "release-engineer-schedule" in out["payload"]["_gather"]["schedule_doc"]
-    assert _steps.get_step("bug_bash", "notify_native_auth").KIND == "scout"
+    assert _steps.get_step("bug_bash", "notify_native_auth").KIND == "external"
 
 
 
@@ -972,7 +972,7 @@ def test_bugbash_updates_composes_needs_skill():
     assert out["notification"]["completion"]["data"]["posts_sent"] == 1
     assert "August 2026 Bug Bash" in out["payload"]["content"]
     assert out["record_as"] == "bugbash_updates" and out["outbound"] is True
-    assert _steps.get_step("bug_bash", "bugbash_updates").KIND == "scout"
+    assert _steps.get_step("bug_bash", "bugbash_updates").KIND == "external"
     assert _steps.get_step("bug_bash", "bugbash_updates").POLLABLE is True
 
 

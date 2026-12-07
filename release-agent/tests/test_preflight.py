@@ -119,7 +119,7 @@ def test_oneauth_probe_verifies_exact_refs_and_cleanup(monkeypatch, mode):
     from tools import checks, pipelines as P
 
     tip = "a" * 40
-    ref = "refs/heads/user/fixture/scout-oneauth-access-check"
+    ref = "refs/heads/user/fixture/release-agent-oneauth-access-check"
     writes = []
 
     def get(url, timeout):
@@ -225,7 +225,7 @@ def test_complete_preflight_real_handlers_and_persisted_cli(
 
     def read_refs(url, timeout):
         return True, {"value": [{"name": name, "objectId": value} for name, value in refs.items()
-                                if name == "refs/heads/master" or "scout-oneauth" in name]}, ""
+                                if name == "refs/heads/master" or "release-agent-oneauth" in name]}, ""
 
     def write_ref(url, method, body, timeout):
         change, = body
@@ -253,6 +253,9 @@ def test_complete_preflight_real_handlers_and_persisted_cli(
     from tests._automation import seed_driver
     seed_driver(root, state)
 
+    from tools import ccoa as CCOA
+    monkeypatch.setattr(CCOA, "fetch_ccoa_periods", lambda **_kw: (True, [], ""))
+
     def call(*args, expected=0):
         code = cli.main(["--runs-root", root, *args, "--release", rid])
         output = capsys.readouterr().out
@@ -262,13 +265,13 @@ def test_complete_preflight_real_handlers_and_persisted_cli(
     report = json.loads(call("next", "--json"))
     saved = C.load_state(root, rid)
     assert saved.get_step("preflight", "cg").status == "blocked"
-    for sid in ("breaking", "oneauth_access", "cron"):
+    for sid in ("lockdown", "breaking", "oneauth_access", "cron"):
         assert saved.is_done("preflight", sid)
     assert "DRAFT COMMS" in saved.get_step("preflight", "breaking").note
     assert len(writes) == 2 and refs == {"refs/heads/master": "a" * 40}
-    assert set(report["scout_pending"]) == {"notice", "flight_reminder", "lockdown"}
+    assert set(report["external_pending"]) == {"notice", "flight_reminder"}
     assert {item["step"] for item in report["work_dispatch"]["pending_work"]} == {
-        "notice", "flight_reminder", "lockdown"}
+        "notice", "flight_reminder"}
     assert cli.main(["--runs-root", root, "status", "--release", rid,
                      "--handoff", "--json", "--no-pipeline-check"]) == 2
     assert not json.loads(capsys.readouterr().out)["work_dispatch"]["may_return_to_user"]
@@ -365,10 +368,10 @@ def test_paths_command_reports_self_located_roots(capsys):
     assert set(rep) >= {"agent_root", "repo_root", "runs_root", "repo_name"}
 
 
-def test_next_json_emits_status_report_with_scout_pending(capsys, monkeypatch):
+def test_next_json_emits_status_report_with_external_pending(capsys, monkeypatch):
     """`next --json` advances THEN prints the status report as JSON (same shape as
-    `status --json`, carrying `scout_pending`) — so a caller advances + reads the pending
-    scout steps in ONE call. Plain `next` still prints the human advance block, not JSON."""
+    `status --json`, carrying `external_pending`) — so a caller advances + reads the pending
+    external steps in ONE call. Plain `next` still prints the human advance block, not JSON."""
     import json as _json, tempfile
     from orchestrator import cli as _cli
     from tools import checks
@@ -383,7 +386,7 @@ def test_next_json_emits_status_report_with_scout_pending(capsys, monkeypatch):
         out = capsys.readouterr().out
         rep = _json.loads(out)                                # must be valid JSON
         assert rep["release_id"] == R
-        assert "scout_pending" in rep                         # the field the push-loop reads
+        assert "external_pending" in rep                      # the field the push-loop reads
         # plain `next` (no --json) prints the advance block, NOT json
         _cli.main(["--runs-root", rr, "next", "--release", R])
         plain = capsys.readouterr().out
@@ -395,33 +398,33 @@ def test_next_json_emits_status_report_with_scout_pending(capsys, monkeypatch):
 
 
 def test_unopened_phase_shows_all_steps_scheduled_uniformly():
-    """REGRESSION: before a phase opens, its scout steps must NOT render 'Scout runs this —
+    """REGRESSION: before a phase opens, its external steps must NOT render 'Orchestrator runs this —
     automatic' while its agent/human steps render 'Not open yet' — that mix confused the
     reader. An unopened phase shows EVERY not-yet-run step uniformly as 'Not open yet'
     (state 'scheduled'). Preflight opens CCD-7; as-of CCD-14 it's the current phase but not due."""
     from orchestrator import render
-    st, orch = _ccd_orch("2026-06-24")           # CCD-14 → preflight is current but NOT yet open
+    st, orch = _ccd_orch("2026-06-24")           # CCD-14 → preflight is current but not yet open
     r = orch.status_report()
     assert r["active_phase"]["id"] == "preflight"
     assert r["active_phase"]["due"] is False
     states = {s["state"] for s in r["current_steps"]}
-    # uniform — no 'scout'/'auto'/'pending' mix, everything is 'scheduled'
+    # uniform — no 'external'/'auto'/'pending' mix, everything is 'scheduled'
     assert states == {"scheduled"}, states
     view = render.status_view(r)
     assert "Not open yet" in view
-    assert "Scout runs this" not in view          # the confusing early label is gone
+    assert "Orchestrator runs this" not in view   # the confusing early label is gone
 
 
 def test_open_phase_still_differentiates_step_states():
     """The uniform 'Not open yet' only applies BEFORE a phase opens. Once open, states still
-    differentiate: scout steps → 'scout' (Scout runs this), so the fix didn't flatten a live phase."""
+    differentiate: external steps → 'external' (Orchestrator runs this), so the fix didn't flatten a live phase."""
     st, orch = _ccd_orch("2026-07-02")            # Phase 0 open
     r = orch.status_report()
     assert r["active_phase"]["id"] == "preflight"
     assert r["active_phase"]["due"] is True
     states = {s["state"] for s in r["current_steps"]}
     assert states != {"scheduled"}                # no longer uniform once open
-    assert "scout" in states                      # scout steps now labelled as scout
+    assert "external" in states                   # external steps now labelled as external
 
 
 def test_status_surfaces_agent_result_notes_and_wiki_link():
@@ -584,33 +587,31 @@ def test_lockdown_overlap_only_production():
 
 
 
-def test_engine_holds_scout_assisted_lockdown():
-    """Scout steps are the SKILL's work: they surface in `scout_pending` (for the
-    skill to run via step-action), NOT as the user's `current_step`/`action`. Clearing
-    them drains the list; an attest step (confirm_reminders) becomes a real user hold."""
+def test_engine_holds_external_assisted_lockdown():
+    """External steps surface in `external_pending` (for step-action),
+    NOT as the user's `current_step`/`action`. Clearing
+    them drains the list; an attest step (vitals) becomes a real user hold."""
     st, orch = _orch(signed=False)
     orch.gate.verify()
     _pass_scout_checks(orch)
-    orch.gate.sign()                 # NOTE: no scout steps cleared yet
+    orch.gate.sign()                 # NOTE: no external steps cleared yet
     orch.run_until_gate()
     rep = orch.status_report()
     assert rep["status"] == "awaiting_action"
-    # the three scout steps are pending FOR THE SKILL — not surfaced as a user action
-    assert set(rep["scout_pending"]) == {"notice", "flight_reminder", "lockdown"}
-    assert (rep["action"] or {}).get("step") not in ("notice", "flight_reminder", "lockdown")
-    assert "notice" in rep["scout_pending"]
-    # the skill runs each scout step (record_scout_step = its step-action + record-step)
+    # the two external notification steps are pending — not surfaced as a user action
+    assert set(rep["external_pending"]) == {"notice", "flight_reminder"}
+    assert (rep["action"] or {}).get("step") not in ("notice", "flight_reminder")
+    assert "notice" in rep["external_pending"]
+    # run each external step (record_external_step = its step-action + record-step)
     _clear_notice(orch)
     orch.run_until_gate()
-    assert "notice" not in orch.status_report()["scout_pending"]
-    orch.record_scout_step("preflight", "flight_reminder", "pass", "posted")
+    assert "notice" not in orch.status_report()["external_pending"]
+    orch.record_external_step("preflight", "flight_reminder", "pass", "posted")
     orch.run_until_gate()
-    assert "flight_reminder" not in orch.status_report()["scout_pending"]
+    assert "flight_reminder" not in orch.status_report()["external_pending"]
     # vitals (attest) is a genuine user hold
     assert "preflight.vitals" in orch.status_report()["pending_human"]
-    orch.record_scout_step("preflight", "lockdown", "pass", "no overlap")
-    orch.run_until_gate()
-    assert orch.status_report()["scout_pending"] == []   # all scout work drained
+    assert orch.status_report()["external_pending"] == []   # all external work drained
 
 
 
@@ -735,12 +736,12 @@ def test_lockdown_rejects_invalid_json_without_empty_array_fallback(lockdown_cli
 
 
 @pytest.mark.parametrize("period,expected", [
-    (_ccoa_period(start="2026-10-13", end="2026-10-14"), "attention"),
+    (_ccoa_period(start="2026-10-20", end="2026-10-21"), "attention"),
     (_ccoa_period(start="2026-11-04", end="2026-11-05"), "attention"),
-    (_ccoa_period(start="2026-10-13", end="2026-10-13"), "pass"),
+    (_ccoa_period(start="2026-10-14", end="2026-10-20"), "pass"),
     (_ccoa_period(start="2026-11-05", end="2026-11-06"), "pass"),
-    (_ccoa_period(environment="Banner"), "pass"),
-    (_ccoa_period(environment="production, Banner"), "attention"),
+    (_ccoa_period(environment="Banner", start="2026-10-22", end="2026-10-24"), "pass"),
+    (_ccoa_period(environment="production, Banner", start="2026-10-22", end="2026-10-24"), "attention"),
 ])
 def test_lockdown_decision_preserves_inclusive_window_and_environment(period, expected):
     from steps.preflight import lockdown
@@ -748,7 +749,7 @@ def test_lockdown_decision_preserves_inclusive_window_and_environment(period, ex
     st = ReleaseState(release_id="2026-10", ccd="2026-10-21")
     status, detail = lockdown.decide(_context(st), [period])
     assert status == expected
-    assert "2026-10-14..2026-11-04" in detail
+    assert "2026-10-21..2026-11-04" in detail
 
 
 @pytest.mark.parametrize("ccd", [None, "not-a-date", "2026-02-30"])
@@ -761,17 +762,50 @@ def test_lockdown_builder_blocks_invalid_release_date(ccd):
     assert out.updates == () and st.steps == {}
 
 
-def test_lockdown_gather_covers_cross_year_window_without_missing_evidence_fallback():
+def test_lockdown_gather_covers_cross_year_window_without_missing_evidence_fallback(monkeypatch):
     from steps.preflight import lockdown
+    from tools import ccoa as CCOA
+    from orchestrator.outcomes import Done
 
     st = ReleaseState(release_id="2027-01", ccd="2027-01-03")
+    monkeypatch.setattr(
+        CCOA,
+        "fetch_ccoa_periods",
+        lambda **_kw: (
+            True,
+            CCOA.normalize_api_periods([
+                {
+                    "name": "[IDNA] December Holiday / New Year",
+                    "environment": "Production",
+                    "startDateUtc": "2026-12-23T16:00:00Z",
+                    "endDateUtc": "2027-01-04T16:00:00Z",
+                }
+            ]),
+            "",
+        ),
+    )
     out = lockdown.build(_context(st))
-    gather = out.payload["_gather"]
-    assert gather["window"] == "2026-12-27..2027-01-17"
-    assert "every calendar year" in gather["instructions"]
-    assert "do not substitute an empty array" in gather["instructions"]
-    assert out.tool == "check-lockdown" and not out.outbound
-    assert out.updates == () and st.steps == {}
+    assert isinstance(out, Blocked)
+    assert "2027-01-03..2027-01-17" in out.reason
+    assert "December Holiday / New Year" in out.reason
+
+    # API failure blocks (never substitutes an empty array)
+    monkeypatch.setattr(CCOA, "fetch_ccoa_periods", lambda **_kw: (False, None, "HTTP 503"))
+    failed = lockdown.build(_context(st))
+    assert isinstance(failed, Blocked) and "HTTP 503" in failed.reason
+
+    # Banner-only advisory passes automatically
+    monkeypatch.setattr(
+        CCOA,
+        "fetch_ccoa_periods",
+        lambda **_kw: (
+            True,
+            [{"name": "Advisory", "environment": "Banner", "start": "2026-12-27", "end": "2027-01-05"}],
+            "",
+        ),
+    )
+    passed = lockdown.build(_context(st))
+    assert isinstance(passed, Done) and "No Production CCOA lockdown overlaps" in passed.note
 
 
 def test_lockdown_builder_blocks_reversed_configured_window(monkeypatch):
@@ -788,22 +822,13 @@ def test_lockdown_cli_records_overlap_then_resolves_without_other_state_changes(
         lockdown_cli, capsys):
     from dataclasses import fields
     import json
-    from orchestrator import cli
 
     client = lockdown_cli
-    assert cli.main(client.base + [
-        "step-action", "--release", client.release, "--phase", "preflight", "--step", "lockdown",
-    ]) == 0
-    directive = json.loads(capsys.readouterr().out)
-    assert directive["tool"] == "check-lockdown"
-    assert directive["payload"]["periods_json"] is None
-    assert directive["payload"]["_gather"]["window"] == "2026-10-14..2026-11-04"
-    assert client.load().steps == client.before.steps
-    raw = [_ccoa_period(), _ccoa_period(name="Banner notice", environment="Banner")]
+    raw = [_ccoa_period(start="2026-10-22", end="2026-10-24"), _ccoa_period(name="Banner notice", environment="Banner")]
     assert "[attention]" in client.call(json.dumps(raw))
     held = client.load().get_step("preflight", "lockdown")
-    assert held.status == "blocked" and held.by == "scout" and held.execution is None
-    assert "Fixture CCOA" in held.note and "2026-10-14..2026-11-04" in held.note
+    assert held.status == "blocked" and held.by == "agent" and held.execution is None
+    assert "Fixture CCOA" in held.note and "2026-10-21..2026-11-04" in held.note
     assert held.data == {} and held.links == []
     path = client.root / client.release / "release-state.json"
     held_before = path.read_bytes()
@@ -812,7 +837,7 @@ def test_lockdown_cli_records_overlap_then_resolves_without_other_state_changes(
     assert "[ok]" in client.call(json.dumps([raw[1]]))
     settled = client.load()
     step = settled.get_step("preflight", "lockdown")
-    assert step.status == "done" and step.completed_at and step.by == "scout"
+    assert step.status == "done" and step.completed_at and step.by == "agent"
     assert step.execution is None and step.data == {} and step.links == []
     assert set(settled.steps) == set(client.before.steps) | {"preflight.lockdown"}
     for field in fields(ReleaseState):

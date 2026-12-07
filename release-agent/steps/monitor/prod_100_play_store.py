@@ -8,7 +8,7 @@ from tools import pipelines as P
 
 PHASE = "monitor"
 ID = "prod_100_play_store"
-KIND = "scout"
+KIND = "external"
 NAME = "Promote to 100% Production - Play Store (owner approval)"
 REQUIRED_TOOLS = ("az",)
 REQUIRES_APPROVAL = True

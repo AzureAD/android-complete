@@ -34,7 +34,7 @@ from orchestrator.step_context import MISSING
 from tools.coordinates import coords
 
 ID = "wiki_payload"
-KIND = "scout"
+KIND = "external"
 NAME = 'Create/update the release payload wiki page'
 REQUIRED_TOOLS = ('az',)
 REQUIRES_APPROVAL = False
@@ -228,7 +228,7 @@ KNOWLEDGE = {'summary': 'Create/update the monthly release payload wiki page (pr
          'final Authenticator build and SDK versions are captured. It '
          "REPLACES the old Phase-0 'wiki' step (no more empty placeholder page created "
          'early).\n',
- 'who': 'Scout composes and writes it as scheduled release automation. The checked command '
+ 'who': 'Release Orchestrator composes and writes it as scheduled release automation. The checked command '
         'still recomputes the exact page content, checkpoints the current plan hash, and uses '
         'an ETag-guarded write; the release owner edits the placeholder sections afterward if '
         'needed.\n',

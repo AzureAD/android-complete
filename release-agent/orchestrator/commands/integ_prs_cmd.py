@@ -41,8 +41,8 @@ def cmd_create_integration_prs(args):
                           "recovery": W.recovery_guidance()}))
         if authorization is None:
             return 1
-        orch.record_scout_step("finalize", S.ID, "attention", summary,
-                               execution_id=authorization.execution_id)
+        orch.record_external_step("finalize", S.ID, "attention", summary,
+                                  execution_id=authorization.execution_id)
         C.save_state(orch.state, args.runs_root, args.release)
         return 2
     W.record_step_write(orch, args, "finalize", S.ID, "pass", summary,

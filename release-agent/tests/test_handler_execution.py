@@ -142,7 +142,7 @@ def test_external_step_action_uses_bound_builder_and_metadata(tmp_path, monkeypa
     class Parameters:
         variant: str | None = None
 
-    module = SimpleNamespace(ID="check", KIND="scout", build=build,
+    module = SimpleNamespace(ID="check", KIND="external", build=build,
                              PARAMETERS={"build": Parameters})
     orch = _orch(
         tmp_path, lambda _phase, step: module if step == "check" else None,
@@ -169,7 +169,7 @@ def test_step_defaults_inputs_become_detached_json_payloads(tmp_path, monkeypatc
     from orchestrator import environment
 
     module = SimpleNamespace(
-        ID="check", KIND="scout",
+        ID="check", KIND="external",
         build=lambda ctx: NeedsSkill(
             tool="external_tool", payload={"to": list(ctx.input("send_to", []))}, record_as="check",
         ),
@@ -205,7 +205,7 @@ def test_invoked_result_settles_during_suspension_without_continuing(tmp_path, k
         return Done("received")
 
     module = _auto(build) if kind == "auto" else SimpleNamespace(
-        ID="check", KIND="scout", build=build)
+        ID="check", KIND="external", build=build)
     orch = _orch(tmp_path, lambda _p, s: module if s == "check" else None, _config(kind))
     if kind == "auto":
         actions = orch.run_until_gate()
@@ -226,7 +226,7 @@ def test_handler_generation_change_cannot_be_completed_by_old_result(tmp_path, k
         orch.state.set_step("phase", "check", record)
         return Done("stale result")
 
-    module = _auto(build) if kind == "auto" else SimpleNamespace(ID="check", KIND="scout", build=build)
+    module = _auto(build) if kind == "auto" else SimpleNamespace(ID="check", KIND="external", build=build)
     orch = _orch(tmp_path, lambda _p, s: module if s == "check" else None, _config(kind))
     if kind == "auto":
         action = orch.step_once()
@@ -241,7 +241,7 @@ def test_handler_generation_change_cannot_be_completed_by_old_result(tmp_path, k
     ("prepare", False), ("poll", False), ("refresh", False), ("poll", True),
 ])
 def test_external_canonical_result_uses_matching_invocation_permission(tmp_path, route, reserved):
-    module = SimpleNamespace(ID="check", KIND="scout", build=lambda _state: Done("canonical"))
+    module = SimpleNamespace(ID="check", KIND="external", build=lambda _state: Done("canonical"))
     config = _config("external")
     config["phases"][0]["steps"][0].update(repeatable=True, pollable=True)
     orch = _orch(tmp_path, lambda _p, s: module if s == "check" else None, config)
@@ -266,7 +266,7 @@ def test_action_preview_cannot_offer_work_after_handler_changes_generation(tmp_p
         orch.state.set_step("phase", "check", StepState(invalidated_at="2026-09-12T12:01:00Z"))
         return NeedsSkill(tool="external_tool", payload={}, record_as="check", outbound=True)
 
-    module = SimpleNamespace(ID="check", KIND="scout", build=build)
+    module = SimpleNamespace(ID="check", KIND="external", build=build)
     orch = _orch(tmp_path, lambda _p, s: module if s == "check" else None, _config("external"))
     with pytest.raises(ValueError, match="generation"):
         prepare_step(SimpleNamespace(phase="phase", step="check", release="r"), orch.state, orch)

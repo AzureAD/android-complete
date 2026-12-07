@@ -13,9 +13,9 @@ FETCH_TOOL = "workiq.fetch"
 def fetch_request(paths, owner):
     result = observation_request(FETCH_TOOL, {"entityUrls": paths}, owner)
     result["routing"] = (
-        "Use the actual exposed WorkIQ MCP fetch tool, or the verified native route via "
-        "workiq-read --scout-root <selected-profile> --account <verified-owner> "
-        "--entity-url <exact requested path>. Never use Ask/people search as directory evidence.")
+        "Use the exposed WorkIQ MCP fetch tool, or the Agency WorkIQ route via "
+        "workiq-read --account <verified-owner> --entity-url <exact requested path>. "
+        "Never use Ask/people search as directory evidence.")
     return result
 
 

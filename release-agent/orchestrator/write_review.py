@@ -620,7 +620,7 @@ def record_step_write(
     """Record a checked external write outcome, optional evidence link, and state/event log."""
     from orchestrator import cli_common as C
 
-    orch.record_scout_step(
+    orch.record_external_step(
         phase,
         step,
         status,
@@ -628,6 +628,6 @@ def record_step_write(
         execution_id=execution_id if execution_id is not None else getattr(args, "execution_id", None),
     )
     if link:
-        orch.annotate_step(phase, step, links=[link], by="scout")
+        orch.annotate_step(phase, step, links=[link], by="external")
     C.save_state(orch.state, args.runs_root, args.release)
     C.emit(args.runs_root, args.release, f"[{step}] {summary}", kind="step", log_text=summary)

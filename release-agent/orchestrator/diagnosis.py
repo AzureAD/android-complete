@@ -11,10 +11,10 @@ this module:
   2. Extracts bounded, zero-hallucination evidence from ADO timelines, failing task logs,
      externalized RC test results (`errorMessage` + `stackTrace` clusters + ECS/Local
      overlap), and local `1ES-Pipelines/` YAML coordinates.
-  3. Builds a factual `deterministic_brief` fallback immediately so CTA emails, Scout
-     alerts, RC reports, and `/release-agent status` ALWAYS surface concrete root-cause
+  3. Builds a factual `deterministic_brief` fallback immediately so CTA emails, Release
+     Console alerts, RC reports, and `/release-agent status` ALWAYS surface concrete root-cause
      evidence even before (or without) an AI pass.
-  4. Stores/reads enriched AI root-cause briefs (`ai_diagnosis`) written by Scout via
+  4. Stores/reads enriched AI root-cause briefs (`ai_diagnosis`) written via
      `record-diagnosis` before `release-drainer` finalizes CTA delivery.
 """
 from __future__ import annotations
@@ -1618,7 +1618,7 @@ def record_step_diagnosis(
 
 
 def format_diagnosis_markdown(diag: dict[str, Any], *, indent: str = "  ") -> list[str]:
-    """Render a compact Markdown triage sub-block for Scout Bot DM / `/release-agent status`."""
+    """Render a compact Markdown triage sub-block for Release Console / `/release-agent status`."""
     if not isinstance(diag, dict) or not diag.get("headline"):
         return []
     src_badge = "🤖 AI Triage" if diag.get("source") == "ai" else "🔍 Auto-Triage"

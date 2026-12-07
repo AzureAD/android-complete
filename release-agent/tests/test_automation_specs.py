@@ -30,17 +30,15 @@ def test_all_specs_are_complete_and_exact_tool_kwargs(tmp_path):
         assert worker["optional"] is True
         spec = provider_spec(worker["provider_spec"])
         assert spec["oneShot"] is False
-        assert spec["teamsNotify"] == "never"
-        assert spec["prompt"] == worker["prompt"]
-        assert not ({"kind", "scope", "release", "slug", "cleanup_when"} & set(spec))
+        assert spec["command"] == worker["command"]
+        assert spec["daily_window"] == "07:00-19:00/2h"
+        assert not ({"kind", "scope", "release", "slug", "cleanup_when", "prompt"} & set(spec))
         entry = reg.prepare(**worker["registration"], spec=spec)
         result = reg.reconcile_create(entry["key"], observed(), spec=spec, claim=True, executor="test")
         assert result["permission_to_create"] and result["spec"] == spec
         reg.create_result(entry["key"], result["attempt_id"], "not_created", "simulated no create", spec=spec)
-        assert "STOP the cleanup loop" in spec["prompt"]
-        assert "never recreate or re-enable" in spec["prompt"]
     raw = (tmp_path / "2026-09" / "_automations.json").read_text(encoding="utf-8")
-    assert '"prompt"' not in raw and '"provider_spec"' not in raw
+    assert '"command"' not in raw and '"provider_spec"' not in raw
 
 
 @pytest.mark.parametrize("owner,host,window,expected", [
@@ -96,7 +94,7 @@ def test_canonical_cli_plans_and_prepares_release_drainer(tmp_path, monkeypatch,
 
 def test_cli_invalid_canonical_config_fails_without_permission(tmp_path, capsys):
     (tmp_path / "automations.yaml").write_text(
-        "version: 2\nprovider_defaults: {}\nautomations:\n  - slug: broken\n",
+        "version: 2\nautomations:\n  - slug: broken\n",
         encoding="utf-8",
     )
     C.save_state(ReleaseState(release_id="2026-09"), str(tmp_path), "2026-09")
@@ -105,5 +103,4 @@ def test_cli_invalid_canonical_config_fails_without_permission(tmp_path, capsys)
         "automation", "plan", "--release", "2026-09", "--json",
     ]) == 1
     result = json.loads(capsys.readouterr().out)
-    assert not result["permission_to_create"]
-    assert "provider_defaults" in result["error"]
+    assert any("daily_window" in p for p in result["problems"])

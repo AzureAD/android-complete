@@ -200,7 +200,7 @@ KNOWLEDGE = {'summary': "Build this release's Broker test plan: manual suites pl
  'what': "Each release gets a Broker test plan named 'Android Monthly Release - <Mon YYYY>' "
          "(e.g. 'Android Monthly Release - Aug 2026', area 'Engineering\\\\Auth "
          'Client\\\\Broker\\\\Android\'). Instead of ADO\'s "Copy Test Plan" (which reproduces '
-         "the master's whole 45-suite tree), Scout creates a fresh plan preserving (1) 'Manual "
+         "the master's whole 45-suite tree), Release Orchestrator creates a fresh plan preserving (1) 'Manual "
          "Tests (Android Broker)' — a static suite of the manual-broker cases resolved from "
          'the master template (#2007357, subtree suite 2008656), each pinned to the two flight '
          "configurations (293 'RC MSAL - RC Broker' / ECS + 330 '… (LocalFlights)') → 2 "
@@ -214,14 +214,14 @@ KNOWLEDGE = {'summary': "Build this release's Broker test plan: manual suites pl
          'pairs reference originals. Collisions, Stress and no-ID failures get release-owned '
          'investigation cases with exact source links. Shared case fields are never edited; '
          "Testers belong to this release's test points.\n",
- 'who': 'Scout runs it automatically during `next` (an agent step, via the ADO test-plan API).',
+ 'who': 'Release Orchestrator runs it automatically during `next` (an agent step, via the ADO test-plan API).',
  'how': 'Find/reuse before create. The release-owned resources.broker_test_plan record '
         'survives step reopen; step.data.plan_id remains the downstream reference. A recorded '
         'ID is verified, never replaced after an API/auth/404 error. Without an ID, complete '
         'paged ADO discovery includes inactive and same-name plans. One matching plan must '
         'pass identity, source-versioned hierarchy, query, configuration and point checks; '
-        'multiple matches block for owner selection. Tell Scout which existing plan to retain. '
-        'Scout uses broker-plan --release <id> to inspect candidates, then --plan-id <id> '
+        'multiple matches block for owner selection. Tell Release Orchestrator which existing plan to retain. '
+        'Release Orchestrator uses broker-plan --release <id> to inspect candidates, then --plan-id <id> '
         '--reason "<owner selection>" to bind without ADO writes or marking the step done. '
         '--area-path <observed area> can explicitly bind an existing plan whose area differs '
         'from configuration; new creates use areaPath. A new build checkpoints its source '
@@ -234,7 +234,7 @@ KNOWLEDGE = {'summary': "Build this release's Broker test plan: manual suites pl
         'classification until separately reviewed recovery. Never clear a held plan or reuse '
         'its identity to force a fresh plan. An uncertain create remains blocked even if no '
         'candidate is yet visible. Only after the owner confirms the original runner is '
-        'stopped and creation did not occur may Scout use broker-plan --confirm-not-created '
+        'stopped and creation did not occur may Release Orchestrator use broker-plan --confirm-not-created '
         '--reason "<evidence>"; this also verifies absence and retains the previous attempt. '
         'Do not clear IDs, reopen to recreate, or infer absence from a failed read. One '
         'authoritative runs directory is required; the local lock is not cross-machine '
@@ -260,8 +260,8 @@ KNOWLEDGE = {'summary': "Build this release's Broker test plan: manual suites pl
                 'failures require explicit new-source review; never delete its ID to request '
                 'another plan.'},
           {'q': 'How do I recover missing metadata or duplicate plans?',
-           'a': 'Tell Scout which existing plan to retain after reviewing candidate IDs, '
-                'areas, suites and results. Scout binds the verified plan with broker-plan, '
+           'a': 'Tell Release Orchestrator which existing plan to retain after reviewing candidate IDs, '
+                'areas, suites and results. Release Orchestrator binds the verified plan with broker-plan, '
                 'then resumes next. A bound plan cannot be silently switched because '
                 'downstream results/assignments may already refer to it. Duplicate-plan '
                 'deletion is a separate owner-approved action; never delete the shared case '

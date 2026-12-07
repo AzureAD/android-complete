@@ -74,7 +74,7 @@ def test_deleted_driver_is_recreated_without_owner_reset_and_retains_history(tmp
     assert code == 0 and healthy["status"] == "active" and not healthy["permission_to_create"]
     assert path.read_bytes() == before
     raw = (tmp_path / RID / "_automations.json").read_text(encoding="utf-8")
-    assert worker["provider_spec"]["prompt"] not in raw
+    assert worker["provider_spec"]["command"] not in raw
 
 
 def test_live_driver_is_adopted_repeatedly_never_created_again(tmp_path, capsys):
@@ -155,7 +155,7 @@ def test_source_drift_can_replace_absent_worker_but_does_not_rewrite_live_worker
     state = release(tmp_path)
     registry, worker, entry = driver(tmp_path, state, "active")
     original_spec = worker["provider_spec"]
-    updated = {**original_spec, "prompt": original_spec["prompt"] + "\nUpdated implementation guidance."}
+    updated = {**original_spec, "command": original_spec["command"] + " --verbose"}
     live = ensure_reg(registry, worker, observed({"id": "driver-id", "spec": original_spec}), spec=updated)
     assert live["desired_spec_drift"] and not live["permission_to_create"]
     assert registry.get(key=entry["key"])["intent_hash"] == entry["intent_hash"]

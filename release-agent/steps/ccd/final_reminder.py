@@ -5,7 +5,7 @@ complete is TODAY; anything after this needs the hotfix cherry-pick process + EM
 approval." It's the `update` variant of the same notice template Phase 0's `notice`
 uses (which sends the CCD-7 `initial` variant a week earlier).
 
-Sending email needs the WorkIQ MCP the engine can't reach, so this is a `scout`
+Sending email needs the WorkIQ MCP the engine can't reach, so this is an `external`
 step: `build()` resolves the email deterministically and returns a
 NeedsSkill(workiq_send_email) for the skill to send. Target recipients come from
 `config/environment.yaml` (`@owner` in `test`, full DLs in `prod`).
@@ -21,7 +21,7 @@ from steps.lib import templating as T
 from steps.lib.context import release_ctx, resolve_recipients
 
 ID = "final_reminder"
-KIND = "scout"
+KIND = "external"
 NAME = 'CCD final code-complete reminder (email)'
 REQUIRED_TOOLS = ('workiq',)
 REQUIRES_APPROVAL = False
@@ -108,7 +108,7 @@ KNOWLEDGE = {'summary': 'Email the Android DL that code complete is TODAY (Code 
          'is today and that any check-ins after it need the hotfix cherry-pick process + EM '
          'approval. Catch-up sends show the actual CCD instead of incorrectly calling a past '
          'date Today; the initial variant uses the date too.\n',
- 'who': 'Scout sends it automatically (via the optional 7:00 AM morning drain or the next '
+ 'who': 'Release Orchestrator sends it automatically (via the optional 7:00 AM morning drain or the next '
         'interactive session once CCD arrives). The release owner owns the content/recipients.\n',
  'how': 'Delivered automatically in Python via Agency MCP (`deliver-step` / `next --deliver`) '
         'using the exact same template and durable claim/result protocol as Phase 0 `notice`, '

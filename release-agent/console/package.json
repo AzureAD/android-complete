@@ -1,0 +1,15 @@
+{
+  "name": "release-agent-console",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Local-first Mission Control PWA for Android Release Orchestrator, Agency Copilot ACP, repo skills, and Agency MCPs",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

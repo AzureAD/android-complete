@@ -1,4 +1,4 @@
-"""Versioned, crash-recoverable Scout automation registry."""
+"""Versioned, crash-recoverable automation registry."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -27,31 +27,29 @@ STATUSES = frozenset({
 _LOCK_TIMEOUT = 30.0
 _OWNED = frozenset({"creating", "uncertain", "deleting", "delete_uncertain"})
 _PROVIDER_REQUIRED = frozenset({
-    "name", "description", "prompt", "model", "enabled", "oneShot",
-    "triggerType", "conditionCheckInterval", "browserHeadless", "teamsNotify",
+    "name", "description", "command", "enabled", "oneShot", "triggerType",
 })
-_PROVIDER_KEYS = _PROVIDER_REQUIRED | {"schedule", "condition", "steps"}
+_PROVIDER_KEYS = _PROVIDER_REQUIRED | {"schedule", "daily_window", "condition", "steps"}
 
 
 def provider_spec(value: dict) -> dict:
-    """Validate complete transient m_create_automation kwargs; never fill defaults."""
+    """Validate complete native scheduler kwargs; never fill defaults."""
     if not isinstance(value, dict):
         raise ValueError("A complete provider spec object is required")
     if set(value) - _PROVIDER_KEYS or _PROVIDER_REQUIRED - set(value):
         raise ValueError("Provider spec has unknown settings or missing explicit defaults")
-    for key in ("name", "description", "prompt", "model"):
+    for key in ("name", "description", "command"):
         if not isinstance(value[key], str):
             raise ValueError(f"Provider spec {key} must be text")
-    if not value["name"].strip() or not value["prompt"].strip():
-        raise ValueError("Provider name and prompt must be non-empty")
-    for key in ("enabled", "oneShot", "browserHeadless"):
+    if not value["name"].strip() or not value["command"].strip():
+        raise ValueError("Provider name and command must be non-empty")
+    for key in ("enabled", "oneShot"):
         if type(value[key]) is not bool:
             raise ValueError(f"Provider spec {key} must be boolean")
-    if value["teamsNotify"] not in ("always", "auto", "never"):
-        raise ValueError("Invalid teamsNotify")
-    if (type(value["conditionCheckInterval"]) is not int
-            or value["conditionCheckInterval"] not in (5, 15, 30, 60)):
-        raise ValueError("Invalid conditionCheckInterval")
+    if "daily_window" in value and (
+        not isinstance(value["daily_window"], str) or not value["daily_window"].strip()
+    ):
+        raise ValueError("Provider spec daily_window must be non-empty text")
     if value["triggerType"] == "schedule":
         if "condition" in value or not isinstance(value.get("schedule"), str) or not value["schedule"].strip():
             raise ValueError("Scheduled spec requires schedule and forbids condition")
@@ -66,9 +64,12 @@ def provider_spec(value: dict) -> dict:
         if not isinstance(value["steps"], list) or not value["steps"]:
             raise ValueError("Provider steps must be a non-empty list")
         for step in value["steps"]:
-            if (not isinstance(step, dict) or set(step) != {"label", "prompt"}
-                    or any(not isinstance(v, str) or not v.strip() for v in step.values())):
-                raise ValueError("Provider steps require explicit label and prompt only")
+            if (
+                not isinstance(step, dict)
+                or set(step) != {"label", "command"}
+                or any(not isinstance(v, str) or not v.strip() for v in step.values())
+            ):
+                raise ValueError("Provider steps require explicit label and command only")
     return deepcopy(value)
 
 
@@ -151,7 +152,7 @@ def _intent_hash(entry: dict, spec: dict) -> str:
 
 
 class AutomationRegistry:
-    """Atomic local authority for desired and observed Scout automation identity."""
+    """Atomic local authority for desired and observed automation identity."""
 
     def __init__(self, runs_root: str, release: str = None):
         self.runs_root = runs_root

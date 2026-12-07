@@ -1,0 +1,1030 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+"""Structured Mission Control board projection (`build_board_snapshot`).
+
+Pure read-only projection over `Orchestrator` state, `pipeline_runs`, `versions`,
+`ReadinessGate`, and `HandlerCatalog`. Respects `test_architecture.py` boundaries
+(imports only `orchestrator.*`, never `orchestrator.commands` or `steps.*` submodules).
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from orchestrator import diagnosis as DIAG
+from orchestrator import drain as drain_mod
+from orchestrator import environment as env_mod
+from orchestrator import evidence_store
+from orchestrator import knowledge as know_mod
+from orchestrator import notifications as notif_mod
+from orchestrator import remediation as remed_mod
+from orchestrator import schedule
+from orchestrator import status_email as status_email_mod
+from orchestrator.handler_contracts import HookRole
+from orchestrator.release_contract import HoldKind
+from orchestrator.workflow import StepKind
+
+
+ADO_ENG_BUILD_URL = "https://identitydivision.visualstudio.com/Engineering/_build/results?buildId="
+ADO_ONE_BUILD_URL = "https://msazure.visualstudio.com/One/_build/results?buildId="
+
+
+def _eng_url(run_id: Any) -> str | None:
+    s = str(run_id or "").strip()
+    return f"{ADO_ENG_BUILD_URL}{s}" if s and s.isdigit() else None
+
+
+def _one_url(run_id: Any) -> str | None:
+    s = str(run_id or "").strip()
+    return f"{ADO_ONE_BUILD_URL}{s}" if s and s.isdigit() else None
+
+
+def _latest_rc(pipeline_summary: dict[str, Any]) -> dict[str, Any]:
+    rcs = pipeline_summary.get("rcs")
+    if isinstance(rcs, list) and rcs:
+        last = rcs[-1]
+        if isinstance(last, dict):
+            return last
+    return {}
+
+
+def _pass_rate_chip(lane: dict[str, Any] | None, label_prefix: str) -> dict[str, Any]:
+    if not isinstance(lane, dict) or not lane.get("run_id"):
+        return {"label": f"{label_prefix}: Pending", "tone": "muted", "run_id": None, "url": None}
+    rid = str(lane["run_id"])
+    url = lane.get("url") or _eng_url(rid)
+    complete = lane.get("complete")
+    failed_cnt = int(lane.get("failed_stages_count") or len(lane.get("failed_stages") or ()))
+    tests = lane.get("tests") if isinstance(lane.get("tests"), dict) else {}
+    passed = tests.get("passed")
+    total = tests.get("total")
+    pct_txt = ""
+    if isinstance(passed, int) and isinstance(total, int) and total > 0:
+        pct = round(100.0 * passed / total, 1)
+        pct_txt = f" ({pct:g}%)"
+    if complete is False:
+        return {"label": f"{label_prefix} #{rid} Running", "tone": "active", "run_id": rid, "url": url}
+    if failed_cnt > 0:
+        return {"label": f"{label_prefix} #{rid} ({failed_cnt} fail)", "tone": "danger", "run_id": rid, "url": url}
+    return {"label": f"{label_prefix} #{rid}{pct_txt} ✔", "tone": "ok", "run_id": rid, "url": url}
+
+
+def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[str, Any]:
+    st = orch.state
+    orch_run = pipeline_summary.get("orchestrator") if isinstance(pipeline_summary.get("orchestrator"), dict) else {}
+    final_run = pipeline_summary.get("final") if isinstance(pipeline_summary.get("final"), dict) else {}
+    final_auth = pipeline_summary.get("final_auth") if isinstance(pipeline_summary.get("final_auth"), dict) else {}
+    rc = _latest_rc(pipeline_summary)
+    ecs_lane = rc.get("ecs") if isinstance(rc.get("ecs"), dict) else {}
+    local_lane = rc.get("local") if isinstance(rc.get("local"), dict) else {}
+    auth_lane = rc.get("auth") if isinstance(rc.get("auth"), dict) else {}
+    auth_build_obj = auth_lane.get("build") if isinstance(auth_lane.get("build"), dict) else auth_lane
+    auth_test = auth_lane.get("test") if isinstance(auth_lane.get("test"), dict) else {}
+
+    orch_versions = orch_run.get("versions") if isinstance(orch_run.get("versions"), dict) else {}
+    state_versions = st.versions if isinstance(st.versions, dict) else {}
+
+    broker_ver = str(state_versions.get("broker") or orch_versions.get("Broker") or "").strip() or None
+    msal_ver = str(state_versions.get("msal") or orch_versions.get("Msal") or "").strip() or None
+    common_ver = str(state_versions.get("common") or orch_versions.get("Common") or "").strip() or None
+    auth_ver = (
+        str(
+            final_auth.get("authenticator_version")
+            or auth_build_obj.get("version")
+            or auth_build_obj.get("build_number")
+            or ""
+        ).strip()
+        or None
+    )
+    auth_branch = (
+        str(state_versions.get("authenticator") or auth_build_obj.get("branch") or "").strip()
+        or None
+    )
+
+    # 1. Release Orchestrator Pipeline
+    orch_id = str(final_run.get("orchestrator_run_id") or orch_run.get("run_id") or "").strip() or None
+    if final_run.get("orchestrator_run_id") and selection.phase("finalize").complete:
+        orch_chip = {"text": "Finalized", "tone": "ok"}
+    elif orch_id and orch_run.get("parked"):
+        orch_chip = {"text": f"Parked ({orch_run.get('parked')})", "tone": "ok"}
+    elif orch_id:
+        orch_chip = {"text": "Active", "tone": "active"}
+    else:
+        orch_chip = {"text": "Pending", "tone": "muted"}
+
+    card_orchestrator = {
+        "id": "orchestrator_pipeline",
+        "title": "Release Orchestrator",
+        "chip": orch_chip,
+        "primary": f"#{orch_id}" if orch_id else "Not yet triggered",
+        "url": _eng_url(orch_id),
+        "sub": auth_branch or f"CCD {st.ccd or 'TBD'}",
+        "rc_iteration": rc.get("rc"),
+    }
+
+    # 2. MRWP (Local & ECS) + Current Version (N)
+    card_mrwp = {
+        "id": "mrwp",
+        "title": "MRWP (Local & ECS)",
+        "version_n": broker_ver,
+        "chip": {"text": f"v(N): {broker_ver}" if broker_ver else "v(N): TBD", "tone": "version"},
+        "ecs": _pass_rate_chip(ecs_lane, "ECS"),
+        "local": _pass_rate_chip(local_lane, "Local"),
+    }
+
+    # 3. Authenticator Build Pipeline for ECS
+    auth_build_id = str(
+        final_auth.get("authenticator_build_id")
+        or auth_build_obj.get("run_id")
+        or auth_test.get("apk_build_id")
+        or ""
+    ).strip() or None
+    auth_step_rec = st.get_step("build_verify", "auth_ecs")
+    if auth_step_rec.status == "blocked":
+        ab_chip = {"text": "Blocked", "tone": "danger"}
+    elif auth_step_rec.status == "in_flight":
+        ab_chip = {"text": "Building", "tone": "active"}
+    elif final_auth.get("authenticator_build_id"):
+        ab_chip = {"text": "GA Build", "tone": "ok"}
+    elif auth_build_id:
+        ab_chip = {"text": "RC Ready", "tone": "ok"}
+    else:
+        ab_chip = {"text": "Pending", "tone": "muted"}
+
+    card_auth_build = {
+        "id": "auth_build_ecs",
+        "title": "Auth Build (ECS)",
+        "chip": ab_chip,
+        "primary": f"#{auth_build_id}" if auth_build_id else "—",
+        "url": auth_lane.get("url") or _one_url(auth_build_id),
+        "sub": (f"{auth_ver} · {auth_branch}" if auth_ver and auth_branch else (auth_ver or auth_branch or "Awaiting Phase 2")),
+    }
+
+    # 4. Authenticator UI Testing Pipeline
+    ui_run_id = str(auth_test.get("run_id") or auth_test.get("build_id") or "").strip() or None
+    ui_rec = st.get_step("build_verify", "auth_ecs_ui")
+    suites = auth_test.get("suites") if isinstance(auth_test.get("suites"), dict) else {}
+    suite_parts: list[str] = []
+    any_suite_below_90 = False
+    for s_name, s_val in suites.items():
+        if isinstance(s_val, dict):
+            p = s_val.get("passed")
+            t = s_val.get("total")
+            if isinstance(p, int) and isinstance(t, int) and t > 0:
+                pct = round(100.0 * p / t, 1)
+                if pct < 90.0:
+                    any_suite_below_90 = True
+                short = "E2E" if "uiautomator" in s_name.lower() or "e2e" in s_name.lower() else "Monthly"
+                suite_parts.append(f"{short} {pct:g}%")
+    if ui_rec.status == "blocked" or any_suite_below_90:
+        ui_chip = {"text": "Attention", "tone": "danger"}
+    elif ui_rec.status == "in_flight":
+        ui_chip = {"text": "Running", "tone": "active"}
+    elif ui_rec.status == "done" or ui_run_id:
+        ui_chip = {"text": "Passed", "tone": "ok"}
+    else:
+        ui_chip = {"text": "Pending", "tone": "muted"}
+
+    card_auth_ui = {
+        "id": "auth_ui_testing",
+        "title": "Auth UI Testing",
+        "chip": ui_chip,
+        "primary": f"#{ui_run_id}" if ui_run_id else "—",
+        "url": auth_test.get("url") or _one_url(ui_run_id),
+        "sub": " · ".join(suite_parts) if suite_parts else (ui_rec.note[:48] if ui_rec.note else "Depends on Auth ECS"),
+    }
+
+    # 5. SDK & App Versions (Broker, MSAL, Common, Auth App)
+    card_versions = {
+        "id": "sdk_versions",
+        "title": "SDK & App Versions",
+        "items": [
+            {"name": "Broker", "version": broker_ver or "—"},
+            {"name": "MSAL", "version": msal_ver or "—"},
+            {"name": "Common", "version": common_ver or "—"},
+            {"name": "Auth App", "version": auth_ver or "—"},
+        ],
+    }
+
+    # 6. Play Store Rollout
+    ring_defs = [
+        ("Beta", [("rollout_start", "beta_play_store"), ("monitor", "bake_beta")]),
+        ("5%", [("monitor", "prod_5_play_store"), ("monitor", "bake_prod_5")]),
+        ("25%", [("monitor", "prod_25_play_store"), ("monitor", "bake_prod_25")]),
+        ("50%", [("monitor", "prod_50_play_store"), ("monitor", "bake_prod_50")]),
+        ("100%", [("monitor", "prod_100_play_store"), ("monitor", "bake_prod_100")]),
+    ]
+    rings = []
+    active_ring_label = None
+    completed_rings = 0
+    for label, pairs in ring_defs:
+        statuses = [st.get_step(p, s).status for p, s in pairs if orch.workflow.step(p, s) is not None]
+        if statuses and all(x in ("done", "skipped") for x in statuses):
+            r_state = "done"
+            completed_rings += 1
+        elif any(x == "blocked" for x in statuses):
+            r_state = "blocked"
+            active_ring_label = f"{label} Blocked"
+        elif any(x in ("in_flight", "running") for x in statuses) or (
+            statuses and statuses[0] in ("done", "skipped") and len(statuses) > 1 and statuses[1] == "pending"
+        ):
+            r_state = "active"
+            active_ring_label = f"Baking {label}"
+        else:
+            # Check if the promote step is currently ready at frontier
+            promote_p, promote_s = pairs[0]
+            promote_ready = (
+                selection.step(promote_p, promote_s).prerequisites_met
+                if orch.workflow.step(promote_p, promote_s) is not None
+                else False
+            )
+            if promote_ready and orch.gate.signed:
+                r_state = "active"
+                active_ring_label = active_ring_label or f"{label} Gate Ready"
+            else:
+                r_state = "pending"
+        rings.append({"label": label, "state": r_state})
+
+    if completed_rings == len(ring_defs):
+        rollout_chip = {"text": "100% Complete", "tone": "ok"}
+    elif active_ring_label:
+        rollout_chip = {"text": active_ring_label, "tone": "active"}
+    else:
+        rollout_chip = {"text": "Pre-Rollout", "tone": "muted"}
+
+    card_rollout = {
+        "id": "play_rollout",
+        "title": "Play Store Rollout",
+        "chip": rollout_chip,
+        "rings": rings,
+    }
+
+    return {
+        "orchestrator_pipeline": card_orchestrator,
+        "mrwp": card_mrwp,
+        "auth_build_ecs": card_auth_build,
+        "auth_ui_testing": card_auth_ui,
+        "sdk_versions": card_versions,
+        "play_rollout": card_rollout,
+    }
+
+
+def _recommended_skills(phase_id: str, step_id: str, top_cards: dict[str, Any], rec) -> list[dict[str, str]]:
+    """Contextual `.github/skills/` co-processors tailored to each step's domain & live artifacts."""
+    rid_orch = top_cards["orchestrator_pipeline"].get("primary") or ""
+    auth_build = top_cards["auth_build_ecs"].get("primary") or ""
+    auth_ui = top_cards["auth_ui_testing"].get("primary") or ""
+    vers = {i["name"]: i["version"] for i in top_cards["sdk_versions"]["items"]}
+    ver_ctx = (
+        f"Broker={vers.get('Broker')}, MSAL={vers.get('MSAL')}, "
+        f"Common={vers.get('Common')}, Authenticator={vers.get('Auth App')}"
+    )
+    note_snippet = f" Current step note: {rec.note}" if rec.note else ""
+
+    skills: list[dict[str, str]] = []
+    if phase_id in ("build_verify", "ccd", "finalize") and step_id != "telemetry_verify":
+        skills.append({
+            "skill": "release-helper",
+            "label": "🔍 Diagnose Pipeline & YAML (/release-helper)",
+            "prompt": (
+                f"Investigate release step `{phase_id}.{step_id}` ({ver_ctx}; "
+                f"Orchestrator {rid_orch}, Auth Build {auth_build}, Auth UI {auth_ui}).{note_snippet}"
+            ),
+        })
+        if rec.status == "blocked" or step_id in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui", "rc_report_gate"):
+            skills.append({
+                "skill": "codebase-researcher",
+                "label": "🧬 Trace Suspect Branch Commits (/codebase-researcher)",
+                "prompt": (
+                    f"Find suspect recent changes or test regressions related to `{phase_id}.{step_id}` "
+                    f"({ver_ctx}).{note_snippet}"
+                ),
+            })
+    if step_id == "telemetry_verify" or phase_id == "monitor":
+        skills.append({
+            "skill": "kusto-analyst",
+            "label": "📈 Query ADX Telemetry (/kusto-analyst)",
+            "prompt": f"Analyze Android telemetry in Kusto for release candidates ({ver_ctx}) on `{phase_id}.{step_id}`.{note_snippet}",
+        })
+    if phase_id == "bug_bash":
+        skills.append({
+            "skill": "test-planner",
+            "label": "📋 Review Test Suites (/test-planner)",
+            "prompt": f"Review ADO manual/automated test suites for Bug Bash step `{phase_id}.{step_id}` ({ver_ctx}).{note_snippet}",
+        })
+        skills.append({
+            "skill": "pbi-creator",
+            "label": "🐛 File Bug Bash ADO Work Items (/pbi-creator)",
+            "prompt": f"Help draft and create ADO bug/work items found during Bug Bash ({ver_ctx}).{note_snippet}",
+        })
+    if step_id == "beta_play_store" or (phase_id == "monitor" and step_id.endswith("_play_store")):
+        skills.insert(0, {
+            "skill": "release-monitoring-report",
+            "label": "📊 Generate Rollout Health Report (/release-monitoring-report)",
+            "prompt": (
+                f"Generate the version-over-version HTML release monitoring report before `{step_id}` "
+                f"using {ver_ctx}."
+            ),
+        })
+    if phase_id == "monitor":
+        skills.append({
+            "skill": "incident-investigator",
+            "label": "🚨 Triage Team IcMs (/incident-investigator)",
+            "prompt": f"Check and triage any active Android Auth IcM incidents affecting rollout `{step_id}` ({ver_ctx}).{note_snippet}",
+        })
+    return skills
+
+
+def _classify_step_type(s_def, handler) -> dict[str, Any]:
+    """Generic step-type classification derived strictly from workflow/handler contracts."""
+    if s_def.is_gate:
+        return {
+            "step_type": "approval_gate",
+            "step_type_label": "Approval Gate (Owner Decision)",
+            "step_type_short": "Gate",
+            "auto_drainable": False,
+        }
+    if s_def.is_human_action or s_def.kind == StepKind.ATTESTATION:
+        return {
+            "step_type": "human_action",
+            "step_type_label": "Owner Action / Attestation",
+            "step_type_short": "Manual",
+            "auto_drainable": False,
+        }
+    if (s_def.write_command and (s_def.requires_approval or s_def.key != "ccd.localization")) or (
+        handler.notification and s_def.requires_approval
+    ):
+        return {
+            "step_type": "checked_write",
+            "step_type_label": "Checked Write (Approval Required)",
+            "step_type_short": "Write",
+            "auto_drainable": False,
+        }
+    if handler.notification:
+        return {
+            "step_type": "auto_notification",
+            "step_type_label": "Auto Notification (Auto-Drain)",
+            "step_type_short": "Notify",
+            "auto_drainable": True,
+        }
+    return {
+        "step_type": "automated",
+        "step_type_label": "Automated Check (Auto-Drain)",
+        "step_type_short": "Auto",
+        "auto_drainable": True,
+    }
+
+
+def _build_drain_journal(
+    orch,
+    selection,
+    *,
+    runs_root: str | None,
+    active_profile: str,
+    phases_out: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Read-only projection of `drain-runs.jsonl` plus next-email/notification forecasts."""
+    st = orch.state
+    tracker = st.drain_tracker if isinstance(st.drain_tracker, dict) else {}
+    partner_tracker = tracker.get("partner_status") if isinstance(tracker.get("partner_status"), dict) else {}
+
+    # 1. Owner CTA forecast
+    try:
+        ncfg = notif_mod.load_config(orch.config_path)
+        cta_channels = notif_mod.channels(ncfg)
+    except Exception:  # noqa: BLE001
+        cta_channels = {"email": True, "teams": False}
+
+    owner_to = [st.owner_email] if st.owner_email else []
+    risk_level = str(tracker.get("risk_level") or "normal")
+    last_cta_at = tracker.get("last_sent_at") or tracker.get("last_cta_at")
+    blocked_steps = [
+        f"{p['id']}.{s['id']}"
+        for p in phases_out
+        for s in (p.get("steps") or [])
+        if s.get("status") == "blocked"
+    ]
+    gate_steps = [
+        f"{p['id']}.{s['id']}"
+        for p in phases_out
+        for s in (p.get("steps") or [])
+        if s.get("status") == "gate"
+    ]
+    next_owner_eta: str | None = None
+    if st.halt or st.cancellation:
+        owner_status = "paused"
+        owner_when = "Paused while release is halted or cancelled."
+    elif not orch.gate.signed or blocked_steps or gate_steps:
+        owner_status = "active_hold"
+        if not last_cta_at:
+            next_owner_eta = "Next 2-hour Auto-Drain slot (or immediately on Drain Ready Steps)"
+        elif risk_level in ("stalled", "cutoff_at_risk"):
+            from datetime import timedelta as _td
+            last_dt = schedule.parse_iso_utc(last_cta_at)
+            if last_dt is not None:
+                local_next = (last_dt + _td(hours=4)).astimezone(orch.tz) if orch.tz else (last_dt + _td(hours=4))
+                next_owner_eta = local_next.isoformat()
+            else:
+                next_owner_eta = "Every 4h (07:00–20:00 local)"
+        elif risk_level == "attention":
+            next_owner_eta = "Twice daily (07:00–11:00 & 15:00–19:00 local)"
+        else:
+            next_owner_eta = "Next morning digest (07:00–11:00 local)"
+        if not orch.gate.signed:
+            owner_when = "Entry Gate is open — owner alert sends on unresolved blockers/attestations."
+        elif blocked_steps:
+            owner_when = f"Blocked on {', '.join(blocked_steps[:3])} — notifies owner on next drain, then paced reminders."
+        else:
+            owner_when = f"Awaiting owner action on {', '.join(gate_steps[:3])} — notifies owner when attention is needed."
+    else:
+        owner_status = "standby"
+        owner_when = "No active holds — owner is only notified if a step blocks or reaches an approval gate."
+
+    # 2. Partner Progress Email (24h heartbeat) forecast
+    try:
+        prod_partner_to = notif_mod.partner_recipients(orch.config_path)
+    except Exception:  # noqa: BLE001
+        prod_partner_to = ["authsdkrelease@microsoft.com", "androididentity@microsoft.com"]
+    try:
+        partner_actual_to, _, _ = env_mod.resolve_email_targets(
+            "partner_status",
+            owner_email=st.owner_email,
+            config_path=orch.config_path,
+        )
+    except Exception:  # noqa: BLE001
+        partner_actual_to = [st.owner_email] if (active_profile == "test" and st.owner_email) else list(prod_partner_to)
+    frontier_id = selection.frontier.id if selection.frontier else None
+    partner_final_done = st.is_done("finalize", "final_status_email")
+    partner_active = (
+        bool(orch.gate.signed)
+        and not st.halt
+        and not st.cancellation
+        and frontier_id in ("build_verify", "bug_bash", "finalize")
+        and not partner_final_done
+    )
+    bv_phase = next((p for p in phases_out if p["id"] == "build_verify"), None)
+    bv_opens = bv_phase.get("opens") if isinstance(bv_phase, dict) else None
+    next_partner_eta: str | None = None
+    if partner_final_done:
+        partner_status_state = "completed"
+        partner_when = "Completed — closing final status email was already sent."
+    elif st.halt or st.cancellation:
+        partner_status_state = "paused"
+        partner_when = "Paused while release is halted or cancelled."
+    elif partner_active:
+        partner_status_state = "active"
+        next_partner_eta = f"{orch.now_local.date().isoformat()} 17:00 local (or earlier on milestone change)"
+        partner_when = (
+            f"Active in Phase '{frontier_id}' — sends daily at >=17:00 local (or 24h recovery / "
+            "milestone transition with 4h cooldown)."
+        )
+    else:
+        partner_status_state = "upcoming"
+        next_partner_eta = f"{bv_opens} 17:00 local (when Phase 2 opens)" if bv_opens else "When Phase 2 (Build & Lib Verification) opens"
+        partner_when = "Starts automatically once the release enters Phase 2 (Build & Lib Verification) through Phase 4 (Finalize)."
+
+    # 3. Upcoming notification steps in the workflow
+    step_notifs: list[dict[str, Any]] = []
+    for p in phases_out:
+        for s in p.get("steps") or []:
+            if not s.get("is_notification"):
+                continue
+            if s.get("status") in ("done", "skipped"):
+                continue
+            sid = s["id"]
+            if sid in ("notice", "final_reminder", "final_status_email"):
+                audience = "Partner SDK Release DL"
+                channel = "Email"
+                actual_to = partner_actual_to
+                intended_to = prod_partner_to
+            elif sid == "rc_report_notify":
+                audience = "Release Owner"
+                channel = "Email + Teams"
+                actual_to = owner_to
+                intended_to = owner_to
+            else:
+                audience = "Team / Bug Bash Channel"
+                channel = "Teams"
+                actual_to = ["self-chat (test profile)"] if active_profile == "test" else ["Configured Teams chat/channel"]
+                intended_to = ["Configured Teams chat/channel"]
+            step_notifs.append({
+                "key": s["key"],
+                "phase": p["id"],
+                "phase_num": p["num"],
+                "step": sid,
+                "name": s["name"],
+                "status": s["status"],
+                "channel": channel,
+                "audience": audience,
+                "actual_to": actual_to,
+                "intended_to": intended_to,
+                "redirected": active_profile == "test" and actual_to != intended_to,
+                "available_at": s.get("available_at") or p.get("opens"),
+                "requires_approval": bool(s.get("requires_approval")),
+            })
+
+    # 4. Recent drain-runs.jsonl records (newest first)
+    raw_runs = drain_mod.read_drain_runs(runs_root, st.release_id, limit=25) if runs_root else []
+    runs_out: list[dict[str, Any]] = []
+    last_cta_subject = None
+    for row in reversed(raw_runs):
+        notif_info = row.get("notification") if isinstance(row.get("notification"), dict) else {}
+        partner_info = row.get("partner_status") if isinstance(row.get("partner_status"), dict) else {}
+        if not last_cta_subject and notif_info.get("subject"):
+            last_cta_subject = notif_info.get("subject")
+        entered = row.get("entered") if isinstance(row.get("entered"), dict) else {}
+        exited = row.get("exited") if isinstance(row.get("exited"), dict) else {}
+        waiting = row.get("waiting") if isinstance(row.get("waiting"), dict) else {}
+        risk = row.get("risk") if isinstance(row.get("risk"), dict) else {}
+        exec_steps = list(row.get("executed_steps") or [])
+        if not exec_steps:
+            entered_map = {
+                s.get("step"): s.get("status")
+                for s in (entered.get("phase_steps") or [])
+                if isinstance(s, dict) and s.get("step")
+            }
+            for s in (exited.get("phase_steps") or []):
+                if not isinstance(s, dict) or not s.get("step"):
+                    continue
+                if s.get("status") == "done" and entered_map.get(s["step"]) != "done":
+                    exec_steps.append(str(s["step"]).split(".")[-1])
+        runs_out.append({
+            "run_id": row.get("run_id"),
+            "trigger": row.get("trigger") or "manual",
+            "expected_slot": row.get("expected_slot"),
+            "started_at": row.get("started_at"),
+            "finished_at": row.get("finished_at"),
+            "duration_ms": row.get("duration_ms"),
+            "status": row.get("status"),
+            "phase_name": exited.get("phase_name") or entered.get("phase_name") or "",
+            "entered_done": entered.get("phase_done"),
+            "exited_done": exited.get("phase_done"),
+            "phase_total": exited.get("phase_total") or entered.get("phase_total"),
+            "executed_steps": exec_steps,
+            "waiting_blocked": int(waiting.get("blocked_count") or 0),
+            "waiting_human": int(waiting.get("human_input_count") or 0),
+            "risk_level": risk.get("level") or "normal",
+            "notification": {
+                "sent": bool(notif_info.get("sent")),
+                "due": bool(notif_info.get("due")),
+                "reason": notif_info.get("reason") or "",
+                "subject": notif_info.get("subject") or "",
+                "channels": list(notif_info.get("channels") or []),
+            },
+            "partner_status": {
+                "sent": bool(partner_info.get("sent")),
+                "due": bool(partner_info.get("due")),
+                "reason": partner_info.get("reason") or "",
+                "subject": partner_info.get("subject") or "",
+            },
+        })
+
+    # 5. Recent sent deliveries from release-state.json
+    step_name_by_key = {
+        s["key"]: s["name"]
+        for p in phases_out
+        for s in (p.get("steps") or [])
+        if s.get("key")
+    }
+    deliveries_out: list[dict[str, Any]] = []
+    for nid, rec in (st.notification_deliveries or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        desc = rec.get("descriptor") if isinstance(rec.get("descriptor"), dict) else {}
+        scope = desc.get("scope") if isinstance(desc.get("scope"), dict) else {}
+        comp = rec.get("completion") if isinstance(rec.get("completion"), dict) else {}
+        desc_comp = desc.get("completion") if isinstance(desc.get("completion"), dict) else {}
+        attempts = rec.get("attempts") if isinstance(rec.get("attempts"), list) else []
+        last_att = attempts[-1] if attempts and isinstance(attempts[-1], dict) else {}
+        payload = desc.get("payload") if isinstance(desc.get("payload"), dict) else {}
+        step_key = (
+            f"{scope['phase']}.{scope['step']}"
+            if scope.get("phase") and scope.get("step")
+            else ""
+        )
+        channel = str(desc.get("channel") or ("email" if "email" in str(desc.get("tool") or "") else "teams")).title()
+        subject = (
+            payload.get("subject")
+            or payload.get("title")
+            or step_name_by_key.get(step_key)
+            or desc.get("summary")
+            or nid
+        )
+        raw_to = payload.get("to") or ([payload.get("chatId")] if payload.get("chatId") else [])
+        to_list = [raw_to] if isinstance(raw_to, str) else list(raw_to or [])
+        deliveries_out.append({
+            "id": nid,
+            "step_key": step_key,
+            "channel": channel,
+            "status": rec.get("status") or "prepared",
+            "tool": desc.get("tool") or "",
+            "subject": subject,
+            "note": desc_comp.get("note") or last_att.get("evidence") or "",
+            "to": to_list,
+            "at": (
+                last_att.get("acknowledged_at")
+                or comp.get("at")
+                or last_att.get("started_at")
+                or rec.get("prepared_at")
+                or ""
+            ),
+        })
+    deliveries_out.sort(key=lambda d: str(d.get("at") or ""), reverse=True)
+
+    # 6. Completed steps ledger ("what already ran")
+    completed_steps: list[dict[str, Any]] = []
+    for p in phases_out:
+        for s in (p.get("steps") or []):
+            if s.get("status") in ("done", "skipped"):
+                completed_steps.append({
+                    "key": s["key"],
+                    "phase_num": p["num"],
+                    "name": s["name"],
+                    "step_type_short": s.get("step_type_short") or s.get("kind") or "",
+                    "status": s["status"],
+                    "by": s.get("by") or "",
+                    "completed_at": s.get("completed_at") or "",
+                    "note": s.get("note") or "",
+                })
+    completed_steps.sort(key=lambda c: str(c.get("completed_at") or ""), reverse=True)
+
+    # 7. Single "Next Notification" headline summary
+    if owner_status == "active_hold":
+        next_notif = {
+            "kind": "owner_cta",
+            "title": "Release Owner Alert (Hold / Action Needed)",
+            "channel": "Email" + (" + Teams" if cta_channels.get("teams") else ""),
+            "actual_to": owner_to,
+            "intended_to": owner_to,
+            "redirected": False,
+            "when": owner_when,
+        }
+    elif partner_active:
+        next_notif = {
+            "kind": "partner_status",
+            "title": "Partner Release Progress Update (24h Heartbeat)",
+            "channel": "Email",
+            "actual_to": partner_actual_to,
+            "intended_to": prod_partner_to,
+            "redirected": active_profile == "test",
+            "when": partner_when,
+        }
+    elif step_notifs:
+        nxt = step_notifs[0]
+        next_notif = {
+            "kind": "workflow_step",
+            "title": f"P{nxt['phase_num']} · {nxt['name']} ({nxt['key']})",
+            "channel": nxt["channel"],
+            "actual_to": nxt["actual_to"],
+            "intended_to": nxt["intended_to"],
+            "redirected": nxt["redirected"],
+            "when": f"Opens {nxt['available_at']}" if nxt.get("available_at") else f"Status: {nxt['status']}",
+        }
+    else:
+        next_notif = {
+            "kind": "none",
+            "title": "No pending notifications",
+            "channel": "—",
+            "actual_to": [],
+            "intended_to": [],
+            "redirected": False,
+            "when": "All release notifications are complete.",
+        }
+
+    return {
+        "profile": active_profile,
+        "next_notification": {**next_notif, "next_at": next_owner_eta if next_notif.get("kind") == "owner_cta" else (next_partner_eta if next_notif.get("kind") == "partner_status" else (next_notif.get("when") or ""))},
+        "owner_cta": {
+            "purpose": "Release Owner Alert (Hold / Action Needed)",
+            "status": owner_status,
+            "channels": cta_channels,
+            "to": owner_to,
+            "risk_level": risk_level,
+            "when": owner_when,
+            "next_at": next_owner_eta,
+            "last_sent_at": last_cta_at,
+            "last_subject": last_cta_subject,
+        },
+        "partner_status": {
+            "purpose": "Partner Release Progress Update (24h Heartbeat)",
+            "status": partner_status_state,
+            "active": partner_active,
+            "actual_to": partner_actual_to,
+            "intended_to": prod_partner_to,
+            "redirected": active_profile == "test",
+            "when": partner_when,
+            "next_at": next_partner_eta,
+            "last_sent_at": partner_tracker.get("last_sent_at"),
+            "last_phase": partner_tracker.get("active_phase"),
+        },
+        "upcoming_step_notifications": step_notifs,
+        "completed_steps": completed_steps,
+        "recent_deliveries": deliveries_out[:15],
+        "runs": runs_out,
+    }
+
+
+def _step_parameter_fields(handler) -> list[dict[str, Any]]:
+    fields_out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for role in (HookRole.BUILD, HookRole.PREPARE):
+        schema = handler.parameters.get(role)
+        for f in getattr(schema, "fields", ()) or ():
+            name = getattr(f, "name", None)
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            fields_out.append({
+                "name": name,
+                "cli_name": getattr(f, "cli_name", name),
+                "required": bool(getattr(f, "required", False)),
+                "description": str(getattr(f, "description", "") or ""),
+            })
+    return fields_out
+
+
+def build_board_snapshot(
+    orch,
+    *,
+    runs_root: str | None = None,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Build the complete UI-ready `ReleaseBoardSnapshot` for `release-agent/console`."""
+    st = orch.state
+    selection = orch.scheduling()
+    chk = orch.gate.checklist()
+    pipeline_summary = evidence_store.summarize(st.pipeline_runs, st.release_id)
+    top_cards = _build_top_cards(orch, pipeline_summary, selection)
+
+    try:
+        active_prof = env_mod.active_profile_name(orch.config_path)
+    except Exception:  # noqa: BLE001
+        active_prof = "test"
+
+    # Octagonal Entry Gate
+    raw_gate_items = chk.get("items") or []
+    total_gate = len(raw_gate_items)
+    done_gate = sum(1 for item in raw_gate_items if item.get("satisfied"))
+    auto_gate_items = [it for it in raw_gate_items if it.get("verify") == "auto"]
+    attest_gate_items = [it for it in raw_gate_items if it.get("verify") == "attest"]
+    auto_done = sum(1 for it in auto_gate_items if it.get("satisfied"))
+    attest_done = sum(1 for it in attest_gate_items if it.get("satisfied"))
+
+    gate_items_out: list[dict[str, Any]] = []
+    for it in raw_gate_items:
+        iid = it["id"]
+        rec = st.readiness_items.get(iid, {}) or {}
+        item_know = know_mod.get_knowledge("readiness", iid)
+        merged_links: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+        for src_links in (
+            it.get("links") or (),
+            [{"name": c.get("name") or c.get("url"), "url": c.get("url")} for c in (it.get("checks") or ()) if isinstance(c, dict) and c.get("url")],
+            (item_know.get("links") or ()) if isinstance(item_know, dict) else (),
+        ):
+            for ln in src_links:
+                if not isinstance(ln, dict):
+                    continue
+                url = str(ln.get("url") or "").strip()
+                if url and url not in seen_urls:
+                    seen_urls.add(url)
+                    merged_links.append({"name": str(ln.get("name") or ln.get("label") or url), "url": url})
+        gate_items_out.append({
+            "id": iid,
+            "name": it.get("label") or it.get("text") or iid,
+            "text": it.get("text") or "",
+            "detail": it.get("detail") or "",
+            "verify": it.get("verify"),  # 'auto' | 'attest'
+            "opt_out": bool(it.get("opt_out")),
+            "satisfied": bool(it.get("satisfied")),
+            "status": "done" if it.get("satisfied") else (
+                "blocked" if it.get("status") in ("fail", "blocked", "declined", "unable", "needs_input") else (
+                    "gate" if it.get("verify") == "attest" else "pending"
+                )
+            ),
+            "raw_status": it.get("status"),
+            "message": it.get("message") or "",
+            "verified_at": rec.get("at"),
+            "source": rec.get("source"),
+            "override": rec.get("override") if isinstance(rec.get("override"), dict) else None,
+            "required_tools": list(it.get("required_tools") or []),
+            "window": it.get("window"),
+            "checks": list(it.get("checks") or []),
+            "links": merged_links,
+            "depends_on": list(it.get("depends_on") or []),
+            "knowledge": item_know,
+        })
+
+    entry_gate = {
+        "signed": bool(chk.get("signed")),
+        "signed_at": chk.get("signed_at"),
+        "active": not bool(chk.get("signed")),
+        "blocked": bool(chk.get("blocked")),
+        "done": done_gate,
+        "total": total_gate,
+        "auto_done": auto_done,
+        "auto_total": len(auto_gate_items),
+        "attest_done": attest_done,
+        "attest_total": len(attest_gate_items),
+        "summary": f"{done_gate} / {total_gate} verified" if not chk.get("signed") else f"{total_gate} / {total_gate} signed off",
+        "items": gate_items_out,
+    }
+
+    # Determine phase visual states: completed | current | next | upcoming
+    included_phases = [
+        p for p in orch.config.get("phases", [])
+        if selection.phase(p["id"]).included
+    ]
+    frontier_id = selection.frontier.id if (selection.frontier and entry_gate["signed"]) else None
+    current_idx: int | None = None
+    if frontier_id is not None:
+        current_idx = next((i for i, p in enumerate(included_phases) if p["id"] == frontier_id), None)
+
+    next_idx: int | None = None
+    if not entry_gate["signed"]:
+        next_idx = 0 if included_phases else None
+    elif current_idx is not None and current_idx + 1 < len(included_phases):
+        next_idx = current_idx + 1
+
+    hold = selection.focus_hold
+
+    phases_out: list[dict[str, Any]] = []
+    total_steps = 0
+    done_steps = 0
+
+    for idx, raw_phase in enumerate(included_phases):
+        pid = raw_phase["id"]
+        p_ready = selection.phase(pid)
+        raw_steps = raw_phase.get("steps") or []
+        p_total = len(raw_steps)
+        p_done = sum(1 for s in raw_steps if selection.step(pid, s["id"]).complete)
+        total_steps += p_total
+        done_steps += p_done
+
+        if p_total > 0 and p_done == p_total:
+            v_state = "completed"
+        elif any(st.get_step(pid, s["id"]).status == "blocked" for s in raw_steps):
+            v_state = "blocked"
+        elif current_idx is not None and idx == current_idx:
+            v_state = "current"
+        elif next_idx is not None and idx == next_idx:
+            v_state = "next"
+        else:
+            v_state = "upcoming"
+
+        steps_list: list[dict[str, Any]] = []
+        for s in raw_steps:
+            sid = s["id"]
+            s_def = orch.workflow.step(pid, sid)
+            handler = orch.handlers.get(pid, sid)
+            rec = st.get_step(pid, sid)
+            s_ready = selection.step(pid, sid)
+
+            type_meta = _classify_step_type(s_def, handler)
+            if rec.status == "skipped" and s_ready.complete:
+                ui_status = "skipped"
+            elif s_ready.complete:
+                ui_status = "done"
+            elif rec.status == "blocked":
+                ui_status = "blocked"
+            elif rec.status in ("in_flight", "running"):
+                ui_status = "in_flight"
+            elif (
+                entry_gate["signed"]
+                and p_ready.due
+                and s_ready.time_ready
+                and s_ready.prerequisites_met
+                and (
+                    not type_meta["auto_drainable"]
+                    or (hold and hold.phase_id == pid and hold.step_id == sid and hold.kind in (HoldKind.GATE.value, HoldKind.ACTION.value))
+                )
+            ):
+                ui_status = "gate"
+            elif entry_gate["signed"] and p_ready.due and s_ready.time_ready and s_ready.prerequisites_met:
+                ui_status = "ready"
+            elif not p_ready.due or not s_ready.time_ready:
+                ui_status = "scheduled"
+            else:
+                ui_status = "pending"
+
+            diag = None
+            if rec.status == "blocked" and runs_root and config_path:
+                try:
+                    diag = DIAG.effective_diagnosis_for_step(
+                        orch, runs_root, config_path, pid, sid, fetch_live_logs=False
+                    )
+                except Exception:  # noqa: BLE001
+                    diag = rec.data.get("ai_diagnosis") if isinstance(rec.data, dict) else None
+
+            remed = None
+            if rec.status == "blocked":
+                try:
+                    remed = remed_mod.step_remediation(st.release_id, pid, sid, rec.note or "")
+                except Exception:  # noqa: BLE001
+                    remed = None
+
+            step_know = know_mod.get_knowledge(pid, sid)
+            gate_extra = None
+            if s_def.is_gate and handler.gate_hold_view is not None and ui_status in ("gate", "blocked"):
+                try:
+                    gate_extra = handler.gate_hold_view(st)
+                except Exception:  # noqa: BLE001
+                    gate_extra = None
+
+            steps_list.append({
+                "key": s_def.key,
+                "phase": pid,
+                "id": sid,
+                "name": s_def.name,
+                "kind": s_def.kind.value,
+                "step_type": type_meta["step_type"],
+                "step_type_label": type_meta["step_type_label"],
+                "step_type_short": type_meta["step_type_short"],
+                "auto_drainable": type_meta["auto_drainable"],
+                "status": ui_status,
+                "raw_status": rec.status,
+                "requires_approval": bool(s_def.requires_approval or s_def.is_gate),
+                "is_gate": bool(s_def.is_gate),
+                "is_human": bool(s_def.is_human_action or s_def.kind == StepKind.ATTESTATION),
+                "is_notification": bool(handler.notification),
+                "write_command": s_def.write_command,
+                "approval_command": s_def.approval_command,
+                "depends_on": list(s_def.depends_on),
+                "prerequisites_met": bool(s_ready.prerequisites_met),
+                "phase_due": bool(p_ready.due),
+                "time_ready": bool(s_ready.time_ready),
+                "available_at": s_ready.available_at or (p_ready.opens.isoformat() if (not p_ready.due and p_ready.opens) else None),
+                "unavailable_reason": s_ready.unavailable_reason,
+                "completed_at": rec.completed_at,
+                "by": rec.by,
+                "note": rec.note or "",
+                "links": list(rec.links or []),
+                "data": dict(rec.data or {}),
+                "execution": orch.step_execution(pid, sid) if not s_ready.complete else {},
+                "gate_view": gate_extra,
+                "diagnosis": diag,
+                "remediation": remed,
+                "knowledge": step_know,
+                "parameter_fields": _step_parameter_fields(handler),
+                "recommended_skills": _recommended_skills(pid, sid, top_cards, rec),
+            })
+
+        opens = p_ready.opens
+        phases_out.append({
+            "num": raw_phase.get("checklist_phase", idx),
+            "id": pid,
+            "name": raw_phase["name"],
+            "visual_state": v_state,  # 'completed' | 'blocked' | 'current' | 'next' | 'upcoming'
+            "done": p_done,
+            "total": p_total,
+            "due": bool(p_ready.due),
+            "anchor": raw_phase.get("anchor"),
+            "opens": opens.isoformat() if opens else None,
+            "steps": steps_list,
+        })
+
+    # Determine default selected focus key for inspector
+    focus_key: str | None = None
+    if not entry_gate["signed"]:
+        first_unsat = next((it for it in entry_gate["items"] if not it["satisfied"]), None)
+        focus_key = f"readiness.{first_unsat['id']}" if first_unsat else "readiness"
+    elif hold and hold.phase_id and hold.step_id:
+        focus_key = f"{hold.phase_id}.{hold.step_id}"
+    elif frontier_id:
+        cur_p = next((p for p in phases_out if p["id"] == frontier_id), None)
+        if cur_p:
+            first_open = next((s for s in cur_p["steps"] if s["status"] not in ("done", "skipped")), None)
+            focus_key = first_open["key"] if first_open else (cur_p["steps"][0]["key"] if cur_p["steps"] else None)
+
+    drain_journal = _build_drain_journal(
+        orch,
+        selection,
+        runs_root=runs_root,
+        active_profile=active_prof,
+        phases_out=phases_out,
+    )
+
+    return {
+        "release_id": st.release_id,
+        "target_month": st.target_month,
+        "target_month_label": schedule.target_month_label(st),
+        "ccd": st.ccd,
+        "ccd_source": st.ccd_source,
+        "ccd_conflict": st.ccd_conflict,
+        "owner_email": st.owner_email,
+        "owner_name": st.owner_name,
+        "timezone": st.timezone or schedule.DEFAULT_TZ,
+        "active_profile": active_prof,
+        "lifecycle_status": selection.status,
+        "halted": bool(st.halt),
+        "halt_reason": (st.halt or {}).get("reason"),
+        "cancelled": bool(st.cancellation),
+        "done": done_steps,
+        "total": total_steps,
+        "percent": round(100 * done_steps / total_steps) if total_steps else 0,
+        "updated_at": st.updated_at,
+        "focus_key": focus_key,
+        "top_cards": top_cards,
+        "entry_gate": entry_gate,
+        "phases": phases_out,
+        "drain_journal": drain_journal,
+        "resources": dict(st.resources or {}),
+    }

@@ -54,14 +54,14 @@ def build(context: StepContext):
             "identify_auth_build: no final Authenticator build found for "
             f"{branch or 'the release branch'} in pipeline 475778 ({detail}). "
             "Investigate the release branch/build; the release digest will notify the owner "
-            "by email and Scout."
+            "by email and Release Console."
         )
     bid = info.get("build_id")
     links = [{"name": "Final Authenticator build", "url": auth_build_url(bid)}] if bid else []
     if str(info.get("status") or "").lower() != "completed":
         return InProgress(
             f"identify_auth_build: final Authenticator build {bid} is "
-            f"{info.get('status') or 'not completed'}; Scout will keep checking.",
+            f"{info.get('status') or 'not completed'}; the orchestrator will keep checking.",
             poll_in_min=30,
             links=links,
         )
@@ -106,9 +106,9 @@ KNOWLEDGE = {'summary': 'Capture the final Authenticator build/version from pipe
          '`state.versions.authenticator` (`release/YYYY/MM/DD`) and records its build id, '
          'numeric app version, build number and built commit into '
          '`state.pipeline_runs.final_auth`.\n',
- 'who': 'Scout runs it automatically at the start of Phase 5. If no build is found, the step '
+ 'who': 'Release Orchestrator runs it automatically at the start of Phase 5. If no build is found, the step '
         'blocks for release-owner investigation; the release digest contacts the owner by '
-        'email and Scout.\n',
+        'email and Release Console.\n',
  'where': ['pipeline: msazure/One AndroidBuildBroker1ES definition 475778',
            "branch: state.versions.authenticator ('release/YYYY/MM/DD')"],
  'how': "Runs automatically after Freeze PRs merge. It never uses the Release Orchestrator's "

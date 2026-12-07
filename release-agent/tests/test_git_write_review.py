@@ -4,6 +4,7 @@ from datetime import date
 import base64
 import json
 from pathlib import Path
+import shutil
 import subprocess
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ from tests._fixtures import MISSING
 from tools import git_review as G, oneauth as OA, prs as PR
 from _write_progress import memory_progress
 from test_oneauth_merge_review import (
-    commit as oneauth_commit, git as oneauth_git, oneauth as git_oneauth, write as oneauth_write,
+    _oneauth_template, commit as oneauth_commit, git as oneauth_git, oneauth as git_oneauth, write as oneauth_write,
 )
 
 
@@ -38,9 +39,10 @@ def commit(root, message):
     return git(root, "rev-parse", "HEAD")
 
 
-@pytest.fixture
-def checkout(tmp_path):
-    root = tmp_path / "checkout"
+@pytest.fixture(scope="session")
+def _checkout_template(tmp_path_factory):
+    """Build the local RI Git fixture repo ONCE per worker; each test copies it."""
+    root = tmp_path_factory.mktemp("checkout_template") / "checkout"
     root.mkdir()
     git(root, "init", "--quiet", "-b", "dev", "--template=")
     git(root, "config", "user.name", "Offline Reviewer")
@@ -60,6 +62,23 @@ def checkout(tmp_path):
     base = commit(root, "upstream")
     git(root, "remote", "add", "origin", str(root))
     return SimpleNamespace(root=root, head=head, base=base, initial=initial)
+
+
+@pytest.fixture
+def checkout(_checkout_template, tmp_path):
+    root = tmp_path / "checkout"
+    shutil.copytree(_checkout_template.root, root)
+    cfg_path = root / ".git" / "config"
+    old_escaped = str(_checkout_template.root).replace("\\", "\\\\")
+    new_escaped = str(root).replace("\\", "\\\\")
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    cfg_text = cfg_text.replace(old_escaped, new_escaped)
+    cfg_text = cfg_text.replace(_checkout_template.root.as_posix(), root.as_posix())
+    cfg_path.write_text(cfg_text, encoding="utf-8")
+    return SimpleNamespace(
+        root=root, head=_checkout_template.head, base=_checkout_template.base,
+        initial=_checkout_template.initial,
+    )
 
 
 def context(versions=None, **inputs):

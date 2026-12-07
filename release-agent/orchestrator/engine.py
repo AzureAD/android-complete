@@ -42,6 +42,20 @@ from .workflow import (
 )
 import steps
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_WORKFLOW_CACHE: dict[tuple[bytes, int], tuple[dict, WorkflowDefinition]] = {}
+_YAML_FILE_CACHE: dict[tuple[str, int, int], object] = {}
+
+
+def _load_yaml_file_cached(path: str):
+    abs_path = os.path.abspath(path)
+    st = os.stat(abs_path)
+    key = (abs_path, st.st_mtime_ns, st.st_size)
+    if key not in _YAML_FILE_CACHE:
+        with open(abs_path, "r", encoding="utf-8") as fh:
+            _YAML_FILE_CACHE[key] = yaml.load(fh, Loader=_YAML_LOADER)
+    return _YAML_FILE_CACHE[key]
+
 
 @dataclass
 class NextAction:
@@ -69,15 +83,27 @@ class Orchestrator(StatusViewMixin):
         with open(config_path, "rb") as fh:
             config_bytes = fh.read()
         self._config_file_hash = hashlib.sha256(config_bytes).digest()
-        self.config, self.workflow, self.handlers = self._compile_pass(yaml.safe_load(config_bytes))
+        wf_key = (self._config_file_hash, id(self._handler_resolver))
+        cached_wf = _WORKFLOW_CACHE.get(wf_key)
+        if cached_wf is not None:
+            norm_tpl, self.workflow = cached_wf
+            self.config = deepcopy(norm_tpl)
+            self.handlers = HandlerCatalog.compile(self.workflow, self._handler_resolver)
+        else:
+            norm_tpl, self.workflow, self.handlers = self._compile_pass(
+                yaml.load(config_bytes, Loader=_YAML_LOADER)
+            )
+            if len(_WORKFLOW_CACHE) > 256:
+                _WORKFLOW_CACHE.clear()
+            _WORKFLOW_CACHE[wf_key] = (norm_tpl, self.workflow)
+            self.config = deepcopy(norm_tpl)
         self._config_file_fingerprint = self.workflow.fingerprint
         self._last_mem_fingerprint = workflow_fingerprint(self.config)
         readiness_cfg = None
         if readiness_path is None:
             readiness_path = os.path.join(os.path.dirname(config_path), "readiness.yaml")
         if os.path.exists(readiness_path):
-            with open(readiness_path, "r", encoding="utf-8") as fh:
-                readiness_cfg = yaml.safe_load(fh)
+            readiness_cfg = deepcopy(_load_yaml_file_cached(readiness_path))
         self.readiness_path = os.path.abspath(readiness_path)
         self.state = state
         self._services = services
@@ -404,10 +430,10 @@ class Orchestrator(StatusViewMixin):
 
     @staticmethod
     def _step_kind(step: dict) -> str:
-        """Classify a step: gate | scout | attest | reminder | auto."""
+        """Classify a step: gate | external | attest | reminder | auto."""
         return {
             StepKind.APPROVAL_GATE.value: "gate",
-            StepKind.EXTERNAL.value: "scout",
+            StepKind.EXTERNAL.value: "external",
             StepKind.ATTESTATION.value: "attest",
             StepKind.HUMAN_ACTION.value: "reminder",
             StepKind.AUTO.value: "auto",
@@ -515,7 +541,7 @@ class Orchestrator(StatusViewMixin):
             from orchestrator.write_review import continuation
             outcome = continuation(self, phase.id, step.id)
             if isinstance(outcome, NeedsSkill):
-                action.kind = "scout"
+                action.kind = "external"
                 action.message = (
                     f"Continue {step.name} with its checked command: an in-progress operation needs reconciliation. "
                     "Ask the AI agent to continue this step; ownership checks and partial-work "
@@ -586,7 +612,7 @@ class Orchestrator(StatusViewMixin):
             if phase.execution == "parallel":
                 holds = [
                     item for item in selection.action_holds
-                    if item.kind in ("action", "scout")
+                    if item.kind in ("action", "external")
                 ]
                 names = "; ".join(phase.step(item.step_id).name for item in holds)
                 action.message = f"{len(holds)} item(s) need attention: {names}"
@@ -595,10 +621,10 @@ class Orchestrator(StatusViewMixin):
                     f"CONFIRM — attest that this is done to proceed: {step.name}. "
                     "Tell the AI agent once you've verified it so it can record completion."
                 )
-            elif hold.kind == "scout":
+            elif hold.kind == "external":
                 action.message = (
-                    f"Scout-assisted check pending — {step.name}. "
-                    "Scout runs this automatically when you open it."
+                    f"External step pending — {step.name}. "
+                    "The orchestrator runs this automatically."
                 )
             else:
                 action.message = (
@@ -1049,8 +1075,8 @@ class Orchestrator(StatusViewMixin):
         if reason and not completed_owner:
             return self._transition_kernel()._reject(reason)
         return self._transition_kernel().record_notification_evidence(notification_id)
-    def scout_pending_steps(self) -> list:
-        return list(self.scheduling().scout_pending)
+    def external_pending_steps(self) -> list:
+        return list(self.scheduling().external_pending)
 
     # ---- manual overrides (human-driven transitions, §7.1 constraint #5) ----
     def completed_step_outcome(self, phase_id: str, step_id: str) -> Optional[Done]:
@@ -1108,12 +1134,12 @@ class Orchestrator(StatusViewMixin):
                 raise TypeError("Human completion requires a current confirmation prompt")
             self.apply_evidence(permit, outcome)
         return self._next_from_transition(kernel.complete(phase_id, step_id, note))
-    def record_scout_step(self, phase_id: str, step_id: str, status: str,
-                          detail: str = "", *, execution_id: str = None,
-                          refresh: bool = False, links: list | None = None,
-                          data: dict | None = None) -> NextAction:
-        """Record the outcome of a scout-assisted step (one the skill ran via MCP/
-        browser, e.g. the CCOA lockdown check or a 2-step notification).
+    def record_external_step(self, phase_id: str, step_id: str, status: str,
+                             detail: str = "", *, execution_id: str = None,
+                             refresh: bool = False, links: list | None = None,
+                             data: dict | None = None) -> NextAction:
+        """Record the outcome of an external step (one executed via MCP/CLI/browser,
+        e.g. the CCOA lockdown check or a 2-step notification).
           * status == "pass"      -> mark the step done and let the flow continue.
           * status == "attention" -> keep it held (needs the owner) with the detail
             (e.g. a Production CCOA lockdown overlaps — the owner must shift CCD).
@@ -1131,7 +1157,7 @@ class Orchestrator(StatusViewMixin):
         if completed is not None and (not refresh or self.state.get_step(phase_id, step_id).status == "skipped"):
             return NextAction(kind="idle", phase=phase_id, step=step_id, message=completed.note)
         if status not in ("pass", "attention", "in_flight"):
-            raise ValueError("Scout result must be pass, attention, or in_flight")
+            raise ValueError("External step result must be pass, attention, or in_flight")
         if definition.kind != StepKind.EXTERNAL:
             raise ValueError("Only external steps accept generic record-step results.")
         if definition.write_command and not execution:
@@ -1140,12 +1166,12 @@ class Orchestrator(StatusViewMixin):
             )
         step_links = links if links is not None else self.state.get_step(phase_id, step_id).links
         outcome = (
-            Done(detail, by="scout", links=step_links)
+            Done(detail, by="external", links=step_links)
             if status == "pass"
             else (
                 InProgress(detail, links=step_links)
                 if status == "in_flight"
-                else Blocked(detail, by="scout", links=step_links)
+                else Blocked(detail, by="external", links=step_links)
             )
         )
         if execution or execution_id:
@@ -1200,7 +1226,7 @@ class Orchestrator(StatusViewMixin):
             self.state.release_id, phase_id, step_id, msg, tool=tool,
         )
         res = kernel._apply_outcome(
-            phase_id, step_id, status="blocked", note=msg, by="scout",
+            phase_id, step_id, status="blocked", note=msg, by="external",
             data=data, block_holds=False,
         )
         return self._next_from_transition(res)

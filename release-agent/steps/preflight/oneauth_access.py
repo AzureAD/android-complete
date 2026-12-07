@@ -3,7 +3,7 @@
 A later phase pushes a PR to the OneAuth repo (https://office.visualstudio.com/OneAuth/_git/
 OneAuth), whose branch policy requires branches named 'user/<alias>/<branch-name>'. The only
 reliable proof that we can do that is to actually CREATE such a branch — so this step creates a
-throwaway 'user/<alias>/scout-oneauth-access-check' branch off master and immediately deletes it.
+throwaway 'user/<alias>/release-agent-oneauth-access-check' branch off master and immediately deletes it.
 
   * create AND cleanup acknowledged -> DONE (the probe branch is cleaned up);
   * create rejected / 403 -> no access -> BLOCKED, pointing the owner at the myaccess package to
@@ -119,7 +119,7 @@ KNOWLEDGE = {'summary': 'Verify you can create a branch in the OneAuth repo (nee
  'what': 'A later phase pushes a PR to the OneAuth repo '
          '(office.visualstudio.com/OneAuth/_git/OneAuth), whose branch policy requires '
          "branches named 'user/<alias>/<branch-name>'. This step proves you can do that NOW by "
-         "actually creating a throwaway 'user/<alias>/scout-oneauth-access-check' branch off "
+         "actually creating a throwaway 'user/<alias>/release-agent-oneauth-access-check' branch off "
          'the exact master ref and immediately deleting it. Only acknowledged creation AND '
          'cleanup let the step pass; if either is rejected or uncertain the step BLOCKS so the '
          'missing access is caught at pre-flight rather than when the release needs to open '
@@ -127,7 +127,7 @@ KNOWLEDGE = {'summary': 'Verify you can create a branch in the OneAuth repo (nee
  'who': "The RELEASE ENGINEER (release owner) needs OneAuth R/W. If you don't have it, request "
         "the access package yourself and rerun once it's granted — don't hand the release "
         'forward with this unresolved.\n',
- 'how': 'Scout runs it automatically during `next` (an agent step) — it creates and deletes '
+ 'how': 'Release Orchestrator runs it automatically during `next` (an agent step) — it creates and deletes '
         "the probe branch via the Git refs API. If BLOCKED: request 'R/W (repo) external "
         "contributors' via the myaccess package (link below), wait for approval, then RERUN "
         'this step to re-check. Access grants can take time to propagate; re-evaluate once you '

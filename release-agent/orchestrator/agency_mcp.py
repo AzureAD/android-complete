@@ -37,15 +37,7 @@ def resolve_agency_exe(explicit: str | None = None) -> str:
     env_override = explicit or os.environ.get("RELEASE_AGENT_AGENCY_EXE") or os.environ.get("RELEASE_AGENT_AGENCY_PATH")
     req_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "requirements.yaml")
     req = infra.load_requirements(req_path) if os.path.isfile(req_path) else {}
-    cfg_path = infra.scout_mcp_config_path()
-    existing = {}
-    if os.path.isfile(cfg_path):
-        try:
-            with open(cfg_path, encoding="utf-8") as fh:
-                existing = (json.load(fh) or {}).get("servers") or {}
-        except (OSError, ValueError):
-            existing = {}
-    exe = infra.resolve_agency_path(req, existing, preferred=env_override)
+    exe = infra.resolve_agency_path(req, preferred=env_override)
     if not exe:
         for candidate in (
             shutil.which("agency"),
@@ -774,7 +766,7 @@ def send_notification(
         resp = mcp_caller("teams", "SendMessageToChat", args)
         return {"server": "teams", "mcp_tool": "SendMessageToChat", "response": resp}
 
-    if tool in ("m_send_teams_message", "microsoft_teams-SendMessageToUser"):
+    if tool == "microsoft_teams-SendMessageToUser":
         recipient = str(payload.get("userIdOrUpn") or payload.get("owner") or owner_email or "").strip()
         has_html_content = payload.get("content") is not None
         raw_text = str(payload.get("content") if has_html_content else (payload.get("message") or ""))

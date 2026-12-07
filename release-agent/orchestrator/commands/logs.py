@@ -39,16 +39,16 @@ def cmd_log(args):
 
 
 def cmd_journal(args):
-    """Record an INTERACTION event (what Scout showed / what the user chose).
-    The skill calls this so the per-release log captures the real conversation
-    for debugging. Best-effort; never affects the flow."""
+    """Record an INTERACTION event (what the assistant showed / what the user chose).
+    Captures the conversation in the per-release log for debugging. Best-effort;
+    never affects the flow."""
     el = C.elog(args.runs_root, args.release)
     if args.kind == "qa":
         el.qa(args.question or args.text or "", args.answer or "",
               phase=args.phase or None, step=args.step or None)
         return 0
-    if args.source == "scout":
-        el.scout_said(args.text or "", kind=args.kind or "message", options=args.option or None)
+    if args.source == "agent":
+        el.agent_said(args.text or "", kind=args.kind or "message", options=args.option or None)
     else:
         el.user_said(args.text or "", kind=args.kind or "input", choice=args.choice or None)
     return 0
@@ -62,16 +62,16 @@ def register(sub):
     lg.add_argument("--json", action="store_true")
     lg.set_defaults(func=cmd_log)
 
-    jn = sub.add_parser("journal", help="Record an interaction event (scout output / user input / step Q&A)")
+    jn = sub.add_parser("journal", help="Record an interaction event (agent output / user input / step Q&A)")
     jn.add_argument("--release", required=True)
-    jn.add_argument("--source", choices=["scout", "user"], default="user",
+    jn.add_argument("--source", choices=["agent", "user"], default="user",
                     help="Who produced it (ignored for --kind qa, which is two-sided)")
     jn.add_argument("--text", default="", help="What was shown / said")
     jn.add_argument("--kind", default="", help="e.g. prompt, checklist, message, choice, input, qa")
     jn.add_argument("--choice", default="", help="For user: the option id/label chosen")
-    jn.add_argument("--option", action="append", help="For scout: an option presented (repeatable)")
+    jn.add_argument("--option", action="append", help="For agent: an option presented (repeatable)")
     jn.add_argument("--question", default="", help="For --kind qa: the question the user asked")
-    jn.add_argument("--answer", default="", help="For --kind qa: the answer Scout gave")
+    jn.add_argument("--answer", default="", help="For --kind qa: the answer given")
     jn.add_argument("--phase", default="", help="For --kind qa: the phase the question was about")
     jn.add_argument("--step", default="", help="For --kind qa: the step the question was about")
     jn.set_defaults(func=cmd_journal)

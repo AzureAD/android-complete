@@ -5,7 +5,7 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "upload_whats_new"
-KIND = "scout"
+KIND = "external"
 NAME = "Start Upload What's New"
 REQUIRED_TOOLS = ('az',)
 REQUIRES_APPROVAL = False
@@ -32,7 +32,7 @@ KNOWLEDGE = {'summary': "Start the Authenticator Upload What's New stage (Upload
  'what': 'Locates the exact Android Build Release run verified by `verify_alpha_uploaded` and '
          "starts stage `Upload_Whats_New` ('Upload What's New') after `Upload_To_Alpha_GPS` "
          'has completed.\n',
- 'who': 'Scout performs the checked ADO stage-start write. It is not a human approval gate: '
+ 'who': 'Release Orchestrator performs the checked ADO stage-start write. It is not a human approval gate: '
         '`start-upload-whats-new` recomputes the target, checkpoints the current plan hash and '
         'sends one Run-stage request.\n',
  'where': ['pipeline: msazure/One Android Build Release definition 397224',

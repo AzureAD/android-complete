@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0b0f19" />
+    <title>Agency Console — Android Release Mission Control</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-layout">
+      <!-- Unified Left Sidebar: Releases (Default), Chats, Skills, MCPs -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-brand">
+          <div class="brand-title">
+            <img src="/icons/icon.svg" alt="" class="brand-logo" />
+            <div>
+              <h1>Release Console</h1>
+              <span id="workspaceLabel" class="workspace-sub" title="Click to change workspace">android-complete</span>
+            </div>
+          </div>
+          <button id="primaryNewBtn" class="btn btn-primary btn-xs" title="Initialize a new release">+ Release</button>
+        </div>
+
+        <nav class="sidebar-tabs" role="tablist">
+          <button class="tab-btn active" data-tab="releases" role="tab">
+            Releases <span id="releaseCountBadge" class="tab-badge">0</span>
+          </button>
+          <button class="tab-btn" data-tab="mcps" role="tab">
+            MCPs <span id="mcpCountBadge" class="tab-badge">0</span>
+          </button>
+        </nav>
+
+        <!-- Tab 1 (Default): Releases -->
+        <section id="tab-releases" class="tab-panel active">
+          <div class="sidebar-section-label">
+            <span>Active &amp; Recent</span>
+            <button id="newReleaseQuickBtn" class="btn-ghost btn-xs" title="Create or initialize release">+ New</button>
+          </div>
+          <div id="releaseList" class="release-list"></div>
+        </section>
+
+        <!-- Tab 2: Agency MCPs -->
+        <section id="tab-mcps" class="tab-panel">
+          <div class="panel-toolbar mcp-toolbar">
+            <span class="toolbar-hint">Live `agency.toml` + proxy health</span>
+            <button id="checkAllMcpsBtn" class="btn-ghost btn-xs">Check All</button>
+          </div>
+          <div id="mcpList" class="item-list"></div>
+        </section>
+
+        <div class="sidebar-footer">
+          <div class="bridge-row">
+            <span id="bridgeDot" class="status-dot starting"></span>
+            <span id="bridgeStatusText" class="bridge-status-text">Connecting to Agency...</span>
+          </div>
+          <button id="restartBridgeBtn" class="btn-icon" title="Restart warm Python &amp; Agency ACP bridges">↻</button>
+        </div>
+      </aside>
+
+      <!-- Main Workspace 1 (Default): Releases Mission Control -->
+      <main id="releasesMain" class="main-area">
+        <header id="releaseHeader" class="release-header">
+          <div class="header-title-group">
+            <button id="toggleSidebarReleasesBtn" class="btn-icon" title="Toggle sidebar">☰</button>
+            <h2 id="releaseHeaderId">No Release Selected</h2>
+            <span id="releaseCcdLabel" class="badge sched">Select or initialize a release</span>
+            <button
+              id="profileBadgeBtn"
+              type="button"
+              class="badge test"
+              title="Click to switch between TEST and PROD delivery profile"
+            >
+              🧪 TEST PROFILE (Owner Emails + PWA Alerts Only)
+            </button>
+            <button
+              id="schedulerToggleBtn"
+              type="button"
+              class="badge sched clickable"
+              title="Click to toggle persistent 07:00–19:00/2h background Auto-Drain"
+            >
+              ⏱ Auto-Drain: 07:00–19:00/2h
+            </button>
+            <button
+              id="browserAlertsBtn"
+              type="button"
+              class="badge sched clickable"
+              title="Enable browser Web Notifications when a step blocks or hits an approval gate"
+            >
+              🔔 Alerts
+            </button>
+          </div>
+
+          <div class="header-actions">
+            <button id="changeCcdBtn" type="button" class="btn hidden" title="Change or reconcile Code Complete Day on ADO Pipeline 3155">
+              📅 Change CCD
+            </button>
+            <button id="drainReadyBtn" type="button" class="btn btn-primary" title="Run pending readiness auto checks (while Entry Gate is open) or drain ready phase steps (drain --deliver)">
+              ▶ Drain Ready Steps
+            </button>
+            <button
+              id="forceReverifyBtn"
+              type="button"
+              class="btn btn-warn hidden"
+              title="Non-standard recovery action: force re-runs ALL automated readiness checks from scratch, including ones that already passed. Use only to retry a failed check after fixing access/VPN or to force a fresh probe."
+            >
+              ⚠ Force Re-verify Auto Checks
+            </button>
+            <button id="haltResumeBtn" type="button" class="btn btn-danger" title="Halt or resume release">
+              ⏸ Halt
+            </button>
+            <button id="installPwaReleasesBtn" type="button" class="btn btn-success hidden" title="Install as standalone PWA">
+              ⬇ Install App
+            </button>
+          </div>
+        </header>
+
+        <div id="releasesOfflineBanner" class="offline-banner hidden">
+          Local-first offline view — displaying cached release snapshot from IndexedDB. Start `npm start` in `release-agent/console` to reconnect.
+        </div>
+
+        <!-- Top 6 Release Pipeline, Version & Rollout Strip -->
+        <section id="topCardsStrip" class="artifact-strip"></section>
+
+        <!-- Sub-view Switcher: Release Board vs Drain Journal & Emails -->
+        <div id="releaseSubTabs" class="release-subtabs hidden" role="tablist">
+          <button id="subTabBoardBtn" type="button" class="subtab-btn active" role="tab" aria-selected="true" data-release-subtab="board">
+            📋 Release Board
+          </button>
+          <button id="subTabJournalBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="journal">
+            📜 Drain Journal &amp; Emails <span id="journalRunCountBadge" class="subtab-count">0</span>
+          </button>
+        </div>
+
+        <!-- Empty State when 0 releases exist in .release-runs/ -->
+        <div id="releasesEmptyState" class="empty-state hidden">
+          <div class="empty-hero">
+            <img src="/icons/icon.svg" alt="" class="hero-icon" />
+            <h3>Android Release Mission Control</h3>
+            <p>
+              Zero-LLM-token deterministic control plane backed by a warm <code>orchestrator.cli console-rpc</code> bridge,
+              live <code>.release-runs/</code> SSE updates, <code>07:00–19:00/2h</code> auto-drain, and scoped Agency Copilot skills.
+            </p>
+            <button id="emptyCreateReleaseBtn" type="button" class="btn btn-primary">
+              + Initialize Monthly Release
+            </button>
+          </div>
+        </div>
+
+        <!-- Split Workspace: Left = Octagonal Entry Gate + Phase 0–7 Board, Right = Contextual Step Inspector + Scoped ACP Drawer -->
+        <div id="releaseSplitWorkspace" class="workspace-split">
+          <div id="boardPane" class="board-pane"></div>
+
+          <div class="inspector-pane">
+            <div id="inspectorContent" class="inspector-scroll"></div>
+
+            <!-- Unified Contextual Copilot Panel -->
+            <div class="acp-drawer">
+              <div class="acp-drawer-header">
+                <div class="acp-drawer-title-group">
+                  <strong>Contextual Copilot</strong>
+                  <span id="acpContextBadge" class="acp-context-pill" title="Live release &amp; step context automatically attached to your prompts">No step selected</span>
+                </div>
+                <div class="acp-drawer-status-group">
+                  <select id="acpModelSelect" class="control-select control-select-xs" title="Agency Copilot model">
+                    <option value="auto">Model: Auto</option>
+                  </select>
+                  <span id="acpActiveSkill" class="acp-active-skill">Idle</span>
+                  <button id="acpClearLogBtn" type="button" class="btn-ghost btn-xs" title="Start a fresh conversation for this release">New Chat</button>
+                </div>
+              </div>
+              <div id="acpLog" class="acp-log md-body">
+                Ask anything about this release or the selected step. Live context is attached automatically, and Copilot selects the right skill on its own (read-only by default).
+              </div>
+              <form id="acpDrawerForm" class="form-row" style="margin-top:0">
+                <input
+                  id="acpDrawerInput"
+                  class="input"
+                  placeholder="Ask Contextual Copilot about this release or selected step..."
+                  autocomplete="off"
+                />
+                <button id="acpDrawerSendBtn" type="submit" class="btn btn-ai">Send</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- Drain Journal & Next Email Forecast View -->
+        <div id="drainJournalPane" class="journal-pane hidden"></div>
+      </main>
+
+      <!-- Main Workspace 2: Interactive Multi-Turn Chat Area -->
+      <main id="chatMain" class="chat-main hidden">
+        <header class="chat-header">
+          <div class="header-left">
+            <button id="toggleSidebarBtn" class="btn-icon" title="Toggle sidebar">☰</button>
+            <h2 id="activeThreadTitle" class="thread-title">New Chat</h2>
+          </div>
+          <div class="header-controls">
+            <select id="modelSelect" class="control-select" title="Copilot Model">
+              <option value="auto">Model: Auto</option>
+            </select>
+            <label class="toggle-pill" title="Auto-approve shell, file, and MCP tool calls (--allow-all)">
+              <input id="autoApproveToggle" type="checkbox" checked />
+              <span>Auto-Approve</span>
+            </label>
+            <button id="installPwaBtn" class="btn-accent btn-sm hidden" title="Install as standalone desktop/web app">
+              ⬇ Install App
+            </button>
+          </div>
+        </header>
+
+        <div id="offlineBanner" class="offline-banner hidden">
+          Local-first offline view — browsing cached chats, skills &amp; MCP metadata from IndexedDB. Start `npm start` in `release-agent/console` to reconnect to Agency.
+        </div>
+
+        <div id="messagesScroll" class="messages-scroll">
+          <div id="emptyState" class="empty-state">
+            <div class="empty-hero">
+              <img src="/icons/icon.svg" alt="" class="hero-icon" />
+              <h3>Agency + Repo Skills + MCPs</h3>
+              <p>
+                Backed by a warm <code>agency copilot --acp</code> bridge in
+                <code id="heroWorkspacePath">C:\repos\android-complete</code>. Type <code>/</code> to pick any skill, or try a quick prompt:
+              </p>
+            </div>
+            <div class="starter-grid">
+              <button class="starter-card" data-skill="s360-reporter" data-prompt="Run quick S360 status for the Android Auth team.">
+                <span class="starter-tag">Skill + S360 / M365 MCP</span>
+                <strong>Quick S360 Team Status</strong>
+                <span>Invokes <code>s360-reporter</code> skill &amp; queries <code>s360-breeze</code> MCP</span>
+              </button>
+              <button class="starter-card" data-skill="kusto-analyst" data-prompt="List the known Kusto services or verify access to the Kusto MCP tools, and summarize the android_spans schema rules from the kusto-analyst skill.">
+                <span class="starter-tag">Skill + Kusto MCP</span>
+                <strong>Verify Kusto Analyst + MCP</strong>
+                <span>Loads <code>kusto-analyst</code> skill &amp; exercises Agency <code>kusto</code> MCP</span>
+              </button>
+              <button class="starter-card" data-skill="" data-prompt="Call get_my_icm_context on the IcM MCP and core_list_projects (top 5) on the IdentityDivision ADO MCP to confirm both Agency MCPs work.">
+                <span class="starter-tag">IcM + ADO MCP</span>
+                <strong>Ping IcM &amp; IdentityDivision ADO</strong>
+                <span>Proves live authenticated calls to <code>icm</code> &amp; <code>ado</code> MCPs</span>
+              </button>
+              <button class="starter-card" data-skill="codebase-researcher" data-prompt="Where is BrokerMsalController implemented in android-complete, and how does an AcquireTokenSilent request cross Common IPC to Broker? Keep it concise with file paths.">
+                <span class="starter-tag">Repo Skill</span>
+                <strong>Trace Broker IPC Flow</strong>
+                <span>Runs <code>codebase-researcher</code> across Common &amp; Broker</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="messagesList" class="messages-list"></div>
+        </div>
+
+        <footer class="composer-wrap">
+          <div id="slashMenu" class="slash-menu hidden"></div>
+          <div id="activeChipsRow" class="chips-row hidden"></div>
+
+          <form id="composerForm" class="composer-box">
+            <textarea
+              id="promptInput"
+              rows="1"
+              placeholder="Ask Agency Copilot... (type / to attach a repo skill)"
+              autocomplete="off"
+            ></textarea>
+            <div class="composer-actions">
+              <span id="contextUsageLabel" class="usage-label"></span>
+              <button type="button" id="stopBtn" class="btn-danger btn-sm hidden">■ Stop</button>
+              <button type="submit" id="sendBtn" class="btn-primary btn-sm">Send ↵</button>
+            </div>
+          </form>
+        </footer>
+      </main>
+    </div>
+
+    <!-- Modal for inspecting SKILL.md / .agent.md / MCP Tools -->
+    <div id="detailModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div>
+            <span id="modalSubtitle" class="modal-subtitle"></span>
+            <h3 id="modalTitle">Details</h3>
+          </div>
+          <div class="modal-header-actions">
+            <button id="modalActionBtn" class="btn-primary btn-sm hidden">Use in Chat</button>
+            <button id="modalCloseBtn" class="btn-icon" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div id="modalBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Modal for Initializing a New Monthly Release -->
+    <div id="newReleaseModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card" style="max-width:620px">
+        <div class="modal-header">
+          <div>
+            <span class="modal-subtitle">RELEASE ORCHESTRATOR · INIT</span>
+            <h3>Initialize Monthly Android Release</h3>
+          </div>
+          <div class="modal-header-actions">
+            <button id="newReleaseCloseBtn" type="button" class="btn-icon" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <form id="newReleaseForm" class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div>
+            <div class="field-label">Upcoming Releases (click to select, or pick a custom date below):</div>
+            <div id="releaseCandidatesGrid" class="candidates-grid"></div>
+          </div>
+          <div>
+            <label class="field-label" for="initCcdInput">Code Complete Day — CCD (YYYY-MM-DD, also used as Release ID)</label>
+            <div class="form-row" style="margin-top:0">
+              <input
+                id="initCcdInput"
+                type="text"
+                class="input"
+                placeholder="YYYY-MM-DD (e.g. 2026-12-09)"
+                pattern="\d{4}-\d{2}-\d{2}"
+                title="Enter date as YYYY-MM-DD"
+                autocomplete="off"
+                required
+              />
+              <button id="initCcdPickerBtn" type="button" class="btn" title="Pick date from calendar" aria-label="Pick date from calendar">📅</button>
+              <input id="initCcdDatePicker" type="date" tabindex="-1" aria-hidden="true" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px" />
+            </div>
+            <div class="toolbar-hint" style="margin-top:4px">
+              Owner and timezone are detected automatically. Any date in the current month or a future month is allowed.
+            </div>
+          </div>
+          <label style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--text-primary);cursor:pointer;padding:8px 10px;border-radius:8px;background:rgba(148,163,184,0.06);border:1px solid var(--border-subtle)">
+            <input id="initReconcileCcdCheck" type="checkbox" checked style="margin-top:2px" />
+            <span>
+              <strong>Also reconcile ADO Pipeline 3155 override to this CCD</strong>
+              <span class="toolbar-hint" style="display:block;margin-top:2px">
+                Updates Pipeline 3155's <code>codeCompleteDateOverride</code> if it differs from your chosen CCD so the Entry Gate check passes immediately. Uncheck to skip updating Pipeline 3155 (the Reconcile CCD dialog will open automatically if a conflict is found).
+              </span>
+            </span>
+          </label>
+          <div id="initReleaseProgress" class="toolbar-hint hidden" style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:8px;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.35);color:#e2e8f0">
+            <span class="spin-inline" aria-hidden="true">⟳</span>
+            <span id="initReleaseProgressText">Initializing release and verifying Entry Gate checks…</span>
+          </div>
+          <div id="initReleaseError" class="inline-error hidden"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+            <button id="newReleaseCancelBtn" type="button" class="btn">Cancel</button>
+            <button id="newReleaseSubmitBtn" type="submit" class="btn btn-primary">Initialize &amp; Verify Gate</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Change / Reconcile CCD Modal (ADO Pipeline 3155) -->
+    <div id="setCcdModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card" style="max-width:580px">
+        <div class="modal-header">
+          <div>
+            <span class="modal-subtitle">ADO PIPELINE 3155 · CODE COMPLETE CALENDAR CHECKER</span>
+            <h3>Reconcile / Change Code Complete Day (CCD)</h3>
+          </div>
+          <div class="modal-header-actions">
+            <button id="setCcdCloseBtn" type="button" class="btn-icon" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <form id="setCcdForm" class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div id="setCcdContextBanner" class="toolbar-hint" style="padding:8px 10px;border-radius:8px;background:rgba(148,163,184,0.08);border:1px solid var(--border-subtle)"></div>
+          <div>
+            <label class="field-label" for="setCcdInput">Target Code Complete Day (YYYY-MM-DD, within release month)</label>
+            <div class="form-row" style="margin-top:0">
+              <input
+                id="setCcdInput"
+                type="text"
+                class="input"
+                placeholder="YYYY-MM-DD"
+                pattern="\d{4}-\d{2}-\d{2}"
+                title="Enter date as YYYY-MM-DD"
+                autocomplete="off"
+              />
+              <button id="setCcdPickerBtn" type="button" class="btn" title="Pick date from calendar" aria-label="Pick date from calendar">📅</button>
+              <input id="setCcdDatePicker" type="date" tabindex="-1" aria-hidden="true" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px" />
+            </div>
+            <label class="toggle-pill" style="margin-top:8px">
+              <input id="setCcdDefaultCheck" type="checkbox" />
+              <span>Clear pipeline override &amp; reset to default (2nd Wednesday of month)</span>
+            </label>
+          </div>
+          <div>
+            <label class="field-label" for="setCcdReasonInput">Audit Reason (required)</label>
+            <input id="setCcdReasonInput" type="text" class="input" placeholder="e.g. Reconcile pipeline 3155 override with planned CCD" required />
+          </div>
+          <div id="setCcdProgress" class="toolbar-hint hidden" style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:8px;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.35);color:#e2e8f0">
+            <span class="btn-spinner" aria-hidden="true"></span>
+            <span id="setCcdProgressText">Updating ADO Pipeline 3155…</span>
+          </div>
+          <div id="setCcdError" class="inline-error hidden"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:4px">
+            <button id="setCcdCancelBtn" type="button" class="btn">Cancel</button>
+            <button id="setCcdConfirmBtn" type="submit" class="btn btn-success">✓ Confirm &amp; Update Pipeline 3155</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toastContainer" class="toast-stack" aria-live="polite"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

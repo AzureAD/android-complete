@@ -47,9 +47,9 @@ def verify_build_defs(item: dict) -> VerifyResult:
 def verify_mcp_servers(item: dict) -> VerifyResult:
     """Confirm the Copilot Agency MCP runtime (`agency.exe`) is installed and healthy.
 
-    Host-agnostic: because Python invokes `agency.exe mcp <server>` directly over stdio
-    for `mail`, `teams`, `calendar`, `workiq`, `kusto`, and `icm`, this check never
-    requires `~/.scout` or `m-mcp-servers.json` to exist on disk.
+    Host-agnostic: Python invokes `agency.exe mcp <server>` directly over stdio
+    for `mail`, `teams`, `calendar`, `workiq`, `kusto`, and `icm` without
+    requiring any per-host MCP configuration file on disk.
     """
     import subprocess
     from orchestrator import agency_mcp as A
@@ -221,8 +221,20 @@ def verify_teams_notify(item: dict, state=None) -> VerifyResult:
     )
 
 
+def verify_ccd_confirmed(item: dict, state=None) -> VerifyResult:
+    """Validate that the release CCD is temporally viable and reconciled with pipeline 3155."""
+    from orchestrator import ccd_check
+
+    if state is None:
+        return VerifyResult("fail", "release state missing for ccd_confirmed verifier", [])
+    res = ccd_check.evaluate_ccd(state)
+    status = "pass" if res.get("status") == "match" else "fail"
+    return VerifyResult(status, res.get("message") or str(res.get("status")), details=res.get("checks") or [])
+
+
 REGISTRY = {
     "build_defs": verify_build_defs,
+    "ccd_confirmed": verify_ccd_confirmed,
     "mcp_servers": verify_mcp_servers,
     "m365_capabilities": verify_m365_capabilities,
     "teams_notify": verify_teams_notify,

@@ -37,7 +37,7 @@ def check_friday_policy(
         if not approver:
             raise ValueError(
                 "Release progression below 25% cannot start on Friday. Keep this step held, "
-                "or obtain manager approval and attest to Scout who approved the Friday override."
+                "or obtain manager approval and attest to Release Orchestrator who approved the Friday override."
             )
         return approver
     if approver:

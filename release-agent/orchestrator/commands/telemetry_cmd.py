@@ -1,6 +1,6 @@
-"""`record-telemetry` — the follow-up the `telemetry_verify` scout step names
-(`payload.followup_command`). After the skill runs the Kusto query and reads the row count,
-it calls this with `--rows <N>`: the step passes only when telemetry is flowing (rows > 0),
+"""`record-telemetry` — the follow-up the `telemetry_verify` step names
+(`payload.followup_command`). After running the Kusto query and reading the row count,
+call this with `--rows <N>`: the step passes only when telemetry is flowing (rows > 0),
 otherwise it records `attention` (a blocked owner task: post the heads-up in the Android Core
 Team channel before the bug bash is declared complete).
 """
@@ -49,7 +49,7 @@ def cmd_record_telemetry(args):
         else TransitionIntent.EXECUTE
     )
     permit = orch.authorize_outcome(intent, "build_verify", TV.ID)
-    outcome = TV.outcome_for_rows(target, rows, by="scout")
+    outcome = TV.outcome_for_rows(target, rows, by="external")
     status = "pass" if isinstance(outcome, Done) else "attention"
     detail = outcome.note if isinstance(outcome, Done) else outcome.reason
     ctx_apply = orch.context("build_verify", TV.ID, permit=permit)

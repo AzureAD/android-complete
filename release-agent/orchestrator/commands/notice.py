@@ -1,8 +1,8 @@
-"""`record-step` — generic recorder for a scout-assisted phase step.
+"""`record-step` — generic recorder for an external phase step.
 
-The old `prepare-notice` / `prepare-flight-reminder` commands are gone: scout
+The old `prepare-notice` / `prepare-flight-reminder` commands are gone: external
 steps are now resolved by the generic `step-action` command (which returns the
-step's uniform NeedsSkill payload) and the skill records the result here.
+step's uniform NeedsSkill payload) and recorded here.
 """
 from __future__ import annotations
 
@@ -68,7 +68,7 @@ def cmd_record_step(args):
             comp_data = completion.get("data")
             note_text = (args.detail or "").strip() or completion.get("note") or outcome.get("note") or f"Sent {args.step}"
             try:
-                act = orch.record_scout_step(
+                act = orch.record_external_step(
                     args.phase, args.step, comp_status, note_text,
                     execution_id=getattr(args, "execution_id", None),
                     links=comp_links, data=comp_data,
@@ -84,8 +84,8 @@ def cmd_record_step(args):
             )
             return 0
     try:
-        act = orch.record_scout_step(args.phase, args.step, args.status, args.detail or "",
-                                     execution_id=getattr(args, "execution_id", None))
+        act = orch.record_external_step(args.phase, args.step, args.status, args.detail or "",
+                                        execution_id=getattr(args, "execution_id", None))
     except ValueError as e:
         print(str(e))
         return 1
@@ -121,7 +121,7 @@ def cmd_fail_step(args):
 
 def register(sub):
     rs = sub.add_parser("record-step",
-                        help="Record a scout-assisted phase step result (pass|attention|fail)")
+                        help="Record an external phase step result (pass|attention|fail)")
     rs.add_argument("--release", required=True)
     rs.add_argument("--phase", default="preflight")
     rs.add_argument("--step", required=True)

@@ -87,7 +87,7 @@ def dispatch_plan(chk: dict, release_id: str, *, suspension: str = "") -> dict:
     elif pending:
         action = "run_auto_checks"
         instruction = (
-            "Scout must exhaust all runnable readiness checks before returning to the user. "
+            "The orchestrator must exhaust all runnable readiness checks before returning to the user. "
             "Run every pending probe whose dependencies are met and record its actual result "
             "(if a required tool/connector is missing or misconfigured, record fail on ONLY that "
             "item with the exact reason and continue executing remaining checks). "
@@ -213,13 +213,13 @@ class ReadinessGate:
                 "verify": it.get("verify", "attest"),   # auto | attest (who resolves it)
                 "depends_on": list(it.get("depends_on") or ()),
                 "required_tools": list(it.get("required_tools") or ()),
-                "source": it.get("source"),              # None (python) | "scout" (skill runs it via MCP)
+                "source": it.get("source"),              # None (python) | "external" (host runs it via MCP/CLI)
                 "verifier": it.get("verifier"),
-                "team_id": it.get("team_id"),            # for scout-assisted checks (e.g. on-call team)
+                "team_id": it.get("team_id"),            # for external checks (e.g. on-call team)
                 "team_name": it.get("team_name"),
-                "cluster_uri": it.get("cluster_uri"),    # for scout-assisted Kusto checks
+                "cluster_uri": it.get("cluster_uri"),    # for external Kusto checks
                 "database": it.get("database"),
-                "required_servers": it.get("required_servers"),  # for scout-assisted silent-perms check
+                "required_servers": it.get("required_servers"),  # for external server checks
                 "opt_out": it.get("opt_out", False),      # soft item: may be waived ("degraded") and still satisfy
                 "window": self._window(it),              # {start,end} for windowed attest items
                 "status": rec.get("status", "pending"),  # pending | pass | fail | attested | unable
@@ -278,18 +278,22 @@ class ReadinessGate:
         ]
 
     # ---- mutations ----
-    def verify(self, *, pending_only=False) -> dict:
+    def verify(self, *, pending_only=False, item_ids=None) -> dict:
         """Run the AUTO verifiers. Each returns pass or fail — no half-measures.
-        Items with source: scout are skipped here — the skill runs those via its
-        MCP tools and records the result with record_check()."""
+        When `item_ids` is provided, only those specific auto item IDs are run.
+        Items with source: external are skipped here — those run via external
+        probes and record their result with record_check()."""
         from phases.readiness_verifiers import get_verifier
         from . import environment as env_mod
         if not self.config:
             return self.checklist()
         items = self.config.get("items", [])
         by_id = {it["id"]: it for it in items}
+        target_ids = set(item_ids) if item_ids else None
         for it in items:
             if it.get("verify") != "auto":
+                continue
+            if target_ids is not None and it["id"] not in target_ids:
                 continue
             if any(not self._item_satisfied(by_id[dep]) for dep in it.get("depends_on", ())):
                 continue
@@ -307,8 +311,8 @@ class ReadinessGate:
                     rec["capability_binding"] = binding(self.state)
                 self.state.readiness_items[it["id"]] = rec
                 continue
-            if it.get("source") == "scout":
-                continue                     # skill-run (MCP) — not executable here
+            if it.get("source") == "external":
+                continue                     # external probe — not executable here
             vf = get_verifier(it.get("verifier"))
             if vf is None:
                 self.state.readiness_items[it["id"]] = {"status": "fail",
@@ -338,13 +342,13 @@ class ReadinessGate:
         return self.checklist()
 
     def record_check(self, item_id: str, status: str, message: str = "", *, evidence=None) -> dict:
-        """Record the result of a SCOUT-ASSISTED auto check (source: scout), or an
+        """Record the result of an EXTERNAL auto check (source: external), or an
         explicit Agency-backed fallback check (`m365_access`, `adx_access`, `oncall_now`).
 
         `needs_input` records an actual consent/input boundary without satisfying
         the check or preventing independent pending probes from running.
         Status is normally 'pass' | 'fail'. Items marked `opt_out: true` (soft items
-        the user may proceed WITHOUT — e.g. silent_perms) also accept 'degraded',
+        the user may proceed WITHOUT — e.g. teams_notify) also accept 'degraded',
         which SATISFIES the gate while recording that they chose to proceed without
         the capability (the downside is captured in `message`)."""
         by_id = {it["id"]: it for it in (self.config or {}).get("items", [])}
@@ -353,9 +357,9 @@ class ReadinessGate:
             return {"error": f"no such readiness item '{item_id}'"}
         if not (
             it.get("verify") == "auto"
-            and (it.get("source") == "scout" or item_id in ("m365_access", "teams_notify", "adx_access", "oncall_now"))
+            and (it.get("source") == "external" or item_id in ("ccd_confirmed", "m365_access", "teams_notify", "adx_access", "oncall_now"))
         ):
-            return {"error": f"'{item_id}' is not a scout-assisted auto item (cannot record a result for it)"}
+            return {"error": f"'{item_id}' is not an external auto item (cannot record a result for it)"}
         valid = ("pass", "fail", "needs_input") + (("degraded",) if it.get("opt_out") else ())
         if status not in valid:
             return {"error": f"status must be one of: {', '.join(valid)}"}
@@ -371,7 +375,7 @@ class ReadinessGate:
         elif evidence is not None:
             return {"error": "Structured M365 evidence is only accepted for a passing m365_access check"}
         self.state.readiness_items[item_id] = {
-            "status": status, "message": message, "at": _now(), "source": "scout", **proof}
+            "status": status, "message": message, "at": _now(), "source": "external", **proof}
         self._refresh_signed()
         return self.checklist()
 

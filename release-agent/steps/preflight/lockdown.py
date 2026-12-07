@@ -1,6 +1,6 @@
 """Step: `lockdown` — detect CCOA lockdown / holiday overlap (Phase 0, S1).
 
-This is the "gather-then-decide" scout step. The CCOA "No-Fly Zones" source is an
+This is the "gather-then-decide" external step. The CCOA "No-Fly Zones" source is an
 AAD-gated web app the engine can't read, so the flow is two hops:
 
   1. GATHER (skill): `build(context)` returns a NeedsSkill describing the browser
@@ -15,23 +15,29 @@ is just the thin recorder seam; notification steps use notification claim/result
 """
 from __future__ import annotations
 
-from orchestrator.step_context import StepContext
+from orchestrator.step_context import MISSING, StepContext
 
 from orchestrator import schedule
-from orchestrator.outcomes import NeedsSkill, Blocked
+from orchestrator.outcomes import Done, Blocked
+from tools import ccoa as CCOA
 
 ID = "lockdown"
-KIND = "scout"
+KIND = "agent"
 NAME = 'Detect lockdown/holiday overlap'
-REQUIRED_TOOLS = ('playwright',)
+EFFECT_MODE = "read_only"
+REQUIRED_TOOLS = ('az',)
 REQUIRES_APPROVAL = False
 
-# Step config (co-located). The skill scrapes the CCOA No-Fly Zones page; the
-# engine decides overlap deterministically against CCD-7 .. CCD+14, Production only.
+# Step config (co-located). Queries the Change Manager CCOA REST API directly via
+# `az account get-access-token` and decides overlap deterministically against the
+# deployment/rollout window CCD .. CCD+14 (Production only; Banner advisories and
+# past lockdowns are ignored).
 CONFIG = {
     "url": "https://prod.change-manager.msidentity.com/ccoa-periods",
+    "api_url": CCOA.CCOA_API_URL,
+    "api_resource": CCOA.CCOA_RESOURCE,
     "blocking_environment": "Production",     # only Production-env CCOA periods block
-    "window_start_anchor": "CCD-7",
+    "window_start_anchor": "CCD",
     "window_end_anchor": "CCD+14",
 }
 
@@ -41,12 +47,12 @@ def _cfg() -> dict:
 
 
 def release_window(context, cfg: dict | None = None):
-    """(win_start, win_end) dates for the release window (CCD-7 .. CCD+14 by default)."""
+    """(win_start, win_end) dates for the deployment/rollout window (CCD .. CCD+14 by default)."""
     cfg = cfg or _cfg()
     ccd = schedule.parse_date(context.release.ccd)
     if ccd is None:
         raise ValueError("invalid CCD for the lockdown release window")
-    ws = schedule.anchor_date(ccd, cfg.get("window_start_anchor", "CCD-7"))
+    ws = schedule.anchor_date(ccd, cfg.get("window_start_anchor", "CCD"))
     we = schedule.anchor_date(ccd, cfg.get("window_end_anchor", "CCD+14"))
     if ws > we:
         raise ValueError("lockdown release window starts after it ends")
@@ -114,66 +120,60 @@ def decide(context, raw_periods, cfg: dict | None = None):
 
 
 def build(context: StepContext):
-    """Round 1 (GATHER): return a NeedsSkill describing the CCOA scrape + the
-    follow-up decider. The skill scrapes the page, then runs the `check-lockdown`
-    command in `payload.followup_command` with the scraped periods, which calls
-    `decide()` and records the step. Blocked if the release has no CCD."""
+    """Fetch CCOA lockdown periods from Change Manager REST API (or injected test
+    `periods`), run the deterministic overlap rule vs CCD-7..CCD+14, and return
+    Done (no Production overlap) or Blocked (overlap or API failure)."""
     if not context.release.ccd:
         return Blocked("no CCD set for this release — cannot compute the release window")
 
     cfg = _cfg()
     try:
-        win_start, win_end = release_window(context, cfg)
+        release_window(context, cfg)
     except ValueError as exc:
         return Blocked(str(exc))
-    window = f"{win_start.isoformat()}..{win_end.isoformat()}"
-    blocking_env = cfg.get("blocking_environment", "Production")
 
-    return NeedsSkill(
-        tool="check-lockdown",                 # follow-up engine command (the decider/recorder)
-        payload={
-            "release": context.release.release_id,
-            # The skill fills periods_json from the scrape, then runs followup_command.
-            "periods_json": None,
-            "followup_command": (f"check-lockdown --release {context.release.release_id} "
-                                 f"--periods-json '<scraped-json>'"),
-            "_gather": {
-                "url": cfg.get("url"),
-                "window": window,
-                "blocking_environment": blocking_env,
-                "owner_email": context.release.owner_email,
-                "instructions": (
-                    "1) Navigate (Playwright) to `url`. "
-                    f"2) On the Microsoft AAD sign-in / account picker, click the user's own account tile "
-                    f"(`{context.release.owner_email or 'your @microsoft.com account'}`) — or if an email box "
-                    f"is shown, type `{context.release.owner_email or '<owner_email>'}` and click Next so Windows "
-                    "WAM SSO signs in automatically without a password! Wait for 'CCOA Periods' to appear (do NOT "
-                    "fail immediately on the initial AAD redirect before clicking the account / waiting for SSO!). "
-                    "3) Read the 'Upcoming CCOA periods' and 'Past NoFly Zones' tables for every calendar year "
-                    "covered by the release window, build a JSON array of "
-                    "{name, environment, start:YYYY-MM-DD, end:YYYY-MM-DD} (UTC), and run `followup_command` "
-                    "(`check-lockdown --release <id> --periods-json '<json>'`) to record the step! "
-                    "If a required table still cannot be verified after SSO, keep the step held; "
-                    "do not substitute an empty array for missing evidence."),
-            },
-        },
-        record_as=ID,
-        summary=f"Scrape CCOA No-Fly Zones, then check-lockdown decides overlap vs {window}",
-        note="awaiting CCOA scrape + deterministic overlap decision",
-    )
+    links = [{"name": "CCOA periods (change-manager)", "url": cfg["url"]}]
+    injected = context.input("periods", MISSING)
+    if injected is not MISSING:
+        raw_periods = injected
+    else:
+        ok, raw_periods, detail = CCOA.fetch_ccoa_periods(
+            url=cfg.get("api_url", CCOA.CCOA_API_URL),
+            resource=cfg.get("api_resource", CCOA.CCOA_RESOURCE),
+        )
+        if not ok:
+            return Blocked(f"Could not fetch CCOA lockdown periods: {detail}", links=links)
 
-KNOWLEDGE = {'summary': 'Detect whether a CCOA lockdown / holiday no-fly zone overlaps the release window.',
- 'what': "Reads the CCOA 'No-Fly Zones' and checks whether any PRODUCTION-environment lockdown "
-         "overlaps the release window (CCD-7 through CCD+14). Banner-only advisories don't "
-         'block; a Production overlap holds the step so the owner can shift the CCD past it.\n',
- 'where': ["CCOA periods page: the change-manager site — 'Upcoming CCOA periods' and 'Past "
-           "NoFly Zones' tables for every calendar year covered by CCD-7..CCD+14."],
- 'how': 'Scout scrapes the page (AAD SSO), the engine decides overlap deterministically. On an '
-        'overlap it names the clashing lockdown(s); shift the CCD with set-ccd if you want to '
-        'proceed. On no overlap it passes. Missing or malformed period evidence must be '
-        'corrected and checked again, never treated as no overlap.\n',
+    try:
+        status, detail = decide(context, raw_periods, cfg)
+    except ValueError as exc:
+        return Blocked(f"Invalid CCOA period data: {exc}", links=links)
+
+    if status == "pass":
+        return Done(detail, links=links)
+    return Blocked(detail, links=links)
+
+KNOWLEDGE = {'summary': 'Detect whether an active/upcoming Production CCOA lockdown overlaps the rollout window (requires MSFT VPN).',
+ 'what': "Queries the Change Manager CCOA REST API (`GET /api/ccoa?org=idna&status=active`) using your "
+         "`az login` Entra ID token and checks whether any active or upcoming PRODUCTION-environment "
+         "lockdown overlaps the deployment/rollout window (CCD through CCD+14). Requires an active "
+         "**MSFT VPN** (or corporate network) connection. Past lockdowns and Banner-only advisories "
+         "don't block; an active/upcoming Production overlap holds the step so the owner can shift "
+         'the CCD past it.\n',
+ 'where': ["Change Manager CCOA Periods UI: https://prod.change-manager.msidentity.com/ccoa-periods (requires MSFT VPN)",
+           "Change Manager CCOA REST API: https://prod.change-manager.msidentity.com/api/ccoa?org=idna&status=active"],
+ 'how': 'Runs automatically during Drain Ready Steps / Auto-Drain via `az login` (no browser needed). '
+        'If it fails with a token timeout, `AUTH`, network error, or `HTTP 401`/`403`: first confirm '
+        'you are connected to **MSFT VPN** (or corporate network) and signed in via `az login`, then '
+        'click **Re-run**. On an overlap it names the clashing lockdown(s); shift the CCD with '
+        'Change CCD / `set-ccd` if you want to proceed, or confirm an approved exception. On no '
+        'overlap it passes automatically.\n',
  'links': [{'name': 'CCOA periods (change-manager)',
             'url': 'https://prod.change-manager.msidentity.com/ccoa-periods'}],
- 'faqs': [{'q': 'Which lockdowns actually block?',
-           'a': 'Only Production-environment CCOA periods that intersect CCD-7..CCD+14. '
-                'Banner-only advisories are ignored.'}]}
+ 'faqs': [{'q': 'Why did this step fail with a token timeout, HTTP 401/403, or network error?',
+           'a': 'Change Manager (`prod.change-manager.msidentity.com`) requires an active MSFT VPN '
+                '(or corporate network) connection and a valid `az login` session. Connect to MSFT VPN, '
+                'verify `az login`, and click Re-run.'},
+          {'q': 'Which lockdowns actually block?',
+           'a': 'Only active or upcoming Production-environment CCOA periods that intersect CCD..CCD+14. '
+                'Already-ended lockdowns and Banner-only advisories are ignored.'}]}

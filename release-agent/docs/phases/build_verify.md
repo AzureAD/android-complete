@@ -59,3 +59,4 @@ ECS, Local, and Authenticator **must always share the exact same `RC<N>` iterati
    - Retries Stage `Trigger RC Testing` (`TriggerRC`, `forceRetryAllJobs=true`) on the Release Orchestrator (`2828`), incrementing `$(System.JobAttempt)` (`RC1 -> RC2`), updating `Common`/`MSAL`/`Broker`/`Authenticator` branches, queueing **both** `RC<N+1>-ECS` and `RC<N+1>-Local` together, and resetting downstream Phase 2 steps automatically.
 3. **When in-place stage retry (`RC<N>`) is valid:** Only click **Retry stage** inside an existing `RC<N>` MRWP run when **zero** branch/submodule/version commits changed and no `-rc<N>-*` feed packages collided, so both legs remain on `RC<N>`.
 
+

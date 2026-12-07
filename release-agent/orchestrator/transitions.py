@@ -801,7 +801,7 @@ class TransitionKernel:
             return self._reject("Automated omission requires an exact execution owner.", pid, sid)
         result = self.skip(pid, sid, reason, execution_id=execution["id"])
         if result.changed:
-            self.annotate_step(pid, sid, links=links, by="scout")
+            self.annotate_step(pid, sid, links=links, by="external")
             self._outcome_permits = {
                 key: value for key, value in self._outcome_permits.items()
                 if (key.phase, key.step) != (pid, sid)

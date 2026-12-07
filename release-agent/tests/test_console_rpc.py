@@ -1,0 +1,539 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+"""Unit tests for `orchestrator/board_view.py` and `orchestrator/commands/console_rpc.py`."""
+from __future__ import annotations
+
+from datetime import date
+import os
+import tempfile
+
+from orchestrator import board_view
+from orchestrator import cli_common as C
+from orchestrator.commands import console_rpc
+from orchestrator.engine import Orchestrator
+from orchestrator.state import ReleaseState, StepState
+
+
+CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "phases.yaml")
+
+
+def _signed_state(release_id: str = "2026-12", ccd: str = "2026-12-09") -> ReleaseState:
+    from orchestrator import m365_capabilities as M
+
+    st = ReleaseState(
+        release_id=release_id,
+        ccd=ccd,
+        ccd_source="default",
+        target_month="December 2026",
+        owner_email="pedroro@microsoft.com",
+        timezone="America/Los_Angeles",
+    )
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 10))
+    chk = orch.gate.checklist()
+    for item in chk["items"]:
+        iid = item["id"]
+        if item["verify"] == "auto":
+            extra = {"capability_binding": M.binding(st)} if iid == "m365_access" else {}
+            st.readiness_items[iid] = {
+                "status": "pass",
+                "message": "ok",
+                "at": "2026-12-01T00:00:00+00:00",
+                **extra,
+            }
+    orch.gate.sign([it["id"] for it in chk["attest_items"]], note="confirmed")
+    return st
+
+
+def test_board_snapshot_top_cards_octagon_gate_and_phase_colors():
+    # 1. Unsigned gate -> entry_gate.active=True, Phase 0 is 'next', others 'upcoming'
+    st_unsigned = ReleaseState(
+        release_id="2026-12",
+        ccd="2026-12-09",
+        owner_email="pedroro@microsoft.com",
+        timezone="America/Los_Angeles",
+    )
+    orch_unsigned = Orchestrator(CONFIG, st_unsigned, as_of=date(2026, 12, 2))
+    snap_unsigned = board_view.build_board_snapshot(orch_unsigned)
+    assert snap_unsigned["entry_gate"]["active"] is True
+    assert snap_unsigned["entry_gate"]["signed"] is False
+    assert snap_unsigned["phases"][0]["visual_state"] == "next"
+    assert all(p["visual_state"] == "upcoming" for p in snap_unsigned["phases"][1:])
+
+    # 2. Signed gate + Phase 0 & 1 done -> P0/P1 'completed', P2 'current', P3 'next', P4+ 'upcoming'
+    st = _signed_state()
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 10))
+    for pid in ("preflight", "ccd"):
+        for step in orch.workflow.phase(pid).steps:
+            st.set_step(pid, step.id, StepState(status="done", by="agent", completed_at="2026-12-09T18:00:00+00:00"))
+    st.set_step(
+        "build_verify",
+        "auth_ecs_ui",
+        StepState(status="blocked", by="agent", note="2 Flank shards failed in Run #1085019"),
+    )
+    st.versions = {
+        "broker": "14.2.0",
+        "msal": "5.10.0",
+        "common": "4.22.0",
+        "authenticator": "release/2026/12",
+    }
+    st.pipeline_runs = {
+        "orchestrator": {
+            "run_id": 1084421,
+            "parked": "Remove RC Tags",
+            "versions": {"Broker": "14.2.0", "Msal": "5.10.0", "Common": "4.22.0"},
+        },
+        "rcs": [
+            {
+                "rc": 1,
+                "ecs": {"run_id": 1084810, "complete": True, "failed_stages": [], "tests": {"passed": 48, "total": 48}},
+                "local": {"run_id": 1084814, "complete": True, "failed_stages": [], "tests": {"passed": 47, "total": 48}},
+                "auth": {
+                    "build": {"run_id": "1084990", "version": "6.2612.0412", "complete": True, "result": "succeeded"},
+                    "test": {
+                        "run_id": "1085019",
+                        "apk_build_id": "1084990",
+                        "complete": True,
+                        "suites": {
+                            "Monthly UI Tests": {"present": True, "passed": 424, "total": 433, "failed": 9, "pct": 97.9},
+                            "UIAutomator E2E Tests": {"present": True, "passed": 6, "total": 27, "failed": 21, "pct": 22.2},
+                        },
+                    },
+                },
+            }
+        ],
+    }
+
+    snap = board_view.build_board_snapshot(orch)
+    assert snap["entry_gate"]["signed"] is True
+    assert snap["entry_gate"]["active"] is False
+    states = {p["id"]: p["visual_state"] for p in snap["phases"]}
+    assert states["preflight"] == "completed"
+    assert states["ccd"] == "completed"
+    assert states["build_verify"] == "blocked"
+    assert states["bug_bash"] == "next"
+    assert states["finalize"] == "upcoming"
+
+    tc = snap["top_cards"]
+    assert tc["orchestrator_pipeline"]["primary"] == "#1084421"
+    assert tc["mrwp"]["version_n"] == "14.2.0"
+    assert "ECS #1084810" in tc["mrwp"]["ecs"]["label"]
+    assert "Local #1084814" in tc["mrwp"]["local"]["label"]
+    assert tc["auth_build_ecs"]["primary"] == "#1084990"
+    assert tc["auth_ui_testing"]["primary"] == "#1085019"
+    assert tc["auth_ui_testing"]["chip"]["tone"] == "danger"
+    vers = {i["name"]: i["version"] for i in tc["sdk_versions"]["items"]}
+    assert vers == {
+        "Broker": "14.2.0",
+        "MSAL": "5.10.0",
+        "Common": "4.22.0",
+        "Auth App": "6.2612.0412",
+    }
+
+    p2 = next(p for p in snap["phases"] if p["id"] == "build_verify")
+    ui_step = next(s for s in p2["steps"] if s["id"] == "auth_ecs_ui")
+    assert ui_step["status"] == "blocked"
+    skill_names = [sk["skill"] for sk in ui_step["recommended_skills"]]
+    assert "release-helper" in skill_names
+    assert "codebase-researcher" in skill_names
+
+
+def test_console_rpc_actions_and_skill_report_persistence():
+    with tempfile.TemporaryDirectory() as tmp:
+        st = _signed_state("2026-12", "2026-12-09")
+        os.makedirs(os.path.join(tmp, "2026-12"), exist_ok=True)
+        C.save_state(st, tmp, "2026-12")
+
+        listed = console_rpc.handle_rpc("list_releases", {}, runs_root=tmp, config_path=CONFIG)
+        assert listed["ok"] is True
+        assert any(r["release_id"] == "2026-12" for r in listed["releases"])
+
+        skipped = console_rpc.handle_rpc(
+            "skip_step",
+            {"release": "2026-12", "phase": "preflight", "step": "notice", "reason": "Handled manually"},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert skipped["ok"] is True
+        p0 = next(p for p in skipped["snapshot"]["phases"] if p["id"] == "preflight")
+        notice_step = next(s for s in p0["steps"] if s["id"] == "notice")
+        assert notice_step["status"] == "skipped"
+
+        recorded = console_rpc.handle_rpc(
+            "record_skill_report",
+            {
+                "release": "2026-12",
+                "phase": "monitor",
+                "step": "prod_25_play_store",
+                "skill": "release-monitoring-report",
+                "summary": "Safe to widen: Crash 0.08%, ANR 0.03%",
+                "url": "https://example.com/dec-2026-health.html",
+            },
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert recorded["ok"] is True
+        p6 = next(p for p in recorded["snapshot"]["phases"] if p["id"] == "monitor")
+        ring_step = next(s for s in p6["steps"] if s["id"] == "prod_25_play_store")
+        assert ring_step["data"]["skill_reports"][0]["skill"] == "release-monitoring-report"
+        assert any(lnk["url"] == "https://example.com/dec-2026-health.html" for lnk in ring_step["links"])
+
+
+def test_console_rpc_init_uses_ccd_as_id_and_lists_two_candidates(monkeypatch):
+    from orchestrator import schedule
+    from tools import checks
+
+    monkeypatch.setattr(schedule, "today", lambda _tz=None: date(2026, 12, 4))
+    monkeypatch.setattr(checks, "read_pipeline_variable", lambda *a, **k: (True, "", "no override"))
+    monkeypatch.setattr(checks, "current_az_user", lambda: "auto-owner@microsoft.com")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        listed = console_rpc.handle_rpc("list_releases", {}, runs_root=tmp, config_path=CONFIG)
+        assert listed["ok"] is True
+        cands = listed["candidates"]
+        assert len(cands) == 2
+        assert cands[0]["ccd"] == "2026-12-09" and cands[0]["recommended"] is True
+        assert cands[1]["ccd"] == "2027-01-13"
+
+        # Custom date in current month using CCD as the release ID, with owner & timezone auto-populated
+        inited = console_rpc.handle_rpc(
+            "init_release",
+            {"ccd": "2026-12-07", "auto_verify": False},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert inited["ok"] is True, inited
+        snap = inited["snapshot"]
+        assert snap["release_id"] == "2026-12-07"
+        assert snap["ccd"] == "2026-12-07"
+        assert snap["owner_email"] == "auto-owner@microsoft.com"
+
+        # Custom date in a future month also works cleanly with CCD as the release ID
+        inited_fut = console_rpc.handle_rpc(
+            "init_release",
+            {"release": "2027-03-18", "ccd": "2027-03-18", "auto_verify": False},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert inited_fut["ok"] is True, inited_fut
+        assert inited_fut["snapshot"]["release_id"] == "2027-03-18"
+        assert inited_fut["snapshot"]["ccd"] == "2027-03-18"
+
+
+def test_console_rpc_set_ccd_preview_and_confirm_reconciles_ccd_confirmed(monkeypatch):
+    from types import SimpleNamespace
+    from orchestrator import schedule
+
+    monkeypatch.setattr(schedule, "today", lambda _tz=None: date(2026, 12, 4))
+    writes = []
+    monkeypatch.setattr(
+        C,
+        "write_ccd_var",
+        lambda src, val: (writes.append((src.get("pipeline_id"), val)) or SimpleNamespace(ok=True, detail="pipeline updated")),
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        st = ReleaseState(
+            release_id="2026-12-07",
+            ccd="2026-12-07",
+            ccd_source="manual",
+            ccd_conflict="2026-12-04",
+            owner_email="pedroro@microsoft.com",
+            timezone="America/Los_Angeles",
+        )
+        st.readiness_items["ccd_confirmed"] = {"status": "fail", "message": "conflict"}
+        C.save_state(st, tmp, "2026-12-07")
+
+        # 1. Preview only -> does not write pipeline variable
+        prev = console_rpc.handle_rpc(
+            "set_ccd",
+            {"release": "2026-12-07", "date": "2026-12-10", "reason": "Shift CCD", "confirm": False},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert prev["ok"] is True and prev["preview"] is True
+        assert "[preview]" in prev["result"]["message"]
+        assert writes == []
+        assert prev["snapshot"]["ccd"] == "2026-12-07"
+
+        # 2. Confirm -> writes pipeline 3155, updates state.ccd, clears ccd_conflict, passes ccd_confirmed
+        done = console_rpc.handle_rpc(
+            "set_ccd",
+            {"release": "2026-12-07", "date": "2026-12-10", "reason": "Shift CCD", "confirm": True},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert done["ok"] is True and done["preview"] is False
+        assert writes == [(3155, "2026-12-10")]
+        snap = done["snapshot"]
+        assert snap["ccd"] == "2026-12-10"
+        assert snap["ccd_conflict"] is None
+        ccd_item = next(i for i in snap["entry_gate"]["items"] if i["id"] == "ccd_confirmed")
+        assert ccd_item["status"] == "done" and ccd_item["raw_status"] == "pass"
+
+
+def test_board_snapshot_hydrates_readiness_evidence_and_task_guides():
+    st = ReleaseState(
+        release_id="2026-12",
+        ccd="2026-12-09",
+        owner_email="pedroro@microsoft.com",
+        timezone="America/Los_Angeles",
+    )
+    st.readiness_items["build_access"] = {
+        "status": "pass",
+        "message": "2/2 build definitions accessible",
+        "at": "2026-12-01T12:00:00Z",
+    }
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 2))
+    snap = board_view.build_board_snapshot(orch)
+
+    gate = snap["entry_gate"]
+    assert gate["auto_total"] == 8 and gate["attest_total"] == 4
+    assert gate["auto_done"] == 1 and gate["attest_done"] == 0
+
+    ba = next(i for i in gate["items"] if i["id"] == "build_access")
+    assert ba["verified_at"] == "2026-12-01T12:00:00Z"
+    assert ba["required_tools"] == ["az"]
+    assert ba["knowledge"] and ba["knowledge"].get("how")
+
+    pca = next(i for i in gate["items"] if i["id"] == "play_console_access")
+    assert pca["verify"] == "attest"
+    assert pca["message"] == ""
+    assert pca["knowledge"] and pca["knowledge"].get("how")
+    assert any("play.google.com" in ln["url"] or "eng.ms" in ln["url"] for ln in pca["links"])
+
+    # Workflow steps also receive hydrated knowledge from orchestrator.knowledge.get_knowledge
+    p0 = next(p for p in snap["phases"] if p["id"] == "preflight")
+    vitals = next(s for s in p0["steps"] if s["id"] == "vitals")
+    assert vitals["knowledge"] and vitals["knowledge"].get("how")
+
+
+def test_console_rpc_verify_readiness_single_item_only_reruns_target(monkeypatch):
+    import phases.readiness_verifiers as rv
+
+    called: list[str] = []
+
+    def _rec(name: str):
+        def _fn(item, *_a, **_kw):
+            called.append(name)
+            return rv.VerifyResult("pass", f"verified {name}", [])
+        return _fn
+
+    monkeypatch.setitem(rv.REGISTRY, "mcp_servers", _rec("mcp_servers"))
+    monkeypatch.setitem(rv.REGISTRY, "build_defs", _rec("build_defs"))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        st = ReleaseState(
+            release_id="2026-12",
+            ccd="2026-12-09",
+            owner_email="pedroro@microsoft.com",
+            timezone="America/Los_Angeles",
+        )
+        C.save_state(st, tmp, "2026-12")
+        res = console_rpc.handle_rpc(
+            "verify_readiness",
+            {"release": "2026-12", "item": "mcp_servers", "pending_only": False},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert res["ok"] is True, res
+        assert called == ["mcp_servers"]
+        snap = res["snapshot"]
+        mcp_item = next(i for i in snap["entry_gate"]["items"] if i["id"] == "mcp_servers")
+        ba_item = next(i for i in snap["entry_gate"]["items"] if i["id"] == "build_access")
+        assert mcp_item["status"] == "done" and mcp_item["raw_status"] == "pass"
+        assert ba_item["raw_status"] == "pending"
+
+
+def test_board_snapshot_classifies_step_types_and_scheduled_transitions():
+    st = _signed_state(release_id="2026-12-07", ccd="2026-12-07")
+    # Today is 2026-12-04: P0 (opens 2026-11-30) is due; P1 (opens 2026-12-07) is scheduled.
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 4))
+    snap = board_view.build_board_snapshot(orch)
+
+    p0 = next(p for p in snap["phases"] if p["id"] == "preflight")
+    by_p0 = {s["id"]: s for s in p0["steps"]}
+    assert by_p0["notice"]["step_type"] == "auto_notification"
+    assert by_p0["notice"]["auto_drainable"] is True
+    assert by_p0["notice"]["status"] == "ready"
+
+    assert by_p0["breaking"]["step_type"] == "automated"
+    assert by_p0["breaking"]["auto_drainable"] is True
+    assert by_p0["breaking"]["status"] == "ready"
+
+    assert by_p0["lockdown"]["step_type"] == "automated"
+    assert by_p0["lockdown"]["auto_drainable"] is True
+    assert by_p0["lockdown"]["status"] == "ready"
+
+    assert by_p0["vitals"]["step_type"] == "human_action"
+
+    p3 = next(p for p in snap["phases"] if p["id"] == "bug_bash")
+    by_p3 = {s["id"]: s for s in p3["steps"]}
+    assert by_p3["activate_chat"]["step_type"] == "human_action"
+    assert by_p3["activate_chat"]["auto_drainable"] is False
+    assert by_p0["vitals"]["auto_drainable"] is False
+    assert by_p0["vitals"]["status"] == "gate"
+
+    p1 = next(p for p in snap["phases"] if p["id"] == "ccd")
+    by_p1 = {s["id"]: s for s in p1["steps"]}
+    assert by_p1["final_reminder"]["status"] == "scheduled"
+    assert by_p1["final_reminder"]["available_at"] == "2026-12-07"
+    assert by_p1["final_reminder"]["auto_drainable"] is True
+    assert by_p1["localization"]["step_type"] == "automated"
+    assert by_p1["localization"]["auto_drainable"] is True
+    assert by_p1["localization"]["requires_approval"] is False
+
+    # Once preflight is done on CCD itself, ccd.localization is ready to auto-drain (not a gate awaiting approval).
+    st_ccd = _signed_state(release_id="2026-12-07", ccd="2026-12-07")
+    for s in orch.workflow.phase("preflight").steps:
+        st_ccd.set_step("preflight", s.id, StepState(status="done"))
+    orch_ccd = Orchestrator(CONFIG, st_ccd, as_of=date(2026, 12, 7))
+    snap_ccd = board_view.build_board_snapshot(orch_ccd)
+    p1_ccd = next(p for p in snap_ccd["phases"] if p["id"] == "ccd")
+    loc_ccd = next(s for s in p1_ccd["steps"] if s["id"] == "localization")
+    assert loc_ccd["status"] == "ready"
+    assert loc_ccd["auto_drainable"] is True
+
+    p2 = next(p for p in snap["phases"] if p["id"] == "build_verify")
+    by_p2 = {s["id"]: s for s in p2["steps"]}
+    assert by_p2["rc_report_gate"]["step_type"] == "approval_gate"
+    assert by_p2["rc_report_gate"]["auto_drainable"] is False
+    assert by_p2["rc_report_gate"]["status"] == "scheduled"
+
+
+def test_console_rpc_rerun_step_and_preview_notification_do_not_pass_invalid_json_flag(monkeypatch):
+    from orchestrator import environment as env_mod
+
+    monkeypatch.setattr(
+        env_mod,
+        "load_step_defaults",
+        lambda *_a, **_kw: {"preflight.breaking": {"changelog": "vNext\n----\n- [MINOR] ok (#1)\nVersion 1.0.0\n"}},
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        st = _signed_state(release_id="2026-12", ccd="2026-12-09")
+        st.set_step("preflight", "breaking", StepState(status="done", by="agent", note="ok"))
+        C.save_state(st, tmp, "2026-12")
+
+        res = console_rpc.handle_rpc(
+            "rerun_step",
+            {
+                "release": "2026-12",
+                "phase": "preflight",
+                "step": "breaking",
+                "reason": "Retry check",
+                "auto_drain": False,
+            },
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert res["ok"] is True, res
+
+        prev = console_rpc.handle_rpc(
+            "preview_write",
+            {"release": "2026-12", "phase": "preflight", "step": "notice"},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert prev["ok"] is True, prev
+
+
+def test_board_snapshot_includes_drain_journal_and_email_forecasts(monkeypatch):
+    import json
+
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "test")
+    with tempfile.TemporaryDirectory() as tmp:
+        st = _signed_state(release_id="2026-12", ccd="2026-12-09")
+        C.save_state(st, tmp, "2026-12")
+        jpath = os.path.join(tmp, "2026-12", "drain-runs.jsonl")
+        with open(jpath, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "run_id": "drain-test-1",
+                "trigger": "scheduled",
+                "started_at": "2026-12-04T20:00:00+00:00",
+                "duration_ms": 120,
+                "status": "parked",
+                "entered": {"phase_name": "Pre-flight", "phase_done": 6, "phase_total": 8},
+                "exited": {"phase_name": "Pre-flight", "phase_done": 6, "phase_total": 8},
+                "waiting": {"blocked_count": 0, "human_input_count": 1},
+                "notification": {"sent": False, "due": True, "reason": "immediate_new_hold", "subject": "Hold alert"},
+                "partner_status": {"sent": False, "due": False, "reason": "outside_active_sdk_window"},
+            }) + "\n")
+
+        res = console_rpc.handle_rpc("snapshot", {"release": "2026-12"}, runs_root=tmp, config_path=CONFIG)
+        assert res["ok"] is True
+        dj = res["snapshot"]["drain_journal"]
+        assert dj["profile"] == "test"
+        assert dj["owner_cta"]["to"] == ["pedroro@microsoft.com"]
+        assert dj["partner_status"]["redirected"] is True
+        assert dj["partner_status"]["actual_to"] == ["pedroro@microsoft.com"]
+        assert "authsdkrelease@microsoft.com" in dj["partner_status"]["intended_to"]
+        assert len(dj["runs"]) == 1 and dj["runs"][0]["run_id"] == "drain-test-1"
+        assert dj["runs"][0]["notification"]["subject"] == "Hold alert"
+        assert any(s["key"] == "ccd.final_reminder" for s in dj["upcoming_step_notifications"])
+
+
+def test_console_rpc_init_release_reconcile_ccd_invokes_set_ccd_before_verify(monkeypatch):
+    calls: list[list[str]] = []
+
+    def _fake_invoke(argv):
+        calls.append(list(argv))
+        if "init" in argv:
+            return 0, {
+                "initialized": True,
+                "release_id": "2026-12-08",
+                "ccd": "2026-12-08",
+                "ccd_source": "manual",
+                "ccd_conflict": "2026-12-07",
+            }
+        return 0, {"ok": True}
+
+    monkeypatch.setattr(console_rpc, "_invoke_cli_json", _fake_invoke)
+    monkeypatch.setattr(console_rpc, "_load_snapshot", lambda *_a, **_kw: {"release_id": "2026-12-08", "ccd_conflict": None})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        res = console_rpc.handle_rpc(
+            "init_release",
+            {
+                "release": "2026-12-08",
+                "ccd": "2026-12-08",
+                "reconcile_ccd": True,
+                "auto_verify": True,
+            },
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert res["ok"] is True
+        assert res["reconcile_ccd"]["ok"] is True
+        # Order must be: init -> set-ccd --confirm -> verify --pending-only
+        verbs = [next(tok for tok in c if tok in ("init", "set-ccd", "verify")) for c in calls]
+        assert verbs == ["init", "set-ccd", "verify"]
+        set_ccd_argv = calls[1]
+        assert "--date" in set_ccd_argv and "2026-12-08" in set_ccd_argv
+        assert "--confirm" in set_ccd_argv
+
+
+def test_play_console_api_vpn_hint_and_knowledge():
+    import pytest
+    from orchestrator import knowledge as know_mod
+    from tools import play_console as PC
+
+    # Knowledge entry documents MSFT VPN requirement
+    k = know_mod.get_knowledge("readiness", "play_console_api")
+    assert "MSFT VPN" in (k.get("what") or "")
+    assert "MSFT VPN" in (k.get("how") or "")
+    assert any("HTTP 401" in (f.get("q") or "") and "MSFT VPN" in (f.get("a") or "") for f in (k.get("faqs") or []))
+
+    # Key Vault 401 raises an actionable MSFT VPN hint
+    with pytest.raises(RuntimeError, match="MSFT VPN"):
+        PC._sign_rs256_key_vault(
+            b"header.payload",
+            "https://mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA",
+            http_fn=lambda *_a, **_kw: (401, None, "HTTP 401"),
+            kv_token_fn=lambda: "fake-token",
+        )
+
+
+
+
+
+
+
+

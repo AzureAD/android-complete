@@ -165,7 +165,7 @@ def test_explicit_rerun_ignores_unrelated_phase_and_time_frontier(tmp_path, kind
         calls.append("selected")
         return NeedsSkill("read-tool", outbound=False) if kind == "external" else Done("Selected task")
 
-    source = (_module(KIND="scout", EFFECT_MODE=None, build=build) if kind == "external"
+    source = (_module(KIND="external", EFFECT_MODE=None, build=build) if kind == "external"
               else _effect_module(execute=build) if kind == "effect" else _module(build=build))
     config = _config(**({"kind": "external"} if kind == "external" else {
         "effect_mode": "transactional", "effect_recovery": "frozen"} if kind == "effect" else {
@@ -240,7 +240,7 @@ def test_builtin_human_and_local_gate_only_prompt(kind):
     [
         ({"ID": "different"}, "module ID"),
         ({"ID": None}, "module ID"),
-        ({"KIND": "scout"}, "module KIND"),
+        ({"KIND": "external"}, "module KIND"),
         ({"build": None}, "build"),
         ({"build": lambda: Done()}, "build"),
         ({"EFFECT_MODE": "transactional"}, "effect_mode"),
@@ -318,7 +318,7 @@ def test_external_gate_requires_approval_hook(submit):
 def test_declared_external_write_command_requires_matching_capability():
     with pytest.raises(WorkflowConfigError, match="write_command"):
         _catalog(
-            _module(KIND="scout", EFFECT_MODE=None),
+            _module(KIND="external", EFFECT_MODE=None),
             kind="external", write_command="create-payload-wiki",
         )
 
@@ -328,7 +328,7 @@ def test_external_build_reads_typed_parameters():
         return NeedsSkill("test_tool", payload={"variant": context.parameters.variant})
 
     handler = _catalog(
-        _module(KIND="scout", EFFECT_MODE=None, build=build,
+        _module(KIND="external", EFFECT_MODE=None, build=build,
                 PARAMETERS={"build": VariantParameters}), kind="external"
     ).get("phase", "work")
     assert handler.build(_context(handler, variant="custom")).payload == {"variant": "custom"}

@@ -137,7 +137,7 @@ def test_compile_classifies_steps_and_builds_indexes():
         ),
         (
             lambda cfg: cfg["phases"][0]["steps"][0].update(
-                kind="human_action", owner="human", source="scout"
+                kind="human_action", owner="human", source="external"
             ),
             "source contradicts",
         ),
@@ -225,7 +225,7 @@ def test_parallel_denied_gate_has_priority_and_blocks_dispatch(tmp_path, monkeyp
 
     class ExternalHandler:
         ID = "auto"
-        KIND = "scout"
+        KIND = "external"
 
         @staticmethod
         def build(_state):
@@ -258,7 +258,7 @@ def test_parallel_denied_gate_has_priority_and_blocks_dispatch(tmp_path, monkeyp
                         "name": "Auto",
                         "kind": "external",
                         "owner": "agent",
-                        "source": "scout",
+                        "source": "external",
                     },
                     {
                         "id": "denied_gate",
@@ -289,7 +289,7 @@ def test_parallel_denied_gate_has_priority_and_blocks_dispatch(tmp_path, monkeyp
     assert action.kind == "blocked"
     assert action.step == "denied_gate"
     assert state.get_step("parallel", "auto").status == "pending"
-    assert orch.scout_pending_steps() == []
+    assert orch.external_pending_steps() == []
     assert orch.step_action_guard("parallel", "auto").kind == "blocked"
 
 
@@ -369,7 +369,7 @@ def test_blocked_reserved_step_projects_blocked_focus_not_reservation():
                         "name": "External",
                         "kind": "external",
                         "owner": "agent",
-                        "source": "scout",
+                        "source": "external",
                     }
                 ],
             }
@@ -533,7 +533,7 @@ def test_handler_contracts_validate_kind_and_approval_capability():
         def build(_state):
             return None
 
-    with pytest.raises(WorkflowConfigError, match="requires module KIND 'scout'"):
+    with pytest.raises(WorkflowConfigError, match="requires module KIND 'external'"):
         HandlerCatalog.compile(workflow, lambda *_: WrongHandler)
 
     gate_config = {

@@ -5,6 +5,7 @@ for the entry gate."""
 from __future__ import annotations
 import json as _json
 
+from orchestrator import ccd_check
 from orchestrator import schedule
 from orchestrator import cli_common as C
 from tools import checks
@@ -25,75 +26,17 @@ def cmd_check_ccd(args):
     days_to_ccd, phase0_open, runway_days, compressed — so the gate can WARN when
     Phase 0's normal CCD-7 window is squeezed (compressed) without blocking.
 
-    Prints JSON. The skill records the `ccd_confirmed` gate item from this:
-    match→pass (warn if compressed); past/conflict→resolve via set-ccd then re-check;
-    unreadable→attest the CCD manually."""
+    Prints JSON. `verify` also runs this check automatically for `ccd_confirmed`."""
     st = C.load_state(args.runs_root, args.release)
-    out = {"release": st.release_id, "ccd": st.ccd, "ccd_source": st.ccd_source,
-           "override": None, "ccd_conflict": None, "status": "unset"}
-    if not st.ccd:
-        if getattr(args, "json", False):
-            print(_json.dumps(out))
-        else:
-            print("No CCD set for this release (release id isn't YYYY-MM). Use set-ccd.")
-        return 0
+    res = ccd_check.evaluate_ccd(st, as_of=C.parse_as_of(args))
+    if st.ccd and C.ccd_source().get("pipeline_id") and res.get("status") != "unreadable":
+        C.save_state(st, args.runs_root, args.release)
 
-    # Reconciliation with the pipeline (which date) — populate override/conflict first
-    # so the resolver has the pipeline value on hand even when temporal wins below.
-    recon = "match"
-    src = C.ccd_source()
-    if src.get("pipeline_id"):
-        ok, val, detail = checks.read_pipeline_variable(
-            src["org"], src["project"], src["pipeline_id"], src["override_variable"])
-        if not ok:
-            recon = "unreadable"
-            out["detail"] = detail
-        else:
-            out["override"] = val or None
-            conflict = schedule.pipeline_conflict(st.release_id, val, st.ccd)
-            if conflict:
-                recon = "conflict"
-                out["ccd_conflict"] = conflict.isoformat()
-                st.ccd_conflict = conflict.isoformat()
-            else:
-                st.ccd_conflict = None
-            C.save_state(st, args.runs_root, args.release)
-
-    # Temporal viability (whether that date is even runnable) — layered on top.
-    as_of = C.parse_as_of(args) or schedule.today()
-    ccd_d = schedule.parse_date(st.ccd)
-    via = schedule.ccd_viability(ccd_d, as_of) if ccd_d else {}
-    out.update({"today": as_of.isoformat(), **{k: via.get(k) for k in
-                ("days_to_ccd", "phase0_open", "runway_days", "compressed")}})
-    # Unconfirmed past defaults (or any date in a past calendar month) block as `past`.
-    # An owner-elected custom day within the current calendar month (`ccd_source == 'manual'`)
-    # or any future date is temporally accepted.
-    manual_in_current_month = bool(
-        ccd_d
-        and st.ccd_source == "manual"
-        and (ccd_d.year, ccd_d.month) == (as_of.year, as_of.month)
-    )
-    is_invalid_past = bool(via.get("past")) and not manual_in_current_month
-    out["status"] = "past" if is_invalid_past else recon
-
+    out = {k: v for k, v in res.items() if k not in ("message", "checks", "state_changed")}
     if getattr(args, "json", False):
         print(_json.dumps(out))
         return 0
-    when = schedule.humanize_delta(via.get("days_to_ccd", 0)) if via else ""
-    warn = (f"  ⚠ Phase 0 is compressed: only {via.get('runway_days')} of the normal "
-            f"{via.get('normal_window', 7)} prep days remain." if via.get("compressed") else "")
-    msg = {
-        "match": f"CCD {st.ccd} ({when}) is future-dated and reconciled with the pipeline.{warn}",
-        "compressed": "",  # folded into match/others via `warn`
-        "past": f"⛔ CCD {st.ccd} is in the PAST ({when}) — reschedule to a future date "
-                f"with set-ccd before proceeding.",
-        "conflict": f"⚠ Pipeline override {out['ccd_conflict']} DIFFERS from CCD {st.ccd} "
-                    f"({when}) — reconcile with set-ccd before proceeding.{warn}",
-        "unreadable": f"Couldn't read the pipeline override to validate CCD {st.ccd} "
-                      f"({out.get('detail','')}). Confirm the CCD manually.{warn}",
-        "unset": "No CCD set.",
-    }[out["status"]]
-    print(msg)
+    print(res["message"])
     return 0
 
 
@@ -144,6 +87,31 @@ def cmd_set_ccd(args):
     if isinstance(m365_rec, dict) and m365_rec.get("status") == "pass" and m365_rec.get("capability_binding"):
         from orchestrator import m365_capabilities as M
         m365_rec["capability_binding"] = M.binding(st)
+    # Refresh ccd_confirmed readiness status now that pipeline 3155 matches st.ccd.
+    today_d = schedule.today()
+    via = schedule.ccd_viability(new_ccd, today_d)
+    manual_cur = source == "manual" and (new_ccd.year, new_ccd.month) == (today_d.year, today_d.month)
+    if not via.get("past") or manual_cur:
+        when = schedule.humanize_delta(via.get("days_to_ccd", 0))
+        warn = (
+            f"  ⚠ Phase 0 is compressed: only {via.get('runway_days')} of the normal "
+            f"{via.get('normal_window', 7)} prep days remain."
+            if via.get("compressed")
+            else ""
+        )
+        st.readiness_items["ccd_confirmed"] = {
+            "status": "pass",
+            "message": f"CCD {st.ccd} ({when}) is reconciled with pipeline {src['pipeline_id']}.{warn}",
+            "at": schedule.utc_now_iso(),
+            "checks": [
+                {"name": "CCD date", "ok": True, "detail": f"{st.ccd} ({source}, {when})"},
+                {
+                    "name": f"Pipeline {src['pipeline_id']} override",
+                    "ok": True,
+                    "detail": f"override={value}" if value else "no override (matches default)",
+                },
+            ],
+        }
     C.save_state(st, args.runs_root, args.release)
     C.elog(args.runs_root, args.release).log(
         "ccd_changed", value=value or "(default)", source=source, driver=args.reason.strip())
@@ -157,8 +125,8 @@ def cmd_set_ccd(args):
               if e.get("kind") == "step-driving"]
         if sd:
             sync_note = ("\n  ⚠ CCD-day automations are pinned to the CCD — run "
-                         f"`automation sync --release {args.release} --json` and apply any "
-                         "schedule updates (m_update_automation) so they fire on the new date.")
+                         f"`automation sync --release {args.release} --json` to inspect "
+                         "any schedule drift for the new date.")
     except Exception:
         pass
     C.emit(args.runs_root, args.release,

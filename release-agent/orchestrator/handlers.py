@@ -61,6 +61,15 @@ class StepHandler:
         return schema.parse(values, cli=cli, base=base)
 
 
+_HANDLER_CACHE: dict[tuple, StepHandler] = {}
+_HANDLER_CACHE_ATTRS = (
+    "build", "prepare_effect", "execute_effect", "reconcile_effect", "authorize_retry",
+    "submit_approval", "prepare_approval", "reconcile_approval",
+    "PARAMETERS", "EVIDENCE", "WRITES", "FIRE_AT_LOCAL", "NOTIFICATION", "STATUS_EMAIL",
+    "gate_hold_view", "validate_gate_approval", "gate_prompt", "evict_evidence",
+)
+
+
 @dataclass(frozen=True)
 class HandlerCatalog:
     handler_by_key: Mapping[str, StepHandler]
@@ -72,7 +81,20 @@ class HandlerCatalog:
         from dataclasses import replace as _dc_replace
         handlers = {}
         for step in workflow.step_by_key.values():
-            h = _compile_handler(step, resolver(step.phase_id, step.id))
+            mod = resolver(step.phase_id, step.id)
+            cfg_dict = getattr(mod, "CONFIG", None) if mod is not None else None
+            cache_key = (
+                id(step),
+                id(mod),
+                cfg_dict.get("fire_at_local") if isinstance(cfg_dict, Mapping) else None,
+                *(id(getattr(mod, attr, None)) for attr in _HANDLER_CACHE_ATTRS),
+            ) if mod is not None else (id(step), None)
+            h = _HANDLER_CACHE.get(cache_key)
+            if h is None:
+                h = _compile_handler(step, mod)
+                if len(_HANDLER_CACHE) > 2048:
+                    _HANDLER_CACHE.clear()
+                _HANDLER_CACHE[cache_key] = h
             # Drop optional `UIFailureContribution` scopes only when the owning phase exists
             # in `workflow.phase_by_id` and its optional reminder step was omitted from `phases.yaml`.
             filtered_scopes = tuple(
@@ -115,7 +137,7 @@ def _compile_handler(step: StepDefinition, module: object | None) -> StepHandler
         )
     expected_kind = {
         StepKind.AUTO: "agent",
-        StepKind.EXTERNAL: "scout",
+        StepKind.EXTERNAL: "external",
         StepKind.HUMAN_ACTION: "human",
         StepKind.ATTESTATION: "attest",
         StepKind.APPROVAL_GATE: "gate",

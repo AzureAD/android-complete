@@ -1,0 +1,692 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  ReleaseBridge,
+  parseWindowSlots,
+  computeSchedulerTiming,
+  diffSnapshotsForAlerts,
+} from '../src/release-bridge.mjs';
+import { AgencyAcpBridge } from '../src/acp-bridge.mjs';
+import { createAppServer } from '../src/server.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SCRATCH_ROOT = path.join(__dirname, '.scratch-runs');
+
+async function resetScratchDir(sub) {
+  const dir = path.join(SCRATCH_ROOT, sub);
+  await fs.rm(dir, { recursive: true, force: true });
+  await fs.mkdir(dir, { recursive: true });
+  return dir;
+}
+
+test.after(async () => {
+  await fs.rm(SCRATCH_ROOT, { recursive: true, force: true });
+});
+
+function makeSnapshot(releaseId = '2026-12', stepStatus = 'in_flight', extra = {}) {
+  return {
+    release_id: releaseId,
+    ccd: '2026-12-09',
+    owner_email: 'pedroro@microsoft.com',
+    active_profile: 'test',
+    lifecycle_status: 'active',
+    halted: false,
+    cancelled: false,
+    done: 5,
+    total: 64,
+    percent: 8,
+    updated_at: '2026-12-03T18:30:00Z',
+    focus_key: 'build_verify.auth_ecs_ui',
+    top_cards: {},
+    entry_gate: {
+      signed: true,
+      active: false,
+      blocked: false,
+      done: 12,
+      total: 12,
+      summary: '12 / 12 signed off',
+      items: [
+        { id: 'ado_access', name: 'ADO Access', verify: 'auto', satisfied: true, status: 'done', message: 'OK' },
+      ],
+    },
+    phases: [
+      {
+        num: 2,
+        id: 'build_verify',
+        name: 'Build & Lib Verification',
+        visual_state: 'current',
+        done: 5,
+        total: 9,
+        steps: [
+          {
+            key: 'build_verify.auth_ecs_ui',
+            phase: 'build_verify',
+            id: 'auth_ecs_ui',
+            name: 'Authenticator ECS UI automation',
+            kind: 'automated',
+            status: stepStatus,
+            raw_status: stepStatus,
+            note: stepStatus === 'blocked' ? '2 shards failed' : 'Running',
+            parameter_fields: [{ name: 'test_build_id', cli_name: 'test-build-id', required: false, description: '' }],
+            recommended_skills: [{ skill: 'release-helper', label: 'Diagnose', prompt: 'Check UI run' }],
+            data: {},
+          },
+        ],
+      },
+    ],
+    ...extra,
+  };
+}
+
+test('parseWindowSlots and computeSchedulerTiming handle 07:00-19:00/2h slots accurately', () => {
+  const slots = parseWindowSlots('07:00-19:00/2h');
+  assert.deepEqual(slots, ['07:00', '09:00', '11:00', '13:00', '15:00', '17:00', '19:00']);
+
+  // Before 07:00 -> no due slot, next is 07:00
+  const early = computeSchedulerTiming(new Date(2026, 11, 3, 6, 30, 0), '07:00-19:00/2h', null);
+  assert.equal(early.dueSlot, null);
+  assert.equal(early.nextSlot, '07:00');
+
+  // At 09:10 -> 09:00 is due, next is 11:00
+  const morning = computeSchedulerTiming(new Date(2026, 11, 3, 9, 10, 0), '07:00-19:00/2h', null);
+  assert.equal(morning.dueSlot, '09:00');
+  assert.equal(morning.dueSlotKey, '2026-12-03@09:00');
+  assert.equal(morning.nextSlot, '11:00');
+
+  // Same 09:00 slot already executed -> not due again
+  const repeat = computeSchedulerTiming(
+    new Date(2026, 11, 3, 9, 45, 0),
+    '07:00-19:00/2h',
+    '2026-12-03@09:00'
+  );
+  assert.equal(repeat.dueSlot, null);
+  assert.equal(repeat.nextSlot, '11:00');
+
+  // Late night (22:15) outside 07:00-19:00/2h window -> not due, next is tomorrow 07:00
+  const night = computeSchedulerTiming(new Date(2026, 11, 3, 22, 15, 0), '07:00-19:00/2h', null);
+  assert.equal(night.dueSlot, null);
+  assert.equal(night.nextSlot, '07:00');
+});
+
+test('diffSnapshotsForAlerts detects new transitions to blocked or gate without false repeats', () => {
+  const s1 = makeSnapshot('2026-12', 'in_flight');
+  const s2 = makeSnapshot('2026-12', 'blocked');
+  const s3 = makeSnapshot('2026-12', 'gate');
+
+  assert.deepEqual(diffSnapshotsForAlerts(null, s2), []);
+
+  const blockedAlerts = diffSnapshotsForAlerts(s1, s2);
+  assert.equal(blockedAlerts.length, 1);
+  assert.equal(blockedAlerts[0].kind, 'blocked');
+  assert.equal(blockedAlerts[0].key, 'build_verify.auth_ecs_ui');
+
+  // Repeated blocked snapshot produces 0 duplicate alerts
+  assert.deepEqual(diffSnapshotsForAlerts(s2, s2), []);
+
+  // Transition to gate produces gate alert
+  const gateAlerts = diffSnapshotsForAlerts(s2, s3);
+  assert.equal(gateAlerts.length, 1);
+  assert.equal(gateAlerts[0].kind, 'gate');
+});
+
+test('ReleaseBridge correlates JSON-RPC stdio frames across chunks and auto-restarts on worker exit', async () => {
+  const runsRoot = await resetScratchDir('stdio-framing');
+  let spawnCount = 0;
+  let activeChild = null;
+
+  const fakeSpawn = () => {
+    spawnCount += 1;
+    const proc = new EventEmitter();
+    proc.pid = 4000 + spawnCount;
+    proc.killed = false;
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.kill = () => {
+      proc.killed = true;
+      proc.emit('close', 0);
+    };
+
+    let inBuf = '';
+    let outChain = Promise.resolve();
+    proc.stdin.on('data', (chunk) => {
+      inBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = inBuf.indexOf('\n')) !== -1) {
+        const line = inBuf.slice(0, nl).trim();
+        inBuf = inBuf.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        const respObj =
+          req.method === 'ping'
+            ? { jsonrpc: '2.0', id: req.id, result: { ok: true, worker: spawnCount } }
+            : {
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { ok: true, echoedMethod: req.method, params: req.params, worker: spawnCount },
+              };
+        const serialized = JSON.stringify(respObj) + '\n';
+        const mid = Math.floor(serialized.length / 2);
+        // Emit each line in two sequential chunks without interleaving separate JSON lines
+        outChain = outChain.then(
+          () =>
+            new Promise((resolve) => {
+              proc.stdout.write(serialized.slice(0, mid));
+              setTimeout(() => {
+                proc.stdout.write(serialized.slice(mid));
+                resolve();
+              }, 4);
+            })
+        );
+      }
+    });
+
+    activeChild = proc;
+    return proc;
+  };
+
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => path.resolve(__dirname, '..', '..'),
+    getRunsRoot: () => runsRoot,
+    spawnImpl: fakeSpawn,
+  });
+
+  try {
+    await bridge.start({ enableWatcher: false, enableScheduler: false });
+    assert.equal(spawnCount, 1);
+
+    const [r1, r2] = await Promise.all([
+      bridge.call('list_releases'),
+      bridge.call('snapshot', { release: '2026-12' }),
+    ]);
+    assert.equal(r1.echoedMethod, 'list_releases');
+    assert.equal(r2.params.release, '2026-12');
+    assert.equal(r1.worker, 1);
+
+    // Simulate unexpected worker exit and verify transparent restart on next read call
+    activeChild.emit('close', 1);
+    const r3 = await bridge.call('list_releases');
+    assert.equal(spawnCount, 2);
+    assert.equal(r3.worker, 2);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test('ReleaseBridge persistent scheduler drains active non-halted releases and writes console-scheduler.json', async () => {
+  const runsRoot = await resetScratchDir('scheduler');
+  const calls = [];
+  let fakeNow = new Date(2026, 11, 3, 13, 5, 0); // 13:05 local -> 13:00 slot due
+
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => path.resolve(__dirname, '..', '..'),
+    getRunsRoot: () => runsRoot,
+    nowFn: () => fakeNow,
+    rpcHandler: async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'list_releases') {
+        return {
+          ok: true,
+          releases: [
+            { release_id: '2026-12', lifecycle_status: 'active' },
+            { release_id: '2026-11', lifecycle_status: 'completed' },
+            { release_id: '2026-10', lifecycle_status: 'active' },
+          ],
+        };
+      }
+      if (method === 'snapshot') {
+        if (params.release === '2026-10') {
+          return { ok: true, snapshot: makeSnapshot('2026-10', 'pending', { halted: true }) };
+        }
+        return { ok: true, snapshot: makeSnapshot(params.release, 'ready', { halted: false }) };
+      }
+      if (method === 'drain') {
+        return { ok: true, result: { drained: 2 }, snapshot: makeSnapshot(params.release, 'done') };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    await bridge.start({ enableWatcher: false, enableScheduler: false });
+    const firstTick = await bridge.checkAndRunScheduledDrain();
+    assert.equal(firstTick.ran, true);
+    assert.equal(firstTick.slot, '13:00');
+    assert.deepEqual(
+      firstTick.drainedReleases.map((d) => d.release_id),
+      ['2026-12']
+    );
+
+    const drainCalls = calls.filter((c) => c.method === 'drain');
+    assert.equal(drainCalls.length, 1);
+    assert.deepEqual(drainCalls[0].params, {
+      release: '2026-12',
+      trigger: 'scheduled',
+      deliver: true,
+    });
+
+    // Persisted console-scheduler.json has lastRunAt & nextSlot=15:00
+    const savedRaw = JSON.parse(await fs.readFile(path.join(runsRoot, 'console-scheduler.json'), 'utf8'));
+    assert.equal(savedRaw.enabled, true);
+    assert.equal(savedRaw.nextSlot, '15:00');
+    assert.ok(savedRaw.lastRunAt);
+
+    // Second check in same 13:00 slot does not re-drain
+    const secondTick = await bridge.checkAndRunScheduledDrain();
+    assert.equal(secondTick.ran, false);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test('ReleaseBridge fs.watch emits release_updated and owner_alert when release-state.json changes', async () => {
+  const runsRoot = await resetScratchDir('watcher');
+  const relDir = path.join(runsRoot, '2026-12');
+  await fs.mkdir(relDir, { recursive: true });
+
+  let currentStepStatus = 'in_flight';
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => path.resolve(__dirname, '..', '..'),
+    getRunsRoot: () => runsRoot,
+    watchDebounceMs: 40,
+    rpcHandler: async (method, params) => {
+      if (method === 'snapshot') {
+        return { ok: true, snapshot: makeSnapshot(params.release, currentStepStatus) };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    await bridge.start({ enableWatcher: true, enableScheduler: false });
+    // Seed initial snapshot so subsequent blocked state triggers owner_alert diff
+    await bridge.call('snapshot', { release: '2026-12' }, { emitUpdates: false });
+
+    const eventsPromise = new Promise((resolve) => {
+      let updatedEvt = null;
+      let alertEvt = null;
+      const checkDone = () => {
+        if (updatedEvt && alertEvt) resolve({ updatedEvt, alertEvt });
+      };
+      bridge.once('release_updated', (e) => {
+        updatedEvt = e;
+        checkDone();
+      });
+      bridge.once('owner_alert', (a) => {
+        alertEvt = a;
+        checkDone();
+      });
+    });
+
+    currentStepStatus = 'blocked';
+    await fs.writeFile(path.join(relDir, 'release-state.json'), '{"updated":true}\n', 'utf8');
+
+    const { updatedEvt, alertEvt } = await Promise.race([
+      eventsPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Watcher event timeout')), 3000)),
+    ]);
+
+    assert.equal(updatedEvt.release_id, '2026-12');
+    assert.equal(alertEvt.kind, 'blocked');
+    assert.equal(alertEvt.key, 'build_verify.auth_ecs_ui');
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler, and /skill-run accurately', async () => {
+  const runsRoot = await resetScratchDir('http-server');
+  const rpcCalls = [];
+  const acpCalls = [];
+  let activeProfile = 'test';
+  let currentSnap = makeSnapshot('2026-12', 'in_flight');
+
+  const releaseBridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => path.resolve(__dirname, '..', '..'),
+    getRunsRoot: () => runsRoot,
+    rpcHandler: async (method, params) => {
+      rpcCalls.push({ method, params });
+      if (method === 'list_releases') {
+        return {
+          ok: true,
+          active_profile: activeProfile,
+          releases: [{ release_id: '2026-12', ccd: '2026-12-09', percent: 8, done: 5, total: 64 }],
+          candidates: [{ release_id: '2026-12', ccd: '2026-12-09', recommended: true }],
+        };
+      }
+      if (method === 'init_release') {
+        return { ok: true, result: { release_id: params.release }, snapshot: makeSnapshot(params.release, 'pending') };
+      }
+      if (method === 'set_profile') {
+        activeProfile = params.profile;
+        currentSnap = { ...currentSnap, active_profile: activeProfile };
+        return { ok: true, result: { profile: activeProfile }, snapshot: currentSnap };
+      }
+      if (method === 'snapshot') {
+        if (params.release === 'missing') return { ok: false, error: 'Not found' };
+        return { ok: true, snapshot: currentSnap };
+      }
+      if (method === 'drain') {
+        currentSnap = makeSnapshot('2026-12', 'blocked');
+        return { ok: true, result: { drained: 1, blocked: 1 }, snapshot: currentSnap };
+      }
+      if (method === 'record_skill_report') {
+        return { ok: true, snapshot: currentSnap };
+      }
+      return { ok: true, result: { method, ...params }, snapshot: currentSnap };
+    },
+  });
+  await releaseBridge.start({ enableWatcher: false, enableScheduler: false });
+
+  const acpBridge = new AgencyAcpBridge({
+    getWorkspaceRoot: () => path.resolve(__dirname, '..', '..', '..'),
+    mockRunner: async ({ prompt, onEvent }) => {
+      acpCalls.push(prompt);
+      onEvent({
+        type: 'session_update',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc_1',
+          title: 'kusto_query',
+          kind: 'mcp',
+          status: 'completed',
+        },
+      });
+      onEvent({
+        type: 'session_update',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            text: 'Rollout looks healthy. Generated C:\\Users\\pedroro\\android-release-reports\\dec-2026-prod25.html',
+          },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  const { server } = createAppServer({ acpBridge, releaseBridge });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Static UI serves Releases Mission Control shell with unified Contextual Copilot (no left Chats/Skills tabs)
+    const htmlRes = await fetch(`${baseUrl}/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    assert.match(htmlText, /data-tab="releases"/);
+    assert.match(htmlText, /data-tab="mcps"/);
+    assert.doesNotMatch(htmlText, /data-tab="chats"/);
+    assert.doesNotMatch(htmlText, /data-tab="skills"/);
+    assert.match(htmlText, /Contextual Copilot/);
+    assert.match(htmlText, /id="acpModelSelect"/);
+    assert.match(htmlText, /id="acpContextBadge"/);
+
+    // 2. GET /api/releases returns list + scheduler
+    const listRes = await fetch(`${baseUrl}/api/releases`).then((r) => r.json());
+    assert.equal(listRes.ok, true);
+    assert.equal(listRes.releases.length, 1);
+    assert.equal(listRes.scheduler.window, '07:00-19:00/2h');
+
+    // 3. GET /api/releases/:id + 404 handling
+    const snapRes = await fetch(`${baseUrl}/api/releases/2026-12`).then((r) => r.json());
+    assert.equal(snapRes.ok, true);
+    assert.equal(snapRes.snapshot.release_id, '2026-12');
+
+    const missingRes = await fetch(`${baseUrl}/api/releases/missing`);
+    assert.equal(missingRes.status, 404);
+
+    // 4. Open SSE listener on /api/releases/events and trigger mutating drain -> verify release_updated + owner_alert
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/releases/events?release=2026-12`, {
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const sseReader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseAccum = '';
+
+    const readUntil = async (predicate) => {
+      while (!predicate(sseAccum)) {
+        const { value, done } = await sseReader.read();
+        if (done) break;
+        sseAccum += decoder.decode(value, { stream: true });
+      }
+    };
+
+    await readUntil((txt) => txt.includes('event: snapshot'));
+
+    // Trigger drain which transitions auth_ecs_ui from in_flight -> blocked
+    const drainRes = await fetch(`${baseUrl}/api/releases/2026-12/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'drain', deliver: true }),
+    }).then((r) => r.json());
+    assert.equal(drainRes.ok, true);
+
+    await readUntil((txt) => txt.includes('event: release_updated') && txt.includes('event: owner_alert'));
+    assert.match(sseAccum, /"kind":"blocked"/);
+    sseAbort.abort();
+
+    // 5. POST /api/releases/scheduler & /api/releases/profile & /api/releases/init
+    const schedRes = await fetch(`${baseUrl}/api/releases/scheduler`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    }).then((r) => r.json());
+    assert.equal(schedRes.scheduler.enabled, false);
+
+    const profRes = await fetch(`${baseUrl}/api/releases/profile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile: 'prod', release: '2026-12' }),
+    }).then((r) => r.json());
+    assert.equal(profRes.ok, true);
+    assert.equal(profRes.snapshot.active_profile, 'prod');
+
+    const initRes = await fetch(`${baseUrl}/api/releases/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ release: '2027-01', ccd: '2027-01-13' }),
+    }).then((r) => r.json());
+    assert.equal(initRes.ok, true);
+
+    // 6. POST /api/releases/:id/action routes rerun_step with dynamic params and rejects invalid methods
+    const rerunRes = await fetch(`${baseUrl}/api/releases/2026-12/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        method: 'rerun_step',
+        phase: 'build_verify',
+        step: 'auth_ecs_ui',
+        reason: 'Flank retry',
+        params: { test_build_id: '1085140' },
+      }),
+    }).then((r) => r.json());
+    assert.equal(rerunRes.ok, true);
+    assert.equal(rerunRes.result.params.test_build_id, '1085140');
+
+    const badActionRes = await fetch(`${baseUrl}/api/releases/2026-12/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'drop_database' }),
+    });
+    assert.equal(badActionRes.status, 400);
+
+    // 7. POST /api/releases/:id/skill-run streams SSE chunks and calls record_skill_report with extracted .html URL
+    const skillRes = await fetch(`${baseUrl}/api/releases/2026-12/skill-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        skill: 'release-monitoring-report',
+        phase: 'monitor',
+        step: 'prod_25_play_store',
+        prompt: 'Check 5% ring vitals before widening to 25%',
+      }),
+    });
+    assert.equal(skillRes.status, 200);
+    const skillSseText = await skillRes.text();
+    assert.match(skillSseText, /event: started/);
+    assert.match(skillSseText, /event: tool_call/);
+    assert.match(skillSseText, /event: chunk/);
+    assert.match(skillSseText, /event: done/);
+
+    assert.equal(acpCalls.length, 1);
+    assert.ok(acpCalls[0].startsWith('/release-monitoring-report '));
+    assert.match(acpCalls[0], /Do NOT print full release status tables/);
+
+    const recordCall = rpcCalls.find((c) => c.method === 'record_skill_report');
+    assert.ok(recordCall, 'Expected record_skill_report RPC call');
+    assert.equal(recordCall.params.release, '2026-12');
+    assert.equal(recordCall.params.phase, 'monitor');
+    assert.equal(recordCall.params.step, 'prod_25_play_store');
+    assert.equal(recordCall.params.skill, 'release-monitoring-report');
+    assert.match(recordCall.params.url, /\/api\/releases\/report\?path=/);
+
+    // 8. Multi-turn Contextual Copilot reuses sessionId, passes modelId and contextSummary
+    const startedMatch = skillSseText.match(/event: started\ndata: ([^\n]+)/);
+    assert.ok(startedMatch, 'Expected started event with sessionId');
+    const firstSessionId = JSON.parse(startedMatch[1]).sessionId;
+    assert.ok(firstSessionId);
+
+    const followUpRes = await fetch(`${baseUrl}/api/releases/2026-12/skill-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Why is localization_pr blocked?',
+        phase: 'ccd',
+        step: 'localization_pr',
+        sessionId: firstSessionId,
+        modelId: 'claude-sonnet-5.5',
+        contextSummary: 'Release: 2026-12 | Selected Step: ccd.localization_pr (blocked)',
+      }),
+    });
+    assert.equal(followUpRes.status, 200);
+    const followUpSse = await followUpRes.text();
+    assert.match(followUpSse, new RegExp(`"sessionId":"${firstSessionId}"`));
+    assert.match(followUpSse, /"modelId":"claude-sonnet-5\.5"/);
+    assert.match(acpCalls[1], /Selected Step: ccd\.localization_pr \(blocked\)/);
+    assert.match(acpCalls[1], /Operate READ-ONLY by default/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await Promise.allSettled([acpBridge.shutdown(), releaseBridge.shutdown()]);
+  }
+});
+
+test('ReleaseBridge talks live to Python orchestrator.cli console-rpc --stdio worker', async () => {
+  const runsRoot = await resetScratchDir('live-python-rpc');
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => path.resolve(__dirname, '..', '..'),
+    getRunsRoot: () => runsRoot,
+  });
+
+  try {
+    await bridge.start({ enableWatcher: false, enableScheduler: false });
+    const ping = await bridge.call('ping');
+    assert.equal(ping.ok, true);
+    assert.equal(ping.service, 'release-console-rpc');
+
+    const list = await bridge.call('list_releases');
+    assert.equal(list.ok, true);
+    assert.ok(Array.isArray(list.releases));
+    assert.ok(Array.isArray(list.candidates));
+    assert.ok(list.candidates.length >= 1);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test('ReleaseBridge watches config, steps, and console/public for live UI refreshes', async () => {
+  const scratchRoot = await resetScratchDir('live-watch-refresh');
+  const runsRoot = path.join(scratchRoot, 'runs');
+  const agentRoot = path.join(scratchRoot, 'agent');
+  await fs.mkdir(path.join(agentRoot, 'config'), { recursive: true });
+  await fs.mkdir(path.join(agentRoot, 'steps', 'ccd'), { recursive: true });
+  await fs.mkdir(path.join(agentRoot, 'console', 'public'), { recursive: true });
+
+  let snapVersion = 1;
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => agentRoot,
+    getRunsRoot: () => runsRoot,
+    watchDebounceMs: 40,
+    rpcHandler: async (method, params) => {
+      if (method === 'list_releases') {
+        return { ok: true, releases: [{ release_id: '2026-12' }] };
+      }
+      if (method === 'snapshot') {
+        return {
+          ok: true,
+          snapshot: {
+            ...makeSnapshot(params.release || '2026-12', 'in_flight'),
+            version: snapVersion,
+          },
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  const acpBridge = new AgencyAcpBridge({
+    getWorkspaceRoot: () => scratchRoot,
+    mockRunner: async () => ({ stopReason: 'end_turn' }),
+  });
+  const { server } = createAppServer({ acpBridge, releaseBridge: bridge });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    await bridge.start({ enableWatcher: true, enableScheduler: false });
+
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/releases/events?release=2026-12`, {
+      signal: sseAbort.signal,
+    });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = '';
+    const readUntil = async (predicate) => {
+      while (!predicate(sseBuf)) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true });
+      }
+    };
+
+    await readUntil((txt) => txt.includes('event: snapshot'));
+
+    // 1. Trigger config/phases.yaml change -> expect release_updated over SSE
+    snapVersion = 2;
+    bridge._onWorkflowFileChange('config', 'phases.yaml');
+    await readUntil((txt) => txt.includes('event: release_updated') && txt.includes('fs_watch:config/phases.yaml'));
+    assert.match(sseBuf, /"version":2/);
+
+    // 2. Ignored bytecode/temp files should not emit events
+    let spurious = 0;
+    const onUpdate = () => { spurious += 1; };
+    bridge.on('release_updated', onUpdate);
+    bridge._onWorkflowFileChange('steps', '__pycache__/localization_pr.cpython-312.pyc');
+    bridge._onWorkflowFileChange('config', 'phases.yaml.tmp');
+    await new Promise((r) => setTimeout(r, 90));
+    bridge.off('release_updated', onUpdate);
+    assert.equal(spurious, 0);
+
+    // 3. Trigger console/public/releases.js change -> expect assets_updated over SSE
+    bridge._onPublicAssetChange('releases.js');
+    await readUntil((txt) => txt.includes('event: assets_updated'));
+    assert.match(sseBuf, /"file":"releases\.js"/);
+
+    sseAbort.abort();
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await Promise.allSettled([acpBridge.shutdown(), bridge.shutdown()]);
+  }
+});
+
+
