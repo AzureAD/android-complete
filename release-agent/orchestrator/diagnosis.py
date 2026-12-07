@@ -1414,7 +1414,17 @@ def pending_diagnosis_targets(
         if check_step_id == "rc_report_gate" and step.phase_id == "build_verify":
             sig = compute_step_failure_signature(orch, runs_root, "build_verify", "rc_report_gate")
         elif rec.status == "blocked":
-            sig = compute_step_failure_signature(orch, runs_root, step.phase_id, step.id)
+            # An open localization PR waiting for owner merge is an expected human action, not a build failure.
+            if (
+                step.phase_id == "ccd"
+                and step.id == "localization_pr"
+                and isinstance(rec.data, dict)
+                and rec.data.get("pr_id")
+                and str(rec.data.get("pr_status") or "").strip().lower() in ("active", "open")
+            ):
+                sig = None
+            else:
+                sig = compute_step_failure_signature(orch, runs_root, step.phase_id, step.id)
         else:
             sig = None
         if not sig:

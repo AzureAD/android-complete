@@ -271,6 +271,12 @@ export function createAppServer({
       return sendJson(res, 200, { ok: true, scheduler });
     }
 
+    // POST /api/releases/scheduler/tick (used by Windows Task Scheduler wake-drain helper)
+    if (req.method === 'POST' && pathname === '/api/releases/scheduler/tick') {
+      const result = await releases.checkAndRunScheduledDrain();
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+
     // GET /api/releases/report?path=... (serves generated local HTML reports safely)
     if (req.method === 'GET' && pathname === '/api/releases/report') {
       const rawPath = url.searchParams.get('path') || '';

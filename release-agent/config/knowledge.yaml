@@ -466,3 +466,24 @@ partner.review_times:
   links:
   - name: Table of Google Play Console Review Times
     url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/table-of-google-play-console-review-times
+cleanup.remove_local_autostart:
+  summary: Unregister the local Release Console auto-start and wake-drain scheduled tasks from this machine.
+  what: 'Removes the Windows Task Scheduler entries (`AndroidReleaseConsole-AutoStart` and
+    `AndroidReleaseConsole-WakeDrain`) installed at the start of the release so your laptop no longer
+    auto-starts the Release Console daemon or wakes on the 07:00–19:00/2h drain schedule once your
+    release rotation is complete.
+    '
+  who: 'The release owner runs the cleanup script once all release phases and partner store tracking
+    are complete, then marks this step done.
+    '
+  where:
+  - 'Cleanup script: `release-agent\setup\uninstall-autostart.ps1`'
+  how: 'Run `powershell -ExecutionPolicy Bypass -File release-agent\setup\uninstall-autostart.ps1` from
+    the `android-complete` repo root (add `-StopServer` if you also want to stop the running local
+    Console daemon on port 4317), then mark this step complete.
+    '
+  faqs:
+  - q: Will removing the scheduled tasks delete `.release-runs/` history?
+    a: No. It only unregisters the two Windows Scheduled Tasks (`AndroidReleaseConsole-AutoStart` and
+      `AndroidReleaseConsole-WakeDrain`); your `.release-runs/` logs and state remain intact.
+

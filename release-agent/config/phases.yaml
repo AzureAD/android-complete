@@ -111,5 +111,12 @@ phases:
       - { id: approvals, name: "Track partner approvals + final notice", kind: human_action, depends_on: [china, samsung, ngms] }
       - { id: review_times, name: "Maintain review-times table", kind: human_action, depends_on: [approvals] }
 
+  - id: cleanup
+    checklist_phase: 10
+    name: "Machine Cleanup & Teardown"
+    depends_on: [partner]
+    steps:
+      - { id: remove_local_autostart, name: "Remove local auto-start & wake-drain scheduled tasks", kind: human_action, depends_on: [partner.review_times] }
+
 
 

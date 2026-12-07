@@ -148,7 +148,7 @@ def test_console_rpc_actions_and_skill_report_persistence():
 
         skipped = console_rpc.handle_rpc(
             "skip_step",
-            {"release": "2026-12", "phase": "preflight", "step": "notice", "reason": "Handled manually"},
+            {"release": "2026-12", "phase": "preflight", "step": "notice", "reason": "Handled manually", "auto_drain": False},
             runs_root=tmp,
             config_path=CONFIG,
         )
@@ -354,6 +354,7 @@ def test_board_snapshot_classifies_step_types_and_scheduled_transitions():
     assert by_p0["notice"]["step_type"] == "auto_notification"
     assert by_p0["notice"]["auto_drainable"] is True
     assert by_p0["notice"]["status"] == "ready"
+    assert by_p0["notice"]["parameter_fields"] == []
 
     assert by_p0["breaking"]["step_type"] == "automated"
     assert by_p0["breaking"]["auto_drainable"] is True
@@ -377,6 +378,7 @@ def test_board_snapshot_classifies_step_types_and_scheduled_transitions():
     assert by_p1["final_reminder"]["status"] == "scheduled"
     assert by_p1["final_reminder"]["available_at"] == "2026-12-07"
     assert by_p1["final_reminder"]["auto_drainable"] is True
+    assert by_p1["final_reminder"]["parameter_fields"] == []
     assert by_p1["localization"]["step_type"] == "automated"
     assert by_p1["localization"]["auto_drainable"] is True
     assert by_p1["localization"]["requires_approval"] is False
@@ -397,6 +399,110 @@ def test_board_snapshot_classifies_step_types_and_scheduled_transitions():
     assert by_p2["rc_report_gate"]["step_type"] == "approval_gate"
     assert by_p2["rc_report_gate"]["auto_drainable"] is False
     assert by_p2["rc_report_gate"]["status"] == "scheduled"
+
+    p10 = next(p for p in snap["phases"] if p["id"] == "cleanup")
+    assert p10["num"] == 10
+    assert any(s["id"] == "remove_local_autostart" for s in p10["steps"])
+
+
+def test_console_rpc_drain_auto_finalizes_awaiting_host_work(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_invoke(argv):
+        calls.append(list(argv))
+        if "--finalize-run" not in argv:
+            return 0, {"status": "awaiting_host_work", "run_id": "drain-test-123", "finalized": False}
+        return 0, {"status": "parked", "run_id": "drain-test-123", "finalized": True}
+
+    monkeypatch.setattr(console_rpc, "_invoke_cli_json", fake_invoke)
+    monkeypatch.setattr(console_rpc, "_load_snapshot", lambda *_a, **_kw: {"release_id": "2026-12-07"})
+
+    res = console_rpc.handle_rpc(
+        "drain",
+        {"release": "2026-12-07", "trigger": "scheduled", "deliver": True},
+        runs_root=".",
+        config_path=CONFIG,
+    )
+    assert res["ok"] is True
+    assert res["result"]["finalized"] is True
+    assert len(calls) == 2
+    assert "--finalize-run" in calls[1] and "drain-test-123" in calls[1]
+    assert "--deliver" in calls[1]
+
+
+def test_pending_diagnosis_skips_open_localization_pr():
+    from orchestrator import diagnosis as DIAG
+
+    st = _signed_state(release_id="2026-12-07", ccd="2026-12-07")
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 7))
+    for s in orch.workflow.phase("preflight").steps:
+        st.set_step("preflight", s.id, StepState(status="done"))
+    for sid in ("final_reminder", "pr_reminder", "localization"):
+        st.set_step("ccd", sid, StepState(status="done"))
+    st.set_step(
+        "ccd",
+        "localization_pr",
+        StepState(
+            status="blocked",
+            note="Localization PR #18224745 is open and not yet merged (ADO status: active).",
+            data={"pr_id": "18224745", "pr_status": "active", "build_id": "195067625"},
+        ),
+    )
+    targets = DIAG.pending_diagnosis_targets(orch, ".", CONFIG)
+    assert targets == []
+
+
+def test_attest_readiness_and_complete_manually_auto_drain_next_phase(monkeypatch):
+    calls: list[list[str]] = []
+    signed_flag = {"signed": False}
+
+    def fake_invoke(argv):
+        calls.append(list(argv))
+        return 0, {"ok": True}
+
+    monkeypatch.setattr(console_rpc, "_invoke_cli_json", fake_invoke)
+    monkeypatch.setattr(console_rpc, "_gate_is_signed", lambda *_a, **_kw: signed_flag["signed"])
+    monkeypatch.setattr(console_rpc, "_load_snapshot", lambda *_a, **_kw: {"release_id": "2026-12-07"})
+
+    # 1. Attesting an intermediate readiness item (gate not yet signed) should NOT trigger drain
+    res1 = console_rpc.handle_rpc(
+        "attest_readiness",
+        {"release": "2026-12-07", "item": "saw_ame"},
+        runs_root=".",
+        config_path=CONFIG,
+    )
+    assert res1["ok"] is True
+    assert len(calls) == 1 and "sign" in calls[0]
+
+    # 2. Attesting the final readiness item (gate now signed) MUST automatically drain into Phase 0
+    signed_flag["signed"] = True
+    res2 = console_rpc.handle_rpc(
+        "attest_readiness",
+        {"release": "2026-12-07", "item": "yubikey"},
+        runs_root=".",
+        config_path=CONFIG,
+    )
+    assert res2["ok"] is True
+    assert len(calls) == 3
+    assert "sign" in calls[1]
+    assert "drain" in calls[2] and "--deliver" in calls[2]
+
+    # 3. Completing a human step (e.g. preflight.vitals) MUST automatically drain into Phase 1
+    with tempfile.TemporaryDirectory() as tmp:
+        st = _signed_state("2026-12-07", "2026-12-07")
+        os.makedirs(os.path.join(tmp, "2026-12-07"), exist_ok=True)
+        C.save_state(st, tmp, "2026-12-07")
+        calls.clear()
+        res3 = console_rpc.handle_rpc(
+            "complete_manually",
+            {"release": "2026-12-07", "phase": "preflight", "step": "vitals", "note": "Vitals checked"},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert res3["ok"] is True
+        assert len(calls) == 2
+        assert "done" in calls[0]
+        assert "drain" in calls[1] and "--deliver" in calls[1]
 
 
 def test_console_rpc_rerun_step_and_preview_notification_do_not_pass_invalid_json_flag(monkeypatch):

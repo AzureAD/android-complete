@@ -53,6 +53,40 @@ def _invoke_cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
     return code, parsed
 
 
+def _run_drain_with_finalize(
+    base_flags: list[str],
+    release: str,
+    *,
+    deliver: bool = True,
+    scheduled: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    argv = [*base_flags, "drain", "--release", release, "--json"]
+    if deliver:
+        argv.append("--deliver")
+    if scheduled:
+        argv.insert(0, "--scheduled")
+    code, out = _invoke_cli_json(argv)
+    if code == 0 and isinstance(out, dict) and out.get("status") == "awaiting_host_work" and out.get("run_id"):
+        fin_argv = [*base_flags, "drain", "--release", release, "--finalize-run", str(out["run_id"]), "--json"]
+        if deliver:
+            fin_argv.append("--deliver")
+        if scheduled:
+            fin_argv.insert(0, "--scheduled")
+        fin_code, fin_out = _invoke_cli_json(fin_argv)
+        if fin_code == 0 and isinstance(fin_out, dict):
+            out = fin_out
+        code = fin_code
+    return code, out
+
+
+def _gate_is_signed(runs_root: str, config_path: str, release: str) -> bool:
+    try:
+        _, orch = C.load_orch(runs_root, release, config_path)
+        return bool(orch.gate.signed)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _load_snapshot(runs_root: str, config_path: str, release: str) -> dict[str, Any]:
     with C.state_lock(runs_root, release):
         _, orch = C.load_orch(runs_root, release, config_path)
@@ -201,6 +235,8 @@ def handle_rpc(
         if p.get("note"):
             argv.extend(["--note", str(p["note"])])
         code, out = _invoke_cli_json(argv)
+        if code == 0 and p.get("auto_drain", True) and _gate_is_signed(runs_root, config_path, release):
+            _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "resolve_readiness_item":
@@ -210,6 +246,8 @@ def handle_rpc(
         flag = "--reason" if mode == "waived" else "--note"
         reason = str(p.get("reason") or p.get("note") or "Confirmed manually in Release Console")
         code, out = _invoke_cli_json([*base_flags, verb, "--release", release, "--item", item, flag, reason])
+        if code == 0 and p.get("auto_drain", True) and _gate_is_signed(runs_root, config_path, release):
+            _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "set_ccd":
@@ -235,12 +273,9 @@ def handle_rpc(
         }
 
     if method == "drain":
-        argv = [*base_flags, "drain", "--release", release, "--json"]
-        if p.get("deliver", True):
-            argv.append("--deliver")
-        if p.get("trigger") == "scheduled":
-            argv.insert(0, "--scheduled")
-        code, out = _invoke_cli_json(argv)
+        deliver = bool(p.get("deliver", True))
+        scheduled = p.get("trigger") == "scheduled"
+        code, out = _run_drain_with_finalize(base_flags, release, deliver=deliver, scheduled=scheduled)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "approve_gate":
@@ -273,12 +308,16 @@ def handle_rpc(
                 *base_flags, "approve-orchestrator-gate", "--release", release,
                 "--phase", phase, "--step", step, "--comment", comment, "--review-hash", r_hash,
             ])
+            if code == 0 and p.get("auto_drain", True):
+                _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
             return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
         argv = [*base_flags, "approve", "--release", release, "--comment", comment, "--json"]
         if p.get("override_threshold"):
             argv.append("--override-threshold")
         code, out = _invoke_cli_json(argv)
+        if code == 0 and p.get("auto_drain", True):
+            _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "deny_gate":
@@ -329,6 +368,8 @@ def handle_rpc(
                 if v is not None and str(v).strip() != "":
                     argv.extend(["--param", f"{k}={v}"])
             code, out = _invoke_cli_json(argv)
+            if code == 0 and p.get("auto_drain", True):
+                _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
             return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
         if write_cmd:
             r_hash = str(p.get("review_hash") or "").strip()
@@ -345,6 +386,8 @@ def handle_rpc(
                 if p.get("manager_approved_by"):
                     argv.extend(["--manager-approved-by", str(p["manager_approved_by"])])
             code, out = _invoke_cli_json(argv)
+            if code == 0 and p.get("auto_drain", True):
+                _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
             return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
         return {"ok": False, "error": f"Step {phase}.{step} has no executable write command."}
 
@@ -362,7 +405,7 @@ def handle_rpc(
                 argv.extend(["--param", f"{k}={v}"])
         code, out = _invoke_cli_json(argv)
         if code == 0 and p.get("auto_drain", True):
-            _invoke_cli_json([*base_flags, "drain", "--release", release, "--deliver", "--json"])
+            _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "skip_step":
@@ -373,6 +416,8 @@ def handle_rpc(
             *base_flags, "skip", "--release", release,
             "--phase", phase, "--step", step, "--reason", reason, "--json",
         ])
+        if code == 0 and p.get("auto_drain", True):
+            _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "complete_manually":
@@ -391,6 +436,8 @@ def handle_rpc(
                 if isinstance(url, str) and url.strip():
                     argv.extend(["--evidence", url.strip()])
         code, out = _invoke_cli_json(argv)
+        if code == 0 and p.get("auto_drain", True):
+            _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method in ("halt", "resume"):

@@ -722,6 +722,9 @@ def _build_drain_journal(
     }
 
 
+_HIDDEN_UI_PARAM_NAMES = frozenset({"variant"})
+
+
 def _step_parameter_fields(handler) -> list[dict[str, Any]]:
     fields_out: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -729,7 +732,7 @@ def _step_parameter_fields(handler) -> list[dict[str, Any]]:
         schema = handler.parameters.get(role)
         for f in getattr(schema, "fields", ()) or ():
             name = getattr(f, "name", None)
-            if not name or name in seen:
+            if not name or name in seen or name in _HIDDEN_UI_PARAM_NAMES:
                 continue
             seen.add(name)
             fields_out.append({

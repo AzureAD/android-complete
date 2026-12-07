@@ -474,13 +474,19 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
     assert.match(sseAccum, /"kind":"blocked"/);
     sseAbort.abort();
 
-    // 5. POST /api/releases/scheduler & /api/releases/profile & /api/releases/init
+    // 5. POST /api/releases/scheduler & /api/releases/scheduler/tick & /api/releases/profile & /api/releases/init
     const schedRes = await fetch(`${baseUrl}/api/releases/scheduler`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: false }),
     }).then((r) => r.json());
     assert.equal(schedRes.scheduler.enabled, false);
+
+    const tickRes = await fetch(`${baseUrl}/api/releases/scheduler/tick`, {
+      method: 'POST',
+    }).then((r) => r.json());
+    assert.equal(tickRes.ok, true);
+    assert.equal(tickRes.ran, false);
 
     const profRes = await fetch(`${baseUrl}/api/releases/profile`, {
       method: 'POST',

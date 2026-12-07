@@ -211,7 +211,7 @@ class WorkflowDefinition:
                 raw_phase,
                 {
                     "id", "name", "anchor", "available", "depends_on", "execution",
-                    "steps", "show_pipeline_runs", "conditional",
+                    "steps", "show_pipeline_runs", "conditional", "checklist_phase",
                 },
                 f"phase {phase_id}",
             )
