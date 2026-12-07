@@ -12,7 +12,7 @@ import { analysisConfiguration, jsonValue, parseConfiguration, parsePlan, shared
 import { nextStep } from "../core/progress.ts";
 import { hash } from "../core/lifecycle-store.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "../providers/provider.ts";
-import { applyLocalFiles, buildDesignSourceManifest, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
+import { applyLocalFiles, buildDesignSourceManifest, compactDesignForDownstream, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
 import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
 import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
 import { digest, pairRevision, riskCategories, rubric, sections, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
@@ -2558,5 +2558,232 @@ test("designRun emits only declared designWorkflow.meta.phases titles while pres
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
         app.close();
         f.cleanup();
+    }
+});
+
+test("compactDesignForDownstream strips redundant prompt bloat while preserving structured design/evidence and non-object inputs", () => {
+    assert.equal(compactDesignForDownstream(null), null);
+    assert.equal(compactDesignForDownstream("minimal"), "minimal");
+    assert.deepEqual(compactDesignForDownstream(["a", 1]), ["a", 1]);
+    assert.deepEqual(compactDesignForDownstream({ recommendation: "GO to Planning" }), { recommendation: "GO to Planning" });
+
+    const original: Record<string, Json> = {
+        recommendation: "GO to Planning",
+        stage0: { revision: "rev-1" },
+        sourceManifest: [{ repository: "common", revision: "abc123" }],
+        design: { summary: "Compact summary", changes: [{ id: "C1" }] },
+        decisionRegister: [{ id: "D1", status: "resolved" }],
+        humanDecisions: [{ id: "H1", choice: "approve" }],
+        pairedDocuments: { detailedMarkdown: "x".repeat(5000), briefMarkdown: "y".repeat(2000) },
+        availableEvidence: [{ id: "E-redundant" }],
+        reviews: [{ round: 0, verdict: "PASS" }],
+        evidence: {
+            summaryMarkdown: "# Redundant prose summary\n" + "z".repeat(2000),
+            references: [{ id: "E1", path: "A.kt" }],
+            facts: [{ statement: "Fact 1", referenceIds: ["E1"] }],
+            sourceVerification: [{ repository: "common", verified: true }],
+            scenarioTraces: [{ id: "T1", status: "verified" }],
+            assumptions: ["A1"],
+            decisionRegister: [{ id: "D1" }],
+            approvalVerification: { verified: true, revision: "rev-1" },
+        },
+    };
+    const compacted = object(compactDesignForDownstream(original), "Compacted design");
+    assert.equal("pairedDocuments" in compacted, false);
+    assert.equal("availableEvidence" in compacted, false);
+    assert.equal("reviews" in compacted, false);
+    assert.deepEqual(compacted.design, original.design);
+    assert.deepEqual(compacted.decisionRegister, original.decisionRegister);
+    assert.deepEqual(compacted.humanDecisions, original.humanDecisions);
+    assert.deepEqual(compacted.stage0, original.stage0);
+    assert.deepEqual(compacted.sourceManifest, original.sourceManifest);
+    const compactedEvidence = object(compacted.evidence, "Compacted evidence");
+    assert.equal("summaryMarkdown" in compactedEvidence, false);
+    assert.deepEqual(compactedEvidence.references, (original.evidence as Record<string, Json>).references);
+    assert.deepEqual(compactedEvidence.facts, (original.evidence as Record<string, Json>).facts);
+    assert.deepEqual(compactedEvidence.sourceVerification, (original.evidence as Record<string, Json>).sourceVerification);
+    assert.deepEqual(compactedEvidence.scenarioTraces, (original.evidence as Record<string, Json>).scenarioTraces);
+    assert.deepEqual(compactedEvidence.assumptions, (original.evidence as Record<string, Json>).assumptions);
+    assert.deepEqual(compactedEvidence.decisionRegister, (original.evidence as Record<string, Json>).decisionRegister);
+    assert.deepEqual(compactedEvidence.approvalVerification, (original.evidence as Record<string, Json>).approvalVerification);
+    // Original object and nested evidence must not be mutated
+    assert.ok("pairedDocuments" in original);
+    assert.ok("summaryMarkdown" in (original.evidence as Record<string, Json>));
+});
+
+test("planRun compacts design payloads, guides attempt-0 repo checks, and preserves prior fixes with priorResolvedFindings on fix rounds", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "plan-compact-rounds", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "GO to Planning",
+            design: { summary: "Verified design" },
+            pairedDocuments: { detailedMarkdown: "BLOAT_PAIRED_DOCS_SENTINEL" },
+            availableEvidence: ["BLOAT_AVAILABLE_EVIDENCE_SENTINEL"],
+            reviews: [{ round: 0, note: "BLOAT_REVIEWS_SENTINEL" }],
+            evidence: {
+                summaryMarkdown: "BLOAT_SUMMARY_MARKDOWN_SENTINEL",
+                references: [{ id: "E1", path: "A.kt" }],
+            },
+        });
+        approve(app, feature.id, "design");
+
+        const execution = app.lifecycle.begin(feature.id, "plan", actor);
+        const h = harness(app, execution);
+        const captured: Array<{ label: string; prompt: string; data: Record<string, unknown> }> = [];
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            const data = object(JSON.parse(prompt.split("\nDATA:\n")[1]!.split("\n")[0]!), `${label} DATA`);
+            captured.push({ label, prompt, data });
+
+            // Neither planner nor plan-review may receive stripped bloat fields
+            for (const sentinel of [
+                "BLOAT_PAIRED_DOCS_SENTINEL",
+                "BLOAT_AVAILABLE_EVIDENCE_SENTINEL",
+                "BLOAT_REVIEWS_SENTINEL",
+                "BLOAT_SUMMARY_MARKDOWN_SENTINEL",
+            ]) {
+                assert.equal(prompt.includes(sentinel), false, `${label} must not include ${sentinel}`);
+            }
+            const designPayload = object(data.design, `${label} design`);
+            assert.equal("pairedDocuments" in designPayload, false);
+            assert.equal("availableEvidence" in designPayload, false);
+            assert.equal("reviews" in designPayload, false);
+            const evidencePayload = object(designPayload.evidence, `${label} evidence`);
+            assert.equal("summaryMarkdown" in evidencePayload, false);
+            assert.deepEqual(evidencePayload.references, [{ id: "E1", path: "A.kt" }]);
+
+            if (label.startsWith("Factory:planner:")) {
+                return { ...plan(), items: [plan().items[0]!] };
+            }
+            if (label === "Factory:plan-review:0") {
+                return { pass: false, findings: ["Round-0 finding: specify exact Gradle flavor."] };
+            }
+            if (label === "Factory:plan-review:1") {
+                return { pass: false, findings: ["Round-1 finding: add missing unit test file path."] };
+            }
+            if (label === "Factory:plan-review:2") {
+                return { pass: true, findings: [] };
+            }
+            throw new Error(`Unexpected label: ${label}`);
+        };
+
+        const result = object(await finished(app, feature.id, execution, () => planRun(h.context, { provider })), "Plan result");
+        assert.equal(result.outcome, "plan_ready_for_review");
+
+        const planner0 = captured.find((entry) => entry.label === "Factory:planner:0")!;
+        const planner1 = captured.find((entry) => entry.label === "Factory:planner:1")!;
+        const planner2 = captured.find((entry) => entry.label === "Factory:planner:2")!;
+
+        assert.match(planner0.prompt, /read-only repository tools to verify/i);
+        assert.match(planner0.prompt, /Gradle flavors/i);
+        assert.equal("priorResolvedFindings" in planner0.data, false);
+
+        assert.match(planner1.prompt, /Surgically update priorPlan/i);
+        assert.match(planner1.prompt, /do not rewrite unaffected sections from scratch/i);
+        assert.deepEqual(planner1.data.findings, ["Round-0 finding: specify exact Gradle flavor."]);
+        assert.equal("priorResolvedFindings" in planner1.data, false);
+
+        assert.match(planner2.prompt, /Surgically update priorPlan/i);
+        assert.deepEqual(planner2.data.findings, ["Round-1 finding: add missing unit test file path."]);
+        assert.deepEqual(planner2.data.priorResolvedFindings, ["Round-0 finding: specify exact Gradle flavor."]);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("implementRun passes compacted design payloads to both local and remote coding/review workers", async () => {
+    const bloatedDesign: Record<string, Json> = {
+        recommendation: "GO to Planning",
+        design: { summary: "Compact coding design" },
+        pairedDocuments: { detailedMarkdown: "IMPL_BLOAT_PAIRED_DOCS" },
+        availableEvidence: ["IMPL_BLOAT_AVAILABLE_EVIDENCE"],
+        reviews: [{ round: 0, note: "IMPL_BLOAT_REVIEWS" }],
+        evidence: {
+            summaryMarkdown: "IMPL_BLOAT_SUMMARY_MARKDOWN",
+            references: [{ id: "E1", path: "A.kt" }],
+        },
+    };
+    const assertCompactedPrompt = (label: string, prompt: string) => {
+        for (const sentinel of [
+            "IMPL_BLOAT_PAIRED_DOCS",
+            "IMPL_BLOAT_AVAILABLE_EVIDENCE",
+            "IMPL_BLOAT_REVIEWS",
+            "IMPL_BLOAT_SUMMARY_MARKDOWN",
+        ]) {
+            assert.equal(prompt.includes(sentinel), false, `${label} must not include ${sentinel}`);
+        }
+        assert.match(prompt, /Compact coding design/);
+    };
+
+    for (const mode of ["local", "remote"] as const) {
+        const f = fixture();
+        const provider = new FakeProvider();
+        const app = new Application({ ...f.options, provider });
+        const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+        const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+        process.env.SOFTWARE_FACTORY_HOME = f.directory;
+        process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+        try {
+            if (mode === "local") initializeRepository(f.workspace);
+            app.lifecycle.configure({ ...config(), delivery: { mode, maxReviewRounds: 2 } }, actor);
+            const feature = app.execute({ kind: "create_feature", requestId: `impl-compact-${mode}`, input: requirements() }, actor);
+            app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+                { granted: true, revisionId: feature.current.id, actor });
+            const design = app.lifecycle.store.artifact(feature.id, "design", feature.current.id, bloatedDesign);
+            approve(app, feature.id, "design");
+            app.lifecycle.store.artifact(feature.id, "plan", feature.current.id, { summary: "Implement A.", items: [plan().items[0]!], blockingUnknowns: [] }, design.id);
+            approve(app, feature.id, "plan");
+            approve(app, feature.id, "backlog");
+            await app.lifecycle.backlog(feature.id);
+            approve(app, feature.id, "dispatch");
+            if (mode === "remote") await app.lifecycle.dispatch(feature.id);
+
+            const execution = app.lifecycle.begin(feature.id, "implement", actor, {}, {}, undefined, undefined, { mode, maxReviewRounds: 2 });
+            const h = harness(app, execution);
+            const seenLabels: string[] = [];
+            h.context.agent = async (prompt, options) => {
+                const label = options?.label || "";
+                seenLabels.push(label);
+                assertCompactedPrompt(label, prompt);
+                if (label === "Factory:coder:A:round-1") {
+                    return {
+                        summary: "Implemented A.",
+                        files: [{ path: "A.kt", action: "write", content: "class A\n" }],
+                        testsAddedOrUpdated: ["ATest.kt"],
+                        blockingUnknowns: [],
+                    };
+                }
+                if (label === "Factory:code-reviewer:A:round-1") {
+                    return {
+                        pass: true,
+                        summary: "Verified A.",
+                        criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "A.kt checked." }],
+                        findings: [],
+                    };
+                }
+                throw new Error(`Unexpected label: ${label}`);
+            };
+            if (mode === "local") useCodeFeatureFixtures(h);
+            const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, { provider })), `${mode} implement result`);
+            assert.equal(result.outcome, "implementation_reviewed");
+            assert.ok(seenLabels.includes("Factory:code-reviewer:A:round-1"), `${mode} must run code reviewer`);
+            if (mode === "local") assert.ok(seenLabels.includes("Factory:coder:A:round-1"), "local mode must run coder");
+        } finally {
+            if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+            if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+            app.close(); f.cleanup();
+        }
     }
 });

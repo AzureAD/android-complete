@@ -430,11 +430,32 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
     } finally { app.close(); }
 }
 
+const DOWNSTREAM_OMITTED_DESIGN_KEYS = new Set(["pairedDocuments", "availableEvidence", "reviews"]);
+
+export function compactDesignForDownstream(content: Json): Json {
+    if (typeof content !== "object" || content === null || Array.isArray(content)) return content;
+    const compact: Record<string, Json> = {};
+    for (const [key, value] of Object.entries(content)) {
+        if (DOWNSTREAM_OMITTED_DESIGN_KEYS.has(key)) continue;
+        if (key === "evidence" && typeof value === "object" && value !== null && !Array.isArray(value)) {
+            const compactEvidence: Record<string, Json> = {};
+            for (const [evidenceKey, evidenceValue] of Object.entries(value)) {
+                if (evidenceKey !== "summaryMarkdown") compactEvidence[evidenceKey] = evidenceValue;
+            }
+            compact.evidence = compactEvidence;
+            continue;
+        }
+        compact[key] = value;
+    }
+    return compact;
+}
+
 export async function planRun(ctx: Context, dependencies?: { provider: Provider }): Promise<Json> {
     const { app, factory, featureId, executionId, execution, phase, agent } = await open(ctx, "plan", dependencies?.provider);
     try {
         factory.requireGate(featureId, "design");
         const design = factory.store.latest(featureId, "design")!;
+        const compactDesign = compactDesignForDownstream(design.content);
         let planArtifact = factory.store.latest(featureId, "plan");
         if (!planArtifact) {
             phase("Plan and independent review");
@@ -443,18 +464,34 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
             const feedback = factory.store.state(featureId).feedback.filter((entry) => entry.stage === "plan" && entry.revision === requirements.id);
             let plan: unknown = null;
             const findings: string[] = [];
+            const priorResolvedFindings: string[] = [];
             const reviewHistory: Json[] = [];
             const allowedTargets = Object.keys(config.repositories);
             const referenceNote = `Only aliases in configuration.repositories (${allowedTargets.join(", ")}) are valid PBI repository targets; configuration.referenceRepositories are read-only evidence sources and must never be targeted by a PBI or flagged as missing target PBIs. `;
             for (let attempt = 0; attempt <= 2; attempt++) {
                 factory.assertFresh(featureId, executionId);
+                const activeFindings = new Set(findings);
+                const resolvedFindings = [...new Set(priorResolvedFindings)].filter((item) => !activeFindings.has(item));
+                const plannerGuidance = attempt === 0
+                    ? "Before finalizing the plan, use your read-only repository tools to verify each target repository's build/Gradle flavors, blocking PR/governance checks, and exact source and test file paths. "
+                    : "Surgically update priorPlan to resolve every finding in findings while preserving all unaffected PBIs, exact code signatures/constants, verified file paths, telemetry schemas, and previously resolved fixes verbatim; do not rewrite unaffected sections from scratch. ";
                 const generated = await ctx.step(`${executionId}:planner:${attempt}`, async () => {
                     const raw = await agent(
                         `${boundaries}\nProduce a complete repo-targeted implementation plan. Each PBI targets exactly one configured target repository. ` +
                         referenceNote +
+                        plannerGuidance +
                         "Include self-contained implementation details, acceptance criteria, tests, exact requirement IDs, and a valid dependency DAG. " +
                         "Do not reference local design-docs paths. Do not remove requirements or waive review findings.\nDATA:\n" +
-                        JSON.stringify({ requirements, design: design.content, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, feedback, priorPlan: plan, findings }),
+                        JSON.stringify({
+                            requirements,
+                            design: compactDesign,
+                            configuration: analysisConfiguration(config),
+                            allowedTargetRepositories: allowedTargets,
+                            feedback,
+                            priorPlan: plan,
+                            findings,
+                            ...(resolvedFindings.length ? { priorResolvedFindings: resolvedFindings } : {}),
+                        }),
                         { label: `Factory:planner:${attempt}`, schema: planSchema, agent: "feature-planner" },
                     );
                     return raw === undefined ? null : jsonValue(raw);
@@ -471,6 +508,7 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                         throw new FactoryError("plan_no_go", "Plan semantics still failed after two fixes; inspect the saved attempt history.", 409);
                     }
                     plan = generated;
+                    if (findings.length) priorResolvedFindings.push(...findings);
                     findings.splice(0, findings.length, error.message);
                     continue;
                 }
@@ -483,7 +521,7 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                         referenceNote +
                         "Check repository routing, dependencies, completeness, tests, cloud self-containment, and scope. " +
                         "Return pass=true only if all checks pass with no findings.\nDATA:\n" +
-                        JSON.stringify({ requirements, design: design.content, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, plan }),
+                        JSON.stringify({ requirements, design: compactDesign, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, plan }),
                         { label: `Factory:plan-review:${attempt}`, schema: reviewSchema },
                     );
                     return raw === undefined ? null : jsonValue(raw);
@@ -497,6 +535,7 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                     await app.shared.finishRun(featureId, executionId);
                     throw new FactoryError("plan_no_go", "Independent planning review still failed after two fixes; inspect its saved history.", 409);
                 }
+                if (findings.length) priorResolvedFindings.push(...findings);
                 findings.splice(0, findings.length, ...(issues.length ? issues : ["Independent review did not pass; verify every approved requirement and criterion."]));
             }
             factory.assertFresh(featureId, executionId);
@@ -653,6 +692,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
         const { decision, scope } = factory.requireDispatchDecision(featureId, delivery);
         await factory.repairDispatchStatus(featureId, executionId);
         const design = factory.store.latest(featureId, "design")!;
+        const compactDesign = compactDesignForDownstream(design.content);
         const { artifact: planArtifact, value: plan } = factory.plan(featureId);
         const config = factory.configuration();
         const requirements = factory.store.registry.get(featureId).current;
@@ -756,7 +796,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                     const prepared = await prepareFactoryCode({
                         ctx: { ...ctx, phase }, executionId, workspace: factory.store.registry.project.workspace,
                         item, repository: repo, workItemId: adoId, revision: execution.requirementsRevision,
-                        approvalReference: decision.id, requirements: requirements.requirements, design: design.content,
+                        approvalReference: decision.id, requirements: requirements.requirements, design: compactDesign,
                         dependencyContext: jsonValue(approvedDependencyContext), maxRounds,
                         assertCurrent: async () => {
                             ctx.signal?.throwIfAborted();
@@ -1012,7 +1052,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                         "Check correctness, acceptance criteria coverage, compatibility, security/privacy, concurrency, tests, and telemetry. " +
                         "Return pass=true and findings=[] only when every acceptance criterion is 'addressed' and no issues remain.\nDATA:\n" +
                         JSON.stringify({
-                            round, maxRounds, mode: "remote", requirements, design: design.content,
+                            round, maxRounds, mode: "remote", requirements, design: compactDesign,
                             item, pr, diff, reviewHistory,
                         }),
                         { label: `Factory:code-reviewer:${item.id}:round-${round}`, schema: codeReviewSchema, agent: FACTORY_CODE_REVIEWER },
