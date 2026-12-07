@@ -99,6 +99,7 @@ async function fetchJson(url, options) {
 const releasesController = new ReleasesController({
   fetchJson,
   onSelectReleaseView: () => switchTab('releases'),
+  onOpenModal: (opts) => openModal(opts),
 });
 
 function switchTab(tab) {

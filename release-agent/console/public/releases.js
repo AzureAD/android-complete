@@ -110,10 +110,11 @@ function normalizeReportHref(url) {
 }
 
 export class ReleasesController {
-  constructor({ fetchJson, onSelectReleaseView, onRunSkillInChat }) {
+  constructor({ fetchJson, onSelectReleaseView, onRunSkillInChat, onOpenModal }) {
     this.fetchJson = fetchJson;
     this.onSelectReleaseView = onSelectReleaseView;
     this.onRunSkillInChat = onRunSkillInChat;
+    this.onOpenModal = onOpenModal;
 
     this.releases = [];
     this.candidates = [];
@@ -2933,6 +2934,45 @@ export class ReleasesController {
     });
 
     // Browser Web Notifications permission toggle
+    const showNotificationsBlockedGuide = () => {
+      const origin = window.location.origin;
+      const bodyHtml = `
+        <div class="md-body">
+          <p>Notifications are currently blocked for <code>${escapeHtml(origin)}</code>. Follow the steps for your browser to unblock them:</p>
+          <h4>Microsoft Edge</h4>
+          <ol>
+            <li>Click the <strong>site info icon</strong> (lock / tune / info) on the left of the address bar.</li>
+            <li>Open <strong>Permissions for this site</strong> and change <strong>Notifications</strong> from <em>Block</em> to <strong>Allow</strong>.</li>
+            <li>Or open <code>edge://settings/content/notifications</code>, remove <code>${escapeHtml(origin)}</code> from <em>Block</em>, and add it to <em>Allow</em>.</li>
+          </ol>
+          <h4>Google Chrome</h4>
+          <ol>
+            <li>Click the <strong>site info icon</strong> (tune icon) on the left of the address bar.</li>
+            <li>Toggle <strong>Notifications</strong> on (or click <strong>Site settings</strong> → set <strong>Notifications</strong> to <strong>Allow</strong>).</li>
+            <li>Or open <code>chrome://settings/content/notifications</code> and remove <code>${escapeHtml(origin)}</code> from <em>Not allowed</em>.</li>
+          </ol>
+          <h4>Windows Settings (if alerts still don't appear)</h4>
+          <p>Open <strong>Settings → System → Notifications</strong>, ensure <strong>Notifications</strong> is On, your browser is allowed, and <strong>Do not disturb</strong> is off.</p>
+          <p>After allowing notifications, reload this page and click <strong>🔔 Alerts</strong> again.</p>
+        </div>
+      `;
+      if (typeof this.onOpenModal === 'function') {
+        this.onOpenModal({
+          subtitle: `SITE PERMISSIONS · ${origin}`,
+          title: '🔕 Unblock Browser Notifications',
+          bodyHtml,
+          actionLabel: 'Reload Page',
+          onAction: () => window.location.reload(),
+        });
+      } else {
+        showToast(
+          `Notifications blocked for ${origin}: click the site info icon in the address bar → Permissions → set Notifications to Allow, then reload.`,
+          'warn',
+          10000
+        );
+      }
+    };
+
     this.els.browserAlertsBtn.addEventListener('click', async () => {
       if (typeof window.Notification === 'undefined') {
         showToast('Browser Web Notifications are not supported in this browser.', 'warn');
@@ -2941,10 +2981,16 @@ export class ReleasesController {
       if (Notification.permission === 'default') {
         const perm = await Notification.requestPermission();
         this.alertsEnabled = perm === 'granted';
+        if (perm === 'denied') {
+          localStorage.setItem('releaseConsoleAlertsEnabled', 'false');
+          this.renderAlertsPill();
+          showNotificationsBlockedGuide();
+          return;
+        }
       } else if (Notification.permission === 'granted') {
         this.alertsEnabled = !this.alertsEnabled;
       } else {
-        showToast('Browser notifications are blocked in site settings.', 'warn');
+        showNotificationsBlockedGuide();
         return;
       }
       localStorage.setItem('releaseConsoleAlertsEnabled', String(this.alertsEnabled));
