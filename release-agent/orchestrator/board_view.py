@@ -577,7 +577,8 @@ def _build_drain_journal(
             },
         })
 
-    # 5. Recent sent deliveries from release-state.json
+    # 5. Unified sent deliveries ledger from release-state.json (`notification_deliveries`)
+    from orchestrator import delivery as delivery_mod
     step_name_by_key = {
         s["key"]: s["name"]
         for p in phases_out
@@ -600,6 +601,7 @@ def _build_drain_journal(
             if scope.get("phase") and scope.get("step")
             else ""
         )
+        audience = delivery_mod.classify_audience(nid, rec)
         channel = str(desc.get("channel") or ("email" if "email" in str(desc.get("tool") or "") else "teams")).title()
         subject = (
             payload.get("subject")
@@ -613,6 +615,7 @@ def _build_drain_journal(
         deliveries_out.append({
             "id": nid,
             "step_key": step_key,
+            "audience": audience,
             "channel": channel,
             "status": rec.get("status") or "prepared",
             "tool": desc.get("tool") or "",
@@ -628,6 +631,26 @@ def _build_drain_journal(
             ),
         })
     deliveries_out.sort(key=lambda d: str(d.get("at") or ""), reverse=True)
+
+    # Derive last-sent timestamps & subjects from the unified delivery ledger (single source of truth).
+    latest_partner_delivery = next(
+        (d for d in deliveries_out if d.get("audience") == "partner_email" and d.get("status") == "sent"),
+        None,
+    )
+    latest_owner_delivery = next(
+        (d for d in deliveries_out if d.get("audience") == "owner_alert" and d.get("status") == "sent"),
+        None,
+    )
+    effective_partner_last_at = (
+        (latest_partner_delivery or {}).get("at") or partner_tracker.get("last_sent_at")
+    )
+    effective_partner_last_subject = (latest_partner_delivery or {}).get("subject") or ""
+    effective_partner_last_source = (
+        step_name_by_key.get((latest_partner_delivery or {}).get("step_key") or "")
+        or ("24h Heartbeat" if latest_partner_delivery and str(latest_partner_delivery.get("id") or "").startswith("partner-status:") else "")
+    )
+    effective_owner_last_at = last_cta_at or (latest_owner_delivery or {}).get("at")
+    effective_owner_last_subject = last_cta_subject or (latest_owner_delivery or {}).get("subject") or ""
 
     # 6. Completed steps ledger ("what already ran")
     completed_steps: list[dict[str, Any]] = []
@@ -700,8 +723,8 @@ def _build_drain_journal(
             "risk_level": risk_level,
             "when": owner_when,
             "next_at": next_owner_eta,
-            "last_sent_at": last_cta_at,
-            "last_subject": last_cta_subject,
+            "last_sent_at": effective_owner_last_at,
+            "last_subject": effective_owner_last_subject,
         },
         "partner_status": {
             "purpose": "Partner Release Progress Update (24h Heartbeat)",
@@ -712,7 +735,9 @@ def _build_drain_journal(
             "redirected": active_profile == "test",
             "when": partner_when,
             "next_at": next_partner_eta,
-            "last_sent_at": partner_tracker.get("last_sent_at"),
+            "last_sent_at": effective_partner_last_at,
+            "last_subject": effective_partner_last_subject,
+            "last_source": effective_partner_last_source,
             "last_phase": partner_tracker.get("active_phase"),
         },
         "upcoming_step_notifications": step_notifs,

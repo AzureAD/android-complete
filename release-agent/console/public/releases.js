@@ -109,6 +109,19 @@ function normalizeReportHref(url) {
   return `/api/releases/report?path=${encodeURIComponent(s.replace(/^file:\/\/\/?/i, ''))}`;
 }
 
+function formatStepActor(byVal, fallback = '') {
+  if (!byVal) return fallback;
+  const v = String(byVal).trim();
+  const low = v.toLowerCase();
+  if (
+    ['agent', 'external', 'auto', 'release-drainer', 'release-drainer-mcp', 'localization-automation'].includes(low)
+  ) {
+    return 'Release Console (automated)';
+  }
+  if (low === 'human' || low === 'owner') return 'Release Owner';
+  return v;
+}
+
 export class ReleasesController {
   constructor({ fetchJson, onSelectReleaseView, onRunSkillInChat, onOpenModal }) {
     this.fetchJson = fetchJson;
@@ -214,6 +227,7 @@ export class ReleasesController {
     this.copilotByRelease = new Map();
     this._renderedCopilotReleaseId = null;
     this.aiDrawerOpen = false;
+    this.deliveryAudienceFilter = 'all';
   }
 
   openAiDrawer({ focusInput = false } = {}) {
@@ -1117,8 +1131,10 @@ export class ReleasesController {
           </thead>
           <tbody>
             ${completedSteps
-              .map(
-                (c) => `
+              .map((c) => {
+                const actorLabel = formatStepActor(c.by, c.status);
+                const actorCls = actorLabel === 'Release Console (automated)' ? 'ok' : 'aud-owner';
+                return `
                   <tr>
                     <td class="mono-cell">${escapeHtml(fmtTimestamp(c.completed_at))}</td>
                     <td>
@@ -1128,34 +1144,74 @@ export class ReleasesController {
                       <div class="journal-sub"><code>${escapeHtml(c.key)}</code></div>
                     </td>
                     <td><span class="mini-chip">${escapeHtml(c.step_type_short || 'Auto')}</span></td>
-                    <td><span class="mini-chip ok">${escapeHtml(c.by || c.status)}</span></td>
+                    <td><span class="mini-chip ${actorCls}">${escapeHtml(actorLabel)}</span></td>
                     <td>${escapeHtml(String(c.note || '').slice(0, 180) || '—')}</td>
                   </tr>
-                `
-              )
+                `;
+              })
               .join('')}
           </tbody>
         </table>`
       : '<div class="toolbar-hint">No workflow steps have completed yet.</div>';
 
-    const deliveriesHtml = deliveries.length
+    const audienceBadge = (aud) => {
+      if (aud === 'partner_email') return '<span class="mini-chip aud-partner">Partner</span>';
+      if (aud === 'owner_alert') return '<span class="mini-chip aud-owner">Owner</span>';
+      if (aud === 'calendar') return '<span class="mini-chip aud-calendar">Calendar</span>';
+      return '<span class="mini-chip aud-team">Team</span>';
+    };
+
+    const audCounts = {
+      all: deliveries.length,
+      partner_email: deliveries.filter((d) => d.audience === 'partner_email').length,
+      owner_alert: deliveries.filter((d) => d.audience === 'owner_alert').length,
+      team_chat: deliveries.filter((d) => (d.audience || 'team_chat') === 'team_chat').length,
+      calendar: deliveries.filter((d) => d.audience === 'calendar').length,
+    };
+    const activeAudFilter = audCounts[this.deliveryAudienceFilter] !== undefined ? this.deliveryAudienceFilter : 'all';
+    const filteredDeliveries =
+      activeAudFilter === 'all'
+        ? deliveries
+        : deliveries.filter((d) => (d.audience || 'team_chat') === activeAudFilter);
+
+    const deliveryFilterBarHtml = deliveries.length
+      ? `<div class="delivery-filter-bar" role="group" aria-label="Filter sent messages by audience">
+          ${[
+            { id: 'all', label: `All (${audCounts.all})`, cls: '' },
+            { id: 'partner_email', label: `Partner (${audCounts.partner_email})`, cls: 'aud-partner' },
+            { id: 'owner_alert', label: `Owner (${audCounts.owner_alert})`, cls: 'aud-owner' },
+            { id: 'team_chat', label: `Team (${audCounts.team_chat})`, cls: 'aud-team' },
+            ...(audCounts.calendar > 0
+              ? [{ id: 'calendar', label: `Calendar (${audCounts.calendar})`, cls: 'aud-calendar' }]
+              : []),
+          ]
+            .map(
+              (f) => `<button type="button" class="delivery-filter-pill ${f.cls} ${
+                activeAudFilter === f.id ? 'active' : ''
+              }" data-delivery-filter="${escapeHtml(f.id)}">${escapeHtml(f.label)}</button>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+    const deliveriesHtml = filteredDeliveries.length
       ? `<table class="journal-table">
           <thead>
             <tr>
               <th>Sent At</th>
-              <th>Channel</th>
+              <th>Audience / Channel</th>
               <th>Status</th>
               <th>Notification / Subject</th>
               <th>Recipient(s)</th>
             </tr>
           </thead>
           <tbody>
-            ${deliveries
+            ${filteredDeliveries
               .map(
                 (d) => `
                   <tr>
                     <td class="mono-cell">${escapeHtml(fmtTimestamp(d.at))}</td>
-                    <td><span class="mini-chip">${escapeHtml(d.channel || 'Email')}</span></td>
+                    <td>${audienceBadge(d.audience)} <span class="mini-chip">${escapeHtml(d.channel || 'Email')}</span></td>
                     <td><span class="mini-chip ${d.status === 'sent' ? 'ok' : ''}">${escapeHtml(d.status)}</span></td>
                     <td>
                       ${
@@ -1174,7 +1230,9 @@ export class ReleasesController {
               .join('')}
           </tbody>
         </table>`
-      : '<div class="toolbar-hint">No notifications have been sent for this release yet.</div>';
+      : `<div class="toolbar-hint">${
+          deliveries.length ? 'No sent notifications match the selected audience filter.' : 'No notifications have been sent for this release yet.'
+        }</div>`;
 
     const runsHtml = runs.length
       ? `<table class="journal-table">
@@ -1354,7 +1412,17 @@ export class ReleasesController {
                 : ''
             }
             <div class="kv-key">Last Sent</div>
-            <div class="kv-val">${partner.last_sent_at ? escapeHtml(fmtTimestamp(partner.last_sent_at)) : '<span style="color:var(--text-muted)">Not yet sent</span>'}</div>
+            <div class="kv-val">${
+              partner.last_sent_at
+                ? `${escapeHtml(fmtTimestamp(partner.last_sent_at))}${
+                    partner.last_source ? ` <span class="mini-chip">${escapeHtml(partner.last_source)}</span>` : ''
+                  }${
+                    partner.last_subject
+                      ? `<div class="journal-sub">${escapeHtml(partner.last_subject)}</div>`
+                      : ''
+                  }`
+                : '<span style="color:var(--text-muted)">Not yet sent</span>'
+            }</div>
             <div class="kv-key">Next Expected</div>
             <div class="kv-val">${escapeHtml(partner.next_at || '—')}</div>
             <div class="kv-key">Why / Cadence</div>
@@ -1374,17 +1442,9 @@ export class ReleasesController {
       <div class="card">
         <div class="card-title">
           <span>✅ Emails &amp; Teams Messages Already Sent</span>
-          <span>${deliveries.length} sent</span>
+          ${deliveryFilterBarHtml || `<span>${deliveries.length} sent</span>`}
         </div>
         ${deliveriesHtml}
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span>✔ Automated &amp; Completed Steps Ledger</span>
-          <span>${completedSteps.length} completed</span>
-        </div>
-        ${completedStepsHtml}
       </div>
 
       <div class="card">
@@ -1393,6 +1453,14 @@ export class ReleasesController {
           <span>${upcomingSteps.length} remaining</span>
         </div>
         ${upcomingRowsHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>✔ Automated &amp; Completed Steps Ledger</span>
+          <span>${completedSteps.length} completed</span>
+        </div>
+        ${completedStepsHtml}
       </div>
     `;
   }
@@ -2491,16 +2559,7 @@ export class ReleasesController {
 
     const isFinished = step.status === 'done' || step.status === 'skipped';
     const hasLiveDetails = Boolean(step.note || linksHtml || step.completed_at);
-    const formatActor = (byVal) => {
-      if (!byVal) return '';
-      const v = String(byVal).trim();
-      const low = v.toLowerCase();
-      if (['agent', 'external', 'auto', 'release-drainer', 'release-drainer-mcp', 'localization-automation'].includes(low)) {
-        return 'Release Console (automated)';
-      }
-      if (low === 'human' || low === 'owner') return 'Release Owner';
-      return v;
-    };
+    const formatActor = (byVal) => formatStepActor(byVal, '');
     const formatTimestamp = (iso) => {
       if (!iso) return '';
       const d = new Date(iso);
@@ -3344,8 +3403,14 @@ export class ReleasesController {
       }
     });
 
-    // Jump from Drain Journal upcoming notification row back to that step on the Release Board
+    // Drain Journal click delegation (audience filter pills + jump to step on Release Board)
     this.els.drainJournalPane?.addEventListener('click', (e) => {
+      const filterBtn = e.target.closest('[data-delivery-filter]');
+      if (filterBtn) {
+        this.deliveryAudienceFilter = filterBtn.dataset.deliveryFilter || 'all';
+        this.renderDrainJournal();
+        return;
+      }
       const jump = e.target.closest('[data-jump-step]');
       if (!jump || !this.snapshot) return;
       this.selectedKey = jump.dataset.jumpStep;

@@ -505,6 +505,35 @@ def test_attest_readiness_and_complete_manually_auto_drain_next_phase(monkeypatc
         assert "drain" in calls[1] and "--deliver" in calls[1]
 
 
+def test_partner_progress_last_sent_projects_from_unified_delivery_ledger():
+    st = _signed_state(release_id="2026-12-07", ccd="2026-12-07")
+    st.notification_deliveries["step:ccd.final_reminder:once:abc123:email"] = {
+        "status": "sent",
+        "prepared_at": "2026-12-07T16:30:00+00:00",
+        "descriptor": {
+            "id": "step:ccd.final_reminder:once:abc123:email",
+            "channel": "email",
+            "tool": "workiq_send_email",
+            "scope": {"phase": "ccd", "step": "final_reminder"},
+            "payload": {
+                "subject": "[TEST] Android Auth SDKs Dec 2026 — Code Complete Today",
+                "to": ["pedroro@microsoft.com"],
+            },
+        },
+        "attempts": [
+            {"acknowledged_at": "2026-12-07T16:30:12+00:00", "status": "sent"}
+        ],
+    }
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 7))
+    snap = board_view.build_board_snapshot(orch)
+    ps = snap["drain_journal"]["partner_status"]
+    assert ps["last_sent_at"] == "2026-12-07T16:30:12+00:00"
+    assert "Code Complete Today" in ps["last_subject"]
+    assert ps["last_source"] == "CCD final code-complete reminder (email)"
+    deliveries = snap["drain_journal"]["recent_deliveries"]
+    assert deliveries[0]["audience"] == "partner_email"
+
+
 def test_console_rpc_rerun_step_and_preview_notification_do_not_pass_invalid_json_flag(monkeypatch):
     from orchestrator import environment as env_mod
 

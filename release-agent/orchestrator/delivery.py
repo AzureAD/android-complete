@@ -286,11 +286,59 @@ def available(orch, item):
     return not old or old.get("status") in ("prepared", "not_sent")
 
 
+_PARTNER_EMAIL_STEPS = frozenset({
+    "preflight.notice",
+    "ccd.final_reminder",
+    "finalize.final_status_email",
+})
+
+_OWNER_ALERT_STEPS = frozenset({
+    "build_verify.rc_report_notify",
+})
+
+
+def classify_audience(nid: str, record: dict) -> str:
+    """Classify a notification delivery into its semantic audience category.
+
+    Returns one of: 'partner_email', 'owner_alert', 'team_chat', 'calendar'.
+    Kept outside the hashed descriptor so existing delivery hashes remain stable.
+    """
+    if isinstance(record, dict) and record.get("audience") in (
+        "partner_email", "owner_alert", "team_chat", "calendar"
+    ):
+        return str(record["audience"])
+    desc = record.get("descriptor") if isinstance(record, dict) and isinstance(record.get("descriptor"), dict) else {}
+    scope = desc.get("scope") if isinstance(desc.get("scope"), dict) else {}
+    channel = str(desc.get("channel") or "").strip().lower()
+    tool = str(desc.get("tool") or "").strip().lower()
+    nid_str = str(nid or "").strip().lower()
+    step_key = (
+        f"{scope['phase']}.{scope['step']}"
+        if scope.get("phase") and scope.get("step")
+        else ""
+    )
+
+    if channel == "calendar" or "event" in tool:
+        return "calendar"
+    if channel == "teams" or "chat" in tool or "channel" in tool or "teams" in tool:
+        return "team_chat"
+    if nid_str.startswith("partner-status:") or step_key in _PARTNER_EMAIL_STEPS:
+        return "partner_email"
+    if nid_str.startswith("drain-cta:") or step_key in _OWNER_ALERT_STEPS:
+        return "owner_alert"
+    return "owner_alert" if channel == "email" else "team_chat"
+
+
 def offer(orch, item):
     """Refresh only never-claimed preparation; routine progress needs only its latest preview."""
     ledger = orch.state.notification_deliveries
-    candidate = {"descriptor": deepcopy(item), "status": "prepared",
-                 "prepared_at": now_iso(), "attempts": []}
+    candidate = {
+        "descriptor": deepcopy(item),
+        "status": "prepared",
+        "audience": classify_audience(item["id"], {"descriptor": item}),
+        "prepared_at": now_iso(),
+        "attempts": [],
+    }
     for field in ("delivery_status", "completion_status", "stop_reason", "permission_to_send"):
         candidate["descriptor"].pop(field, None)
     validate_record(orch, candidate)
