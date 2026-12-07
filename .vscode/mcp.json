@@ -48,7 +48,7 @@
 
     "android-dri-search": {
       "type": "http",
-      "url": "https://android-dri-mcp.proudbeach-7e7ce77d.eastus.azurecontainerapps.io/mcp"
+      "url": "https://android-dri-mcp-v2.agreeablegrass-861a7015.eastus.azurecontainerapps.io/mcp"
     },
 
     // Agency adapters require the Agency CLI on PATH and per-user service access.
