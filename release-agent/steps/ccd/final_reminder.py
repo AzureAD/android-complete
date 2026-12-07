@@ -103,16 +103,12 @@ def build(context: StepContext[BuildParameters]):
     )
 
 KNOWLEDGE = {'summary': 'Email the Android DL that code complete is TODAY (Code Complete Day).',
- 'what': "The CCD-day final code-complete reminder email — the 'update' variant of the same "
-         'notice template Phase 0 sends a week earlier at CCD-7. Tells everyone code complete '
-         'is today and that any check-ins after it need the hotfix cherry-pick process + EM '
-         'approval. Catch-up sends show the actual CCD instead of incorrectly calling a past '
-         'date Today; the initial variant uses the date too.\n',
- 'who': 'Release Orchestrator sends it automatically (via the optional 7:00 AM morning drain or the next '
-        'interactive session once CCD arrives). The release owner owns the content/recipients.\n',
- 'how': 'Delivered automatically in Python via Agency MCP (`deliver-step` / `next --deliver`) '
-        'using the exact same template and durable claim/result protocol as Phase 0 `notice`, '
-        'targeting `emails.partner_status` from `config/environment.yaml`.\n',
+ 'what': 'Sends the Code Complete Day reminder email to the partner SDK release distribution list '
+         'confirming that code complete is today and that any post-cutoff check-ins require the '
+         'hotfix cherry-pick process plus EM approval.\n',
+ 'who': 'Sent automatically by Release Console on Code Complete Day (redirected only to your email in Test Profile).\n',
+ 'how': 'If delivery is blocked, send the Code Complete Day reminder manually to '
+        'authsdkrelease@microsoft.com and androididentity@microsoft.com noting that code complete is today '
+        'and post-CCD changes require cherry-pick approval, then mark this step completed manually.\n',
  'faqs': [{'q': 'How is this different from the Phase 0 notice?',
-           'a': "Same template and delivery path, different variant/timing: Phase 0 'notice' "
-                "sends the 'initial' variant at CCD-7; this sends the 'update' variant ('Today') on CCD."}]}
+           'a': 'Phase 0 sends the early CCD-7 heads-up; Phase 1 sends the CCD-day "Code Complete is Today" reminder.'}]}

@@ -261,18 +261,12 @@ KNOWLEDGE = {'summary': "Post the release-complete announcement to the 'General'
          "Year> Release') with a small SDK version table (Common / MSAL / Broker) and a cc "
          'line. A root channel POST (not a reply), so partner teams see the completed build '
          'numbers in one place.\n',
- 'who': 'Release Orchestrator composes and posts it (an external step); the release owner owns the '
-        'content/recipients. Versions come from state.versions (the single source of truth '
-        'populated at Phase 2) — the step never re-discovers them.\n',
- 'where': ["Team be33b3e7-c501-4225-9413-3b88046f3eb3, channel 'General' "
-           '19:715820c336d3454bbd75ef0bad68e460@thread.tacv2'],
- 'how': 'Uses notification prepare (source step), claim, then the returned '
-        'microsoft_teams-SendMessageToChannel payload and notification result. A ROOT channel '
-        'post needs the microsoft_teams MCP; WorkIQ only does channel replies. Under '
-        '`active_profile: test` in `config/environment.yaml`, `teams.general_announce: self` '
-        'routes to self-chat with `announcement_cc_mode: off`. `versions` in `step_defaults` '
-        'overrides the shown SDK versions. Missing, unreadable or malformed '
-        'config/announcement_cc.yaml blocks preparation instead of silently dropping the CC members.\n',
+ 'who': 'Posted automatically by Release Console once publishing and OneAuth PR are complete '
+        '(redirected to your Notes to Self chat in Test Profile).\n',
+ 'where': ["Android DevX <-> partner release-sync Teams channel ('General')."],
+ 'how': "If posting is blocked, post the release announcement manually in the 'General' Teams channel "
+        'with the published Common, MSAL, and Broker versions and partner CC tags, then mark this step '
+        'completed manually.\n',
  'faqs': [{'q': 'Where do the versions come from?',
            'a': 'state.versions — populated at Phase 2 by build_verify.orchestrator_health '
                 'from the orchestrator run tags. The announcement shows Common/MSAL/Broker '

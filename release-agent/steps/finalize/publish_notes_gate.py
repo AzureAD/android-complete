@@ -99,16 +99,12 @@ KNOWLEDGE = {'summary': "1-click approve the orchestrator's SECOND gate — 'Pub
          'pipeline approval, which publishes the GitHub release notes for MSAL and Common. It '
          "is the sibling of remove_rc_tags_gate (the first gate, 'Remove RC Tags') and runs "
          'later in the phase.\n',
- 'who': 'The release owner decides (approve / deny). Release Orchestrator runs the discovery and, on '
-        'approval, submits the ADO approval automatically. STAGE-SPECIFIC: it only ever '
-        "approves the 'Publish GitHub Release Notes' stage — if the orchestrator is parked at "
-        "any other stage the submit is refused, so it can't approve the wrong gate.\n",
- 'how': 'Preview `approve-orchestrator-gate --release <id> --preview --comment "<comment>"`. '
-        "Show the exact notes-stage approval/build/comment and review hash, obtain the human's "
-        'approval, then repeat with the same comment, --review-hash and --approved-by. Deny '
-        'with `deny` to HOLD. Pending or unknown evidence remains a hold. Recover an owned '
-        'attempt by its --execution-id; never resubmit an attempted approval or replace it '
-        "with a newer run's stage completion.\n",
+ 'who': 'Release Owner — review the parked `Publish GitHub Release Notes` stage and click **Approve** '
+        'or **Deny** below. Only approves that specific stage (refuses any other stage).\n',
+ 'how': 'Confirm all 8 Freeze and Release-Integration PRs are merged, click **Preview** to verify the '
+        'parked `Publish GitHub Release Notes` stage on the Release Orchestrator run, then click '
+        '**Approve** (or **Deny** to hold). If Release Console cannot submit the approval, approve the '
+        'stage directly in Azure DevOps and click **Rerun Step**.\n',
  'consequences': 'Approving publishes the GitHub release notes for MSAL and Common (the '
                  "orchestrator's final publish stage). Make sure the integration PRs are "
                  'merged first.\n',

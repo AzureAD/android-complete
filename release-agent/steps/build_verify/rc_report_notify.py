@@ -132,12 +132,11 @@ KNOWLEDGE = {'summary': 'Email the full HTML RC verification report to the relea
  'what': 'This step emails the consolidated HTML RC verification report (MRWP ECS, MRWP Local, '
          'Authenticator ECS, Kusto telemetry summary, failure triage, and direct pipeline run '
          'links) to the release owner right after telemetry_verify completes.\n',
- 'who': 'Python delivers the HTML email directly via Copilot Agency MCP (`agency.exe mcp mail`) '
-        'to state.owner_email. It is a personal owner notification, not a broad team post.\n',
+ 'who': 'Sent automatically by Release Console to the release owner via email (personal summary, not a broad team post).\n',
  'where': ["The release owner's Outlook mailbox."],
- 'how': 'Run deliver-step --release <id> --phase build_verify --step rc_report_notify --json '
-        '(or next --release <id> --deliver --json) so Python delivers the email '
-        'silently via Copilot Agency MCP and records completion.\n',
+ 'how': 'If delivery is blocked, review the MRWP ECS, MRWP Local, Authenticator ECS, and Telemetry '
+        'results directly from the Phase 2 cards in Release Console, then click **Rerun Step** or '
+        'mark this step completed manually to proceed to the RC Quality Gate.\n',
  'faqs': [{'q': 'Who receives it?', 'a': 'The release owner on record, via Outlook email.'},
           {'q': 'Does sending the report approve the RC quality gate?',
            'a': 'No. It only confirms delivery of the RC report. The next step, '

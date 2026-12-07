@@ -269,18 +269,12 @@ KNOWLEDGE = {'summary': 'One-shot Teams ping to the Native Auth release engineer
          'asking them to run their Native Auth tests at their earliest convenience, and to '
          'send the release owner a confirmation when done. Fired once and done — no '
          'poller/automation.\n',
- 'who': 'Release Orchestrator runs it during `next` (an external step). It resolves the Native Auth RE for the '
-        'release month from the schedule doc (an inline hint seeds the likely alias; the skill '
-        'confirms against the live doc), resolves their UPN (workiq_search_people), and sends '
-        'a 1:1 Teams message through the notification contract '
-        "(microsoft_teams-SendMessageToUser). Human fallback: if it can't resolve them it asks "
-        'the owner for the alias, or holds the step.\n',
- 'how': "The skill verifies the engineer's UPN and schedule source, then uses `notification "
-        'prepare --release <id> --source step --phase bug_bash --step notify_native_auth` with '
-        'engineer and engineer_source parameters, followed by claim/result. Only confirmed '
-        'delivery records who was notified; replay never changes that evidence. Idempotent — '
-        'once an engineer is recorded it reports done without re-sending. Blocks if the Broker '
-        "plan isn't built yet (needs the Native Auth suite link).\n",
+ 'who': 'Sent automatically by Release Console once the Broker test plan is ready '
+        '(redirected to your Notes to Self chat in Test Profile).\n',
+ 'how': 'If the Native Auth Release Engineer could not be resolved or messaged automatically: '
+        'check the Release Engineer Schedule doc linked below, send that engineer a 1:1 Teams '
+        "message with the link to the 'Manual Tests (Native Auth)' folder in the Broker test plan "
+        'asking them to run their tests and confirm when done, then mark this step completed manually.\n',
  'links': [{'name': 'Release engineer schedule (Native Auth RE column)',
             'url': 'https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/internal-release-checklist/release-engineer-schedule'}],
  'faqs': [{'q': 'Who receives the message?',

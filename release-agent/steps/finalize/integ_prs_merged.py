@@ -194,14 +194,13 @@ KNOWLEDGE = {
         "and fails if Freeze PRs are still open.\n"
     ),
     "who": (
-        "Automated read-only verification (`agent` step). When PRs are still awaiting review/merge, "
-        "the step blocks with direct links to the remaining unmerged PRs and `release-drainer` "
-        "automatically re-evaluates it on subsequent ticks (`RECHECK_WHEN_BLOCKED = True`).\n"
+        "Checked automatically by Release Console. While PRs remain open, this step blocks with "
+        "direct clickable links so the release owner can review/merge them, and re-checks "
+        "automatically on subsequent Auto-Drain ticks.\n"
     ),
     "how": (
-        "Reads the acknowledged PR receipts recorded by `finalize.integ_prs` (falling back to branch-based "
-        "`head -> base` lookup when `integ_prs` was completed manually) and checks merge status on GitHub.com, "
-        "GitHub Enterprise (`msft.ghe.com`), and Azure DevOps (`msazure/One`). Once all 8 PRs are merged, "
-        "transitions to `done` and unlocks `publish_notes_gate`.\n"
+        "Open each remaining Freeze or Release-Integration PR linked in the live evidence above "
+        "(across Common, MSAL, Broker, and Authenticator), get approvals and complete/merge them, "
+        "then click **Rerun Step** to unlock the Publish GitHub Release Notes gate.\n"
     ),
 }

@@ -568,29 +568,17 @@ KNOWLEDGE = {
         "`ccd.localization_pr` then inspects the build, locates any generated translations PR, "
         "and verifies that it is merged (or confirms no PR was required)."),
     "who": (
-        "Release Orchestrator runs the whole flow automatically (trigger + poll + notify/post). The "
-        "release engineer steps in for failed runs, unrecognized/no-change output, "
-        "the 3-hour timeout email, or to "
-        "review/merge the posted translations PR. The final inclusion cutoff is "
-        "6:00 PM Los Angeles time."),
+        "Queued automatically by Release Console on Code Complete Day. The release owner only needs to "
+        "step in if the pipeline fails to queue or hangs, and to review/merge the resulting translations "
+        "PR in the next step before the 6:00 PM Los Angeles cutoff."),
     "where": [
-        "Pipeline run: https://dev.azure.com/msazure/One/_build?definitionId=405133 (open the OneLocBuild@3 task log).",
-        "The PR id appears in that log as: Pull request created with ID '<n>'.",
-        "Resulting PR: https://msazure.visualstudio.com/DefaultCollection/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequests",
-        "If createPR was enabled and no PR appears in the complete log, Release Orchestrator posts the no-strings result to Code reviews.",
-        "Reads use az (the ADO MCP is bound to identitydivision/Engineering and can't reach msazure/One): az pipelines build show for status; az devops invoke --area build --resource timeline to find the OneLocBuild@3 log id; then --resource logs to read it.",
+        "Pipeline run: https://dev.azure.com/msazure/One/_build?definitionId=405133 (check the OneLocBuild@3 task log).",
+        "Resulting PRs: https://msazure.visualstudio.com/DefaultCollection/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequests",
     ],
     "how": (
-        "Automatic. If the timeout email arrives, inspect the recorded pipeline and "
-        "explicitly reopen with an owner-reviewed reason before any new reserved trigger, "
-        "or follow the manual localization steps in the doc below. Old run evidence is "
-        "preserved in previous_runs when the new receipt is recorded. Once the "
-        "PR is posted to Code reviews, review and merge it into the release branch. "
-        "If the no-strings notice is posted, no PR action is needed and Release Orchestrator completes the step. "
-        "Notifications use prepare/claim/result with persisted progress bindings. "
-        "Verified recovery cancels a stale timeout; a delayed receipt "
-        "is retained without blocking recovered work. A confirmed merge completes the "
-        "step even when the initial post is still unacknowledged."),
+        "If automatic queuing fails or times out: open the OneLoc-1ES pipeline (405133) linked below, "
+        "run it manually with `isCreatePrSelected=true` (or follow the manual localization guide), "
+        "then click **Rerun Step** or mark this step completed manually with the build link."),
     "links": [
         {"name": "Localization instructions (manual steps)",
          "url": "https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/localization"},

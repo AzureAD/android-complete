@@ -88,13 +88,13 @@ def build(context: StepContext):
     )
 
 KNOWLEDGE = {'summary': 'Post the combined feature-owner reminders to the Android Core Team Teams chat.',
- 'what': 'One Teams message with four reminders as code complete approaches: update local '
+ 'what': 'Posts one Teams message with four pre-CCD reminders for feature owners: update local '
          'flights, write flight pre-mortem docs, merge user-facing strings by CCD-7, and '
          'complete the feature-flag freeze / default-OFF review.\n',
- 'how': 'Release Orchestrator uses `notification prepare --release <id> --source step --phase preflight '
-        '--step flight_reminder`, reviews and claims the hash, posts only the claimed payload, '
-        'then acknowledges with `notification result`. A raw preview is not send permission. '
-        'Under `active_profile: test` in `config/environment.yaml`, posts go to self-chat.\n',
+ 'who': 'Posted automatically by Release Console when Phase 0 opens (redirected to your Notes to Self chat in Test Profile).\n',
+ 'how': 'If posting is blocked, post the 4-point reminder manually in the Android Core Team Teams chat '
+        '(linking the release variable group, localization instructions, and EcsFlight.kt history below), '
+        'then mark this step completed manually.\n',
  'links': [{'name': 'release variable group (local flights)',
             'url': 'https://identitydivision.visualstudio.com/Engineering/_library?itemType=VariableGroups&view=VariableGroupView&variableGroupId=40&path=release'},
            {'name': 'Localization instructions',

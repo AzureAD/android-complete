@@ -93,23 +93,16 @@ KNOWLEDGE = {'summary': 'Start 100% Beta - Play Store with release-owner approva
          'prepares the exact `100% Beta - Play Store` stage start. Unlike the earlier Phase-5 '
          'stage starts, this write is never automation-approved: the release owner must review '
          'and approve its exact build, stage and review hash.\n',
- 'who': 'The release owner approves the exact checked write. Release Orchestrator may execute it only when '
-        '`--approved-by` exactly matches `state.owner_email` and that owner is the account '
-        'currently signed in to Azure CLI. On Friday, the release must remain held unless a '
-        'manager has explicitly approved the Friday override and the authenticated release '
-        'owner attests who approved it. Manager identity is not independently authenticated.\n',
+ 'who': 'Release Owner — review the exact build/stage preview and click **Approve & Execute** below. '
+        'Friday starts are blocked by default unless you record explicit manager approval.\n',
  'where': ['pipeline: msazure/One Android Build Release definition 397224',
-           'stage: 100% Beta - Play Store',
-           "release branch: state.versions.authenticator ('release/YYYY/MM/DD')"],
- 'how': 'Run step-action for rollout_start.beta_play_store. On Monday through Thursday, '
-        'preview `start-beta-play-store --release <id>`, show the exact request and hash to '
-        'the release owner, and execute only after approval with the same hash and '
-        '`--approved-by <owner-email>`. On Friday, tell the owner that releases cannot start '
-        'on Friday. If they have manager approval, record the manager identity through '
-        '`--param manager_approved_by=<manager>` and repeat it as `--manager-approved-by '
-        '<manager>` in both preview and execution. Never use `--auto-approve` or `--as-of` for '
-        'execution. The target is pinned to the exact pipeline-397224 build recorded by the '
-        'completed Upload Alpha step.\n',
+           'stage: 100% Beta - Play Store'],
+ 'how': 'Click **Preview** to verify the pinned Android Build Release (397224) run and `100% Beta - '
+        'Play Store` stage, then click **Approve & Execute** (Monday–Thursday). On Friday, keep the '
+        'release held unless you have explicit manager approval — if approved, enter the manager\'s '
+        'alias in the Manager Approval field before previewing and executing. If Release Console '
+        'cannot trigger the stage, start `100% Beta - Play Store` manually in Azure DevOps and mark '
+        'this step completed.\n',
  'consequences': 'A real WRITE to Azure DevOps starts the 100% Beta - Play Store stage. The '
                  'reviewed plan binds the owner-local start date and any Friday manager '
                  'override evidence.\n',

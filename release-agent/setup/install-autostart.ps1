@@ -79,9 +79,17 @@ Register-ScheduledTask `
     -Settings $wakeSettings `
     -Force | Out-Null
 
+# 3. Enable Windows Allow Wake Timers on AC power so Modern Standby honors WakeToRun
+try {
+    & powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1 | Out-Null
+    & powercfg /setactive SCHEME_CURRENT | Out-Null
+} catch {
+    Write-Warning "Could not enable AC wake timers via powercfg: $($_.Exception.Message)"
+}
+
 Write-Host "Registered scheduled tasks for ${currentUser}:" -ForegroundColor Green
 Write-Host "  1. $AutoStartTaskName (AtLogOn -> http://localhost:$Port)"
-Write-Host "  2. $WakeDrainTaskName (Daily at $($Slots -join ', ') with WakeToRun)"
+Write-Host "  2. $WakeDrainTaskName (Daily at $($Slots -join ', ') with WakeToRun; AC wake timers enabled)"
 Write-Host "To remove later (Phase 10 cleanup), run:"
 Write-Host "  powershell -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'uninstall-autostart.ps1')`""
 

@@ -83,15 +83,12 @@ def build(context: StepContext):
 KNOWLEDGE = {'summary': 'Send the closing partner status email when Phase 4 completes.',
  'what': 'Terminal Phase-4 step that sends the Phase-4-complete partner status email '
          'summarizing finalized versions, Maven publishing, and rollout readiness.\n',
- 'who': 'Release Orchestrator composes it and delivers it automatically in Python via Agency MCP to the release '
-        "DLs (`emails.partner_status` in `config/environment.yaml`). Under `active_profile: test`, "
-        'emails route exclusively to `@owner` with `[TEST]` subject prefix; `send_to` remains an '
-        'explicit per-step recipient override.\n',
- 'where': ['recipients: config/environment.yaml emails.partner_status (@owner in test; '
-           'authsdkrelease@, androididentity@ in prod)',
-           'template: orchestrator/status_email.py'],
- 'how': 'Delivered automatically via `deliver-step --release <id> --phase finalize --step '
-        'final_status_email --json` (or `next --deliver`), which claims the exact snapshot, '
-        'sends via Agency MCP, and acknowledges confirmed delivery.\n',
+ 'who': 'Sent automatically by Release Console once the release announcement is posted '
+        '(redirected only to your email in Test Profile; full partner DLs in Prod Profile).\n',
+ 'where': ['Recipients: authsdkrelease@microsoft.com, androididentity@microsoft.com (Prod Profile) '
+           'or Release Owner only (Test Profile).'],
+ 'how': 'If delivery is blocked, send the closing release status email manually to '
+        'authsdkrelease@microsoft.com and androididentity@microsoft.com with the final Common, MSAL, '
+        'and Broker versions and Maven Central links, then mark this step completed manually.\n',
  'faqs': [{'q': 'How are recipients controlled between rehearsal and launch?',
-           'a': 'Keep `active_profile: test` in `config/environment.yaml` (routes to `@owner`), then switch to `prod` at launch.'}]}
+           'a': 'Switch between TEST and PROD using the profile badge in the Release Console header.'}]}

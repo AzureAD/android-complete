@@ -245,23 +245,22 @@ def build(context: StepContext[BuildParameters]):
 KNOWLEDGE = {
     "summary": "Locate the OneLoc translations PR and verify it is merged (or confirm no PR was required).",
     "what": (
-        "Inspects the OneLoc build queued by `ccd.localization` via ADO REST. While the pipeline "
-        "is still running, displays a pending (`in_flight`) status. If OneLoc finishes without "
-        "generating a PR (`/createpr: True` and no new strings), marks the step done immediately. "
-        "If a translations PR was generated: marks the step done if already merged, or marks it "
-        "`Blocked` with a clickable PR link prompting the release owner to merge the PR and re-run "
-        "the check."
+        "Checks the OneLoc localization build queued in the previous step. While the build is still "
+        "running, this step stays in progress. If OneLoc finishes with no new strings to localize, it "
+        "completes automatically. If a translations PR was generated, this step blocks with a direct "
+        "link until the PR is merged into the release branch."
     ),
     "who": (
-        "Python (`agent` step) inspects the build and PR automatically; if a translations PR is "
-        "open, the release owner merges it in Azure DevOps and clicks 'Fixed — retry'."
+        "Release Console checks the build and PR status automatically; if a translations PR is open, "
+        "the release owner reviews and merges it in Azure DevOps."
     ),
     "where": [
         "OneLoc pipeline (405133): https://dev.azure.com/msazure/One/_build?definitionId=405133",
         "Authenticator PRs: https://msazure.visualstudio.com/DefaultCollection/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequests",
     ],
     "how": (
-        "Idempotent: re-run via 'Fixed — retry' (`task --phase ccd --step localization_pr --retry`) "
-        "after merging the PR, or pass `--param pr_id=<id>` / `--param build_id=<id>` on `rerun`."
+        "Open the linked Localization PR in Azure DevOps, review and complete/merge it, then click "
+        "**Rerun Step** (or wait for the next Auto-Drain tick) to verify it is merged. If the PR was "
+        "created manually, you can enter its `pr_id` or `build_id` under Rerun Step."
     ),
 }

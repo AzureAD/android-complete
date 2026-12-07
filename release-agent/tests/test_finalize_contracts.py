@@ -27,7 +27,7 @@ def test_each_phase4_step_has_distinct_non_overwritten_help():
     assert len(seen_summaries) == len(phase["steps"])
     for gate in ("remove_rc_tags_gate", "publish_notes_gate"):
         how = knowledge.get_knowledge("finalize", gate)["how"]
-        assert "--review-hash" in how and "--execution-id" in how
+        assert "Preview" in how and "Approve" in how
     assert "isolated" in knowledge.get_knowledge("finalize", "oneauth_common_pr")["how"]
 
 

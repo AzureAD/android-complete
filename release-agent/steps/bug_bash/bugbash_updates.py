@@ -442,68 +442,18 @@ def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, 
 
 
 KNOWLEDGE = {'summary': 'Post periodic bug-bash progress updates to the meeting chat until all tests finish.',
- 'what': 'Posts progress updates to the Bug Bash meeting chat while tests remain active '
-         '(staying `in_flight` on a 3h working-hours cadence and completing automatically '
-         'when all tests finish). Each update is grouped '
-         "by each test's release-point Tester (read live from BOTH the Broker 'Manual Tests "
-         "(Android Broker)' subtree, Broker UI failure-triage points, and the Authenticator "
-         'bug-bash suite). The code-generated header includes Broker test plan, Authenticator '
-         'suite, MRWP · ECS run, MRWP · Local run, Auth pipeline and Get test accounts (portal '
-         'URL from config/coordinates.yaml links.test_accounts). Source IDs come from the '
-         'latest recorded RC: ecs.run_id, local.run_id and auth.test.run_id. Auth pipeline '
-         'opens the UI-test run in msazure/One, not the upstream APK build; MRWP links use '
-         'identitydivision/Engineering. No pipeline discovery/refetch is needed; '
-         'missing/invalid run IDs require refreshing the owning verification step. Initial, '
-         'periodic and final reports share these links. Counts cover manual/triage work, not '
-         'every Authenticator suite case. The completed ui_test_status result supplies the '
-         'same automated-case classification used by distribution. Automation-only Auth cases '
-         'are excluded from both done and total, even if their shared ADO assignee is a manual '
-         'tester. Applied automated failures remain visible as triage; genuine manual '
-         'Passed/N/A cases still count as done. The filter is classification-based, never '
-         '"remove all passes" or a shared Automated tag. A test counts as done only when it '
-         'PASSED (or is N/A); not-run, failed, and blocked all count as remaining. Always list '
-         'ALL workload cases under each person, not just those remaining: unresolved work '
-         'first, then Passed/N/A rows. The leading icon is the only row outcome indicator '
-         '(checkmark Passed, dash N/A, cross Failed, stop sign Blocked, square Not run), with '
-         'a single report legend and no redundant trailing status text. Every row has a '
-         'Broker/Authenticator label from its source plan (both labels if the same case is '
-         'present in both); never infer product from titles. Broker and Authenticator cases '
-         "actually written Failed in ui_test_status's completed result retain a short "
-         "'Automation triage' context note. Resolved triage rows remain visible with their "
-         'current outcome icon, not an open-failure label. Broker triage reads the completed '
-         "fill's originally failed points from its exact UI suite, checking "
-         'point/case/configuration identity. Count distinct cases, not configuration points; '
-         'all originally failing configurations must resolve to Passed/N/A. Successful '
-         'automation and untouched configurations outside that triage set are not included. '
-         'Missing or changed tracked points block rather than disappear from totals. No raw '
-         'Phase-2 capture schema, new projection or source-only/unapplied failure enters this '
-         "set. Missing/partial/stale results surface an error requiring the owning fill's "
-         'refresh. Owners with any remaining test are @mentioned; owners who finished appear '
-         "by name with an 'all completed' line AND their complete case list (no mention). The "
-         'final poller wrap-up includes the same full completed-case report instead of just a '
-         "summary. The progress step resolves owners against the verified meeting's members, "
-         'using directory lookup for UPN/SMTP differences. Pending owners require a real Entra '
-         'user GUID and display name; membership-record IDs and UPN strings are not mention '
-         'user IDs. Unknown/nonmember owners or lookup failures block preparation instead of '
-         'silently sending plain email addresses. Both initial and periodic paths send '
-         'matching HTML at-tags and canonical mentions metadata unchanged through notification '
-         'claim. Release Orchestrator supplies a fresh account/argument-bound Teams ListChatMembers or native '
-         'workiq_get_chat observation envelope for the exact chat; raw legacy member JSON is '
-         'not proof. Optional directory_observations link actual assigned UPNs to member GUIDs '
-         'when SMTP differs: use the discovered structured fetch route for the exact '
-         '/users/<verified-UPN> lookup requested by the command, not people search/Ask. Bind '
-         'the returned immutable GUID to the exact meeting member GUID; never infer membership '
-         'from an address or use a membership-record ID. Missing input prints exact read '
-         'requests and never authorizes delivery. First-post notification prepare uses --param '
-         'members_file=<path>, and the periodic command uses --members-file <path>. The chat '
-         'identity is validated; never synthesize user IDs or use an unrelated chat.\n',
- 'who': 'Driven automatically by `next --deliver` and `release-drainer` (`drain --deliver`). '
-        'Caches resolved Entra mention identities across subsequent updates.\n',
- 'how': 'Reads live test-point progress from Broker and Authenticator suites, checks the '
-        '3h working-hours cooldown (`09:00–18:00 America/Los_Angeles` on business days), '
-        'and delivers the update via `deliver-step` / `notification` claim/result. '
-        'Stays `in_flight` while tests remain and completes automatically (`done`) once all '
-        "tests finish. Blocks if the meeting chat isn't activated (`activate_chat`).\n",
+ 'what': 'Posts progress updates to the Bug Bash meeting chat every 3 business hours '
+         '(09:00–18:00 Pacific on weekdays) while manual and triage tests remain open, '
+         'and completes automatically once all tests finish. Each update groups cases by '
+         'their live ADO Current Tester across both Broker and Authenticator plans, @mentions '
+         'testers who still have remaining cases, and includes direct links to the test plans, '
+         'RC builds, and test-account portal.\n',
+ 'who': 'Posted automatically by Release Console during Auto-Drain once the Bug Bash meeting '
+        'chat is activated.\n',
+ 'how': 'If posting is blocked, verify that the Bug Bash meeting chat was activated in the '
+        'previous step and click **Rerun Step**. If Teams posting remains unavailable, check '
+        'test completion directly in the Broker and Authenticator ADO test plans and post a '
+        'short summary manually in the Bug Bash chat.\n',
  'faqs': [{'q': 'When do the updates run?',
            'a': 'On `release-drainer` passes (with a 3-hour cooldown) during 09:00–18:00 '
                 'America/Los_Angeles on weekdays excluding US federal holidays.'},

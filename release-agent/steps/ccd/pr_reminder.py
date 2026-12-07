@@ -98,14 +98,14 @@ KNOWLEDGE = {
         "PR won't make the cut, to request a CCD delay or a post-CCD cherry-pick.\n"
     ),
     'who': (
-        'Release Orchestrator posts it automatically on CCD (via the optional 7:00 AM morning drain or the '
-        'next interactive session). CCD-delay and cherry-pick requests must be approved by '
-        'Moumita Ghosh (moghosh@microsoft.com).\n'
+        'Posted automatically by Release Console on Code Complete Day (redirected to your Notes to Self chat '
+        'in Test Profile). Any CCD-delay or cherry-pick requests must be approved by Moumita Ghosh (moghosh@microsoft.com).\n'
     ),
-    'where': ["Target: the 'Code reviews' Teams chat (fixed chat id in the step CONFIG / EXTERNAL-REFERENCES.md)."],
+    'where': ["Target: the 'Code reviews' Teams chat."],
     'how': (
-        'Delivered automatically in Python via Agency MCP (`deliver-step` / `next --deliver`), '
-        'targeting `teams.android_core` from `config/environment.yaml`.\n'
+        "If posting is blocked, post a reminder manually in the 'Code reviews' Teams chat letting engineers "
+        'know all required PRs must merge before the 11:00 PM branch cut (or request EM approval for a delay '
+        'or cherry-pick), then mark this step completed manually.\n'
     ),
     'faqs': [
         {

@@ -4,24 +4,17 @@
 version: 1
 readiness.build_access:
   summary: You have permission to both ADO orgs the release builds from.
-  what: 'Confirms you can reach the two build definitions this release drives — the BROKER pipelines in
-    Engineering (Auth Client Android #2828, org identitydivision) and the AUTHENTICATOR pipelines in One
-    (Android Build Release #397224, org msazure). Auto-verified via `az pipelines build definition show`;
-    passes only if BOTH are accessible.
-
+  what: 'Confirms you can reach the two build definitions this release drives — the Broker pipelines in
+    Engineering (Auth Client Android #2828, org identitydivision) and the Authenticator pipelines in One
+    (Android Build Release #397224, org msazure). Passes only if both are accessible.
     '
-  who: 'Release Orchestrator verifies it automatically (a Python verifier — no user action) as long as you''re signed
-    into az with access to both orgs.
-
-    '
+  who: 'Checked automatically by Release Console using your signed-in Azure CLI account.'
   where:
   - 'Broker (Engineering #2828): https://identitydivision.visualstudio.com/Engineering/_build?definitionId=2828'
   - 'Authenticator (One #397224): https://msazure.visualstudio.com/One/_build?definitionId=397224'
-  how: 'If it fails: run `az login`, then confirm you have access to BOTH orgs/projects — Engineering
-    (identitydivision) for the Broker pipelines and One (msazure) for the Authenticator pipelines. The
-    two orgs authenticate separately, so a token good for one may not cover the other; request access
-    to whichever org is failing. Re-run the gate once fixed.
-
+  how: 'If this fails: run `az login`, confirm you have access to both Azure DevOps organizations —
+    Engineering (`identitydivision`) for Broker and One (`msazure`) for Authenticator — then click
+    **Re-verify** in Release Console.
     '
   faqs:
   - q: Why check two organizations?
@@ -75,140 +68,90 @@ readiness.ccd_confirmed:
     a: 'Yes. On an unreadable pipeline the item falls back to attestation: you confirm the CCD manually
       and the orchestrator records it with a note. It never silently passes.'
 readiness.mcp_servers:
-  summary: Copilot Agency MCP runtime (`agency.exe`) is installed and healthy.
-  what: 'Confirms `agency.exe` is installed and responds to `--version`. Python invokes
-    `agency.exe mcp <server>` directly over stdio for ICM, Kusto/ADX, Teams, Mail, Calendar, and
-    WorkIQ without requiring any per-host MCP configuration file on disk.
-
+  summary: Copilot Agency runtime (`agency.exe`) is installed and healthy.
+  what: 'Confirms `agency.exe` is installed and responding so Release Console can reach IcM, Kusto/ADX,
+    Teams, Mail, Calendar, and M365 connectors.
     '
-  who: 'Python verifies it automatically during `verify`.
-
-    '
+  who: 'Checked automatically by Release Console.'
   where:
   - 'Agency install page: https://aka.ms/agency'
-  - 'Dependency manifest: config/requirements.yaml'
-  how: 'If it fails: install Copilot Agency from https://aka.ms/agency (or set `RELEASE_AGENT_AGENCY_EXE`
-    to its executable path), then re-run `verify --release <id>`.
-
+  how: 'If this fails: install or update Copilot Agency from https://aka.ms/agency, then click
+    **Re-verify** in Release Console.
     '
 readiness.m365_access:
-  summary: Verify the actual M365 connectors and read capabilities before Phase 0.
-  what: 'Confirms the current loaded tool inventory and fresh structured reads for the release owner''s
-    profile/calendar, exact configured roster and all member pages, representative Teams chat/membership,
-    and report site/library. Structured fetch is required through an actual exposed MCP tool OR the user''s
-    existing native CLI. Azure CLI login and MCP registration alone do not prove these capabilities.
-
+  summary: Verify Microsoft 365 read access (profile, calendar, roster, and Teams chats) before Phase 0.
+  what: 'Confirms your signed-in corporate account can read your profile/calendar, the Bug Bash team
+    roster, and the required Teams chats before the release starts. This checks read access only and
+    does not send any messages or emails.
     '
-  who: 'Python runs the read-only probes directly via Agency MCP (`agency mcp workiq`) during `verify`
-    and records validated account/argument/time/target-bound evidence.
-
-    '
-  how: 'Run `verify --release <id>` (or `m365-capabilities --release <id>`). Python executes exact planned
-    Graph-relative URLs directly via `agency.exe mcp workiq` (`workiq-read --account <verified-owner>
-    --entity-url ''<exact URL>''`). Missing/disabled tools, denied paths, partial results, wrong accounts,
-    or stale observations hold before the release starts. Never switch identity/path to evade a policy denial.
-    Future Bug Bash event/chat access is still verified when those resources exist; initial read probes do
-    not grant send/upload permission.
-
+  who: 'Checked automatically by Release Console.'
+  how: 'If this fails: confirm you are signed into Microsoft 365 with your corporate account and have
+    access to the Android team roster and Teams chats, then click **Re-verify**. If an item is blocked
+    by a transient outage, you can confirm manually or waive it from the Entry Gate.
     '
   faqs:
   - q: Does a successful read prove I can send or upload?
-    a: No. Readiness checks read access only; it does not ask for blanket send/upload authorization. Check
-      actual destination access and authorization at the owning write step, with its exact preview, required
-      confirmation and provider receipt.
-  - q: Do I need to add Hosted WorkIQ?
-    a: No. The custom remote registration stays removed. Exact structured fetch can use an actual exposed
-      MCP tool or the selected profile's existing native WorkIQ CLI. Discover that user's capability and
-      verify live exact reads; absent MCP fetch or failed WorkIQ Ask does not prove CLI fetch unavailable.
-      Missing launcher/version support holds with --workiq-path guidance. Never switch identity/transport
-      after authentication failure or denial, replace membership with people search, or use Azure CLI
-      Graph tokens.
+    a: No. Readiness checks read access only; destination permissions are verified when each write or
+      notification step runs.
 readiness.teams_notify:
-  summary: Release notifications and digests can reach you over Microsoft Teams via Copilot Agency.
-  what: 'Confirms Microsoft Teams MCP (`agency.exe mcp teams`) is authenticated and reachable in Python
-    via a zero-side-effect `GetUserPresence` probe, so RC summaries, digests, and calls-to-action can be
-    delivered to you in Teams in addition to email.
-
+  summary: Release notifications and alerts can reach you over Microsoft Teams.
+  what: 'Confirms Microsoft Teams is reachable for your signed-in account so RC summaries, digests, and
+    owner alerts can be delivered in Teams in addition to email (read-only presence check; no message
+    is sent).
     '
-  who: 'Python verifies it automatically during `verify` via Copilot Agency (`agency mcp teams`). OPT-OUT.
-
-    '
-  where:
-  - 'Channels are configured in config/notifications.yaml (channels.teams).'
-  how: 'Python invokes `GetUserPresence` on `agency.exe mcp teams`. If Teams MCP is unreachable, you can
-    fix Agency authentication or record `degraded` (email-only fallback), which still clears the gate.
-
+  who: 'Checked automatically by Release Console (optional — email-only fallback is allowed).'
+  how: 'If Teams is unreachable: sign back into Microsoft Teams / Copilot Agency and click **Re-verify**,
+    or waive this check to continue with email-only notifications.
     '
   faqs:
   - q: Does this block the release?
-    a: 'No — opt-out (`opt_out: true`). If Teams is unreachable, recording `degraded` allows email-only fallback.'
-  - q: How do I turn Teams delivery off?
-    a: 'Set channels.teams: false in config/notifications.yaml.'
+    a: 'No — this check is optional. Waiving it falls back to email-only alerts.'
 readiness.adx_access:
   summary: You can query the ADX release-telemetry cluster.
-  what: 'Confirms you can query the ADX release dashboard''s backing Kusto cluster (used for monitoring
-    / Play vitals / crash metrics later in the release). Python runs a `print 1` probe against the cluster
-    via `agency.exe mcp kusto`.
-
+  what: 'Confirms you have read access to the ADX release dashboard''s Kusto cluster, which is used to
+    verify Broker/Authenticator telemetry in Phase 2 and rollout health in Phase 6.
     '
-  who: 'The skill runs it (Kusto MCP — the engine can''t reach the MCP) and records pass/fail. Fully verified
-    (not attested).
-
-    '
+  who: 'Checked automatically by Release Console.'
   where:
   - 'ADX release dashboard: https://dataexplorer.azure.com/dashboards/ab7abd7e-c36f-4ff0-88a7-aaa3ec014bd7'
   - 'Backing cluster: https://idsharedeus2.eastus2.kusto.windows.net (db d496be22d62a46b0a3cf67ea2e736fd8)'
-  how: 'If it fails, you lack access to the cluster (or the Kusto MCP isn''t reachable). Request access
-    to the ADX cluster / dashboard, confirm the Kusto MCP is registered (see mcp_servers), then re-run
-    the gate.
-
+  how: 'If this fails: request viewer access to the ADX release cluster / dashboard above, confirm
+    your corporate VPN / sign-in is active, then click **Re-verify**.
     '
   faqs:
-  - q: What is the probe?
-    a: A trivial `print 1` query against the cluster — it only proves you can connect and run a query,
-      nothing about the data.
+  - q: What does this check run?
+    a: A lightweight `print 1` connectivity check — it only verifies access, without scanning telemetry.
 readiness.oncall_now:
   summary: You are not the current Android primary on-call.
-  what: 'Confirms you are NOT the current primary on-call (OCE) for ''Auth Client Android Shield'' (ICM
-    team 78848) — a primary on-call shouldn''t also be driving a release. A backup/secondary is fine;
-    only the current PRIMARY blocks.
-
+  what: 'Confirms you are NOT the current primary on-call (OCE) for ''Auth Client Android Shield'' (IcM
+    team 78848) — a primary on-call shouldn''t also be driving a release. Being a backup/secondary is
+    fine; only the current primary blocks.
     '
-  who: 'The skill checks it via ICM (get_on_call_schedule_by_team_id, team 78848 — the engine can''t reach
-    the MCP) and records pass/fail.
-
-    '
+  who: 'Checked automatically by Release Console against the IcM on-call schedule.'
   where:
-  - 'On-call schedule: https://aka.ms/androidoncall (team: Auth Client Android Shield, ICM 78848).'
-  how: 'If you ARE the current primary, hand the release to someone who isn''t (or wait until your shift
-    ends), then re-run. Being a backup/secondary does NOT block — the skill records those as pass.
-
+  - 'On-call schedule: https://aka.ms/androidoncall (team: Auth Client Android Shield, IcM 78848).'
+  how: 'If you are the current primary on-call: hand the release to another engineer (or wait until your
+    shift ends), then click **Re-verify**.
     '
   faqs:
   - q: I'm the backup on-call — does that block me?
-    a: No. Only the current PRIMARY (first-listed current OCE) blocks. Backups are free to run the release.
+    a: No. Only the current primary on-call blocks. Backups are free to run the release.
   - q: Why can't the primary on-call run the release?
-    a: Primary on-call is expected to be responsive to incidents; combining it with release duty risks
-      both. It's a required (non-opt-out) check.
+    a: Primary on-call must stay focused on live-site incidents; combining it with release duty risks both.
 readiness.play_console_api:
-  summary: Read-only Google Play Console APIs (Publisher v3 + Android Vitals) are accessible via Azure Key Vault remote signing (requires MSFT VPN).
-  what: 'Python signs a short-lived Google OAuth2 JWT remotely inside Azure Key Vault (`mobilebuildvault` /
-    `GooglePlay-ReleaseMonitor-ReadOnly-SA`) using your `az login` identity—with zero private key on disk—and
-    verifies live `200 OK` access to both `androidpublisher/v3` (release review/lifecycle state) and
-    `playdeveloperreporting/v1beta1` (user-perceived ANR & crash rates) for `com.azure.authenticator`.
-    Requires an active **MSFT VPN** (or corporate network) connection because `mobilebuildvault` is
-    network-restricted. Used automatically in Phase 6 (`monitor.bake_*`) ring-bake scorecards.
-
+  summary: Read-only Google Play Console APIs (Publisher v3 + Android Vitals) are accessible via Azure Key Vault (requires MSFT VPN).
+  what: 'Verifies live read-only access to Google Play Console release tracks and Android Vitals
+    (user-perceived ANR & crash rates) for `com.azure.authenticator` using remote Azure Key Vault
+    signing (`mobilebuildvault`) — no private key is stored on your machine. Used automatically during
+    Phase 6 ring-bake health checks. Requires **MSFT VPN** (or corporate network).
     '
-  who: Automated — verified directly in Python (`tools/play_console.py`).
+  who: 'Checked automatically by Release Console.'
   where:
-  - 'Key Vault key: https://mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA (configured in `config/coordinates.yaml` -> `monitoring.play_console_kv`; requires MSFT VPN)'
+  - 'Key Vault key: https://mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA (requires MSFT VPN)'
   - 'Google Play Console app: `com.azure.authenticator`'
-  how: 'Runs automatically during `verify`. If it fails with `AUTH` or `Key Vault remote RS256 sign failed`
-    (especially `HTTP 401` or `HTTP 403`): first confirm you are connected to **MSFT VPN** (or corporate
-    network), then ensure `az login` is signed into the corporate tenant with Key Vault Crypto User /
-    `keys/sign` permission on `mobilebuildvault`, and re-run this check.
-
+  how: 'If this fails (especially `401` or `403`): confirm you are connected to **MSFT VPN** (or
+    corporate network) and signed into `az login` with Key Vault Crypto User permission on
+    `mobilebuildvault`, then click **Re-verify**.
     '
   links:
   - name: OSGS #65536890 (Play Console Read-Only SA)
@@ -307,45 +250,32 @@ readiness.yubikey:
   - q: I don't have a YubiKey — where do I get one?
     a: Studio A 1909, the Bldg 34/35 cafe, or order a DSR USB-C thumbdrive (linked).
 build_verify.rc_report_gate:
-  summary: Human RC quality gate decision after reviewing the delivered RC summary report and telemetry check.
-  what: 'A human approval gate that closes Phase 2 (`build_verify`) once `rc_report_notify` has delivered
-    the consolidated MRWP (ECS + Local) + Authenticator ECS + ADX telemetry report. Approving it unlocks
-    the Phase 3 Bug Bash steps that wait on Phase 2 sign-off.
-
+  summary: Release owner quality gate decision after reviewing the RC summary report and telemetry check.
+  what: 'Closes Phase 2 (`Build & Lib Verification`) once the consolidated MRWP (ECS + Local),
+    Authenticator ECS, and ADX telemetry report has been delivered. Approving this gate unlocks the
+    Phase 3 Bug Bash steps.
     '
-  who: 'The release owner approves (`approve --release <id> --comment "<rationale>" --json`) or denies
-    (`deny --release <id> --comment "<reason>" --json`) after reviewing the report.
-
-    '
-  how: 'Review the delivered RC HTML summary email and `telemetry_verify` results. If both MRWP UI (>= 90%)
-    and Authenticator ECS Firebase suites (>= 90% in both suites) are green, approve the gate. Standard
-    `approve` requires all 3 UI legs (`MRWP ECS`, `MRWP Local`, and `Authenticator ECS UI`) to clear >= 90%
-    independently. If below threshold, either:
-    (1) re-run flaky test runs or cherry-pick a fix and run `rerun --release <id> --phase build_verify
-    --step auth_ecs_ui --reason "..."` (or `--step orchestrator_health` / `--step auth_ecs`), or
-    (2) explicitly pass `--override-threshold --comment "<why>"` after team alignment.
-
+  who: 'Release Owner — review the RC report and click **Approve** or **Deny** below.'
+  how: 'Review the delivered RC summary email and telemetry results. Standard approval requires all 3 UI
+    legs (`MRWP ECS`, `MRWP Local`, and `Authenticator ECS UI`) to clear >= 90% independently. If a leg
+    is below 90%, either re-run flaky test builds / cherry-pick a fix and click **Rerun Step** on the
+    affected check, or use the **Override Threshold** approval option after team alignment.
     '
   faqs:
   - q: Can I approve the RC gate if a suite is below 90% due to known lab flake?
-    a: Standard `approve` is blocked when any of the 3 UI legs is < 90%. If the team confirms lab/infra
-      flakiness and telemetry is healthy, pass `approve --release <id> --override-threshold --comment "<rationale>"`;
-      never `skip` a gate.
+    a: Standard approval is blocked when any of the 3 UI legs is < 90%. If the team confirms lab/infra
+      flakiness and telemetry is healthy, approve with the threshold-override option and include a
+      short rationale; never skip a gate.
 bug_bash.bugbash_complete:
-  summary: The release owner attests the Bug Bash is finished — the gate that closes the bash.
-  what: 'A human sign-off gate: the owner confirms the assigned tests have been run (or explicitly triaged/blocked)
-    and the team agrees the bash is done. This includes the Authenticator ECS automation failures surfaced
-    by `ui_test_status` for owner investigation — the owner reviews those and any assignment errors alongside
-    manual results. Approving it advances the release out of Phase 3.
-
+  summary: Release owner sign-off confirming the Bug Bash is finished and ready to finalize.
+  what: 'Closes Phase 3 (`Test / Bug Bash`) once assigned manual tests have been run (or triaged/blocked),
+    Authenticator ECS automation failures have been reviewed, and the team agrees the release is ready
+    to finalize.
     '
-  who: 'The owner approves it (`approve --release <id> --comment "..." --json`).
-
-    '
-  how: 'Confirm all manual Broker, Native Auth, and Authenticator suites are executed or triaged, review any
-    automation failure triage items from `ui_test_status`, and run `approve --release <id> --comment "<sign-off note>" --json`
-    followed by `next --release <id> --deliver --json` to advance into Phase 4 (`finalize`).
-
+  who: 'Release Owner — click **Approve** below once Bug Bash sign-off is complete.'
+  how: 'Confirm all manual Broker, Native Auth, and Authenticator suites are executed or triaged, review
+    any failed automation items, enter a short sign-off note, and click **Approve** to advance into
+    Phase 4 (`Finalize & Publish`).
     '
   faqs:
   - q: Can I sign off before every single test passes?

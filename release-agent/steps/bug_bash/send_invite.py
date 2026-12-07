@@ -350,27 +350,13 @@ KNOWLEDGE = {'summary': 'Schedule the combined Bug Bash and send the Teams meeti
          "and the Auth App section (test suite + real ECS build pipeline from the latest RC's "
          'auth.build.run_id, using the msazure/One URL helper). Rendered from '
          'templates/bug-bash-invite.html (edit the file to restyle).\n',
- 'who': 'Release Orchestrator composes it automatically during `next` (an external step → workiq_create_event). '
-        'Recipients are the Android Identity DL + the Dublin CIAM alias; redirect for a test '
-        'with the send_to knob (keeps the send real, points it at you).\n',
- 'how': 'When: reached after 3pm or on a weekend → next business morning at 09:00; before 3pm '
-        'on a weekday → later the same day, never before 09:00 America/Los_Angeles. Weekends '
-        'roll to Monday. The body and approval summary include the IANA timezone and UTC '
-        'offset at the meeting date; start/end and timeZone must be passed unchanged. Other '
-        'attendees see that same instant converted to their own timezone. Links come from the '
-        'clone steps (Broker plan, Auth suite) and Phase 2 (ECS/Local MRWP runs and the '
-        'Authenticator ECS build); flags are fetched live from variable group 40. Blocks if '
-        "the plans haven't been cloned or the Auth ECS build ID is absent/invalid or belongs "
-        'to a different RC. Refresh auth_ecs, rather than sending a TBD or substituting the '
-        'post-build UI-test run. Delivery uses notification prepare (source step), claim, then '
-        'notification result. Scheduling, the 3pm cutoff and weekend decisions use Los Angeles '
-        "time regardless of the owner's or runner's timezone; daylight saving time is handled "
-        'by the IANA zone. Send permission expires at the meeting start. An unclaimed '
-        'invitation can be re-prepared with a new approved hash; any ever-claimed invitation '
-        'stays frozen and requires owner recovery if expired. Preserve the actual '
-        'workiq_create_event response (including its event id) as the notification result '
-        '--receipt-file. Chat activation consumes this durable receipt; a bare "sent" note '
-        'cannot identify which meeting was created.\n',
+ 'who': 'Sent automatically by Release Console once test plans are distributed (redirected only '
+        'to your own calendar in Test Profile; Android Identity + Dublin CIAM DLs in Prod Profile).\n',
+ 'how': 'Scheduled automatically for the same weekday if before 3:00 PM Pacific, or 9:00 AM Pacific '
+        'the next business day if after 3:00 PM / on a weekend. If automatic sending is blocked, '
+        'create a 2-hour Teams meeting titled "<Month Year> Release Bug Bash" in Outlook inviting '
+        'Android Identity and Dublin CIAM with links to the Broker/Authenticator test plans, RC '
+        'builds, and local-flights JSON, then mark this step completed manually.\n',
  'links': [{'name': 'Local flags — variable group 40',
             'url': 'https://identitydivision.visualstudio.com/Engineering/_library?view=VariableGroupView&variableGroupId=40&path=release'}],
  'faqs': [{'q': 'When is it scheduled?',

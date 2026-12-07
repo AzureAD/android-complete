@@ -39,5 +39,10 @@ KNOWLEDGE = {
         "in the release owner's timezone, checks active Sev 0-2 / release-attributed IcMs and Google Play "
         "vitals/review state, and unlocks `prod_5_play_store` when clear.\n"
     ),
-    "who": "Automated read-only check (`agent`). Immediately transitions to HOLD if a blocking IcM or Play Console ANR/rejection is detected.\n",
+    "who": "Checked automatically by Release Console during Auto-Drain. Immediately holds and alerts the release owner if a blocking IcM or Google Play ANR/rejection is detected.\n",
+    "how": (
+        "If held due to an IcM, Google Play ANR spike, or store rejection: investigate the linked "
+        "IcM or Play Console vitals (you can also run `/release-monitoring-report` from AI Assistance), "
+        "halt rollout in Google Play Console if customer-impacting, or click **Rerun Step** once resolved.\n"
+    ),
 }

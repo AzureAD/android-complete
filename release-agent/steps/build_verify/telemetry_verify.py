@@ -238,15 +238,13 @@ KNOWLEDGE = {'summary': "Confirm the bug-bash APK version's telemetry is reachin
          "the ADX release cluster and passes only when the count is > 0 (proof the build's "
          'instrumentation is reaching Kusto from at least one device). This is checklist Phase '
          '3.3 Step 9, relocated to run right after the Authenticator ECS build is verified.\n',
- 'who': 'Runs automatically in Python (`kind: auto`) via Copilot Agency (`agency.exe mcp kusto`) '
-        'during `next --deliver` / `drain` — no user action unless the count is zero.\n',
+ 'who': 'Checked automatically by Release Console right after the Authenticator ECS build completes — '
+        'no owner action needed unless zero telemetry rows are found.\n',
  'where': ['ADX release-telemetry cluster + database (same as the adx_access readiness item).',
            'Table: loadaccountsoperations · version column: AppInfo_Version.'],
- 'how': 'Executed automatically in-process by Python via `agency.exe mcp kusto`: `rows > 0` '
-        'completes the step; `rows == 0` blocks with a reminder to post a heads-up in Android '
-        'Core Team before declaring the bug bash complete, and `release-drainer` automatically '
-        're-checks on subsequent ticks. To override the version in rehearsals, pass '
-        '`rerun --param version=<v>`.\n',
+ 'how': 'If zero telemetry rows appear: install and launch the RC Authenticator APK on a test device '
+        '(or ask a tester to do so) and click **Rerun Step** once events flow. If telemetry is still '
+        'missing, post a heads-up in the Android Core Team chat before approving the RC gate.\n',
  'faqs': [{'q': 'Why is a Phase-3 checklist step (3.3 S9) run in Phase 2?',
            'a': 'Because the check only needs the built APK version to exist, and running it '
                 "right after auth_ecs gives an early smoke-signal that the build's telemetry "

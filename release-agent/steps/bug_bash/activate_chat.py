@@ -133,46 +133,16 @@ def build(context: StepContext):
         f"(event {invite['event_id']}).\n{instructions}",
     )
 
-KNOWLEDGE = {'summary': "Bind the exact sent invitation's chat through native connectors or an "
-            'owner-confirmed link.',
- 'what': "Resolves the current send_invite calendar receipt's event id, reads that exact "
-         "event's Teams join URL and derives its encoded meeting thread. Native WorkIQ reads "
-         'the profile/event; Agency Teams GetChat verifies the exact thread. Opaque numeric '
-         'links request owner recovery, not an assumed onlineMeeting API. Calendar subject, '
-         'organizer, times, cancellation state and chat type/topic are verified. Stores '
-         'chat_id plus meeting identity and the originating invitation binding. A previous '
-         "month's chat, a topic-only match or a pasted thread id is not proof. An explicit "
-         'owner-confirmed Teams link is a separate supported recovery mode: it records '
-         'owner-attested identity, not independent provider verification.\n',
- 'who': 'Release Orchestrator gathers exact read-only native connector observations as the organizer. If '
-        "Teams has not exposed the thread, open that exact calendar event's Chat pane with "
-        'Playwright or ask the owner to do so, then retry. On the FIRST auth/access failure, '
-        'stop unchanged retries and offer owner-confirmed chat-link recovery, manual posting, '
-        'or keeping this held. Never choose another chat or manufacture a thread id.\n',
- 'how': 'Run record-bugbash-chat --release <id>. The command enforces phase prerequisites, '
-        'requires a completed invite with an applied sent receipt and resolves the thread '
-        'itself. Optional --chat-id must equal the verified thread; it never authorizes an '
-        'unverified chat. Use --profile-observation, --event-observation and '
-        '--chat-observation with fresh owner/tool/argument-bound envelopes. Missing inputs '
-        'print exact connector reads, not completion. The engine never obtains a Graph token '
-        'through Azure CLI. No calendar or Teams message is sent. An identical completed '
-        'binding is a no-op; changing a completed binding requires owner-reviewed reopen of '
-        'activate_chat first. Missing historical event receipts require explicit owner '
-        'recovery, not creating a replacement invitation or hand-editing state. Progress only '
-        'consumes a current binding; prepared messages bind the invite receipt and chat so '
-        'changed sources cannot authorize delivery or completion. Previously prepared legacy '
-        'messages require owner review at deployment. HTTP 403 is not repaired by waiting for '
-        'a thread. For manual link recovery, preview record-bugbash-chat --release <id> '
-        '--chat-link <link> without Graph or state changes. Show the exact '
-        'event/recipients/link and owner-attestation limitations; ask the owner to confirm '
-        "they activated THIS invitation's chat and copied THIS link. Then record with "
-        '--confirm-activated --review-hash <hash> --approved-by <owner_email> --reason "<owner '
-        'confirmation>". Stale reviews or a contradictory receipted thread reject. Do not '
-        'reject this path solely because Graph access is forbidden. It proves neither current '
-        'event/attendee state nor posting access; delivery still needs normal receipts. If the '
-        'owner explicitly chooses manual posting, preserve the reviewed skips and use '
-        'bugbash-progress --release <id> for a private read-only report. Do not reopen chat or '
-        'resend notifications just to read progress.\n',
+KNOWLEDGE = {'summary': 'Activate and link the Bug Bash Teams meeting chat so progress updates can be posted there.',
+ 'what': 'Teams does not initialize a meeting chat thread until the organizer opens the meeting\'s '
+         'Chat tab once. Linking the exact chat from this release\'s Bug Bash invite ensures '
+         'periodic progress updates post to the right thread (never a previous month\'s chat).\n',
+ 'who': 'Release Owner — open the Bug Bash meeting in Microsoft Teams, click the Chat tab to '
+        'initialize it, and confirm completion here.\n',
+ 'how': 'Open the newly sent "<Month Year> Release Bug Bash" calendar invite in Microsoft Teams, '
+        'click the **Chat** tab (send a quick "Bug Bash chat active" note if needed so Teams '
+        'creates the thread), then click **Mark Completed Manually** (or paste the chat link if '
+        'prompted) to unlock automated Bug Bash progress updates.\n',
  'faqs': [{'q': "Why can't it just post to the meeting chat directly?",
            'a': 'A topic is not unique and can identify an older release. Use native '
                 'verification of the exact sent event/thread, or explicit owner confirmation '

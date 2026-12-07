@@ -357,38 +357,16 @@ def _build(context, *, allow_create, frozen=None):
         links=_links(create_id, frozen))
 
 KNOWLEDGE = {'summary': 'Create the Authenticator release folder with Manual Tests and Automated Tests.',
- 'what': "NEW releases use a static parent under 'MSAuthenticator Test Passes' (plan714514, "
-         "root714515), named 'Android release/MM/DD/YYYY' from the CCD. Its two direct dynamic "
-         'children are Manual Tests and Automated Tests. Both preserve the curated Android + '
-         'ReleaseBugBash, Authenticator-area and non-Closed query filters. Automated Tests '
-         'includes the verified case IDs mapped from the captured current-RC Phase 2 Android '
-         'results; Manual Tests excludes exactly those IDs. The queries are disjoint and cover '
-         'the same curated set. This is NOT ADO Automation Status or the generic Automated '
-         'tag. Both children remain even when one is empty; existing cases are referenced, '
-         'never copied or edited. Monthly Firebase canonical coverage remains report-only with '
-         'no forced mapping. Explicit fresh clone preparation with --param '
-         'layout=auth-manual-automated-monthly-v2 adds a STATIC Monthly UI Failure Triage '
-         'sibling only for distinct unresolved failures after exact-title retries, with no '
-         'empty folder or initial passing/NA/recovered cases. Cases use '
-         'ReleaseMonthlyInvestigation (never ReleaseBugBash), exact source provenance, and '
-         'durable create/membership receipts. Completed layouts are not mutated in-place; '
-         'switching layouts requires an explicit fresh rerun. P3S3/downstream require '
-         'completed current fill/live points. This step stops after creating and validating '
-         'the hierarchy; no outcomes or Testers.\n',
- 'who': 'Release Orchestrator runs it automatically during `next` (an agent step, via the ADO test-suite '
-        'create API).',
- 'how': 'Freeze layout auth-manual-automated-v1, RC/APK/test-build identities, sorted mapped '
-        'case IDs and both exact queries before writes. Every parent/child POST has its own '
-        'durable creation intent and acknowledged ID saved before readback. Validate exact '
-        'direct parent/name/type/query and configuration inheritance, plus unique exhaustive '
-        'discovery. A partial or uncertain create retains ownership; never clear IDs or '
-        'blindly create again. Explicit retry needs an owner reason and verified absence for '
-        'that exact unacknowledged category. Changed RC/build/mapped IDs hold for owner '
-        'recovery; outcome-only refresh does not reclassify. Old single-dynamic-suite records '
-        'and frozen executions keep their original recovery path, never migrate. A same-named '
-        'legacy suite is not a new static parent; use a separately reviewed TEST ONLY name for '
-        'testing. Saved suite_id links to the parent; manual_suite_id and automated_suite_id '
-        'identify the children. Only the automated child is filled by ui_test_status later.\n',
+ 'what': "Creates the Authenticator release test folder under 'MSAuthenticator Test Passes' "
+         "(named 'Android release/MM/DD/YYYY' from the CCD) with two dynamic child suites: "
+         "Manual Tests and Automated Tests. Automated Tests includes the verified cases covered by "
+         "this release's Phase 2 Android ECS UI test run, and Manual Tests excludes those IDs so "
+         "testers only run unautomated cases. Existing cases are referenced (never copied or edited), "
+         "and this step creates the suite structure without setting outcomes or testers.\n",
+ 'who': 'Created automatically by Release Console once Phase 2 Authenticator ECS verification completes.',
+ 'how': "If creation fails or blocks: open 'MSAuthenticator Test Passes' (plan 714514) in Azure DevOps, "
+        "verify permissions and whether the release folder already exists, then click **Rerun Step** "
+        "or create the folder manually and mark this step completed.\n",
  'links': [{'name': 'MSAuthenticator Test Passes plan (#714514)',
             'url': 'https://identitydivision.visualstudio.com/Engineering/_testManagement?_a=tests&planId=714514&suiteId=714515'},
            {'name': 'How to make a test suite for bug bash (IDWiki 33580)',

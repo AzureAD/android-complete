@@ -1501,7 +1501,10 @@ export class ReleasesController {
     this.els.acpLog.scrollTop = this.els.acpLog.scrollHeight;
   }
 
-  _renderTaskGuideCard(know, { keyLabel = '', fallbackWhat = '', fallbackHow = '' } = {}) {
+  _renderTaskGuideCard(
+    know,
+    { keyLabel = '', fallbackWhat = '', fallbackHow = '', isManualOrGate = false } = {}
+  ) {
     const summary = know?.summary || '';
     const what = know?.what || fallbackWhat || '';
     const how = know?.how || fallbackHow || '';
@@ -1543,6 +1546,8 @@ export class ReleasesController {
         </details>`
       : '';
 
+    const howLabel = isManualOrGate ? 'How to complete this step' : 'If blocked — manual fallback';
+
     return `
       <div class="card guide-card">
         <div class="card-title">
@@ -1551,18 +1556,19 @@ export class ReleasesController {
         </div>
         ${summary ? `<div class="guide-summary">${escapeHtml(summary)}</div>` : ''}
         ${
-          how
-            ? `<div class="guide-how">
-                <div class="guide-label">How to carry this out</div>
-                <div class="md-body">${renderMarkdown(String(how))}</div>
-              </div>`
-            : ''
-        }
-        ${
           what && what.trim() !== summary.trim()
             ? `<div class="guide-section">
                 <div class="guide-label">What &amp; Why</div>
                 <div class="md-body">${renderMarkdown(String(what))}</div>
+              </div>`
+            : ''
+        }
+        ${who ? `<div class="guide-meta"><strong>Who handles this:</strong> ${escapeHtml(who)}</div>` : ''}
+        ${
+          how
+            ? `<div class="guide-how">
+                <div class="guide-label">${escapeHtml(howLabel)}</div>
+                <div class="md-body">${renderMarkdown(String(how))}</div>
               </div>`
             : ''
         }
@@ -1576,7 +1582,6 @@ export class ReleasesController {
               </div>`
             : ''
         }
-        ${who ? `<div class="guide-meta"><strong>Owner / Responsibility:</strong> ${escapeHtml(who)}</div>` : ''}
         ${linksHtml}
         ${faqsHtml}
         <div class="guide-footer">Stuck or seeing an unexpected result? Use <strong>AI Assistance</strong> or <strong>Contextual Copilot</strong> below.</div>
@@ -1671,6 +1676,7 @@ export class ReleasesController {
           keyLabel: `readiness.${item.id}`,
           fallbackWhat: item.text || '',
           fallbackHow: item.detail || '',
+          isManualOrGate: item.verify === 'attest',
         })
       : '';
 
@@ -2180,7 +2186,10 @@ export class ReleasesController {
       : '';
 
     // Upfront Task Guide & Instructions (`step.knowledge`)
-    const knowledgeHtml = this._renderTaskGuideCard(step.knowledge, { keyLabel: stepKey });
+    const knowledgeHtml = this._renderTaskGuideCard(step.knowledge, {
+      keyLabel: stepKey,
+      isManualOrGate: Boolean(step.is_gate || step.is_human || !step.auto_drainable),
+    });
     const transitionHtml = this._renderStepTransitionCard(phase, step);
 
     // Scoped Repo Skill Co-Processors (`step.recommended_skills` + 7 core skills + saved `skill_reports`)

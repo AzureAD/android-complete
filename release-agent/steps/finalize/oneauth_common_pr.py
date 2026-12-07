@@ -132,24 +132,15 @@ KNOWLEDGE = {'summary': 'Ingest the published final Common version into OneAuth 
          '(com.microsoft.identity:common maven version in deps/cgmanifest.json), the '
          "deps/README.md 'MSAL Android Common' table row, and a new '(Android) Ingest "
          "AndroidCommon <ver>' CHANGELOG.md bullet — then opens a PR into `dev`.\n",
- 'who': 'Release Orchestrator composes a read-only advisory, then the scheduled checked command executes the '
-        'release-owned write. Its current exact plan hash, provider identities and single '
-        'attempt are checkpointed and fenced even when --auto-approve is used.\n',
- 'where': ['repo: OneAuth — office.visualstudio.com/OneAuth/_git/OneAuth '
-           '(config/coordinates.yaml repos.oneauth)',
-           'branch: android/common-ingestion -> dev',
-           'version: state.versions.common (final non-RC Common) + state.versions.msal (for '
-           'the changelog line)'],
- 'how': 'Preview `create-oneauth-common-pr --release <id>` for the complete transient plan '
-        'without writes. Scheduled execution uses --execute --auto-approve --executor '
-        '<automation-id>; a manually reviewed execution instead supplies its exact '
-        '--review-hash and --approved-by. A clean local OneAuth checkout supplies '
-        'commit-pinned Git objects. The planner computes the dev/ingestion merge and four-file '
-        'edits in an isolated object database, then the checked writer pushes that exact '
-        'commit and opens/reuses the ingestion-to-dev PR. No server-side merge is performed. '
-        'Conflicts or missing objects hold before writing. Interrupted/uncertain attempts '
-        'retain their ownership and cannot be blindly retried. Test version overrides do not '
-        'bypass write guards.\n',
+ 'who': 'Release Owner previews the exact 4-file OneAuth version-bump diff and clicks **Approve & Execute** '
+        'in Release Console to push the branch and open the PR into `dev`.\n',
+ 'where': ['repo: OneAuth — office.visualstudio.com/OneAuth/_git/OneAuth',
+           'branch: android/common-ingestion -> dev'],
+ 'how': 'Click **Preview** to inspect the exact 4-file version bump computed in an isolated Git workspace '
+        '(`libs.versions.toml`, `deps/cgmanifest.json`, `deps/README.md`, `CHANGELOG.md`), then click '
+        '**Approve & Execute** to push `android/common-ingestion` and open the PR into OneAuth `dev`. '
+        'If merge conflicts occur or push access is blocked, update those 4 files manually in OneAuth, '
+        'open the PR into `dev`, and mark this step completed manually.\n',
  'consequences': 'A real WRITE to OneAuth: the reviewed merge/version-bump commit on '
                  'android/common-ingestion and a PR into dev. Exact repository/tip/content '
                  'checks protect the write; conflicts and uncertain results remain held for '

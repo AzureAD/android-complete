@@ -122,16 +122,12 @@ KNOWLEDGE = {'summary': "1-click approve the Release Orchestrator's parked 'Remo
          'stage + its pending approval, and shows a brief. When the release owner APPROVES, '
          'the orchestrator submits the real ADO pipeline approval, which un-parks the orchestrator into '
          'the publish stages.\n',
- 'who': 'The release owner decides (approve / deny). Release Orchestrator runs the discovery and, on '
-        'approval, submits the ADO approval automatically via the pipeline approvals API — no '
-        'manual portal click needed.\n',
- 'how': 'Preview `approve-orchestrator-gate --release <id> --preview --comment "<comment>"`. '
-        "Show the exact approval/build/stage/comment and review hash, obtain the human's "
-        'decision, then submit with the same comment, --review-hash and --approved-by. Deny '
-        'with `deny` to HOLD. An interrupted or uncertain owned attempt requires its original '
-        '--execution-id for read-only reconciliation, never another submission. Only exact '
-        'approved provider evidence completes it; no pending approval, a completed stage or a '
-        'newer run cannot fabricate a receipt.\n',
+ 'who': 'Release Owner — review the parked orchestrator stage and click **Approve** or **Deny** below. '
+        'Approval submits the real ADO pipeline approval automatically (no portal click needed).\n',
+ 'how': 'Click **Preview** to verify the Release Orchestrator build and parked `Remove RC Tags` stage, '
+        'enter an approval comment, and click **Approve** to trigger publishing (or **Deny** to hold). '
+        'If Release Console cannot submit the approval, approve the `Remove RC Tags` stage directly '
+        'on the Release Orchestrator run in Azure DevOps and click **Rerun Step**.\n',
  'consequences': "Approving the 'Remove RC Tags' gate makes the Release Orchestrator "
                  'automatically: remove the RC tags; publish internal artifacts to the ADO '
                  'Maven feed; publish MSAL/Common to Maven Central; create '

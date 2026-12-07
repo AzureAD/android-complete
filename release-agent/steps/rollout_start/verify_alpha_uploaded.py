@@ -101,16 +101,16 @@ KNOWLEDGE = {
         "before `upload_whats_new` and `beta_play_store` can run.\n"
     ),
     "who": (
-        "Automated read-only check (`agent` step). Polls while the upload is running and "
-        "automatically re-checks if retried after a failure (`RECHECK_WHEN_BLOCKED = True`).\n"
+        "Checked automatically by Release Console. Polls while the Alpha upload stage is running "
+        "and re-checks automatically if retried after a failure.\n"
     ),
     "where": [
         "pipeline: msazure/One Android Build Release definition 397224",
         "stage_id: Upload_To_Alpha_GPS (Upload Alpha - Google Play)",
     ],
     "how": (
-        "Resolves the exact pipeline-397224 build ID recorded by `upload_alpha` (or `signoff_start` "
-        "if `upload_alpha` was completed manually) and checks `stage_state` and `stage_result` on "
-        "`Upload_To_Alpha_GPS`.\n"
+        "If this check blocks: open the Android Build Release (397224) run in Azure DevOps, inspect "
+        "the `Upload Alpha - Google Play` stage logs, retry the failed stage in ADO if needed, and "
+        "click **Rerun Step** once it succeeds.\n"
     ),
 }
