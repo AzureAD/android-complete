@@ -1024,11 +1024,91 @@ a.mini-chip:hover {
 
 .board-pane {
   overflow-y: auto;
-  padding: 14px 20px 20px;
+  overflow-x: hidden;
+  min-height: 0;
+  padding: 0 20px 24px;
   border-right: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 9px;
+  scroll-behavior: smooth;
+  scrollbar-gutter: stable;
+}
+
+.board-pane > * {
+  flex-shrink: 0;
+  scroll-margin-top: 56px;
+}
+
+.board-nav-bar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: rgba(11, 15, 25, 0.94);
+  backdrop-filter: blur(8px);
+  margin: 0 -20px;
+  padding: 10px 20px 9px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.board-jump-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.jump-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.jump-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.jump-pill.state-completed {
+  border-color: rgba(52, 211, 153, 0.45);
+  color: var(--success);
+}
+
+.jump-pill.state-blocked {
+  border-color: rgba(248, 113, 113, 0.65);
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.jump-pill.state-current {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.jump-pill.state-next {
+  border-color: rgba(251, 191, 36, 0.5);
+  color: var(--warning);
+}
+
+.board-nav-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .phase-legend {

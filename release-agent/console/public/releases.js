@@ -810,6 +810,7 @@ export class ReleasesController {
       return;
     }
 
+    const prevScrollTop = this.els.boardPane.scrollTop;
     const expanded = this._ensureExpandedSet(snap);
     const gate = snap.entry_gate || { signed: false, active: true, items: [], summary: '' };
     const gateOpen = expanded.has('readiness');
@@ -819,6 +820,29 @@ export class ReleasesController {
       : gate.active
         ? 'var(--warning)'
         : 'var(--success)';
+
+    const gateJumpCls = gate.blocked ? 'state-blocked' : gate.signed ? 'state-completed' : 'state-next';
+    const jumpBarHtml = `
+      <div class="board-nav-bar">
+        <div class="board-jump-pills" role="navigation" aria-label="Jump to phase">
+          <button type="button" class="jump-pill ${gateJumpCls}" data-jump-phase="readiness" title="Jump to Entry Gate">⬡ Gate</button>
+          ${(snap.phases || [])
+            .map((p) => {
+              const cls = `state-${p.visual_state || 'upcoming'}`;
+              const label = p.visual_state === 'completed' ? `✔ P${p.num}` : `P${p.num}`;
+              return `<button type="button" class="jump-pill ${cls}" data-jump-phase="${escapeHtml(
+                p.id
+              )}" title="Jump to P${escapeHtml(String(p.num))} · ${escapeHtml(p.name)}">${escapeHtml(label)}</button>`;
+            })
+            .join('')}
+        </div>
+        <div class="board-nav-actions">
+          <button type="button" class="btn-ghost btn-xs" data-board-expand="active" title="Show only active/blocked phase">Focus</button>
+          <button type="button" class="btn-ghost btn-xs" data-board-expand="all" title="Expand all phases">Expand All</button>
+          <button type="button" class="btn-ghost btn-xs" data-board-expand="none" title="Collapse all phases">Collapse All</button>
+        </div>
+      </div>
+    `;
 
     const legendHtml = `
       <div class="phase-legend">
@@ -832,7 +856,7 @@ export class ReleasesController {
     `;
 
     const octagonHtml = `
-      <div class="octagon-gate-wrap ${gateWrapCls}">
+      <div class="octagon-gate-wrap ${gateWrapCls}" data-phase-anchor="readiness">
         <div class="octagon-gate-inner">
           <div class="phase-head" data-toggle-entry-gate="1" title="Click to expand/collapse all ${
             (gate.items || []).length
@@ -892,7 +916,7 @@ export class ReleasesController {
         const countSummary = [`${p.done} / ${p.total}`, ...extraCounts].join(' · ');
 
         return `
-          <div class="phase-block ${vMeta.cls}">
+          <div class="phase-block ${vMeta.cls}" data-phase-anchor="${escapeHtml(p.id)}">
             <div class="phase-head" data-toggle-phase="${escapeHtml(p.id)}">
               <div class="phase-head-left">
                 <span class="phase-num">${escapeHtml(numDisplay)}</span>
@@ -935,7 +959,8 @@ export class ReleasesController {
       })
       .join('');
 
-    this.els.boardPane.innerHTML = legendHtml + octagonHtml + phasesHtml;
+    this.els.boardPane.innerHTML = jumpBarHtml + legendHtml + octagonHtml + phasesHtml;
+    this.els.boardPane.scrollTop = prevScrollTop;
   }
 
   renderDrainJournal() {
@@ -3063,6 +3088,43 @@ export class ReleasesController {
 
     // Left Board click delegation
     this.els.boardPane.addEventListener('click', (e) => {
+      const jumpBtn = e.target.closest('[data-jump-phase]');
+      if (jumpBtn && this.snapshot) {
+        const target = jumpBtn.dataset.jumpPhase;
+        const set = this._ensureExpandedSet(this.snapshot);
+        set.add(target);
+        this.renderBoard();
+        const anchor = this.els.boardPane.querySelector(`[data-phase-anchor="${CSS.escape(target)}"]`);
+        if (anchor) {
+          anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        return;
+      }
+
+      const expandBtn = e.target.closest('[data-board-expand]');
+      if (expandBtn && this.snapshot) {
+        const mode = expandBtn.dataset.boardExpand;
+        const set = this._ensureExpandedSet(this.snapshot);
+        set.clear();
+        if (mode === 'all') {
+          set.add('readiness');
+          for (const p of this.snapshot.phases || []) set.add(p.id);
+        } else if (mode === 'active') {
+          if (!this.snapshot.entry_gate?.signed) set.add('readiness');
+          for (const p of this.snapshot.phases || []) {
+            if (p.visual_state === 'current' || p.visual_state === 'blocked') {
+              set.add(p.id);
+            }
+          }
+          if (set.size === 0 && (this.snapshot.phases || []).length > 0) {
+            set.add(this.snapshot.phases[0].id);
+          }
+        }
+        this.renderBoard();
+        if (mode !== 'all') this.els.boardPane.scrollTop = 0;
+        return;
+      }
+
       const gateHead = e.target.closest('[data-toggle-entry-gate]');
       if (gateHead && this.snapshot) {
         const set = this._ensureExpandedSet(this.snapshot);
