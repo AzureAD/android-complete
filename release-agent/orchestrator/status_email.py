@@ -669,6 +669,19 @@ def render_html(model) -> str:
             f"{T.esc(HOTFIX_POLICY_NOTE)}</p>"
         )
 
+    owner_note_html = ""
+    raw_owner_note = str(model.get("owner_note") or "").strip()
+    if raw_owner_note:
+        note_lines = "<br>".join(T.esc(line) for line in raw_owner_note.splitlines())
+        owner_note_html = (
+            "<div style=\"background:#fffbeb;border:1px solid #fde68a;border-left:4px solid #d97706;"
+            "border-radius:8px;padding:12px 14px;margin-bottom:18px;\">"
+            "<div style=\"font-weight:700;color:#92400e;font-size:12px;text-transform:uppercase;"
+            "letter-spacing:.04em;margin-bottom:4px;\">Note from Release Owner</div>"
+            f"<div style=\"color:#344054;\">{note_lines}</div>"
+            "</div>"
+        )
+
     return (
         "<div style=\"font-family:'Segoe UI',-apple-system,Arial,sans-serif;color:#101828;"
         "max-width:760px;margin:0 auto;font-size:14px;line-height:1.5;\">"
@@ -685,6 +698,7 @@ def render_html(model) -> str:
         f"<div style=\"background:{banner_bg};border:1px solid {banner_border};border-radius:8px;"
         f"padding:12px 14px;margin-bottom:18px;\"><span style=\"font-weight:700;color:{banner_fg};\">"
         f"{banner_label}</span> <span style=\"color:#344054;\">{status_html}</span></div>"
+        f"{owner_note_html}"
         f"{policy_callout}"
         # versions (P2-P4 only)
         f"{_versions_section(model.get('versions'), show_versions=show_versions)}"
@@ -714,6 +728,9 @@ def render_plain(model: dict) -> str:
         lines.append(str(model.get("status_line") or ""))
     if stage in ("preflight", "ccd"):
         lines.extend(["", HOTFIX_POLICY_NOTE])
+    raw_owner_note = str(model.get("owner_note") or "").strip()
+    if raw_owner_note:
+        lines.extend(["", f"Note from Release Owner:\n{raw_owner_note}"])
     lines.append("")
     for m in model.get("milestones") or []:
         pill_txt = _PILL.get(m["status"], _PILL["not_started"])[0]
@@ -735,6 +752,7 @@ def compose(
     ccd_today: bool = False,
     ccd_long: str = "",
     stalled_phase: Optional[str] = None,
+    owner_note: Optional[str] = None,
 ):
     """Build the unified send descriptor `{to, subject, html, plain, skip, reason, model}`."""
     if stage == "daily":
@@ -775,6 +793,7 @@ def compose(
         "versions": (getattr(state, "versions", None) or {}) if show_versions else {},
         "milestones": ms,
         "changes": changes or [],
+        "owner_note": str(owner_note or "").strip(),
         "changelogs": changelogs,
         "owner_name": getattr(state, "owner_name", None) or getattr(state, "owner_email", None),
     }
@@ -916,6 +935,7 @@ def evaluate_and_deliver_partner_status(
     except ValueError:
         return {"sent": False, "due": False, "reason": "no_partner_recipients_configured"}
 
+    pending_owner_note = str(tracker.get("pending_owner_note") or "").strip()
     composed = compose(
         state,
         phase_order,
@@ -923,6 +943,7 @@ def evaluate_and_deliver_partner_status(
         selection=selection,
         stage="daily",
         stalled_phase=stalled_phase,
+        owner_note=pending_owner_note or None,
     )
     if composed["skip"]:
         return {"sent": False, "due": False, "reason": composed["reason"]}
@@ -987,6 +1008,7 @@ def evaluate_and_deliver_partner_status(
             selection=selection,
             stage="daily",
             stalled_phase=stalled_phase,
+            owner_note=pending_owner_note or None,
         )
 
     logical_id = f"partner-status:{today.isoformat()}:{ms_sig[-12:]}"
@@ -1035,6 +1057,7 @@ def evaluate_and_deliver_partner_status(
         "last_milestone_sig": ms_sig,
         "last_phase": frontier_id,
         "last_reason": trigger_reason,
+        "pending_owner_note": "",
     })
     return {
         "sent": True,
@@ -1042,5 +1065,136 @@ def evaluate_and_deliver_partner_status(
         "reason": trigger_reason,
         "to": recipients,
         "milestone_sig": ms_sig,
+    }
+
+
+def send_partner_update_now(
+    orch,
+    *,
+    runs_root: str,
+    config_path: str,
+    owner_note: str = "",
+    preview_only: bool = False,
+    mcp_caller=None,
+) -> dict[str, Any]:
+    """Compose (and optionally deliver) an on-demand Partner Status email through the canonical delivery ledger.
+
+    Respects `config/environment.yaml` profile routing (`test` -> owner only with `[TEST] ` prefix;
+    `prod` -> partner DLs) and records confirmed sends in `state.notification_deliveries` with
+    `audience="partner_email"`.
+    """
+    from orchestrator import cli_common as C, delivery as D, environment as env, notifications as notif
+
+    state = orch.state
+    selection = orch.scheduling()
+    phase_order = [p.id for p in orch.workflow.phases]
+    frontier_id = selection.frontier.id if selection.frontier else "release"
+    profile = env.active_profile_name(config_path)
+
+    try:
+        prod_recipients = notif.partner_recipients(config_path)
+    except Exception:  # noqa: BLE001
+        prod_recipients = ["authsdkrelease@microsoft.com", "androididentity@microsoft.com"]
+
+    if profile != "prod":
+        recipients, subject_prefix, _ = env.resolve_email_targets(
+            "partner_status",
+            owner_email=state.owner_email,
+            config_path=config_path,
+        )
+    else:
+        recipients = list(prod_recipients)
+        subject_prefix = env.email_subject_prefix(config_path)
+
+    if not recipients:
+        return {"ok": False, "error": "No partner or owner email recipients configured."}
+
+    tracker = dict((state.drain_tracker or {}).get("partner_status") or {})
+    effective_note = str(owner_note if owner_note is not None else tracker.get("pending_owner_note") or "").strip()
+
+    changelogs = load_sdk_changelogs(getattr(state, "versions", None))
+    composed = compose(
+        state,
+        phase_order,
+        recipients,
+        changes=(changelogs.get("broker") if isinstance(changelogs, dict) else None) or [],
+        changelogs=changelogs if isinstance(changelogs, dict) else None,
+        selection=selection,
+        stage="daily",
+        owner_note=effective_note or None,
+    )
+    full_subject = f"{subject_prefix}{composed['subject']}" if subject_prefix and not composed["subject"].startswith("[TEST") else composed["subject"]
+
+    preview_payload = {
+        "profile": profile,
+        "redirected": profile != "prod",
+        "to": recipients,
+        "intended_to": prod_recipients,
+        "subject": full_subject,
+        "owner_note": effective_note,
+        "html": composed["html"],
+        "plain": composed["plain"],
+    }
+    if preview_only:
+        return {"ok": True, "preview": preview_payload}
+
+    now_utc = datetime.now(timezone.utc)
+    ms_sig = milestone_signature(composed["model"]["milestones"])
+    logical_id = f"partner-status:manual:{now_utc.strftime('%Y%m%dT%H%M%SZ')}"
+    scope = {
+        "kind": "phase",
+        "phase": frontier_id,
+        "date": orch.now_local.date().isoformat(),
+        "release_matches": {"ccd": state.ccd},
+    }
+    payload = {
+        "to": recipients,
+        "subject": full_subject,
+        "body": composed["html"],
+        "isHtml": True,
+    }
+    desc = D.descriptor(state, logical_id, scope, "workiq_send_email", payload)
+
+    from orchestrator.delivery_runner import deliver_descriptor_items
+
+    C.save_state(state, runs_root, state.release_id)
+    results = deliver_descriptor_items(
+        runs_root,
+        state.release_id,
+        config_path,
+        [desc],
+        executor="release-console-partner-update",
+        mcp_caller=mcp_caller,
+        as_of=orch.now_local,
+    )
+    reloaded = C.load_state(runs_root, state.release_id)
+    res0 = results[0] if results else {}
+    if res0.get("status") != "done":
+        return {
+            "ok": False,
+            "error": res0.get("error") or f"Delivery failed ({res0.get('status', 'unknown')})",
+            "preview": preview_payload,
+        }
+
+    dt_all = dict(reloaded.drain_tracker or {})
+    ps_tracker = dict(dt_all.get("partner_status") or {})
+    ps_tracker.update({
+        "last_sent_at": now_utc.isoformat(),
+        "last_milestone_sig": ms_sig,
+        "last_phase": frontier_id,
+        "last_reason": "manual_partner_update",
+        "pending_owner_note": "",
+    })
+    dt_all["partner_status"] = ps_tracker
+    reloaded.drain_tracker = dt_all
+    C.save_state(reloaded, runs_root, state.release_id)
+
+    return {
+        "ok": True,
+        "sent": True,
+        "to": recipients,
+        "subject": full_subject,
+        "owner_note": effective_note,
+        "sent_at": now_utc.isoformat(),
     }
 

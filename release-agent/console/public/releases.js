@@ -163,6 +163,7 @@ export class ReleasesController {
       profileBadgeBtn: document.getElementById('profileBadgeBtn'),
       schedulerToggleBtn: document.getElementById('schedulerToggleBtn'),
       browserAlertsBtn: document.getElementById('browserAlertsBtn'),
+      commsFocusComposerBtn: document.getElementById('commsFocusComposerBtn'),
       changeCcdBtn: document.getElementById('changeCcdBtn'),
       drainReadyBtn: document.getElementById('drainReadyBtn'),
       forceReverifyBtn: document.getElementById('forceReverifyBtn'),
@@ -171,10 +172,13 @@ export class ReleasesController {
       topCardsStrip: document.getElementById('topCardsStrip'),
       releaseSubTabs: document.getElementById('releaseSubTabs'),
       subTabBoardBtn: document.getElementById('subTabBoardBtn'),
+      subTabCommsBtn: document.getElementById('subTabCommsBtn'),
+      commsCountBadge: document.getElementById('commsCountBadge'),
       subTabJournalBtn: document.getElementById('subTabJournalBtn'),
       journalRunCountBadge: document.getElementById('journalRunCountBadge'),
       releasesEmptyState: document.getElementById('releasesEmptyState'),
       releaseSplitWorkspace: document.getElementById('releaseSplitWorkspace'),
+      commsPane: document.getElementById('commsPane'),
       drainJournalPane: document.getElementById('drainJournalPane'),
       boardPane: document.getElementById('boardPane'),
       inspectorContent: document.getElementById('inspectorContent'),
@@ -228,6 +232,7 @@ export class ReleasesController {
     this._renderedCopilotReleaseId = null;
     this.aiDrawerOpen = false;
     this.deliveryAudienceFilter = 'all';
+    this.partnerNoteDraftByRelease = new Map();
   }
 
   openAiDrawer({ focusInput = false } = {}) {
@@ -571,26 +576,44 @@ export class ReleasesController {
   }
 
   setSubTab(tab) {
-    this.activeSubTab = tab === 'journal' ? 'journal' : 'board';
+    if (tab === 'journal' || tab === 'activity') this.activeSubTab = 'activity';
+    else if (tab === 'comms') this.activeSubTab = 'comms';
+    else this.activeSubTab = 'board';
     this.renderEmptyVsBoard();
-    if (this.activeSubTab === 'journal') {
-      this.renderDrainJournal();
+    this.renderHeader();
+    if (this.activeSubTab === 'comms') {
+      this.renderCommunications();
+    } else if (this.activeSubTab === 'activity') {
+      this.renderActivityLog();
     }
   }
 
   renderEmptyVsBoard() {
     const hasRelease = Boolean(this.snapshot);
-    const showJournal = hasRelease && this.activeSubTab === 'journal';
+    const isBoard = hasRelease && this.activeSubTab === 'board';
+    const isComms = hasRelease && this.activeSubTab === 'comms';
+    const isActivity = hasRelease && this.activeSubTab === 'activity';
+
     this.els.releasesEmptyState.classList.toggle('hidden', hasRelease);
-    this.els.topCardsStrip.classList.toggle('hidden', !hasRelease);
+    this.els.topCardsStrip.classList.toggle('hidden', !isBoard);
     this.els.releaseSubTabs?.classList.toggle('hidden', !hasRelease);
-    this.els.releaseSplitWorkspace.classList.toggle('hidden', !hasRelease || showJournal);
-    this.els.drainJournalPane?.classList.toggle('hidden', !showJournal);
-    if (this.els.subTabBoardBtn && this.els.subTabJournalBtn) {
-      this.els.subTabBoardBtn.classList.toggle('active', !showJournal);
-      this.els.subTabBoardBtn.setAttribute('aria-selected', String(!showJournal));
-      this.els.subTabJournalBtn.classList.toggle('active', showJournal);
-      this.els.subTabJournalBtn.setAttribute('aria-selected', String(showJournal));
+    this.els.releaseSplitWorkspace.classList.toggle('hidden', !isBoard);
+    this.els.commsPane?.classList.toggle('hidden', !isComms);
+    this.els.drainJournalPane?.classList.toggle('hidden', !isActivity);
+
+    const tabs = [
+      [this.els.subTabBoardBtn, isBoard],
+      [this.els.subTabCommsBtn, isComms],
+      [this.els.subTabJournalBtn, isActivity],
+    ];
+    for (const [btn, active] of tabs) {
+      if (!btn) continue;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    }
+    if (this.els.commsCountBadge) {
+      const sentCount = this.snapshot?.drain_journal?.recent_deliveries?.length || 0;
+      this.els.commsCountBadge.textContent = String(sentCount);
     }
     if (this.els.journalRunCountBadge) {
       const count = this.snapshot?.drain_journal?.runs?.length || 0;
@@ -716,10 +739,27 @@ export class ReleasesController {
       this.els.schedulerToggleBtn.classList.remove('active-pill');
     }
 
+    const tab = this.activeSubTab || 'board';
+    const isBoardTab = tab === 'board';
+    const isCommsTab = tab === 'comms';
+    const isActivityTab = tab === 'activity';
+
+    if (this.els.openAiDrawerBtn) {
+      this.els.openAiDrawerBtn.classList.toggle('hidden', !snap || !isBoardTab);
+      if (!isBoardTab && this.aiDrawerOpen) this.closeAiDrawer();
+    }
+    if (this.els.commsFocusComposerBtn) {
+      this.els.commsFocusComposerBtn.classList.toggle('hidden', !snap || !isCommsTab);
+      this.els.commsFocusComposerBtn.disabled = !snap || this.actionBusy;
+    }
+
+    this.els.drainReadyBtn.classList.toggle('hidden', !snap || isCommsTab);
+    this.els.drainReadyBtn.textContent = isActivityTab ? '▶ Run Drain Now' : '▶ Drain Ready Steps';
     this.els.drainReadyBtn.disabled = !snap || this.actionBusy || snap.halted;
     if (this.els.forceReverifyBtn) {
       const showForceReverify = Boolean(
         snap &&
+          isBoardTab &&
           !snap.entry_gate?.signed &&
           snap.lifecycle_status !== 'completed' &&
           snap.lifecycle_status !== 'complete' &&
@@ -737,6 +777,7 @@ export class ReleasesController {
       const ccdItem = (snap?.entry_gate?.items || []).find((i) => i.id === 'ccd_confirmed');
       const canEditCcd = Boolean(
         snap &&
+          isBoardTab &&
           snap.lifecycle_status !== 'completed' &&
           snap.lifecycle_status !== 'complete' &&
           snap.lifecycle_status !== 'cancelled' &&
@@ -1330,24 +1371,42 @@ export class ReleasesController {
       })
       .join(' ');
 
-    pane.innerHTML = `
-      <div class="journal-header-banner">
-        <div>
-          <strong>2-Hour Auto-Drain Schedule:</strong>
-          <span class="badge ${this.scheduler?.enabled ? 'ready' : 'sched'}" style="margin-left:6px">
-            ${this.scheduler?.enabled ? '⏱ Active' : '⏸ Paused'} (${escapeHtml(this.scheduler?.window || '07:00-19:00/2h')})
-          </span>
-          <span class="badge ${isTestProfile ? 'test' : 'prod'}" style="margin-left:6px">
-            ${isTestProfile ? '🧪 TEST Profile (Redirected to Owner)' : '🚀 PROD Profile'}
-          </span>
+    const savedNote = String(partner.pending_owner_note || '');
+    const draftNote = this.partnerNoteDraftByRelease.has(snap.release_id)
+      ? this.partnerNoteDraftByRelease.get(snap.release_id)
+      : savedNote;
+    const composerRecipientLabel = isTestProfile
+      ? `🧪 TEST → ${(partner.actual_to || []).join(', ') || snap.owner_email || 'owner'}`
+      : `🚀 PROD → ${(partner.actual_to || []).join(', ')}`;
+
+    const commsHtml = `
+      <div class="card partner-composer-card" id="partnerComposerCard">
+        <div class="card-title" style="color:var(--accent)">
+          <span>✉️ Send Partner Update &amp; Owner Note</span>
+          <span class="badge ${isTestProfile ? 'test' : 'prod'}">${escapeHtml(composerRecipientLabel)}</span>
         </div>
-        <div class="toolbar-hint">
-          Last 2h run: <code>${escapeHtml(fmtTimestamp(this.scheduler?.lastRunAt))}</code>
-          ${nextSlotLabel ? ` · Next 2h run: <code>${escapeHtml(nextSlotLabel)}</code>` : ''}
+        <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:8px">
+          Add an optional personalized note from the Release Owner. Save it to include in the next automatic
+          Partner Heartbeat, or send a Partner Status update right now using the unified status email template.
         </div>
-        <div style="width:100%;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-          <span style="font-size:11px;color:var(--text-muted)">Today's slots:</span>
-          ${slotPillsHtml}
+        <textarea
+          id="partnerOwnerNoteInput"
+          class="partner-note-textarea"
+          placeholder="Optional note for partners (e.g. Bug Bash starts at 2 PM PT today; Broker 16.9.0 includes new flight checks)..."
+        >${escapeHtml(draftNote)}</textarea>
+        <div class="partner-composer-actions">
+          <div style="font-size:11.5px;color:var(--text-muted)">
+            ${
+              savedNote
+                ? '<span class="mini-chip ok">Saved for next heartbeat</span>'
+                : 'No pending note queued for the next automatic heartbeat.'
+            }
+          </div>
+          <div class="partner-composer-btns">
+            <button type="button" class="btn" data-partner-action="preview">👁 Preview Email</button>
+            <button type="button" class="btn" data-partner-action="save-note">💾 Save Note for Next Heartbeat</button>
+            <button type="button" class="btn btn-primary" data-partner-action="send-now">📤 Send Partner Update Now</button>
+          </div>
         </div>
       </div>
 
@@ -1433,14 +1492,6 @@ export class ReleasesController {
 
       <div class="card">
         <div class="card-title">
-          <span>📜 2-Hour Auto-Drain Run Log (<code>drain-runs.jsonl</code>)</span>
-          <span>Last ${runs.length} run(s)</span>
-        </div>
-        ${runsHtml}
-      </div>
-
-      <div class="card">
-        <div class="card-title">
           <span>✅ Emails &amp; Teams Messages Already Sent</span>
           ${deliveryFilterBarHtml || `<span>${deliveries.length} sent</span>`}
         </div>
@@ -1454,6 +1505,36 @@ export class ReleasesController {
         </div>
         ${upcomingRowsHtml}
       </div>
+    `;
+
+    const activityHtml = `
+      <div class="journal-header-banner">
+        <div>
+          <strong>2-Hour Auto-Drain Schedule:</strong>
+          <span class="badge ${this.scheduler?.enabled ? 'ready' : 'sched'}" style="margin-left:6px">
+            ${this.scheduler?.enabled ? '⏱ Active' : '⏸ Paused'} (${escapeHtml(this.scheduler?.window || '07:00-19:00/2h')})
+          </span>
+          <span class="badge ${isTestProfile ? 'test' : 'prod'}" style="margin-left:6px">
+            ${isTestProfile ? '🧪 TEST Profile (Redirected to Owner)' : '🚀 PROD Profile'}
+          </span>
+        </div>
+        <div class="toolbar-hint">
+          Last 2h run: <code>${escapeHtml(fmtTimestamp(this.scheduler?.lastRunAt))}</code>
+          ${nextSlotLabel ? ` · Next 2h run: <code>${escapeHtml(nextSlotLabel)}</code>` : ''}
+        </div>
+        <div style="width:100%;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <span style="font-size:11px;color:var(--text-muted)">Today's slots:</span>
+          ${slotPillsHtml}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>📜 2-Hour Auto-Drain Run Log (<code>drain-runs.jsonl</code>)</span>
+          <span>Last ${runs.length} run(s)</span>
+        </div>
+        ${runsHtml}
+      </div>
 
       <div class="card">
         <div class="card-title">
@@ -1463,6 +1544,19 @@ export class ReleasesController {
         ${completedStepsHtml}
       </div>
     `;
+
+    if (this.els.commsPane) {
+      this.els.commsPane.innerHTML = commsHtml;
+    }
+    pane.innerHTML = activityHtml;
+  }
+
+  renderCommunications() {
+    this.renderDrainJournal();
+  }
+
+  renderActivityLog() {
+    this.renderDrainJournal();
   }
 
   /* ---------------- Right Contextual Inspector ---------------- */
@@ -3403,15 +3497,18 @@ export class ReleasesController {
       }
     });
 
-    // Drain Journal click delegation (audience filter pills + jump to step on Release Board)
-    this.els.drainJournalPane?.addEventListener('click', (e) => {
-      const filterBtn = e.target.closest('[data-delivery-filter]');
-      if (filterBtn) {
-        this.deliveryAudienceFilter = filterBtn.dataset.deliveryFilter || 'all';
-        this.renderDrainJournal();
-        return;
-      }
-      const jump = e.target.closest('[data-jump-step]');
+    if (this.els.commsFocusComposerBtn) {
+      this.els.commsFocusComposerBtn.addEventListener('click', () => {
+        if (this.activeSubTab !== 'comms') this.setSubTab('comms');
+        const ta = document.getElementById('partnerOwnerNoteInput');
+        if (ta) {
+          ta.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          ta.focus();
+        }
+      });
+    }
+
+    const handleJumpStepFromPane = (jump) => {
       if (!jump || !this.snapshot) return;
       this.selectedKey = jump.dataset.jumpStep;
       const phaseId = this.selectedKey.split('.')[0];
@@ -3422,6 +3519,106 @@ export class ReleasesController {
       this.setSubTab('board');
       this.renderBoard();
       this.renderInspector();
+    };
+
+    this.els.commsPane?.addEventListener('input', (e) => {
+      if (e.target && e.target.id === 'partnerOwnerNoteInput' && this.activeReleaseId) {
+        this.partnerNoteDraftByRelease.set(this.activeReleaseId, e.target.value);
+      }
+    });
+
+    this.els.commsPane?.addEventListener('click', async (e) => {
+      const filterBtn = e.target.closest('[data-delivery-filter]');
+      if (filterBtn) {
+        this.deliveryAudienceFilter = filterBtn.dataset.deliveryFilter || 'all';
+        this.renderCommunications();
+        return;
+      }
+
+      const partnerBtn = e.target.closest('[data-partner-action]');
+      if (partnerBtn && this.activeReleaseId) {
+        const action = partnerBtn.dataset.partnerAction;
+        const ta = document.getElementById('partnerOwnerNoteInput');
+        const noteText = ta ? ta.value.trim() : '';
+        this.partnerNoteDraftByRelease.set(this.activeReleaseId, noteText);
+
+        if (action === 'save-note') {
+          const res = await this.runAction(
+            'save_partner_note',
+            { note: noteText },
+            noteText ? 'Saved owner note for next Partner Heartbeat' : 'Cleared saved partner note',
+            { triggerBtn: partnerBtn, busyLabel: 'Saving…' }
+          );
+          if (res?.ok) this.partnerNoteDraftByRelease.delete(this.activeReleaseId);
+          return;
+        }
+
+        const isProd = String(this.activeProfile || 'test').toLowerCase() === 'prod';
+        const openPreviewModal = async (forceConfirmSend) => {
+          const prevRes = await this.runAction(
+            'send_partner_update',
+            { note: noteText, preview: true },
+            null,
+            { triggerBtn: partnerBtn, busyLabel: 'Building preview…' }
+          );
+          const p = prevRes?.preview;
+          if (!prevRes?.ok || !p) return;
+          const bodyHtml = `
+            <div class="kv-grid" style="margin-bottom:8px">
+              <div class="kv-key">Profile</div>
+              <div class="kv-val"><span class="badge ${p.profile === 'prod' ? 'prod' : 'test'}">${escapeHtml(
+                String(p.profile || 'test').toUpperCase()
+              )}</span></div>
+              <div class="kv-key">To</div>
+              <div class="kv-val">${(p.to || []).map((a) => `<code>${escapeHtml(a)}</code>`).join(', ')}</div>
+              <div class="kv-key">Subject</div>
+              <div class="kv-val"><strong>${escapeHtml(p.subject || '')}</strong></div>
+            </div>
+            <div class="email-preview-frame">${p.html || ''}</div>
+          `;
+          if (typeof this.onOpenModal === 'function') {
+            this.onOpenModal({
+              subtitle: forceConfirmSend ? 'CONFIRM PARTNER EMAIL SEND' : 'PARTNER EMAIL PREVIEW',
+              title: p.profile === 'prod' ? '🚀 Confirm Send to Partner DL (PROD)' : '🧪 Partner Update Preview (TEST)',
+              bodyHtml,
+              actionLabel: '📤 Confirm & Send Email',
+              onAction: async () => {
+                const sendRes = await this.runAction(
+                  'send_partner_update',
+                  { note: noteText, preview: false },
+                  'Sent Partner Status update email'
+                );
+                if (sendRes?.ok) this.partnerNoteDraftByRelease.delete(this.activeReleaseId);
+              },
+            });
+          }
+        };
+
+        if (action === 'preview' || isProd) {
+          await openPreviewModal(action === 'send-now');
+          return;
+        }
+
+        if (action === 'send-now') {
+          const sendRes = await this.runAction(
+            'send_partner_update',
+            { note: noteText, preview: false },
+            'Sent Partner Status update email (TEST)',
+            { triggerBtn: partnerBtn, busyLabel: 'Sending…' }
+          );
+          if (sendRes?.ok) this.partnerNoteDraftByRelease.delete(this.activeReleaseId);
+          return;
+        }
+      }
+
+      const jump = e.target.closest('[data-jump-step]');
+      if (jump) handleJumpStepFromPane(jump);
+    });
+
+    // Activity Log click delegation (jump to step on Release Board)
+    this.els.drainJournalPane?.addEventListener('click', (e) => {
+      const jump = e.target.closest('[data-jump-step]');
+      if (jump) handleJumpStepFromPane(jump);
     });
 
     // Left Board click delegation

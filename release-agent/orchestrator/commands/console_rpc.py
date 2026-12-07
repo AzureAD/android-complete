@@ -445,6 +445,41 @@ def handle_rpc(
         code, out = _invoke_cli_json([*base_flags, method, "--release", release, "--reason", reason, "--json"])
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
+    if method == "save_partner_note":
+        note_text = str(p.get("note") or "").strip()[:2000]
+        with C.state_lock(runs_root, release):
+            st, _ = C.load_orch(runs_root, release, config_path)
+            dt_all = dict(st.drain_tracker or {})
+            ps = dict(dt_all.get("partner_status") or {})
+            ps["pending_owner_note"] = note_text
+            dt_all["partner_status"] = ps
+            st.drain_tracker = dt_all
+            C.save_state(st, runs_root, release)
+        return {
+            "ok": True,
+            "result": {"pending_owner_note": note_text},
+            "snapshot": _load_snapshot(runs_root, config_path, release),
+        }
+
+    if method == "send_partner_update":
+        from orchestrator import status_email as SE
+
+        note_text = p.get("note")
+        preview_only = bool(p.get("preview"))
+        with C.state_lock(runs_root, release):
+            _, orch = C.load_orch(runs_root, release, config_path)
+            out = SE.send_partner_update_now(
+                orch,
+                runs_root=runs_root,
+                config_path=config_path,
+                owner_note="" if note_text is None else str(note_text),
+                preview_only=preview_only,
+            )
+        return {
+            **out,
+            "snapshot": _load_snapshot(runs_root, config_path, release),
+        }
+
     if method == "record_skill_report":
         phase = str(p.get("phase") or "").strip()
         step = str(p.get("step") or "").strip()

@@ -534,6 +534,33 @@ def test_partner_progress_last_sent_projects_from_unified_delivery_ledger():
     assert deliveries[0]["audience"] == "partner_email"
 
 
+def test_save_partner_note_and_preview_partner_update():
+    with tempfile.TemporaryDirectory() as tmp:
+        st = _signed_state("2026-12-07", "2026-12-07")
+        os.makedirs(os.path.join(tmp, "2026-12-07"), exist_ok=True)
+        C.save_state(st, tmp, "2026-12-07")
+
+        saved = console_rpc.handle_rpc(
+            "save_partner_note",
+            {"release": "2026-12-07", "note": "Bug Bash starts at 2 PM PT today."},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert saved["ok"] is True
+        assert saved["snapshot"]["drain_journal"]["partner_status"]["pending_owner_note"] == "Bug Bash starts at 2 PM PT today."
+
+        prev = console_rpc.handle_rpc(
+            "send_partner_update",
+            {"release": "2026-12-07", "note": "Bug Bash starts at 2 PM PT today.", "preview": True},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert prev["ok"] is True
+        assert "Note from Release Owner" in prev["preview"]["html"]
+        assert "Bug Bash starts at 2 PM PT today." in prev["preview"]["html"]
+        assert "Bug Bash starts at 2 PM PT today." in prev["preview"]["plain"]
+
+
 def test_console_rpc_rerun_step_and_preview_notification_do_not_pass_invalid_json_flag(monkeypatch):
     from orchestrator import environment as env_mod
 

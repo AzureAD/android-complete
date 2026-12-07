@@ -21,6 +21,8 @@ const MUTATING_METHODS = new Set([
   'rerun_step',
   'skip_step',
   'complete_manually',
+  'save_partner_note',
+  'send_partner_update',
   'halt',
   'resume',
   'record_skill_report',

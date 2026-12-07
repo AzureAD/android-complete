@@ -1861,6 +1861,57 @@ a.mini-chip:hover {
   font-weight: 650;
 }
 
+.partner-composer-card {
+  border-color: rgba(56, 189, 248, 0.4);
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.12) 0%, var(--bg-surface) 90px);
+}
+
+.partner-note-textarea {
+  width: 100%;
+  min-height: 78px;
+  resize: vertical;
+  background: #090d16;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  padding: 9px 11px;
+}
+
+.partner-note-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.partner-composer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.partner-composer-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.email-preview-frame {
+  background: #ffffff;
+  color: #101828;
+  border-radius: 8px;
+  padding: 14px;
+  max-height: 440px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  margin-top: 10px;
+}
+
 .acp-drawer-form {
   margin-top: 0;
   padding-top: 4px;

@@ -739,6 +739,7 @@ def _build_drain_journal(
             "last_subject": effective_partner_last_subject,
             "last_source": effective_partner_last_source,
             "last_phase": partner_tracker.get("active_phase"),
+            "pending_owner_note": str(partner_tracker.get("pending_owner_note") or ""),
         },
         "upcoming_step_notifications": step_notifs,
         "completed_steps": completed_steps,

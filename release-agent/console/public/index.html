@@ -98,6 +98,9 @@
             <button id="openAiDrawerBtn" type="button" class="btn btn-ai" title="Open AI Assistance slide-over panel">
               ✨ AI Assistance
             </button>
+            <button id="commsFocusComposerBtn" type="button" class="btn btn-primary hidden" title="Compose and send a Partner Status email update">
+              ✉️ Send Partner Update
+            </button>
             <button id="changeCcdBtn" type="button" class="btn hidden" title="Change or reconcile Code Complete Day on ADO Pipeline 3155">
               📅 Change CCD
             </button>
@@ -128,13 +131,16 @@
         <!-- Top 6 Release Pipeline, Version & Rollout Strip -->
         <section id="topCardsStrip" class="artifact-strip"></section>
 
-        <!-- Sub-view Switcher: Release Board vs Drain Journal & Emails -->
+        <!-- Sub-view Switcher: Release Board vs Communications vs Activity Log -->
         <div id="releaseSubTabs" class="release-subtabs hidden" role="tablist">
           <button id="subTabBoardBtn" type="button" class="subtab-btn active" role="tab" aria-selected="true" data-release-subtab="board">
             📋 Release Board
           </button>
-          <button id="subTabJournalBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="journal">
-            📜 Drain Journal &amp; Emails <span id="journalRunCountBadge" class="subtab-count">0</span>
+          <button id="subTabCommsBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="comms">
+            📣 Communications <span id="commsCountBadge" class="subtab-count">0</span>
+          </button>
+          <button id="subTabJournalBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="activity">
+            📜 Activity Log <span id="journalRunCountBadge" class="subtab-count">0</span>
           </button>
         </div>
 
@@ -195,7 +201,10 @@
           </form>
         </aside>
 
-        <!-- Drain Journal & Next Email Forecast View -->
+        <!-- Communications View (Partner Update Composer + Sent & Upcoming Messages) -->
+        <div id="commsPane" class="journal-pane hidden"></div>
+
+        <!-- Activity Log View (Auto-Drain Schedule, Run History & Completed Steps) -->
         <div id="drainJournalPane" class="journal-pane hidden"></div>
       </main>
 

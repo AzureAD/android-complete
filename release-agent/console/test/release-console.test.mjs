@@ -425,6 +425,9 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
     assert.doesNotMatch(htmlText, /data-tab="chats"/);
     assert.doesNotMatch(htmlText, /data-tab="skills"/);
     assert.match(htmlText, /AI Assistance/);
+    assert.match(htmlText, /data-release-subtab="comms"/);
+    assert.match(htmlText, /data-release-subtab="activity"/);
+    assert.match(htmlText, /id="commsPane"/);
     assert.match(htmlText, /id="acpQuickBar"/);
     assert.match(htmlText, /id="acpModelSelect"/);
     assert.match(htmlText, /id="acpContextBadge"/);
