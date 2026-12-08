@@ -41,8 +41,9 @@ phases:
       - { id: auth_ecs, depends_on: [mrwp_ecs] }
       - { id: auth_ecs_ui, depends_on: [auth_ecs] }
       - { id: telemetry_verify, depends_on: [auth_ecs] }
-      - { id: rc_report_notify, depends_on: [mrwp_ecs, mrwp_local, auth_ecs, auth_ecs_ui, telemetry_verify] }
-      - { id: rc_report_gate, name: "Decide RC quality gate after reviewing report", kind: approval_gate, depends_on: [rc_report_notify] }
+      - { id: rc_report_generate, depends_on: [mrwp_ecs, mrwp_local, auth_ecs, auth_ecs_ui, telemetry_verify] }
+      - { id: rc_report_notify, depends_on: [rc_report_generate] }
+      - { id: rc_report_gate, name: "Decide RC quality gate after reviewing report", kind: approval_gate, depends_on: [rc_report_generate] }
 
   - id: bug_bash
     name: "Test / Bug Bash"

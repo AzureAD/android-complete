@@ -157,6 +157,7 @@ _SAFE_AGENTS = {
                 {"present": True, "passed": 96, "failed": 4, "total": 100, "pct": 96.0},
             "Firebase Test Lab - Monthly UI Tests":
                 {"present": True, "passed": 306, "failed": 0, "total": 306, "pct": 100.0}}},
+    "build_verify.rc_report_generate": {"outcome": "done", "note": "RC verification report generated (test)"},
     "build_verify.rc_report_notify": {"outcome": "done", "note": "RC report summary posted to Scout bot (test)"},
     # Phase-2 telemetry_verify — scout Kusto check; short-circuit so flow tests never hit the MCP.
     "build_verify.telemetry_verify": {"outcome": "done", "note": "bug-bash telemetry verified (test)"},

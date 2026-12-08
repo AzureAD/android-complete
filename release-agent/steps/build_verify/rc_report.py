@@ -598,3 +598,150 @@ def rc_email(context):
     return (R.rc_email_subject(model, gate, auth),
             R.rc_email_html(model, ctx, gate, auth, next_action),
             R.rc_email_plain(model, ctx, gate, auth, next_action), model)
+
+
+def _auth_summary_line(model: dict, auth: dict) -> str:
+    summary = R.auth_leg_summary(model, auth)
+    label = "pass" if auth.get("verdict") == "clean" else "hold"
+    worst = summary["worst"]
+    detail = f"{worst[1]:.1f}% lowest-suite pass" if worst and worst[1] is not None else summary["headline"]
+    return f"{label} ({detail})"
+
+
+def _reports_root_dir():
+    import os
+    from pathlib import Path
+    override = os.environ.get("RELEASE_AGENT_REPORTS_DIR")
+    return Path(override).expanduser() if override else (Path.home() / "android-release-reports")
+
+
+def rc_report_url_for_path(abs_path: str) -> str:
+    from urllib.parse import quote
+    return f"/api/releases/report?path={quote(str(abs_path), safe='')}"
+
+
+def write_rc_report_file(release_id: str, rc_num, html_doc: str) -> tuple[str, str]:
+    """Persist a self-contained HTML RC verification report to ~/android-release-reports/."""
+    import re
+    safe_rid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(release_id or "release")).strip("_") or "release"
+    rc_tag = f"rc{rc_num}" if rc_num is not None else "rc"
+    root = _reports_root_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    out_path = (root / f"{safe_rid}-{rc_tag}-verification-report.html").resolve()
+    out_path.write_text(html_doc, encoding="utf-8")
+    abs_str = str(out_path)
+    return abs_str, rc_report_url_for_path(abs_str)
+
+
+def list_saved_rc_reports(release_id: str) -> list[dict]:
+    """Discover saved RC verification report HTML files for `release_id` (newest RC first)."""
+    import re
+    from datetime import datetime, timezone
+    safe_rid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(release_id or "")).strip("_")
+    if not safe_rid:
+        return []
+    root = _reports_root_dir()
+    if not root.exists():
+        return []
+    pat = re.compile(rf"^{re.escape(safe_rid)}-rc(\d+)-verification-report\.html$", re.IGNORECASE)
+    found: list[dict] = []
+    for f in root.glob(f"{safe_rid}-rc*-verification-report.html"):
+        m = pat.match(f.name)
+        rc_val = int(m.group(1)) if m else None
+        try:
+            mtime = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc).isoformat()
+        except OSError:
+            mtime = None
+        abs_str = str(f.resolve())
+        found.append({
+            "rc": rc_val,
+            "label": f"RC{rc_val} Verification Report" if rc_val is not None else "RC Verification Report",
+            "path": abs_str,
+            "url": rc_report_url_for_path(abs_str),
+            "generated_at": mtime,
+        })
+    found.sort(key=lambda item: (item["rc"] if item["rc"] is not None else -1, item.get("generated_at") or ""), reverse=True)
+    return found
+
+
+def compose_full_rc_report(context) -> dict:
+    """Compose the full RC verification report (email fragment + standalone HTML document + metadata)."""
+    from html import escape
+    from types import SimpleNamespace
+
+    subject, html, _, model = rc_email(context)
+    lineage = report_lineage(context, html)
+    auth = auth_report_gate(model)
+    ecs, local = (R.mrwp_leg_summary(model, provider) for provider in ("ECS", "Local"))
+    links = rc_run_links(model)
+
+    tv_step = context.evidence.step("build_verify", "telemetry_verify")
+    tv_data = (tv_step.data or {}) if tv_step else {}
+    if tv_data.get("version") and tv_data.get("rows") is not None:
+        tv_line = f"Telemetry (Kusto): {tv_data['rows']} row(s) for APK {tv_data['version']}"
+    elif tv_step and tv_step.note:
+        tv_line = f"Telemetry (Kusto): {tv_step.note}"
+    else:
+        tv_line = ""
+
+    diag_html = ""
+    gate_step = context.evidence.step("build_verify", "rc_report_gate")
+    stored_diag = (gate_step.data or {}).get("ai_diagnosis") if gate_step else None
+    if isinstance(stored_diag, dict) and stored_diag.get("headline"):
+        from orchestrator import diagnosis as DIAG
+        diag_html = DIAG.format_diagnosis_html(stored_diag, title_prefix="RC Test Failure Triage")
+    else:
+        failures = ((model.get("ui_evidence") or {}).get("failures")) or []
+        if failures:
+            from orchestrator import diagnosis as DIAG
+            try:
+                clusters = DIAG.collect_rc_test_clusters(
+                    "",
+                    context.release.release_id,
+                    SimpleNamespace(pipeline_runs=context.evidence.pipeline_runs),
+                )
+                if clusters["total_failed_tests"] > 0:
+                    det = DIAG.build_deterministic_brief({
+                        "step": "build_verify.rc_report_gate",
+                        "diagnosis_kind": "rc_test_failures",
+                        "test_clusters": clusters,
+                    })
+                    diag_html = DIAG.format_diagnosis_html(det, title_prefix="RC Test Failure Triage")
+            except Exception:
+                pass
+
+    summary_banner = (
+        f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
+        f"<b>Summary:</b> MRWP ECS: {escape(ecs['headline'])}; "
+        f"MRWP Local: {escape(local['headline'])}; "
+        f"Authenticator ECS: {escape(_auth_summary_line(model, auth))}.</p>"
+    )
+    tv_html = (
+        f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
+        f"<b>{escape(tv_line)}</b></p>"
+        if tv_line else ""
+    )
+    email_html = summary_banner + html + tv_html + diag_html
+    standalone_html = (
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+        f"<title>{escape(subject)}</title>\n"
+        "<style>"
+        "body{margin:0;padding:24px;background:#f8fafc;color:#101828;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;}"
+        ".rc-report-shell{max-width:1040px;margin:0 auto;background:#ffffff;border:1px solid #e4e7ec;border-radius:12px;padding:24px 28px;box-shadow:0 4px 16px rgba(16,24,40,.06);}"
+        "@media print{body{background:#fff;padding:0}.rc-report-shell{border:none;box-shadow:none;padding:0}}"
+        "</style>\n</head>\n<body>\n"
+        f"<div class=\"rc-report-shell\">{email_html}</div>\n"
+        "</body>\n</html>\n"
+    )
+    return {
+        "subject": subject,
+        "email_html": email_html,
+        "standalone_html": standalone_html,
+        "model": model,
+        "rc": model.get("rc"),
+        "lineage": lineage,
+        "matches": list(lineage["source_matches"]),
+        "links": links,
+    }

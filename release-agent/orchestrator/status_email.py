@@ -359,6 +359,7 @@ def milestones(
         ("build_verify", "mrwp_local"),
         ("build_verify", "auth_ecs"),
         ("build_verify", "auth_ecs_ui"),
+        ("build_verify", "rc_report_generate"),
         ("build_verify", "rc_report_notify"),
         ("build_verify", "rc_report_gate"),
     ]

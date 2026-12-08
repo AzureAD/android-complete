@@ -158,7 +158,7 @@ def test_holds_at_first_hold():
     actions = orch.run_until_gate()
     assert actions[-1].kind == "gate"
     assert actions[-1].step == "rc_report_gate"
-    assert sum(1 for a in actions if a.kind == "ran") == 13
+    assert sum(1 for a in actions if a.kind == "ran") == 14
 
 
 def test_bug_bash_posts_progress_before_native_auth_notice():
@@ -908,7 +908,11 @@ def test_agent_steps_render_as_automatic_not_pending():
     orch.state.set_step("build_verify", "auth_ecs_ui", StepState(status="done", by="test"))
     orch.state.set_step("build_verify", "telemetry_verify", StepState(status="done", by="test"))
     steps_after = {s["id"]: s for s in orch.status_report()["current_steps"]}
-    assert steps_after["rc_report_notify"]["state"] == "external"
+    assert steps_after["rc_report_generate"]["state"] == "auto"
+    assert steps_after["rc_report_notify"]["state"] == "pending"
+    orch.state.set_step("build_verify", "rc_report_generate", StepState(status="done", by="test"))
+    steps_after_gen = {s["id"]: s for s in orch.status_report()["current_steps"]}
+    assert steps_after_gen["rc_report_notify"]["state"] == "external"
 
 
 

@@ -115,20 +115,19 @@ def test_two_step_contract_completes_rc_notify_and_unlocks_human_gate(ready, tmp
     assert saved_orch.current_phase_id() == "bug_bash"
 
 
-def test_changed_source_after_notify_blocks_stale_gate_approval(ready, tmp_path, capsys):
-    st, _ = ready
+def test_changed_source_after_notify_blocks_stale_gate_approval(ready, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("RELEASE_AGENT_REPORTS_DIR", str(tmp_path / "reports"))
+    st, orch = ready
+    st.set_step("build_verify", "rc_report_generate", StepState(status="pending"))
+    # Run real rc_report_generate so it captures report_lineage + gate_preconditions
+    orch.run_until_gate()
+    assert st.is_done("build_verify", "rc_report_generate")
     C.save_state(st, str(tmp_path), st.release_id)
-    assert cli.main([
-        "--runs-root", str(tmp_path),
-        "record-step", "--release", st.release_id,
-        "--phase", "build_verify", "--step", "rc_report_notify",
-        "--status", "pass", "--detail", "Sent RC summary",
-    ]) == 0
     capsys.readouterr()
 
     saved = C.load_state(str(tmp_path), st.release_id)
-    _seed_rc_pipeline(saved, {"total": 100, "passed": 50, "failed": 50},
-                      {"total": 100, "passed": 50, "failed": 50})
+    _seed_rc_pipeline(saved, {"total": 100, "passed": 95, "failed": 5},
+                      {"total": 100, "passed": 95, "failed": 5})
     C.save_state(saved, str(tmp_path), saved.release_id)
 
     assert cli.main([
@@ -138,6 +137,31 @@ def test_changed_source_after_notify_blocks_stale_gate_approval(ready, tmp_path,
     assert "Gate precondition source changed" in capsys.readouterr().out
     after = C.load_state(str(tmp_path), saved.release_id)
     assert not after.is_done("build_verify", "rc_report_gate")
+
+
+def test_rc_report_generate_persists_html_and_unlocks_gate_without_email(ready, tmp_path, monkeypatch):
+    """rc_report_generate saves standalone HTML to disk and unlocks rc_report_gate even if rc_report_notify fails."""
+    reports_dir = tmp_path / "reports"
+    monkeypatch.setenv("RELEASE_AGENT_REPORTS_DIR", str(reports_dir))
+    st, orch = ready
+    st.set_step("build_verify", "rc_report_generate", StepState(status="pending"))
+    orch.run_until_gate()
+    gen_rec = st.get_step("build_verify", "rc_report_generate")
+    assert gen_rec.status == "done"
+    assert gen_rec.data["report_path"].endswith("-rc1-verification-report.html")
+    assert (reports_dir / f"{st.release_id}-rc1-verification-report.html").is_file()
+    html_text = (reports_dir / f"{st.release_id}-rc1-verification-report.html").read_text(encoding="utf-8")
+    assert "<!doctype html>" in html_text.lower()
+    assert gen_rec.data["report_url"].startswith("/api/releases/report?path=")
+    assert gen_rec.data["rc_reports"][0]["rc"] == 1
+
+    # Even if rc_report_notify is blocked (e.g. WorkIQ down), rc_report_gate is still ready for owner decision!
+    st.set_step("build_verify", "rc_report_notify", StepState(status="blocked", note="WorkIQ unavailable"))
+    C.save_state(st, str(tmp_path), st.release_id)
+    _, orch2 = C.load_orch(str(tmp_path), st.release_id, CONFIG)
+    snap = orch2.status_report()
+    gate_step = next(s for s in snap["current_steps"] if s["id"] == "rc_report_gate")
+    assert gate_step["state"] == "gate"
 
 
 def test_fail_step_attaches_actionable_remediation_and_escape_hatches(ready, tmp_path, capsys):

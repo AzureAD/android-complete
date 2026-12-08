@@ -1033,6 +1033,8 @@ def build_board_snapshot(
         phases_out=phases_out,
     )
 
+    rc_reports = _collect_rc_reports(st)
+
     return {
         "release_id": st.release_id,
         "target_month": st.target_month,
@@ -1056,6 +1058,64 @@ def build_board_snapshot(
         "top_cards": top_cards,
         "entry_gate": entry_gate,
         "phases": phases_out,
+        "rc_reports": rc_reports,
         "drain_journal": drain_journal,
         "resources": dict(st.resources or {}),
     }
+
+
+def _collect_rc_reports(st: ReleaseState) -> list[dict[str, Any]]:
+    """Collect saved RC verification HTML reports (newest RC first) from step data + reports dir."""
+    import os
+    import re
+    from pathlib import Path
+    from urllib.parse import quote
+
+    by_rc: dict[Any, dict[str, Any]] = {}
+    for sid in ("rc_report_generate", "rc_report_notify"):
+        rec = st.get_step("build_verify", sid)
+        data = rec.data if isinstance(rec.data, dict) else {}
+        for item in (data.get("rc_reports") or []):
+            if isinstance(item, dict) and item.get("url"):
+                rc_k = item.get("rc")
+                if rc_k not in by_rc:
+                    by_rc[rc_k] = dict(item)
+        if data.get("report_url") and data.get("rc") not in by_rc:
+            rc_k = data.get("rc")
+            by_rc[rc_k] = {
+                "rc": rc_k,
+                "label": f"RC{rc_k} Verification Report" if rc_k is not None else "RC Verification Report",
+                "subject": data.get("subject") or "",
+                "path": data.get("report_path") or "",
+                "url": data["report_url"],
+                "generated_at": data.get("generated_at") or rec.completed_at or "",
+            }
+
+    # Also discover any persisted report files on disk (e.g. RC1 + RC2 history)
+    safe_rid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(st.release_id or "")).strip("_")
+    override = os.environ.get("RELEASE_AGENT_REPORTS_DIR")
+    reports_root = Path(override).expanduser() if override else (Path.home() / "android-release-reports")
+    if safe_rid and reports_root.exists():
+        pat = re.compile(rf"^{re.escape(safe_rid)}-rc(\d+)-verification-report\.html$", re.IGNORECASE)
+        for f in reports_root.glob(f"{safe_rid}-rc*-verification-report.html"):
+            m = pat.match(f.name)
+            rc_val = int(m.group(1)) if m else None
+            if rc_val in by_rc:
+                continue
+            abs_str = str(f.resolve())
+            try:
+                mtime = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc).isoformat()
+            except OSError:
+                mtime = ""
+            by_rc[rc_val] = {
+                "rc": rc_val,
+                "label": f"RC{rc_val} Verification Report" if rc_val is not None else "RC Verification Report",
+                "subject": "",
+                "path": abs_str,
+                "url": f"/api/releases/report?path={quote(abs_str, safe='')}",
+                "generated_at": mtime,
+            }
+
+    out = list(by_rc.values())
+    out.sort(key=lambda r: (r.get("rc") if isinstance(r.get("rc"), int) else -1, str(r.get("generated_at") or "")), reverse=True)
+    return out

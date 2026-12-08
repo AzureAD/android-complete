@@ -418,6 +418,31 @@
       </div>
     </div>
 
+    <!-- In-App RC Verification Report Viewer Modal -->
+    <div id="rcReportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rcReportModalTitle">
+      <div class="modal-card report-modal-card">
+        <div class="modal-header">
+          <div style="min-width:0">
+            <span class="modal-subtitle">PHASE 2 · BUILD &amp; LIB VERIFICATION</span>
+            <h3 id="rcReportModalTitle">RC Verification Report</h3>
+          </div>
+          <div class="modal-header-actions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select id="rcReportModalSelect" class="input hidden" style="width:auto;min-width:170px;padding:5px 10px;font-size:12.5px" aria-label="Select RC report version"></select>
+            <a id="rcReportOpenTabLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ Open in New Tab</a>
+            <button id="rcReportPrintBtn" type="button" class="btn btn-sm">🖨 Print / PDF</button>
+            <button id="rcReportCloseBtn" type="button" class="btn-icon" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div class="report-modal-body">
+          <iframe id="rcReportFrame" class="report-modal-frame" title="RC Verification Report" sandbox="allow-same-origin allow-popups allow-modals"></iframe>
+        </div>
+        <div class="report-modal-footer">
+          <span id="rcReportMeta" class="toolbar-hint"></span>
+          <button id="rcReportJumpGateBtn" type="button" class="btn btn-primary btn-sm hidden">Go to RC Quality Gate →</button>
+        </div>
+      </div>
+    </div>
+
     <div id="toastContainer" class="toast-stack" aria-live="polite"></div>
 
     <script type="module" src="/app.js"></script>

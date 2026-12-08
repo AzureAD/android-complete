@@ -28,77 +28,50 @@ def _auth_summary(model: dict, auth: dict) -> str:
 
 
 def build(context: StepContext):
-    from html import escape
     to = context.release.owner_email
     if not to:
         return Blocked("rc_report_notify: no release owner email on record.")
     try:
-        subject, html, _, model = R.rc_email(context)
-        lineage = R.report_lineage(context, html)
-        auth = R.auth_report_gate(model)
-        ecs, local = (H.mrwp_leg_summary(model, provider) for provider in ("ECS", "Local"))
-        links = R.rc_run_links(model)
+        composed = R.compose_full_rc_report(context)
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         return Blocked(f"rc_report_notify: could not summarize the RC report ({exc}).")
 
-    tv_step = context.evidence.step("build_verify", "telemetry_verify")
-    tv_data = tv_step.data or {}
-    if tv_data.get("version") and tv_data.get("rows") is not None:
-        tv_line = f"Telemetry (Kusto): {tv_data['rows']} row(s) for APK {tv_data['version']}"
-    elif tv_step.note:
-        tv_line = f"Telemetry (Kusto): {tv_step.note}"
-    else:
-        tv_line = ""
+    subject = composed["subject"]
+    email_html = composed["email_html"]
+    lineage = composed["lineage"]
+    matches = composed["matches"]
+    links = list(composed["links"])
+    rc_num = composed["rc"]
+    rc_label = f"RC{rc_num}" if rc_num is not None else "RC"
 
-    matches = list(lineage["source_matches"])
+    # Reuse report file from rc_report_generate if present, otherwise persist a local copy too
+    gen_step = context.evidence.step("build_verify", "rc_report_generate")
+    gen_data = (gen_step.data or {}) if gen_step else {}
+    report_path = gen_data.get("report_path") if gen_data.get("rc") == rc_num else None
+    report_url = gen_data.get("report_url") if gen_data.get("rc") == rc_num else None
+    if not report_path:
+        try:
+            report_path, report_url = R.write_rc_report_file(
+                context.release.release_id, rc_num, composed["standalone_html"]
+            )
+        except OSError:
+            report_path, report_url = None, None
+    if report_url:
+        links = [{"name": f"View {rc_label} Verification Report", "url": report_url}, *links]
 
-    # Embed stored AI diagnosis (or deterministic test-cluster brief) when RC suites have failures.
-    diag_html = ""
-    gate_step = context.evidence.step("build_verify", "rc_report_gate")
-    stored_diag = (gate_step.data or {}).get("ai_diagnosis") if gate_step else None
-    if isinstance(stored_diag, dict) and stored_diag.get("headline"):
-        from orchestrator import diagnosis as DIAG
-        diag_html = DIAG.format_diagnosis_html(stored_diag, title_prefix="RC Test Failure Triage")
-    else:
-        failures = ((model.get("ui_evidence") or {}).get("failures")) or []
-        if failures:
-            from types import SimpleNamespace
-            from orchestrator import diagnosis as DIAG
-            try:
-                clusters = DIAG.collect_rc_test_clusters(
-                    "",
-                    context.release.release_id,
-                    SimpleNamespace(pipeline_runs=context.evidence.pipeline_runs),
-                )
-                if clusters["total_failed_tests"] > 0:
-                    det = DIAG.build_deterministic_brief({
-                        "step": "build_verify.rc_report_gate",
-                        "diagnosis_kind": "rc_test_failures",
-                        "test_clusters": clusters,
-                    })
-                    diag_html = DIAG.format_diagnosis_html(det, title_prefix="RC Test Failure Triage")
-            except Exception:
-                pass
+    step_data = {"report_lineage": lineage, "gate_preconditions": matches, "rc": rc_num}
+    if report_path:
+        step_data["report_path"] = report_path
+    if report_url:
+        step_data["report_url"] = report_url
 
-    summary_banner = (
-        f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
-        f"<b>Summary:</b> MRWP ECS: {escape(ecs['headline'])}; "
-        f"MRWP Local: {escape(local['headline'])}; "
-        f"Authenticator ECS: {escape(_auth_summary(model, auth))}.</p>"
-    )
-    tv_html = (
-        f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
-        f"<b>{escape(tv_line)}</b></p>"
-        if tv_line else ""
-    )
-    email_html = summary_banner + html + tv_html + diag_html
     completion = {
         "kind": "step",
         "record_as": ID,
         "status": "pass",
         "note": f"HTML RC verification report emailed to {to}",
         "links": links,
-        "data": {"report_lineage": lineage, "gate_preconditions": matches},
+        "data": step_data,
     }
     return NeedsSkill(
         tool="workiq_send_email",

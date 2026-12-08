@@ -2457,11 +2457,59 @@ export class ReleasesController {
       .filter((l) => l?.url)
       .map((l) => {
         const href = normalizeReportHref(l.url);
-        return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
-          l.name || l.label || l.url
-        )} ↗</a>`;
+        const isLocalReport = href.startsWith('/api/releases/report');
+        const label = l.name || l.label || l.url;
+        if (isLocalReport) {
+          return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" data-open-report-modal="1" data-report-title="${escapeHtml(label)}">📄 ${escapeHtml(label)}</a>`;
+        }
+        return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)} ↗</a>`;
       })
       .join(' · ');
+
+    // Prominent in-app RC Verification Report card on rc_report_generate, rc_report_notify, and rc_report_gate
+    const rcReports = Array.isArray(this.snapshot?.rc_reports) ? this.snapshot.rc_reports : [];
+    const showRcReportCard =
+      phase.id === 'build_verify' &&
+      ['rc_report_generate', 'rc_report_notify', 'rc_report_gate'].includes(step.id) &&
+      rcReports.length > 0;
+    const latestRcReport = rcReports[0] || null;
+    const rcReportCardHtml =
+      showRcReportCard && latestRcReport
+        ? `
+          <div class="card rc-report-banner">
+            <div class="card-title" style="color:#7dd3fc">
+              <span>📄 ${escapeHtml(latestRcReport.label || 'RC Verification Report')}</span>
+              ${
+                rcReports.length > 1
+                  ? `<span class="mini-chip">${rcReports.length} RC versions available</span>`
+                  : ''
+              }
+            </div>
+            <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:10px">
+              ${escapeHtml(latestRcReport.subject || 'Consolidated MRWP ECS, MRWP Local, Authenticator ECS, Kusto telemetry, and triage report.')}
+              ${
+                latestRcReport.generated_at
+                  ? `<div class="toolbar-hint" style="margin-top:4px">Generated ${escapeHtml(formatDateTime(latestRcReport.generated_at))}</div>`
+                  : ''
+              }
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                data-open-rc-report="${escapeHtml(latestRcReport.url)}"
+                data-report-title="${escapeHtml(latestRcReport.label || 'RC Verification Report')}"
+              >📄 View ${escapeHtml(latestRcReport.label || 'RC Report')} in Console</button>
+              <a
+                href="${escapeHtml(latestRcReport.url)}"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-sm"
+              >↗ Open in New Tab</a>
+            </div>
+          </div>
+        `
+        : '';
 
     // Diagnosis card (shown when blocked or when deterministic/AI diagnosis exists)
     const diag = step.diagnosis;
@@ -2780,6 +2828,7 @@ export class ReleasesController {
         <h3>${escapeHtml(step.name)}</h3>
       </div>
 
+      ${rcReportCardHtml}
       ${diagHtml}
       ${remedHtml}
       ${transitionHtml}
@@ -2815,6 +2864,66 @@ export class ReleasesController {
         </div>
       </div>
     `;
+  }
+
+  openReportModal({ url, title = 'RC Verification Report', reports = null } = {}) {
+    const modal = document.getElementById('rcReportModal');
+    const frame = document.getElementById('rcReportFrame');
+    const titleEl = document.getElementById('rcReportModalTitle');
+    const selectEl = document.getElementById('rcReportModalSelect');
+    const openTabEl = document.getElementById('rcReportOpenTabLink');
+    const metaEl = document.getElementById('rcReportMeta');
+    const jumpGateBtn = document.getElementById('rcReportJumpGateBtn');
+    if (!modal || !frame || !url) return;
+
+    const list = Array.isArray(reports) && reports.length
+      ? reports
+      : (Array.isArray(this.snapshot?.rc_reports) ? this.snapshot.rc_reports : []);
+    this._activeReportModalList = list;
+
+    const setReport = (targetUrl, targetTitle, entry = null) => {
+      if (titleEl) titleEl.textContent = targetTitle || entry?.label || 'RC Verification Report';
+      if (openTabEl) openTabEl.href = targetUrl;
+      frame.src = targetUrl;
+      if (metaEl) {
+        const parts = [];
+        if (entry?.generated_at) parts.push(`Generated ${formatDateTime(entry.generated_at)}`);
+        if (entry?.subject) parts.push(entry.subject);
+        metaEl.textContent = parts.join(' · ') || 'Rendered locally from ~/android-release-reports/';
+      }
+    };
+
+    const matched = list.find((r) => r.url === url) || null;
+    if (selectEl) {
+      if (list.length > 1 && matched) {
+        selectEl.innerHTML = list
+          .map((r) => `<option value="${escapeHtml(r.url)}">${escapeHtml(r.label || `RC${r.rc ?? ''}`)}</option>`)
+          .join('');
+        selectEl.value = matched.url;
+        selectEl.classList.remove('hidden');
+      } else {
+        selectEl.classList.add('hidden');
+        selectEl.innerHTML = '';
+      }
+    }
+
+    // Show "Go to RC Quality Gate" shortcut when Phase 2 rc_report_gate is open/ready
+    if (jumpGateBtn) {
+      const p2 = (this.snapshot?.phases || []).find((p) => p.id === 'build_verify');
+      const gate = (p2?.steps || []).find((s) => s.id === 'rc_report_gate');
+      const canJump = Boolean(gate && gate.status !== 'done' && gate.status !== 'skipped' && this.selectedKey !== 'build_verify.rc_report_gate');
+      jumpGateBtn.classList.toggle('hidden', !canJump);
+    }
+
+    setReport(url, title, matched);
+    modal.classList.remove('hidden');
+  }
+
+  closeReportModal() {
+    const modal = document.getElementById('rcReportModal');
+    const frame = document.getElementById('rcReportFrame');
+    if (modal) modal.classList.add('hidden');
+    if (frame) frame.src = 'about:blank';
   }
 
   /* ---------------- RPC Actions & Scoped Skill Runner ---------------- */
@@ -3709,6 +3818,27 @@ export class ReleasesController {
 
     // Right Inspector click delegation
     this.els.inspectorContent.addEventListener('click', async (e) => {
+      const openRcBtn = e.target.closest('[data-open-rc-report]');
+      if (openRcBtn) {
+        this.openReportModal({
+          url: openRcBtn.dataset.openRcReport,
+          title: openRcBtn.dataset.reportTitle || 'RC Verification Report',
+          reports: this.snapshot?.rc_reports || [],
+        });
+        return;
+      }
+
+      const localReportLink = e.target.closest('a[data-open-report-modal="1"]');
+      if (localReportLink && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
+        e.preventDefault();
+        this.openReportModal({
+          url: localReportLink.getAttribute('href'),
+          title: localReportLink.dataset.reportTitle || localReportLink.textContent?.trim() || 'Report',
+          reports: this.snapshot?.rc_reports || [],
+        });
+        return;
+      }
+
       const jumpStepBtn = e.target.closest('[data-jump-step]');
       if (jumpStepBtn && this.snapshot) {
         const key = jumpStepBtn.dataset.jumpStep;
@@ -4031,6 +4161,61 @@ export class ReleasesController {
         if (this.els.acpActiveSkill) this.els.acpActiveSkill.textContent = 'Idle';
         this._persistCopilotThreads();
         this._renderCopilotThread();
+      });
+    }
+
+    this._wireReportModalEvents();
+  }
+
+  _wireReportModalEvents() {
+    const modal = document.getElementById('rcReportModal');
+    const closeBtn = document.getElementById('rcReportCloseBtn');
+    const selectEl = document.getElementById('rcReportModalSelect');
+    const printBtn = document.getElementById('rcReportPrintBtn');
+    const jumpGateBtn = document.getElementById('rcReportJumpGateBtn');
+    const frame = document.getElementById('rcReportFrame');
+
+    if (closeBtn) closeBtn.addEventListener('click', () => this.closeReportModal());
+    if (modal) {
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) this.closeReportModal();
+      });
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && modal && !modal.classList.contains('hidden')) {
+        this.closeReportModal();
+      }
+    });
+    if (selectEl) {
+      selectEl.addEventListener('change', () => {
+        const list = this._activeReportModalList || this.snapshot?.rc_reports || [];
+        const picked = list.find((r) => r.url === selectEl.value);
+        if (picked) {
+          this.openReportModal({ url: picked.url, title: picked.label, reports: list });
+        }
+      });
+    }
+    if (printBtn) {
+      printBtn.addEventListener('click', () => {
+        try {
+          frame?.contentWindow?.print();
+        } catch {
+          const href = document.getElementById('rcReportOpenTabLink')?.href;
+          if (href) window.open(href, '_blank', 'noopener,noreferrer');
+        }
+      });
+    }
+    if (jumpGateBtn) {
+      jumpGateBtn.addEventListener('click', () => {
+        this.closeReportModal();
+        if (!this.snapshot) return;
+        this.setSubTab('board');
+        this.selectedKey = 'build_verify.rc_report_gate';
+        this._ensureExpandedSet(this.snapshot).add('build_verify');
+        this.renderBoard();
+        this.renderInspector();
+        const row = this.els.boardPane?.querySelector('[data-select-step="build_verify.rc_report_gate"]');
+        if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
     }
   }

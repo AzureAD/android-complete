@@ -917,7 +917,7 @@ def compute_step_failure_signature(
 ) -> Optional[str]:
     """Return a canonical `sha256:...` signature if `(phase_id, step_id)` currently warrants diagnosis."""
     rec = orch.state.get_step(phase_id, step_id)
-    if phase_id == "build_verify" and step_id in ("rc_report_notify", "rc_report_gate"):
+    if phase_id == "build_verify" and step_id in ("rc_report_generate", "rc_report_notify", "rc_report_gate"):
         # RC test-failure synthesis applies once the 3 test legs are done and at least 1 failure exists.
         for req_step in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui"):
             if orch.state.get_step("build_verify", req_step).status not in ("done", "skipped"):
