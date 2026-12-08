@@ -15,6 +15,7 @@ import {
     pairRevision, renderHumanReviewBrief, renderPairedDocuments,
     briefWordBudget, briefWordTolerance, briefWordLimit,
     briefCharacterBudget, briefCharacterTolerance, briefCharacterLimit, riskCategories,
+    MAX_DESIGN_VALIDATION_REPAIRS,
     validatePairedDocuments, formatDesignMarkdown, buildDesignReviewDelta,
     extractTrailingJsonBlock, parseDesignSections, parseDesignOutput, parseEvidenceOutput,
 } from "./workflow.mjs";
@@ -292,19 +293,21 @@ test("missing, unsupported and incomplete brief content is repaired before indep
         const ctx = context([evidence(), malformed, design(), review()]);
         const packet = await runDesignFeature(ctx);
         assert.equal(packet.recommendation, readyRecommendation);
-        assert.equal(packet.fixIterations, 1);
-        assert.equal(ctx.calls[2].options.label, "Design revision");
+        assert.equal(packet.fixIterations, 0);
+        assert.equal(packet.validationRepairs.length, 1);
+        assert.equal(packet.validationRepairs[0].mode, "metadata-only");
+        assert.equal(ctx.calls[2].options.label, "Design metadata repair");
         assert.equal(ctx.calls.length, 4);
     }
 });
 
 test("rendered word/character budgets include all copied approval-critical content and never truncate", async () => {
     assert.equal(briefWordBudget, 1800);
-    assert.equal(briefWordTolerance, 400);
-    assert.equal(briefWordLimit, 2200);
+    assert.equal(briefWordTolerance, 700);
+    assert.equal(briefWordLimit, 2500);
     assert.equal(briefCharacterBudget, 16000);
-    assert.equal(briefCharacterTolerance, 4000);
-    assert.equal(briefCharacterLimit, 20000);
+    assert.equal(briefCharacterTolerance, 6000);
+    assert.equal(briefCharacterLimit, 22000);
 
     // Concise brief well below target passes (no minimum floor).
     const concise = design();
@@ -315,7 +318,7 @@ test("rendered word/character budgets include all copied approval-critical conte
 
     // Brief in the tolerance band (above target, at/below hard limit) passes both word and character checks.
     const inToleranceWords = design();
-    inToleranceWords.humanReviewBrief.outcomeAndScope.text += " word".repeat(2050 - initialWords);
+    inToleranceWords.humanReviewBrief.outcomeAndScope.text += " word".repeat(2350 - initialWords);
     const tolWordsRendered = renderHumanReviewBrief(inToleranceWords, evidence());
     const tolWordsCount = tolWordsRendered.trim().split(/\s+/u).length;
     assert.ok(tolWordsCount > briefWordBudget && tolWordsCount <= briefWordLimit);
@@ -323,7 +326,7 @@ test("rendered word/character budgets include all copied approval-critical conte
     assert.deepEqual(validateDesign(inToleranceWords, stage0(), evidence()), []);
 
     const inToleranceChars = design();
-    const charFillerTarget = 18000 - initialRendered.length;
+    const charFillerTarget = 20000 - initialRendered.length;
     inToleranceChars.assumptions = ["a".repeat(charFillerTarget)];
     const tolCharsRendered = renderHumanReviewBrief(inToleranceChars, evidence());
     assert.ok(tolCharsRendered.length > briefCharacterBudget && tolCharsRendered.length <= briefCharacterLimit);
@@ -337,18 +340,21 @@ test("rendered word/character budgets include all copied approval-critical conte
     assert.deepEqual(validateDesign(d, stage0(), evidence()), []);
     d.humanReviewBrief.outcomeAndScope.text += " excess";
     const overWordErrors = validateDesign(d, stage0(), evidence()).join(" ");
-    assert.match(overWordErrors, /2201 words/);
-    assert.match(overWordErrors, /target is 1800 words \/ 16000 characters \(hard limit 2200 words \/ 20000 characters\)\./);
+    assert.match(overWordErrors, /2501 words/);
+    assert.match(overWordErrors, /target is 1800 words \/ 16000 characters \(hard limit 2500 words \/ 22000 characters\)\./);
     assert.match(overWordErrors, /Section breakdown:/);
     const ctx = context([evidence(), d, d, d]);
     const packet = await runDesignFeature(ctx);
     assert.equal(packet.recommendation, "NO-GO");
     assert.equal(packet.pairedDocuments, null);
+    assert.equal(packet.fixIterations, 0);
+    assert.equal(packet.validationRepairs.length, MAX_DESIGN_VALIDATION_REPAIRS);
     assert.ok(packet.design.humanReviewBrief.outcomeAndScope.text.endsWith(" excess"));
     const authorPrompt = ctx.calls.find((call) => call.options.label === "Design author")?.prompt ?? "";
     assert.match(authorPrompt, /1800/);
     assert.match(authorPrompt, /16000/);
-    assert.doesNotMatch(authorPrompt, /\b2,?200\b|\b20,?000\b/);
+    assert.match(authorPrompt, /2500/);
+    assert.match(authorPrompt, /22000/);
 
     // Exact hard character limit passes; hard character limit + 1 fails with both target and hard limit plus section breakdown.
     const atCharLimit = design();
@@ -362,8 +368,8 @@ test("rendered word/character budgets include all copied approval-critical conte
     overCharLimit.assumptions = ["x".repeat(exactFillerLen + 1)];
     assert.equal(renderHumanReviewBrief(overCharLimit, evidence()).length, briefCharacterLimit + 1);
     const overCharErrors = validateDesign(overCharLimit, stage0(), evidence()).join(" ");
-    assert.match(overCharErrors, /20001 characters/);
-    assert.match(overCharErrors, /target is 1800 words \/ 16000 characters \(hard limit 2200 words \/ 20000 characters\)\./);
+    assert.match(overCharErrors, /22001 characters/);
+    assert.match(overCharErrors, /target is 1800 words \/ 16000 characters \(hard limit 2500 words \/ 22000 characters\)\./);
     assert.match(overCharErrors, /Section breakdown:/);
 
     const copied = design();
@@ -873,7 +879,8 @@ test("missing or blank pre-mortem authoring briefs cannot produce a review-ready
         const packet = await runDesignFeature(ctx);
         assert.equal(packet.recommendation, "NO-GO");
         assert.equal(packet.reviewReady, false);
-        assert.equal(packet.fixIterations, 2);
+        assert.equal(packet.fixIterations, 0);
+        assert.equal(packet.validationRepairs.length, MAX_DESIGN_VALIDATION_REPAIRS);
         assert.equal(ctx.calls.length, 4);
         assert.ok(ctx.calls.every((call) => call.options.label !== "Independent design reviewer"));
     }
@@ -1118,7 +1125,9 @@ test("accessibility is a required design section and omission is repaired before
     const ctx = context([evidence(), incomplete, design(), review()]);
     const packet = await runDesignFeature(ctx);
     assert.equal(packet.recommendation, readyRecommendation);
-    assert.equal(packet.fixIterations, 1);
+    assert.equal(packet.fixIterations, 0);
+    assert.equal(packet.validationRepairs.length, 1);
+    assert.equal(packet.validationRepairs[0].mode, "full");
     assert.equal(ctx.calls[2].options.label, "Design revision");
     assert.ok(designSchema.properties.sections.required.includes("accessibility"));
     for (const index of [1, 2]) {
@@ -1339,8 +1348,10 @@ test("structural validation failures are repaired before independent review", as
     const ctx = context([evidence(), incomplete, design(), review()]);
     const packet = await runDesignFeature(ctx);
     assert.equal(packet.recommendation, readyRecommendation);
-    assert.equal(packet.fixIterations, 1);
-    assert.ok(packet.reviews[0].validationErrors.length);
+    assert.equal(packet.fixIterations, 0);
+    assert.equal(packet.validationRepairs.length, 1);
+    assert.equal(packet.validationRepairs[0].mode, "full");
+    assert.ok(packet.validationRepairs[0].validationErrors.length);
     assert.equal(ctx.calls[2].options.label, "Design revision");
 });
 
@@ -1389,7 +1400,7 @@ test("checkpoint keys bind input revision and workflow has finite explicit limit
     assert.notEqual(a.keys[0], b.keys[0]);
     assert.equal(workflowDefinition.meta.name, "design-feature");
     assert.deepEqual(workflowDefinition.meta.limits, {
-        maxConcurrentSubagents: 1, maxTotalSubagents: 7, timeoutSeconds: 7200, maxAiCredits: 20,
+        maxConcurrentSubagents: 1, maxTotalSubagents: 10, timeoutSeconds: 7200, maxAiCredits: 20,
     });
 });
 
@@ -1520,7 +1531,7 @@ test("validateDesign surfaces brief-budget breakdown alongside changes errors in
     );
     assert.match(
         combinedErrors,
-        /Human review brief is \d+ words \/ \d+ characters; target is 1800 words \/ 16000 characters \(hard limit 2200 words \/ 20000 characters\)\./,
+        /Human review brief is \d+ words \/ \d+ characters; target is 1800 words \/ 16000 characters \(hard limit 2500 words \/ 22000 characters\)\./,
     );
     // Per-section breakdown and source JSON field hints are present
     assert.match(combinedErrors, /Section breakdown:/);
@@ -1681,10 +1692,11 @@ test("new references require a rebound design and fresh review even when the dis
     assert.equal(packet.recommendation, readyRecommendation);
     assert.equal(packet.fixIterations, 1);
     assert.equal(ctx.calls.length, 5);
-    const stale = context([evidence(), design(), passing, design(), design()]);
+    const stale = context([evidence(), design(), passing, design(), design(), design()]);
     const failed = await runDesignFeature(stale);
     assert.equal(failed.recommendation, "NO-GO");
-    assert.equal(failed.fixIterations, 2);
+    assert.equal(failed.fixIterations, 1);
+    assert.equal(failed.validationRepairs.length, MAX_DESIGN_VALIDATION_REPAIRS);
     assert.ok(failed.reviews[1].validationErrors.some((error) => /evidence digest/.test(error)));
 });
 
@@ -2696,9 +2708,10 @@ test("reviewer release discoveries force digest rebinding, fresh review and dura
     replay.step = step;
     assert.deepEqual(await runDesignFeature(replay), packet);
     assert.equal(replay.calls.length, 0);
-    const stale = await runDesignFeature(context([e, d, first, d, d]));
+    const stale = await runDesignFeature(context([e, d, first, d, d, d]));
     assert.equal(stale.recommendation, "NO-GO");
     assert.equal(stale.pairedDocuments, null);
+    assert.equal(stale.validationRepairs.length, MAX_DESIGN_VALIDATION_REPAIRS);
     assert.ok(stale.reviews.some((entry) => entry.validationErrors?.some((error) => /exact validated evidence digest/.test(error))));
 });
 
@@ -3607,13 +3620,196 @@ test("runDesignFeature emits only declared meta.phases titles in order", async (
     assertOrderedSubset(invalidStage0Ctx.phases);
     assert.deepEqual(invalidStage0Ctx.phases, ["Validate Stage 0", "Human gate packet"]);
 
-    // Round 0 validation failure -> bounded fix -> review -> ready emits all 5 declared phases without duplicating phase 4.
+    // Round 0 validation failure -> pre-review repair -> review -> ready emits all 5 declared phases without duplicating phase 4.
     const badDesign = design();
     badDesign.sections.requirements = "";
     const fixedDesign = design();
     const fixCtx = context([evidence(), badDesign, fixedDesign, review(fixedDesign)]);
     const fixPacket = await runDesignFeature(fixCtx);
     assert.equal(fixPacket.recommendation, readyRecommendation);
-    assert.equal(fixPacket.fixIterations, 1);
+    assert.equal(fixPacket.fixIterations, 0);
+    assert.equal(fixPacket.validationRepairs.length, 1);
     assert.deepEqual(fixCtx.phases, declared);
+});
+
+test("metadata/traceability or brief-length error triggers fast Design metadata repair, preserves all 13 sections verbatim, and leaves 2 full reviewer fix iterations", async () => {
+    // 1. Metadata-only repair with JSON-only response preserves custom 13-section prose verbatim,
+    // does not burn a review round or fixIterations, and allows 2 full independent-reviewer fix iterations afterward.
+    const initial = design();
+    for (const key of sections) {
+        initial.sections[key] = `Unique authoritative prose for ${key} with exact code contract #${key.length}.`;
+    }
+    const preservedSections = structuredClone(initial.sections);
+    // Trigger brief-length validation error AND bad traceIds on changes[0]
+    const baseWords = renderHumanReviewBrief(initial, evidence()).trim().split(/\s+/u).length;
+    initial.humanReviewBrief.outcomeAndScope.text += " word".repeat(briefWordLimit - baseWords + 15);
+    initial.changes[0].traceIds = ["T_INVALID"];
+
+    const validTemplate = design();
+    const metadataOnlyResponse = `## Design Metadata\n\`\`\`json\n${JSON.stringify({
+        featureFlags: validTemplate.featureFlags,
+        traceability: validTemplate.traceability,
+        changes: validTemplate.changes,
+        assumptions: validTemplate.assumptions,
+        decisionRegister: validTemplate.decisionRegister,
+        humanReviewBrief: validTemplate.humanReviewBrief,
+    }, null, 2)}\n\`\`\``;
+
+    // After metadata repair succeeds, design has preservedSections + repaired metadata
+    const afterMetadataRepair = {
+        featureFlags: validTemplate.featureFlags,
+        traceability: validTemplate.traceability,
+        changes: validTemplate.changes,
+        assumptions: validTemplate.assumptions,
+        decisionRegister: validTemplate.decisionRegister,
+        humanReviewBrief: validTemplate.humanReviewBrief,
+        sections: structuredClone(preservedSections),
+        stage0Revision: validTemplate.stage0Revision,
+        evidenceDigest: validTemplate.evidenceDigest,
+    };
+    const round0Fail = review(afterMetadataRepair);
+    round0Fail.criteria[0].pass = false;
+    round0Fail.findings = [{
+        id: "F1", rubricId: round0Fail.criteria[0].id, severity: "blocker",
+        location: "sections.requirements", evidence: "E1", requiredChange: "Clarify compatibility boundary.",
+    }];
+
+    const rev1 = {
+        ...validTemplate,
+        sections: { ...structuredClone(preservedSections), requirements: `${preservedSections.requirements} Rev 1.` },
+    };
+    const round1Fail = review(rev1);
+    round1Fail.criteria[1].pass = false;
+    round1Fail.findings = [{
+        id: "F2", rubricId: round1Fail.criteria[1].id, severity: "blocker",
+        location: "sections.architectureAndDataControlFlow", evidence: "E1", requiredChange: "Detail flow invariant.",
+    }];
+
+    const rev2 = {
+        ...validTemplate,
+        sections: { ...structuredClone(rev1.sections), architectureAndDataControlFlow: `${preservedSections.architectureAndDataControlFlow} Rev 2.` },
+    };
+    const round2Pass = review(rev2);
+
+    const ctx = context([
+        evidence(),
+        initial,
+        metadataOnlyResponse,
+        round0Fail,
+        rev1,
+        round1Fail,
+        rev2,
+        round2Pass,
+    ]);
+    const packet = await runDesignFeature(ctx);
+
+    assert.equal(packet.recommendation, readyRecommendation);
+    assert.equal(packet.fixIterations, 2);
+    assert.equal(packet.validationRepairs.length, 1);
+    assert.equal(packet.validationRepairs[0].round, 0);
+    assert.equal(packet.validationRepairs[0].attempt, 1);
+    assert.equal(packet.validationRepairs[0].mode, "metadata-only");
+    assert.ok(packet.validationRepairs[0].validationErrors.some((e) => /Human review brief is \d+ words/.test(e)));
+    assert.equal(packet.reviews.length, 3);
+    assert.deepEqual(ctx.calls.map((c) => c.options.label), [
+        "Repository evidence",
+        "Design author",
+        "Design metadata repair",
+        "Independent design reviewer",
+        "Design revision",
+        "Independent design reviewer",
+        "Design revision",
+        "Independent design reviewer",
+    ]);
+
+    // Verify metadata repair prompt did not include full 13 sections and preserved sections reached Round 0 reviewer verbatim.
+    const repairData = JSON.parse(ctx.calls[2].prompt.split("\nDATA:\n")[1]);
+    assert.equal(repairData.design, undefined);
+    assert.ok(repairData.metadata);
+    assert.equal(repairData.metadata.sections, undefined);
+    assert.ok(repairData.validationErrors.length >= 2);
+    const round0ReviewerData = JSON.parse(ctx.calls[3].prompt.split("\nDATA:\n")[1]);
+    assert.deepEqual(round0ReviewerData.design.sections, preservedSections);
+
+    // Verify authorTask includes pre-output metadata self-check invariants.
+    const authorPrompt = ctx.calls[1].prompt.split("\nDATA:\n")[0];
+    assert.match(authorPrompt, /PRE-OUTPUT METADATA SELF-CHECK/);
+    assert.match(authorPrompt, /change\.requirementIds/);
+    assert.match(authorPrompt, /change\.traceIds/);
+    assert.match(authorPrompt, /flag\.evidenceIds/);
+    assert.match(authorPrompt, /entryPoint\.evidenceIds/);
+});
+
+test("missing-section validation error uses full Design revision pre-review repair without burning a review round", async () => {
+    const missingSection = design();
+    delete missingSection.sections.securityPrivacyPerformance;
+    const repaired = design();
+    const failRound0 = review(repaired);
+    failRound0.criteria[0].pass = false;
+    failRound0.findings = [{
+        id: "F1", rubricId: failRound0.criteria[0].id, severity: "blocker",
+        location: "sections.securityPrivacyPerformance", evidence: "E1", requiredChange: "Add boundary check.",
+    }];
+    const rev1 = design();
+    rev1.sections.securityPrivacyPerformance = "Updated security boundary check.";
+    const failRound1 = review(rev1);
+    failRound1.criteria[1].pass = false;
+    failRound1.findings = [{
+        id: "F2", rubricId: failRound1.criteria[1].id, severity: "blocker",
+        location: "sections.requirements", evidence: "E1", requiredChange: "Tighten wording.",
+    }];
+    const rev2 = design();
+    rev2.sections.securityPrivacyPerformance = rev1.sections.securityPrivacyPerformance;
+    rev2.sections.requirements = "Tightened requirement wording.";
+    const passRound2 = review(rev2);
+
+    const ctx = context([
+        evidence(),
+        missingSection,
+        repaired,
+        failRound0,
+        rev1,
+        failRound1,
+        rev2,
+        passRound2,
+    ]);
+    const packet = await runDesignFeature(ctx);
+
+    assert.equal(packet.recommendation, readyRecommendation);
+    assert.equal(packet.fixIterations, 2);
+    assert.equal(packet.validationRepairs.length, 1);
+    assert.equal(packet.validationRepairs[0].round, 0);
+    assert.equal(packet.validationRepairs[0].attempt, 1);
+    assert.equal(packet.validationRepairs[0].mode, "full");
+    assert.ok(packet.validationRepairs[0].validationErrors.some((e) => /Missing design section: securityPrivacyPerformance/.test(e)));
+    assert.equal(ctx.calls[2].options.label, "Design revision");
+    assert.equal(packet.reviews.length, 3);
+});
+
+test("exhausting MAX_DESIGN_VALIDATION_REPAIRS fails closed with NO-GO and records validationErrors in packet.reviews", async () => {
+    const broken = design();
+    broken.traceability = [];
+
+    const ctx = context([evidence(), broken, broken, broken]);
+    const packet = await runDesignFeature(ctx);
+
+    assert.equal(packet.recommendation, "NO-GO");
+    assert.equal(packet.reviewReady, false);
+    assert.equal(packet.pairedDocuments, null);
+    assert.equal(packet.fixIterations, 0);
+    assert.equal(packet.validationRepairs.length, MAX_DESIGN_VALIDATION_REPAIRS);
+    assert.deepEqual(packet.validationRepairs.map((r) => [r.round, r.attempt, r.mode]), [
+        [0, 1, "metadata-only"],
+        [0, 2, "metadata-only"],
+    ]);
+    assert.equal(packet.reviews.length, 1);
+    assert.equal(packet.reviews[0].round, 0);
+    assert.ok(Array.isArray(packet.reviews[0].validationErrors) && packet.reviews[0].validationErrors.length > 0);
+    assert.ok(packet.reviews[0].validationErrors.some((e) => /Traceability/.test(e)));
+    assert.deepEqual(ctx.calls.map((c) => c.options.label), [
+        "Repository evidence",
+        "Design author",
+        "Design metadata repair",
+        "Design metadata repair",
+    ]);
 });

@@ -111,11 +111,12 @@ const featureFlagSchema = object({
     configurationPolicy: text, productionEnablement: text, testCohort: text, rollback: text, verification: text,
 });
 export const briefWordBudget = 1800;
-export const briefWordTolerance = 400;
+export const briefWordTolerance = 700;
 export const briefWordLimit = briefWordBudget + briefWordTolerance;
 export const briefCharacterBudget = 16000;
-export const briefCharacterTolerance = 4000;
+export const briefCharacterTolerance = 6000;
 export const briefCharacterLimit = briefCharacterBudget + briefCharacterTolerance;
+export const MAX_DESIGN_VALIDATION_REPAIRS = 2;
 const documentFormatVersion = 4;
 export const riskCategories = Object.freeze([
     "securityAuthentication", "accessibility", "compatibilityCrossRepo", "defaultOff", "rollback",
@@ -766,6 +767,32 @@ export function parseDesignOutput(raw, stage0, currentEvidence) {
         featureFlags: Array.isArray(metadata?.featureFlags) ? metadata.featureFlags : [],
         traceability: Array.isArray(metadata?.traceability) ? metadata.traceability : [],
         changes: Array.isArray(metadata?.changes) ? metadata.changes : [],
+    }, stage0, currentEvidence);
+}
+
+function parseDesignMetadataRepairOutput(raw, preservedSections, stage0, currentEvidence) {
+    let meta = null;
+    if (record(raw)) {
+        meta = raw;
+    } else if (typeof raw === "string" && nonempty(raw)) {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith("{")) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                if (record(parsed)) meta = parsed;
+            } catch {
+                // Fall through to trailing JSON block extraction.
+            }
+        }
+        if (!meta) {
+            const extracted = extractTrailingJsonBlock(trimmed);
+            if (record(extracted.metadata)) meta = extracted.metadata;
+        }
+    }
+    if (!record(meta)) return null;
+    return stampDesignDefaults({
+        ...meta,
+        sections: structuredClone(preservedSections),
     }, stage0, currentEvidence);
 }
 
@@ -2052,6 +2079,8 @@ export async function runDesignFeature(ctx) {
     let design = null;
     let designAttempted = false;
     let fixes = 0;
+    let validationRepairAttempts = 0;
+    const validationRepairs = [];
     let stage0 = ctx.args?.stage0 ?? null;
     let sourceManifest = ctx.args?.sourceManifest ?? null;
     let priorHumanReview = ctx.args?.priorHumanReview;
@@ -2088,7 +2117,7 @@ export async function runDesignFeature(ctx) {
             ? combined.map((entry) => ({ ...entry, blockingGate: decisionCategories[entry.category].gate })) : null;
         return {
             recommendation, humanApproval: "pending", planningReady: false, reasons, fixIterations: fixes,
-            continuationMode, humanDecisions,
+            validationRepairs, continuationMode, humanDecisions,
             decisionRegister: decisions, decisionSummary: decisions === null ? null : summarizeDecisions(decisions),
             stage0, sourceManifest, evidence, availableEvidence: availableEvidence(),
             referenceDiscoveries, decisionDiscoveries, design, reviews: history,
@@ -2585,7 +2614,13 @@ the structured registers and Human Design Review Brief (do NOT repeat section pr
 }
 Schema requirements:
 - \`assumptions\` MUST be an array of plain strings (\`string[]\`), NEVER objects.
-- \`sectionIds\` across \`traceability\`, \`changes\`, \`decisionRegister\`, and \`humanReviewBrief\` MUST use ONLY exact camelCase keys from: ${sections.join(", ")}.`;
+- \`sectionIds\` across \`traceability\`, \`changes\`, \`decisionRegister\`, and \`humanReviewBrief\` MUST use ONLY exact camelCase keys from: ${sections.join(", ")}.
+
+PRE-OUTPUT METADATA SELF-CHECK (verify deterministically before emitting \`## Design Metadata\`):
+- For every \`changes[]\` entry, EVERY \`reqId\` in \`change.requirementIds\` MUST be covered by at least one trace in \`change.traceIds\` (an \`evidence.scenarioTraces\` entry whose \`requirementIds\` contains \`reqId\`).
+- Every Stage 0 requirement ID MUST appear in at least one \`changes[].requirementIds\` AND exactly once in \`traceability[].requirementId\`.
+- For every \`featureFlags[]\` entry, \`flag.evidenceIds\` MUST include at least one evidence reference from \`flag.repository\`, and each \`entryPoint.evidenceIds\` MUST include at least one evidence reference from \`entryPoint.repository\`.
+- Keep the entire rendered Human Design Review Brief (including auto-rendered \`changes\`, \`decisionRegister\`, and \`assumptions\`) within the target of ${briefWordBudget} words / ${briefCharacterBudget} characters (hard limit ${briefWordLimit} words / ${briefCharacterLimit} characters).`;
     const designStep = (key, producer) => step(`${digest(availableEvidence())}-${key}`, producer);
     let lastReviewedDesign = null;
     phase("Author and validate design");
@@ -2610,24 +2645,107 @@ Rebind stage0Revision to stage0.revision and evidenceDigest to the supplied evid
             evidence,
         ));
     }
+    const checkDraftingBlockers = (candidate, currentEvidence) => {
+        if (record(candidate) && Array.isArray(candidate.decisionRegister) &&
+            !["openDecisions", "blockingUnknowns", "unknowns", "conflicts"].some((key) => Object.hasOwn(candidate, key)) &&
+            candidate.stage0Revision === stage0.revision && candidate.evidenceDigest === digest(currentEvidence)) {
+            const entries = collectDecisionRegister(candidate, currentEvidence);
+            if (!validateDecisionRegister(entries, { stage0, references: currentEvidence.references,
+                changes: candidate.changes }).length) {
+                const blockers = draftingBlockers(entries);
+                if (blockers.length) return blockers;
+            }
+        }
+        return null;
+    };
+    const buildMetadataRepairPrompt = (errors) => `Repair ONLY the deterministic validation errors listed in \`validationErrors\` inside the \`## Design Metadata\` registers and \`humanReviewBrief\`.
+All 13 detailed Markdown sections are already present and preserved verbatim by the host—do NOT rewrite or output the 13 Markdown sections.
+Preserve approved Stage 0 requirements, pinned source references, and all passing metadata entries without deleting requirements, evidence, or approval-critical risks/decisions.
+Check these exact invariants before emitting your repaired JSON:
+- For every \`changes[]\` entry, every \`reqId\` in \`change.requirementIds\` must be covered by at least one trace in \`change.traceIds\` (an \`evidence.scenarioTraces\` entry whose \`requirementIds\` contains \`reqId\`).
+- Every Stage 0 requirement ID must appear in at least one \`changes[].requirementIds\` and exactly once in \`traceability[].requirementId\`.
+- For every \`featureFlags[]\` entry, \`flag.evidenceIds\` must include at least one evidence reference from \`flag.repository\`, and each \`entryPoint.evidenceIds\` must include at least one evidence reference from \`entryPoint.repository\`.
+- If brief length exceeded the hard limit (${briefWordLimit} words / ${briefCharacterLimit} characters; target ${briefWordBudget} words / ${briefCharacterBudget} characters), use the exact section breakdown reported in \`validationErrors\` to tighten verbose \`humanReviewBrief\`, \`changes\`, \`decisionRegister\`, or \`assumptions\` fields without omitting approval-critical content.
+- \`assumptions\` must be \`string[]\` (never objects), and \`sectionIds\` must use only exact camelCase keys from: ${sections.join(", ")}.
+Return ONLY the repaired \`## Design Metadata\` fenced \`\`\`json block (or JSON object) containing \`featureFlags\`, \`traceability\`, \`changes\`, \`assumptions\`, \`decisionRegister\`, and \`humanReviewBrief\` (do NOT include \`sections\`, \`stage0Revision\`, or \`evidenceDigest\`—the host preserves the 13 sections verbatim and stamps revisions/digests automatically).`;
     for (let round = 0; round <= 2; round++) {
         if (JSON.stringify(ctx.args) !== approved) {
             return packet("NO-GO", ["Approved input changed during the run; start a new run."]);
         }
         const currentEvidence = availableEvidence();
-        if (record(design) && Array.isArray(design.decisionRegister) &&
-            !["openDecisions", "blockingUnknowns", "unknowns", "conflicts"].some((key) => Object.hasOwn(design, key)) &&
-            design.stage0Revision === stage0.revision && design.evidenceDigest === digest(currentEvidence)) {
-            const entries = collectDecisionRegister(design, currentEvidence);
-            if (!validateDecisionRegister(entries, { stage0, references: currentEvidence.references,
-                changes: design.changes }).length) {
-                const blockers = draftingBlockers(entries);
-                if (blockers.length) return packet("needs clarification", blockers);
+        const initialBlockers = checkDraftingBlockers(design, currentEvidence);
+        if (initialBlockers) return packet("needs clarification", initialBlockers);
+        let errors = validateDesign(design, stage0, currentEvidence, priorHumanReview);
+        while (errors.length > 0 && design !== null && design !== undefined &&
+            validationRepairAttempts < MAX_DESIGN_VALIDATION_REPAIRS) {
+            validationRepairAttempts++;
+            const allSectionsPresent = record(design) && record(design.sections) &&
+                sections.every((key) => nonempty(design.sections[key]));
+            const hasMissingSectionError = errors.some((err) => err.startsWith("Missing design section:"));
+            const mode = allSectionsPresent && !hasMissingSectionError ? "metadata-only" : "full";
+            validationRepairs.push({
+                round,
+                attempt: validationRepairAttempts,
+                mode,
+                validationErrors: [...errors],
+            });
+            if (mode === "metadata-only") {
+                const preservedSections = structuredClone(design.sections);
+                const metadata = {
+                    featureFlags: design.featureFlags,
+                    traceability: design.traceability,
+                    changes: design.changes,
+                    assumptions: design.assumptions,
+                    decisionRegister: design.decisionRegister,
+                    humanReviewBrief: design.humanReviewBrief,
+                };
+                design = await designStep(`validation-repair-${round}-${validationRepairAttempts}-${digest(errors)}`, async () =>
+                    parseDesignMetadataRepairOutput(
+                        await ask("Design metadata repair",
+                            buildMetadataRepairPrompt(errors),
+                            undefined,
+                            {
+                                stage0, sourceManifest, humanDecisions,
+                                evidence: compactEvidence(currentEvidence),
+                                evidenceDigest: digest(currentEvidence),
+                                metadata, validationErrors: errors,
+                                priorHumanReview, context: input.context,
+                            }),
+                        preservedSections,
+                        stage0,
+                        currentEvidence,
+                    ));
+            } else {
+                design = await designStep(`validation-repair-${round}-${validationRepairAttempts}-${digest(errors)}`, async () =>
+                    parseDesignOutput(
+                        await ask("Design revision",
+                            `${authorTask}\nFix all deterministic validation errors without changing Stage 0 or the rubric.
+Do not claim an issue is resolved by deleting requirements, evidence, or review criteria.`,
+                            undefined,
+                            {
+                                stage0, sourceManifest, humanDecisions,
+                                evidence: compactEvidence(currentEvidence),
+                                evidenceDigest: digest(currentEvidence),
+                                design, rubric, validationErrors: errors,
+                                history: summarizePriorReviews(history),
+                                priorHumanReview, context: input.context,
+                            }),
+                        stage0,
+                        currentEvidence,
+                    ));
             }
+            if (JSON.stringify(ctx.args) !== approved) {
+                return packet("NO-GO", ["Approved input changed during the run; start a new run."]);
+            }
+            const repairedBlockers = checkDraftingBlockers(design, currentEvidence);
+            if (repairedBlockers) return packet("needs clarification", repairedBlockers);
+            errors = validateDesign(design, stage0, currentEvidence, priorHumanReview);
         }
-        const errors = validateDesign(design, stage0, currentEvidence, priorHumanReview);
-        if (errors.length === 0) {
-            const renderedPair = renderPairedDocuments(design, currentEvidence, priorHumanReview);
+        if (errors.length > 0) {
+            history.push({ round, validationErrors: errors });
+            return packet("NO-GO", errors);
+        }
+        const renderedPair = renderPairedDocuments(design, currentEvidence, priorHumanReview);
             if (!validatePairedDocuments(renderedPair, design, currentEvidence, priorHumanReview)) {
                 return packet("NO-GO", ["Rendered paired documents failed deterministic host integrity validation."]);
             }
@@ -2823,10 +2941,6 @@ Do not waive criteria or silently downgrade findings. Open requirements/source u
                 review.changeChecks.every((c) => c.baselineVerified && c.necessityConfirmed && c.counterevidenceVerified)) {
                 return packet(readyRecommendation, ["Structural trace/necessity gates and independent source review passed. Ready for human review; exact-revision human approval is still required before planning."]);
             }
-        } else {
-            history.push({ round, validationErrors: errors });
-            if (design === null || design === undefined) return packet("NO-GO", errors);
-        }
         if (round === 2) return packet("NO-GO", ["Unresolved validation or review findings after two fix iterations."]);
         fixes++;
         phase("Independent review and bounded fixes");
@@ -2868,7 +2982,7 @@ export const workflowDefinition = {
             },
         },
         limits: {
-            maxConcurrentSubagents: 1, maxTotalSubagents: 7,
+            maxConcurrentSubagents: 1, maxTotalSubagents: 10,
             timeoutSeconds: 7200, maxAiCredits: 20,
         },
     },

@@ -205,7 +205,7 @@ export async function runDesignEvaluation(ctx, { caseId, trial }) {
         step: (key, producer) => ctx.step(`eval-${fixtureHash}-${trial}-${key}`, producer),
         agent: async (prompt, options) => {
             if (options.label === "Repository evidence") return structuredClone(input.evidence);
-            if (input.definition.mode === "review" && ["Design author", "Design revision"].includes(options.label)) return structuredClone(input.design);
+            if (input.definition.mode === "review" && ["Design author", "Design revision", "Design metadata repair"].includes(options.label)) return structuredClone(input.design);
             return ctx.agent(`This is a synthetic evaluation, not a production feature. Use only the supplied synthetic evidence.
 Do not invoke tools, access external data, or mutate anything. Unsupported claims remain unknown.
 ${prompt}`, { ...options, agent: evaluationAgent.name });
@@ -222,7 +222,7 @@ export const designEvaluationWorkflow = {
         phases: [{ title: "Synthetic design evaluation" }, { title: "Await independent human grading" }],
         argsSchema: { type: "object", required: ["caseId", "trial"], additionalProperties: false,
             properties: { caseId: { type: "string", enum: cases.map((entry) => entry.id) }, trial: { type: "integer", minimum: 1 } } },
-        limits: { maxConcurrentSubagents: 1, maxTotalSubagents: 7, timeoutSeconds: 1800 },
+        limits: { maxConcurrentSubagents: 1, maxTotalSubagents: 10, timeoutSeconds: 1800 },
     },
     run: async (ctx) => runDesignEvaluation(ctx, ctx.args),
 };

@@ -301,8 +301,8 @@ not a compressed implementation spec. Its target is a ten-minute read / roughly 
 The author target is **1,800 whitespace-delimited words and 16,000 JavaScript
 string characters** across the entire rendered document, including automatically
 rendered behavior/change tables, assumptions, status summaries, links and change history,
-with a **+400-word / +4,000-character tolerance** (hard validation limit **2,200 words /
-20,000 characters**, no minimum floor).
+with a **+700-word / +6,000-character tolerance** (hard validation limit **2,500 words /
+22,000 characters**, no minimum floor).
 No physical-page estimate is enforced. Over-limit output returns for bounded
 revision, then fails closed if it still cannot fit; it is never truncated and
 approval-critical information must never be omitted to meet either limit.

@@ -132,7 +132,7 @@ async function open(ctx: Context, kind: WorkflowKind, provider?: Provider) {
                 : options.agent === FACTORY_CODER || options.agent === "code-builder" || options.label?.startsWith("Factory:coder:") || options.label?.startsWith("Tactical repair") ? FACTORY_CODER
                     : options.agent === FACTORY_CODE_REVIEWER || options.agent === "code-reviewer" || options.label?.startsWith("Factory:code-reviewer:") || options.label?.startsWith("Verify tactical repair") ? FACTORY_CODE_REVIEWER
                         : options.agent === "code-evidence" || options.label === "Repository evidence" || options.label === "Evidence schema repair" || options.label === "Draft success criteria" ? "software-factory-researcher"
-                            : options.label === "Design author" || options.label === "Design revision" ? "software-factory-design-author"
+                            : options.label === "Design author" || options.label === "Design revision" || options.label === "Design metadata repair" ? "software-factory-design-author"
                                 : options.label === "Independent design reviewer" ? "software-factory-design-reviewer"
                                     : "software-factory-reader";
             app.lifecycle.store.recordTrace(featureId, executionId, {

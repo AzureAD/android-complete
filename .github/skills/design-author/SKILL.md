@@ -86,7 +86,7 @@ pending and planning not yet authorized; only a genuine separately recorded
 exact-revision human approval can establish approval for planning. No UI is involved.
 
 Independently check consistency/completeness; target ten minutes within the complete
-rendered 1,800-word/16,000-character target (hard ceiling 2,200 words / 20,000 characters) without silently omitting critical
+rendered 1,800-word/16,000-character target (hard ceiling 2,500 words / 22,000 characters) without silently omitting critical
 information. Render detailed registers as readable tables rather than duplicate
 machine JSON dumps. Publish both Markdown artifacts and all hash-bound design/evidence
 appendices together in their original relative layout; preserve their exact bytes
