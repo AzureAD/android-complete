@@ -800,5 +800,98 @@ def test_mixed_transient_and_deterministic_mrwp_failures_produce_parity_safe_rc2
     assert st_after_rc2.get_step("build_verify", "mrwp_local").status == "pending"
 
 
+def test_diagnosis_demotes_aria_consequence_stage_and_follows_cross_org_artifacttool_child(monkeypatch):
+    from tools import pipelines as P
+
+    def fake_timeline(org, project, bid, timeout=45):
+        if bid == 1737140:
+            return (True, [
+                {"id": "s6", "type": "Stage", "identifier": "common4j", "name": "common4j", "order": 6, "state": "completed", "result": "failed"},
+                {"id": "s7", "type": "Stage", "identifier": "broker4j", "name": "broker4j", "order": 7, "state": "completed", "result": "skipped"},
+                {"id": "s23", "type": "Stage", "identifier": "validateAriaTraffic", "name": "Aria Telemetry Traffic Validation", "order": 23, "state": "completed", "result": "failed"},
+                {"id": "j6", "parentId": "s6", "type": "Job", "name": "Build"},
+                {"id": "j23", "parentId": "s23", "type": "Job", "name": "Validate"},
+                {"id": "t23", "parentId": "j23", "type": "Task", "name": "Run Kusto Query", "order": 2, "result": "failed", "log": {"id": 490},
+                 "issues": [{"type": "error", "message": "Script failed with exit code: 1"}]},
+                {"id": "t6", "parentId": "j6", "type": "Task", "name": "Post-job: Checkout common to s", "order": 15, "result": "failed", "log": {"id": 478},
+                 "issues": [{"type": "error", "message": "Value cannot be null. (Parameter 'gitVersion')"}]},
+            ], "")
+        if bid == 1737141:
+            return (True, [
+                {"id": "s17", "type": "Stage", "identifier": "oneauthTestAndBuild", "name": "OneAuthTestApp and Unit Tests", "order": 17, "state": "completed", "result": "failed"},
+                {"id": "s18", "type": "Stage", "identifier": "preUiValidation", "name": "Pre-Ui Validation", "order": 18, "state": "completed", "result": "skipped"},
+                {"id": "s22", "type": "Stage", "identifier": "validateAriaTraffic", "name": "Aria Telemetry Traffic Validation", "order": 22, "state": "completed", "result": "failed"},
+                {"id": "j17", "parentId": "s17", "type": "Job", "name": "OneAuth"},
+                {"id": "j22", "parentId": "s22", "type": "Job", "name": "Validate"},
+                {"id": "t22", "parentId": "j22", "type": "Task", "name": "Run Kusto Query", "order": 2, "result": "failed", "log": {"id": 1689},
+                 "issues": [{"type": "error", "message": "Script failed with exit code: 1"}]},
+                {"id": "t17", "parentId": "j17", "type": "Task", "name": "Download OneAuth Artifact with AzureCLI", "order": 9, "result": "failed", "log": {"id": 1568},
+                 "issues": [{"type": "error", "message": "Script failed with exit code: 1"}]},
+            ], "")
+        if bid == 62255918:
+            return (True, [
+                {"id": "cs1", "type": "Stage", "identifier": "Android", "name": "Android", "order": 1, "state": "completed", "result": "failed"},
+                {"id": "cj1", "parentId": "cs1", "type": "Job", "name": "Build OneAuth Android"},
+                {"id": "ct1", "parentId": "cj1", "type": "Task", "name": "Build OneAuth - Android x64 Release", "order": 4, "result": "failed", "log": {"id": 60},
+                 "issues": [{"type": "error", "message": "subprocess.CalledProcessError: Command ['gradlew'] returned non-zero exit status 1."}]},
+            ], "")
+        return (False, None, f"unexpected {bid}")
+
+    def fake_log(url, timeout=45):
+        if "/builds/1737141/logs/1568" in url:
+            return (
+                True,
+                "Downloading artifact from build id 62255918\n"
+                "ERROR: The specified artfifact name was not found.\n"
+                "ERROR: Process ['artifacttool', 'pipelineartifact', 'download', '--service', 'https://office.visualstudio.com/', '--project', 'OneAuth', '--pipeline-id', '62255918'] exited with return code 21\n",
+                "",
+            )
+        if "/builds/62255918/logs/60" in url:
+            return (
+                True,
+                "> Task :checkReleaseAarMetadata FAILED\n"
+                "Execution failed for task ':checkReleaseAarMetadata'.\n"
+                "Received status code 400 from server: Bad Request - Package com.microsoft.identity:common has more than the supported number of non-deleted versions (5000 versions).\n",
+                "",
+            )
+        return (True, "##[error]Value cannot be null. (Parameter 'gitVersion')\n", "")
+
+    monkeypatch.setattr(P, "get_timeline", fake_timeline)
+    monkeypatch.setattr(P, "_ado_rest_get_text", fake_log)
+
+    # 1. ECS #1737140: common4j must win over Aria Telemetry Traffic Validation
+    b_ecs = DIAG.collect_pipeline_timeline_evidence(
+        {"label": "MRWP ECS run", "pipeline_key": "mrwp", "org": "https://identitydivision.visualstudio.com",
+         "project": "Engineering", "build_id": 1737140, "build_url": "https://identitydivision.visualstudio.com/Engineering/_build/results?buildId=1737140"},
+        fetch_live_logs=True,
+    )
+    assert [s["name"] for s in b_ecs["root_failed_stages"]] == ["common4j"]
+    assert [s["name"] for s in b_ecs["consequence_failed_stages"]] == ["Aria Telemetry Traffic Validation"]
+    assert b_ecs["failed_tasks"][0]["stage_name"] == "common4j"
+
+    # 2. Local #1737141: OneAuthTestApp must win, follow cross-org OneAuth #62255918, and extract 5000-version limit
+    b_loc = DIAG.collect_pipeline_timeline_evidence(
+        {"label": "MRWP Local run", "pipeline_key": "mrwp", "org": "https://identitydivision.visualstudio.com",
+         "project": "Engineering", "build_id": 1737141, "build_url": "https://identitydivision.visualstudio.com/Engineering/_build/results?buildId=1737141"},
+        fetch_live_logs=True,
+    )
+    assert [s["name"] for s in b_loc["root_failed_stages"]] == ["OneAuthTestApp and Unit Tests"]
+    assert len(b_loc["child_builds"]) == 1
+    assert b_loc["child_builds"][0]["build_id"] == 62255918
+    assert b_loc["child_builds"][0]["project"] == "OneAuth"
+    det_loc = DIAG.build_deterministic_brief({
+        "release": "2026-12-07",
+        "step": "build_verify.mrwp_local",
+        "step_name": "Verify MRWP (Local)",
+        "diagnosis_kind": "pipeline_failure",
+        "builds": [b_loc],
+    })
+    assert det_loc["failure_nature"] == "deterministic_blocker"
+    assert "62255918" in det_loc["headline"]
+    assert "5000 versions" in det_loc["root_cause"]
+    assert "Aria Telemetry Traffic Validation" in " ".join(det_loc["evidence"])
+
+
+
 
 

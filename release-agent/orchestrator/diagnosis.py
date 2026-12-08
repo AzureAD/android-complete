@@ -128,6 +128,59 @@ _BUILD_URL_RE = re.compile(
     r"(https?://[^\s\"'<>]+?)/([^/\s\"'<>]+)/_build(?:/results)?\?[^\s\"'<>]*?\bbuildId=(\d+)",
     re.IGNORECASE,
 )
+_ARTIFACT_TOOL_BUILD_RE = re.compile(
+    r"--service['\",\s]+(https?://[^\s'\",]+)['\",\s]+.*?--project['\",\s]+([^\s'\",]+)['\",\s]+.*?--pipeline-id['\",\s]+(\d+)",
+    re.IGNORECASE,
+)
+_CONSEQUENCE_STAGE_TOKENS = (
+    "aria telemetry",
+    "validateariatraffic",
+    "telemetry traffic validation",
+)
+_GENERIC_ERROR_PREFIXES = (
+    "script failed with exit code",
+    "bash exited with code",
+    "powershell exited with code",
+    "subprocess.calledprocesserror",
+    "the process '",
+)
+
+
+def _is_consequence_stage(name: str | None, identifier: str | None = None) -> bool:
+    blob = f"{name or ''} {identifier or ''}".lower()
+    return any(tok in blob for tok in _CONSEQUENCE_STAGE_TOKENS)
+
+
+def _best_task_error(task: dict[str, Any], fallback: str = "Task failed.") -> str:
+    """Return the most informative error line for a failed task instead of generic exit-code wrappers."""
+    issues = [str(x).strip() for x in (task.get("issues") or []) if str(x).strip()]
+    excerpt = [str(x).strip() for x in (task.get("log_excerpt") or []) if str(x).strip()]
+    primary_issue = issues[0] if issues else ""
+    is_generic = bool(primary_issue) and any(
+        primary_issue.lower().startswith(p) for p in _GENERIC_ERROR_PREFIXES
+    )
+    if primary_issue and not is_generic:
+        return primary_issue
+
+    # Prefer concrete Gradle/compiler/artifact/error lines from the task log excerpt
+    specific_patterns = (
+        re.compile(r"more than the supported number of non-deleted versions", re.IGNORECASE),
+        re.compile(r"Received status code (?:4\d\d|5\d\d) from server:\s+\S+", re.IGNORECASE),
+        re.compile(r"Could not (?:resolve|GET)\s+\S+", re.IGNORECASE),
+        re.compile(r"Execution failed for task\s+'[^']+'", re.IGNORECASE),
+        re.compile(r">\s*Task\s+:\S+\s+FAILED", re.IGNORECASE),
+        re.compile(r"ERROR:\s+The specified art[fi]+fact name was not found", re.IGNORECASE),
+        re.compile(r"(?:^|\b)ERROR:\s+\S+", re.IGNORECASE),
+        re.compile(r"(?:Exception|AssertionError|NullPointerException|OutOfMemoryError):", re.IGNORECASE),
+    )
+    for pat in specific_patterns:
+        for ln in reversed(excerpt):
+            low = ln.lower()
+            if any(low.startswith(p) or f"##[error]{p}" in low for p in _GENERIC_ERROR_PREFIXES):
+                continue
+            if pat.search(ln):
+                return re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*", "", ln).strip()
+    return primary_issue or (excerpt[-1] if excerpt else fallback)
 _NOTE_RUN_ID_RE = re.compile(r"\b(?:run|build)\s+#?(\d{5,})\b", re.IGNORECASE)
 
 _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b")
@@ -135,7 +188,8 @@ _HEX_RE = re.compile(r"\b0x[0-9a-fA-F]{4,}\b|@[0-9a-fA-F]{5,}\b")
 _NUM_TOKEN_RE = re.compile(r"\b\d{4,}\b")
 _ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?")
 _ERROR_LINE_RE = re.compile(
-    r"(##\[error\]|exception|error\b|failed\b|fatal\b|conflict|denied|timeout|timed out|aborted)",
+    r"(##\[error\]|exception|error\b|failed\b|fatal\b|conflict|denied|timeout|timed out|aborted|"
+    r"status code (?:4\d\d|5\d\d)|bad request|more than the supported number|could not (?:resolve|get))",
     re.IGNORECASE,
 )
 
@@ -186,6 +240,10 @@ _DETERMINISTIC_BLOCKER_TOKENS: tuple[str, ...] = (
     "compilation error",
     "compiledebug",
     "compilerelease",
+    "checkreleaseaarmetadata",
+    "mergereleasenativelibs",
+    "execution failed for task",
+    "more than the supported number of non-deleted versions",
     "lintvital",
     "spotbugs",
     "checkstyle",
@@ -217,6 +275,7 @@ _TRANSIENT_INFRA_TOKENS: tuple[str, ...] = (
     "shutting down",
     "device offline",
     "instrumentation run failed",
+    "value cannot be null. (parameter 'gitversion')",
     "transient",
     "intermittent",
     "flakiness",
@@ -417,13 +476,13 @@ def _extract_log_tail(log_text: str, max_lines: int = 60) -> list[str]:
         for idx in range(max(0, center - 1), min(len(cleaned), center + 3)):
             if idx not in seen_idx:
                 seen_idx.add(idx)
-                picked.append(cleaned[idx][:280])
+                picked.append(cleaned[idx][:480])
                 if len(picked) >= max_lines:
                     return picked
     for idx in range(max(0, len(cleaned) - 12), len(cleaned)):
         if idx not in seen_idx and len(picked) < max_lines:
             seen_idx.add(idx)
-            picked.append(cleaned[idx][:280])
+            picked.append(cleaned[idx][:480])
     return picked
 
 
@@ -470,6 +529,7 @@ def collect_pipeline_timeline_evidence(
         "timeline_fetched": False,
         "succeeded_stages": [],
         "root_failed_stages": [],
+        "consequence_failed_stages": [],
         "failed_stages": [],
         "skipped_downstream_stages": [],
         "failed_tasks": [],
@@ -526,8 +586,19 @@ def collect_pipeline_timeline_evidence(
         (r for r in records if r.get("type") == "Stage"),
         key=lambda r: r.get("order") or 0,
     )
-    for rec in stage_records:
+    stage_order_by_id: dict[str, int] = {}
+    stage_consequence_by_id: dict[str, bool] = {}
+    non_consequence_failed_stages: list[dict[str, Any]] = []
+    consequence_failed_stages: list[dict[str, Any]] = []
+
+    for idx_s, rec in enumerate(stage_records):
+        st_id = rec.get("id")
         st_name = rec.get("name") or rec.get("identifier") or "stage"
+        st_ident = rec.get("identifier")
+        is_conseq = _is_consequence_stage(st_name, st_ident)
+        if st_id:
+            stage_order_by_id[st_id] = rec.get("order") if rec.get("order") is not None else idx_s
+            stage_consequence_by_id[st_id] = is_conseq
         res = rec.get("result")
         state_val = rec.get("state")
         issues = [
@@ -538,31 +609,63 @@ def collect_pipeline_timeline_evidence(
         if res in ("succeeded", "succeededWithIssues"):
             out["succeeded_stages"].append(st_name)
         elif res in ("failed", "abandoned"):
-            entry = {"name": st_name, "identifier": rec.get("identifier"), "state": state_val, "result": res, "issues": issues[:5]}
-            out["root_failed_stages"].append(entry)
+            entry = {
+                "name": st_name,
+                "identifier": st_ident,
+                "order": rec.get("order") or idx_s,
+                "state": state_val,
+                "result": res,
+                "issues": issues[:5],
+                "is_consequence": is_conseq,
+            }
             out["failed_stages"].append(entry)
+            if is_conseq:
+                consequence_failed_stages.append(entry)
+            else:
+                non_consequence_failed_stages.append(entry)
         elif state_val == "pending" or res == "skipped":
             out["skipped_downstream_stages"].append(st_name)
         elif res == "canceled":
-            entry = {"name": st_name, "identifier": rec.get("identifier"), "state": state_val, "result": res, "issues": issues[:5]}
+            entry = {"name": st_name, "identifier": st_ident, "order": rec.get("order") or idx_s, "state": state_val, "result": res, "issues": issues[:5]}
             out["failed_stages"].append(entry)
 
-    # Prefer non-housekeeping `failed` tasks first, but KEEP `Checkout` / `Initialize job` if `failed`
-    # so service-connection/submodule/1ES pool failures are never silently dropped!
+    # Demote consequence stages (e.g. Aria Telemetry Traffic Validation) when an earlier stage failed or skipped.
+    if non_consequence_failed_stages or out["skipped_downstream_stages"]:
+        out["root_failed_stages"] = non_consequence_failed_stages or consequence_failed_stages
+        out["consequence_failed_stages"] = consequence_failed_stages if non_consequence_failed_stages else []
+    else:
+        out["root_failed_stages"] = consequence_failed_stages
+
+    # Sort failed tasks by: (1) non-consequence stage first, (2) earliest stage execution order,
+    # (3) failed before canceled, (4) non-housekeeping within the same stage, (5) local task order.
     housekeeping = {"Initialize job", "Finalize Job", "Post-job: Checkout"}
+
+    def _is_housekeeping_task(tname: str) -> bool:
+        return tname in housekeeping or tname.startswith("Post-job: Checkout") or tname.startswith("On Failure:")
+
     task_candidates = [
         rec for rec in records
         if rec.get("type") == "Task"
         and (
             rec.get("result") in ("failed", "abandoned")
-            or (rec.get("result") == "canceled" and rec.get("name") not in housekeeping)
+            or (rec.get("result") == "canceled" and not _is_housekeeping_task(str(rec.get("name") or "")))
         )
     ]
-    task_candidates.sort(key=lambda r: (
-        0 if r.get("result") == "failed" else 1,
-        1 if r.get("name") in housekeeping else 0,
-        r.get("order") or 0,
-    ))
+
+    def _task_sort_key(r: dict[str, Any]) -> tuple[int, int, int, int, int]:
+        sid = _ancestor_id(r, "Stage")
+        st_order = stage_order_by_id.get(sid, 9999) if sid else 9999
+        is_conseq = bool(stage_consequence_by_id.get(sid, False)) if sid else False
+        tname = str(r.get("name") or "")
+        return (
+            1 if (is_conseq and (non_consequence_failed_stages or out["skipped_downstream_stages"])) else 0,
+            st_order,
+            0 if r.get("result") == "failed" else 1,
+            1 if _is_housekeeping_task(tname) else 0,
+            r.get("order") or 0,
+        )
+
+    task_candidates.sort(key=_task_sort_key)
 
     base = target["org"].rstrip("/")
     proj = target["project"]
@@ -599,16 +702,22 @@ def collect_pipeline_timeline_evidence(
             except Exception:
                 log_excerpt = []
 
-        # Follow child ADO builds queued by `queue-build.ps1` / `trigger-external-pipeline.ps1`!
+        # Follow child ADO builds queued by `queue-build.ps1` / `trigger-external-pipeline.ps1`
+        # OR referenced by cross-org `artifacttool pipelineartifact download --service ... --project ... --pipeline-id ...`!
         if depth < max_depth and raw_log:
+            child_matches: list[tuple[str, str, str]] = []
             for cm in _BUILD_URL_RE.finditer(raw_log):
-                c_host, c_proj, c_bid_s = cm.group(1).rstrip("/"), cm.group(2), cm.group(3)
+                child_matches.append((cm.group(1), cm.group(2), cm.group(3)))
+            for am in _ARTIFACT_TOOL_BUILD_RE.finditer(raw_log):
+                child_matches.append((am.group(1), am.group(2), am.group(3)))
+            for raw_host, c_proj, c_bid_s in child_matches:
+                c_host = raw_host.rstrip("/")
                 c_bid = _numeric_build_id(c_bid_s)
                 if c_bid is None or (c_proj.lower(), c_bid) in seen_child_ids:
                     continue
                 seen_child_ids.add((c_proj.lower(), c_bid))
                 discovered_children.append({
-                    "label": f"Child pipeline of '{trec.get('name')}'",
+                    "label": f"{c_proj} child build" if c_proj.lower() != proj.lower() else "child build",
                     "pipeline_key": target["pipeline_key"],
                     "org": c_host,
                     "project": c_proj,
@@ -618,11 +727,13 @@ def collect_pipeline_timeline_evidence(
                     "scripts": [],
                 })
 
+        sid = _ancestor_id(trec, "Stage")
         out["failed_tasks"].append({
             "task_name": trec.get("name"),
             "stage_name": stage_name,
             "job_name": job_name,
             "result": trec.get("result"),
+            "is_consequence": bool(stage_consequence_by_id.get(sid, False)) if sid else False,
             "log_id": log_id,
             "task_log_url": deep_url,
             "issues": issues[:6],
@@ -1043,29 +1154,36 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
             failed_tasks[0][1].get("stage_name")
             if failed_tasks else (root_stages[0][1]["name"] if root_stages else "parent stage")
         )
-        child_issue = (
-            child_t["issues"][0]
-            if child_t.get("issues")
-            else (child_t["log_excerpt"][-1] if child_t.get("log_excerpt") else "child task failed")
-        )
+        child_issue = _best_task_error(child_t, fallback="child task failed")
         failure_nature = classify_pipeline_failure_nature(
             "\n".join([child_issue, *(child_t.get("log_excerpt") or [])]),
             task_name=str(child_t.get("task_name") or ""),
             stage_name=str(child_t.get("stage_name") or parent_stage or ""),
         )
+        child_lbl = child_b.get("label") or f"child build"
         headline = (
             f"{parent_b['label']} #{parent_b['build_id']} stage '{parent_stage}' failed in "
-            f"child build #{child_b['build_id']} at task '{child_t['task_name']}'"
+            f"{child_lbl} #{child_b['build_id']} at task '{child_t['task_name']}'"
         )
         root_cause = (
-            f"Stage `{parent_stage}` queued child pipeline #{child_b['build_id']}, which failed in "
-            f"`{child_t.get('stage_name') or 'job'} / {child_t['task_name']}`: {child_issue[:260]}"
+            f"Stage `{parent_stage}` depended on {child_lbl} #{child_b['build_id']}, which failed in "
+            f"`{child_t.get('stage_name') or 'job'} / {child_t['task_name']}`: {child_issue[:420]}"
         )
         bullets.append(
-            f"[Child build #{child_b['build_id']}] `{child_t.get('stage_name') or '?'} / {child_t['task_name']}`: {child_issue[:220]}"
+            f"[{child_lbl} #{child_b['build_id']}] `{child_t.get('stage_name') or '?'} / {child_t['task_name']}`: {child_issue[:380]}"
         )
+        if failed_tasks:
+            parent_err = _best_task_error(failed_tasks[0][1])
+            bullets.append(
+                f"[{parent_b['label']} #{parent_b['build_id']}] `{parent_stage} / {failed_tasks[0][1]['task_name']}`: {parent_err[:220]}"
+            )
+        conseq_names = [s["name"] for s in (parent_b.get("consequence_failed_stages") or []) if s.get("name")]
+        if conseq_names:
+            bullets.append(
+                f"Downstream consequence stage(s) ignored as secondary: {', '.join(conseq_names)} (upstream stages skipped)"
+            )
         if child_t.get("task_log_url"):
-            links.append({"name": f"Child build #{child_b['build_id']} — {child_t['task_name']} log", "url": child_t["task_log_url"]})
+            links.append({"name": f"{child_lbl} #{child_b['build_id']} — {child_t['task_name']} log", "url": child_t["task_log_url"]})
         if failed_tasks and failed_tasks[0][1].get("task_log_url"):
             links.append({"name": f"{parent_b['label']} — {failed_tasks[0][1]['task_name']} log", "url": failed_tasks[0][1]["task_log_url"]})
         for ym in (evidence.get("matched_yaml_files") or [])[:2]:
@@ -1076,11 +1194,11 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
                 parent_label=parent_b["label"],
                 parent_bid=parent_b["build_id"],
                 stage_lbl=parent_stage,
-                task_lbl=f"child build #{child_b['build_id']} (`{child_t['task_name']}`)",
+                task_lbl=f"{child_lbl} #{child_b['build_id']} (`{child_t['task_name']}`)",
             )
         else:
             actions.append(
-                f"Inspect & fix the root error in child build #{child_b['build_id']} (`{child_t['task_name']}`), "
+                f"Inspect & fix the root error in {child_lbl} #{child_b['build_id']} (`{child_t['task_name']}`), "
                 f"then click 'Retry stage' on `{parent_stage}` in {parent_b['label']} #{parent_b['build_id']} "
                 f"(retrying `{parent_stage}` queues a fresh child build automatically)."
             )
@@ -1088,26 +1206,30 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
         b0, t0, _ = failed_tasks[0]
         stage_part = f" in stage '{t0['stage_name']}'" if t0.get("stage_name") else ""
         headline = f"{b0['label']} #{b0['build_id']} failed at task '{t0['task_name']}'{stage_part}"
-        first_issue = (
-            t0["issues"][0]
-            if t0.get("issues")
-            else (t0["log_excerpt"][-1] if t0.get("log_excerpt") else (evidence.get("step_note") or "Task failed."))
-        )
+        first_issue = _best_task_error(t0, fallback=evidence.get("step_note") or "Task failed.")
         failure_nature = classify_pipeline_failure_nature(
             "\n".join([first_issue, *(t0.get("log_excerpt") or [])]),
             task_name=str(t0.get("task_name") or ""),
             stage_name=str(t0.get("stage_name") or ""),
         )
-        root_cause = f"ADO task `{t0['task_name']}`{stage_part} reported: {first_issue[:260]}"
+        root_cause = f"ADO task `{t0['task_name']}`{stage_part} reported: {first_issue[:420]}"
         if b0.get("succeeded_stages"):
             bullets.append(
                 f"Stages succeeded before failure ({len(b0['succeeded_stages'])}): {', '.join(b0['succeeded_stages'][:6])}"
             )
-        for b, t, _ in failed_tasks[:3]:
-            msg = t["issues"][0] if t.get("issues") else (t["log_excerpt"][-1] if t.get("log_excerpt") else t["result"])
+        primary_tasks = [(b, t) for b, t, _ in failed_tasks if not t.get("is_consequence")] or [
+            (b, t) for b, t, _ in failed_tasks
+        ]
+        for b, t in primary_tasks[:3]:
+            msg = _best_task_error(t, fallback=str(t.get("result") or "failed"))
             bullets.append(f"[{b['label']} #{b['build_id']}] `{t.get('stage_name') or '?'} / {t['task_name']}`: {msg[:220]}")
             if t.get("task_log_url"):
                 links.append({"name": f"{b['label']} — {t['task_name']} log", "url": t["task_log_url"]})
+        conseq_names = [s["name"] for s in (b0.get("consequence_failed_stages") or []) if s.get("name")]
+        if conseq_names:
+            bullets.append(
+                f"Downstream consequence stage(s) ignored as secondary: {', '.join(conseq_names)} (upstream stages skipped)"
+            )
         matched_yamls = evidence.get("matched_yaml_files") or ([b0["yaml_path"]] if b0.get("yaml_path") else [])
         for ym in matched_yamls[:2]:
             bullets.append(f"Pipeline definition source: `{ym}`")
