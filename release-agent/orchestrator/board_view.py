@@ -523,6 +523,13 @@ def _build_drain_journal(
                 "requires_approval": bool(s.get("requires_approval")),
             })
 
+    step_name_by_key = {
+        s["key"]: s["name"]
+        for p in phases_out
+        for s in (p.get("steps") or [])
+        if s.get("key")
+    }
+
     # 4. Recent drain-runs.jsonl records (newest first)
     raw_runs = drain_mod.read_drain_runs(runs_root, st.release_id, limit=25) if runs_root else []
     runs_out: list[dict[str, Any]] = []
@@ -536,7 +543,27 @@ def _build_drain_journal(
         exited = row.get("exited") if isinstance(row.get("exited"), dict) else {}
         waiting = row.get("waiting") if isinstance(row.get("waiting"), dict) else {}
         risk = row.get("risk") if isinstance(row.get("risk"), dict) else {}
-        exec_steps = list(row.get("executed_steps") or [])
+        raw_exec = list(row.get("executed_steps") or [])
+        exec_steps: list[dict[str, str]] = []
+        for item in raw_exec:
+            if isinstance(item, dict):
+                skey = str(item.get("step") or "")
+                exec_steps.append({
+                    "step": skey,
+                    "name": str(item.get("name") or step_name_by_key.get(skey) or skey.split(".")[-1] or skey),
+                    "from_status": str(item.get("from_status") or ""),
+                    "to_status": str(item.get("to_status") or ""),
+                    "note": str(item.get("note") or ""),
+                })
+            elif item:
+                skey = str(item)
+                exec_steps.append({
+                    "step": skey,
+                    "name": str(step_name_by_key.get(skey) or skey.split(".")[-1] or skey),
+                    "from_status": "",
+                    "to_status": "done",
+                    "note": "",
+                })
         if not exec_steps:
             entered_map = {
                 s.get("step"): s.get("status")
@@ -547,7 +574,14 @@ def _build_drain_journal(
                 if not isinstance(s, dict) or not s.get("step"):
                     continue
                 if s.get("status") == "done" and entered_map.get(s["step"]) != "done":
-                    exec_steps.append(str(s["step"]).split(".")[-1])
+                    skey = str(s["step"])
+                    exec_steps.append({
+                        "step": skey,
+                        "name": str(step_name_by_key.get(skey) or skey.split(".")[-1] or skey),
+                        "from_status": str(entered_map.get(s["step"]) or ""),
+                        "to_status": "done",
+                        "note": "",
+                    })
         runs_out.append({
             "run_id": row.get("run_id"),
             "trigger": row.get("trigger") or "manual",
@@ -581,12 +615,6 @@ def _build_drain_journal(
 
     # 5. Unified sent deliveries ledger from release-state.json (`notification_deliveries`)
     from orchestrator import delivery as delivery_mod
-    step_name_by_key = {
-        s["key"]: s["name"]
-        for p in phases_out
-        for s in (p.get("steps") or [])
-        if s.get("key")
-    }
     deliveries_out: list[dict[str, Any]] = []
     for nid, rec in (st.notification_deliveries or {}).items():
         if not isinstance(rec, dict):

@@ -36,7 +36,7 @@ function statusIconHtml(status) {
       return '<span style="color:var(--accent)">◉</span>';
     case 'in_flight':
     case 'running':
-      return '<span style="color:var(--warning)">⟳</span>';
+      return '<span class="step-spinner" aria-label="In flight"></span>';
     case 'ready':
       return '<span style="color:var(--accent)">⏱</span>';
     case 'scheduled':
@@ -1307,7 +1307,31 @@ export class ReleasesController {
                 const slotTime = r.expected_slot ? String(r.expected_slot).slice(11, 16) : '';
                 const execChips = r.executed_steps?.length
                   ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">${r.executed_steps
-                      .map((st) => `<span class="mini-chip ok">✔ ${escapeHtml(st)}</span>`)
+                      .map((st) => {
+                        const isObj = st && typeof st === 'object';
+                        const label = isObj ? st.name || st.step || 'step' : String(st);
+                        const stepKey = isObj ? st.step || '' : '';
+                        const toStatus = isObj ? String(st.to_status || '').toLowerCase() : 'done';
+                        const fromStatus = isObj ? String(st.from_status || '').toLowerCase() : '';
+                        const note = isObj ? String(st.note || '') : '';
+                        const isDone = toStatus === 'done' || toStatus === 'pass' || !toStatus;
+                        const isBlocked = toStatus === 'blocked' || toStatus === 'fail';
+                        const isInFlight = toStatus === 'in_flight' || toStatus === 'running';
+                        const cls = isDone ? 'ok' : isBlocked ? 'danger' : isInFlight ? 'warn' : '';
+                        const icon = isDone ? '✔' : isBlocked ? '⛔' : isInFlight ? '⏳' : '↻';
+                        const transition = fromStatus && toStatus ? `${fromStatus} → ${toStatus}` : toStatus;
+                        const tooltip = [stepKey, transition, note].filter(Boolean).join(' · ');
+                        const titleAttr = tooltip ? ` title="${escapeHtml(tooltip)}"` : '';
+                        const chipText = `${icon} ${escapeHtml(label)}${
+                          !isDone && toStatus ? ` (${escapeHtml(toStatus)})` : ''
+                        }`;
+                        if (stepKey && stepKey.includes('.')) {
+                          return `<button type="button" class="mini-chip ${cls} journal-chip-btn" data-jump-step="${escapeHtml(
+                            stepKey
+                          )}"${titleAttr}>${chipText}</button>`;
+                        }
+                        return `<span class="mini-chip ${cls}"${titleAttr}>${chipText}</span>`;
+                      })
                       .join('')}</div>`
                   : '<div class="journal-sub">No new automated steps needed</div>';
                 const emailParts = [];

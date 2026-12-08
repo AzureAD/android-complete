@@ -600,6 +600,26 @@ body {
   flex-shrink: 0;
 }
 
+.step-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(251, 191, 36, 0.25);
+  border-top-color: var(--warning);
+  border-radius: 50%;
+  animation: spin 1.1s linear infinite;
+  vertical-align: -1px;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .step-spinner {
+    animation: none;
+    border-color: var(--warning);
+    border-right-color: transparent;
+  }
+}
+
 .action-busy-bar {
   display: flex;
   align-items: center;
@@ -2709,6 +2729,15 @@ code {
 .rc-report-banner {
   border-color: rgba(56, 189, 248, 0.35);
   background: rgba(56, 189, 248, 0.06);
+}
+
+.journal-chip-btn {
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.journal-chip-btn:hover {
+  filter: brightness(1.15);
 }
 
 @media (max-width: 780px) {
