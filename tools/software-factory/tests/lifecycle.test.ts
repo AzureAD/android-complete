@@ -8,7 +8,8 @@ import path from "node:path";
 import test from "node:test";
 import { Application } from "../core/application.ts";
 import { FactoryError, object } from "../core/contracts.ts";
-import { analysisConfiguration, jsonValue, parseConfiguration, parsePlan, sharedConfiguration, type Configuration, type Execution, type Json, type LocalPublicationBinding, type ObserverEffectPlan, type ObserverMutation, type Operation, type Plan, type PlannedItem, type PullRequest, type RepositoryTarget, type WorkItem } from "../core/lifecycle-contracts.ts";
+import { analysisConfiguration, jsonValue, parseConfiguration, parsePlan, parsePlanOutput, parsePlanReviewOutput, sharedConfiguration, type Configuration, type Execution, type Json, type LocalPublicationBinding, type ObserverEffectPlan, type ObserverMutation, type Operation, type Plan, type PlannedItem, type PullRequest, type RepositoryTarget, type WorkItem } from "../core/lifecycle-contracts.ts";
+import { diffPlanSnapshots } from "../core/diff.ts";
 import { nextStep } from "../core/progress.ts";
 import { hash } from "../core/lifecycle-store.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "../providers/provider.ts";
@@ -910,6 +911,140 @@ test("plan semantics reject cycles, missing coverage and unknown repositories", 
     const unknown = plan();
     unknown.items[0]!.repository = "toString";
     assert.throws(() => parsePlan(unknown, config(), ["R1"]), /Unknown repository/);
+});
+
+test("parsePlanOutput accepts Markdown narrative + trailing fenced JSON, dedupes criteria and allows omitted tests", () => {
+    const raw = [
+        "# Rollout Plan",
+        "",
+        "Deliver the common flag guard in wave 1 with full unit coverage.",
+        "",
+        "```json",
+        JSON.stringify({
+            items: [{
+                id: "C1",
+                title: "Add common guard",
+                repository: "common",
+                description: "Implement the common guard cleanly.",
+                requirementIds: ["R1", "R1"],
+                acceptanceCriteria: ["Guarded by default-off flag", "Guarded by default-off flag", "Unit test passes"],
+                files: ["src/Guard.kt", "src/Guard.kt"],
+            }],
+        }, null, 2),
+        "```",
+    ].join("\n");
+
+    const parsed = parsePlanOutput(raw, config(), ["R1"]);
+    assert.equal(parsed.summary, "Deliver the common flag guard in wave 1 with full unit coverage.");
+    assert.match(parsed.planMarkdown ?? "", /^# Rollout Plan/);
+    assert.deepEqual(parsed.items[0]?.requirementIds, ["R1"]);
+    assert.deepEqual(parsed.items[0]?.acceptanceCriteria, ["Guarded by default-off flag", "Unit test passes"]);
+    assert.deepEqual(parsed.items[0]?.files, ["src/Guard.kt"]);
+    assert.deepEqual(parsed.items[0]?.tests, []);
+    assert.deepEqual(parsed.blockingUnknowns, []);
+
+    const diff = diffPlanSnapshots(
+        parsed as unknown as Record<string, unknown>,
+        { ...parsed, planMarkdown: "# Rollout Plan\n\nWave 1 and wave 2 rollout details." } as unknown as Record<string, unknown>,
+    );
+    assert.equal(diff.changed, true);
+    assert.equal(diff.markdownDiff?.changed, true);
+});
+
+test("parsePlanReviewOutput handles Markdown VERDICT: GO, VERDICT: REVISE and fail-closed edge cases", () => {
+    const go = parsePlanReviewOutput("VERDICT: GO\n\nAll requirements, repositories, and dependencies check out.\n\n## Findings\n- None");
+    assert.equal(go.pass, true);
+    assert.equal(go.verdict, "GO");
+    assert.deepEqual(go.findings, []);
+
+    const revise = parsePlanReviewOutput("VERDICT: REVISE\n\n## Findings\n- PBI C1 omits rollback criteria\n- Missing test command for common");
+    assert.equal(revise.pass, false);
+    assert.equal(revise.verdict, "REVISE");
+    assert.deepEqual(revise.findings, ["PBI C1 omits rollback criteria", "Missing test command for common"]);
+
+    const goWithBlocker = parsePlanReviewOutput("VERDICT: GO\n\n## Findings\n- Blocking: requirement R2 is uncovered");
+    assert.equal(goWithBlocker.pass, false);
+    assert.equal(goWithBlocker.verdict, "REVISE");
+    assert.deepEqual(goWithBlocker.findings, ["Blocking: requirement R2 is uncovered"]);
+
+    const jsonGo = parsePlanReviewOutput({ pass: true, findings: [] });
+    assert.equal(jsonGo.pass, true);
+
+    const empty = parsePlanReviewOutput("");
+    assert.equal(empty.pass, false);
+    assert.equal(empty.unparseable, true);
+
+    assert.throws(() => parsePlanOutput("{not json}", config(), ["R1"]), /invalid_plan|JSON object/i);
+    const malformedReview = parsePlanReviewOutput("{not json}");
+    assert.equal(malformedReview.pass, false);
+    assert.equal(malformedReview.unparseable, true);
+});
+
+test("planRun accepts Markdown + fenced JSON planner output and Markdown plan-review verdicts", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    const app = new Application({ ...f.options, provider });
+    try {
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "md-plan", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor, { granted: true, revisionId: feature.current.id, actor });
+        app.lifecycle.store.artifact(feature.id, "design", feature.current.id, { recommendation: "Ready for human review", design: { title: "Guard", summary: "Markdown design", markdown: "# Design\nDetails." } });
+        approve(app, feature.id, "design");
+
+        const execution = app.lifecycle.begin(feature.id, "plan", actor);
+        let plannerCalls = 0;
+        let reviewCalls = 0;
+        const schemasSeen: unknown[] = [];
+        const h = harness(app, execution);
+        h.context.agent = async (_prompt, options) => {
+            schemasSeen.push(options?.schema);
+            if (options?.label?.startsWith("Factory:planner:")) {
+                plannerCalls++;
+                return [
+                    "## Rollout Waves",
+                    "",
+                    `Wave ${plannerCalls}: implement guard in common.`,
+                    "",
+                    "```json",
+                    JSON.stringify({
+                        items: [{
+                            id: "C1",
+                            title: "Common guard",
+                            repository: "common",
+                            description: `Round ${plannerCalls} self-contained spec`,
+                            requirementIds: ["R1"],
+                            acceptanceCriteria: ["Guard default off", "Guard default off"],
+                            files: ["src/Guard.kt"],
+                        }],
+                    }),
+                    "```",
+                ].join("\n");
+            }
+            reviewCalls++;
+            return reviewCalls === 1
+                ? "VERDICT: REVISE\n\n## Findings\n- Clarify rollback verification in C1"
+                : "VERDICT: GO\n\n## Findings\n- None";
+        };
+
+        const result = object(await finished(app, feature.id, execution, () => planRun(h.context, { provider })), "Plan result");
+        assert.equal(result.outcome, "plan_ready_for_review");
+        assert.equal(plannerCalls, 2);
+        assert.equal(reviewCalls, 2);
+        assert.ok(schemasSeen.every((s) => s === undefined), "planRun should not pass rigid JSON schemas");
+        const planArtifact = app.lifecycle.store.state(feature.id).artifacts.findLast((a) => a.kind === "plan");
+        const content = object(planArtifact?.content, "saved plan");
+        assert.match(String(content.planMarkdown ?? ""), /Wave 2: implement guard in common/);
+        assert.equal(Array.isArray(content.reviewHistory) ? content.reviewHistory.length : 0, 2);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close();
+        f.cleanup();
+    }
 });
 
 test("external success followed by connection loss is reconciled, never duplicated", async () => {

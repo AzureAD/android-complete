@@ -498,6 +498,9 @@ export function buildFeatureContextPack(feature: FactoryFeature, workspace: stri
         if (typeof content.summary === "string" && content.summary.trim()) {
             lines.push(truncateText(content.summary, 2_000));
         }
+        if (typeof content.planMarkdown === "string" && content.planMarkdown.trim()) {
+            lines.push("", "### Plan Narrative", truncateText(content.planMarkdown, 6_000));
+        }
         for (const rawItem of items) {
             const item = asRecord(rawItem);
             if (!item) continue;

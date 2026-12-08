@@ -253,6 +253,10 @@ function planApprovalReview(gate: Record<string, unknown>, scoped: Record<string
     const items = Array.isArray(plan.items) ? plan.items.map(record) : [];
     const history = Array.isArray(plan.reviewHistory) ? plan.reviewHistory : [];
     const unknowns = Array.isArray(plan.blockingUnknowns) ? plan.blockingUnknowns : [];
+    const rawPlanMarkdown = typeof plan.planMarkdown === "string" ? plan.planMarkdown.trim() : "";
+    const boundedPlanMarkdown = rawPlanMarkdown.length > 1_200
+        ? `${rawPlanMarkdown.slice(0, 1_200).trimEnd()}\n… (truncated for readability; complete planMarkdown binds to SHA-256 above)`
+        : rawPlanMarkdown;
     const lines = [
         "Implementation plan approval review",
         `Plan artifact: ${String(scoped.planId)}`,
@@ -260,6 +264,7 @@ function planApprovalReview(gate: Record<string, unknown>, scoped: Record<string
         `Approved design decision: ${String(scoped.designApprovalId)}`,
         `Exact approval scope SHA-256: ${String(gate.scopeHash || digest(scoped))}`,
         ...(typeof plan.summary === "string" && plan.summary ? ["", "Summary", plan.summary] : []),
+        ...(boundedPlanMarkdown ? ["", "Plan narrative", boundedPlanMarkdown] : []),
         "",
         `Planned work items (${items.length})`,
     ];

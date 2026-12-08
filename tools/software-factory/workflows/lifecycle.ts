@@ -8,7 +8,7 @@ import { Application } from "../core/application.ts";
 import { FactoryError, object, text } from "../core/contracts.ts";
 import {
     analysisConfiguration, CODE_REVIEW_CATEGORIES, deliverySettings, formatReviewFeedback, isDesignReadyRecommendation, jsonValue,
-    parseCodeReview, parseCodeReviewFindings, parseIntakeProposal, parseMonitor, parsePlan, sourceRepositories, strings,
+    parseCodeReview, parseCodeReviewFindings, parseIntakeProposal, parseMonitor, parsePlanOutput, parsePlanReviewOutput, sourceRepositories, strings,
     type CodeImplementationFile, type CodeReviewRoundSummary, type Json, type PullRequest, type WorkflowKind,
 } from "../core/lifecycle-contracts.ts";
 import { hash } from "../core/lifecycle-store.ts";
@@ -34,21 +34,6 @@ type Context = FactoryContext;
 export { loadedWorkflowFingerprint };
 const schemaString = { type: "string" };
 const arrayOfStrings = { type: "array", items: schemaString };
-const itemSchema = {
-    type: "object", required: ["id", "title", "repository", "description", "requirementIds", "acceptanceCriteria", "tests"],
-    properties: {
-        id: schemaString, title: schemaString, repository: schemaString, description: schemaString,
-        requirementIds: arrayOfStrings, acceptanceCriteria: arrayOfStrings, dependsOn: arrayOfStrings, files: arrayOfStrings, tests: arrayOfStrings,
-    },
-};
-const planSchema = {
-    type: "object", required: ["summary", "items"],
-    properties: { summary: schemaString, items: { type: "array", items: itemSchema }, blockingUnknowns: arrayOfStrings },
-};
-const reviewSchema = {
-    type: "object", required: ["pass"],
-    properties: { pass: { type: "boolean" }, findings: arrayOfStrings },
-};
 const intakeSchema = {
     type: "object", required: ["summary", "requirements"],
     properties: { summary: schemaString, requirements: arrayOfStrings, blockingUnknowns: arrayOfStrings, designTasks: arrayOfStrings },
@@ -494,7 +479,8 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                         referenceNote +
                         plannerGuidance +
                         "Include self-contained implementation details, acceptance criteria, tests, exact requirement IDs, and a valid dependency DAG. " +
-                        "Do not reference local design-docs paths. Do not remove requirements or waive review findings.\nDATA:\n" +
+                        "Do not reference local design-docs paths. Do not remove requirements or waive review findings. " +
+                        "Respond with a concise Markdown plan narrative (rollout waves, cross-repo ordering, verification strategy) followed by a single trailing fenced ```json block with { summary, items: [{ id, title, repository, description, requirementIds, acceptanceCriteria, dependsOn, files, tests }], blockingUnknowns }.\nDATA:\n" +
                         JSON.stringify({
                             requirements,
                             design: compactDesign,
@@ -505,13 +491,13 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                             findings,
                             ...(resolvedFindings.length ? { priorResolvedFindings: resolvedFindings } : {}),
                         }),
-                        { label: `Factory:planner:${attempt}`, schema: planSchema, agent: "feature-planner" },
+                        { label: `Factory:planner:${attempt}`, agent: "feature-planner" },
                     );
                     return raw === undefined ? null : jsonValue(raw);
                 });
                 if (generated === null) throw new FactoryError("planner_failed", "The planner returned no usable output; no downstream action was taken.", 502);
-                let parsed: ReturnType<typeof parsePlan>;
-                try { parsed = parsePlan(generated, config, requirements.requirements.map((entry) => entry.id)); }
+                let parsed: ReturnType<typeof parsePlanOutput>;
+                try { parsed = parsePlanOutput(generated, config, requirements.requirements.map((entry) => entry.id)); }
                 catch (error) {
                     if (!(error instanceof FactoryError)) throw error;
                     reviewHistory.push({ attempt, validationError: error.message, candidate: jsonValue(generated) });
@@ -533,16 +519,16 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                         `${boundaries}\nIndependently verify this plan against every approved requirement and the design/evidence. ` +
                         referenceNote +
                         "Check repository routing, dependencies, completeness, tests, cloud self-containment, and scope. " +
-                        "Return pass=true only if all checks pass with no findings.\nDATA:\n" +
+                        "Respond in concise Markdown starting with `VERDICT: GO` (only if all checks pass with zero findings) or `VERDICT: REVISE` followed by a `## Findings` bullet list (or JSON `{ \"pass\": boolean, \"findings\": string[] }`).\nDATA:\n" +
                         JSON.stringify({ requirements, design: compactDesign, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, plan }),
-                        { label: `Factory:plan-review:${attempt}`, schema: reviewSchema },
+                        { label: `Factory:plan-review:${attempt}` },
                     );
                     return raw === undefined ? null : jsonValue(raw);
                 });
-                const checked = object(review, "Independent plan review");
-                const issues = checked.findings === undefined ? [] : strings(checked.findings, "Plan findings");
+                const checked = parsePlanReviewOutput(review);
+                const issues = checked.findings;
                 reviewHistory.push({ attempt, candidate: jsonValue(parsed), review: jsonValue(checked) });
-                if (checked.pass === true && !issues.length) { plan = { ...parsed, reviewHistory }; break; }
+                if (checked.pass && !issues.length) { plan = { ...parsed, reviewHistory }; break; }
                 if (attempt === 2) {
                     factory.store.artifact(featureId, "planning_attempt", execution.requirementsRevision, { recommendation: "NO-GO", reviewHistory }, design.id, executionId);
                     await app.shared.finishRun(featureId, executionId);

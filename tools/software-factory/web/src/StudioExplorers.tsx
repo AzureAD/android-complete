@@ -990,7 +990,10 @@ export function PlanStudioExplorer({
     };
 
     const rawPlanSummary = typeof body.summary === "string" ? body.summary.trim() : "";
-    const planSummaryPreview = summarizePlainPreview(rawPlanSummary, 240);
+    const rawPlanMarkdown = typeof body.planMarkdown === "string" ? body.planMarkdown.trim() : "";
+    const fullPlanOverview = rawPlanMarkdown || rawPlanSummary;
+    const planSummaryPreview = summarizePlainPreview(rawPlanSummary || rawPlanMarkdown, 240);
+    const canExpandOverview = planSummaryPreview.truncated || (Boolean(rawPlanMarkdown) && rawPlanMarkdown !== rawPlanSummary);
 
     return (
         <div className="plan-document studio-explorer">
@@ -1027,19 +1030,19 @@ export function PlanStudioExplorer({
                 </div>
             </div>
 
-            {rawPlanSummary && (
+            {fullPlanOverview && (
                 <div className="plan-overview-card">
                     <div className="plan-overview-head">
                         <span className="eyebrow">ARCHITECTURE &amp; ROLLOUT OVERVIEW</span>
-                        {planSummaryPreview.truncated && (
+                        {canExpandOverview && (
                             <button type="button" className="ghost-chip-btn" onClick={() => setSummaryExpanded(!summaryExpanded)}>
                                 {summaryExpanded ? "Collapse overview ▴" : "Read full overview ▾"}
                             </button>
                         )}
                     </div>
-                    {summaryExpanded || !planSummaryPreview.truncated ? (
+                    {summaryExpanded || !canExpandOverview ? (
                         <div className="markdown-prose compact-prose">
-                            <Markdown remarkPlugins={[remarkGfm]} skipHtml>{rawPlanSummary}</Markdown>
+                            <Markdown remarkPlugins={[remarkGfm]} skipHtml>{fullPlanOverview}</Markdown>
                         </div>
                     ) : (
                         <p className="plan-overview-preview">{planSummaryPreview.preview}</p>

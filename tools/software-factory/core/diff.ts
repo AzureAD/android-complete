@@ -188,6 +188,7 @@ export interface PlanPbiDiff {
 export interface PlanSnapshotDiff {
     changed: boolean;
     summaryDiff: TextDiffResult;
+    markdownDiff?: TextDiffResult;
     items: PlanPbiDiff[];
     blockingUnknowns: ListSetDiff;
     summaryCounts: {
@@ -1197,6 +1198,9 @@ export function diffPlanSnapshots(beforePlanRaw: unknown, afterPlanRaw: unknown)
         typeof beforePlan.summary === "string" ? beforePlan.summary : "",
         typeof afterPlan.summary === "string" ? afterPlan.summary : "",
     );
+    const beforeMarkdown = typeof beforePlan.planMarkdown === "string" ? beforePlan.planMarkdown : "";
+    const afterMarkdown = typeof afterPlan.planMarkdown === "string" ? afterPlan.planMarkdown : "";
+    const markdownDiff = (beforeMarkdown || afterMarkdown) ? diffText(beforeMarkdown, afterMarkdown) : undefined;
 
     const beforeItems = new Map<string, Record<string, Json>>();
     for (const item of asArray(beforePlan.items).filter(isRecord)) {
@@ -1310,6 +1314,7 @@ export function diffPlanSnapshots(beforePlanRaw: unknown, afterPlanRaw: unknown)
     const unchangedPbis = items.filter((i) => i.status === "unchanged").length;
 
     const changed = summaryDiff.changed ||
+        Boolean(markdownDiff?.changed) ||
         addedPbis > 0 ||
         removedPbis > 0 ||
         modifiedPbis > 0 ||
@@ -1319,6 +1324,7 @@ export function diffPlanSnapshots(beforePlanRaw: unknown, afterPlanRaw: unknown)
     return {
         changed,
         summaryDiff,
+        ...(markdownDiff ? { markdownDiff } : {}),
         items,
         blockingUnknowns,
         summaryCounts: {

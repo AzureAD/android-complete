@@ -36,7 +36,20 @@ export interface PlannedItem {
     requirementIds: string[]; acceptanceCriteria: string[]; dependsOn: string[];
     files: string[]; tests: string[];
 }
-export interface Plan { summary: string; items: PlannedItem[]; blockingUnknowns: string[]; reviewHistory?: Json[] }
+export interface Plan {
+    summary: string;
+    planMarkdown?: string;
+    items: PlannedItem[];
+    blockingUnknowns: string[];
+    reviewHistory?: Json[];
+}
+export interface PlanReviewResult {
+    pass: boolean;
+    verdict: "GO" | "REVISE";
+    findings: string[];
+    reviewMarkdown?: string;
+    unparseable?: boolean;
+}
 export interface IntakeProposal { summary: string; requirements: Requirement[]; blockingUnknowns: string[]; designTasks?: string[] }
 export interface CodeImplementationFile {
     path: string;
@@ -445,7 +458,102 @@ export function sharedConfiguration(config: Configuration): Configuration {
     };
 }
 
+function normalizedPlanStrings(value: unknown, name: string, nonempty = false): string[] {
+    let rawItems: unknown[];
+    if (value === undefined || value === null) {
+        if (nonempty) throw new FactoryError("invalid_plan", `${name} must be a nonempty array.`);
+        return [];
+    } else if (typeof value === "string") {
+        const trimmed = value.trim();
+        rawItems = trimmed ? [trimmed] : [];
+    } else if (Array.isArray(value)) {
+        rawItems = value;
+    } else {
+        throw new FactoryError("invalid_plan", `${name} must be ${nonempty ? "a nonempty" : "an"} array.`);
+    }
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const entry of rawItems) {
+        if (typeof entry !== "string") {
+            throw new FactoryError("invalid_plan", `${name} entries must be strings.`);
+        }
+        const trimmed = entry.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        result.push(trimmed);
+    }
+    if (nonempty && !result.length) {
+        throw new FactoryError("invalid_plan", `${name} must be a nonempty array.`);
+    }
+    return result;
+}
+
+function tryParseJsonRecord(textValue: string): Record<string, unknown> | null {
+    const trimmed = textValue.trim();
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+    try {
+        const parsed = JSON.parse(trimmed);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    } catch {
+        return null;
+    }
+}
+
+function extractMarkdownAndJson(raw: string): { markdown: string; data: Record<string, unknown> | null } {
+    const trimmed = raw.trim();
+    if (!trimmed) return { markdown: "", data: null };
+    const direct = tryParseJsonRecord(trimmed);
+    if (direct) return { markdown: "", data: direct };
+
+    const fenceRe = /```(?:json|JSON)?[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
+    const matches: Array<{ index: number; length: number; data: Record<string, unknown> }> = [];
+    for (const match of raw.matchAll(fenceRe)) {
+        const parsed = tryParseJsonRecord(match[1] ?? "");
+        if (parsed && match.index !== undefined) {
+            matches.push({ index: match.index, length: match[0].length, data: parsed });
+        }
+    }
+    if (matches.length) {
+        const chosen = matches[matches.length - 1]!;
+        const before = raw.slice(0, chosen.index).trim();
+        const after = raw.slice(chosen.index + chosen.length).trim();
+        const markdown = [before, after].filter(Boolean).join("\n\n").trim();
+        return { markdown, data: chosen.data };
+    }
+
+    if (trimmed.endsWith("}")) {
+        for (let idx = trimmed.lastIndexOf("{"); idx >= 0; idx = idx > 0 ? trimmed.lastIndexOf("{", idx - 1) : -1) {
+            const candidate = tryParseJsonRecord(trimmed.slice(idx));
+            if (candidate) {
+                return { markdown: trimmed.slice(0, idx).trim(), data: candidate };
+            }
+        }
+    }
+    return { markdown: trimmed, data: null };
+}
+
+function deriveSummaryFromMarkdown(markdown: string): string {
+    const blocks = markdown
+        .replace(/\r\n/g, "\n")
+        .split(/\n{2,}/)
+        .map((block) => block.trim())
+        .filter(Boolean);
+    for (const block of blocks) {
+        if (!/^#{1,6}\s+/.test(block) && !/^```/.test(block)) {
+            return block.replace(/\s+/g, " ").slice(0, 400).trim();
+        }
+    }
+    for (const block of blocks) {
+        const heading = block.replace(/^#{1,6}\s+/, "").trim();
+        if (heading) return heading.slice(0, 400);
+    }
+    return "";
+}
+
 export function parsePlan(value: unknown, config: Configuration, requirementIds: string[]): Plan {
+    if (typeof value === "string") {
+        return parsePlanOutput(value, config, requirementIds);
+    }
     const plan = object(value, "Plan");
     if (!Array.isArray(plan.items) || !plan.items.length) throw new FactoryError("invalid_plan", "A plan must contain work items.");
     const items: PlannedItem[] = plan.items.map((raw: unknown) => {
@@ -454,17 +562,16 @@ export function parsePlan(value: unknown, config: Configuration, requirementIds:
         if (!Object.hasOwn(config.repositories, repository)) throw new FactoryError("invalid_plan", `Unknown repository: ${repository}.`);
         const description = text(item.description, "Self-contained description");
         if (/design-docs[\\/]|file:\/\/|(?:^|[^A-Za-z0-9])[A-Za-z]:[\\/]/i.test(description)) throw new FactoryError("invalid_plan", "Cloud coding specifications cannot depend on local design files or drive paths.");
-        const covered = strings(item.requirementIds, "Requirement IDs", true);
+        const covered = normalizedPlanStrings(item.requirementIds, "Requirement IDs", true);
         if (covered.some((id) => !requirementIds.includes(id))) throw new FactoryError("invalid_plan", "A work item references an unknown requirement.");
-        const criteria = strings(item.acceptanceCriteria, "Acceptance criteria", true);
-        const files = item.files === undefined ? [] : strings(item.files, "Expected files");
+        const criteria = normalizedPlanStrings(item.acceptanceCriteria, "Acceptance criteria", true);
+        const files = normalizedPlanStrings(item.files, "Expected files");
         if (files.some((file) => /^(?:[\\/]|[A-Za-z]:[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(file))) throw new FactoryError("invalid_plan", "Expected files must stay within the target repository.");
-        if (new Set(criteria).size !== criteria.length) throw new FactoryError("invalid_plan", "Acceptance criteria must be unique within a work item.");
         return {
             id: text(item.id, "Work item key"), title: text(item.title, "Work item title"), repository, description,
             requirementIds: covered, acceptanceCriteria: criteria,
-            dependsOn: item.dependsOn === undefined ? [] : strings(item.dependsOn, "Dependencies"), files,
-            tests: strings(item.tests, "Expected tests", true),
+            dependsOn: normalizedPlanStrings(item.dependsOn, "Dependencies"), files,
+            tests: normalizedPlanStrings(item.tests, "Expected tests"),
         };
     });
     const ids = new Set(items.map((item) => item.id));
@@ -479,9 +586,161 @@ export function parsePlan(value: unknown, config: Configuration, requirementIds:
         if (!ready.length) throw new FactoryError("invalid_plan", "The work item dependency graph contains a cycle.");
         ready.forEach((item) => remaining.delete(item.id));
     }
+    const planMarkdown = typeof plan.planMarkdown === "string" && plan.planMarkdown.trim() ? plan.planMarkdown.trim() : undefined;
+    const rawSummary = typeof plan.summary === "string" && plan.summary.trim()
+        ? plan.summary.trim()
+        : (planMarkdown ? deriveSummaryFromMarkdown(planMarkdown) : "");
+    const summary = text(rawSummary, "Plan summary");
     return {
-        summary: text(plan.summary, "Plan summary"), items, blockingUnknowns: plan.blockingUnknowns === undefined ? [] : strings(plan.blockingUnknowns, "Blocking unknowns"),
+        summary,
+        ...(planMarkdown ? { planMarkdown } : {}),
+        items,
+        blockingUnknowns: normalizedPlanStrings(plan.blockingUnknowns, "Blocking unknowns"),
         ...(Array.isArray(plan.reviewHistory) ? { reviewHistory: plan.reviewHistory.map(jsonValue) } : {}),
+    };
+}
+
+export function parsePlanOutput(raw: unknown, config: Configuration, requirementIds: string[]): Plan {
+    if (typeof raw === "string") {
+        const { markdown, data } = extractMarkdownAndJson(raw);
+        if (!data) {
+            throw new FactoryError("invalid_plan", "Planner output must include a JSON object or trailing fenced JSON block with planned work items.");
+        }
+        const existingMarkdown = typeof data.planMarkdown === "string" && data.planMarkdown.trim() ? data.planMarkdown.trim() : "";
+        const planMarkdown = markdown || existingMarkdown || undefined;
+        return parsePlan({ ...data, ...(planMarkdown ? { planMarkdown } : {}) }, config, requirementIds);
+    }
+    return parsePlan(raw, config, requirementIds);
+}
+
+function isTrivialFinding(line: string): boolean {
+    return /^(?:none|no(?:\s+blocking)?\s+(?:findings|issues|problems|changes)|n\/?a|all\s+clear)\.?$/i.test(line.trim());
+}
+
+function extractReviewFindingsFromJson(rawFindings: unknown): string[] {
+    if (rawFindings === undefined || rawFindings === null) return [];
+    const list = typeof rawFindings === "string" ? [rawFindings] : Array.isArray(rawFindings) ? rawFindings : [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of list) {
+        let findingText = "";
+        if (typeof entry === "string") {
+            findingText = entry.trim();
+        } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+            const rec = entry as Record<string, unknown>;
+            const severity = typeof rec.severity === "string" ? rec.severity.trim().toLowerCase() : "";
+            if (["suggestion", "minor", "nit", "info", "non-blocking"].includes(severity)) continue;
+            const rawText = rec.issue ?? rec.message ?? rec.description ?? rec.text ?? rec.finding;
+            if (typeof rawText === "string") findingText = rawText.trim();
+        }
+        if (!findingText || isTrivialFinding(findingText) || seen.has(findingText)) continue;
+        seen.add(findingText);
+        out.push(findingText);
+    }
+    return out;
+}
+
+function extractMarkdownReviewBullets(markdown: string, passingVerdict: boolean): string[] {
+    const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+    const findingsSectionBullets: string[] = [];
+    const allBullets: string[] = [];
+    const explicitBlockingBullets: string[] = [];
+    let inFindingsSection = false;
+    let sawFindingsHeading = false;
+
+    const headingRe = /^\s*(?:#{1,6}\s+|\*\*)([^*\n]+?)(?:\*\*)?\s*:?\s*$/;
+    const findingsHeadingRe = /\b(?:blocking\s+)?(?:findings?|issues?|problems?|defects?|gaps?|required\s+changes?)\b/i;
+    const bulletRe = /^\s*(?:[-*•]|\d+[.)])\s+(.+?)\s*$/;
+
+    for (const line of lines) {
+        const headingMatch = line.match(headingRe);
+        if (headingMatch && !bulletRe.test(line)) {
+            const headingTitle = headingMatch[1]!.trim();
+            if (findingsHeadingRe.test(headingTitle)) {
+                inFindingsSection = true;
+                sawFindingsHeading = true;
+            } else {
+                inFindingsSection = false;
+            }
+            continue;
+        }
+        const bulletMatch = line.match(bulletRe);
+        if (!bulletMatch) continue;
+        const item = bulletMatch[1]!.trim();
+        if (!item || isTrivialFinding(item)) continue;
+        allBullets.push(item);
+        if (inFindingsSection) findingsSectionBullets.push(item);
+        if (/^(?:\*\*)?(?:\[?(?:blocking|blocker|finding|issue)\]?)(?:\*\*)?\s*[:\-]/i.test(item)) {
+            explicitBlockingBullets.push(item);
+        }
+    }
+
+    const dedupe = (items: string[]) => [...new Set(items)];
+    if (sawFindingsHeading) return dedupe(findingsSectionBullets);
+    if (!passingVerdict) return dedupe(allBullets);
+    return dedupe(explicitBlockingBullets);
+}
+
+export function parsePlanReviewOutput(raw: unknown): PlanReviewResult {
+    const unparseable = (reviewMarkdown?: string): PlanReviewResult => ({
+        pass: false,
+        verdict: "REVISE",
+        findings: ["Independent plan review returned empty or unparseable output."],
+        unparseable: true,
+        ...(reviewMarkdown ? { reviewMarkdown } : {}),
+    });
+
+    const normalizeRecord = (rec: Record<string, unknown>, markdownContext?: string): PlanReviewResult => {
+        const reviewMarkdown = (typeof rec.reviewMarkdown === "string" && rec.reviewMarkdown.trim() ? rec.reviewMarkdown.trim() : "")
+            || (markdownContext?.trim() || "");
+        let verdictPassed: boolean | null = null;
+        if (typeof rec.pass === "boolean") {
+            verdictPassed = rec.pass;
+        } else if (typeof rec.verdict === "string") {
+            const norm = rec.verdict.trim().toLowerCase();
+            if (["go", "pass", "approve", "approved"].includes(norm)) verdictPassed = true;
+            else if (["revise", "fail", "no-go", "nogo", "no go", "reject", "changes_requested", "changes-requested"].includes(norm)) verdictPassed = false;
+        }
+        if (verdictPassed === null) return unparseable(reviewMarkdown || undefined);
+
+        const findings = extractReviewFindingsFromJson(rec.findings);
+        const pass = verdictPassed && findings.length === 0;
+        return {
+            pass,
+            verdict: pass ? "GO" : "REVISE",
+            findings: !pass && !findings.length
+                ? ["Independent plan review did not pass; verify every approved requirement and criterion."]
+                : findings,
+            ...(reviewMarkdown ? { reviewMarkdown } : {}),
+        };
+    };
+
+    if (raw === null || raw === undefined) return unparseable();
+    if (typeof raw === "object" && !Array.isArray(raw)) {
+        return normalizeRecord(raw as Record<string, unknown>);
+    }
+    if (typeof raw !== "string") return unparseable();
+
+    const trimmed = raw.trim();
+    if (!trimmed) return unparseable();
+
+    const { markdown, data } = extractMarkdownAndJson(trimmed);
+    if (data) return normalizeRecord(data, markdown);
+
+    const verdictMatch = trimmed.match(/^\s*(?:#{1,6}\s*)?(?:\*{1,2})?verdict(?:\*{1,2})?\s*[:\-]\s*(?:\*{1,2})?(go|pass|approve|approved|revise|fail|no[- ]?go|reject|changes[_ -]?requested)(?:\*{1,2})?\b/im);
+    if (!verdictMatch) return unparseable(trimmed);
+
+    const verdictWord = verdictMatch[1]!.toLowerCase();
+    const verdictPassed = ["go", "pass", "approve", "approved"].includes(verdictWord);
+    const findings = extractMarkdownReviewBullets(trimmed, verdictPassed);
+    const pass = verdictPassed && findings.length === 0;
+    return {
+        pass,
+        verdict: pass ? "GO" : "REVISE",
+        findings: !pass && !findings.length
+            ? ["Independent plan review requested revisions without listing specific bullets; inspect reviewMarkdown."]
+            : findings,
+        reviewMarkdown: trimmed,
     };
 }
 

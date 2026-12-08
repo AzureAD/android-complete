@@ -964,6 +964,19 @@ export function PlanRevisionDiffExplorer({
                 </section>
             )}
 
+            {diff.markdownDiff?.changed && (
+                <section className="diff-section-card">
+                    <div className="diff-section-head">
+                        <strong>Plan Narrative Markdown Diff</strong>
+                        <span className="diff-stat-pill">
+                            <span className="add">+{diff.markdownDiff.addedLines}</span>{" "}
+                            <span className="del">−{diff.markdownDiff.removedLines}</span>
+                        </span>
+                    </div>
+                    <CodeStyleTextDiff diff={diff.markdownDiff} layout={layout} />
+                </section>
+            )}
+
             {visibleItems.map((item) => (
                 <section key={item.id} className="diff-section-card">
                     <div className="diff-section-head">

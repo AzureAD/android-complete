@@ -118,7 +118,7 @@ export const readerAgents: CustomAgentConfig[] = [readerAgent, {
     ...readerAgent, name: FACTORY_PLANNER, displayName: "Software Factory feature planner",
     prompt: specialistPrompt("plan", "The DATA packet is the authoritative approved design, requirements, configuration and evidence. " +
         "Do not require a separate local design/research artifact or another approval. Synthesize directly from DATA, calling scoped read/find tools only to confirm exact target file or test paths when needed. " +
-        "Apply repository targeting, dependency, self-contained-description, acceptance-criterion and test-planning contracts."),
+        "Apply repository targeting, dependency, self-contained-description, acceptance-criterion and test-planning contracts, returning a concise Markdown rollout narrative followed by a compact fenced JSON PBI list."),
 }, {
     ...readerAgent, name: FACTORY_CODER, displayName: "Software Factory local coding builder",
     prompt: specialistPrompt("code", "Implement or revise the supplied PBI in the target repository. " +
