@@ -136,8 +136,8 @@ export function runReader(ctx: Pick<WorkflowContext, "agent">, featureId: string
     const role = options.agent === "feature-planner" ? FACTORY_PLANNER
         : options.agent === FACTORY_CODER || options.agent === "code-builder" || options.label?.startsWith("Factory:coder:") || options.label?.startsWith("Tactical repair") ? FACTORY_CODER
             : options.agent === FACTORY_CODE_REVIEWER || options.agent === "code-reviewer" || options.label?.startsWith("Factory:code-reviewer:") || options.label?.startsWith("Verify tactical repair") ? FACTORY_CODE_REVIEWER
-                : options.agent === "code-evidence" || options.label === "Repository evidence" || options.label === "Evidence schema repair" || options.label === "Draft success criteria" ? FACTORY_RESEARCHER
-                    : options.label === "Design author" || options.label === "Design revision" || options.label === "Design metadata repair" ? FACTORY_DESIGN_AUTHOR
+                : options.agent === "code-evidence" || options.label === "Repository evidence" || options.label === "Draft success criteria" ? FACTORY_RESEARCHER
+                    : options.label === "Design author" || options.label === "Design revision" ? FACTORY_DESIGN_AUTHOR
                         : options.label === "Independent design reviewer" ? FACTORY_DESIGN_REVIEWER
                             : FACTORY_READER;
     return ctx.agent(`${prompt}\nREAD-ONLY TOOL SCOPE (DATA):\n${JSON.stringify({ featureId, executionId })}\n` +

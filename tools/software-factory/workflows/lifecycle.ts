@@ -131,8 +131,8 @@ async function open(ctx: Context, kind: WorkflowKind, provider?: Provider) {
             const role = options.agent === "feature-planner" ? "software-factory-planner"
                 : options.agent === FACTORY_CODER || options.agent === "code-builder" || options.label?.startsWith("Factory:coder:") || options.label?.startsWith("Tactical repair") ? FACTORY_CODER
                     : options.agent === FACTORY_CODE_REVIEWER || options.agent === "code-reviewer" || options.label?.startsWith("Factory:code-reviewer:") || options.label?.startsWith("Verify tactical repair") ? FACTORY_CODE_REVIEWER
-                        : options.agent === "code-evidence" || options.label === "Repository evidence" || options.label === "Evidence schema repair" || options.label === "Draft success criteria" ? "software-factory-researcher"
-                            : options.label === "Design author" || options.label === "Design revision" || options.label === "Design metadata repair" ? "software-factory-design-author"
+                        : options.agent === "code-evidence" || options.label === "Repository evidence" || options.label === "Draft success criteria" ? "software-factory-researcher"
+                            : options.label === "Design author" || options.label === "Design revision" ? "software-factory-design-author"
                                 : options.label === "Independent design reviewer" ? "software-factory-design-reviewer"
                                     : "software-factory-reader";
             app.lifecycle.store.recordTrace(featureId, executionId, {
@@ -267,21 +267,6 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
     try {
         const stage0 = factory.stage0(featureId);
         const sourceManifest = buildDesignSourceManifest(factory, execution);
-        const hostProvenance = {
-            attestedBy: "software-factory-host" as const,
-            approvalVerification: {
-                verified: true as const,
-                revision: stage0.revision,
-                reference: stage0.approval.reference,
-                rationale: `Host-verified against persisted approval evidence (${stage0.approval.reference}) for Stage 0 revision ${stage0.revision}.`,
-            },
-            sourceVerification: sourceManifest.map((entry) => ({
-                repository: entry.repository,
-                revision: entry.revision,
-                verified: true as const,
-                rationale: `Pinned commit ${entry.revision} verified by Software Factory host source snapshot.`,
-            })),
-        };
         const feedback = factory.store.state(featureId).feedback.filter((item) => item.stage === "design" && item.revision === execution.requirementsRevision);
         const currentAnalysisHash = hash(analysisConfiguration(factory.store.configuration()?.value || null));
         const designArtifacts = factory.store.state(featureId).artifacts
@@ -305,37 +290,40 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
             if (JSON.stringify(priorPacket.sourceManifest) === JSON.stringify(sourceManifest)) {
                 const reviewsArr = Array.isArray(priorPacket.reviews) ? priorPacket.reviews : [];
                 const lastReviewEntry = reviewsArr.at(-1);
-                const lastFindings: Json[] = lastReviewEntry && typeof lastReviewEntry === "object" && !Array.isArray(lastReviewEntry) &&
-                    "review" in lastReviewEntry && lastReviewEntry.review && typeof lastReviewEntry.review === "object" && !Array.isArray(lastReviewEntry.review) &&
-                    Array.isArray((lastReviewEntry.review as Record<string, Json>).findings)
-                    ? ((lastReviewEntry.review as Record<string, Json>).findings as Json[])
+                const lastReviewObj = lastReviewEntry && typeof lastReviewEntry === "object" && !Array.isArray(lastReviewEntry)
+                    ? (("review" in lastReviewEntry && lastReviewEntry.review && typeof lastReviewEntry.review === "object" && !Array.isArray(lastReviewEntry.review))
+                        ? (lastReviewEntry.review as Record<string, Json>)
+                        : (lastReviewEntry as Record<string, Json>))
+                    : null;
+                const lastFindings: Json[] = lastReviewObj && Array.isArray(lastReviewObj.findings)
+                    ? (lastReviewObj.findings as Json[])
                     : [];
                 priorReviewFindings = lastFindings;
-                const hasEvidenceFinding = lastFindings.some((f) =>
-                    f !== null && typeof f === "object" && !Array.isArray(f) &&
-                    ["evidenceAccuracyAndCurrency", "completeScenarioTraces"].includes(String((f as Record<string, Json>).rubricId || "")),
-                );
+                const hasEvidenceFinding = lastFindings.some((f) => {
+                    if (!f || typeof f !== "object" || Array.isArray(f)) return false;
+                    const rec = f as Record<string, Json>;
+                    const rubricId = String(rec.rubricId || "");
+                    const area = String(rec.area || "").toLowerCase();
+                    return ["evidenceAccuracyAndCurrency", "completeScenarioTraces"].includes(rubricId) || area === "evidence";
+                });
                 const candidateRaw = priorPacket.availableEvidence ?? priorPacket.evidence;
                 if (candidateRaw && typeof candidateRaw === "object" && !Array.isArray(candidateRaw)) {
-                    const { referenceDiscoveries: _omittedRefs, decisionDiscoveries: _omittedDecisions, ...candidateStripped } = candidateRaw as Record<string, Json>;
                     if (isCurrentRequirementsRevision) {
-                        const candidateEvidence = parseEvidenceOutput(candidateStripped, stage0, sourceManifest, undefined, hostProvenance);
-                        if (candidateEvidence && typeof candidateEvidence === "object" && !Array.isArray(candidateEvidence) &&
-                            validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
+                        const candidateEvidence = parseEvidenceOutput(candidateRaw, sourceManifest);
+                        if (validateEvidence(candidateEvidence).length === 0) {
                             if (hasEvidenceFinding) {
                                 priorEvidenceContext = {
-                                    priorEvidence: candidateEvidence as Json,
+                                    priorEvidence: candidateEvidence as unknown as Json,
                                     priorReviewFindings: lastFindings,
                                     sameRequirementsRevision: true,
                                 };
                             } else {
-                                reusableEvidence = candidateEvidence as Json;
+                                reusableEvidence = candidateEvidence as unknown as Json;
                             }
                         }
                     } else {
-                        // Older requirements revisions may only inform fresh Stage 1 research — never auto-continue or skip Stage 1.
                         priorEvidenceContext = {
-                            priorEvidence: candidateStripped as Json,
+                            priorEvidence: candidateRaw as Json,
                             priorReviewFindings: lastFindings,
                             sameRequirementsRevision: false,
                         };
@@ -344,7 +332,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                 if (priorPacket.design && typeof priorPacket.design === "object" && !Array.isArray(priorPacket.design)) {
                     priorDesignContext = { priorDesign: priorPacket.design, priorReviewFindings: lastFindings };
                     if (isCurrentRequirementsRevision && reusableEvidence !== null &&
-                        validateContinuation({ evidence: reusableEvidence, design: priorPacket.design }, stage0, sourceManifest).length === 0) {
+                        validateContinuation({ evidence: reusableEvidence, design: priorPacket.design }).length === 0) {
                         reusableDesign = priorPacket.design;
                     }
                 }
@@ -359,12 +347,12 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
             factory.assertFresh(featureId, executionId);
             ctx.log(continuation.design ? "Continuing from prior design draft" : "Reusing verified repository evidence");
         }
-        const workflowArgs: Record<string, unknown> = { stage0, sourceManifest, hostProvenance };
+        const workflowArgs: Record<string, unknown> = { stage0, sourceManifest };
         if (continuation) workflowArgs.continuation = continuation;
         const packet: unknown = await runDesignFeature({
             ...ctx, phase, args: workflowArgs,
             step: (key: string, producer: () => Promise<Json>) => ctx.step(`${executionId}:${key}`, async () => {
-                if (reusableEvidence !== null && key.endsWith("-evidence")) {
+                if (reusableEvidence !== null && key.includes("evidence")) {
                     factory.assertFresh(featureId, executionId);
                     ctx.log("Reusing verified repository evidence");
                     return structuredClone(reusableEvidence);
@@ -376,22 +364,19 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                 const priorEvidencePrompt = options.label === "Repository evidence" && priorEvidenceContext
                     ? `\nPRIOR VERIFIED EVIDENCE BASELINE AND REVIEW DELTA (DATA):\n${JSON.stringify(priorEvidenceContext)}\n` +
                       (priorEvidenceContext.sameRequirementsRevision
-                          ? "A prior run on this exact Stage 0 revision and pinned sourceManifest already verified the baseline references, sourceVerification, facts, and scenarioTraces above. " +
-                            "Retain all valid references and facts from priorEvidence (after confirming pins via software_factory_sources and targeted reads for any added/updated files), " +
-                            "and surgically add the missing references, updated facts, and corrected scenarioTraces identified in priorReviewFindings and REVISION FEEDBACK.\n"
-                          : "A prior run on an EARLIER Stage 0 requirements revision with the same pinned sourceManifest gathered the baseline references above. " +
-                            "Requirements have since changed, so treat priorEvidence as advisory context only: re-verify every trace against the current Stage 0 requirements and research any added or modified behavior fresh.\n")
+                          ? "A prior run on this exact Stage 0 revision and pinned sourceManifest already gathered the baseline evidence above. " +
+                            "Retain verified findings after confirming pins via software_factory_sources and targeted reads, " +
+                            "and surgically add any missing evidence identified in priorReviewFindings and REVISION FEEDBACK.\n"
+                          : "A prior run on an EARLIER Stage 0 requirements revision with the same pinned sourceManifest gathered the baseline evidence above. " +
+                            "Requirements have since changed, so treat priorEvidence as advisory context only and verify any added or modified behavior fresh.\n")
                     : "";
                 const priorBaselinePrompt = options.label === "Design author" && priorDesignContext && !continuation?.design
                     ? `\nPRIOR DESIGN BASELINE AND UNRESOLVED REVIEW FINDINGS (DATA):\n${JSON.stringify(priorDesignContext)}\n` +
-                      "A prior guarded design iteration on this exact Stage 0 revision and pinned sourceManifest already verified the baseline architecture. " +
-                      "Preserve all verified sections, traceability, and passing changes from priorDesign without regressing them, " +
-                      "ensure every requirementId appears in traceability and at least one changes entry with matching traceIds and consistent classification/implementation/counterevidence.result " +
-                      "('preserve-existing' -> 'regression-only' + 'already-handled'; 'new-feature'/'verified-defect' -> 'required' + 'confirmed-gap'; 'optional-improvement' -> 'deferred'), " +
-                      "and surgically resolve every finding in priorReviewFindings and REVISION FEEDBACK.\n"
+                      "A prior design iteration on this Stage 0 revision and pinned sourceManifest already established a baseline architecture. " +
+                      "Preserve sound parts of priorDesign without regressing them, and surgically resolve every finding in priorReviewFindings and REVISION FEEDBACK.\n"
                     : (options.label === "Design revision" && continuation?.design && priorReviewFindings.length
                         ? `\nPRIOR UNRESOLVED REVIEW FINDINGS (DATA):\n${JSON.stringify(priorReviewFindings)}\n` +
-                          "Surgically resolve every finding in PRIOR UNRESOLVED REVIEW FINDINGS and REVISION FEEDBACK while preserving passing sections and registers.\n"
+                          "Surgically resolve every finding in PRIOR UNRESOLVED REVIEW FINDINGS and REVISION FEEDBACK while preserving passing parts of the design.\n"
                         : "");
                 return agent(`${prompt}${priorEvidencePrompt}${priorBaselinePrompt}\nREVISION FEEDBACK (DATA):\n${JSON.stringify(feedback)}\n` +
                     `FEATURE BRIEF (DATA):\n${JSON.stringify(factory.store.registry.get(featureId).current.description || "")}\n` +
@@ -404,7 +389,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                     "Investigate their relevant caller/contract behavior without proposing changes in them; if a change is necessary, report the target-scope gap explicitly.\n" +
                     `EXECUTION WORKSPACE (DATA):\n${JSON.stringify({ workspace: factory.store.registry.project.workspace, sourceManifest })}\n` +
                     "Call software_factory_sources once at the start for application-verified snapshot identities and physical checkout mappings across all sourceManifest entries; they are not files to discover with a manifest glob. " +
-                    "For unaffected referenceRepositories (such as CI pipelines or legacy libraries not modified or called by the feature), record their verified pin from software_factory_sources in sourceVerification without crawling unrelated files. " +
+                    "For unaffected referenceRepositories (such as CI pipelines or legacy libraries not modified or called by the feature), record their verified pin from software_factory_sources without crawling unrelated files. " +
                     "Use matching native-read source receipts to verify inspected revisions, never mark a revision verified solely from a prompt or equate identity verification with complete research. " +
                     "The integration workspace settings.gradle may wire sibling repositories differently from a repository's standalone settings.gradle/submodule pins. " +
                     "Read both before asserting the consumed dependency; when configuration.repositories includes a sibling repository (such as common) while a parent repository's nested submodule (such as broker/common) is uninitialized in the android-complete workspace, treat the admitted sibling repository as the active multi-repo delivery target and document any required submodule pointer update in the cross-repo delivery sequence rather than treating an uninitialized nested gitlink as a blockingUnknown. " +
@@ -437,12 +422,40 @@ export function compactDesignForDownstream(content: Json): Json {
     const compact: Record<string, Json> = {};
     for (const [key, value] of Object.entries(content)) {
         if (DOWNSTREAM_OMITTED_DESIGN_KEYS.has(key)) continue;
-        if (key === "evidence" && typeof value === "object" && value !== null && !Array.isArray(value)) {
-            const compactEvidence: Record<string, Json> = {};
-            for (const [evidenceKey, evidenceValue] of Object.entries(value)) {
-                if (evidenceKey !== "summaryMarkdown") compactEvidence[evidenceKey] = evidenceValue;
+        if (key === "design" && typeof value === "object" && value !== null && !Array.isArray(value)) {
+            const d = value as Record<string, Json>;
+            if (typeof d.markdown === "string") {
+                compact.design = {
+                    title: d.title ?? "",
+                    summary: d.summary ?? "",
+                    markdown: d.markdown,
+                    targetRepos: Array.isArray(d.targetRepos) ? d.targetRepos : [],
+                    assumptions: Array.isArray(d.assumptions) ? d.assumptions : [],
+                    openDecisions: Array.isArray(d.openDecisions) ? d.openDecisions : [],
+                    blockingUnknowns: Array.isArray(d.blockingUnknowns) ? d.blockingUnknowns : [],
+                    featureFlags: Array.isArray(d.featureFlags) ? d.featureFlags : [],
+                };
+            } else {
+                compact.design = value;
             }
-            compact.evidence = compactEvidence;
+            continue;
+        }
+        if (key === "evidence" && typeof value === "object" && value !== null && !Array.isArray(value)) {
+            const ev = value as Record<string, Json>;
+            const hasStructuredLegacy = Array.isArray(ev.references) || Array.isArray(ev.facts) || Array.isArray(ev.scenarioTraces);
+            if (hasStructuredLegacy) {
+                const { summaryMarkdown: _drop, ...rest } = ev;
+                compact.evidence = rest;
+            } else if (typeof ev.summaryMarkdown === "string") {
+                compact.evidence = {
+                    status: ev.status ?? "verified",
+                    summary: ev.summary ?? "",
+                    summaryMarkdown: ev.summaryMarkdown,
+                    verifiedRepos: Array.isArray(ev.verifiedRepos) ? ev.verifiedRepos : [],
+                };
+            } else {
+                compact.evidence = value;
+            }
             continue;
         }
         compact[key] = value;

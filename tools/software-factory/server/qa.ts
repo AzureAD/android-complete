@@ -281,10 +281,21 @@ export function buildFeatureContextPack(feature: FactoryFeature, workspace: stri
         } else if (typeof content.summary === "string" && content.summary.trim()) {
             lines.push(truncateText(content.summary, 2_000));
         }
-        for (const [sectionKey, sectionVal] of Object.entries(sections)) {
-            if (typeof sectionVal === "string" && sectionVal.trim()) {
-                lines.push(`### Design Section: ${sectionKey}`, truncateText(sectionVal, 3_600));
+        if (typeof innerDesign.briefMarkdown === "string" && innerDesign.briefMarkdown.trim()) {
+            lines.push("### Human Review Brief", truncateText(innerDesign.briefMarkdown, 4_000));
+        }
+        if (typeof innerDesign.markdown === "string" && innerDesign.markdown.trim()) {
+            lines.push("### Detailed Engineering Design", truncateText(innerDesign.markdown, 14_000));
+        } else {
+            for (const [sectionKey, sectionVal] of Object.entries(sections)) {
+                if (typeof sectionVal === "string" && sectionVal.trim()) {
+                    lines.push(`### Design Section: ${sectionKey}`, truncateText(sectionVal, 3_600));
+                }
             }
+        }
+        const evidenceObjForMd = asRecord(content.availableEvidence) ?? asRecord(content.evidence);
+        if (typeof evidenceObjForMd?.summaryMarkdown === "string" && evidenceObjForMd.summaryMarkdown.trim()) {
+            lines.push("### Verified Repository Evidence", truncateText(evidenceObjForMd.summaryMarkdown, 6_000));
         }
         const openDecisions = asArray(innerDesign.openDecisions ?? content.openDecisions).filter((v): v is string => typeof v === "string" && Boolean(v.trim()));
         if (openDecisions.length) {

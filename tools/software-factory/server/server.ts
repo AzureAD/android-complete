@@ -284,7 +284,8 @@ function hydrateStudioFeature(feature: FactoryFeature): FactoryFeature {
                 for (const rawJson of deduped) {
                     const parsed = JSON.parse(rawJson) as Record<string, Json>;
                     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-                    if (parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections) && Array.isArray(parsed.changes)) {
+                    if ((typeof parsed.markdown === "string" || typeof parsed.designMarkdown === "string") ||
+                        (parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections) && Array.isArray(parsed.changes))) {
                         designs.push(parsed);
                         syntheticDesignTurns.push({
                             id: `${exec.id}:journal:design-author:${dIdx}`,
@@ -297,7 +298,8 @@ function hydrateStudioFeature(feature: FactoryFeature): FactoryFeature {
                             outputPreview: rawJson.slice(0, 30_000),
                         });
                         dIdx++;
-                    } else if (typeof parsed.designDigest === "string" && Array.isArray(parsed.findings)) {
+                    } else if ((typeof parsed.verdict === "string" && Array.isArray(parsed.findings)) ||
+                        (typeof parsed.designDigest === "string" && Array.isArray(parsed.findings))) {
                         syntheticDesignTurns.push({
                             id: `${exec.id}:journal:design-review:${drIdx}`,
                             kind: "agent_turn",

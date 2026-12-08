@@ -275,11 +275,9 @@ test("Factory design roles load specialist guidance without granting workers mut
     } };
     for (const [label, expected] of [
         ["Repository evidence", FACTORY_RESEARCHER],
-        ["Evidence schema repair", FACTORY_RESEARCHER],
         ["Draft success criteria", FACTORY_RESEARCHER],
         ["Design author", FACTORY_DESIGN_AUTHOR],
         ["Design revision", FACTORY_DESIGN_AUTHOR],
-        ["Design metadata repair", FACTORY_DESIGN_AUTHOR],
         ["Independent design reviewer", FACTORY_DESIGN_REVIEWER],
         ["Factory:coder:A:round-1", FACTORY_CODER],
         ["Factory:code-reviewer:A:round-1", FACTORY_CODE_REVIEWER],

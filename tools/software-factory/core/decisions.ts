@@ -180,6 +180,10 @@ function designApprovalReview(gate: Record<string, unknown>, scoped: Record<stri
     const sources = Array.isArray(packet.sourceManifest) ? packet.sourceManifest.map(record) : [];
     const changes = Array.isArray(design.changes) ? design.changes.map(record) : [];
     const reviews = Array.isArray(packet.reviews) ? packet.reviews : [];
+    const targetRepos = Array.isArray(design.targetRepos) ? design.targetRepos.map(String).filter(Boolean) : [];
+    const featureFlags = Array.isArray(design.featureFlags) ? design.featureFlags.map(record) : [];
+    const briefMarkdown = typeof design.briefMarkdown === "string" ? design.briefMarkdown.trim() : "";
+    const designMarkdown = typeof design.markdown === "string" ? design.markdown.trim() : "";
     const lines = [
         "Design approval review",
         `Design artifact: ${String(scoped.designId)}`,
@@ -187,12 +191,28 @@ function designApprovalReview(gate: Record<string, unknown>, scoped: Record<stri
         `Gate recommendation: ${String(packet.recommendation || "unknown")}`,
         `Exact approval scope SHA-256: ${String(gate.scopeHash || digest(scoped))}`,
         `Packet SHA-256: ${digest(packet)}`,
+        ...(targetRepos.length ? [`Target repositories: ${targetRepos.join(", ")}`] : []),
         ...(sources.length ? ["", "Inspected source manifest", ...sources.map((s) => `- ${String(s.repository)}: ${String(s.revision)}`)] : []),
     ];
-    if (Object.keys(sections).length) {
+    if (briefMarkdown) {
+        lines.push("", "Human review brief", briefMarkdown);
+    }
+    if (designMarkdown) {
+        lines.push("", "Detailed engineering design", designMarkdown);
+    } else if (Object.keys(sections).length) {
         lines.push("", "Design sections");
         for (const [key, content] of Object.entries(sections)) {
             lines.push("", `### ${key}`, String(content));
+        }
+    }
+    if (featureFlags.length) {
+        lines.push("", `Feature flags (${featureFlags.length})`);
+        for (const flag of featureFlags) {
+            const name = String(flag.name || flag.key || flag.id || "flag");
+            const repo = flag.repo || flag.repository ? ` [${String(flag.repo || flag.repository)}]` : "";
+            const state = flag.defaultState !== undefined ? ` (default: ${String(flag.defaultState)})` : (flag.defaultValue !== undefined ? ` (default: ${String(flag.defaultValue)})` : "");
+            const purpose = flag.purpose ? ` — ${String(flag.purpose)}` : "";
+            lines.push(`- ${name}${repo}${state}${purpose}`);
         }
     }
     if (changes.length) {

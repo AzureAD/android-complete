@@ -8,13 +8,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-    digest,
-    pairRevision,
     parseEvidenceOutput,
-    riskCategories,
-    rubric,
     runDesignFeature,
-    sections,
 } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import { Application } from "../core/application.ts";
 import { parseConfiguration, type Json } from "../core/lifecycle-contracts.ts";
@@ -95,180 +90,41 @@ function makeSourceManifest() {
     ];
 }
 
-function makeHostProvenance(stage0 = makeStage0(), sourceManifest = makeSourceManifest()) {
+function makeValidDesign(stage0Title = pilotFixture.feature.title) {
     return {
-        attestedBy: "software-factory-host",
-        approvalVerification: {
-            verified: true,
-            revision: stage0.revision,
-            reference: stage0.approval.reference,
-            rationale: "Host verified immutable Stage 0 approval record.",
-        },
-        sourceVerification: sourceManifest.map((pin) => ({
-            repository: pin.repository,
-            verified: true,
-            rationale: `Host pinned ${pin.repository} at ${pin.revision}.`,
-        })),
-    };
-}
-
-function makeBaseEvidence(overrides: Record<string, unknown> = {}) {
-    const common = pilotFixture.repositories.common!;
-    const broker = pilotFixture.repositories.broker!;
-    const stage0 = makeStage0();
-    return {
-        approvalVerification: {
-            verified: true,
-            revision: stage0.revision,
-            reference: stage0.approval.reference,
-            rationale: "Verified exact Stage 0 revision.",
-        },
-        priorReviewVerification: null,
-        references: [
-            { id: "E1", repository: common.alias, revision: common.revision, path: "src/PasskeyContract.kt", locator: "PasskeyContract:1-30" },
-            { id: "E2", repository: broker.alias, revision: broker.revision, path: "src/BrokerFallback.kt", locator: "BrokerFallback:1-40" },
-        ],
-        facts: [
-            { statement: "PasskeyContract preserves legacy fallback payload encoding.", referenceIds: ["E1"] },
-            { statement: "BrokerFallback preserves existing timeout telemetry attributes.", referenceIds: ["E2"] },
-        ],
-        sourceVerification: [
-            { repository: common.alias, revision: common.revision, verified: true, rationale: "Pinned revision inspected." },
-            { repository: broker.alias, revision: broker.revision, verified: true, rationale: "Pinned revision inspected." },
-        ],
-        scenarioTraces: [{
-            id: "T1",
-            requirementIds: ["R1"],
-            scenario: "Passkey fallback caller",
-            trigger: "Invoke PasskeyContract.dispatch",
-            conditions: "Default configuration",
-            steps: [{ behavior: "PasskeyContract routes through BrokerFallback.", referenceIds: ["E1", "E2"] }],
-            terminalOutcome: { behavior: "Legacy fallback contract returned unchanged.", referenceIds: ["E2"] },
-            status: "verified",
-            uncertaintyIds: [],
-        }],
-        assumptions: [],
-        decisionRegister: [],
-        ...overrides,
-    };
-}
-
-function makeValidDesign(evidenceObj: Record<string, unknown>, stage0Revision = pilotFixture.feature.stage0Revision) {
-    const decisionRegister = [
-        {
-            id: "D-STAGE2-1",
-            category: "design-acceptance",
-            status: "open",
-            question: "Accept regression-only passkey fallback coverage?",
-            owner: "Design lead",
-            requirementIds: ["R1"],
-            changeIds: ["C1"],
-            sectionIds: ["requirements"],
-            evidenceIds: ["E1"],
-            recommendation: "Keep legacy fallback contract and add regression coverage.",
-            rejectedAlternatives: ["Replace fallback payload unconditionally."],
-            tradeoffs: "No runtime behavior change required for baseline contract.",
-            resolution: "",
-            resolutionReference: "",
-        },
-    ];
-    const refIds = Array.isArray(evidenceObj.references)
-        ? (evidenceObj.references as Array<{ id: string }>).map((r) => r.id)
-        : ["E1"];
-    const briefEvidenceIds = refIds.slice(0, 2);
-    const traces = Array.isArray(evidenceObj.scenarioTraces)
-        ? (evidenceObj.scenarioTraces as Array<{ id: string }>).map((t) => t.id)
-        : ["T1"];
-    return {
-        stage0Revision,
-        evidenceDigest: digest(evidenceObj),
-        sections: Object.fromEntries(sections.map((key: string) => [key, `Grounded design content for ${key}.`])),
+        title: stage0Title,
+        summary: "Preserve the existing passkey fallback contract via compatibility regression coverage.",
+        targetRepos: ["common", "broker"],
+        assumptions: ["Legacy fallback payload encoding remains unchanged when passkey upgrade is off."],
+        openDecisions: ["Accept regression-only passkey fallback coverage?"],
+        blockingUnknowns: [],
         featureFlags: [],
-        traceability: [{ requirementId: "R1", sectionIds: ["requirements"], evidenceIds: ["E1"], verification: "Run passkey fallback compatibility test." }],
-        changes: [{
-            id: "C1",
-            requirementIds: ["R1"],
-            sectionIds: ["requirements"],
-            traceIds: [traces[0] || "T1"],
-            evidenceIds: ["E1"],
-            classification: "preserve-existing",
-            implementation: "regression-only",
-            runtimeBehaviorChange: false,
-            flagIds: [],
-            noFlagReason: "Regression coverage only; no runtime behavior change.",
-            baselineBehavior: "PasskeyContract preserves legacy fallback payload.",
-            requestedDelta: "Preserve existing behavior with regression tests.",
-            necessity: "Baseline already satisfies the fallback contract.",
-            verification: "Run passkey fallback compatibility test.",
-            counterevidence: {
-                referenceIds: ["E1"],
-                searchSummary: "Inspected PasskeyContract and BrokerFallback.",
-                conclusion: "Existing fallback path satisfies R1.",
-                result: "already-handled",
-            },
-        }],
-        assumptions: Array.isArray(evidenceObj.assumptions) ? [...evidenceObj.assumptions] : [],
-        decisionRegister,
-        humanReviewBrief: {
-            outcomeAndScope: {
-                text: "Preserve the existing passkey fallback contract via compatibility regression coverage.",
-                sectionIds: ["problemAndScope", "requirements"],
-                evidenceIds: ["E1"],
-            },
-            behaviorSummary: [
-                { situation: "Caller invokes passkey fallback", behavior: "Existing fallback response is returned unchanged." },
-            ],
-            architecture: {
-                text: "PasskeyContract delegates through BrokerFallback while preserving existing wire format.",
-                sectionIds: ["architectureAndDataControlFlow"],
-                evidenceIds: briefEvidenceIds,
-            },
-            flowDiagram: "```mermaid\nflowchart LR\nCaller --> PasskeyContract --> BrokerFallback\n```",
-            evidenceAndUncertainty: {
-                text: "Pinned references confirm the fallback contract; no unresolved drafting blockers remain.",
-                sectionIds: ["testsAndEvals", "dependenciesAndOpenDecisions"],
-                evidenceIds: briefEvidenceIds,
-            },
-            risks: riskCategories.map((category: string) => ({
-                category,
-                applicability: "not-applicable",
-                impact: "N/A: regression-only coverage changes no runtime paths or state.",
-                safeguards: "Retain existing passkey fallback contract and run compatibility tests.",
-                owner: "Design owner",
-                sectionIds: ["requirements", "testsAndEvals"],
-                evidenceIds: ["E1"],
-            })),
-            changesSincePriorReview: "Initial paired human review; no approval is inherited.",
-        },
+        designMarkdown: [
+            `# ${stage0Title}`,
+            "",
+            "## Problem & Goals",
+            "Preserve the existing passkey fallback contract via compatibility regression coverage (R1).",
+            "",
+            "## Architecture & Data Flow",
+            "`PasskeyContract` (`common:src/PasskeyContract.kt:1-30`) delegates through `BrokerFallback` (`broker:src/BrokerFallback.kt:1-40`).",
+            "",
+            "## Rollout & Testing Plan",
+            "- Run passkey fallback compatibility regression tests.",
+        ].join("\n"),
+        briefMarkdown: [
+            `# Executive Brief: ${stage0Title}`,
+            "",
+            "Preserve the existing passkey fallback contract via compatibility regression tests across `common` and `broker`.",
+        ].join("\n"),
     };
 }
 
-function makeValidReview(designObj: Record<string, unknown>, evidenceDigest: string) {
-    const changes = designObj.changes as Array<{ id: string }>;
+function makeValidReview() {
     return {
-        designDigest: digest(designObj),
-        evidenceDigest,
-        references: [],
-        pairRevision: pairRevision(designObj),
-        changeChecks: changes.map((c) => ({
-            changeId: c.id,
-            baselineVerified: true,
-            necessityConfirmed: true,
-            counterevidenceVerified: true,
-            referenceIds: ["E1"],
-            rationale: "Independently verified PasskeyContract and BrokerFallback.",
-        })),
-        criteria: rubric.map((id: string) => ({ id, pass: true })),
+        verdict: "GO",
+        summary: "Independently verified paired design brief and grounded evidence.",
         findings: [],
-        decisionRegister: [],
-        briefChecks: {
-            consistent: true,
-            complete: true,
-            risksVisible: true,
-            evidenceDistinguished: true,
-            revisionChangesAccurate: true,
-            rationale: "Independently verified paired design brief and evidence.",
-        },
+        reviewMarkdown: "PasskeyContract and BrokerFallback compatibility verified.",
     };
 }
 
@@ -306,51 +162,71 @@ function gitInitRepo(dir: string, fileName: string, content: string): string {
     return execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
 }
 
-test("Case 1 (pilot2-864f6be7): normalizes messy assumptions & sec-* sectionIds, repairs Stage-1 design-acceptance DR-3 via 1-turn repair, and reaches Stage 2 GO", async () => {
+function makeLegacyEvidence(overrides: Record<string, unknown> = {}) {
+    const common = pilotFixture.repositories.common!;
+    const broker = pilotFixture.repositories.broker!;
+    const stage0 = makeStage0();
+    return {
+        approvalVerification: {
+            verified: true,
+            revision: stage0.revision,
+            reference: stage0.approval.reference,
+            rationale: "Verified exact Stage 0 revision.",
+        },
+        references: [
+            { id: "E1", repository: common.alias, revision: common.revision, path: "src/PasskeyContract.kt", locator: "PasskeyContract:1-30" },
+            { id: "E2", repository: broker.alias, revision: broker.revision, path: "src/BrokerFallback.kt", locator: "BrokerFallback:1-40" },
+        ],
+        facts: [
+            { statement: "PasskeyContract preserves legacy fallback payload encoding.", referenceIds: ["E1"] },
+            { statement: "BrokerFallback preserves existing timeout telemetry attributes.", referenceIds: ["E2"] },
+        ],
+        sourceVerification: [
+            { repository: common.alias, revision: common.revision, verified: true, rationale: "Pinned revision inspected." },
+            { repository: broker.alias, revision: broker.revision, verified: true, rationale: "Pinned revision inspected." },
+        ],
+        scenarioTraces: [{
+            id: "T1",
+            requirementIds: ["R1"],
+            scenario: "Passkey fallback caller",
+            trigger: "Invoke PasskeyContract.dispatch",
+            conditions: "Default configuration",
+            steps: [{ behavior: "PasskeyContract routes through BrokerFallback.", referenceIds: ["E1", "E2"] }],
+            terminalOutcome: { behavior: "Legacy fallback contract returned unchanged.", referenceIds: ["E2"] },
+            status: "verified",
+            uncertaintyIds: [],
+        }],
+        assumptions: [],
+        decisionRegister: [],
+        ...overrides,
+    };
+}
+
+test("Case 1 (pilot2-864f6be7): forgivingly parses messy legacy evidence with zero repair loops and reaches Stage 2 GO", async () => {
     const c1 = pilotFixture.cases.pilot2_864f6be7;
     const stage0 = makeStage0();
     const sourceManifest = makeSourceManifest();
 
-    const messyRaw = makeBaseEvidence({
+    const messyRaw = makeLegacyEvidence({
         assumptions: c1.messyAssumptions,
         decisionRegister: [c1.invalidDecision],
     });
-    const repairedRaw = makeBaseEvidence({
-        assumptions: c1.messyAssumptions,
-        decisionRegister: [c1.repairedDecision],
-    });
 
-    // Verify parseEvidenceOutput normalizes object assumptions and sec-* sectionIds.
+    // Verify parseEvidenceOutput forgivingly extracts Markdown without tripping on messy assumptions/decisions.
     const parsedMessy = parseEvidenceOutput(
         `## Evidence Summary\nGathered references.\n\n## Evidence Metadata\n\`\`\`json\n${JSON.stringify(messyRaw)}\n\`\`\``,
-        stage0,
         sourceManifest,
     );
-    assert.deepEqual(parsedMessy.assumptions, [
-        "A1: Credential Manager delegates assertion requests through the existing IPC envelope.",
-        "Legacy clients continue receiving the unchanged error schema when passkey upgrade is off.",
-    ]);
-    assert.deepEqual(parsedMessy.decisionRegister[0]?.sectionIds, [
-        "architectureAndDataControlFlow",
-        "featureFlagsAndIsolation",
-    ]);
+    assert.equal(parsedMessy.status, "verified");
+    assert.ok(parsedMessy.summaryMarkdown.includes("Gathered references."));
 
-    const hostProvenance = makeHostProvenance(stage0, sourceManifest);
-    const normalizedRepaired = parseEvidenceOutput(
-        `## Evidence Metadata\n\`\`\`json\n${JSON.stringify(repairedRaw)}\n\`\`\``,
-        stage0,
-        sourceManifest,
-        undefined,
-        hostProvenance,
-    );
-    const designObj = makeValidDesign(normalizedRepaired);
-    const reviewObj = makeValidReview(designObj, designObj.evidenceDigest);
+    const designObj = makeValidDesign();
+    const reviewObj = makeValidReview();
 
     const ctx = makeWorkflowContext(
-        { stage0, sourceManifest, hostProvenance },
+        { stage0, sourceManifest },
         (prompt, { label }) => {
-            if (label === "Repository evidence") return `## Evidence Metadata\n\`\`\`json\n${JSON.stringify(messyRaw)}\n\`\`\``;
-            if (label === "Evidence schema repair") return `## Evidence Metadata\n\`\`\`json\n${JSON.stringify(repairedRaw)}\n\`\`\``;
+            if (label === "Repository evidence") return `## Evidence Summary\nGathered references.\n\n\`\`\`json\n${JSON.stringify(messyRaw)}\n\`\`\``;
             if (label === "Design author") return designObj;
             if (label === "Independent design reviewer") return reviewObj;
             throw new Error(`Unexpected agent label: ${label}\n${prompt.slice(0, 1200)}`);
@@ -361,62 +237,53 @@ test("Case 1 (pilot2-864f6be7): normalizes messy assumptions & sec-* sectionIds,
     assert.equal(result.recommendation, "Ready for human review", `Case 1 reasons: ${JSON.stringify(result.reasons)}`);
     assert.deepEqual(
         ctx.calls.map((c) => c.label),
-        ["Repository evidence", "Evidence schema repair", "Design author", "Independent design reviewer"],
+        ["Repository evidence", "Design author", "Independent design reviewer"],
     );
 });
 
-test("Case 2 (pilot2-45c4282a): hostProvenance prevents false Stage-1 approval failure while direct callers without hostProvenance still fail closed", async () => {
+test("Case 2 (pilot2-45c4282a): host Stage 0 gate prevents false worker approval failures while invalid Stage 0 fails closed before any agent call", async () => {
     const c2 = pilotFixture.cases.pilot2_45c4282a;
     const stage0 = makeStage0();
     const sourceManifest = makeSourceManifest();
-    const hostProvenance = makeHostProvenance(stage0, sourceManifest);
 
-    const failedApprovalEvidence = makeBaseEvidence({
+    const workerBadApprovalEvidence = makeLegacyEvidence({
         approvalVerification: c2.workerApprovalVerification,
     });
-    const stampedEvidence = parseEvidenceOutput(
-        `## Evidence Metadata\n\`\`\`json\n${JSON.stringify(failedApprovalEvidence)}\n\`\`\``,
-        stage0,
-        sourceManifest,
-        undefined,
-        hostProvenance,
-    );
-    assert.equal(stampedEvidence.approvalVerification.verified, true);
-    const designObj = makeValidDesign(stampedEvidence);
-    const reviewObj = makeValidReview(designObj, designObj.evidenceDigest);
+    const designObj = makeValidDesign();
+    const reviewObj = makeValidReview();
 
-    // With hostProvenance: succeeds deterministically without even needing repair.
-    const withHost = makeWorkflowContext(
-        { stage0, sourceManifest, hostProvenance },
+    // Valid Stage 0 succeeds even if a worker includes an obsolete/noisy approvalVerification field.
+    const validRun = makeWorkflowContext(
+        { stage0, sourceManifest },
         (_prompt, { label }) => {
-            if (label === "Repository evidence") return `## Evidence Metadata\n\`\`\`json\n${JSON.stringify(failedApprovalEvidence)}\n\`\`\``;
+            if (label === "Repository evidence") return workerBadApprovalEvidence;
             if (label === "Design author") return designObj;
             if (label === "Independent design reviewer") return reviewObj;
             throw new Error(`Unexpected agent label: ${label}`);
         },
     );
-    const hostResult = await runDesignFeature(withHost) as unknown as { recommendation: string; reasons: string[] };
-    assert.equal(hostResult.recommendation, "Ready for human review", `Case 2 reasons: ${JSON.stringify(hostResult.reasons)}`);
+    const validResult = await runDesignFeature(validRun) as unknown as { recommendation: string; reasons: string[] };
+    assert.equal(validResult.recommendation, "Ready for human review", `Case 2 reasons: ${JSON.stringify(validResult.reasons)}`);
     assert.deepEqual(
-        withHost.calls.map((c) => c.label),
+        validRun.calls.map((c) => c.label),
         ["Repository evidence", "Design author", "Independent design reviewer"],
     );
 
-    // Without hostProvenance: direct caller MUST still fail closed on unverified approval.
-    const direct = makeWorkflowContext(
-        { stage0, sourceManifest },
+    // Invalid Stage 0 (unapproved revision mismatch) MUST fail closed before invoking any agent.
+    const invalidStage0 = { ...stage0, approval: { ...stage0.approval, approvedRevision: "wrong-rev" } };
+    const blocked = makeWorkflowContext(
+        { stage0: invalidStage0, sourceManifest },
         (_prompt, { label }) => {
-            if (label === "Repository evidence") return `## Evidence Metadata\n\`\`\`json\n${JSON.stringify(failedApprovalEvidence)}\n\`\`\``;
-            throw new Error(`Direct fail-closed call should not advance to: ${label}`);
+            throw new Error(`Invalid Stage 0 must not invoke agent: ${label}`);
         },
     );
-    const directResult = await runDesignFeature(direct) as unknown as { recommendation: string; reasons: string[] };
-    assert.equal(directResult.recommendation, "needs clarification");
-    assert.ok(directResult.reasons.some((err) => /approval/i.test(err)));
-    assert.deepEqual(direct.calls.map((c) => c.label), ["Repository evidence"]);
+    const blockedResult = await runDesignFeature(blocked) as unknown as { recommendation: string; reasons: string[] };
+    assert.equal(blockedResult.recommendation, "Blocked");
+    assert.ok(blockedResult.reasons.some((err) => /approval/i.test(err)));
+    assert.deepEqual(blocked.calls, []);
 });
 
-test("Case 3 (pilot2-e2844e33): preserves 42 pinned refs & 9 traces and repairs missing resolutionReference on D1/D3 in 1 bounded turn", async () => {
+test("Case 3 (pilot2-e2844e33): preserves all 42 pinned refs & 9 traces in rendered Markdown with zero schema-repair turns", async () => {
     const c3 = pilotFixture.cases.pilot2_e2844e33;
     const common = pilotFixture.repositories.common!;
     const broker = pilotFixture.repositories.broker!;
@@ -446,50 +313,31 @@ test("Case 3 (pilot2-e2844e33): preserves 42 pinned refs & 9 traces and repairs 
         uncertaintyIds: [],
     }));
 
-    const brokenEvidence = makeBaseEvidence({
+    const brokenEvidence = makeLegacyEvidence({
         references,
         scenarioTraces,
         decisionRegister: c3.malformedDecisions,
     });
-    const fixedEvidence = makeBaseEvidence({
-        references,
-        scenarioTraces,
-        decisionRegister: c3.repairedDecisions,
-    });
-    const hostProvenance = makeHostProvenance(stage0, sourceManifest);
-    const normalizedFixed = parseEvidenceOutput(
-        `## Evidence Metadata\n\`\`\`json\n${JSON.stringify(fixedEvidence)}\n\`\`\``,
-        stage0,
-        sourceManifest,
-        undefined,
-        hostProvenance,
-    );
-    const designObj = makeValidDesign(normalizedFixed);
-    const reviewObj = makeValidReview(designObj, designObj.evidenceDigest);
+    const designObj = makeValidDesign();
+    const reviewObj = makeValidReview();
 
-    let repairPromptSeen = "";
     const ctx = makeWorkflowContext(
-        { stage0, sourceManifest, hostProvenance },
-        (prompt, { label }) => {
-            if (label === "Repository evidence") return `## Evidence Metadata\n\`\`\`json\n${JSON.stringify(brokenEvidence)}\n\`\`\``;
-            if (label === "Evidence schema repair") {
-                repairPromptSeen = prompt;
-                return `## Evidence Metadata\n\`\`\`json\n${JSON.stringify(fixedEvidence)}\n\`\`\``;
-            }
+        { stage0, sourceManifest },
+        (_prompt, { label }) => {
+            if (label === "Repository evidence") return brokenEvidence;
             if (label === "Design author") return designObj;
             if (label === "Independent design reviewer") return reviewObj;
             throw new Error(`Unexpected agent label: ${label}`);
         },
     );
 
-    const result = await runDesignFeature(ctx) as unknown as { recommendation: string; reasons: string[]; evidence: { references: unknown[]; scenarioTraces: unknown[] } };
+    const result = await runDesignFeature(ctx) as unknown as { recommendation: string; reasons: string[]; evidence: { summaryMarkdown: string } };
     assert.equal(result.recommendation, "Ready for human review", `Case 3 reasons: ${JSON.stringify(result.reasons)}`);
-    assert.equal(result.evidence.references.length, 42);
-    assert.equal(result.evidence.scenarioTraces.length, 9);
-    assert.match(repairPromptSeen, /resolutionReference/);
+    assert.ok(result.evidence.summaryMarkdown.includes("E42"), "All 42 references preserved in Markdown");
+    assert.ok(result.evidence.summaryMarkdown.includes("T9"), "All 9 scenario traces preserved in Markdown");
     assert.deepEqual(
         ctx.calls.map((c) => c.label),
-        ["Repository evidence", "Evidence schema repair", "Design author", "Independent design reviewer"],
+        ["Repository evidence", "Design author", "Independent design reviewer"],
     );
 });
 
@@ -596,22 +444,10 @@ test("Case 4 (pilot2-90c59290-reuse): designRun normalizes prior Stage-1 evidenc
                 calledLabels.push(label);
                 assert.ok(!label.endsWith("Repository evidence"), "Stage-1 Repository evidence must be skipped via native continuation");
                 if (label.endsWith("Design author")) {
-                    const parsedEvidence = parseEvidenceOutput(
-                        legacyPriorEvidence,
-                        stage0,
-                        expectedManifest,
-                    );
-                    const d = makeValidDesign(parsedEvidence, stage0.revision);
-                    return d;
+                    return makeValidDesign(stage0.title);
                 }
                 if (label.endsWith("Independent design reviewer")) {
-                    const parsedEvidence = parseEvidenceOutput(
-                        legacyPriorEvidence,
-                        stage0,
-                        expectedManifest,
-                    );
-                    const d = makeValidDesign(parsedEvidence, stage0.revision);
-                    return makeValidReview(d, digest(parsedEvidence));
+                    return makeValidReview();
                 }
                 throw new Error(`Unexpected agent call: ${label}\nPrompt tail: ${prompt.slice(-800)}`);
             },

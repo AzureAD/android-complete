@@ -525,9 +525,9 @@ export function buildDesignSnapshots(
         let addedCandidates = 0;
         reviews.forEach((revEntry, idx) => {
             const candidate = isRecord(revEntry.candidate) ? revEntry.candidate : null;
-            const rev = isRecord(revEntry.review) ? revEntry.review : null;
+            const rev = isRecord(revEntry.review) ? revEntry.review : revEntry;
             const findingsCount = asArray(rev?.findings).length;
-            const pass = rev?.pass === true;
+            const pass = rev?.pass === true || rev?.verdict === "GO";
             if (candidate) {
                 addedCandidates++;
                 snapshots.push({
@@ -541,7 +541,8 @@ export function buildDesignSnapshots(
         });
 
         if (finalDesign && addedCandidates === 0) {
-            const lastRev = isRecord(reviews.at(-1)?.review) ? (reviews.at(-1)!.review as Record<string, Json>) : null;
+            const lastEntry = reviews.at(-1);
+            const lastRev = isRecord(lastEntry?.review) ? (lastEntry!.review as Record<string, Json>) : (lastEntry ?? null);
             const rec = typeof body.recommendation === "string" ? body.recommendation : "Saved Spec";
             snapshots.push({
                 id: `${art.id}:final`,
@@ -551,7 +552,8 @@ export function buildDesignSnapshots(
                 review: lastRev,
             });
         } else if (finalDesign && addedCandidates === 1 && reviews.length > 1) {
-            const lastRev = isRecord(reviews.at(-1)?.review) ? (reviews.at(-1)!.review as Record<string, Json>) : null;
+            const lastEntry = reviews.at(-1);
+            const lastRev = isRecord(lastEntry?.review) ? (lastEntry!.review as Record<string, Json>) : (lastEntry ?? null);
             snapshots.push({
                 id: `${art.id}:final`,
                 label: `${genPrefix}Round ${reviews.length} Final`,
@@ -818,6 +820,8 @@ export function DesignRevisionDiffExplorer({
                 </section>
             )}
 
+            {diff.targetRepos && <ListSetDiffChips label="TARGET REPOSITORIES DIFF" diff={diff.targetRepos} />}
+            {diff.featureFlags && <ListSetDiffChips label="FEATURE FLAGS DIFF" diff={diff.featureFlags} />}
             <ListSetDiffChips label="ASSUMPTIONS DIFF" diff={diff.assumptions} />
             <ListSetDiffChips label="OPEN DECISIONS DIFF" diff={diff.openDecisions} />
             <ListSetDiffChips label="BLOCKING UNKNOWNS DIFF" diff={diff.blockingUnknowns} />

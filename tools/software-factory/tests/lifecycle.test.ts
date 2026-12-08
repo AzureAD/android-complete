@@ -15,7 +15,7 @@ import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairP
 import { applyLocalFiles, buildDesignSourceManifest, compactDesignForDownstream, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
 import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
 import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
-import { digest, pairRevision, riskCategories, rubric, sections, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
+import { digest, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import { rubric as codingRubric } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { renderObserverDescription, runPrObserver } from "../../../.github/extensions/CodeFeature/observer.mjs";
 import { factoryObserver } from "../workflows/observer.ts";
@@ -187,146 +187,64 @@ function harness(app: Application, execution: Execution) {
                 for (const task of stage0.designTasks || []) assert.ok(prompt.includes(task), "approved design obligations must reach every design worker and reviewer");
             }
             const mockEvidence = (rev: string) => ({
-                approvalVerification: { verified: true, revision: stage0.revision, reference: stage0.approval.reference, rationale: "Fixture read the actual approval record." },
-                priorReviewVerification: null,
-                references: [{ id: "E1", repository: "common", revision: rev, path: "A.kt", locator: "A" }],
-                facts: [{ statement: "The compatibility contract exists.", referenceIds: ["E1"] }],
-                sourceVerification: [{ repository: "common", revision: rev, verified: true, rationale: "Inspected pinned test fixture." }],
-                scenarioTraces: [{
-                    id: "T1",
-                    requirementIds: ["R1"],
-                    scenario: "Compatibility",
-                    trigger: "Caller request",
-                    conditions: "Supported caller",
-                    steps: [{ behavior: "A accepts the request.", referenceIds: ["E1"] }],
-                    terminalOutcome: { behavior: "A returns compatible response.", referenceIds: ["E1"] },
-                    status: "verified",
-                    uncertaintyIds: [],
-                }],
-                assumptions: [],
-                decisionRegister: [],
+                status: "verified",
+                summary: "Inspected pinned test fixture A.kt.",
+                evidenceMarkdown: [
+                    "## Verified Repositories",
+                    `- common@${rev.slice(0, 12)}: Inspected pinned test fixture.`,
+                    "",
+                    "## Findings",
+                    "- `common:A.kt:1`: Baseline compatibility contract exists and returns compatible response.",
+                ].join("\n"),
+                verifiedRepos: [`common@${rev}`],
+                blockingReason: "",
             });
-            const mockDesign = (ev: ReturnType<typeof mockEvidence>) => ({
-                stage0Revision: stage0.revision,
-                evidenceDigest: digest(ev),
-                sections: Object.fromEntries(sections.map((key: string) => [key, `Evidence-backed content for ${key}.`])),
-                featureFlags: [{
-                    id: "F1",
-                    key: "common.compatibility_v1",
-                    repository: "common",
-                    framework: "CommonFlightProvider",
-                    owner: "Common owner",
-                    defaultValue: false,
-                    configurationFailureValue: false,
-                    productionDefaultValue: false,
-                    evidenceIds: ["E1"],
-                    entryPoints: [{
-                        repository: "common",
-                        entryPoint: "A.call",
-                        guardPlacement: "Entry of A.call before new behavior",
-                        disabledBehavior: "Preserves existing baseline response shape without side effects.",
-                        evidenceIds: ["E1"],
-                    }],
-                    configurationPolicy: "Defaults false on missing, invalid, unavailable, or expired configuration.",
-                    productionEnablement: "Remains false in production until separate release-owner approval.",
-                    testCohort: "Approved E2E validation cohort.",
-                    rollback: "Disable F1 to restore baseline behavior immediately.",
-                    verification: "Unit and CI tests verify false defaults, off-path parity, enabled behavior, and rollback.",
-                }],
-                traceability: [{ requirementId: "R1", sectionIds: ["requirements"], evidenceIds: ["E1"], verification: "Run the compatibility test." }],
-                changes: [{
-                    id: "C1",
-                    requirementIds: ["R1"],
-                    sectionIds: ["requirements"],
-                    traceIds: ["T1"],
-                    evidenceIds: ["E1"],
-                    classification: "new-feature",
-                    implementation: "required",
-                    runtimeBehaviorChange: true,
-                    flagIds: ["F1"],
-                    noFlagReason: "",
-                    baselineBehavior: "Existing baseline contract.",
-                    requestedDelta: "Implement R1 compatibility.",
-                    necessity: "Required by R1.",
-                    verification: "Run the compatibility test.",
-                    counterevidence: {
-                        referenceIds: ["E1"],
-                        searchSummary: "Inspected A.kt and callers.",
-                        conclusion: "Confirmed feature delta.",
-                        result: "confirmed-gap",
-                    },
-                }],
+            const mockDesign = () => ({
+                title: stage0.title,
+                summary: "Preserve R1 response compatibility behind default-off flag common.compatibility_v1.",
+                targetRepos: ["common"],
                 assumptions: [],
-                decisionRegister: [{
-                    id: "D1",
-                    category: "design-acceptance",
-                    status: "open",
-                    question: "How should R1 compatibility be isolated during rollout?",
-                    owner: "Common owner",
-                    requirementIds: ["R1"],
-                    changeIds: ["C1"],
-                    sectionIds: ["alternativesAndDecision", "featureFlagsAndIsolation"],
-                    evidenceIds: ["E1"],
-                    recommendation: "Gate C1 behind default-off flag F1 at A.call.",
-                    rejectedAlternatives: ["Unflagged direct rollout"],
-                    tradeoffs: "Adds flag-state test matrix in exchange for instant rollback.",
-                    resolution: "",
-                    resolutionReference: "",
+                openDecisions: ["How should R1 compatibility be isolated during rollout?"],
+                blockingUnknowns: [],
+                featureFlags: [{
+                    name: "common.compatibility_v1",
+                    repo: "common",
+                    purpose: "Isolate R1 compatibility path behind default-off flag at A.call.",
+                    defaultState: "false",
                 }],
-                humanReviewBrief: {
-                    outcomeAndScope: { text: "Preserve R1 response compatibility behind default-off flag F1.", sectionIds: ["problemAndScope", "requirements"], evidenceIds: ["E1"] },
-                    behaviorSummary: [
-                        { situation: "Flag F1 is OFF (default or rollback)", behavior: "A.call preserves the existing baseline response shape without side effects." },
-                        { situation: "Flag F1 is ON for an approved test cohort", behavior: "A.call runs the R1 compatibility path." },
-                    ],
-                    architecture: { text: "Guard A.call in common behind F1 while preserving baseline response contracts.", sectionIds: ["architectureAndDataControlFlow"], evidenceIds: ["E1"] },
-                    flowDiagram: "Caller -> A.call (F1=false -> baseline | F1=true -> R1 path) -> compatible response",
-                    evidenceAndUncertainty: { text: "Pinned source E1 in A.kt verifies the baseline contract; no open blockers remain.", sectionIds: ["requirements", "testsAndEvals"], evidenceIds: ["E1"] },
-                    risks: riskCategories.map((category: string) => ({
-                        category,
-                        applicability: category === "accessibility" ? "not-applicable" : "applicable",
-                        impact: category === "accessibility" ? "No UI surface is touched in common." : `Managed ${category} risk for C1.`,
-                        safeguards: category === "accessibility" ? "Non-UI library scope verified against A.kt." : "Guarded by F1 default-off isolation and compatibility tests.",
-                        owner: "Common owner",
-                        sectionIds: [category === "accessibility" ? "accessibility" : "securityPrivacyPerformance"],
-                        evidenceIds: ["E1"],
-                    })),
-                    changesSincePriorReview: "Initial human review; no prior paired review exists.",
-                },
+                designMarkdown: [
+                    `# ${stage0.title}`,
+                    "",
+                    "## Problem & Goals",
+                    "Preserve R1 response compatibility behind default-off flag `common.compatibility_v1`.",
+                    "",
+                    "## Architecture & Data Flow",
+                    "Guard `A.call` in `common` (`A.kt`) behind `common.compatibility_v1`.",
+                    "",
+                    "## Telemetry & Feature Flags",
+                    "- `common.compatibility_v1` (default `false`): rollback immediately restores baseline.",
+                    "",
+                    "## Rollout & Testing Plan",
+                    "- Run compatibility tests with flag OFF and ON.",
+                ].join("\n"),
+                briefMarkdown: [
+                    `# Executive Brief: ${stage0.title}`,
+                    "",
+                    "Guard `A.call` in `common` behind default-off flag `common.compatibility_v1` so baseline behavior is unchanged when OFF.",
+                ].join("\n"),
             });
             if (label.endsWith("Repository evidence")) {
                 return mockEvidence(revision);
             }
             if (label.endsWith("Design author") || label.endsWith("Design revision")) {
-                return mockDesign(mockEvidence(revision));
+                return mockDesign();
             }
             if (label.endsWith("Independent design reviewer")) {
-                const ev = mockEvidence(revision);
-                const d = mockDesign(ev);
                 return {
-                    designDigest: digest(d),
-                    evidenceDigest: digest(ev),
-                    pairRevision: pairRevision(d),
-                    references: [],
-                    changeChecks: [{
-                        changeId: "C1",
-                        baselineVerified: true,
-                        necessityConfirmed: true,
-                        counterevidenceVerified: true,
-                        referenceIds: ["E1"],
-                        rationale: "Independently verified.",
-                    }],
-                    criteria: rubric.map((id: string) => ({ id, pass: true })),
-                    briefChecks: {
-                        consistent: true,
-                        complete: true,
-                        risksVisible: true,
-                        evidenceDistinguished: true,
-                        revisionChangesAccurate: true,
-                        rationale: "Independently verified brief against detailed design and evidence.",
-                    },
+                    verdict: "GO",
+                    summary: "Independently verified design and brief against Stage 0 and pinned evidence.",
                     findings: [],
-                    decisionRegister: [],
+                    reviewMarkdown: "All Stage 0 requirements and design tasks satisfied.",
                 };
             }
             if (label.includes(":planner:")) return plan();
@@ -2241,22 +2159,6 @@ test("designRun normalizes prior Stage-1 evidence via parseEvidenceOutput before
             if (options?.label === "Repository evidence") {
                 throw new Error("Repository evidence worker must not re-crawl when normalized prior evidence is reusable");
             }
-            const dataText = prompt.split("\nDATA:\n")[1];
-            const payload = dataText ? JSON.parse(dataText.split("\nREVISION FEEDBACK (DATA):\n")[0]!) : null;
-            if (options?.label === "Design author" && payload?.evidence) {
-                // Rebind mock design to the reused normalized evidence digest
-                const res = await baseAgent(prompt, options) as Record<string, Json>;
-                return { ...res, evidenceDigest: digest(payload.evidence) };
-            }
-            if (options?.label === "Independent design reviewer" && payload?.design && payload?.evidence) {
-                const res = await baseAgent(prompt, options) as Record<string, Json>;
-                return {
-                    ...res,
-                    designDigest: digest(payload.design),
-                    evidenceDigest: digest(payload.evidence),
-                    pairRevision: payload.pairRevision,
-                };
-            }
             return baseAgent(prompt, options);
         };
 
@@ -2270,7 +2172,7 @@ test("designRun normalizes prior Stage-1 evidence via parseEvidenceOutput before
     }
 });
 
-test("designRun supplies hostProvenance for approval verification and wires native from-draft continuation", async () => {
+test("designRun wires native from-draft continuation and resets to fresh when requirements change", async () => {
     const f = fixture();
     const oldHome = process.env.SOFTWARE_FACTORY_HOME;
     const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
@@ -2285,41 +2187,11 @@ test("designRun supplies hostProvenance for approval verification and wires nati
         app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
             { granted: true, revisionId: feature.current.id, actor });
 
-        // First run: worker omits approvalVerification -> hostProvenance stamps it deterministically.
+        // First run: gathers evidence, authors design, passes review.
         const execution1 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
         const h1 = harness(app, execution1);
-        const baseAgent1 = h1.context.agent;
-        let sawHostVerifiedGuidance = false;
-        const extractField = (prompt: string, field: string): string | undefined => {
-            const match = prompt.match(new RegExp(`"${field}"\\s*:\\s*"([^"]+)"`));
-            return match?.[1];
-        };
-        h1.context.agent = async (prompt, options) => {
-            const label = options?.label || "";
-            if (label.endsWith("Repository evidence")) {
-                sawHostVerifiedGuidance = /already host-verified/i.test(prompt);
-                const res = await baseAgent1(prompt, options) as Record<string, Json>;
-                const { approvalVerification: _dropped, ...withoutApproval } = res;
-                return withoutApproval;
-            }
-            if (label.endsWith("Design author")) {
-                const res = await baseAgent1(prompt, options) as Record<string, Json>;
-                return { ...res, evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest };
-            }
-            if (label.endsWith("Independent design reviewer")) {
-                const res = await baseAgent1(prompt, options) as Record<string, Json>;
-                return {
-                    ...res,
-                    designDigest: extractField(prompt, "designDigest") ?? res.designDigest,
-                    evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest,
-                    pairRevision: extractField(prompt, "pairRevision") ?? res.pairRevision,
-                };
-            }
-            return baseAgent1(prompt, options);
-        };
-        const res1 = object(await finished(app, feature.id, execution1, () => designRun(h1.context, { provider })), "Host-provenance design result");
+        const res1 = object(await finished(app, feature.id, execution1, () => designRun(h1.context, { provider })), "Fresh design result");
         assert.equal(res1.outcome, "design_ready_for_review", JSON.stringify(res1));
-        assert.equal(sawHostVerifiedGuidance, true);
         assert.ok(h1.labels.some((label) => label.endsWith("Repository evidence")));
         assert.ok(h1.labels.some((label) => label.endsWith("Design author")));
 
@@ -2332,19 +2204,6 @@ test("designRun supplies hostProvenance for approval verification and wires nati
             const label = options?.label || "";
             if (label.endsWith("Repository evidence")) {
                 throw new Error("Repository evidence must not run when native continuation has validated evidence and draft");
-            }
-            if (label.endsWith("Design revision")) {
-                const res = await baseAgent2(prompt, options) as Record<string, Json>;
-                return { ...res, evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest };
-            }
-            if (label.endsWith("Independent design reviewer")) {
-                const res = await baseAgent2(prompt, options) as Record<string, Json>;
-                return {
-                    ...res,
-                    designDigest: extractField(prompt, "designDigest") ?? res.designDigest,
-                    evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest,
-                    pairRevision: extractField(prompt, "pairRevision") ?? res.pairRevision,
-                };
             }
             return baseAgent2(prompt, options);
         };
@@ -2377,20 +2236,6 @@ test("designRun supplies hostProvenance for approval verification and wires nati
             const label = options?.label || "";
             if (label.endsWith("Repository evidence")) {
                 sawAdvisoryPriorEvidence = /EARLIER Stage 0 requirements revision/i.test(prompt);
-                return baseAgent3(prompt, options);
-            }
-            if (label.endsWith("Design author")) {
-                const res = await baseAgent3(prompt, options) as Record<string, Json>;
-                return { ...res, evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest };
-            }
-            if (label.endsWith("Independent design reviewer")) {
-                const res = await baseAgent3(prompt, options) as Record<string, Json>;
-                return {
-                    ...res,
-                    designDigest: extractField(prompt, "designDigest") ?? res.designDigest,
-                    evidenceDigest: extractField(prompt, "evidenceDigest") ?? res.evidenceDigest,
-                    pairRevision: extractField(prompt, "pairRevision") ?? res.pairRevision,
-                };
             }
             return baseAgent3(prompt, options);
         };
@@ -2609,6 +2454,40 @@ test("compactDesignForDownstream strips redundant prompt bloat while preserving 
     // Original object and nested evidence must not be mutated
     assert.ok("pairedDocuments" in original);
     assert.ok("summaryMarkdown" in (original.evidence as Record<string, Json>));
+
+    // Markdown-first design preserves clean markdown + metadata and evidence.summaryMarkdown while omitting briefMarkdown & pairedDocuments
+    const mdPacket: Record<string, Json> = {
+        recommendation: "Ready for human review",
+        design: {
+            title: "Retry-After",
+            summary: "Honor Retry-After behind flag",
+            markdown: "# Retry-After\n\nDetailed design.",
+            briefMarkdown: "# Brief\n\nSummary for humans.",
+            targetRepos: ["common"],
+            assumptions: ["Clock skew < 5s"],
+            openDecisions: [],
+            blockingUnknowns: [],
+            featureFlags: [{ name: "retry_after", repo: "common", defaultState: "false" }],
+        },
+        evidence: {
+            status: "verified",
+            summary: "Verified OAuth2Client",
+            summaryMarkdown: "## Verified Pins\n- common@abc123",
+            verifiedRepos: ["common@abc123"],
+            blockingReason: "",
+        },
+        pairedDocuments: { detailedDesignMarkdown: "dup", humanReviewBriefMarkdown: "dup" },
+        reviews: [{ round: 1, verdict: "GO" }],
+    };
+    const compactedMd = object(compactDesignForDownstream(mdPacket), "Compacted Markdown-first design");
+    assert.equal("pairedDocuments" in compactedMd, false);
+    assert.equal("reviews" in compactedMd, false);
+    const compactedMdDesign = object(compactedMd.design, "Compacted Markdown design");
+    assert.equal(compactedMdDesign.markdown, "# Retry-After\n\nDetailed design.");
+    assert.equal("briefMarkdown" in compactedMdDesign, false);
+    assert.deepEqual(compactedMdDesign.targetRepos, ["common"]);
+    const compactedMdEvidence = object(compactedMd.evidence, "Compacted Markdown evidence");
+    assert.equal(compactedMdEvidence.summaryMarkdown, "## Verified Pins\n- common@abc123");
 });
 
 test("planRun compacts design payloads, guides attempt-0 repo checks, and preserves prior fixes with priorResolvedFindings on fix rounds", async () => {
