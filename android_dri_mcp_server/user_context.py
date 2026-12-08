@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 """
 Request-scoped user context using Python contextvars.
 
@@ -12,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 # Context variable — set per-request by auth middleware
-_user_context_var: contextvars.ContextVar["UserContext | None"] = contextvars.ContextVar(
+_user_context_var: contextvars.ContextVar["UserContext"] = contextvars.ContextVar(
     "user_context", default=None
 )
 
@@ -52,8 +50,3 @@ def set_user_context(ctx: UserContext) -> contextvars.Token:
 def get_user_context() -> Optional[UserContext]:
     """Get the user context for the current request. Returns None if not set."""
     return _user_context_var.get()
-
-
-def reset_user_context(token: contextvars.Token) -> None:
-    """Restore the context after an authenticated request finishes."""
-    _user_context_var.reset(token)

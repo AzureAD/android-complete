@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 FROM mcr.microsoft.com/azurelinux/base/python:3.12
 
 # Patch ALL OS-level packages to latest available versions.

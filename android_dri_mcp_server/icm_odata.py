@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 """
 Lightweight ICM OData API client for the MCP server.
 
@@ -19,7 +17,6 @@ import base64
 import logging
 import os
 import tempfile
-import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
@@ -31,7 +28,6 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
 
 from android_dri_mcp_server.content_sanitizer import sanitize_discussion_entry
-from android_dri_mcp_server.restricted_cri_checker import validate_incident_id
 
 logger = logging.getLogger("android_dri_mcp_server.icm_odata")
 
@@ -58,8 +54,6 @@ class IcmODataClient:
         self._cert_pem_path: Optional[str] = None
         self._key_pem_path: Optional[str] = None
         self._session: Optional[requests.Session] = None
-        self._cert_lock = threading.Lock()
-        self._cert_directory: Optional[tempfile.TemporaryDirectory] = None
         self._use_cert = _use_certificate()
         self._api_prefix = "/api/cert" if self._use_cert else "/api/user"
         logger.info(
@@ -85,10 +79,6 @@ class IcmODataClient:
 
     def _ensure_cert(self) -> tuple[str, str]:
         """Download cert from Key Vault once and cache PEM paths."""
-        with self._cert_lock:
-            return self._download_cert()
-
-    def _download_cert(self) -> tuple[str, str]:
         if self._cert_pem_path and self._key_pem_path:
             if os.path.exists(self._cert_pem_path) and os.path.exists(self._key_pem_path):
                 return self._cert_pem_path, self._key_pem_path
@@ -102,8 +92,6 @@ class IcmODataClient:
         pfx_data = base64.b64decode(secret.value)
 
         private_key, certificate, _ = pkcs12.load_key_and_certificates(pfx_data, None)
-        if private_key is None or certificate is None:
-            raise ValueError("Key Vault certificate must contain a certificate and private key")
 
         key_pem = private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -112,23 +100,17 @@ class IcmODataClient:
         )
         cert_pem = certificate.public_bytes(serialization.Encoding.PEM)
 
-        if self._cert_directory is None:
-            self._cert_directory = tempfile.TemporaryDirectory(prefix="icm_auth_")
-        cert_file = tempfile.NamedTemporaryFile(
-            delete=False, suffix=".pem", prefix="icm_cert_", dir=self._cert_directory.name,
-        )
+        cert_file = tempfile.NamedTemporaryFile(delete=False, suffix=".pem", prefix="icm_cert_")
         cert_file.write(cert_pem)
         cert_file.close()
 
-        key_file = tempfile.NamedTemporaryFile(
-            delete=False, suffix=".pem", prefix="icm_key_", dir=self._cert_directory.name,
-        )
+        key_file = tempfile.NamedTemporaryFile(delete=False, suffix=".pem", prefix="icm_key_")
         key_file.write(key_pem)
         key_file.close()
 
         self._cert_pem_path = cert_file.name
         self._key_pem_path = key_file.name
-        logger.info("Certificate loaded into a process-private temporary directory")
+        logger.info("Certificate written to %s, key to %s", self._cert_pem_path, self._key_pem_path)
         return self._cert_pem_path, self._key_pem_path
 
     def _get_session(self) -> requests.Session:
@@ -187,7 +169,8 @@ class IcmODataClient:
         Returns:
             A dict with 'success' (bool) and 'message' or 'error'.
         """
-        incident_id = validate_incident_id(incident_id)
+        if not incident_id or not incident_id.strip():
+            return {"success": False, "error": "incident_id is required"}
         if not text or not text.strip():
             return {"success": False, "error": "text is required"}
 
@@ -205,20 +188,22 @@ class IcmODataClient:
             if resp.status_code in (200, 201, 204):
                 return {"success": True, "message": f"Discussion entry posted to IcM {incident_id}"}
             else:
-                logger.error("ICM OData PATCH failed: status=%d", resp.status_code)
-                return {"success": False, "error": f"IcM returned HTTP {resp.status_code}"}
+                error_text = resp.text[:500] if resp.text else "(empty)"
+                logger.error("ICM OData POST failed: status=%d body=%s", resp.status_code, error_text)
+                return {"success": False, "error": f"HTTP {resp.status_code}: {error_text}"}
         except Exception as e:
-            logger.error("ICM OData post_discussion_entry(%s) failed (%s)", incident_id, type(e).__name__)
-            return {"success": False, "error": "IcM discussion update failed"}
+            logger.error("ICM OData post_discussion_entry(%s) failed: %s", incident_id, e)
+            return {"success": False, "error": str(e)}
 
     def get_incident(self, incident_id: str) -> Optional[dict]:
         """Fetch incident data by ID. Returns None on failure."""
-        incident_id = validate_incident_id(incident_id)
         uri = f"{_ICM_ENDPOINT}{self._api_prefix}/incidents({incident_id})"
         try:
             logger.info("ICM OData calling %s", uri)
             resp = self._request(uri)
             logger.info("ICM OData response: status=%d", resp.status_code)
+            if resp.status_code != 200:
+                logger.error("ICM OData response body: %s", resp.text[:1000])
             resp.raise_for_status()
             return resp.json()
         except Exception as e:
@@ -227,7 +212,6 @@ class IcmODataClient:
 
     def get_incident_discussion(self, incident_id: str) -> Optional[dict]:
         """Fetch discussion/description entries for an incident."""
-        incident_id = validate_incident_id(incident_id)
         uri = f"{_ICM_ENDPOINT}{self._api_prefix}/incidents({incident_id})/DescriptionEntries?/$inlinecount=allpages"
         try:
             resp = self._request(uri)
@@ -239,7 +223,6 @@ class IcmODataClient:
 
     def get_incident_rca(self, incident_id: str) -> Optional[dict]:
         """Fetch root cause analysis for an incident."""
-        incident_id = validate_incident_id(incident_id)
         uri = f"{_ICM_ENDPOINT}{self._api_prefix}/incidents({incident_id})/RootCause"
         try:
             resp = self._request(uri)
@@ -255,7 +238,6 @@ class IcmODataClient:
         Returns a combined dict with keys: incident, discussion, rca.
         Returns None if the base incident fetch fails.
         """
-        incident_id = validate_incident_id(incident_id)
         futures = {
             _odata_pool.submit(self.get_incident, incident_id): "incident",
             _odata_pool.submit(self.get_incident_discussion, incident_id): "discussion",
@@ -278,7 +260,6 @@ class IcmODataClient:
             "incident": results["incident"],
             "discussion": _extract_discussion_texts(results.get("discussion")),
             "rca": results.get("rca"),
-            "partial_errors": [key for key in ("discussion", "rca") if results.get(key) is None],
         }
 
 
@@ -360,7 +341,6 @@ def _format_live_incident(data: dict) -> dict:
         "discussion": data.get("discussion", []),
         "rca": data.get("rca"),
         "source": "icm-odata-live",
-        "partial_errors": data.get("partial_errors", []),
     }
 
 

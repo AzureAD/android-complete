@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 """
 Content sanitisation helpers for ICM discussion entries.
 
@@ -130,12 +128,9 @@ DEFAULT_MAX_ENTRY_LEN = 10_000
 
 def truncate_entry(text: str, max_len: int = DEFAULT_MAX_ENTRY_LEN) -> str:
     """Truncate a single text entry to *max_len* characters."""
-    if max_len < 0:
-        raise ValueError("max_len must not be negative")
     if len(text) <= max_len:
         return text
-    marker = "… [truncated]"
-    return text[:max(0, max_len - len(marker))] + marker[:max_len]
+    return text[:max_len] + "… [truncated]"
 
 
 # ---------------------------------------------------------------------------

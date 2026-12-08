@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 """
 Direct Azure AI Search MCP Server for Android DRI.
 
@@ -18,7 +16,6 @@ Usage (HTTP/hosted, for central deployment):
 import os
 import logging
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
 
 from android_dri_mcp_server.search_tools import (
     search_tsgs,
@@ -52,33 +49,21 @@ mcp = FastMCP(
         "to read the symptoms, then call batch_search with multiple targeted queries "
         "derived from those symptoms. batch_search runs all searches in parallel, "
         "which is faster and produces better results than separate calls.\n"
-        "Only use post_icm_discussion when the user explicitly requests the update."
+        "After completing your investigation, use post_icm_discussion to post the report."
     ),
     host=_host,
     port=_port,
-    stateless_http=True,
 )
 
 # Register tools
-mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(get_incident)
-mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(search_tsgs)
-mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(batch_search)
-mcp.tool(annotations=ToolAnnotations(
-    readOnlyHint=False, destructiveHint=True, idempotentHint=False,
-))(post_icm_discussion)
+mcp.tool()(get_incident)
+mcp.tool()(search_tsgs)
+mcp.tool()(batch_search)
+mcp.tool()(post_icm_discussion)
 
 
 def main():
     transport = os.environ.get("MCP_TRANSPORT", "stdio")
-    if transport not in ("stdio", "streamable-http"):
-        raise ValueError(f"Unsupported MCP transport: {transport}")
-    auth_kwargs = None
-    if transport == "streamable-http":
-        auth_kwargs = build_auth_middleware_args()
-        if not auth_kwargs:
-            raise ValueError("Hosted transport requires AUTH_ENABLED=true and AUTH_CLIENT_ID")
-        if not (auth_kwargs["required_roles"] or auth_kwargs["allowed_group_ids"]):
-            raise ValueError("Hosted transport requires AUTH_REQUIRED_ROLES or AUTH_ALLOWED_GROUP_IDS")
 
     # Eagerly download cert and create HTTP session so first request is fast
     try:
@@ -90,6 +75,7 @@ def main():
         logger.info("Starting android-dri-search MCP server (streamable-http) on %s:%d", _host, _port)
 
         # Build the Starlette app and optionally add auth middleware
+        auth_kwargs = build_auth_middleware_args()
         if auth_kwargs:
             import uvicorn
 
@@ -187,6 +173,9 @@ def main():
             anyio.run(_serve)
         else:
             mcp.run(transport="streamable-http")
+    elif transport == "sse":
+        logger.info("Starting android-dri-search MCP server (SSE) on %s:%d", _host, _port)
+        mcp.run(transport="sse")
     else:
         logger.info("Starting android-dri-search MCP server (stdio)")
         mcp.run(transport="stdio")

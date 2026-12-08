@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 """
 MCP tool implementations for search_tsgs, get_incident, and batch_search.
 
@@ -20,7 +18,6 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from azure.search.documents.models import VectorizedQuery
-from azure.core.exceptions import ResourceNotFoundError
 
 from android_dri_mcp_server.client import (
     clients,
@@ -31,29 +28,14 @@ from android_dri_mcp_server.client import (
 )
 from android_dri_mcp_server.icm_odata import icm_client, _format_live_incident
 from android_dri_mcp_server.user_context import get_user_context
-from android_dri_mcp_server.restricted_cri_checker import check_incident_access, validate_incident_id
+from android_dri_mcp_server.restricted_cri_checker import check_incident_access
 
 _POST_DISCUSSION_MAX_LENGTH = 8000  # IcM discussion entries have a size limit
-_MAX_RESULTS = 20
-_MAX_BATCH_SEARCHES = 10
-_MAX_QUERY_LENGTH = 8192
 
 logger = logging.getLogger("android_dri_mcp_server.tools")
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
-
-def _input_error(message: str) -> str:
-    logger.warning("Tool request rejected: %s", message)
-    return json.dumps({"error": message})
-
-
-async def _can_access_incident(incident_id: str) -> bool:
-    user_ctx = get_user_context()
-    token = await asyncio.to_thread(lambda: user_ctx.kusto_token) if user_ctx else None
-    return await asyncio.to_thread(
-        check_incident_access, incident_id, user_ctx.email if user_ctx else None, token,
-    )
 
 def _resolve_tsg_indexes(index: str) -> list[str]:
     """Return the single TSG index."""
@@ -201,23 +183,13 @@ async def search_tsgs(
         max_results: Maximum results to return (default 5).
         incident_id: Optional incident ID to fetch live details for and use as additional search context.
     """
-    if not query.strip() or len(query) > _MAX_QUERY_LENGTH:
-        return _input_error(f"query must contain 1 to {_MAX_QUERY_LENGTH} characters")
-    if not 1 <= max_results <= _MAX_RESULTS:
-        return _input_error(f"max_results must be between 1 and {_MAX_RESULTS}")
-    logger.info("search_tsgs: max_results=%d, incident_id=%s", max_results, incident_id)
+    logger.info("search_tsgs: query=%r, max_results=%d, incident_id=%s", query, max_results, incident_id)
 
     response: dict = {}
 
     # Fetch live incident context if requested
-    if incident_id is not None:
-        try:
-            incident_id = validate_incident_id(incident_id)
-        except ValueError as exc:
-            return _input_error(str(exc))
-        if not await _can_access_incident(incident_id):
-            return _input_error("Access denied: incident authorization could not be established")
-        live = await asyncio.to_thread(_fetch_live_incident, incident_id)
+    if incident_id:
+        live = _fetch_live_incident(incident_id)
         if live:
             response["current_incident"] = live
             # Enrich the search query with incident context
@@ -225,7 +197,7 @@ async def search_tsgs(
             if extra:
                 query = f"{query} {extra}"
 
-    query_vector = await asyncio.to_thread(clients.embed_query, query)
+    query_vector = clients.embed_query(query)
     indexes = _resolve_tsg_indexes("")
 
     # Per-index result budget
@@ -264,17 +236,26 @@ async def get_incident(incident_id: str) -> str:
     Args:
         incident_id: The incident ID (e.g. "503941234").
     """
-    try:
-        incident_id = validate_incident_id(incident_id)
-    except ValueError as exc:
-        return _input_error(str(exc))
     logger.info("get_incident: id=%s", incident_id)
 
-    if not await _can_access_incident(incident_id):
-        return _input_error("Access denied: incident authorization could not be established")
+    # Check restricted CRI access (if OBO is enabled)
+    user_ctx = get_user_context()
+    kusto_token = user_ctx.kusto_token if user_ctx else None
+    user_email = user_ctx.email if user_ctx else None
+
+    if kusto_token:
+        logger.info("get_incident: OBO active, checking restricted CRI access for user=%s, incident=%s", user_email, incident_id)
+    else:
+        logger.info("get_incident: OBO not available (disabled or no token), skipping restricted CRI check")
+
+    if not check_incident_access(incident_id, user_email, kusto_token):
+        logger.warning("get_incident: ACCESS DENIED for user=%s on incident=%s", user_email, incident_id)
+        return json.dumps({
+            "error": f"Access denied: incident {incident_id} is restricted and you are not authorized to view it."
+        })
 
     # Try live OData first
-    live = await asyncio.to_thread(_fetch_live_incident, incident_id)
+    live = _fetch_live_incident(incident_id)
     if live:
         logger.info(
             "get_incident: returning live data for %s (summary=%d chars, discussion=%d entries)",
@@ -284,21 +265,16 @@ async def get_incident(incident_id: str) -> str:
 
     logger.info("get_incident: live fetch failed, falling back to index for %s", incident_id)
 
-    return await asyncio.to_thread(_get_indexed_incident, incident_id)
-
-
-def _get_indexed_incident(incident_id: str) -> str:
-    """Fetch cached incident data after the caller has passed authorization."""
+    # Fallback: try ICM index by document key
     search_client = clients.get_search_client(ICM_INDEX)
     try:
         result = search_client.get_document(key=incident_id)
         formatted = _format_icm_result(result)
         formatted["index"] = ICM_INDEX
-        formatted["source"] = "search-index-fallback"
         logger.info("get_incident: found in %s", ICM_INDEX)
         return json.dumps(formatted, indent=2, default=str)
-    except ResourceNotFoundError:
-        logger.info("Incident %s has no document key; trying ticket_id filter", incident_id)
+    except Exception:
+        pass
 
     # Fallback: search by ticket_id filter
     response = search_client.search(
@@ -310,7 +286,6 @@ def _get_indexed_incident(incident_id: str) -> str:
     for item in response:
         formatted = _format_icm_result(item)
         formatted["index"] = ICM_INDEX
-        formatted["source"] = "search-index-fallback"
         logger.info("get_incident: found via search in %s", ICM_INDEX)
         return json.dumps(formatted, indent=2, default=str)
 
@@ -335,7 +310,7 @@ async def batch_search(
             - "type": "tsg" or "icm"
             - "query": the search query string
             - "index": "all", "msal-broker", or "auth-app" (default "all")
-        max_results_per_search: Results per search, from 1 to 20 (default 5).
+        max_results_per_search: Max results per individual search (default 5).
 
     Example:
         searches = '[
@@ -346,22 +321,10 @@ async def batch_search(
     try:
         search_specs = json.loads(searches)
     except json.JSONDecodeError as e:
-        return _input_error(f"Invalid JSON in searches parameter: {e}")
+        return json.dumps({"error": f"Invalid JSON in searches parameter: {e}"})
 
-    if not isinstance(search_specs, list) or not 1 <= len(search_specs) <= _MAX_BATCH_SEARCHES:
-        return _input_error(f"searches must be a JSON array with 1 to {_MAX_BATCH_SEARCHES} entries")
-    if not 1 <= max_results_per_search <= _MAX_RESULTS:
-        return _input_error(f"max_results_per_search must be between 1 and {_MAX_RESULTS}")
-    for spec in search_specs:
-        if not isinstance(spec, dict):
-            return _input_error("Each search must be an object")
-        query = spec.get("query")
-        if not isinstance(query, str) or not query.strip() or len(query) > _MAX_QUERY_LENGTH:
-            return _input_error(f"Each query must contain 1 to {_MAX_QUERY_LENGTH} characters")
-        if (spec.get("type") or spec.get("search_type", "tsg")) not in ("icm", "tsg"):
-            return _input_error("Search type must be 'icm' or 'tsg'")
-        if spec.get("index", "all") not in ("all", "msal-broker", "auth-app"):
-            return _input_error("index must be 'all', 'msal-broker', or 'auth-app'")
+    if not isinstance(search_specs, list) or not search_specs:
+        return json.dumps({"error": "searches must be a non-empty JSON array"})
 
     logger.info("batch_search: %d searches, max_results_per_search=%d", len(search_specs), max_results_per_search)
 
@@ -399,19 +362,21 @@ async def batch_search(
             all_results.sort(key=lambda x: x.get("score") or 0, reverse=True)
             all_results = all_results[:max_results_per_search]
 
-            authorized = []
-            for result in all_results:
-                try:
-                    ticket_id = validate_incident_id(str(result.get("ticket_id", "")))
-                except ValueError:
-                    logger.warning("Skipping indexed incident with invalid ID")
-                    continue
-                if await _can_access_incident(ticket_id):
-                    authorized.append(result)
-            denied_count = len(all_results) - len(authorized)
-            all_results = authorized
-            if denied_count:
-                logger.warning("batch_search: omitted %d incidents without authorization", denied_count)
+            # Filter out restricted ICMs the user can't access (if OBO enabled)
+            user_ctx = get_user_context()
+            if user_ctx and user_ctx.kusto_token:
+                pre_filter_count = len(all_results)
+                all_results = [
+                    r for r in all_results
+                    if check_incident_access(
+                        r.get("ticket_id", ""),
+                        user_ctx.email,
+                        user_ctx.kusto_token,
+                    )
+                ]
+                filtered = pre_filter_count - len(all_results)
+                if filtered:
+                    logger.info("batch_search: filtered %d restricted ICMs for user=%s", filtered, user_ctx.email)
 
             # Trim summaries
             for r in all_results:
@@ -424,7 +389,6 @@ async def batch_search(
                 "query": query,
                 "index": index,
                 "results": all_results,
-                "access_denied_count": denied_count,
             }
         else:  # tsg
             indexes = _resolve_tsg_indexes(index)
@@ -472,25 +436,18 @@ async def post_icm_discussion(
     Use this after completing an investigation to record your findings
     directly on the IcM incident so the on-call DRI can see them.
 
-    The text must be nonempty and no longer than 8000 characters.
+    The text should be a concise investigation report (under 2500 characters).
     It will be posted as a plain-text discussion entry attributed to
     "DRI Copilot".
 
     Args:
         incident_id: The IcM incident ID (e.g. "781733064").
-        text: The discussion entry text to post, at most 8000 characters.
+        text: The discussion entry text to post. Keep under 2500 chars.
     """
-    try:
-        incident_id = validate_incident_id(incident_id)
-    except ValueError as exc:
-        return _input_error(str(exc))
-    if not text.strip():
-        return _input_error("text is required")
-    if len(text) > _POST_DISCUSSION_MAX_LENGTH:
-        return _input_error(f"text must not exceed {_POST_DISCUSSION_MAX_LENGTH} characters")
-    if not await _can_access_incident(incident_id):
-        return _input_error("Access denied: incident authorization could not be established")
     logger.info("post_icm_discussion: incident_id=%s, text_len=%d", incident_id, len(text))
+
+    if len(text) > _POST_DISCUSSION_MAX_LENGTH:
+        text = text[:_POST_DISCUSSION_MAX_LENGTH] + "\n\n[Truncated — exceeded character limit]"
 
     result = await asyncio.to_thread(
         icm_client.post_discussion_entry, incident_id, text

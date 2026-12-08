@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 """
 Azure AI Search + OpenAI embedding client used by all search tools.
 
@@ -9,7 +7,6 @@ via DefaultAzureCredential and query embedding via Azure OpenAI.
 
 import os
 import logging
-import hashlib
 from typing import List, Optional
 
 import requests as _requests
@@ -17,6 +14,8 @@ import urllib3.util.retry as _urllib3_retry
 from azure.identity import DefaultAzureCredential
 from azure.core.pipeline.transport import RequestsTransport
 from azure.search.documents import SearchClient
+from azure.search.documents.indexes import SearchIndexClient
+from azure.search.documents.models import VectorizedQuery
 from openai import AzureOpenAI
 
 logger = logging.getLogger("android_dri_mcp_server.client")
@@ -128,7 +127,7 @@ class SearchClients:
 
     def embed_query(self, text: str) -> List[float]:
         """Embed a query string, returning a vector of floats. Results are cached."""
-        cache_key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        cache_key = text[:500]  # truncate for cache key
         if cache_key in self._embedding_cache:
             return self._embedding_cache[cache_key]
 
@@ -138,8 +137,6 @@ class SearchClients:
             model=self.embedding_deployment,
         )
         embedding = response.data[0].embedding
-        if len(self._embedding_cache) >= 1024:
-            self._embedding_cache.pop(next(iter(self._embedding_cache)))
         self._embedding_cache[cache_key] = embedding
         return embedding
 

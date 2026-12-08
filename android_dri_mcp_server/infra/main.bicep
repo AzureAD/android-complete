@@ -1,5 +1,3 @@
-// Copyright (c) Microsoft Corporation. All rights reserved.
-// Licensed under the MIT License.
 // ── android-dri-mcp-server: Azure Container Apps deployment ────────────────
 // Deploys the android_dri_mcp_server as a centrally-hosted MCP server so any
 // team member can use it without local Python setup.
@@ -19,16 +17,12 @@ param imageName string
 @description('ACR login server used to pull the image, e.g. myacr.azurecr.io')
 param acrLoginServer string
 
-@description('Tenant ID used to validate incoming Entra tokens.')
-param authTenantId string = tenant().tenantId
+@description('ACR admin username for image pull.')
+param acrUsername string
 
-@minLength(1)
-@description('App registration client ID used as the token audience.')
-param authClientId string
-
-@minLength(1)
-@description('Comma-separated group object IDs authorized to use the service.')
-param allowedGroupIds string
+@secure()
+@description('ACR admin password for image pull.')
+param acrPassword string
 
 @description('Azure AI Search endpoint URL.')
 param azureSearchEndpoint string = 'https://msalandroiddricopilotsearch.search.windows.net'
@@ -87,10 +81,18 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
         targetPort: 8080
         transport: 'auto'
       }
+      // Pull image from ACR using admin credentials
+      secrets: [
+        {
+          name: 'acr-password'
+          value: acrPassword
+        }
+      ]
       registries: [
         {
           server: acrLoginServer
-          identity: identity.id
+          username: acrUsername
+          passwordSecretRef: 'acr-password'
         }
       ]
     }
@@ -100,19 +102,13 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
           name: 'mcp-server'
           image: imageName
           env: [
-            { name: 'MCP_TRANSPORT', value: 'streamable-http' }
+            { name: 'MCP_TRANSPORT', value: 'sse' }
             { name: 'MCP_HOST', value: '0.0.0.0' }
             { name: 'MCP_PORT', value: '8080' }
             { name: 'AZURE_SEARCH_ENDPOINT', value: azureSearchEndpoint }
             { name: 'AZURE_OPENAI_ENDPOINT', value: azureOpenAIEndpoint }
             // Tell DefaultAzureCredential which managed identity to use
             { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
-            { name: 'AUTH_ENABLED', value: 'true' }
-            { name: 'AUTH_CLIENT_ID', value: authClientId }
-            { name: 'AUTH_TENANT_ID', value: authTenantId }
-            { name: 'AUTH_ALLOWED_GROUP_IDS', value: allowedGroupIds }
-            { name: 'ICM_USE_CERTIFICATE', value: 'false' }
-            { name: 'OBO_ENABLED', value: 'false' }
           ]
           resources: {
             cpu: json('0.5')

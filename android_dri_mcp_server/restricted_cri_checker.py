@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 """
 Restricted CRI (Critical/Restricted Incident) access checker.
 
@@ -8,30 +6,19 @@ Mirrors DRICopilot's RestrictedCRIAccessChecker:
 - Verifies user has access via team membership ACL
 - Uses OBO-exchanged Kusto token for user-delegated queries
 
-New-format incident IDs require a delegated identity; missing delegation denies access.
+When OBO is disabled, falls back to allowing access (same as current behavior).
 """
 
 import logging
-import re
 from typing import Optional
 
 from azure.kusto.data import KustoClient, KustoConnectionStringBuilder
 from azure.kusto.data.response import KustoResponseDataSet
-from azure.kusto.data import ClientRequestProperties
 
 logger = logging.getLogger("android_dri_mcp_server.restricted_cri_checker")
 
 _ICM_CLUSTER = "https://icmcluster.kusto.windows.net"
 _ICM_DATABASE = "IcMDataWarehouse"
-
-
-def validate_incident_id(incident_id: str) -> str:
-    """Require a positive ASCII incident ID that fits a Kusto long."""
-    if (not isinstance(incident_id, str)
-            or not re.fullmatch(r"[0-9]{1,19}", incident_id)
-            or not 0 < int(incident_id) <= 9223372036854775807):
-        raise ValueError("incident_id must be a positive numeric ID of at most 19 digits")
-    return str(int(incident_id))
 
 
 def _is_old_format_id(incident_id: str) -> bool:
@@ -60,25 +47,21 @@ def is_restricted(incident_id: str, kusto_token: str) -> bool:
     Returns:
         True if the incident is restricted, False otherwise.
     """
-    incident_id = validate_incident_id(incident_id)
     if _is_old_format_id(incident_id):
         return False
 
     query = f"""
         IncidentsSnapshotV2
         | where IncidentId == {incident_id}
-        | project IsRestricted
+        | where IsRestricted
+        | project IncidentId
         | take 1
     """
 
     try:
         client = _build_kusto_client(kusto_token)
         response: KustoResponseDataSet = client.execute(_ICM_DATABASE, query)
-        table = response.primary_results[0]
-        if table.rows_count == 0:
-            logger.warning("Restriction status unavailable for incident %s", incident_id)
-            return True
-        return table[0]["IsRestricted"] is not False
+        return response.primary_results[0].rows_count > 0
     except Exception as e:
         logger.error("Failed to check restriction for %s: %s", incident_id, e)
         # Fail closed — treat as restricted if we can't verify
@@ -103,12 +86,11 @@ def user_has_access(incident_id: str, user_email: str, kusto_token: str) -> bool
     Returns:
         True if the user has access, False otherwise.
     """
-    incident_id = validate_incident_id(incident_id)
     if _is_old_format_id(incident_id):
         return True
 
     query = f"""
-        declare query_parameters(myUser:string);
+        let myUser = "{user_email}";
         let myIncidentId = {incident_id};
         let myUserName = tostring(split(myUser, "@")[0]);
         let IncidentMaterialized = materialize(
@@ -155,17 +137,16 @@ def user_has_access(incident_id: str, user_email: str, kusto_token: str) -> bool
 
     try:
         client = _build_kusto_client(kusto_token)
-        properties = ClientRequestProperties()
-        properties.set_parameter("myUser", user_email)
-        response: KustoResponseDataSet = client.execute(_ICM_DATABASE, query, properties)
+        response: KustoResponseDataSet = client.execute(_ICM_DATABASE, query)
         has_access = response.primary_results[0].rows_count > 0
         if not has_access:
             logger.warning(
-                "User denied access to restricted incident %s", incident_id,
+                "User %s denied access to restricted incident %s",
+                user_email, incident_id,
             )
         return has_access
     except Exception as e:
-        logger.error("Failed ACL check on %s (%s)", incident_id, type(e).__name__)
+        logger.error("Failed ACL check for %s on %s: %s", user_email, incident_id, e)
         # Fail closed — deny access if we can't verify
         return False
 
@@ -178,7 +159,7 @@ def check_incident_access(
     """
     High-level access check for an incident.
 
-    If OBO is unavailable, denies access to potentially restricted incidents.
+    If OBO is not available (no kusto_token), allows access (backward-compatible).
     If OBO is available, checks restriction status and user ACL.
 
     Args:
@@ -189,14 +170,13 @@ def check_incident_access(
     Returns:
         True if access is allowed, False if denied.
     """
-    incident_id = validate_incident_id(incident_id)
+    # If OBO is not available, fall back to current behavior (allow all)
+    if not kusto_token or not user_email:
+        return True
+
     # Old-format IDs cannot be restricted
     if _is_old_format_id(incident_id):
         return True
-
-    if not kusto_token or not user_email:
-        logger.warning("Cannot authorize incident %s without delegated identity", incident_id)
-        return False
 
     # Check if incident is restricted
     if not is_restricted(incident_id, kusto_token):

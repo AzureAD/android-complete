@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 # assign-roles.ps1
 #
 # Run this ONCE after deploying the Container App to grant the managed identity
@@ -30,11 +28,7 @@ param(
     [string]$OpenAIAccountName
 )
 
-$ErrorActionPreference = 'Stop'
 $subscriptionId = az account show --query id -o tsv
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($subscriptionId)) {
-    throw 'Unable to resolve Azure subscription.'
-}
 
 $searchScope = "/subscriptions/$subscriptionId/resourceGroups/$SearchResourceGroup/providers/Microsoft.Search/searchServices/$SearchServiceName"
 $openAIScope  = "/subscriptions/$subscriptionId/resourceGroups/$OpenAIResourceGroup/providers/Microsoft.CognitiveServices/accounts/$OpenAIAccountName"
@@ -45,7 +39,6 @@ az role assignment create `
     --assignee-principal-type ServicePrincipal `
     --role "Search Index Data Reader" `
     --scope $searchScope
-if ($LASTEXITCODE -ne 0) { throw 'Search role assignment failed.' }
 
 Write-Host "Assigning 'Cognitive Services OpenAI User' on $OpenAIAccountName ..."
 az role assignment create `
@@ -53,6 +46,5 @@ az role assignment create `
     --assignee-principal-type ServicePrincipal `
     --role "Cognitive Services OpenAI User" `
     --scope $openAIScope
-if ($LASTEXITCODE -ne 0) { throw 'OpenAI role assignment failed.' }
 
 Write-Host "Done. Role assignments complete."

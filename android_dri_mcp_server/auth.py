@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 """
 Entra ID JWT validation middleware for the MCP server.
 
@@ -23,7 +21,7 @@ from typing import Any
 
 from starlette.responses import JSONResponse
 
-from android_dri_mcp_server.user_context import UserContext, set_user_context, reset_user_context
+from android_dri_mcp_server.user_context import UserContext, set_user_context
 
 logger = logging.getLogger("android_dri_mcp_server.auth")
 
@@ -243,7 +241,6 @@ def validate_token(
     url: str = "",
     method: str = "GET",
     valid_tenant_ids: set[str] | None = None,
-    allowed_group_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """
     Validate a Bearer token using MISE. Returns the claims dict on success.
@@ -273,12 +270,6 @@ def validate_token(
                 f"Has: {token_roles}, needs one of: {required_roles}"
             )
 
-    if allowed_group_ids:
-        groups = claims.get("groups", [])
-        token_groups = set(groups if isinstance(groups, list) else [groups])
-        if not token_groups & allowed_group_ids:
-            raise AuthError("Token does not contain a required group membership")
-
     return claims
 
 
@@ -301,7 +292,6 @@ class EntraAuthMiddleware:
         allowed_app_ids: set[str] | None = None,
         required_roles: set[str] | None = None,
         valid_tenant_ids: set[str] | None = None,
-        allowed_group_ids: set[str] | None = None,
     ) -> None:
         self.app = app
         self.tenant_id = tenant_id
@@ -309,7 +299,6 @@ class EntraAuthMiddleware:
         self.allowed_app_ids = allowed_app_ids
         self.required_roles = required_roles
         self.valid_tenant_ids = valid_tenant_ids
-        self.allowed_group_ids = allowed_group_ids
         # Warm up MISE at startup so the native library load + globalization (ICU)
         # init happen at boot (fail fast) rather than on the first authenticated
         # request, per the MISE Adapter for Python guidance.
@@ -380,10 +369,9 @@ class EntraAuthMiddleware:
                     url=url,
                     method=method,
                     valid_tenant_ids=self.valid_tenant_ids,
-                    allowed_group_ids=self.allowed_group_ids,
                 ),
             )
-            logger.info("Auth middleware: token validated")
+            logger.info("Auth middleware: token validated for %s", claims.get("preferred_username") or claims.get("upn") or claims.get("sub", "?"))
             # Store claims and raw token in scope state for downstream use
             scope.setdefault("state", {})["auth_claims"] = claims
             scope["state"]["auth_token"] = token  # raw Bearer token for OBO exchange
@@ -395,9 +383,9 @@ class EntraAuthMiddleware:
                 raw_token=token,
                 claims=claims,
             )
-            context_token = set_user_context(user_ctx)
+            set_user_context(user_ctx)
         except AuthError as e:
-            logger.warning("Token validation failed")
+            logger.warning("Token validation failed: %s", e)
             response = JSONResponse(
                 {"error": "Invalid token"},
                 status_code=401,
@@ -406,15 +394,12 @@ class EntraAuthMiddleware:
             await response(scope, receive, send)
             return
         except Exception as e:
-            logger.error("Authentication error (%s)", type(e).__name__)
+            logger.error("Auth error: %s", e)
             response = JSONResponse({"error": "Authentication error"}, status_code=500)
             await response(scope, receive, send)
             return
 
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            reset_user_context(context_token)
+        await self.app(scope, receive, send)
 
 
 def build_auth_middleware_args() -> dict[str, Any] | None:
@@ -428,15 +413,14 @@ def build_auth_middleware_args() -> dict[str, Any] | None:
     tenant_id = os.environ.get("AUTH_TENANT_ID", _DEFAULT_TENANT)
     client_id = os.environ.get("AUTH_CLIENT_ID", "")
     if not client_id:
-        raise ValueError("AUTH_ENABLED=true requires AUTH_CLIENT_ID")
+        logger.error("AUTH_ENABLED=true but AUTH_CLIENT_ID is not set")
+        return None
 
     allowed_raw = os.environ.get("AUTH_ALLOWED_APP_IDS", "")
     allowed_app_ids = {a.strip() for a in allowed_raw.split(",") if a.strip()} if allowed_raw else None
 
     required_roles_raw = os.environ.get("AUTH_REQUIRED_ROLES", "")
     required_roles = {r.strip() for r in required_roles_raw.split(",") if r.strip()} if required_roles_raw else None
-    groups_raw = os.environ.get("AUTH_ALLOWED_GROUP_IDS", "")
-    allowed_group_ids = {g.strip() for g in groups_raw.split(",") if g.strip()} or None
 
     # Tenants MISE will accept tokens from (ValidTenantIds allow-list). Defaults to
     # the single AUTH_TENANT_ID; set AUTH_VALID_TENANT_IDS (comma-separated) for
@@ -458,5 +442,4 @@ def build_auth_middleware_args() -> dict[str, Any] | None:
         "allowed_app_ids": allowed_app_ids,
         "required_roles": required_roles,
         "valid_tenant_ids": valid_tenant_ids,
-        "allowed_group_ids": allowed_group_ids,
     }

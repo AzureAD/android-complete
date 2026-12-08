@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
 """
 OBO (On-Behalf-Of) token exchanger for the MCP server.
 
@@ -99,8 +97,6 @@ class OBOTokenExchanger:
 
             # Extract private key and certificate from PFX
             private_key, certificate, _ = pkcs12.load_key_and_certificates(pfx_data, None)
-            if private_key is None or certificate is None:
-                raise ValueError("Key Vault certificate must contain a certificate and private key")
 
             self._private_key_pem = private_key.private_bytes(
                 encoding=serialization.Encoding.PEM,
@@ -171,11 +167,12 @@ class OBOTokenExchanger:
                 return result["access_token"]
             else:
                 error = result.get("error", "unknown")
-                logger.error("OBO exchange failed: %s", error)
+                error_desc = result.get("error_description", "")
+                logger.error("OBO exchange failed: %s — %s", error, error_desc)
                 return None
 
         except Exception as e:
-            logger.error("OBO exchange failed (%s)", type(e).__name__)
+            logger.error("OBO exchange exception: %s", e, exc_info=True)
             return None
 
 

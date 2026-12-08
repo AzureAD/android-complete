@@ -1,6 +1,5 @@
-# Copyright (c) Microsoft Corporation. All rights reserved.
-# Licensed under the MIT License.
-# Runtime dependencies; MISE is installed separately from the approved private wheel.
+# android_dri_mcp_server dependencies
+# All are already installed in the project venv; listed here for reference.
 # Keep the SDK on the tested 1.x API; 1.30.0 includes mcp.server.fastmcp.
 mcp==1.30.0
 PyJWT[crypto]>=2.15.0
