@@ -115,7 +115,7 @@ phases:
     name: "Machine Cleanup & Teardown"
     depends_on: [partner]
     steps:
-      - { id: remove_local_autostart, name: "Remove local auto-start & wake-drain scheduled tasks", kind: human_action, depends_on: [partner.review_times] }
+      - { id: remove_local_autostart, name: "Remove local auto-start & wake-drain tasks", kind: human_action, depends_on: [partner.review_times] }
 
 
 

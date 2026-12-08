@@ -164,7 +164,7 @@ def test_every_surface_operates_cleanly_with_zero_automations(tmp_path, monkeypa
                 "load_step_defaults",
                 return_value={
                     f"preflight.{sid}": {"outcome": "done", "note": "synthetic handler"}
-                    for sid in ("breaking", "cg", "oneauth_access", "cron")
+                    for sid in ("lockdown", "breaking", "cg", "oneauth_access", "cron")
                 },
             ):
                 code, out = call(tmp_path, capsys, surface, "--json", "--as-of", "2026-12-02")
@@ -211,7 +211,7 @@ def test_scheduled_and_interactive_share_same_state_machine(tmp_path, capsys):
         "load_step_defaults",
         return_value={
             f"preflight.{sid}": {"outcome": "done", "note": "synthetic handler"}
-            for sid in ("breaking", "cg", "oneauth_access", "cron")
+            for sid in ("lockdown", "breaking", "cg", "oneauth_access", "cron")
         },
     ):
         code = cli.main(
@@ -372,7 +372,7 @@ def test_concurrent_morning_drain_and_interactive_session_never_collide_or_doubl
             "preflight.flight_reminder": {"send_to": "me"},
             **{
                 f"preflight.{sid}": {"outcome": "done", "note": "synthetic handler"}
-                for sid in ("breaking", "cg", "oneauth_access", "cron")
+                for sid in ("lockdown", "breaking", "cg", "oneauth_access", "cron")
             },
         },
     )

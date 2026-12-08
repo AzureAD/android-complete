@@ -169,9 +169,7 @@ def cmd_record_bugbash_chat(args):
     if res.kind == "blocked":
         print(f"Chat binding blocked: {res.message}")
         return 1
-    rec = orch.state.get_step("bug_bash", "activate_chat")
-    rec.data = chat_data
-    orch.state.set_step("bug_bash", "activate_chat", rec)
+    orch.annotate_step("bug_bash", "activate_chat", data=chat_data)
     C.save_state(orch.state, args.runs_root, args.release)
     C.emit(args.runs_root, args.release,
            f"[ok] activate_chat: {'owner-attested' if chat_link else 'native-connector-verified'} "

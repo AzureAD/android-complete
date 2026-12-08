@@ -280,6 +280,7 @@ export class ReleaseBridge extends EventEmitter {
 
     this.schedulerTimer = null;
     this.schedulerTickInFlight = false;
+    this.keepAwakeProc = null;
     this.schedulerState = {
       enabled: true,
       window: DEFAULT_SCHEDULE_WINDOW,
@@ -362,6 +363,7 @@ export class ReleaseBridge extends EventEmitter {
       this.schedulerState.window = window.trim();
     }
     const updated = await this.saveSchedulerState();
+    this._syncKeepAwake();
     this.emit('scheduler_tick', { scheduler: updated, reason: 'config_changed' });
     return updated;
   }
@@ -767,12 +769,72 @@ export class ReleaseBridge extends EventEmitter {
       this.checkAndRunScheduledDrain().catch(() => {});
     }, this.schedulerIntervalMs);
     this.schedulerTimer.unref?.();
+    this._syncKeepAwake();
   }
 
   stopScheduler() {
     if (this.schedulerTimer) {
       clearInterval(this.schedulerTimer);
       this.schedulerTimer = null;
+    }
+    this.stopKeepAwake();
+  }
+
+  _syncKeepAwake() {
+    if (process.platform !== 'win32' || this.rpcHandler) return;
+    if (this.schedulerTimer && this.schedulerState.enabled) {
+      this.startKeepAwake();
+    } else {
+      this.stopKeepAwake();
+    }
+  }
+
+  startKeepAwake() {
+    if (process.platform !== 'win32' || this.rpcHandler || this.keepAwakeProc) return;
+    const releaseAgentRoot = this.getReleaseAgentRoot?.();
+    if (!releaseAgentRoot) return;
+    const scriptPath = path.join(releaseAgentRoot, 'setup', 'keep-awake-ac.ps1');
+    if (!fsSync.existsSync(scriptPath)) return;
+    try {
+      const child = this.spawnImpl(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-WindowStyle',
+          'Hidden',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          scriptPath,
+          '-ParentPid',
+          String(process.pid),
+        ],
+        {
+          cwd: releaseAgentRoot,
+          stdio: 'ignore',
+          windowsHide: true,
+        }
+      );
+      child.unref?.();
+      child.on('exit', () => {
+        if (this.keepAwakeProc === child) this.keepAwakeProc = null;
+      });
+      child.on('error', () => {
+        if (this.keepAwakeProc === child) this.keepAwakeProc = null;
+      });
+      this.keepAwakeProc = child;
+    } catch {
+      this.keepAwakeProc = null;
+    }
+  }
+
+  stopKeepAwake() {
+    if (this.keepAwakeProc) {
+      const proc = this.keepAwakeProc;
+      this.keepAwakeProc = null;
+      try {
+        proc.kill();
+      } catch {}
     }
   }
 

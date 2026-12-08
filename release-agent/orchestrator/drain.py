@@ -1203,10 +1203,25 @@ def _auto_launch_localization_if_ready(
     if rec.status != "pending":
         return False
 
-    import contextlib
-    import io
+    from copy import deepcopy
     from types import SimpleNamespace
-    from orchestrator.commands import localization as loc_cmd
+    import steps as steps_pkg
+    from orchestrator import write_review as W
+    from orchestrator.outcomes import Blocked, Done
+    from tools import localization as loc_provider
+
+    loc_mod = steps_pkg.get_step("ccd", "localization")
+    if loc_mod is None:
+        return False
+    cfg = deepcopy(getattr(loc_mod, "CONFIG", {}))
+
+    def _make_plan(command, summary, ops, binding):
+        return W.WritePlan(
+            command,
+            summary,
+            tuple(W.WriteOperation(name, target, content) for name, target, content in ops),
+            binding,
+        )
 
     args = SimpleNamespace(
         runs_root=runs_root,
@@ -1223,12 +1238,52 @@ def _auto_launch_localization_if_ready(
         branch=None,
         source_version=None,
         variable=[],
-        started_at=None,
-        run_url=None,
     )
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        loc_cmd.cmd_launch_localization(args)
+    try:
+        authorization = W.authorize(
+            args,
+            orch,
+            "ccd",
+            "localization",
+            lambda: loc_provider.plan_launch(orch, cfg, plan_factory=_make_plan),
+            auto_approved_by="localization-automation",
+        )
+    except ValueError:
+        return False
+
+    try:
+        authorization.validate()
+        build = loc_provider.trigger(authorization.plan.operations[0])
+        authorization.validate()
+        plan = loc_provider.receipt_plan(orch, cfg, build, plan_factory=_make_plan)
+        if plan.as_dict() != authorization.plan.as_dict():
+            raise ValueError("Localization build receipt differs from the authorized launch")
+        step = orch.state.get_step("ccd", "localization")
+        started_at = loc_provider.receipt_time(build, step)
+        target = plan.operations[0].target
+        build_id = str(build["id"])
+        run_url = f"{target['org']}/{target['project']}/_build?buildId={build_id}"
+        data = deepcopy(step.data)
+        data.update(build_id=build_id, started_at=started_at, run_url=run_url)
+        orch.settle_execution(
+            "ccd",
+            "localization",
+            authorization.execution_id,
+            Done(
+                f"Queued localization build #{build_id}.",
+                by="external",
+                links=[{"name": f"Localization build #{build_id}", "url": run_url}],
+            ),
+            data=data,
+        )
+        C.save_state(orch.state, runs_root, release)
+    except Exception as exc:  # noqa: BLE001
+        note = (
+            f"Localization launch uncertain: {exc}. Do not trigger again. Inspect ADO and use "
+            "record-localization-run for a matching receipt, or explicit owner resolution."
+        )
+        orch.settle_execution("ccd", "localization", authorization.execution_id, Blocked(note))
+        C.save_state(orch.state, runs_root, release)
     return True
 
 

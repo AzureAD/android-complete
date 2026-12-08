@@ -28,7 +28,7 @@ Running `.\setup\verify-env.ps1` (or `.\start-console.cmd` for the first time) a
 
 1. **`AndroidReleaseConsole-AutoStart`** *(At Logon)* — starts `http://localhost:4317/` silently in the background whenever you sign into Windows, so you never have to run `start-console.cmd` each morning.
 2. **`AndroidReleaseConsole-WakeDrain`** *(Daily `07:00, 09:00, 11:00, 13:00, 15:00, 17:00, 19:00`, `WakeToRun = True`)* — runs `.\setup\wake-drain.ps1`, waking the PC from Modern Standby, ensuring `:4317` is running, and triggering `POST /api/releases/scheduler/tick` (logged to `..\.release-runs\autostart.log`).
-3. **AC Wake Timers (`RTCWAKE = Enable`)** — enables Windows wake timers on AC power only (battery remains disabled) so scheduled drains fire on time while your laptop is locked.
+3. **AC-Only Keep-Awake (`setup\keep-awake-ac.ps1`)** — on Windows 11 Modern Standby (`S0`) laptops, `server.mjs` automatically holds `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` while Auto-Drain is enabled and the laptop is plugged into AC power (display still turns off and locks normally; automatically released on battery or when Auto-Drain is paused).
 
 **Requirements for locked-PC runs:** keep the laptop **plugged in (AC power)**, **locked** (not shut down, hibernated, or signed out), and signed into corporate VPN / `az login` / Agency.
 

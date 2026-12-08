@@ -849,12 +849,14 @@ def evaluate_and_deliver_partner_status(
     selection = orch.scheduling()
     phase_order = [p.id for p in orch.workflow.phases]
     frontier_id = selection.frontier.id if selection.frontier else None
+    frontier_due = bool(frontier_id and selection.phase(frontier_id).due)
 
     if (
         not orch.gate.signed
         or state.halt
         or state.cancellation
         or frontier_id not in ("build_verify", "bug_bash", "finalize")
+        or not frontier_due
         or state.is_done("finalize", "final_status_email")
     ):
         return {"sent": False, "due": False, "reason": "outside_active_sdk_window"}
@@ -1142,8 +1144,7 @@ def send_partner_update_now(
     ms_sig = milestone_signature(composed["model"]["milestones"])
     logical_id = f"partner-status:manual:{now_utc.strftime('%Y%m%dT%H%M%SZ')}"
     scope = {
-        "kind": "phase",
-        "phase": frontier_id,
+        "kind": "release",
         "date": orch.now_local.date().isoformat(),
         "release_matches": {"ccd": state.ccd},
     }

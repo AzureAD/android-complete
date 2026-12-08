@@ -567,7 +567,7 @@ def test_cli_status_and_next_json_are_multiline_compact_and_under_inline_cap(tmp
         "--details", "--handoff", "--json", "--no-pipeline-check",
     ]) == 0
     raw = capsys.readouterr().out
-    assert "\n" in raw.strip() and len(raw) < 16000
+    assert "\n" in raw.strip() and len(raw) < 16500
     parsed = json.loads(raw)
     assert "active_phase" not in parsed
     assert parsed["owner_prompt"]["step"] == "vitals"

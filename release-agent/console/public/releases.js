@@ -392,7 +392,9 @@ export class ReleasesController {
           this.scheduler = payload.scheduler;
           this.renderHeader();
           this.renderBoard();
-          if (this.activeBoardTab === 'journal') this.renderDrainJournal();
+          if (this.activeSubTab === 'comms' || this.activeSubTab === 'activity') {
+            this.renderDrainJournal();
+          }
         }
         if (Array.isArray(payload.drainedReleases) && payload.drainedReleases.length > 0) {
           showToast(
@@ -1546,7 +1548,20 @@ export class ReleasesController {
     `;
 
     if (this.els.commsPane) {
+      const activeEl = document.activeElement;
+      const wasEditingNote = activeEl && activeEl.id === 'partnerOwnerNoteInput';
+      const selStart = wasEditingNote ? activeEl.selectionStart : null;
+      const selEnd = wasEditingNote ? activeEl.selectionEnd : null;
       this.els.commsPane.innerHTML = commsHtml;
+      if (wasEditingNote) {
+        const nextTa = document.getElementById('partnerOwnerNoteInput');
+        if (nextTa) {
+          nextTa.focus();
+          if (typeof selStart === 'number' && typeof selEnd === 'number') {
+            nextTa.setSelectionRange(selStart, selEnd);
+          }
+        }
+      }
     }
     pane.innerHTML = activityHtml;
   }

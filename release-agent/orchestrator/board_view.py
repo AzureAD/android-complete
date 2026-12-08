@@ -452,12 +452,14 @@ def _build_drain_journal(
     except Exception:  # noqa: BLE001
         partner_actual_to = [st.owner_email] if (active_profile == "test" and st.owner_email) else list(prod_partner_to)
     frontier_id = selection.frontier.id if selection.frontier else None
+    frontier_due = bool(frontier_id and selection.phase(frontier_id).due)
     partner_final_done = st.is_done("finalize", "final_status_email")
     partner_active = (
         bool(orch.gate.signed)
         and not st.halt
         and not st.cancellation
         and frontier_id in ("build_verify", "bug_bash", "finalize")
+        and frontier_due
         and not partner_final_done
     )
     bv_phase = next((p for p in phases_out if p["id"] == "build_verify"), None)
