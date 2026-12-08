@@ -1,0 +1,50 @@
+{
+  "_copyright": "Copyright (c) Microsoft Corporation. All rights reserved.",
+  "title": "Synthetic registration journey",
+  "subtitle": "Illustrative optional setup inside registration - not production telemetry",
+  "source": {
+    "kind": "synthetic",
+    "window": "Illustrative only; no reporting period",
+    "time_basis": "not applicable",
+    "versions": "not applicable",
+    "snapshot": "synthetic fixture",
+    "query_artifact": "not applicable"
+  },
+  "population": {
+    "entry": "Synthetic journeys with optional-setup involvement",
+    "devices_unit": "reporting devices, not people",
+    "journeys_unit": "recorded journeys; repeated attempts allowed",
+    "deduplication": "synthetic fixture; not evidence of query validation",
+    "attempt_rule": "earlier stage evidence required in the same journey and attempt"
+  },
+  "devices": 800,
+  "journeys": 1000,
+  "goal_stage_index": 4,
+  "goal_outcome_key": "new_goal",
+  "stages": [
+    {"label": "Setup involvement recorded", "detail": "Qualifying evidence before or at submission", "devices": 800, "journeys": 1000},
+    {"label": "Creation submitted", "detail": "Actual creation submission started", "devices": 650, "journeys": 760},
+    {"label": "Registration succeeded", "detail": "Successful registration in the same attempt", "devices": 520, "journeys": 600},
+    {"label": "Credential saved", "detail": "Successful local credential persistence", "devices": 500, "journeys": 580},
+    {"label": "Completion confirmed", "detail": "Authoritative goal-success evidence", "devices": 500, "journeys": 580}
+  ],
+  "outcomes": [
+    {"key": "new_goal", "label": "New setup completed", "journeys": 580, "color": "#7561c4"},
+    {"key": "skipped", "label": "Skipped before creation", "journeys": 250, "color": "#dca64b"},
+    {"key": "reuse", "label": "Existing setup reused", "journeys": 100, "color": "#009b8d"},
+    {"key": "failure", "label": "Goal failed", "journeys": 50, "color": "#ce5252"},
+    {"key": "exit", "label": "Confirmed exit", "journeys": 10, "color": "#4c7f9d"},
+    {"key": "unresolved", "label": "Unresolved outcome", "journeys": 10, "color": "#9ba9bd"}
+  ],
+  "actions": [
+    {"label": "Continue button", "devices": 450},
+    {"label": "Open Settings button", "devices": 470},
+    {"label": "Confirmed Skip button", "devices": 200}
+  ],
+  "notes": [
+    "Synthetic values for template demonstration; no customer data.",
+    "Action-device categories overlap; not all paths require Continue.",
+    "Optional skips and existing-setup reuse are not primary-registration failures.",
+    "Bars count reporting devices, not people; journey counts include repeat attempts."
+  ]
+}

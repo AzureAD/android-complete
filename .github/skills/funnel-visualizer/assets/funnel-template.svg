@@ -1,0 +1,107 @@
+<!-- Copyright (c) Microsoft Corporation. All rights reserved. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1620" viewBox="0 0 1440 1620" role="img" aria-labelledby="title description">
+  <title id="title">Synthetic registration journey - funnel visual template</title>
+  <desc id="description">Synthetic example, not production telemetry. Five ordered stages show reporting-device reach from 800 to 500 and recorded journeys from 1000 to 580. Final outcomes and explicit button presses are separate panels.</desc>
+  <rect width="1440" height="1620" fill="#f3f6fa"/>
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <text x="44" y="64" font-size="44" fill="#153451" font-weight="700" data-max-width="1352">Synthetic registration journey</text>
+    <text x="44" y="107" font-size="26" fill="#536c88" data-max-width="1352">Illustrative optional setup inside registration - not production telemetry</text>
+    <text x="44" y="148" font-size="23" fill="#536c88" data-max-width="1352">SYNTHETIC EXAMPLE | No customer data | Replace all figures and scope</text>
+
+    <rect x="40" y="183" width="430" height="137" rx="14" fill="white" stroke="#d4dfeb"/>
+    <text x="64" y="215" font-size="24" fill="#153451" font-weight="600" data-max-width="382">Reporting devices</text>
+    <text x="64" y="269" font-size="42" fill="#7561c4" font-weight="700" data-max-width="382">800</text>
+    <text x="64" y="307" font-size="21" fill="#536c88" data-max-width="382">1,000 recorded journeys</text>
+    <rect x="505" y="183" width="430" height="137" rx="14" fill="white" stroke="#d4dfeb"/>
+    <text x="529" y="215" font-size="24" fill="#153451" font-weight="600" data-max-width="382">Devices reaching the goal</text>
+    <text x="529" y="269" font-size="42" fill="#7561c4" font-weight="700" data-max-width="382">500</text>
+    <text x="529" y="307" font-size="21" fill="#536c88" data-max-width="382">62.5% of entry devices</text>
+    <rect x="970" y="183" width="430" height="137" rx="14" fill="white" stroke="#d4dfeb"/>
+    <text x="994" y="215" font-size="24" fill="#153451" font-weight="600" data-max-width="382">Recorded journey completion</text>
+    <text x="994" y="269" font-size="42" fill="#7561c4" font-weight="700" data-max-width="382">58.0%</text>
+    <text x="994" y="307" font-size="21" fill="#536c88" data-max-width="382">580 / 1,000 journeys</text>
+
+    <rect x="40" y="344" width="1360" height="640" rx="14" fill="white" stroke="#d4dfeb"/>
+    <text x="66" y="390" font-size="25" fill="#7561c4" font-weight="700" data-max-width="1050">ORDERED PROGRESSION</text>
+    <text x="66" y="426" font-size="23" fill="#536c88" data-max-width="1050">Require earlier evidence within the same journey and attempt</text>
+    <text x="1160" y="388" font-size="23" fill="#536c88" font-weight="600" data-max-width="205">DEVICES</text>
+    <text x="1160" y="421" font-size="21" fill="#536c88" data-max-width="205">% of entry</text>
+
+    <text x="66" y="488" font-size="25" fill="#153451" font-weight="600" data-max-width="465">Setup involvement recorded</text>
+    <text x="66" y="520" font-size="19" fill="#536c88" data-max-width="465">Qualifying evidence before or at submission</text>
+    <rect x="550" y="461" width="574" height="49" rx="5" fill="#edf2f8"/>
+    <rect data-kind="stage" data-index="0" x="550" y="461" width="574" height="49" rx="5" fill="#7561c4"/>
+    <text x="1160" y="485" font-size="31" fill="#7561c4" font-weight="700" data-max-width="205">800</text>
+    <text x="1160" y="521" font-size="23" fill="#536c88" data-max-width="205">100.0%</text>
+    <text x="550" y="541" font-size="20" fill="#536c88" data-max-width="574">1,000 journeys | 100.0% of entry journeys</text>
+
+    <text x="66" y="588" font-size="25" fill="#153451" font-weight="600" data-max-width="465">Creation submitted</text>
+    <text x="66" y="620" font-size="19" fill="#536c88" data-max-width="465">Actual creation submission started</text>
+    <rect x="550" y="561" width="574" height="49" rx="5" fill="#edf2f8"/>
+    <rect data-kind="stage" data-index="1" x="603.8125" y="561" width="466.375" height="49" rx="5" fill="#7561c4"/>
+    <text x="1160" y="585" font-size="31" fill="#7561c4" font-weight="700" data-max-width="205">650</text>
+    <text x="1160" y="621" font-size="23" fill="#536c88" data-max-width="205">81.2%</text>
+    <text x="550" y="641" font-size="20" fill="#536c88" data-max-width="574">760 journeys | 76.0% of entry journeys</text>
+
+    <text x="66" y="688" font-size="25" fill="#153451" font-weight="600" data-max-width="465">Registration succeeded</text>
+    <text x="66" y="720" font-size="19" fill="#536c88" data-max-width="465">Successful registration in the same attempt</text>
+    <rect x="550" y="661" width="574" height="49" rx="5" fill="#edf2f8"/>
+    <rect data-kind="stage" data-index="2" x="650.45" y="661" width="373.1" height="49" rx="5" fill="#7561c4"/>
+    <text x="1160" y="685" font-size="31" fill="#7561c4" font-weight="700" data-max-width="205">520</text>
+    <text x="1160" y="721" font-size="23" fill="#536c88" data-max-width="205">65.0%</text>
+    <text x="550" y="741" font-size="20" fill="#536c88" data-max-width="574">600 journeys | 60.0% of entry journeys</text>
+
+    <text x="66" y="788" font-size="25" fill="#153451" font-weight="600" data-max-width="465">Credential saved</text>
+    <text x="66" y="820" font-size="19" fill="#536c88" data-max-width="465">Successful local credential persistence</text>
+    <rect x="550" y="761" width="574" height="49" rx="5" fill="#edf2f8"/>
+    <rect data-kind="stage" data-index="3" x="657.625" y="761" width="358.75" height="49" rx="5" fill="#7561c4"/>
+    <text x="1160" y="785" font-size="31" fill="#7561c4" font-weight="700" data-max-width="205">500</text>
+    <text x="1160" y="821" font-size="23" fill="#536c88" data-max-width="205">62.5%</text>
+    <text x="550" y="841" font-size="20" fill="#536c88" data-max-width="574">580 journeys | 58.0% of entry journeys</text>
+
+    <text x="66" y="888" font-size="25" fill="#153451" font-weight="600" data-max-width="465">Completion confirmed</text>
+    <text x="66" y="920" font-size="19" fill="#536c88" data-max-width="465">Authoritative goal-success evidence</text>
+    <rect x="550" y="861" width="574" height="49" rx="5" fill="#edf2f8"/>
+    <rect data-kind="stage" data-index="4" x="657.625" y="861" width="358.75" height="49" rx="5" fill="#7561c4"/>
+    <text x="1160" y="885" font-size="31" fill="#7561c4" font-weight="700" data-max-width="205">500</text>
+    <text x="1160" y="921" font-size="23" fill="#536c88" data-max-width="205">62.5%</text>
+    <text x="550" y="941" font-size="20" fill="#536c88" data-max-width="574">580 journeys | 58.0% of entry journeys</text>
+
+    <rect x="40" y="1006" width="1360" height="240" rx="14" fill="white" stroke="#d4dfeb"/>
+    <text x="66" y="1048" font-size="25" fill="#153451" font-weight="700" data-max-width="1308">FINAL RECORDED OUTCOMES</text>
+    <text x="66" y="1082" font-size="22" fill="#536c88" data-max-width="1308">Exclusive journey categories; devices can appear in more than one category.</text>
+    <rect data-kind="outcome" data-key="new_goal" x="66" y="1101" width="758.64" height="22" fill="#7561c4"/>
+    <rect data-kind="outcome" data-key="skipped" x="824.64" y="1101" width="327" height="22" fill="#dca64b"/>
+    <rect data-kind="outcome" data-key="reuse" x="1151.64" y="1101" width="130.8" height="22" fill="#009b8d"/>
+    <rect data-kind="outcome" data-key="failure" x="1282.44" y="1101" width="65.4" height="22" fill="#ce5252"/>
+    <rect data-kind="outcome" data-key="exit" x="1347.84" y="1101" width="13.08" height="22" fill="#4c7f9d"/>
+    <rect data-kind="outcome" data-key="unresolved" x="1360.92" y="1101" width="13.08" height="22" fill="#9ba9bd"/>
+    <rect x="66" y="1140" width="14" height="14" rx="2" fill="#7561c4"/>
+    <text x="90" y="1155" font-size="21" fill="#153451" data-max-width="615">New setup completed: 580 (58.0%)</text>
+    <rect x="720" y="1140" width="14" height="14" rx="2" fill="#dca64b"/>
+    <text x="744" y="1155" font-size="21" fill="#153451" data-max-width="615">Skipped before creation: 250 (25.0%)</text>
+    <rect x="66" y="1171" width="14" height="14" rx="2" fill="#009b8d"/>
+    <text x="90" y="1186" font-size="21" fill="#153451" data-max-width="615">Existing setup reused: 100 (10.0%)</text>
+    <rect x="720" y="1171" width="14" height="14" rx="2" fill="#ce5252"/>
+    <text x="744" y="1186" font-size="21" fill="#153451" data-max-width="615">Goal failed: 50 (5.0%)</text>
+    <rect x="66" y="1202" width="14" height="14" rx="2" fill="#4c7f9d"/>
+    <text x="90" y="1217" font-size="21" fill="#153451" data-max-width="615">Confirmed exit: 10 (1.0%)</text>
+    <rect x="720" y="1202" width="14" height="14" rx="2" fill="#9ba9bd"/>
+    <text x="744" y="1217" font-size="21" fill="#153451" data-max-width="615">Unresolved outcome: 10 (1.0%)</text>
+
+    <rect x="40" y="1268" width="1360" height="162" rx="14" fill="#f0edf9" stroke="#d7cff0"/>
+    <text x="66" y="1310" font-size="25" fill="#7561c4" font-weight="700" data-max-width="1308">EXPLICIT BUTTON PRESSES</text>
+    <text x="66" y="1343" font-size="24" fill="#153451" font-weight="600" data-max-width="416">Continue button</text>
+    <text x="66" y="1384" font-size="30" fill="#7561c4" font-weight="700" data-max-width="416">450 devices</text>
+    <text x="506" y="1343" font-size="24" fill="#153451" font-weight="600" data-max-width="416">Open Settings button</text>
+    <text x="506" y="1384" font-size="30" fill="#7561c4" font-weight="700" data-max-width="416">470 devices</text>
+    <text x="946" y="1343" font-size="24" fill="#153451" font-weight="600" data-max-width="416">Confirmed Skip button</text>
+    <text x="946" y="1384" font-size="30" fill="#7561c4" font-weight="700" data-max-width="416">200 devices</text>
+    <text x="66" y="1419" font-size="20" fill="#536c88" data-max-width="1308">Action-device categories overlap; not all paths require Continue.</text>
+
+    <text x="44" y="1473" font-size="22" fill="#536c88" data-max-width="1352">Synthetic values for template demonstration; no customer data.</text>
+    <text x="44" y="1503" font-size="22" fill="#536c88" data-max-width="1352">Optional skips and existing-setup reuse are not primary-registration failures.</text>
+    <text x="44" y="1533" font-size="22" fill="#536c88" data-max-width="1352">Bars count reporting devices, not people; journey counts include repeat attempts.</text>
+    <text x="44" y="1563" font-size="22" fill="#536c88" data-max-width="1352">Replace this scope, every count and all notes with verified evidence for the selected flow.</text>
+  </g>
+</svg>
