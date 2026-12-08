@@ -1103,6 +1103,283 @@ export function parseAllowedGradleVerificationCommand(rawCommand) {
     };
 }
 
+const EMBEDDED_GRADLE_EXEC_PATTERN = /(?:^|[\s`("':,])((?:\.\\|\.\.\/|\.\/|PhoneFactor[\\/])?gradlew(?:\.bat)?)(?=\s)/gi;
+const UNSAFE_SHELL_OPERATOR_PATTERN = /[;&|`<>!]|\$\(/;
+const LEADING_SHELL_OPERATOR_PATTERN = /^(?:;|&&|\|\||\||`|\$\(|>|<|&)/;
+const GRADLE_FLAG_LIKE_PATTERN = /^-(?:-[A-Za-z0-9]|[A-Za-z])/;
+const SCOPED_GRADLE_TASK_PATTERN = /^:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)+$/;
+const DISALLOWED_MUTATING_GRADLE_TASK_PATTERN = /(?:^|:)(?:publish|release|deploy|upload)[A-Za-z0-9_-]*$/i;
+const PROSE_NON_GRADLE_WORDS = new Set([
+    "testable", "tested", "tester", "testers", "testing", "tests",
+    "assembled", "assembler", "assembling",
+    "linted", "linter", "linters", "linting",
+    "verified", "verifier", "verifiers", "verifying",
+]);
+const PLAIN_PROSE_TASK_VERBS = new Set(["test", "check", "verify", "lint", "assemble"]);
+
+function isAllowedOrDeferredGradleTask(token, hasColonTask) {
+    if (PROSE_NON_GRADLE_WORDS.has(token.toLowerCase())) return false;
+    if (hasColonTask && !token.includes(":") && PLAIN_PROSE_TASK_VERBS.has(token)) return false;
+    return (
+        SAFE_GRADLE_TASK_PATTERN.test(token) ||
+        CONNECTED_DEVICE_GRADLE_TASK_PATTERN.test(token) ||
+        HEAVY_CI_LINT_GRADLE_TASK_PATTERN.test(token)
+    );
+}
+
+function readNextInlineToken(text, startPos) {
+    let pos = startPos;
+    while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos++;
+    if (pos >= text.length || text[pos] === "\r" || text[pos] === "\n") return null;
+    const tokenStart = pos;
+    const ch = text[pos];
+    if (ch === '"' || ch === "'") {
+        const quote = ch;
+        pos++;
+        while (pos < text.length && text[pos] !== quote && text[pos] !== "\r" && text[pos] !== "\n") pos++;
+        if (pos >= text.length || text[pos] !== quote) {
+            return { raw: text.slice(tokenStart, pos), unquoted: text.slice(tokenStart + 1, pos), start: tokenStart, end: pos, quoted: true, unclosed: true, trailingPunctuation: "" };
+        }
+        const valueEnd = pos;
+        pos++;
+        const afterQuoteStart = pos;
+        while (pos < text.length && /[.,)`]/.test(text[pos])) pos++;
+        return {
+            raw: text.slice(tokenStart, valueEnd + 1),
+            unquoted: text.slice(tokenStart + 1, valueEnd),
+            start: tokenStart,
+            end: pos,
+            quoted: true,
+            unclosed: false,
+            trailingPunctuation: text.slice(afterQuoteStart, pos),
+        };
+    }
+    while (pos < text.length && !/\s/.test(text[pos])) pos++;
+    const raw = text.slice(tokenStart, pos);
+    return { raw, unquoted: raw, start: tokenStart, end: pos, quoted: false, unclosed: false, trailingPunctuation: "" };
+}
+
+function stripOuterDelimiterAndPunctuation(raw, { openedWithBacktick, openedWithQuote }) {
+    let text = raw;
+    let closedBacktick = false;
+    let closedOuterQuote = false;
+    let sentenceEnded = false;
+    // Strip trailing sentence punctuation after an optional closing backtick or outer quote.
+    const trailingPunct = text.match(/[.,)]+$/);
+    if (trailingPunct) {
+        text = text.slice(0, -trailingPunct[0].length);
+        sentenceEnded = true;
+    }
+    if (openedWithBacktick && text.endsWith("`")) {
+        text = text.slice(0, -1);
+        closedBacktick = true;
+        sentenceEnded = true;
+    } else if (openedWithQuote && text.endsWith(openedWithQuote)) {
+        text = text.slice(0, -1);
+        closedOuterQuote = true;
+        sentenceEnded = true;
+    }
+    const innerPunct = text.match(/[.,)]+$/);
+    if (innerPunct) {
+        text = text.slice(0, -innerPunct[0].length);
+        sentenceEnded = true;
+    }
+    return { clean: text, closedBacktick, closedOuterQuote, sentenceEnded };
+}
+
+export function extractAllowedGradleVerificationCommands(entries) {
+    const list = Array.isArray(entries) ? entries : (nonempty(entries) ? [entries] : []);
+    const commands = [];
+    const seen = new Set();
+
+    for (const entry of list) {
+        if (!nonempty(entry)) continue;
+        const text = String(entry);
+        EMBEDDED_GRADLE_EXEC_PATTERN.lastIndex = 0;
+        let match;
+        let lastConsumedEnd = 0;
+        while ((match = EMBEDDED_GRADLE_EXEC_PATTERN.exec(text)) !== null) {
+            const executable = match[1];
+            const execStart = match.index + match[0].length - executable.length;
+            if (execStart < lastConsumedEnd) continue;
+            const prevChar = execStart > 0 ? text[execStart - 1] : "";
+            const openedWithBacktick = prevChar === "`";
+            const openedWithQuote = prevChar === '"' || prevChar === "'" ? prevChar : "";
+
+            let cursor = execStart + executable.length;
+            const tokens = [];
+            let unsafe = false;
+            let closedBacktick = false;
+            let hasColonTask = false;
+
+            while (cursor < text.length) {
+                const tok = readNextInlineToken(text, cursor);
+                if (!tok) break;
+                if (tok.quoted) {
+                    // A quoted token is only valid as a value for --tests (handled below), not bare.
+                    if (UNSAFE_SHELL_OPERATOR_PATTERN.test(tok.raw)) unsafe = true;
+                    break;
+                }
+                const { clean, closedBacktick: hitBacktick, closedOuterQuote, sentenceEnded } = stripOuterDelimiterAndPunctuation(tok.raw, {
+                    openedWithBacktick: openedWithBacktick && !closedBacktick,
+                    openedWithQuote,
+                });
+                if (UNSAFE_SHELL_OPERATOR_PATTERN.test(clean)) {
+                    unsafe = true;
+                    break;
+                }
+                if (!nonempty(clean)) {
+                    if (hitBacktick) {
+                        closedBacktick = true;
+                        cursor = tok.end;
+                    }
+                    break;
+                }
+
+                if (clean === "--tests") {
+                    if (sentenceEnded) { unsafe = true; break; }
+                    const filterTok = readNextInlineToken(text, tok.end);
+                    if (!filterTok || filterTok.unclosed) { unsafe = true; break; }
+                    let filterValue = filterTok.unquoted;
+                    let filterEnded = false;
+                    let filterHitBacktick = false;
+                    if (filterTok.quoted) {
+                        if (UNSAFE_SHELL_OPERATOR_PATTERN.test(filterValue)) { unsafe = true; break; }
+                        let trailing = filterTok.trailingPunctuation;
+                        if (openedWithBacktick && !closedBacktick && trailing.includes("`")) {
+                            trailing = trailing.replace("`", "");
+                            filterHitBacktick = true;
+                            filterEnded = true;
+                        }
+                        if (UNSAFE_SHELL_OPERATOR_PATTERN.test(trailing)) { unsafe = true; break; }
+                        if (trailing.length > 0) filterEnded = true;
+                    } else {
+                        const stripped = stripOuterDelimiterAndPunctuation(filterTok.raw, {
+                            openedWithBacktick: openedWithBacktick && !closedBacktick,
+                            openedWithQuote,
+                        });
+                        if (UNSAFE_SHELL_OPERATOR_PATTERN.test(stripped.clean)) { unsafe = true; break; }
+                        filterValue = stripped.clean;
+                        filterHitBacktick = stripped.closedBacktick;
+                        filterEnded = stripped.sentenceEnded || stripped.closedOuterQuote;
+                    }
+                    if (!nonempty(filterValue) || !SAFE_GRADLE_TEST_FILTER_PATTERN.test(filterValue)) {
+                        unsafe = true;
+                        break;
+                    }
+                    tokens.push("--tests", filterValue);
+                    cursor = filterTok.end;
+                    if (filterHitBacktick) closedBacktick = true;
+                    if (filterEnded) break;
+                    continue;
+                }
+
+                if (clean.startsWith("--tests=")) {
+                    let filterValue = clean.slice("--tests=".length);
+                    if (
+                        (filterValue.startsWith('"') && filterValue.endsWith('"')) ||
+                        (filterValue.startsWith("'") && filterValue.endsWith("'"))
+                    ) {
+                        filterValue = filterValue.slice(1, -1);
+                    }
+                    if (!nonempty(filterValue) || !SAFE_GRADLE_TEST_FILTER_PATTERN.test(filterValue)) {
+                        unsafe = true;
+                        break;
+                    }
+                    tokens.push(`--tests=${filterValue}`);
+                    cursor = tok.end;
+                    if (hitBacktick) closedBacktick = true;
+                    if (sentenceEnded || closedOuterQuote) break;
+                    continue;
+                }
+
+                if (clean === "-x" || clean === "--exclude-task") {
+                    if (sentenceEnded) { unsafe = true; break; }
+                    const excludedTok = readNextInlineToken(text, tok.end);
+                    if (!excludedTok || excludedTok.quoted) { unsafe = true; break; }
+                    const stripped = stripOuterDelimiterAndPunctuation(excludedTok.raw, {
+                        openedWithBacktick: openedWithBacktick && !closedBacktick,
+                        openedWithQuote,
+                    });
+                    if (UNSAFE_SHELL_OPERATOR_PATTERN.test(stripped.clean) || !SAFE_GRADLE_EXCLUDED_TASK_PATTERN.test(stripped.clean)) {
+                        unsafe = true;
+                        break;
+                    }
+                    tokens.push(clean, stripped.clean);
+                    cursor = excludedTok.end;
+                    if (stripped.closedBacktick) closedBacktick = true;
+                    if (stripped.sentenceEnded || stripped.closedOuterQuote) break;
+                    continue;
+                }
+
+                if (
+                    SAFE_GRADLE_STANDALONE_FLAGS.has(clean) ||
+                    /^--max-workers=[1-8]$/.test(clean) ||
+                    SAFE_GRADLE_PROJECT_PROP_PATTERN.test(clean) ||
+                    SAFE_GRADLE_SYSTEM_PROP_PATTERN.test(clean)
+                ) {
+                    tokens.push(clean);
+                    cursor = tok.end;
+                    if (hitBacktick) closedBacktick = true;
+                    if (sentenceEnded || closedOuterQuote) break;
+                    continue;
+                }
+
+                if (GRADLE_FLAG_LIKE_PATTERN.test(clean)) {
+                    unsafe = true;
+                    break;
+                }
+
+                if (isAllowedOrDeferredGradleTask(clean, hasColonTask)) {
+                    if (clean.includes(":")) hasColonTask = true;
+                    tokens.push(clean);
+                    cursor = tok.end;
+                    if (hitBacktick) closedBacktick = true;
+                    if (sentenceEnded || closedOuterQuote) break;
+                    continue;
+                }
+
+                if (SCOPED_GRADLE_TASK_PATTERN.test(clean)) {
+                    if (DISALLOWED_MUTATING_GRADLE_TASK_PATTERN.test(clean)) {
+                        unsafe = true;
+                        break;
+                    }
+                    // Skip non-allowlisted scoped tasks (e.g. :flight-governance:installDist) without dropping valid sibling tasks.
+                    cursor = tok.end;
+                    if (hitBacktick) closedBacktick = true;
+                    if (sentenceEnded || closedOuterQuote) break;
+                    continue;
+                }
+
+                // Stop cleanly before prose words (e.g. "and", "or", "(from", "via", etc.).
+                break;
+            }
+
+            lastConsumedEnd = cursor;
+            if (unsafe || tokens.length === 0) continue;
+
+            // Reject if immediately followed by shell-chaining / injection operators.
+            let afterPos = cursor;
+            while (afterPos < text.length && (text[afterPos] === " " || text[afterPos] === "\t")) afterPos++;
+            if (openedWithBacktick && !closedBacktick && text[afterPos] === "`") {
+                afterPos++;
+                while (afterPos < text.length && (text[afterPos] === " " || text[afterPos] === "\t")) afterPos++;
+            }
+            if (LEADING_SHELL_OPERATOR_PATTERN.test(text.slice(afterPos))) continue;
+
+            const candidate = [executable, ...tokens].join(" ");
+            const parsed = parseAllowedGradleVerificationCommand(candidate);
+            if (!parsed) continue;
+            if (!seen.has(candidate)) {
+                seen.add(candidate);
+                commands.push(candidate);
+            }
+        }
+    }
+
+    return commands;
+}
+
 export function isLocalBuildEnvError(textValue) {
     return /ENV_VSTS_MVN_CRED|vstsMavenAccessToken|vstsUsername|unknown property 'project' for Credentials|gradlew.*not recognized|sdk location not found|ANDROID_HOME|ANDROID_SDK_ROOT|No Java runtime|JAVA_HOME|Unsupported class file major version|requires Java \d+|JvmVendorSpec|No matching toolchains found|Unable to make field .* accessible|does not contain a Gradle build|Project with path ':common' could not be found|local.*build.*environment|short-circuited to CI|deferred to CI|Bluebird|MCP-SETUP/i.test(
         String(textValue || ""),
@@ -1912,18 +2189,36 @@ export function runLocalVerificationGate({
                 existsSync(path.resolve(repoRoot, "PhoneFactor", "gradlew")))
                 ? path.join(repoRoot, "PhoneFactor")
                 : repoRoot;
+        const taskTokens = [];
+        for (let idx = 0; idx < parsed.args.length; idx++) {
+            const token = parsed.args[idx];
+            if (token === "--tests" || token === "-x" || token === "--exclude-task") { idx++; continue; }
+            if (!token.startsWith("-")) taskTokens.push(token);
+        }
         if (missingNestedCommon && execCwd === repoRoot) {
-            const taskTokens = [];
-            for (let idx = 0; idx < parsed.args.length; idx++) {
-                const token = parsed.args[idx];
-                if (token === "--tests" || token === "-x") { idx++; continue; }
-                if (!token.startsWith("-")) taskTokens.push(token);
-            }
             const jvmOnly = taskTokens.length > 0 &&
                 taskTokens.every((task) => /^:?(?:broker4j|common4j)(?::|$)/.test(task)) &&
                 (existsSync(path.join(workspaceParent, "java-complete", "gradlew.bat")) ||
                     existsSync(path.join(workspaceParent, "java-complete", "gradlew")));
             execCwd = jvmOnly ? path.join(workspaceParent, "java-complete") : workspaceParent;
+        }
+        if (execCwd === repoRoot && taskTokens.length > 0) {
+            const hasGradleProject = (dir) =>
+                (existsSync(path.join(dir, "settings.gradle")) || existsSync(path.join(dir, "settings.gradle.kts"))) &&
+                (existsSync(path.join(dir, "gradlew.bat")) || existsSync(path.join(dir, "gradlew")));
+            const commonJavaRoot = path.join(repoRoot, "common-java-root");
+            const brokerJavaRoot = path.join(repoRoot, "broker-java-root");
+            if (
+                taskTokens.every((task) => /^:?(?:common4j|keyvault|flight-governance)(?::|$)/.test(task)) &&
+                hasGradleProject(commonJavaRoot)
+            ) {
+                execCwd = commonJavaRoot;
+            } else if (
+                taskTokens.every((task) => /^:?(?:broker4j|common4j|keyvault)(?::|$)/.test(task)) &&
+                hasGradleProject(brokerJavaRoot)
+            ) {
+                execCwd = brokerJavaRoot;
+            }
         }
         if (exec === defaultExec && (existsSync(path.join(execCwd, "settings.gradle")) || existsSync(path.join(execCwd, "settings.gradle.kts")))) {
             try { ensureAndroidLocalProperties(repoRoot, execCwd); } catch {}
@@ -3077,9 +3372,7 @@ export function normalizeEvidenceResponse(rawEvidence, task) {
                     description: rawEvidence.summary || task?.designSummary || "",
                     acceptanceCriteria: reqList.map((r) => r.text),
                     verificationCommands: Array.isArray(rawEvidence.verificationCommands)
-                        ? rawEvidence.verificationCommands
-                            .filter(nonempty)
-                            .filter((cmd) => parseAllowedGradleVerificationCommand(cmd) !== null)
+                        ? extractAllowedGradleVerificationCommands(rawEvidence.verificationCommands)
                         : [],
                 },
             ],
@@ -3208,6 +3501,24 @@ function parseSearchReplaceBlocks(content) {
     return edits.length > 0 ? edits : null;
 }
 
+function findWholeLineMatches(text, needle) {
+    const matches = [];
+    let from = 0;
+    while (from <= text.length) {
+        const pos = text.indexOf(needle, from);
+        if (pos === -1) break;
+        const end = pos + needle.length;
+        const startAligned = pos === 0 || text[pos - 1] === "\n";
+        const endAligned = end === text.length || text[end] === "\n" || needle.endsWith("\n");
+        if (startAligned && endAligned) {
+            matches.push(pos);
+            if (matches.length > 1) break;
+        }
+        from = pos + 1;
+    }
+    return matches;
+}
+
 function applySurgicalFileEdits(baseContent, edits) {
     const hasCrlf = baseContent.includes("\r\n");
     let working = baseContent.replace(/\r\n/g, "\n");
@@ -3222,21 +3533,30 @@ function applySurgicalFileEdits(baseContent, edits) {
             return { error: `Edit hunk #${i + 1} has empty oldText; provide unique surrounding context lines or use action "create" with full content.` };
         }
         if (oldLf === newLf) continue;
-        let idx = working.indexOf(oldLf);
+        let idx = -1;
         let matchLen = oldLf.length;
-        if (idx === -1 && oldLf.trim().length >= 20) {
-            const trimmed = oldLf.trim();
-            const trimIdx = working.indexOf(trimmed);
-            if (trimIdx !== -1 && working.indexOf(trimmed, trimIdx + 1) === -1) {
-                idx = trimIdx;
-                matchLen = trimmed.length;
-            }
-        }
-        if (idx === -1) {
-            return { error: `Edit hunk #${i + 1} oldText did not match baseline file content.` };
-        }
-        if (working.indexOf(working.slice(idx, idx + matchLen), idx + 1) !== -1) {
+        const wholeLineMatches = findWholeLineMatches(working, oldLf);
+        if (wholeLineMatches.length > 1) {
             return { error: `Edit hunk #${i + 1} oldText matched multiple locations; include more surrounding context lines.` };
+        }
+        if (wholeLineMatches.length === 1) {
+            idx = wholeLineMatches[0];
+        } else {
+            idx = working.indexOf(oldLf);
+            if (idx === -1 && oldLf.trim().length >= 20) {
+                const trimmed = oldLf.trim();
+                const trimIdx = working.indexOf(trimmed);
+                if (trimIdx !== -1 && working.indexOf(trimmed, trimIdx + 1) === -1) {
+                    idx = trimIdx;
+                    matchLen = trimmed.length;
+                }
+            }
+            if (idx === -1) {
+                return { error: `Edit hunk #${i + 1} oldText did not match baseline file content.` };
+            }
+            if (working.indexOf(working.slice(idx, idx + matchLen), idx + 1) !== -1) {
+                return { error: `Edit hunk #${i + 1} oldText matched multiple locations; include more surrounding context lines.` };
+            }
         }
         working = working.slice(0, idx) + newLf + working.slice(idx + matchLen);
     }

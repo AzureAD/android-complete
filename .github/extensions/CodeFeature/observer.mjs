@@ -66,6 +66,14 @@ function loadObserverAgentPrompt(agentName, fallbackPrompt = "") {
 
 export const OBSERVER_AGENT = "pr-observer";
 export const MAX_OBSERVER_ITERATIONS = 2;
+export const MAX_REPAIR_PATCH_RETRIES = 2;
+
+function isRepairPatchApplyError(error) {
+    if (!error) return false;
+    if (error.code === "invalid_implementation") return true;
+    const message = error instanceof Error ? error.message : String(error);
+    return /Edit hunk|SEARCH\/REPLACE|Baseline file/i.test(message);
+}
 export const DEFAULT_CI_POLL_INTERVAL_MS = 60_000;
 export const DEFAULT_MAX_CI_POLL_ATTEMPTS = 60;
 export const MAX_JS_POLLS_BEFORE_HEARTBEAT = 7;
@@ -2023,7 +2031,7 @@ Only classify a CI test failure as "needs-owner-decision" for a pre-existing bas
         }
 
         dependencies.onRepairAttempt?.();
-        const repairResult = await step(`repair-${iteration}`, async () => {
+        let repairResult = await step(`repair-${iteration}`, async () => {
             ctx.signal?.throwIfAborted();
             const execution = ctx.agent(
                 `${repairHost ? "You are a read-only structured repair author. In files[].content, prefer compact SEARCH/REPLACE blocks (`<<<<<<< SEARCH\\n<exact existing lines>\\n=======\\n<replacement lines>\\n>>>>>>> REPLACE`) for existing modified files instead of re-emitting entire large files (provide full file content only for brand-new or very short files); the application expands them and performs all Git/verification/provider operations. Do not execute commands or mutate files yourself.\n" : ""}Read and follow these repository skill guides: ${builderGuides.join(", ")}.
@@ -2051,9 +2059,55 @@ Do not broaden scope or push directly.\nDATA:\n${JSON.stringify({ pr: parsedPr, 
             })]);
             return result;
         });
+        let patchApplyFailed = false;
         if (repairHost && record(repairResult) && repairResult.verdict !== "blocked") {
-            await repairHost.apply({ iteration, repairResult, snapshot });
+            let lastPatchError = null;
+            let applied = false;
+            for (let attempt = 0; attempt <= MAX_REPAIR_PATCH_RETRIES; attempt++) {
+                try {
+                    await repairHost.apply({ iteration, repairResult, snapshot });
+                    applied = true;
+                    break;
+                } catch (error) {
+                    if (!isRepairPatchApplyError(error)) throw error;
+                    lastPatchError = error instanceof Error ? error.message : String(error);
+                    if (attempt >= MAX_REPAIR_PATCH_RETRIES) break;
+                    log(`Repair patch apply failed in round ${iteration + 1} (attempt ${attempt + 1}/${MAX_REPAIR_PATCH_RETRIES + 1}): ${lastPatchError}. Requesting patch-format fix...`);
+                    repairResult = await step(`repair-${iteration}-patch-fix-${attempt + 1}`, async () => {
+                        ctx.signal?.throwIfAborted();
+                        return ctx.agent(
+                            `Your previous tactical repair proposal in ${target.repository} failed to apply to the baseline worktree with this exact patch error:\n${lastPatchError}\n\n` +
+                            `Fix ONLY the patch/edit format for the failing file(s) so every edit applies cleanly to the baseline worktree:\n` +
+                            `- Provide unique multi-line surrounding context in \`<<<<<<< SEARCH\\n<exact existing lines>\\n=======\\n<replacement lines>\\n>>>>>>> REPLACE\` blocks (or provide full file content for any failing file).\n` +
+                            `- Keep the exact same tactical fix scope and return the complete files[] array required for this repair (do not drop other files from the repair).\n` +
+                            `- Do not execute commands or mutate files yourself.\nDATA:\n` +
+                            JSON.stringify({
+                                pr: parsedPr,
+                                observation,
+                                snapshot,
+                                repositoryRoot: repoRoot,
+                                patchError: lastPatchError,
+                                previousRepairProposal: repairResult,
+                            }),
+                            {
+                                label: `Tactical repair patch fix (round ${iteration + 1}, retry ${attempt + 1})`,
+                                agent: BUILDER_AGENT,
+                                schema: repairHost?.builderSchema || slimResultSchema,
+                            },
+                        );
+                    });
+                    if (!record(repairResult) || repairResult.verdict === "blocked") {
+                        break;
+                    }
+                }
+            }
+            if (!applied && record(repairResult) && repairResult.verdict !== "blocked") {
+                log(`Repair patch apply failed after ${MAX_REPAIR_PATCH_RETRIES} patch-fix retry attempt(s) in round ${iteration + 1}: ${lastPatchError}`);
+                await repairHost.finishAttempt(iteration, `patch-apply-failed: ${lastPatchError}`);
+                patchApplyFailed = true;
+            }
         }
+        if (patchApplyFailed) continue;
 
         if (!record(repairResult) || repairResult.verdict === "blocked") {
             const blockerSummary = repairResult?.summary || "Tactical repair blocked.";

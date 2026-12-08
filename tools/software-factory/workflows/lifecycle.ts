@@ -14,7 +14,7 @@ import {
 import { hash } from "../core/lifecycle-store.ts";
 import { parseEvidenceOutput, runDesignFeature, validateContinuation, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import {
-    verifyPublicationSource, parseAllowedGradleVerificationCommand,
+    verifyPublicationSource, extractAllowedGradleVerificationCommands,
 } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { prepareFactoryCode } from "./coding.ts";
 import { factoryObserver } from "./observer.ts";
@@ -909,7 +909,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                             args: {
                                 prUrl,
                                 repository: item.repository,
-                                verificationCommands: item.tests.filter((command) => parseAllowedGradleVerificationCommand(command) !== null),
+                                verificationCommands: extractAllowedGradleVerificationCommands(item.tests),
                                 options: {
                                     workspaceRoot: factory.store.registry.project.workspace,
                                     pauseOnBlocker: false,

@@ -2787,3 +2787,245 @@ test("implementRun passes compacted design payloads to both local and remote cod
         }
     }
 });
+
+for (const scenario of ["patch-fix-recovery", "patch-fix-exhausted"] as const) {
+test(`factoryObserver handles repair patch-apply errors without stranding inflight state: ${scenario}`, async () => {
+    const f = fixture();
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }).trim();
+    const remote = path.join(f.directory, "origin.git");
+    const provider = Object.assign(new FakeProvider(), {
+        repairs: 0,
+        async prepareRepair(_repo: RepositoryTarget, input: RepairPublicationInput) {
+            return git(path.resolve(f.workspace, input.localPath), "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid",
+                "commit-tree", input.source.tree, "-p", input.expectedHead, "-m", input.summary);
+        },
+        async publishRepair(_cfg: Configuration, item: PlannedItem, _wi: WorkItem, marker: string, original: LocalPublicationBinding,
+            input: RepairPublicationInput, head: string, beforeSend: () => Promise<void>) {
+            await beforeSend();
+            const root = path.resolve(f.workspace, input.localPath);
+            git(root, "push", remote, `${head}:refs/heads/${original.branch}`);
+            this.repairs++;
+            provider.prs.get(item.id)!.head = head;
+            provider.prs.get(item.id)!.checks = "passing";
+            const result = { ...object(provider.dispatches.get(marker), "Original receipt"), headSha: head };
+            provider.dispatches.set(marker, result);
+            return result;
+        },
+    });
+    const app = new Application({ ...f.options, provider });
+    try {
+        initializeRepository(f.workspace);
+        writeFileSync(path.join(f.workspace, ".git", "info", "exclude"), ".software-factory-repairs/\n");
+        git(f.workspace, "init", "--bare", "--quiet", remote);
+        git(f.workspace, "remote", "add", "origin", remote);
+        git(f.workspace, "push", "--quiet", "origin", "HEAD:refs/heads/dev");
+        const { feature } = await approvedDispatchWave(app, "local", { ...plan(), items: [plan().items[0]!] });
+        const initialPrepare = provider.prepareLocalPublication.bind(provider);
+        provider.prepareLocalPublication = async (...args) => {
+            const result = await initialPrepare(...args);
+            return { ...result, headSha: git(f.workspace, "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid",
+                "commit-tree", result.source.tree, "-p", result.source.head, "-m", "Initial reviewed implementation") };
+        };
+        const initialPublish = provider.publishLocal.bind(provider);
+        provider.publishLocal = async (...args) => {
+            const receipt = await initialPublish(...args);
+            git(f.workspace, "push", "--quiet", "origin", `${receipt.headSha}:refs/heads/${receipt.branch}`);
+            provider.prs.get("A")!.checks = "failing";
+            return receipt;
+        };
+        const execution = app.lifecycle.begin(feature.id, "implement", actor);
+        const h = harness(app, execution);
+        let patchFixCalls = 0;
+        h.context.agent = async (_prompt, options) => {
+            const label = options?.label || "";
+            if (label === "Factory:coder:A:round-1") {
+                return {
+                    summary: "Implement A",
+                    files: [{ path: "A.kt", action: "write", content: "class A {\n    fun call() = 1\n    fun other() = 1\n}\n" }],
+                    testsAddedOrUpdated: ["ATest.kt"],
+                    blockingUnknowns: [],
+                };
+            }
+            if (label === "Factory:code-reviewer:A:round-1") {
+                return {
+                    pass: true, summary: "Contract retained.", findings: [],
+                    criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "A.kt inspected." }],
+                };
+            }
+            if (label.startsWith("Observe PR")) {
+                return {
+                    verdict: "repair", repairKind: "ci-failure", summary: "A.kt compile failure.",
+                    actionableFindings: ["Fix A.kt compile error."], evidence: ["CI compile failure in A.kt"],
+                };
+            }
+            if (label.startsWith("Tactical repair patch fix")) {
+                patchFixCalls++;
+                if (scenario === "patch-fix-recovery") {
+                    return {
+                        verdict: "pass",
+                        summary: "Fix A.kt with unique context",
+                        evidence: ["A.kt updated"],
+                        files: [{
+                            path: "A.kt",
+                            action: "write",
+                            content: "<<<<<<< SEARCH\n    fun call() = 1\n    fun other() = 1\n=======\n    fun call() = 2\n    fun other() = 1\n>>>>>>> REPLACE",
+                        }],
+                    };
+                }
+                return {
+                    verdict: "pass",
+                    summary: "Still unapplicable hunk",
+                    evidence: ["A.kt"],
+                    files: [{
+                        path: "A.kt",
+                        action: "write",
+                        content: "<<<<<<< SEARCH\nnonexistent line\n=======\nreplacement\n>>>>>>> REPLACE",
+                    }],
+                };
+            }
+            if (label.startsWith("Tactical repair")) {
+                return {
+                    verdict: "pass",
+                    summary: "Initial unapplicable hunk",
+                    evidence: ["A.kt"],
+                    files: [{
+                        path: "A.kt",
+                        action: "write",
+                        content: "<<<<<<< SEARCH\n= 1\n=======\n= 2\n>>>>>>> REPLACE",
+                    }],
+                };
+            }
+            if (label.startsWith("Verify tactical repair")) {
+                return { verdict: "pass", summary: "Reviewed repair.", evidence: ["A.kt"], findings: [] };
+            }
+            throw new Error(`Unexpected label: ${label}`);
+        };
+        useCodeFeatureFixtures(h);
+        const dependencies = {
+            provider,
+            observerSnapshot: async (): Promise<Json> => {
+                const pr = provider.prs.get("A")!;
+                const publication = app.lifecycle.store.state(feature.id).operations.find((entry) => entry.kind === "dispatch")!;
+                return {
+                    number: pr.number, url: pr.url, state: "OPEN", title: pr.title, headRefOid: pr.head,
+                    body: provider.prBodies.get(pr.number) || "Human-authored PR description.",
+                    headRefName: publication.publicationBinding!.branch, baseRefName: "dev",
+                    mergeStateStatus: "CLEAN", reviewThreadsComplete: true, unresolvedReviewThreadCount: 0, inlineReviewComments: [],
+                    statusCheckRollup: [{ name: "compileKotlin", state: pr.checks === "passing" ? "SUCCESS" : "FAILURE" }],
+                    prBuilds: pr.checks === "failing" ? [{
+                        id: 1, status: "completed", result: "failed", sourceVersion: pr.head,
+                        failedTasks: [{ name: "compileKotlin", issues: ["A.kt:1 unresolved reference"], excerpt: ["e: A.kt:1 unresolved reference"] }],
+                    }] : [],
+                };
+            },
+        };
+        if (scenario === "patch-fix-recovery") {
+            const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, dependencies)), "Observer patch-fix result");
+            const repairOps = app.lifecycle.store.state(feature.id).operations.filter((entry) => entry.kind === "repair");
+            assert.ok(repairOps.length >= 1, "Repair operation must be recorded");
+            assert.equal(result.outcome, "implementation_reviewed");
+            assert.equal(patchFixCalls, 1);
+            assert.equal(provider.repairs, 1);
+            assert.equal(repairOps[0]!.status, "completed");
+            assert.equal(object(repairOps[0]!.repair!.builder, "Persisted repair builder").summary, "Fix A.kt with unique context");
+        } else {
+            await assert.rejects(
+                () => finished(app, feature.id, execution, () => implementRun(h.context, dependencies)),
+                (error: unknown) => error instanceof FactoryError && error.code === "pr_observer_blocked",
+            );
+            const repairOps = app.lifecycle.store.state(feature.id).operations.filter((entry) => entry.kind === "repair");
+            assert.ok(repairOps.length >= 1, "Repair operation must be recorded");
+            assert.ok(patchFixCalls >= 2, "Bounded patch-fix retries must run");
+            assert.equal(provider.repairs, 0);
+            for (const op of repairOps) {
+                assert.equal(op.status, "failed", "Exhausted patch-apply repair must transition to failed, never remain inflight");
+                assert.equal(op.repair?.phase, "failed");
+                assert.match(op.error || "", /patch-apply-failed:/);
+            }
+        }
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+}
+
+test("implementRun extracts embedded Gradle verification commands from prose item.tests and accounts unrun tests accurately", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        mkdirSync(path.join(f.workspace, "common-java-root"), { recursive: true });
+        writeFileSync(path.join(f.workspace, "gradlew.bat"), "@echo off\r\nexit /b 0\r\n");
+        writeFileSync(path.join(f.workspace, "gradlew"), "#!/bin/sh\nexit 0\n");
+        writeFileSync(path.join(f.workspace, "common-java-root", "settings.gradle"), "include(':common4j')\n");
+        writeFileSync(path.join(f.workspace, "common-java-root", "gradlew.bat"), "@echo off\r\nexit /b 0\r\n");
+        writeFileSync(path.join(f.workspace, "common-java-root", "gradlew"), "#!/bin/sh\nexit 0\n");
+        execFileSync("git", ["add", "gradlew.bat", "gradlew", "common-java-root"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "-m", "Add gradlew fixtures"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["update-ref", "refs/remotes/origin/dev", "HEAD"], { cwd: f.workspace, stdio: "pipe" });
+        writeFileSync(path.join(f.workspace, ".git", "info", "exclude"), "local.properties\ncommon-java-root/local.properties\n");
+        const prosePlan = {
+            summary: "Implement A with prose verification tests.",
+            items: [{
+                ...plan().items[0]!,
+                tests: [
+                    "Tier 1 (common4j): Verify contract via ./gradlew :common4j:test (from common-java-root/).",
+                    "Tier 1 (common): Verify Android unit tests via ./gradlew :common:testLocalDebugUnitTest.",
+                    "Manual rollout check: verify telemetry after deployment.",
+                ],
+            }],
+            blockingUnknowns: [],
+        };
+        const { feature } = await approvedDispatchWave(app, "local", prosePlan);
+        const execution = app.lifecycle.begin(feature.id, "implement", actor);
+        const h = harness(app, execution);
+        let capturedTaskVerificationCommands: string[] = [];
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label === "Factory:coder:A:round-1") {
+                const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!.split("\nREAD-ONLY TOOL SCOPE")[0]!);
+                capturedTaskVerificationCommands = data.task.targets[0].verificationCommands;
+                return {
+                    summary: "Implemented A.",
+                    files: [{ path: "A.kt", action: "write", content: "class A { fun ok() = true }\n" }],
+                    testsAddedOrUpdated: ["ATest.kt"],
+                    blockingUnknowns: [],
+                };
+            }
+            if (label === "Factory:code-reviewer:A:round-1") {
+                return {
+                    pass: true, summary: "Verified A.", findings: [],
+                    criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "A.kt checked." }],
+                };
+            }
+            throw new Error(`Unexpected label: ${label}`);
+        };
+        useCodeFeatureFixtures(h);
+        const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, { provider })), "Prose tests implement result");
+        assert.equal(result.outcome, "implementation_reviewed");
+        assert.deepEqual(capturedTaskVerificationCommands, [
+            "./gradlew :common4j:test",
+            "./gradlew :common:testLocalDebugUnitTest",
+        ]);
+        const implArtifact = app.lifecycle.store.latest(feature.id, "implementation");
+        const items = (implArtifact?.content as Record<string, Json>)?.items as Array<Record<string, Json>>;
+        const verification = items[0]?.verification as Record<string, Json>;
+        assert.equal((verification?.local as Record<string, Json>)?.status, "passed");
+        assert.deepEqual(verification?.unrun, ["Manual rollout check: verify telemetry after deployment."]);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});

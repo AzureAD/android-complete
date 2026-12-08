@@ -1867,3 +1867,204 @@ test("formatPrBody space-delimits every AB# token and observer deduplicates supe
     assert.equal(sameRunRetry.length, 1);
     assert.equal(sameRunRetry[0].conclusion, "SUCCESS");
 });
+
+test("runLocalVerificationGate routes pure-JVM common and broker tasks to common-java-root and broker-java-root", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "java-root-routing-"));
+    try {
+        const commonRepo = path.join(root, "common");
+        const commonJavaRoot = path.join(commonRepo, "common-java-root");
+        mkdirSync(commonJavaRoot, { recursive: true });
+        writeFileSync(path.join(commonRepo, "gradlew.bat"), "");
+        writeFileSync(path.join(commonRepo, "gradlew"), "");
+        writeFileSync(path.join(commonJavaRoot, "settings.gradle"), "include(':common4j', ':keyvault')\n");
+        writeFileSync(path.join(commonJavaRoot, "gradlew.bat"), "");
+        writeFileSync(path.join(commonJavaRoot, "gradlew"), "");
+
+        const commonCalls = [];
+        const commonGate = runLocalVerificationGate({
+            repoRoot: commonRepo,
+            target: {
+                id: "common-pbi",
+                repository: "common",
+                verificationCommands: [
+                    "./gradlew :common4j:test",
+                    "./gradlew :common:testLocalDebugUnitTest",
+                ],
+            },
+            exec: (_cmd, args, opts) => {
+                commonCalls.push({ cwd: opts.cwd, args });
+                return "";
+            },
+        });
+        assert.deepEqual(commonGate.errors, []);
+        assert.equal(commonCalls.length, 2);
+        assert.equal(commonCalls[0].cwd, commonJavaRoot);
+        assert.deepEqual(commonCalls[0].args, [":common4j:test"]);
+        assert.equal(commonCalls[1].cwd, commonRepo);
+        assert.deepEqual(commonCalls[1].args, [":common:testLocalDebugUnitTest"]);
+
+        const brokerRepo = path.join(root, "broker");
+        const brokerJavaRoot = path.join(brokerRepo, "broker-java-root");
+        mkdirSync(brokerJavaRoot, { recursive: true });
+        writeFileSync(path.join(brokerRepo, "gradlew.bat"), "");
+        writeFileSync(path.join(brokerRepo, "gradlew"), "");
+        writeFileSync(path.join(brokerJavaRoot, "settings.gradle"), "include(':broker4j', ':common4j')\n");
+        writeFileSync(path.join(brokerJavaRoot, "gradlew.bat"), "");
+        writeFileSync(path.join(brokerJavaRoot, "gradlew"), "");
+
+        const brokerCalls = [];
+        const brokerGate = runLocalVerificationGate({
+            repoRoot: brokerRepo,
+            target: {
+                id: "broker-pbi",
+                repository: "broker",
+                verificationCommands: [
+                    "./gradlew :broker4j:test",
+                    "./gradlew :AADAuthenticator:testLocalDebugUnitTest",
+                ],
+            },
+            exec: (_cmd, args, opts) => {
+                brokerCalls.push({ cwd: opts.cwd, args });
+                return "";
+            },
+        });
+        assert.deepEqual(brokerGate.errors, []);
+        assert.equal(brokerCalls.length, 2);
+        assert.equal(brokerCalls[0].cwd, brokerJavaRoot);
+        assert.deepEqual(brokerCalls[0].args, [":broker4j:test"]);
+        assert.equal(brokerCalls[1].cwd, brokerRepo);
+        assert.deepEqual(brokerCalls[1].args, [":AADAuthenticator:testLocalDebugUnitTest"]);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("runPrObserver recovers from repairHost.apply patch errors via bounded patch-fix retry", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "observer-patch-retry-"));
+    try {
+        mkdirSync(path.join(root, "common", ".git"), { recursive: true });
+        const initialHead = "a".repeat(40);
+        const pushedHead = "b".repeat(40);
+        const ambiguousRepair = {
+            verdict: "pass",
+            summary: "Fix import",
+            evidence: ["Foo.kt"],
+            files: [{ path: "Foo.kt", action: "write", content: "<<<<<<< SEARCH\nimport foo.Span\n=======\nimport foo.Span\nimport foo.Status\n>>>>>>> REPLACE" }],
+        };
+        const fixedRepair = {
+            verdict: "pass",
+            summary: "Fix import with surrounding context",
+            evidence: ["Foo.kt"],
+            files: [{ path: "Foo.kt", action: "write", content: "import foo.Span\nimport foo.Status\nclass Foo\n" }],
+        };
+        const context = ctx([ambiguousRepair, fixedRepair, passedReview], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
+        let applyAttempts = 0;
+        let pushed = false;
+        let currentHead = initialHead;
+        const finishedReasons = [];
+        const repairHost = {
+            firstIteration: 0,
+            expectedHead: () => currentHead,
+            acceptedHead: (sha) => sha === currentHead,
+            prepare: async () => path.join(root, "common"),
+            apply: async ({ repairResult }) => {
+                applyAttempts++;
+                if (applyAttempts === 1) {
+                    const err = new Error("Repair file Foo.kt: Edit hunk #1 oldText matched multiple locations; include more surrounding context lines.");
+                    err.code = "invalid_implementation";
+                    throw err;
+                }
+                assert.equal(repairResult.summary, fixedRepair.summary);
+            },
+            reviewContext: async () => ({ sourceBinding: { head: initialHead } }),
+            verifyReview: async () => {},
+            push: async () => { pushed = true; currentHead = pushedHead; return { pushed: true, pushedSha: pushedHead }; },
+            finishAttempt: async (_iteration, reason) => { finishedReasons.push(reason); },
+        };
+        let reads = 0;
+        const result = await runPrObserver(context, {
+            repairHost,
+            trustedRepository: {
+                provider: "github",
+                hostname: "github.com",
+                slug: "AzureAD/microsoft-authentication-library-common-for-android",
+                baseBranch: "dev",
+                repository: "common",
+                headSha: initialHead,
+                headBranch: "feature",
+            },
+            exec: mockedObserverGit,
+            fetchPrSnapshot: () => ++reads === 1
+                ? snapshot({ number: 42, reviewThreadsComplete: true, headRefOid: initialHead, prBuilds: [{ id: 77, status: "completed", result: "failed", failedTasks: [{ name: "Compile", excerpt: ["Foo.kt:12 Unresolved reference"] }] }] })
+                : snapshot({ number: 42, reviewThreadsComplete: true, headRefOid: pushedHead }),
+        });
+        assert.equal(result.status, "ready-for-human-merge");
+        assert.equal(applyAttempts, 2);
+        assert.equal(pushed, true);
+        assert.deepEqual(finishedReasons, []);
+        const patchFixCall = context.calls.find((call) => call.opts.label.includes("patch fix"));
+        assert.ok(patchFixCall, "Expected a targeted patch-fix builder call");
+        assert.match(patchFixCall.prompt, /Edit hunk #1 oldText matched multiple locations/);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("runPrObserver calls repairHost.finishAttempt when patch-apply retries are exhausted", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "observer-patch-exhausted-"));
+    try {
+        mkdirSync(path.join(root, "common", ".git"), { recursive: true });
+        const badRepair = {
+            verdict: "pass",
+            summary: "Bad patch",
+            evidence: ["Foo.kt"],
+            files: [{ path: "Foo.kt", action: "write", content: "<<<<<<< SEARCH\nmissing\n=======\nreplacement\n>>>>>>> REPLACE" }],
+        };
+        const context = ctx([badRepair, badRepair, badRepair], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
+        let applyAttempts = 0;
+        const finishedAttempts = [];
+        const head = "a".repeat(40);
+        const repairHost = {
+            firstIteration: 0,
+            expectedHead: () => head,
+            acceptedHead: (sha) => sha === head,
+            prepare: async () => path.join(root, "common"),
+            apply: async () => {
+                applyAttempts++;
+                const err = new Error("Repair file Foo.kt: Edit hunk #1 oldText was not found in the baseline file.");
+                err.code = "invalid_implementation";
+                throw err;
+            },
+            reviewContext: async () => { throw new Error("reviewContext must not be called when apply fails"); },
+            verifyReview: async () => { throw new Error("verifyReview must not be called when apply fails"); },
+            push: async () => { throw new Error("push must not be called when apply fails"); },
+            finishAttempt: async (iteration, reason) => { finishedAttempts.push({ iteration, reason }); },
+        };
+        const result = await runPrObserver(context, {
+            repairHost,
+            trustedRepository: {
+                provider: "github",
+                hostname: "github.com",
+                slug: "AzureAD/microsoft-authentication-library-common-for-android",
+                baseBranch: "dev",
+                repository: "common",
+                headSha: "a".repeat(40),
+                headBranch: "feature",
+            },
+            exec: mockedObserverGit,
+            fetchPrSnapshot: () => snapshot({
+                number: 42,
+                reviewThreadsComplete: true,
+                headRefOid: "a".repeat(40),
+                prBuilds: [{ id: 77, status: "completed", result: "failed", failedTasks: [{ name: "Compile", excerpt: ["Foo.kt:12 Unresolved reference"] }] }],
+            }),
+        });
+        assert.equal(applyAttempts, 3, "Initial attempt plus 2 bounded patch-fix retries");
+        assert.equal(finishedAttempts.length, 1);
+        assert.equal(finishedAttempts[0].iteration, 0);
+        assert.match(finishedAttempts[0].reason, /^patch-apply-failed: .*Edit hunk #1 oldText was not found/);
+        assert.equal(result.status, "max-iterations-reached");
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});

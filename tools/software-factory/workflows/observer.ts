@@ -201,6 +201,18 @@ export async function factoryObserver(input: {
                 });
                 return result;
             }
+            const patchFixMatch = /-repair-(\d+)-patch-fix-(\d+)$/.exec(key);
+            if (patchFixMatch) {
+                const patchRound = Number(patchFixMatch[1]);
+                const result = await ctx.step(`${executionId}:observer:${item.id}:${key}`, producer, options);
+                if (object(result, "Repair result").verdict === "blocked") {
+                    await save(patchRound, (operation) => {
+                        operation.repair!.builder = result;
+                        operation.repair!.phase = "failed"; operation.status = "failed"; operation.error = "Repair builder reported a blocker.";
+                    });
+                }
+                return result;
+            }
             return ctx.step(`${executionId}:observer:${item.id}:${key}`, producer, options);
         },
         repairHost: {
@@ -272,8 +284,13 @@ export async function factoryObserver(input: {
                 await assertAuthority();
                 assertSource(iteration);
                 const result = object(repairResult, "Observer repair");
+                const normalizedResult = jsonValue(result);
+                const existingRepair = entry(iteration).repair!;
+                if (existingRepair.source && JSON.stringify(existingRepair.builder) === JSON.stringify(normalizedResult)) {
+                    return;
+                }
                 const rawFiles = parseCodeImplementation({ summary: result.summary, files: result.files, blockingUnknowns: [] }).files;
-                if (entry(iteration).repair!.mergeConflicts?.some((file) => !rawFiles.some((proposal) => proposal.path === file))) {
+                if (existingRepair.mergeConflicts?.some((file) => !rawFiles.some((proposal) => proposal.path === file))) {
                     throw new FactoryError("merge_conflicts_unresolved", "Every merge-conflicted file must be explicitly resolved by the reviewed proposal.", 409);
                 }
                 const repairRoot = rootFor(iteration);
@@ -296,6 +313,7 @@ export async function factoryObserver(input: {
                 applyLocalFiles(repairRoot, files, new Map());
                 const source = capturePublicationSource(rootFor(iteration), { id: item.id, baseBranch: repository.baseBranch }, { files });
                 await save(iteration, (operation) => {
+                    operation.repair!.builder = normalizedResult;
                     operation.repair!.files = files; operation.repair!.source = source;
                     operation.repair!.sourceFingerprint = fingerprint(rootFor(iteration));
                 });

@@ -6,7 +6,7 @@ import {
     jsonValue, parseCodeImplementation, type CodeImplementationFile, type CodeReviewResult,
     type Json, type PlannedItem, type PublicationSource, type RepositoryTarget,
 } from "../core/lifecycle-contracts.ts";
-import { MAX_FIX_ITERATIONS, parseAllowedGradleVerificationCommand, prepareCodeFeature, runLocalVerificationGate, validateReview } from "../../../.github/extensions/CodeFeature/workflow.mjs";
+import { MAX_FIX_ITERATIONS, extractAllowedGradleVerificationCommands, prepareCodeFeature, runLocalVerificationGate, validateReview } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import type { FactoryContext } from "./lifecycle.ts";
 import { workerGuidance } from "../runtime/guidance.ts";
 
@@ -59,7 +59,7 @@ export async function prepareFactoryCode(input: {
             id: input.item.id, repository: input.item.repository, title: input.item.title,
             description: input.item.description, workItemId: input.workItemId,
             acceptanceCriteria: input.item.acceptanceCriteria,
-            verificationCommands: input.item.tests.filter((test) => parseAllowedGradleVerificationCommand(test) !== null),
+            verificationCommands: extractAllowedGradleVerificationCommands(input.item.tests),
             ...input.repository,
         }],
     };
@@ -170,7 +170,7 @@ export async function prepareFactoryCode(input: {
     const summary = text(target.summary, "Implementation summary");
     const verification = jsonValue({
         ...object(target.verification, "CodeFeature verification"),
-        unrun: input.item.tests.filter((test) => parseAllowedGradleVerificationCommand(test) === null),
+        unrun: input.item.tests.filter((test) => extractAllowedGradleVerificationCommands([test]).length === 0),
     });
     const finalReview = mapReview(review);
     const roundsCompleted = Number(last!.round);
