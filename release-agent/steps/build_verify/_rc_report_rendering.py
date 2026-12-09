@@ -769,7 +769,7 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
                 f"color:{pcol};white-space:nowrap;'>{disp}</td></tr>")
         bid, tid = b.get("run_id"), t.get("run_id")
         ver_span = (f"<span style='color:#98a2b3;font-weight:400;font-size:13px;'> &middot; "
-                    f"build {bid} &middot; {T.esc(b.get('version') or '')}"
+                    f"build {bid} &middot; {T.esc(b.get('build_number') or b.get('version') or '')}"
                     f" &middot; {T.esc(b.get('result') or 'unknown result')}</span>")
         link = (f"<div style='margin-top:10px;'><a href='{auth_build_url(bid)}' "
                 f"style='color:#0b5cad;font-size:13px;'>Open auth build {bid} &rsaquo;</a>"

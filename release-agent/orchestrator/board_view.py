@@ -122,8 +122,8 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     auth_ver = (
         str(
             final_auth.get("authenticator_version")
-            or auth_build_obj.get("version")
             or auth_build_obj.get("build_number")
+            or auth_build_obj.get("version")
             or ""
         ).strip()
         or None
