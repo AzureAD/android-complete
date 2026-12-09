@@ -800,15 +800,30 @@ def collect_rc_test_clusters(
 
     for slot, leg_label in (("ecs", "MRWP ECS"), ("local", "MRWP Local")):
         snap = rc_entry.get(slot) or {}
+        if (
+            isinstance(snap, dict)
+            and isinstance((snap.get("tests") or {}).get("suites"), list)
+            and (snap.get("tests") or {}).get("category_basis") != P.TEST_CATEGORY_BASIS
+        ):
+            try:
+                from tools.pipelines.test_evidence import report_snapshot
+                snap = report_snapshot(snap)
+            except ValueError:
+                pass
         tests_obj = snap.get("tests") if isinstance(snap, dict) else None
         if not isinstance(tests_obj, dict):
             continue
         bid = snap.get("run_id")
+        cat_rates = P.category_pass_rates(tests_obj)
+        ui_rate = (cat_rates.get("ui") or {}).get("pass_pct")
         leg_totals[leg_label] = {
             "build_id": bid,
             "passed": tests_obj.get("passed", 0),
             "failed": tests_obj.get("failed", 0),
             "total": tests_obj.get("total", 0),
+            "ui_pass_pct": ui_rate,
+            "categories": cat_rates,
+            "failed_stages": list(snap.get("failed_stages") or []),
         }
         for suite in tests_obj.get("suites") or []:
             if not isinstance(suite, dict):
@@ -849,12 +864,24 @@ def collect_rc_test_clusters(
     auth_ev = ((auth.get("test") or {}).get("evidence") or {}) if isinstance(auth, dict) else {}
     auth_summary = auth_ev.get("summary") if isinstance(auth_ev, dict) else None
     if isinstance(auth_summary, dict):
+        auth_suites_meta = (auth.get("test") or {}).get("suites") or {}
         leg_totals["Authenticator ECS"] = {
             "build_id": (auth.get("test") or {}).get("run_id"),
             "apk_build_id": (auth.get("build") or {}).get("run_id"),
+            "apk_build_result": (auth.get("build") or {}).get("result"),
             "passed": auth_summary.get("passed", 0),
             "failed": auth_summary.get("failed", 0),
             "total": auth_summary.get("total", 0),
+            "suites": {
+                name: {
+                    "present": bool(s.get("present")),
+                    "passed": s.get("passed", 0),
+                    "failed": s.get("failed", 0),
+                    "total": (s.get("passed", 0) or 0) + (s.get("failed", 0) or 0),
+                }
+                for name, s in auth_suites_meta.items()
+                if isinstance(s, dict)
+            },
         }
         for suite in auth_summary.get("suites") or []:
             if not isinstance(suite, dict):
@@ -913,12 +940,25 @@ def collect_rc_test_clusters(
     ecs_only = sorted(ecs_failed_titles - local_failed_titles)
     local_only = sorted(local_failed_titles - ecs_failed_titles)
 
+    failures_by_leg: dict[str, list[dict[str, Any]]] = {"local": [], "ecs": [], "authenticator": []}
+    leg_key_map = {"MRWP Local": "local", "MRWP ECS": "ecs", "Authenticator ECS": "authenticator"}
+    for item in raw_failures:
+        lk = leg_key_map.get(item["leg"])
+        if lk:
+            failures_by_leg[lk].append({
+                "suite": item["suite"],
+                "category": item["category"],
+                "title": item["title"],
+                "error_message": item["error_message"][:260],
+            })
+
     return {
         "rc": rc_num,
         "total_failed_tests": len(raw_failures),
         "leg_totals": leg_totals,
-        "clusters": clusters[:10],
+        "clusters": clusters[:25],
         "cluster_count": len(clusters),
+        "failures_by_leg": failures_by_leg,
         "provider_overlap": {
             "both_ecs_and_local_count": len(both),
             "both_ecs_and_local_samples": both[:6],
@@ -1397,6 +1437,51 @@ def collect_step_evidence(
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(config_path)))
     if os.path.basename(repo_root).lower() == "release-agent":
         repo_root = os.path.dirname(repo_root)
+
+    if is_rc_failures and fetch_live_logs:
+        def _rc_bid(val):
+            s = str(val or "").strip()
+            return int(s) if s.isdigit() and int(s) > 0 else None
+
+        rc_entry = _latest_rc_entry(orch.state.pipeline_runs)
+        rc_targets: list[dict[str, Any]] = []
+        local_id = _rc_bid(((rc_entry.get("local") or {}).get("run_id")))
+        ecs_id = _rc_bid(((rc_entry.get("ecs") or {}).get("run_id")))
+        auth_ui_id = _rc_bid((((rc_entry.get("auth") or {}).get("test") or {}).get("run_id")))
+        eng_org = coords.org_url("engineering").rstrip("/")
+        eng_proj = coords.project("engineering")
+        one_org = coords.org_url("one").rstrip("/")
+        one_proj = coords.project("one")
+        if local_id:
+            rc_targets.append({
+                "pipeline_key": "mrwp_local",
+                "label": "MRWP Local",
+                "org": eng_org,
+                "project": eng_proj,
+                "build_id": local_id,
+                "build_url": f"{eng_org}/{eng_proj}/_build/results?buildId={local_id}",
+            })
+        if ecs_id:
+            rc_targets.append({
+                "pipeline_key": "mrwp_ecs",
+                "label": "MRWP ECS",
+                "org": eng_org,
+                "project": eng_proj,
+                "build_id": ecs_id,
+                "build_url": f"{eng_org}/{eng_proj}/_build/results?buildId={ecs_id}",
+            })
+        if auth_ui_id:
+            rc_targets.append({
+                "pipeline_key": "auth_ecs_ui",
+                "label": "Authenticator ECS UI",
+                "org": one_org,
+                "project": one_proj,
+                "build_id": auth_ui_id,
+                "build_url": f"{one_org}/{one_proj}/_build/results?buildId={auth_ui_id}",
+            })
+        for target in rc_targets:
+            b_ev = collect_pipeline_timeline_evidence(target, fetch_live_logs=True, max_failed_tasks=4)
+            builds_evidence.append(b_ev)
 
     if not is_rc_failures:
         for target in _resolve_build_targets_for_step(

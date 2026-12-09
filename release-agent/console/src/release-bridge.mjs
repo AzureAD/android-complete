@@ -244,6 +244,7 @@ export function resolvePythonRpcCommand({ releaseAgentRoot, runsRoot }) {
  * snippets, and step knowledge so the LLM produces concrete, plain-English ADO/Console actions.
  */
 export function buildAiDiagnosisPrompt(evidence = {}, item = {}) {
+  const isRcTriage = (evidence.diagnosis_kind || 'pipeline_failure') === 'rc_test_failures';
   const compactEvidence = {
     release: evidence.release || evidence.release_context?.release_id || '',
     release_context: evidence.release_context || {},
@@ -261,18 +262,18 @@ export function buildAiDiagnosisPrompt(evidence = {}, item = {}) {
         .slice(0, 2)
         .map(([k, v]) => [k, String(v || '').slice(0, 1200)])
     ),
-    builds: (evidence.builds || []).slice(0, 2).map((b) => ({
+    builds: (evidence.builds || []).slice(0, isRcTriage ? 4 : 2).map((b) => ({
       label: b.label,
       build_id: b.build_id,
       build_url: b.build_url,
       succeeded_stages_count: (b.succeeded_stages || []).length,
-      root_failed_stages: (b.root_failed_stages || []).slice(0, 3),
+      root_failed_stages: (b.root_failed_stages || []).slice(0, 4),
       consequence_failed_stages: (b.consequence_failed_stages || []).slice(0, 3),
-      failed_tasks: (b.failed_tasks || []).slice(0, 3).map((t) => ({
+      failed_tasks: (b.failed_tasks || []).slice(0, 4).map((t) => ({
         stage_name: t.stage_name,
         task_name: t.task_name,
-        issues: (t.issues || []).slice(0, 3),
-        log_excerpt: (t.log_excerpt || []).slice(-18),
+        issues: (t.issues || []).slice(0, 4),
+        log_excerpt: (t.log_excerpt || []).slice(-10),
         task_log_url: t.task_log_url,
       })),
       child_builds: (b.child_builds || []).slice(0, 2).map((cb) => ({
@@ -293,13 +294,12 @@ export function buildAiDiagnosisPrompt(evidence = {}, item = {}) {
     doc_links: evidence.doc_links || [],
   };
 
-  const isRcTriage = compactEvidence.diagnosis_kind === 'rc_test_failures';
   const schemaLine = isRcTriage
     ? '{"headline":"...","root_cause":"...","failure_nature":"transient_infra|deterministic_blocker|unknown","confidence":"high|medium|low","evidence":["..."],"recommended_actions":["..."],"sections":{"local":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]},"ecs":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]},"authenticator":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]}}}'
     : '{"headline":"...","root_cause":"...","failure_nature":"transient_infra|deterministic_blocker|unknown","confidence":"high|medium|low","evidence":["..."],"recommended_actions":["..."]}';
 
   const rcRule = isRcTriage
-    ? '5. Because this is RC test failure triage, you MUST populate `sections.local` (MRWP Local), `sections.ecs` (MRWP ECS), and `sections.authenticator` (Authenticator ECS) separately, referencing the specific failing tests, error messages, cross-provider overlap, pipeline status, and relevant technical docs.'
+    ? '5. Because this is RC test failure triage, you MUST populate `sections.local` (MRWP Local), `sections.ecs` (MRWP ECS), and `sections.authenticator` (Authenticator ECS) separately. Use `test_clusters.leg_totals.*.categories` (the 4 separate categories: UI Automation, Native Auth E2E, Instrumented Tests, Unit Tests — NEVER quote misleading aggregate totals across unit+UI!) AND inspect `builds[].failed_tasks` for stage/build-level failures (such as OOM, Gradle exit -1, or missing suites that never reached Firebase), plus `test_clusters.failures_by_leg` so EVERY failing test is accounted for.'
     : '';
 
   return [
@@ -400,7 +400,7 @@ export class ReleaseBridge extends EventEmitter {
     rpcHandler = null,
     acpBridge = null,
     aiDiagnoser = null,
-    aiDiagnosisTimeoutMs = 60_000,
+    aiDiagnosisTimeoutMs = 120_000,
     spawnImpl = spawn,
     schedulerIntervalMs = 60_000,
     watchDebounceMs = 180,
@@ -825,7 +825,11 @@ export class ReleaseBridge extends EventEmitter {
     await this._resolveAiDiagnosisHostWork(release, [item]);
     const snapRes = await this.call('snapshot', { release }, { emitUpdates: false });
     if (snapRes?.snapshot) {
-      this._emitSnapshotUpdate(release, snapRes.snapshot, 'triage_rc_report');
+      this.emit('release_updated', {
+        releaseId: release,
+        reason: 'triage_rc_report',
+        snapshot: snapRes.snapshot,
+      });
     }
     return snapRes;
   }
