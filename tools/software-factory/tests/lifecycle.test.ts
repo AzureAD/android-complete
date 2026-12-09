@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { Application } from "../core/application.ts";
 import { FactoryError, object } from "../core/contracts.ts";
-import { analysisConfiguration, jsonValue, parseConfiguration, parsePlan, parsePlanOutput, parsePlanReviewOutput, sharedConfiguration, type Configuration, type Execution, type Json, type LocalPublicationBinding, type ObserverEffectPlan, type ObserverMutation, type Operation, type Plan, type PlannedItem, type PullRequest, type RepositoryTarget, type WorkItem } from "../core/lifecycle-contracts.ts";
+import { analysisConfiguration, jsonValue, parseCodeImplementation, parseConfiguration, parsePlan, parsePlanOutput, parsePlanReviewOutput, sharedConfiguration, type Configuration, type Execution, type Json, type LocalPublicationBinding, type ObserverEffectPlan, type ObserverMutation, type Operation, type Plan, type PlannedItem, type PullRequest, type RepositoryTarget, type WorkItem } from "../core/lifecycle-contracts.ts";
 import { diffPlanSnapshots } from "../core/diff.ts";
 import { nextStep } from "../core/progress.ts";
 import { hash } from "../core/lifecycle-store.ts";
@@ -17,7 +17,7 @@ import { applyLocalFiles, buildDesignSourceManifest, compactDesignForDownstream,
 import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
 import { activeCoderScope, createReaderTools } from "../runtime/reader.ts";
 import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
-import { unrunPlannedTests } from "../workflows/coding.ts";
+import { resolveCheckedFiles, unrunPlannedTests } from "../workflows/coding.ts";
 import { digest, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import { rubric as codingRubric } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { renderObserverDescription, runPrObserver } from "../../../.github/extensions/CodeFeature/observer.mjs";
@@ -3580,7 +3580,7 @@ test("sourcePins skips optional reference repos with corrupt git metadata while 
         await assert.doesNotReject(() => sourceReceipt(app.lifecycle, execution, path.join(f.workspace, "A.kt"), feature.id));
         await assert.rejects(
             () => sourceReceipt(app.lifecycle, execution, path.join(brokenRef, "Notes.md"), feature.id),
-            (err: unknown) => err instanceof FactoryError && err.code === "worker_source_unpinned",
+            (err: unknown) => err instanceof FactoryError && err.code === "source_repository_unpinned" && err.status === 409,
         );
     } finally {
         app.close();
@@ -3595,9 +3595,81 @@ test("unrunPlannedTests keeps mixed Gradle-and-manual verification entries in un
     const mixedManual = "Run ./gradlew :common:testLocalDebugUnitTest and manually verify rollback on a device";
     const mixedSecondAction = "Run ./gradlew :common:testLocalDebugUnitTest and verify telemetry logs";
     const mixedSemicolon = "Run ./gradlew :common:testLocalDebugUnitTest; inspect dark mode UI";
+    const disallowedTaskSuffix = "./gradlew :common:test :tools:installDist";
+    const secondSentenceStaging = "Run ./gradlew :common:test. Verify rollback in staging.";
     const manualOnly = "Verify dark mode layout manually";
-    const unrun = unrunPlannedTests([pureGradle, proseGradle, chainedGradle, mixedManual, mixedSecondAction, mixedSemicolon, manualOnly]);
-    assert.deepEqual(unrun, [mixedManual, mixedSecondAction, mixedSemicolon, manualOnly]);
+    const unrun = unrunPlannedTests([
+        pureGradle, proseGradle, chainedGradle, mixedManual, mixedSecondAction,
+        mixedSemicolon, disallowedTaskSuffix, secondSentenceStaging, manualOnly,
+    ]);
+    assert.deepEqual(unrun, [
+        mixedManual, mixedSecondAction, mixedSemicolon, disallowedTaskSuffix, secondSentenceStaging, manualOnly,
+    ]);
+});
+
+test("resolveCheckedFiles rejects in-repo symlink targeting outside file and supports valid zero-byte files", () => {
+    const f = fixture();
+    try {
+        const outsideSecret = path.join(f.directory, "outside-secret.txt");
+        writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE_DATA\n");
+        const symlinkPath = path.join(f.workspace, "Leak.kt");
+        let symlinkCreated = false;
+        try {
+            symlinkSync(outsideSecret, symlinkPath, "file");
+            symlinkCreated = true;
+        } catch {
+            // Fall back to directory junction if file symlinks require elevation on Windows.
+            const outsideDir = path.join(f.directory, "outside-dir");
+            mkdirSync(outsideDir, { recursive: true });
+            writeFileSync(path.join(outsideDir, "Leak.kt"), "TOP_SECRET_OUTSIDE_DATA\n");
+            symlinkSync(outsideDir, path.join(f.workspace, "linked-outside"), "junction");
+        }
+        const escapingRel = symlinkCreated ? "Leak.kt" : "linked-outside/Leak.kt";
+        assert.throws(
+            () => resolveCheckedFiles([{ path: escapingRel, action: "write" }], f.workspace),
+            (err: unknown) => err instanceof FactoryError && err.code === "invalid_implementation",
+            "contentless disk fallback must reject symlinks/junctions resolving outside effectiveRepoRoot",
+        );
+
+        // Non-regular directory entry must also be rejected.
+        mkdirSync(path.join(f.workspace, "dir-entry"), { recursive: true });
+        assert.throws(
+            () => resolveCheckedFiles([{ path: "dir-entry", action: "write" }], f.workspace),
+            (err: unknown) => err instanceof FactoryError && err.code === "invalid_implementation",
+        );
+
+        // Valid zero-byte file ("") must pass parseCodeImplementation & resolveCheckedFiles without disk fallback.
+        const zeroByteParsed = parseCodeImplementation({
+            summary: "Add empty marker file",
+            files: [{ path: "src/main/.keep", action: "write", content: "" }],
+            testsAddedOrUpdated: [],
+            blockingUnknowns: [],
+        });
+        assert.deepEqual(zeroByteParsed.files, [{ path: "src/main/.keep", action: "write", content: "" }]);
+
+        // Non-string / undefined content must still fail parseCodeImplementation.
+        assert.throws(
+            () => parseCodeImplementation({
+                summary: "Missing content",
+                files: [{ path: "src/main/Missing.kt", action: "write" }],
+                testsAddedOrUpdated: [],
+                blockingUnknowns: [],
+            }),
+            (err: unknown) => err instanceof FactoryError && err.code === "invalid_implementation",
+        );
+
+        // Existing non-empty file on disk should still be overwritten with explicit "" (zero-byte) without disk fallback.
+        const existingFile = path.join(f.workspace, "Marker.txt");
+        writeFileSync(existingFile, "non-empty-before\n");
+        const resolvedZero = resolveCheckedFiles([{ path: "Marker.txt", action: "write", content: "" }], f.workspace);
+        assert.deepEqual(resolvedZero, [{ path: "Marker.txt", action: "write", content: "" }]);
+
+        const backups = new Map<string, LocalBackup>();
+        applyLocalFiles(f.workspace, resolvedZero, backups);
+        assert.equal(readFileSync(existingFile, "utf8"), "");
+        restoreLocalFiles(f.workspace, backups);
+        assert.equal(readFileSync(existingFile, "utf8"), "non-empty-before\n");
+    } finally { f.cleanup(); }
 });
 
 test("factoryObserver recovers from builder crash/interruption before apply and supports unchanged modify/delete merge conflict resolutions (#20, #21)", async () => {

@@ -13,7 +13,7 @@ import type { Application } from "../core/application.ts";
 import { exactKeys, FactoryError, object, text } from "../core/contracts.ts";
 import { jsonValue, type Execution } from "../core/lifecycle-contracts.ts";
 import { workerGuidance } from "./guidance.ts";
-import { sourceInventory, sourceReceipt } from "./sources.ts";
+import { deniedOptionalReferenceRoots, sourceInventory, sourceReceipt } from "./sources.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 export const MAX_WORKER_VIEW_LINES = 2000;
@@ -1102,6 +1102,163 @@ function createCoderWriteTools(application: () => Application, host: () => Reade
     ];
 }
 
+function filterExcludedSearchOutput(
+    output: string,
+    mode: "glob" | "grep",
+    target: string,
+    workspace: string,
+    pinnedRoots: Set<string>,
+    deniedRoots: Set<string>,
+): string {
+    const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+    const isWithin = (root: string, candidate: string) => {
+        const normRoot = normalize(root);
+        const normCandidate = normalize(candidate);
+        return normCandidate === normRoot || normCandidate.startsWith(normRoot + path.sep);
+    };
+    const normalizedPinned = new Set([...pinnedRoots].map((r) => normalize(path.resolve(r))));
+    const normalizedTarget = normalize(target);
+    const normalizedDenied = [...deniedRoots].map((r) => path.resolve(r));
+    const nestedGitCache = new Map<string, boolean>();
+
+    const isUnpinnedNestedGitDir = (dir: string): boolean => {
+        const normDir = normalize(dir);
+        if (normDir === normalizedTarget) return false;
+        const cached = nestedGitCache.get(normDir);
+        if (cached !== undefined) return cached;
+        let excluded = false;
+        if (existsSync(path.join(dir, ".git"))) {
+            let isPinned = normalizedPinned.has(normDir);
+            if (!isPinned) {
+                try {
+                    isPinned = normalizedPinned.has(normalize(realpathSync(dir)));
+                } catch {
+                    isPinned = false;
+                }
+            }
+            excluded = !isPinned;
+        }
+        nestedGitCache.set(normDir, excluded);
+        return excluded;
+    };
+
+    const pathInsideExcluded = (resolved: string): boolean => {
+        for (const denied of normalizedDenied) {
+            if (isWithin(denied, resolved)) return true;
+        }
+        if (isWithin(target, resolved) && normalize(resolved) !== normalizedTarget) {
+            let current = resolved;
+            try {
+                if (existsSync(current) && !lstatSync(current).isDirectory()) {
+                    current = path.dirname(current);
+                }
+            } catch {
+                current = path.dirname(current);
+            }
+            while (isWithin(target, current) && normalize(current) !== normalizedTarget) {
+                if (isUnpinnedNestedGitDir(current)) return true;
+                const parent = path.dirname(current);
+                if (normalize(parent) === normalize(current)) break;
+                current = parent;
+            }
+        }
+        return false;
+    };
+
+    const isExcludedCandidate = (rawCandidate: string): boolean => {
+        const cleaned = rawCandidate.trim().replace(/^["'`]|["'`]$/g, "");
+        if (!cleaned) return false;
+        const candidates: string[] = [];
+        const resolvedFromTarget = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(target, cleaned);
+        candidates.push(resolvedFromTarget);
+        if (!path.isAbsolute(cleaned)) {
+            const resolvedFromWorkspace = path.resolve(workspace, cleaned);
+            if (normalize(resolvedFromWorkspace) !== normalize(resolvedFromTarget) && existsSync(resolvedFromWorkspace)) {
+                candidates.push(resolvedFromWorkspace);
+            }
+        }
+        for (const candidate of candidates) {
+            if (pathInsideExcluded(candidate)) return true;
+            try {
+                if (existsSync(candidate)) {
+                    const canonical = realpathSync(candidate);
+                    if (pathInsideExcluded(canonical)) return true;
+                }
+            } catch {
+                // Ignore broken symlinks or inaccessible targets; lexical check already ran.
+            }
+        }
+        return false;
+    };
+
+    const lines = output.split(/\r?\n/);
+    const kept: string[] = [];
+    let omitted = 0;
+
+    if (mode === "glob") {
+        for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) {
+                kept.push(line);
+                continue;
+            }
+            const candidate = trimmed.replace(/^[-*]\s+/, "");
+            if (isExcludedCandidate(candidate)) {
+                omitted++;
+                continue;
+            }
+            kept.push(line);
+        }
+    } else {
+        let inExcludedGroup = false;
+        for (const line of lines) {
+            const trimmed = line.trim();
+            if (inExcludedGroup) {
+                if (!trimmed) {
+                    inExcludedGroup = false;
+                    continue;
+                }
+                if (/^\s+/.test(line) || trimmed === "--") {
+                    continue;
+                }
+                inExcludedGroup = false;
+            }
+            if (!trimmed) {
+                kept.push(line);
+                continue;
+            }
+            // Grouped grep header: e.g. "ref-docs/spec.md (2 match(es)):" or "ref-docs/spec.md:"
+            const groupedHeader = /^([^\s\[].*?)(?:\s+\(\d+\s+match(?:es)?\))?:\s*$/.exec(line);
+            if (groupedHeader?.[1] && isExcludedCandidate(groupedHeader[1])) {
+                inExcludedGroup = true;
+                omitted++;
+                continue;
+            }
+            // Standard ripgrep single-line format: path:line[:col]:content or path-line-content
+            const matchLine = /^((?:[A-Za-z]:)?[^:\r\n]+?):(\d+)(?::\d+)?:/.exec(line)
+                || /^((?:[A-Za-z]:)?[^-\r\n]+?)-(\d+)-/.exec(line);
+            if (matchLine?.[1]) {
+                if (isExcludedCandidate(matchLine[1])) {
+                    omitted++;
+                    continue;
+                }
+                kept.push(line);
+                continue;
+            }
+            if (!trimmed.startsWith("[") && isExcludedCandidate(trimmed)) {
+                omitted++;
+                continue;
+            }
+            kept.push(line);
+        }
+    }
+
+    if (omitted === 0) return output;
+    const body = kept.join("\n").trimEnd();
+    const note = `[Omitted ${omitted} ${mode === "glob" ? "path" : "match"}${omitted === 1 ? "" : mode === "glob" ? "s" : "es"} from unpinned or excluded subtrees.]`;
+    return body ? `${body}\n${note}` : note;
+}
+
 export function createReaderTools(application: () => Application, host: () => ReaderSession, options: ReaderToolOptions = {}) {
     const string = { type: "string" };
     const definitions = [
@@ -1185,7 +1342,17 @@ export function createReaderTools(application: () => Application, host: () => Re
             const freshExec = app.lifecycle.assertFresh(featureId, executionId);
             const after = targetInActiveCoderScope ? null : await sourceReceipt(app.lifecycle, freshExec, target, featureId);
             if (!targetInActiveCoderScope && JSON.stringify(before) !== JSON.stringify(after)) throw new FactoryError("source_drift", "Source changed during the native read. Its result was discarded; no stale attestation was returned.", 409);
-            const output = typeof result === "string" ? result : result.textResultForLlm;
+            const rawOutput = typeof result === "string" ? result : result.textResultForLlm;
+            const output = !targetInActiveCoderScope && (definition.native === "glob" || definition.native === "grep")
+                ? filterExcludedSearchOutput(
+                    rawOutput,
+                    definition.native,
+                    target,
+                    realpathSync(workspace),
+                    new Set(Object.keys(freshExec.sourcePins)),
+                    deniedOptionalReferenceRoots(app.lifecycle, new Set(Object.keys(freshExec.sourcePins))),
+                )
+                : rawOutput;
             const bounded = output.length <= MAX_WORKER_OUTPUT_CHARS ? output : `${output.slice(0, MAX_WORKER_OUTPUT_CHARS)}\n[Output truncated; narrow the search or read a smaller range.]`;
             const rangeSuffix = Array.isArray(args.view_range) ? `:${args.view_range[0]}-${args.view_range[1]}` : "";
             const patternSuffix = typeof args.pattern === "string" ? ` — pattern "${args.pattern}"${typeof args.glob === "string" ? ` (${args.glob})` : ""}` : "";

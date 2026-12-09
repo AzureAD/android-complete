@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, symlinkSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -20,7 +20,7 @@ import { workerGuidance, workerGuidanceFiles } from "../runtime/guidance.ts";
 import { Application } from "../core/application.ts";
 import { sessionConfiguration } from "../runtime/host.ts";
 import { FactoryError } from "../core/contracts.ts";
-import { sourcePin, sourcePins } from "../runtime/sources.ts";
+import { sourcePin, sourcePins, sourceReceipt } from "../runtime/sources.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
@@ -1239,5 +1239,159 @@ test("worktree-scoped coder write tools fail closed outside scope, edit/write/de
         assert.equal(readFileSync(trackedFile, "utf8"), "class Sample {\n    val x = 1\n}\n");
         assert.equal(existsSync(path.join(f.workspace, "sub", "Created.kt")), false);
         assert.equal(readFileSync(deleteTarget, "utf8"), "class Obsolete\n");
+    } finally { f.cleanup(); }
+});
+
+test("reader blocks direct reads and filters workspace-rooted glob/grep from non-Git and skipped optional reference repositories", async () => {
+    const f = fixture();
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    try {
+        git(f.workspace, "init", "--quiet", "-b", "dev");
+        git(f.workspace, "config", "user.name", "Fixture");
+        git(f.workspace, "config", "user.email", "fixture@example.invalid");
+        writeFileSync(path.join(f.workspace, ".gitignore"), "non-git-ref/\nskipped-ref/\n");
+        writeFileSync(path.join(f.workspace, "Allowed.kt"), "class Allowed { val secret = 1 }\n");
+        git(f.workspace, "add", ".");
+        git(f.workspace, "commit", "--quiet", "-m", "init");
+
+        // 1. Non-Git optional reference directory inside workspace (optionalRepositorySourceRoot returns null).
+        const nonGitRefDir = path.join(f.workspace, "non-git-ref");
+        mkdirSync(nonGitRefDir, { recursive: true });
+        const nonGitSecretFile = path.join(nonGitRefDir, "SecretSpec.md");
+        writeFileSync(nonGitSecretFile, "CONFIDENTIAL_NON_GIT_TOKEN\n");
+
+        // 2. Corrupt/skipped optional Git reference directory (corrupt .git pointer so sourcePins skips it).
+        const skippedRefDir = path.join(f.workspace, "skipped-ref");
+        mkdirSync(skippedRefDir, { recursive: true });
+        writeFileSync(path.join(skippedRefDir, ".git"), "gitdir: /nonexistent/corrupt/gitdir\n");
+        const skippedSecretFile = path.join(skippedRefDir, "CorruptSpec.md");
+        writeFileSync(skippedSecretFile, "CONFIDENTIAL_SKIPPED_TOKEN\n");
+
+        f.app.lifecycle.configure({
+            repositories: {
+                root: { provider: "github", hostname: "github.com", slug: "example/root", baseBranch: "dev", account: "u", localPath: "." },
+            },
+            referenceRepositories: {
+                nonGitRef: { provider: "github", hostname: "github.com", slug: "example/non-git-ref", baseBranch: "dev", account: "u", localPath: "non-git-ref" },
+                skippedRef: { provider: "github", hostname: "github.com", slug: "example/skipped-ref", baseBranch: "dev", account: "u", localPath: "skipped-ref" },
+            },
+            boards: { organization: "example", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+        }, actor);
+
+        const feature = f.app.execute({ kind: "create_feature", requestId: "block-optional-refs", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const pins = await sourcePins(f.app.lifecycle);
+        assert.equal(pins[realpathSync(nonGitRefDir)], undefined);
+        assert.equal(pins[realpathSync(skippedRefDir)], undefined);
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor, pins);
+
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async (call: Parameters<CopilotSession["rpc"]["tools"]["execute"]>[0]) => {
+                        if (call.name === "glob") {
+                            return [
+                                "Allowed.kt",
+                                "non-git-ref/SecretSpec.md",
+                                "skipped-ref/CorruptSpec.md",
+                            ].join("\n");
+                        }
+                        if (call.name === "grep") {
+                            return [
+                                "Allowed.kt:1:class Allowed { val secret = 1 }",
+                                "non-git-ref/SecretSpec.md:1:CONFIDENTIAL_NON_GIT_TOKEN",
+                                "skipped-ref/CorruptSpec.md:1:CONFIDENTIAL_SKIPPED_TOKEN",
+                            ].join("\n");
+                        }
+                        return "unused";
+                    },
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const readTool = tools.find((tool) => tool.name === "software_factory_read")!;
+        const findTool = tools.find((tool) => tool.name === "software_factory_find")!;
+        const searchTool = tools.find((tool) => tool.name === "software_factory_search")!;
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        // Direct view inside non-Git optional reference directory must fail closed with source_repository_unpinned (409).
+        await assert.rejects(
+            () => readTool.handler({ ...scope, path: nonGitSecretFile }),
+            (err: unknown) => err instanceof FactoryError && err.code === "source_repository_unpinned" && err.status === 409,
+        );
+        // Direct view inside skipped optional reference directory must also fail closed with source_repository_unpinned (409).
+        await assert.rejects(
+            () => readTool.handler({ ...scope, path: skippedSecretFile }),
+            (err: unknown) => err instanceof FactoryError && err.code === "source_repository_unpinned" && err.status === 409,
+        );
+
+        // Workspace-rooted glob must never leak paths from non-Git or skipped optional references.
+        const globOut = String(await findTool.handler({ ...scope, path: f.workspace, pattern: "**/*" }));
+        assert.match(globOut, /Allowed\.kt/);
+        assert.doesNotMatch(globOut, /SecretSpec\.md|non-git-ref/);
+        assert.doesNotMatch(globOut, /CorruptSpec\.md|skipped-ref/);
+        assert.match(globOut, /Omitted 2 paths/);
+
+        // Workspace-rooted grep must never leak content or paths from non-Git or skipped optional references.
+        const grepOut = String(await searchTool.handler({ ...scope, path: f.workspace, pattern: "TOKEN|Allowed" }));
+        assert.match(grepOut, /Allowed\.kt:1:class Allowed/);
+        assert.doesNotMatch(grepOut, /CONFIDENTIAL_NON_GIT_TOKEN|SecretSpec\.md|non-git-ref/);
+        assert.doesNotMatch(grepOut, /CONFIDENTIAL_SKIPPED_TOKEN|CorruptSpec\.md|skipped-ref/);
+        assert.match(grepOut, /Omitted 2 matches/);
+    } finally { f.cleanup(); }
+});
+
+test("sourcePins recomputes surviving optional pins against final skippedOptionalRoots so nested corrupt optional checkout causes zero source_drift", async () => {
+    const f = fixture();
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    try {
+        git(f.workspace, "init", "--quiet", "-b", "dev");
+        git(f.workspace, "config", "user.name", "Fixture");
+        git(f.workspace, "config", "user.email", "fixture@example.invalid");
+        writeFileSync(path.join(f.workspace, ".gitignore"), "opt-a/\n");
+        writeFileSync(path.join(f.workspace, "Root.kt"), "class Root\n");
+        git(f.workspace, "add", ".");
+        git(f.workspace, "commit", "--quiet", "-m", "root init");
+
+        // Optional checkout A is a valid Git repository containing a nested corrupt optional checkout B.
+        const optA = path.join(f.workspace, "opt-a");
+        mkdirSync(optA, { recursive: true });
+        git(optA, "init", "--quiet", "-b", "dev");
+        git(optA, "config", "user.name", "Fixture");
+        git(optA, "config", "user.email", "fixture@example.invalid");
+        const optAFile = path.join(optA, "A.kt");
+        writeFileSync(optAFile, "class A\n");
+        git(optA, "add", "A.kt");
+        git(optA, "commit", "--quiet", "-m", "init A");
+
+        const optB = path.join(optA, "nested-corrupt-b");
+        mkdirSync(path.join(optB, ".git"), { recursive: true });
+        writeFileSync(path.join(optB, "Broken.kt"), "class Broken\n");
+
+        f.app.lifecycle.configure({
+            repositories: {
+                root: { provider: "github", hostname: "github.com", slug: "example/root", baseBranch: "dev", account: "u", localPath: "." },
+            },
+            referenceRepositories: {
+                optA: { provider: "github", hostname: "github.com", slug: "example/opt-a", baseBranch: "dev", account: "u", localPath: "opt-a" },
+                optB: { provider: "github", hostname: "github.com", slug: "example/opt-b", baseBranch: "dev", account: "u", localPath: "opt-a/nested-corrupt-b" },
+            },
+            boards: { organization: "example", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+        }, actor);
+
+        const feature = f.app.execute({ kind: "create_feature", requestId: "nested-optional-pin", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+
+        const pins = await sourcePins(f.app.lifecycle);
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor, pins);
+
+        const receipt = await sourceReceipt(f.app.lifecycle, execution, optAFile);
+        assert.ok(receipt, "sourceReceipt on surviving optional checkout A must succeed without source_drift");
+        assert.equal(receipt.matchesAdmission, true);
     } finally { f.cleanup(); }
 });

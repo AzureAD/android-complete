@@ -299,7 +299,38 @@ export function DesignStudioExplorer({
     const featureFlags = asArray(design.featureFlags).filter(isRecord);
     const evidence = isRecord(body.evidence) ? body.evidence : {};
     const evidenceMarkdown = typeof evidence.summaryMarkdown === "string" ? evidence.summaryMarkdown.trim() : "";
-    const verifiedRepos = asArray(evidence.verifiedRepos).filter(isRecord);
+    const sourceManifest = asArray(body.sourceManifest).filter(isRecord);
+    const manifestRevisionByRepo = new Map<string, string>();
+    for (const entry of sourceManifest) {
+        const repoName = typeof entry.repository === "string"
+            ? entry.repository.trim()
+            : (typeof entry.alias === "string" ? entry.alias.trim() : "");
+        const revision = typeof entry.revision === "string" ? entry.revision.trim() : "";
+        if (repoName && revision) {
+            manifestRevisionByRepo.set(repoName.toLowerCase(), revision);
+        }
+    }
+    const verifiedRepos = asArray(evidence.verifiedRepos).flatMap((entry): Array<{ repository: string; revision: string }> => {
+        if (typeof entry === "string") {
+            const trimmed = entry.trim();
+            if (!trimmed) return [];
+            const atIdx = trimmed.lastIndexOf("@");
+            const hasInlineRevision = atIdx > 0 && atIdx < trimmed.length - 1;
+            const repository = (hasInlineRevision ? trimmed.slice(0, atIdx) : trimmed).trim();
+            if (!repository) return [];
+            const inlineRevision = hasInlineRevision ? trimmed.slice(atIdx + 1).trim() : "";
+            const revision = inlineRevision || manifestRevisionByRepo.get(repository.toLowerCase()) || "";
+            return [{ repository, revision }];
+        }
+        if (isRecord(entry)) {
+            const repository = typeof entry.repository === "string" ? entry.repository.trim() : "";
+            if (!repository) return [];
+            const rawRevision = typeof entry.revision === "string" ? entry.revision.trim() : "";
+            const revision = rawRevision || manifestRevisionByRepo.get(repository.toLowerCase()) || "";
+            return [{ repository, revision }];
+        }
+        return [];
+    });
     const references = asArray(evidence.references).filter(isRecord);
     const facts = asArray(evidence.facts).filter(isRecord);
     const traceability = asArray(design.traceability).filter(isRecord);
@@ -740,7 +771,7 @@ export function DesignStudioExplorer({
                                     <div className="chip-wrap">
                                         {verifiedRepos.map((repo, idx) => (
                                             <span key={idx} className="mono-chip blue">
-                                                {String(repo.repository)}@{String(repo.revision || "").slice(0, 10)}
+                                                {repo.revision ? `${repo.repository}@${repo.revision.slice(0, 10)}` : repo.repository}
                                             </span>
                                         ))}
                                     </div>

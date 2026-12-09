@@ -934,8 +934,8 @@ export function parseCodeImplementation(value: unknown): CodeImplementationPropo
         if (action !== "write" && action !== "delete") {
             throw new FactoryError("invalid_implementation", `Unsupported file action for ${filePath}.`);
         }
-        if (typeof file.content !== "string" || (action === "write" && !file.content.length)) {
-            throw new FactoryError("invalid_implementation", `Nonempty string content is required when writing ${filePath}.`);
+        if (typeof file.content !== "string") {
+            throw new FactoryError("invalid_implementation", `String content is required for ${filePath}.`);
         }
         return { path: filePath, action, content: file.content };
     });

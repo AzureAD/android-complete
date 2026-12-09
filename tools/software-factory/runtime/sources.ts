@@ -133,20 +133,29 @@ export async function sourcePins(factory: Lifecycle): Promise<Record<string, str
     for (const repo of Object.values(config?.repositories || {})) {
         requiredRoots.add(repositorySourceRoot(workspace, repo.localPath));
     }
-    const optionalRoots = new Set<string>();
+    const activeOptionalRoots = new Set<string>();
     for (const repo of Object.values(config?.referenceRepositories || {})) {
         const refRoot = optionalRepositorySourceRoot(workspace, repo.localPath);
-        if (refRoot && !hasNormalizedRoot(requiredRoots, refRoot)) optionalRoots.add(refRoot);
+        if (refRoot && !hasNormalizedRoot(requiredRoots, refRoot)) activeOptionalRoots.add(refRoot);
     }
-    const candidateRoots = new Set([...requiredRoots, ...optionalRoots]);
-    const optionalPins = new Map<string, string>();
     const skippedOptionalRoots = new Set<string>();
-    for (const refRoot of [...optionalRoots].sort()) {
-        try {
-            optionalPins.set(refRoot, await sourcePin(refRoot, candidateRoots));
-        } catch {
-            skippedOptionalRoots.add(refRoot);
+    const optionalPins = new Map<string, string>();
+    // Stabilize optional pins against the final pinnedRoots and skippedOptionalRoots sets
+    // so surviving optional checkouts match what sourceReceipt() computes later.
+    for (;;) {
+        const candidateRoots = new Set([...requiredRoots, ...activeOptionalRoots]);
+        optionalPins.clear();
+        let failedAny = false;
+        for (const refRoot of [...activeOptionalRoots].sort()) {
+            try {
+                optionalPins.set(refRoot, await sourcePin(refRoot, candidateRoots, skippedOptionalRoots));
+            } catch {
+                activeOptionalRoots.delete(refRoot);
+                skippedOptionalRoots.add(refRoot);
+                failedAny = true;
+            }
         }
+        if (!failedAny) break;
     }
     const pinnedRoots = new Set([...requiredRoots, ...optionalPins.keys()]);
     const pins: Record<string, string> = {};
@@ -154,6 +163,50 @@ export async function sourcePins(factory: Lifecycle): Promise<Record<string, str
         pins[root] = optionalPins.get(root) ?? await sourcePin(root, pinnedRoots, skippedOptionalRoots);
     }
     return pins;
+}
+
+export function deniedOptionalReferenceRoots(
+    factory: Lifecycle,
+    pinnedRoots: Set<string>,
+): Set<string> {
+    const workspace = factory.store.registry.project.workspace;
+    const canonicalWorkspace = realpathSync(workspace);
+    const config = factory.store.configuration()?.value || null;
+    const requiredRoots = new Set<string>([canonicalWorkspace]);
+    for (const repo of Object.values(config?.repositories || {})) {
+        try {
+            requiredRoots.add(repositorySourceRoot(workspace, repo.localPath));
+        } catch {
+            const lexical = path.resolve(canonicalWorkspace, repo.localPath);
+            if (contains(canonicalWorkspace, lexical)) requiredRoots.add(lexical);
+        }
+    }
+    const denied = new Set<string>();
+    for (const repo of Object.values(config?.referenceRepositories || {})) {
+        const lexical = path.resolve(canonicalWorkspace, repo.localPath);
+        const rel = path.relative(canonicalWorkspace, lexical);
+        if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+        let canonical: string | null = null;
+        try {
+            if (existsSync(lexical)) {
+                const resolved = realpathSync(lexical);
+                const canonicalRel = path.relative(canonicalWorkspace, resolved);
+                if (canonicalRel && canonicalRel !== ".." && !canonicalRel.startsWith(`..${path.sep}`) && !path.isAbsolute(canonicalRel)) {
+                    canonical = resolved;
+                }
+            }
+        } catch {
+            canonical = null;
+        }
+        const isAdmitted = (candidate: string) =>
+            hasNormalizedRoot(pinnedRoots, candidate) || hasNormalizedRoot(requiredRoots, candidate);
+        if (isAdmitted(lexical) || (canonical && isAdmitted(canonical))) {
+            continue;
+        }
+        denied.add(lexical);
+        if (canonical) denied.add(canonical);
+    }
+    return denied;
 }
 
 export async function gitlinks(root: string): Promise<{ path: string; revision: string }[]> {
@@ -294,6 +347,17 @@ export async function sourceReceipt(factory: Lifecycle, execution: Execution, ta
             clean: currentPin.split(":")[1] === emptyFingerprint,
         };
     }
+    const pinnedSet = new Set(Object.keys(execution.sourcePins));
+    const deniedRefs = deniedOptionalReferenceRoots(factory, pinnedSet);
+    for (const deniedRoot of deniedRefs) {
+        if (contains(deniedRoot, target)) {
+            throw new FactoryError(
+                "source_repository_unpinned",
+                "The requested path is inside an optional reference repository that was not admitted or pinned for this execution.",
+                409,
+            );
+        }
+    }
     const entry = Object.entries(execution.sourcePins).filter(([root]) => contains(root, target))
         .sort(([a], [b]) => b.length - a.length)[0];
     if (!entry) return null;
@@ -319,7 +383,6 @@ export async function sourceReceipt(factory: Lifecycle, execution: Execution, ta
         }
     }
     const configuration = factory.store.configuration()?.value || null;
-    const pinnedSet = new Set(Object.keys(execution.sourcePins));
     const skippedOptionalRoots = new Set<string>();
     for (const repo of Object.values(configuration?.referenceRepositories || {})) {
         try {

@@ -7,6 +7,7 @@ import path from "node:path";
 import { adoObserverFixture, fixture } from "./helpers.ts";
 import test from "node:test";
 import { ExternalProvider } from "../providers/external.ts";
+import { sourcePins } from "../runtime/sources.ts";
 import { systemRunner, type CommandRunner } from "../providers/cli.ts";
 import type { Configuration, Json, PlannedItem, RepositoryTarget, WorkItem } from "../core/lifecycle-contracts.ts";
 import type { LocalImplementationInput, RepairPublicationInput } from "../providers/provider.ts";
@@ -1373,4 +1374,64 @@ test("ExternalProvider.preflight treats failed optional referenceRepositories as
     assert.equal(refs[0]!.verified, false);
     assert.equal(refs[0]!.optional, true);
     assert.match(String(refs[0]!.warning), /404 Not Found/);
+});
+
+test("ensureLocalRepository stages clones outside canonicalWorkspace so concurrent sourcePins never observes .sf-clone-* inside workspace", async () => {
+    const f = fixture();
+    const gitSync = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    try {
+        const workspace = f.workspace;
+        gitSync(workspace, "init", "--quiet", "-b", "dev");
+        gitSync(workspace, "config", "user.name", "Fixture");
+        gitSync(workspace, "config", "user.email", "fixture@example.invalid");
+        writeFileSync(path.join(workspace, "README.md"), "root\n");
+        writeFileSync(path.join(workspace, ".gitignore"), "common/\n");
+        gitSync(workspace, "add", ".");
+        gitSync(workspace, "commit", "--quiet", "-m", "root init");
+
+        const upstream = path.join(f.directory, "upstream-common");
+        mkdirSync(upstream, { recursive: true });
+        gitSync(upstream, "init", "--quiet", "-b", "dev");
+        gitSync(upstream, "config", "user.name", "Fixture");
+        gitSync(upstream, "config", "user.email", "fixture@example.invalid");
+        writeFileSync(path.join(upstream, "Common.kt"), "class Common\n");
+        gitSync(upstream, "add", ".");
+        gitSync(upstream, "commit", "--quiet", "-m", "common init");
+
+        let sawCloneStageInsideWorkspace = false;
+        let concurrentPinsResult: Record<string, string> | null = null;
+        const provider = new ExternalProvider({
+            run: async (command, args, options = {}) => {
+                if (command === "gh" && args[0] === "auth") return "fixture-token";
+                if (command === "git" && args[0] === "clone") {
+                    const dest = args.at(-1)!;
+                    const canonicalWs = realpathSync(workspace);
+                    const relToWs = path.relative(canonicalWs, path.resolve(dest));
+                    if (!relToWs.startsWith("..") && !path.isAbsolute(relToWs)) {
+                        sawCloneStageInsideWorkspace = true;
+                    }
+                    const replaced = [...args.slice(0, -2), upstream, dest];
+                    const res = await systemRunner.run(command, replaced, options);
+                    // While staging directory exists with a .git checkout, check workspace contents and run concurrent sourcePins().
+                    if (readdirSync(canonicalWs).some((entry) => entry.includes(".sf-clone-"))) {
+                        sawCloneStageInsideWorkspace = true;
+                    }
+                    concurrentPinsResult = await sourcePins(f.app.lifecycle);
+                    return res;
+                }
+                return systemRunner.run(command, args, options);
+            },
+        });
+        const commonRepo: RepositoryTarget = {
+            provider: "github", hostname: "github.com", slug: "example/common",
+            baseBranch: "dev", localPath: "common", account: "fixture-user",
+        };
+        const resolved = await provider.ensureLocalRepository(commonRepo, workspace);
+        assert.equal(sawCloneStageInsideWorkspace, false, "clone staging directory must live outside canonicalWorkspace");
+        assert.ok(concurrentPinsResult && Object.keys(concurrentPinsResult).length >= 1, "concurrent sourcePins must succeed without source_repository_unpinned");
+        assert.equal(resolved, realpathSync(path.join(workspace, "common")));
+        assert.equal(readdirSync(path.dirname(realpathSync(workspace))).some((entry) => entry.startsWith(".sf-clone-")), false, "staging parent must be cleaned up");
+    } finally {
+        f.cleanup();
+    }
 });

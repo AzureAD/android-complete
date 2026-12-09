@@ -3623,7 +3623,7 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
                 : { files: [], testsAddedOrUpdated: [] };
             if (record(actual)) {
                 const actualFiles = Array.isArray(actual.files) ? actual.files.filter((f) => record(f) && nonempty(f.path)) : [];
-                const hasExplicitLegacyFiles = actualFiles.length > 0 && actualFiles.some((f) => f.action === "delete" || nonempty(f.content));
+                const hasExplicitLegacyFiles = actualFiles.length > 0 && actualFiles.some((f) => f.action === "delete" || typeof f.content === "string");
                 if (discovered.files.length > 0 && !hasExplicitLegacyFiles) {
                     const summaryByPath = new Map(
                         actualFiles
@@ -3684,7 +3684,7 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
             .map((f) => ({
                 path: f.path.trim().replace(/\\/g, "/"),
                 action: f.action === "write" ? "modify" : (["create", "modify", "delete"].includes(f.action) ? f.action : "modify"),
-                content: typeof f.content === "string" ? f.content : "",
+                ...(typeof f.content === "string" ? { content: f.content } : {}),
                 summary: nonempty(f.summary) ? f.summary.trim() : (rawImpl.summary || `Updated ${f.path}`),
             }));
         const fallbackFiles = evidenceList
@@ -3696,10 +3696,9 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
             .map((relPath) => ({
                 path: relPath.replace(/\\/g, "/"),
                 action: "modify",
-                content: "",
                 summary: rawImpl.summary || `Updated ${relPath}`,
             }));
-        const hasExplicitLegacyMock = legacyMockFiles.length > 0 && legacyMockFiles.some((f) => f.action === "delete" || nonempty(f.content));
+        const hasExplicitLegacyMock = legacyMockFiles.length > 0 && legacyMockFiles.some((f) => f.action === "delete" || typeof f.content === "string");
         let files;
         if (discovered.files.length > 0 && !hasExplicitLegacyMock) {
             files = discovered.files;
@@ -3947,8 +3946,8 @@ export function validateImplementation(implementation, task, { workspaceRoot = "
                         continue;
                     }
                     const existsOnDisk = nonempty(repoRoot) && existsSync(path.resolve(repoRoot, file.path));
-                    if (file.action !== "delete" && !nonempty(file.content) && !existsOnDisk) {
-                        errors.push(`Target ${expectedTarget.id} file ${file.path} must include non-empty content or exist on disk.`);
+                    if (file.action !== "delete" && typeof file.content !== "string" && !existsOnDisk) {
+                        errors.push(`Target ${expectedTarget.id} file ${file.path} must include string content or exist on disk.`);
                     }
                 }
             }
@@ -4050,7 +4049,7 @@ export function applyTargetFiles(repoRoot, files, backups) {
         }
         if (!backups.has(file.path)) {
             const existed = existsSync(destination);
-            if ((file.onDisk === true || !nonempty(file.content)) && existsSync(path.join(canonicalRoot, ".git"))) {
+            if ((file.onDisk === true || typeof file.content !== "string") && existsSync(path.join(canonicalRoot, ".git"))) {
                 backups.set(file.path, {
                     exists: existed,
                     content: null,
@@ -4063,7 +4062,7 @@ export function applyTargetFiles(repoRoot, files, backups) {
         }
         if (file.action === "delete") {
             if (existsSync(destination)) rmSync(destination, { force: true });
-        } else if (nonempty(file.content)) {
+        } else if (typeof file.content === "string") {
             mkdirSync(path.dirname(destination), { recursive: true });
             const resolvedParent = normalize(realpathSync(path.dirname(destination)));
             if (resolvedParent !== normalizedRoot && !resolvedParent.startsWith(normalizedRoot + path.sep)) {
@@ -4142,7 +4141,7 @@ export function renderUnifiedDiff(backups, files, { repoRoot = "", exec = defaul
         const prior = backups.get(file.path);
         if (nonempty(repoRoot) && existsSync(path.join(repoRoot, ".git"))) {
             const fullPath = path.resolve(repoRoot, file.path);
-            if (!nonempty(file.content) || file.onDisk === true || !prior || prior.onDiskGit) {
+            if (typeof file.content !== "string" || file.onDisk === true || !prior || prior.onDiskGit) {
                 try {
                     const gitDiff = exec("git", ["--no-pager", "diff", "HEAD", "--", file.path], { cwd: repoRoot });
                     if (nonempty(gitDiff)) {
@@ -4153,7 +4152,7 @@ export function renderUnifiedDiff(backups, files, { repoRoot = "", exec = defaul
                 } catch {
                     // Fall back to reading file from disk.
                 }
-                if (!nonempty(file.content) && existsSync(fullPath)) {
+                if (typeof file.content !== "string" && existsSync(fullPath)) {
                     const diskText = readFileSync(fullPath, "utf8");
                     const renderedNew = `--- /dev/null\n+++ b/${file.path}\n${diskText.split(/\r?\n/).map((line) => `+${line}`).join("\n")}`;
                     return renderedNew.length > MAX_SINGLE_FILE_DIFF_CHARS
@@ -5614,7 +5613,7 @@ Implement the approved Android Auth changes and comprehensive unit tests for eve
 Preserve all approved requirements and acceptance criteria verbatim.${pbiScopeInstruction}
 DATA.inspectedFiles already pre-loads the exact repo-relative file paths and numbered source excerpts identified by Stage 1 (code-evidence). Do NOT re-run broad glob/grep discovery across the repository for files and symbols already provided in DATA.inspectedFiles—view only additional lines if needed, apply your surgical edits, and run ONE combined Gradle verification command.
 DATA.executionEnvironments provides the pre-validated buildRoot and JAVA_HOME (${primaryJavaHome}) for this host—use that exact JAVA_HOME and buildRoot when running .\\gradlew.bat in PowerShell so your shell environment matches the workflow verification gate.
-If you edit files directly on disk inside the target repository checkout, you may pass an empty string "" for targets[].files[].content for existing/large modified files (or return full content for small/new files).
+If you edit files directly on disk inside the target repository checkout, you may omit targets[].files[].content for existing/large modified files (or return full content for small/new files, including "" for a zero-byte file).
 Include unit tests in testsAddedOrUpdated, requirement-to-file-and-test traceability rows covering every requirement ID, and complete PR metadata (title, summary, testPlan, breakingChanges, rolloutAndFlag).
 Tiered UI & Automation Test Standard:
 - Tier 1 (always required): author JVM/Robolectric unit tests covering business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
@@ -5756,7 +5755,7 @@ Return verdict "pass" when the manual repair is in scope and ready for review, "
                         const repoRoot = path.resolve(workspaceRoot, target.localPath || ".");
                         const hasOnDiskEdits = manageWorkspace &&
                             (existsSync(path.join(repoRoot, "gradlew.bat")) || existsSync(path.join(repoRoot, "PhoneFactor", "gradlew.bat"))) &&
-                            targetImpl.files.some((f) => (f.onDisk === true || !nonempty(f.content)) && existsSync(path.resolve(repoRoot, f.path)));
+                            targetImpl.files.some((f) => (f.onDisk === true || typeof f.content !== "string") && existsSync(path.resolve(repoRoot, f.path)));
                         const hasVerifiedReceipt = hasVerifiedBuildReceiptOnDisk(repoRoot, latestBuildStartedAtMs);
                         const builderShortCircuitedToCi =
                             useSlimSchemas &&

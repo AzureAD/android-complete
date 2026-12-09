@@ -473,3 +473,43 @@ test("native SDK elicitation carries the readable choice schema without starting
         if (errors.length) throw new AggregateError(errors, "Decision transport fixture cleanup failed.");
     }
 });
+
+test("planApprovalReview includes full planMarkdown verbatim without 1200-char truncation", () => {
+    const f = fixture();
+    try {
+        f.app.lifecycle.configure({
+            repositories: { common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", account: "test-account", localPath: "." } },
+            boards: { organization: "example", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+        }, actor);
+        const feature = f.app.execute({ kind: "create_feature", requestId: "full-plan-markdown-review", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const designArtifact = f.app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "Ready for human review",
+            design: { title: "Test design", summary: "Summary", markdown: "# Design\nDetails.", targetRepos: ["common"], assumptions: [], openDecisions: [], blockingUnknowns: [] },
+        });
+        const designGate = f.app.lifecycle.gate(feature.id, "design");
+        f.app.lifecycle.decide(feature.id, "design", designGate.scopeHash, true, actor);
+
+        const tailMarker = "FINAL-UNTRUNCATED-PLAN-MARKER-98765";
+        const longPlanMarkdown = `# Full Implementation Plan\n\n${"Detailed PBI sequencing and rollout rationale. ".repeat(40)}\n\n## Final Verification\n${tailMarker}`;
+        assert.ok(longPlanMarkdown.length > 1_200, "fixture planMarkdown must exceed 1,200 characters");
+        f.app.lifecycle.store.artifact(feature.id, "plan", feature.current.id, {
+            summary: "Multi-step rollout.",
+            planMarkdown: longPlanMarkdown,
+            items: [{
+                id: "PBI-1", title: "Add Common contract", repository: "common", dependsOn: [],
+                requirementIds: ["R1"], description: "Add shared contract.",
+                acceptanceCriteria: ["Preserves contract"], files: ["Contract.kt"], tests: ["./gradlew :common:testLocalDebugUnitTest"],
+            }],
+            blockingUnknowns: [],
+        }, designArtifact.id);
+        const planGate = f.app.lifecycle.gate(feature.id, "plan");
+        const prepared = f.app.prepare({
+            kind: "approve_stage", featureId: feature.id, stage: "plan", approved: true, expectedScopeHash: planGate.scopeHash,
+        });
+        assert.ok(prepared.decision!.review.includes(longPlanMarkdown), "decision.review must include complete planMarkdown verbatim");
+        assert.ok(prepared.decision!.review.includes(tailMarker));
+        assert.doesNotMatch(prepared.decision!.review, /truncated for readability/i);
+    } finally { f.cleanup(); }
+});

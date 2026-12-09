@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -613,20 +613,32 @@ export class ExternalProvider implements Provider {
             seed = null;
         }
 
-        const stagingDir = path.join(parentDir, `.${path.basename(target)}.sf-clone-${randomUUID()}`);
+        const workspaceParent = path.dirname(canonicalWorkspace);
+        let stagingParent: string;
+        if (normalize(workspaceParent) !== normalize(canonicalWorkspace)) {
+            try {
+                stagingParent = mkdtempSync(path.join(workspaceParent, ".sf-clone-"));
+            } catch {
+                stagingParent = mkdtempSync(path.join(os.tmpdir(), "software-factory-stage-"));
+            }
+        } else {
+            stagingParent = mkdtempSync(path.join(os.tmpdir(), "software-factory-stage-"));
+        }
+        const canonicalStagingParent = realpathSync(stagingParent);
+        const stagingDir = path.join(canonicalStagingParent, path.basename(target) || "repo");
         const tempDir = mkdtempSync(path.join(os.tmpdir(), "software-factory-clone-"));
         try {
             const { env, canonicalRemote } = await this.isolatedGitEnv(repo, tempDir);
             const cloneArgs = seed
                 ? ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--reference-if-able", seed, "--dissociate", "--branch", repo.baseBranch, "--", canonicalRemote, stagingDir]
                 : ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--branch", repo.baseBranch, "--", canonicalRemote, stagingDir];
-            await this.runner.run("git", cloneArgs, { cwd: canonicalWorkspace, env, timeoutMs: 300_000 });
+            await this.runner.run("git", cloneArgs, { cwd: canonicalStagingParent, env, timeoutMs: 300_000 });
             if (!existsSync(path.join(stagingDir, ".git"))) {
                 throw new FactoryError("local_repository_invalid", `Cloned repository at ${repo.localPath} is missing .git metadata.`, 502);
             }
             const canonicalStaging = realpathSync(stagingDir);
-            if (!isInsidePath(canonicalWorkspace, canonicalStaging) || normalize(canonicalStaging) === normalize(canonicalWorkspace)) {
-                throw new FactoryError("source_repository_outside_workspace", `Cloned repository at ${repo.localPath} resolves outside the workspace.`, 409);
+            if (!isInsidePath(canonicalStagingParent, canonicalStaging) || normalize(canonicalStaging) === normalize(canonicalStagingParent)) {
+                throw new FactoryError("source_repository_outside_workspace", `Cloned repository staging directory for ${repo.localPath} escaped its staging parent.`, 409);
             }
             const gitRoot = await this.runner.run("git", ["rev-parse", "--show-toplevel"], { cwd: canonicalStaging });
             if (normalize(realpathSync(gitRoot)) !== normalize(canonicalStaging)) {
@@ -635,15 +647,43 @@ export class ExternalProvider implements Provider {
             try {
                 renameSync(canonicalStaging, target);
             } catch (renameError) {
-                const racedTarget = await verifyRacedTargetCheckout().catch(() => null);
-                if (racedTarget) {
-                    return racedTarget;
+                const errCode = (renameError as NodeJS.ErrnoException)?.code;
+                if (errCode === "EXDEV") {
+                    let copied = false;
+                    try {
+                        cpSync(canonicalStaging, target, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+                        copied = true;
+                    } catch (copyError) {
+                        if (!copied) {
+                            const racedTarget = await verifyRacedTargetCheckout().catch(() => null);
+                            if (racedTarget) {
+                                return racedTarget;
+                            }
+                            try {
+                                if (existsSync(target) && !existsSync(path.join(target, ".git"))) {
+                                    rmSync(target, { recursive: true, force: true });
+                                }
+                            } catch {
+                                // Best-effort cleanup of incomplete cross-device copy.
+                            }
+                        }
+                        throw new FactoryError(
+                            "local_repository_invalid",
+                            `Could not publish cloned repository to ${repo.localPath}: ${copyError instanceof Error ? copyError.message : String(copyError)}`,
+                            409,
+                        );
+                    }
+                } else {
+                    const racedTarget = await verifyRacedTargetCheckout().catch(() => null);
+                    if (racedTarget) {
+                        return racedTarget;
+                    }
+                    throw new FactoryError(
+                        "local_repository_invalid",
+                        `Could not publish cloned repository to ${repo.localPath}: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
+                        409,
+                    );
                 }
-                throw new FactoryError(
-                    "local_repository_invalid",
-                    `Could not publish cloned repository to ${repo.localPath}: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
-                    409,
-                );
             }
             const canonicalTarget = realpathSync(target);
             if (!isInsidePath(canonicalWorkspace, canonicalTarget) || normalize(canonicalTarget) === normalize(canonicalWorkspace)) {
@@ -651,7 +691,7 @@ export class ExternalProvider implements Provider {
             }
             return canonicalTarget;
         } finally {
-            rmSync(stagingDir, { recursive: true, force: true });
+            rmSync(stagingParent, { recursive: true, force: true });
             rmSync(tempDir, { recursive: true, force: true });
         }
     }

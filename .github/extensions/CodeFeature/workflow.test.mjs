@@ -1950,9 +1950,9 @@ test("question deduplication, pre-coding spec challenge, resume worktree inspect
         mkdirSync(path.join(tempDiffRoot, ".git"), { recursive: true });
         writeFileSync(path.join(tempDiffRoot, "Foo.kt"), "package test\r\nclass Foo\r\n", "utf8");
         const backups = new Map();
-        const files = [{ path: "Foo.kt", action: "modify", content: "", summary: "Updated Foo" }];
+        const files = [{ path: "Foo.kt", action: "modify", summary: "Updated Foo" }];
         applyTargetFiles(tempDiffRoot, files, backups);
-        assert.equal(files[0].content, "");
+        assert.equal(files[0].content, undefined);
         assert.equal(readFileSync(path.join(tempDiffRoot, "Foo.kt"), "utf8"), "package test\nclass Foo\n");
         const rendered = renderUnifiedDiff(backups, files, {
             repoRoot: tempDiffRoot,
@@ -1981,7 +1981,7 @@ test("question deduplication, pre-coding spec challenge, resume worktree inspect
         writeFileSync(path.join(tempDiffRoot, "Dirty.kt"), "package test\n// builder overwrite\n", "utf8");
         applyTargetFiles(
             tempDiffRoot,
-            [{ path: "Dirty.kt", action: "modify", content: "", summary: "Builder modified Dirty.kt" }],
+            [{ path: "Dirty.kt", action: "modify", summary: "Builder modified Dirty.kt" }],
             dirtyBackups,
         );
         restoreTargetFiles(tempDiffRoot, dirtyBackups, {
@@ -2938,18 +2938,18 @@ test("standalone empty-content modify entry is not overwritten by prior round in
         applyTargetFiles(repoDir, round1.targets[0].files, backups);
         assert.equal(readFileSync(filePath, "utf8"), "class Foo { int v = 1; }\n");
 
-        // Round 2 standalone builder edits disk directly and returns content: "".
+        // Round 2 standalone builder edits disk directly and omits content.
         writeFileSync(filePath, "class Foo { int v = 2; }\n", "utf8");
         const round2 = normalizeImplementationResponse({
             ...implementation(),
             targets: [{
                 ...implementation().targets[0],
                 targetId: t.targets[0].id,
-                files: [{ path: "src/Foo.java", action: "modify", content: "", summary: "Round 2 on-disk fix" }],
+                files: [{ path: "src/Foo.java", action: "modify", summary: "Round 2 on-disk fix" }],
             }],
         }, t, { workspaceRoot: tmp, previousImplementation: round1, requireFullOrEditsContent: false });
 
-        assert.equal(round2.targets[0].files[0].content, "");
+        assert.equal(round2.targets[0].files[0].content, undefined);
         applyTargetFiles(repoDir, round2.targets[0].files, backups);
         assert.equal(readFileSync(filePath, "utf8"), "class Foo { int v = 2; }\n");
     } finally {
@@ -3426,5 +3426,55 @@ test("extractAllowedGradleVerificationCommands extracts embedded prose Gradle co
         "Run ./gradlew :common4j:test > /tmp/out.txt",
     ]) {
         assert.deepEqual(extractAllowedGradleVerificationCommands([unsafe]), [], `Unsafe command must be rejected: ${unsafe}`);
+    }
+});
+
+test("valid zero-byte files pass validateImplementation, write to disk, and replay cleanly after rollback", () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-zero-byte-"));
+    try {
+        const repoDir = path.join(tmp, "common");
+        mkdirSync(repoDir, { recursive: true });
+        const t = task();
+        t.targets = [{ ...t.targets[0], localPath: "common" }];
+        const normalized = normalizeTask({ task: t });
+
+        const zeroByteImpl = implementation();
+        zeroByteImpl.targets[0].files = [
+            { path: "src/main/.keep", action: "create", content: "", summary: "Create zero-byte placeholder" },
+        ];
+        zeroByteImpl.traceability = zeroByteImpl.traceability.map((row) => ({
+            ...row,
+            filePaths: ["src/main/.keep"],
+        }));
+        assert.deepEqual(validateImplementation(zeroByteImpl, normalized, { workspaceRoot: tmp }), []);
+
+        // Omitted content for a non-existent file still fails validateImplementation.
+        const missingContentImpl = implementation();
+        missingContentImpl.targets[0].files = [
+            { path: "src/main/Missing.kt", action: "create", summary: "Missing content" },
+        ];
+        missingContentImpl.traceability = missingContentImpl.traceability.map((row) => ({
+            ...row,
+            filePaths: ["src/main/Missing.kt"],
+        }));
+        assert.ok(validateImplementation(missingContentImpl, normalized, { workspaceRoot: tmp }).length > 0);
+
+        const keepPath = path.join(repoDir, "src", "main", ".keep");
+        const backups = new Map();
+        applyTargetFiles(repoDir, zeroByteImpl.targets[0].files, backups);
+        assert.equal(existsSync(keepPath), true);
+        assert.equal(readFileSync(keepPath, "utf8"), "");
+
+        // Rollback removes the created zero-byte file.
+        restoreTargetFiles(repoDir, backups);
+        assert.equal(existsSync(keepPath), false);
+
+        // Journal replay re-applies the zero-byte file cleanly.
+        const replayBackups = new Map();
+        applyTargetFiles(repoDir, zeroByteImpl.targets[0].files, replayBackups);
+        assert.equal(existsSync(keepPath), true);
+        assert.equal(readFileSync(keepPath, "utf8"), "");
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
     }
 });
