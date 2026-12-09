@@ -14,7 +14,7 @@ import {
     BUILDER_AGENT, EVIDENCE_AGENT, REVIEWER_AGENT, rubric,
 } from "./workflow.mjs";
 import {
-    ciEvidenceFromSnapshot, ciWaitingSummary, deduplicateStatusCheckRollup, fetchPullRequestSnapshot, isSnapshotReadyForHumanMerge, isSnapshotWaitingForCiOnly, normalizeRepairReviewResult, parsePullRequestUrl, publishObserverStatus, refreshStaleAdoBuildPolicies, runPrObserver,
+    ciEvidenceFromSnapshot, ciWaitingSummary, deduplicateStatusCheckRollup, fetchPullRequestSnapshot, isSnapshotReadyForHumanMerge, isSnapshotWaitingForCiOnly, normalizeRepairBuilderResult, normalizeRepairReviewResult, parsePullRequestUrl, publishObserverStatus, refreshStaleAdoBuildPolicies, runPrObserver,
 } from "./observer.mjs";
 import { ciVerificationSummary, deliveryOutcome, localVerificationSummary, pendingVerification, verificationFromGate, verificationSummary } from "./verification.mjs";
 import { fitAdoDescription, parseMarkerBlock, renderCurrentStatusBlock, renderVerificationBlock, deliveryDecisionMarkers, verificationMarkers, statusMarkers } from "./status.mjs";
@@ -2075,4 +2075,99 @@ test("normalizeRepairReviewResult fails closed on non-array, single-object, unkn
     assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: [null] }), null);
     assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: true }), null);
     assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: 123 }), null);
+    // #6: Empty finding objects must fail closed instead of being silently discarded to [].
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: {} }), null);
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: [{}] }), null);
+});
+
+test("repair builder and reviewer parse Markdown-formatted verdicts, reconcile prose with JSON, and default empty summaries (#5, #7, #8, #13, #14)", async () => {
+    // #5: Markdown-formatted verdicts (headings, bold with colon inside/outside).
+    assert.equal(normalizeRepairBuilderResult("## VERDICT: BLOCKED\n\nNeeds secret key.")?.verdict, "blocked");
+    assert.equal(normalizeRepairBuilderResult("**VERDICT:** BLOCKED\n\nNeeds owner decision.")?.verdict, "blocked");
+    assert.equal(normalizeRepairReviewResult("**Verdict:** pass\n\nLooks clean.")?.verdict, "pass");
+    assert.equal(normalizeRepairReviewResult("### **Verdict:** REVISE\n\n- Missing null check.")?.verdict, "repair");
+
+    // #7: Reconcile Markdown prose verdict and findings with trailing JSON (trailing JSON cannot override prose).
+    const proseReviseTrailingPass = normalizeRepairReviewResult(
+        "VERDICT: REVISE\n\n## Findings\n- Foo.kt still drops the timeout guard.\n\n```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```",
+    );
+    assert.equal(proseReviseTrailingPass?.verdict, "repair");
+    assert.ok(proseReviseTrailingPass?.findings.some((f) => f.includes("timeout guard")));
+
+    const jsonWithMarkdownBlockers = normalizeRepairReviewResult({
+        verdict: "pass",
+        findings: [],
+        reviewMarkdown: "## Blocking Findings\n- Unhandled exception in Bar.kt",
+    });
+    assert.equal(jsonWithMarkdownBlockers?.verdict, "repair");
+    assert.ok(jsonWithMarkdownBlockers?.findings.some((f) => f.includes("Unhandled exception in Bar.kt")));
+
+    // #8: Blocking headings or labelled blocker bullets fail closed even if verdict says GO/pass.
+    const goWithBlockingSection = normalizeRepairReviewResult(
+        "VERDICT: GO\n\n## Blocking Findings\n- Missing regression test for null input.\n",
+    );
+    assert.equal(goWithBlockingSection?.verdict, "repair");
+    assert.deepEqual(goWithBlockingSection?.findings, ["Missing regression test for null input."]);
+
+    const goWithLabelledBlocker = normalizeRepairReviewResult(
+        "**Verdict:** pass\n\n- [blocking] Race condition when resetting cache.\n",
+    );
+    assert.equal(goWithLabelledBlocker?.verdict, "repair");
+    assert.ok(goWithLabelledBlocker?.findings.some((f) => f.includes("Race condition")));
+
+    // #13: JSON builder output with blank/omitted summary receives a non-empty default summary.
+    const blankSummary = normalizeRepairBuilderResult({ verdict: "pass", summary: "   " });
+    assert.equal(blankSummary?.verdict, "pass");
+    assert.ok((blankSummary?.summary || "").length > 0);
+    const omittedSummary = normalizeRepairBuilderResult({ verdict: "pass" });
+    assert.ok((omittedSummary?.summary || "").length > 0);
+
+    // #14: merge_conflicts_unresolved from repairHost.apply is recoverable (finishes attempt instead of throwing fatally).
+    const root = mkdtempSync(path.join(os.tmpdir(), "observer-merge-conflict-code-"));
+    try {
+        mkdirSync(path.join(root, "common", ".git"), { recursive: true });
+        const context = ctx([
+            { verdict: "pass", summary: "Resolved conflicts." },
+        ], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
+        const finishedAttempts = [];
+        const head = "a".repeat(40);
+        const result = await runPrObserver(context, {
+            repairHost: {
+                firstIteration: 0,
+                expectedHead: () => head,
+                acceptedHead: (sha) => sha === head,
+                prepare: async () => path.join(root, "common"),
+                apply: async () => {
+                    const err = new Error("Merge conflict markers remain.");
+                    err.code = "merge_conflicts_unresolved";
+                    throw err;
+                },
+                reviewContext: async () => { throw new Error("unreachable"); },
+                verifyReview: async () => { throw new Error("unreachable"); },
+                push: async () => { throw new Error("unreachable"); },
+                finishAttempt: async (iteration, reason) => { finishedAttempts.push({ iteration, reason }); },
+            },
+            trustedRepository: {
+                provider: "github",
+                hostname: "github.com",
+                slug: "AzureAD/microsoft-authentication-library-common-for-android",
+                baseBranch: "dev",
+                repository: "common",
+                headSha: head,
+                headBranch: "feature",
+            },
+            exec: mockedObserverGit,
+            fetchPrSnapshot: () => snapshot({
+                number: 42,
+                reviewThreadsComplete: true,
+                headRefOid: head,
+                prBuilds: [{ id: 77, status: "completed", result: "failed", failedTasks: [{ name: "Compile", excerpt: ["Conflict"] }] }],
+            }),
+        });
+        assert.equal(finishedAttempts.length, 1);
+        assert.match(finishedAttempts[0].reason, /^repair-apply-failed:/);
+        assert.equal(result.status, "max-iterations-reached");
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
 });

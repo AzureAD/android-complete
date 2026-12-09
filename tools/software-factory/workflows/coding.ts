@@ -23,6 +23,53 @@ export interface CodingPreparation {
     packet: Json;
 }
 
+const MANUAL_OR_EXTRA_VERIFICATION_RE = /\b(?:manual|manually|physical\s+device|on\s+(?:a\s+)?device|emulator|adb|espresso|uiautomator|flank|smoke\s+test|e2e|end-to-end|exploratory|rollout|post-deploy|kusto)\b/i;
+const EXTRA_NON_GRADLE_COMMAND_RE = /`[^`]+`|\b(?:npm|npx|yarn|pnpm|node|python|python3|pwsh|powershell|bash|sh|adb|curl|git)\s+\S/i;
+const POST_COMMAND_COMPOUND_RE = /<CMD>\s*(?:;\s*[A-Za-z0-9]|\+\s*[A-Za-z0-9]|(?:and|plus|then|also|followed\s+by)\s+[A-Za-z0-9]|,\s*(?:then\s+|also\s+)?(?:manually\s+)?(?:verify|check|confirm|validate|test|run|execute|inspect|ensure|deploy|monitor)\b)/i;
+const PRE_COMMAND_COMPOUND_RE = /(?:^|[\s:;])(?:verify|check|confirm|validate|test|inspect|ensure|run)\b[^<]*\b(?:and|then|plus)\s+(?:run|execute|running|executing)\s+(?:the\s+)?<CMD>/i;
+
+function escapeRegex(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function commandTokenPattern(token: string): string {
+    const eqIdx = token.indexOf("=");
+    if (eqIdx > 0) {
+        const key = escapeRegex(token.slice(0, eqIdx));
+        const val = escapeRegex(token.slice(eqIdx + 1));
+        return `(?:\`|["'])?${key}=(?:\`|["'])?${val}(?:\`|["'])?`;
+    }
+    return `(?:\`|["'])?${escapeRegex(token)}(?:\`|["'])?`;
+}
+
+export function unrunPlannedTests(tests: string[]): string[] {
+    return tests.filter((entry) => {
+        const commands = extractAllowedGradleVerificationCommands([entry]);
+        if (!commands.length) return true;
+        let remainder = entry;
+        for (const command of commands) {
+            const tokens = command.trim().split(/\s+/).filter(Boolean);
+            if (!tokens.length) continue;
+            const pattern = tokens.map(commandTokenPattern).join("\\s+");
+            remainder = remainder.replace(new RegExp(`(?:\`|["'])?${pattern}(?:\`|["'])?`, "g"), " <CMD> ");
+        }
+        // Collapse consecutive extracted Gradle commands so "Run ./gradlew :a:test and ./gradlew :b:test" counts as covered.
+        let collapsed = remainder;
+        let prev: string;
+        do {
+            prev = collapsed;
+            collapsed = collapsed.replace(/<CMD>\s*(?:,|;|and|&|\+|then|plus)\s*(?:run\s+|execute\s+)?<CMD>/gi, "<CMD>");
+        } while (collapsed !== prev);
+        const withoutPlaceholders = collapsed.replace(/<CMD>/g, " ");
+        if (MANUAL_OR_EXTRA_VERIFICATION_RE.test(withoutPlaceholders)) return true;
+        if (EXTRA_NON_GRADLE_COMMAND_RE.test(withoutPlaceholders)) return true;
+        if (/;\s*[A-Za-z0-9]/.test(withoutPlaceholders)) return true;
+        if (POST_COMMAND_COMPOUND_RE.test(collapsed)) return true;
+        if (PRE_COMMAND_COMPOUND_RE.test(collapsed)) return true;
+        return false;
+    });
+}
+
 export async function prepareFactoryCode(input: {
     ctx: FactoryContext;
     executionId: string;
@@ -180,7 +227,7 @@ export async function prepareFactoryCode(input: {
     const summary = text(target.summary, "Implementation summary");
     const verification = jsonValue({
         ...object(target.verification, "CodeFeature verification"),
-        unrun: input.item.tests.filter((test) => extractAllowedGradleVerificationCommands([test]).length === 0),
+        unrun: unrunPlannedTests(input.item.tests),
     });
     const finalReview = mapReview(review);
     const roundsCompleted = Number(last!.round);

@@ -23,7 +23,11 @@ export function repositorySourceRoot(workspace: string, localPath: string): stri
     return target;
 }
 
-export async function sourcePin(root: string, pinnedRoots: Set<string>): Promise<string> {
+export async function sourcePin(
+    root: string,
+    pinnedRoots: Set<string>,
+    skippedOptionalRoots: Set<string> = new Set(),
+): Promise<string> {
     const head = await systemRunner.run("git", ["rev-parse", "HEAD"], { cwd: root });
     const digest = createHash("sha256").update(await systemRunner.run("git", ["--no-pager", "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"], { cwd: root }));
     const files = await systemRunner.run("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: root });
@@ -35,10 +39,15 @@ export async function sourcePin(root: string, pinnedRoots: Set<string>): Promise
         const absolute = path.join(root, file);
         digest.update(file);
         if (lstatSync(absolute).isDirectory()) {
-            if (!existsSync(path.join(absolute, ".git")) || !pinnedRoots.has(realpathSync(absolute))) {
-                throw new FactoryError("source_repository_unpinned", `Untracked directory ${file} is not a configured, independently pinned Git checkout.`, 409);
+            const canonical = realpathSync(absolute);
+            if (hasNormalizedRoot(skippedOptionalRoots, canonical)) {
+                digest.update("skipped-optional-reference-repository");
+            } else {
+                if (!existsSync(path.join(absolute, ".git")) || !hasNormalizedRoot(pinnedRoots, canonical)) {
+                    throw new FactoryError("source_repository_unpinned", `Untracked directory ${file} is not a configured, independently pinned Git checkout.`, 409);
+                }
+                digest.update("independently-pinned-repository");
             }
-            digest.update("independently-pinned-repository");
         } else {
             digest.update(fileEvidence(absolute));
         }
@@ -120,16 +129,30 @@ export async function ensureWorkspaceRepositories(
 export async function sourcePins(factory: Lifecycle): Promise<Record<string, string>> {
     const workspace = factory.store.registry.project.workspace;
     const config = factory.store.configuration()?.value || null;
-    const roots = new Set([repositorySourceRoot(workspace, ".")]);
+    const requiredRoots = new Set([repositorySourceRoot(workspace, ".")]);
     for (const repo of Object.values(config?.repositories || {})) {
-        roots.add(repositorySourceRoot(workspace, repo.localPath));
+        requiredRoots.add(repositorySourceRoot(workspace, repo.localPath));
     }
+    const optionalRoots = new Set<string>();
     for (const repo of Object.values(config?.referenceRepositories || {})) {
         const refRoot = optionalRepositorySourceRoot(workspace, repo.localPath);
-        if (refRoot) roots.add(refRoot);
+        if (refRoot && !hasNormalizedRoot(requiredRoots, refRoot)) optionalRoots.add(refRoot);
     }
+    const candidateRoots = new Set([...requiredRoots, ...optionalRoots]);
+    const optionalPins = new Map<string, string>();
+    const skippedOptionalRoots = new Set<string>();
+    for (const refRoot of [...optionalRoots].sort()) {
+        try {
+            optionalPins.set(refRoot, await sourcePin(refRoot, candidateRoots));
+        } catch {
+            skippedOptionalRoots.add(refRoot);
+        }
+    }
+    const pinnedRoots = new Set([...requiredRoots, ...optionalPins.keys()]);
     const pins: Record<string, string> = {};
-    for (const root of [...roots].sort()) pins[root] = await sourcePin(root, roots);
+    for (const root of [...pinnedRoots].sort()) {
+        pins[root] = optionalPins.get(root) ?? await sourcePin(root, pinnedRoots, skippedOptionalRoots);
+    }
     return pins;
 }
 
@@ -147,6 +170,13 @@ export async function gitlinks(root: string): Promise<{ path: string; revision: 
 }
 
 const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+const hasNormalizedRoot = (roots: Set<string>, candidate: string): boolean => {
+    const target = normalize(candidate);
+    for (const root of roots) {
+        if (normalize(root) === target) return true;
+    }
+    return false;
+};
 const contains = (root: string, value: string) => normalize(value) === normalize(root) || normalize(value).startsWith(normalize(root) + path.sep);
 const emptyFingerprint = createHash("sha256").digest("hex");
 const gitlinkTreeCache = new Map<string, boolean>();
@@ -288,11 +318,21 @@ export async function sourceReceipt(factory: Lifecycle, execution: Execution, ta
             throw new FactoryError("worker_source_unpinned", "The requested path is inside a gitlink without a separately admitted checkout pin. Inspect software_factory_sources; a sibling repository is not an implicit substitute.", 409);
         }
     }
-    const currentPin = await sourcePin(root, new Set(Object.keys(execution.sourcePins)));
+    const configuration = factory.store.configuration()?.value || null;
+    const pinnedSet = new Set(Object.keys(execution.sourcePins));
+    const skippedOptionalRoots = new Set<string>();
+    for (const repo of Object.values(configuration?.referenceRepositories || {})) {
+        try {
+            const refRoot = optionalRepositorySourceRoot(factory.store.registry.project.workspace, repo.localPath);
+            if (refRoot && !hasNormalizedRoot(pinnedSet, refRoot)) skippedOptionalRoots.add(refRoot);
+        } catch {
+            // Unresolvable optional references stay excluded from pinned roots.
+        }
+    }
+    const currentPin = await sourcePin(root, pinnedSet, skippedOptionalRoots);
     if (execution.kind !== "implement" && currentPin !== admittedPin) {
         throw new FactoryError("source_drift", "The source snapshot changed after admission. No read is attested to the old revision; inspect a successor run.", 409);
     }
-    const configuration = factory.store.configuration()?.value || null;
     const repositories: string[] = [];
     for (const [alias, repo] of Object.entries(configuration?.repositories || {})) {
         if (normalize(repositorySourceRoot(factory.store.registry.project.workspace, repo.localPath)) === normalize(root)) {

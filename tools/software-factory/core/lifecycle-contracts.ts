@@ -141,6 +141,7 @@ export interface Operation {
     repair?: {
         publicationKey: string; round: number; expectedHead: string;
         phase: "building" | "reviewed" | "prepared" | "pushed" | "failed";
+        builderInFlight?: boolean; preparedTree?: string;
         builder?: Json; review?: Json; source?: PublicationSource; files?: CodeImplementationFile[];
         sourceFingerprint?: string; headSha?: string; mergeParent?: string; mergeConflicts?: string[];
         verification?: Json; threads?: Json[];
@@ -499,20 +500,52 @@ function tryParseJsonRecord(textValue: string): Record<string, unknown> | null {
     }
 }
 
-function extractMarkdownAndJson(raw: string): { markdown: string; data: Record<string, unknown> | null } {
+function extractFencedJsonRecords(raw: string): Array<{ index: number; length: number; data: Record<string, unknown> }> {
+    const matches: Array<{ index: number; length: number; data: Record<string, unknown> }> = [];
+    const lines = raw.split(/\r?\n/);
+    let offset = 0;
+    let openFence: { char: string; length: number; start: number; bodyStart: number } | null = null;
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]!;
+        const lineStart = offset;
+        const newlineMatch = raw.slice(lineStart + line.length).match(/^\r?\n/);
+        const lineEnd = lineStart + line.length + (newlineMatch ? newlineMatch[0].length : 0);
+        if (!openFence) {
+            const openMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+            if (openMatch && !(openMatch[1]![0] === "`" && openMatch[2]!.includes("`"))) {
+                openFence = {
+                    char: openMatch[1]![0]!,
+                    length: openMatch[1]!.length,
+                    start: lineStart,
+                    bodyStart: lineEnd,
+                };
+            }
+        } else {
+            const closeMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+            if (closeMatch && closeMatch[1]![0] === openFence.char && closeMatch[1]!.length >= openFence.length) {
+                const body = raw.slice(openFence.bodyStart, lineStart);
+                const parsed = tryParseJsonRecord(body);
+                if (parsed) {
+                    matches.push({ index: openFence.start, length: lineEnd - openFence.start, data: parsed });
+                }
+                openFence = null;
+            }
+        }
+        offset = lineEnd;
+    }
+    return matches;
+}
+
+function extractMarkdownAndJson(
+    raw: string,
+    predicate: (data: Record<string, unknown>) => boolean = () => true,
+): { markdown: string; data: Record<string, unknown> | null } {
     const trimmed = raw.trim();
     if (!trimmed) return { markdown: "", data: null };
     const direct = tryParseJsonRecord(trimmed);
-    if (direct) return { markdown: "", data: direct };
+    if (direct && predicate(direct)) return { markdown: "", data: direct };
 
-    const fenceRe = /```(?:json|JSON)?[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
-    const matches: Array<{ index: number; length: number; data: Record<string, unknown> }> = [];
-    for (const match of raw.matchAll(fenceRe)) {
-        const parsed = tryParseJsonRecord(match[1] ?? "");
-        if (parsed && match.index !== undefined) {
-            matches.push({ index: match.index, length: match[0].length, data: parsed });
-        }
-    }
+    const matches = extractFencedJsonRecords(raw).filter((entry) => predicate(entry.data));
     if (matches.length) {
         const chosen = matches[matches.length - 1]!;
         const before = raw.slice(0, chosen.index).trim();
@@ -524,7 +557,7 @@ function extractMarkdownAndJson(raw: string): { markdown: string; data: Record<s
     if (trimmed.endsWith("}")) {
         for (let idx = trimmed.lastIndexOf("{"); idx >= 0; idx = idx > 0 ? trimmed.lastIndexOf("{", idx - 1) : -1) {
             const candidate = tryParseJsonRecord(trimmed.slice(idx));
-            if (candidate) {
+            if (candidate && predicate(candidate)) {
                 return { markdown: trimmed.slice(0, idx).trim(), data: candidate };
             }
         }
@@ -675,9 +708,10 @@ function extractMarkdownReviewBullets(markdown: string, passingVerdict: boolean)
     let inFindingsSection = false;
     let sawFindingsHeading = false;
 
-    const headingRe = /^\s*(?:#{1,6}\s+|\*\*)([^*\n]+?)(?:\*\*)?\s*:?\s*$/;
-    const findingsHeadingRe = /\b(?:blocking\s+)?(?:findings?|issues?|problems?|defects?|gaps?|required\s+changes?)\b/i;
-    const bulletRe = /^\s*(?:[-*•]|\d+[.)])\s+(.+?)\s*$/;
+    const headingRe = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2})([^*\n]+?)(?:\*{1,2})?[ \t]*:?[ \t]*$/;
+    const findingsHeadingRe = /\b(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|problems?|defects?|blockers?|gaps?|required\s+changes?)\b/i;
+    const bulletRe = /^[ \t]*(?:[-*•]|\d+[.)])[ \t]+(.+?)[ \t]*$/;
+    const explicitBlockingRe = /^(?:\*{1,2})?(?:\[(?:blocking|blocker|critical|defect|finding|issue)\](?:\*{1,2})?(?:\s*[:\-]|\s+)|(?:blocking|blocker|critical|defect|finding|issue)(?:\*{1,2})?\s*[:\-](?:\*{1,2})?)/i;
 
     for (const line of lines) {
         const headingMatch = line.match(headingRe);
@@ -697,15 +731,32 @@ function extractMarkdownReviewBullets(markdown: string, passingVerdict: boolean)
         if (!item || isTrivialFinding(item)) continue;
         allBullets.push(item);
         if (inFindingsSection) findingsSectionBullets.push(item);
-        if (/^(?:\*\*)?(?:\[?(?:blocking|blocker|finding|issue)\]?)(?:\*\*)?\s*[:\-]/i.test(item)) {
+        if (explicitBlockingRe.test(item)) {
             explicitBlockingBullets.push(item);
         }
     }
 
     const dedupe = (items: string[]) => [...new Set(items)];
-    if (sawFindingsHeading) return dedupe(findingsSectionBullets);
+    if (sawFindingsHeading) return dedupe([...findingsSectionBullets, ...explicitBlockingBullets]);
     if (!passingVerdict) return dedupe(allBullets);
     return dedupe(explicitBlockingBullets);
+}
+
+const PLAN_REVIEW_JSON_FIELDS = [
+    "pass", "verdict", "findings", "issues", "blockingFindings", "blocking_findings", "reviewMarkdown",
+] as const;
+
+const PLAN_MARKDOWN_VERDICT_RE = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?verdict(?:\*{1,2})?[ \t]*[:\-](?:\*{1,2})?[ \t]*(?:\*{1,2})?(go|pass|approve|approved|revise|fail|no[- ]?go|nogo|reject|changes[_ -]?requested)(?:\*{1,2})?\b/im;
+
+function isPlanReviewJsonRecord(rec: Record<string, unknown>): boolean {
+    return PLAN_REVIEW_JSON_FIELDS.some((key) => Object.hasOwn(rec, key));
+}
+
+function parseMarkdownPlanVerdict(markdown: string): boolean | null {
+    const match = markdown.match(PLAN_MARKDOWN_VERDICT_RE);
+    if (!match) return null;
+    const verdictWord = match[1]!.toLowerCase();
+    return ["go", "pass", "approve", "approved"].includes(verdictWord);
 }
 
 export function parsePlanReviewOutput(raw: unknown): PlanReviewResult {
@@ -718,27 +769,62 @@ export function parsePlanReviewOutput(raw: unknown): PlanReviewResult {
     });
 
     const normalizeRecord = (rec: Record<string, unknown>, markdownContext?: string): PlanReviewResult => {
-        const reviewMarkdown = (typeof rec.reviewMarkdown === "string" && rec.reviewMarkdown.trim() ? rec.reviewMarkdown.trim() : "")
-            || (markdownContext?.trim() || "");
-        let verdictPassed: boolean | null = null;
-        if (typeof rec.pass === "boolean") {
-            verdictPassed = rec.pass;
-        } else if (typeof rec.verdict === "string") {
-            const norm = rec.verdict.trim().toLowerCase();
-            if (["go", "pass", "approve", "approved"].includes(norm)) verdictPassed = true;
-            else if (["revise", "fail", "no-go", "nogo", "no go", "reject", "changes_requested", "changes-requested"].includes(norm)) verdictPassed = false;
-        }
-        if (verdictPassed === null) return unparseable(reviewMarkdown || undefined);
+        const inlineMarkdown = typeof rec.reviewMarkdown === "string" && rec.reviewMarkdown.trim() ? rec.reviewMarkdown.trim() : "";
+        const outerMarkdown = markdownContext?.trim() || "";
+        const proseSources = [...new Set([outerMarkdown, inlineMarkdown].filter(Boolean))];
+        const reviewMarkdown = proseSources.join("\n\n");
 
-        const findings = extractReviewFindingsFromJson(rec.findings);
-        if (findings === null) return unparseable(reviewMarkdown || undefined);
-        const pass = verdictPassed && findings.length === 0;
+        let hasDecision = false;
+        let verdictPassed = true;
+        if (rec.pass !== undefined) {
+            if (typeof rec.pass !== "boolean") return unparseable(reviewMarkdown || undefined);
+            hasDecision = true;
+            if (!rec.pass) verdictPassed = false;
+        }
+        if (rec.verdict !== undefined) {
+            if (typeof rec.verdict !== "string") return unparseable(reviewMarkdown || undefined);
+            const norm = rec.verdict.trim().toLowerCase();
+            if (["go", "pass", "approve", "approved"].includes(norm)) {
+                hasDecision = true;
+            } else if (["revise", "fail", "no-go", "nogo", "no go", "reject", "changes_requested", "changes-requested"].includes(norm)) {
+                hasDecision = true;
+                verdictPassed = false;
+            } else {
+                return unparseable(reviewMarkdown || undefined);
+            }
+        }
+        if (!hasDecision) return unparseable(reviewMarkdown || undefined);
+
+        const combinedFindings: string[] = [];
+        const seen = new Set<string>();
+        const addFinding = (item: string) => {
+            if (!seen.has(item)) {
+                seen.add(item);
+                combinedFindings.push(item);
+            }
+        };
+
+        for (const fieldName of ["findings", "issues", "blockingFindings", "blocking_findings"] as const) {
+            if (rec[fieldName] === undefined) continue;
+            const parsed = extractReviewFindingsFromJson(rec[fieldName]);
+            if (parsed === null) return unparseable(reviewMarkdown || undefined);
+            for (const item of parsed) addFinding(item);
+        }
+
+        for (const prose of proseSources) {
+            const mdVerdict = parseMarkdownPlanVerdict(prose);
+            if (mdVerdict === false) verdictPassed = false;
+            const proseBullets = extractMarkdownReviewBullets(prose, verdictPassed && mdVerdict !== false);
+            for (const item of proseBullets) addFinding(item);
+        }
+
+        const pass = verdictPassed && combinedFindings.length === 0;
         return {
             pass,
             verdict: pass ? "GO" : "REVISE",
-            findings: !pass && !findings.length
+            findings: !pass && !combinedFindings.length
                 ? ["Independent plan review did not pass; verify every approved requirement and criterion."]
-                : findings,
+                : combinedFindings,
             ...(reviewMarkdown ? { reviewMarkdown } : {}),
         };
     };
@@ -752,14 +838,12 @@ export function parsePlanReviewOutput(raw: unknown): PlanReviewResult {
     const trimmed = raw.trim();
     if (!trimmed) return unparseable();
 
-    const { markdown, data } = extractMarkdownAndJson(trimmed);
+    const { markdown, data } = extractMarkdownAndJson(trimmed, isPlanReviewJsonRecord);
     if (data) return normalizeRecord(data, markdown);
 
-    const verdictMatch = trimmed.match(/^\s*(?:#{1,6}\s*)?(?:\*{1,2})?verdict(?:\*{1,2})?\s*[:\-]\s*(?:\*{1,2})?(go|pass|approve|approved|revise|fail|no[- ]?go|reject|changes[_ -]?requested)(?:\*{1,2})?\b/im);
-    if (!verdictMatch) return unparseable(trimmed);
+    const verdictPassed = parseMarkdownPlanVerdict(trimmed);
+    if (verdictPassed === null) return unparseable(trimmed);
 
-    const verdictWord = verdictMatch[1]!.toLowerCase();
-    const verdictPassed = ["go", "pass", "approve", "approved"].includes(verdictWord);
     const findings = extractMarkdownReviewBullets(trimmed, verdictPassed);
     const pass = verdictPassed && findings.length === 0;
     return {

@@ -15,8 +15,9 @@ import { hash } from "../core/lifecycle-store.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "../providers/provider.ts";
 import { applyLocalFiles, buildDesignSourceManifest, compactDesignForDownstream, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
 import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
-import { createReaderTools } from "../runtime/reader.ts";
+import { activeCoderScope, createReaderTools } from "../runtime/reader.ts";
 import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
+import { unrunPlannedTests } from "../workflows/coding.ts";
 import { digest, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import { rubric as codingRubric } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { renderObserverDescription, runPrObserver } from "../../../.github/extensions/CodeFeature/observer.mjs";
@@ -2896,14 +2897,14 @@ test(`factoryObserver supports direct worktree repair and fails closed without s
         const writerTools = createReaderTools(() => app, () => readerSession);
         const writeTool = writerTools.find((t) => t.name === "software_factory_write_file")!;
         const editTool = writerTools.find((t) => t.name === "software_factory_edit_file")!;
-        const scopeIds = { featureId: feature.id, executionId: execution.id };
+        const scopeIds = () => ({ featureId: feature.id, executionId: execution.id, writeToken: activeCoderScope(feature.id, execution.id)!.writeToken });
         let repairCalls = 0;
         h.context.agent = async (prompt, options) => {
             const label = options?.label || "";
             if (label === "Factory:coder:A:round-1") {
                 // Direct worktree editing via real worktree-scoped coder tools during implementRun (round 1).
-                await writeTool.handler({ ...scopeIds, path: "A.kt", content: "class A {\n    fun call() = 1\n    fun other() = 1\n}\n" });
-                await writeTool.handler({ ...scopeIds, path: "ATest.kt", content: "class ATest {}\n" });
+                await writeTool.handler({ ...scopeIds(), path: "A.kt", content: "class A {\n    fun call() = 1\n    fun other() = 1\n}\n" });
+                await writeTool.handler({ ...scopeIds(), path: "ATest.kt", content: "class ATest {}\n" });
                 return {
                     summary: "Implemented A directly in worktree",
                     testsAddedOrUpdated: ["ATest.kt"],
@@ -2916,7 +2917,7 @@ test(`factoryObserver supports direct worktree repair and fails closed without s
             if (label === "Factory:coder:A:round-2") {
                 // Round 2 edits ONLY ATest.kt via software_factory_edit_file — A.kt edit from round 1 stays accumulated naturally on disk.
                 await editTool.handler({
-                    ...scopeIds, path: "ATest.kt",
+                    ...scopeIds(), path: "ATest.kt",
                     old_str: "class ATest {}",
                     new_str: "class ATest { fun verifiesCall() { assert(A().call() == 1) } }",
                 });
@@ -2939,7 +2940,7 @@ test(`factoryObserver supports direct worktree repair and fails closed without s
                 repairCalls++;
                 if (scenario === "direct-repair-success") {
                     await editTool.handler({
-                        ...scopeIds, path: "A.kt",
+                        ...scopeIds(), path: "A.kt",
                         old_str: "    fun call() = 1",
                         new_str: "    fun call() = 2",
                     });
@@ -3122,7 +3123,7 @@ test("implementRun journal replay restores both modified and newly created disk-
             const writerTools = createReaderTools(() => app, () => readerSession);
             const editTool = writerTools.find((t) => t.name === "software_factory_edit_file")!;
             const writeTool = writerTools.find((t) => t.name === "software_factory_write_file")!;
-            const scopeIds = { featureId: feature.id, executionId: execution.id };
+            const scopeIds = () => ({ featureId: feature.id, executionId: execution.id, writeToken: activeCoderScope(feature.id, execution.id)!.writeToken });
 
             const baseStep = h.context.step;
             h.context.step = async (key: string, producer: () => Json | Promise<Json>, options?: { volatile?: boolean }): Promise<Json> => {
@@ -3137,12 +3138,12 @@ test("implementRun journal replay restores both modified and newly created disk-
                 if (label === "Factory:coder:A:round-1") {
                     builderCalls++;
                     await editTool.handler({
-                        ...scopeIds, path: "A.kt",
+                        ...scopeIds(), path: "A.kt",
                         old_str: "fun baseline() = 0",
                         new_str: "fun updated() = 42",
                     });
                     await writeTool.handler({
-                        ...scopeIds, path: "NewFeatureTest.kt",
+                        ...scopeIds(), path: "NewFeatureTest.kt",
                         content: createdNewFile,
                     });
                     return {
@@ -3190,6 +3191,366 @@ test("implementRun journal replay restores both modified and newly created disk-
         const publishedNew = execFileSync("git", ["show", `${dispatchOp.publicationBinding.source.tree}:NewFeatureTest.kt`], { cwd: f.workspace, encoding: "utf8" });
         assert.equal(publishedA, editedA);
         assert.equal(publishedNew, createdNewFile);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("parsePlanOutput and parsePlanReviewOutput handle fenced code blocks, quoted JSON, bold verdicts, and prose/JSON reconciliation (#9, #10, #15, #16, #17)", () => {
+    // #15: Non-JSON fenced block (```kotlin) before trailing ```json block must not corrupt fence pairing.
+    const planMarkdownWithKotlin = [
+        "# Implementation Plan",
+        "",
+        "Example API signature:",
+        "```kotlin",
+        "class Foo { fun bar(): Int = 1 }",
+        "```",
+        "",
+        "```json",
+        JSON.stringify({
+            summary: "Implement Foo across common",
+            items: [{
+                id: "PBI-1",
+                title: "Add Foo",
+                repository: "common",
+                description: "Add Foo.bar() implementation.",
+                requirementIds: ["R1"],
+                acceptanceCriteria: ["Foo.bar() returns 1"],
+                dependsOn: [],
+                files: ["Foo.kt"],
+                tests: ["./gradlew :common:test"],
+            }],
+            blockingUnknowns: [],
+        }),
+        "```",
+    ].join("\n");
+    const parsedPlan = parsePlanOutput(planMarkdownWithKotlin, config(), ["R1"]);
+    assert.equal(parsedPlan.items.length, 1);
+    assert.equal(parsedPlan.items[0]!.id, "PBI-1");
+    assert.match(parsedPlan.planMarkdown || "", /class Foo/);
+
+    // #9: Both `pass` and `verdict` are evaluated; either non-passing value or unrecognized verdict fails closed.
+    const passTrueVerdictRevise = parsePlanReviewOutput({ pass: true, verdict: "REVISE", summary: "Needs split", findings: [] });
+    assert.equal(passTrueVerdictRevise.pass, false);
+    assert.equal(passTrueVerdictRevise.verdict, "REVISE");
+
+    const passFalseVerdictGo = parsePlanReviewOutput({ pass: false, verdict: "GO", summary: "Contradictory", findings: [] });
+    assert.equal(passFalseVerdictGo.pass, false);
+    assert.equal(passFalseVerdictGo.verdict, "REVISE");
+
+    const passTrueUnrecognizedVerdict = parsePlanReviewOutput({ pass: true, verdict: "MAYBE", summary: "Ambiguous", findings: [] });
+    assert.equal(passTrueUnrecognizedVerdict.pass, false);
+
+    // #10: Markdown prose verdict/findings reconcile with trailing JSON and embedded reviewMarkdown.
+    const proseReviseWithPassJson = parsePlanReviewOutput(
+        "VERDICT: REVISE\n\n## Blocking Findings\n- PBI-1 omits R2 migration test.\n\n```json\n{\"pass\":true,\"findings\":[]}\n```",
+    );
+    assert.equal(proseReviseWithPassJson.pass, false);
+    assert.ok(proseReviseWithPassJson.findings.some((f) => f.includes("R2 migration test")));
+
+    const embeddedReviewMarkdownBlocker = parsePlanReviewOutput({
+        pass: true,
+        findings: [],
+        reviewMarkdown: "VERDICT: REVISE\n\n## Blocking Findings\n- Missing dependency edge from B to A.",
+    });
+    assert.equal(embeddedReviewMarkdownBlocker.pass, false);
+    assert.ok(embeddedReviewMarkdownBlocker.findings.some((f) => f.includes("Missing dependency edge")));
+
+    // #16: Markdown review quoting an unrelated PBI JSON snippet (no review fields) falls through to Markdown verdict.
+    const quotedPbiGo = parsePlanReviewOutput([
+        "**Verdict:** GO",
+        "",
+        "Reviewed item payload:",
+        "```json",
+        JSON.stringify({ id: "PBI-1", repository: "common", files: ["Foo.kt"] }),
+        "```",
+        "",
+        "All requirements are covered.",
+    ].join("\n"));
+    assert.equal(quotedPbiGo.pass, true);
+    assert.equal(quotedPbiGo.verdict, "GO");
+
+    const quotedPbiRevise = parsePlanReviewOutput([
+        "**VERDICT:** REVISE",
+        "",
+        "Quoted snippet:",
+        "```json",
+        JSON.stringify({ id: "PBI-1", repository: "common" }),
+        "```",
+        "",
+        "## Blocking Findings",
+        "- Missing rollback handling.",
+    ].join("\n"));
+    assert.equal(quotedPbiRevise.pass, false);
+    assert.ok(quotedPbiRevise.findings.some((f) => f.includes("Missing rollback handling")));
+
+    // #17: Bold and heading Markdown verdict variants parse cleanly.
+    assert.equal(parsePlanReviewOutput("**Verdict:** GO\n\nLooks ready.").pass, true);
+    assert.equal(parsePlanReviewOutput("### **Verdict:** GO\n\nApproved.").pass, true);
+    assert.equal(parsePlanReviewOutput("**VERDICT:** REVISE\n\n- Needs fix.").pass, false);
+});
+
+test("sourcePins skips optional reference repos with corrupt git metadata while preserving worker read fail-closed bounds (#18)", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    try {
+        initializeRepository(f.workspace);
+        const brokenRef = path.join(f.workspace, "broken-optional-ref");
+        mkdirSync(brokenRef, { recursive: true });
+        // Corrupt `.git` file pointing to a non-existent gitdir makes `git rev-parse` fail.
+        writeFileSync(path.join(brokenRef, ".git"), "gitdir: /nonexistent/corrupt/gitdir\n");
+        writeFileSync(path.join(brokenRef, "Notes.md"), "unpinned ref content\n");
+
+        const cfg = parseConfiguration({
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", account: "test", localPath: "." },
+            },
+            referenceRepositories: {
+                oneauth: { provider: "github", hostname: "github.com", slug: "example/oneauth", baseBranch: "main", account: "test", localPath: "broken-optional-ref" },
+            },
+            boards: config().boards,
+        });
+        app.lifecycle.configure(cfg, actor);
+
+        const pins = await sourcePins(app.lifecycle);
+        const workspaceRoot = repositorySourceRoot(f.workspace, ".");
+        const brokenRefRoot = repositorySourceRoot(f.workspace, "broken-optional-ref");
+        assert.ok(pins[workspaceRoot], "Primary workspace repository must still be pinned");
+        assert.equal(pins[brokenRefRoot], undefined, "Corrupt optional reference repo must be skipped rather than throwing");
+
+        // Workers reading inside the primary repo succeed, while reading inside the skipped broken optional ref fails closed.
+        const feature = app.execute({ kind: "create_feature", requestId: "src-18", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = app.lifecycle.begin(feature.id, "design", actor, pins);
+        await assert.doesNotReject(() => sourceReceipt(app.lifecycle, execution, path.join(f.workspace, "A.kt"), feature.id));
+        await assert.rejects(
+            () => sourceReceipt(app.lifecycle, execution, path.join(brokenRef, "Notes.md"), feature.id),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_source_unpinned",
+        );
+    } finally {
+        app.close();
+        f.cleanup();
+    }
+});
+
+test("unrunPlannedTests keeps mixed Gradle-and-manual verification entries in unrun while clearing pure Gradle commands (#19)", () => {
+    const pureGradle = "./gradlew :common:testLocalDebugUnitTest";
+    const proseGradle = "Tier 1 (common4j): Verify contract via ./gradlew :common4j:test (from common-java-root/).";
+    const chainedGradle = "Run ./gradlew :common:testLocalDebugUnitTest and ./gradlew :common:lintLocalDebug";
+    const mixedManual = "Run ./gradlew :common:testLocalDebugUnitTest and manually verify rollback on a device";
+    const mixedSecondAction = "Run ./gradlew :common:testLocalDebugUnitTest and verify telemetry logs";
+    const mixedSemicolon = "Run ./gradlew :common:testLocalDebugUnitTest; inspect dark mode UI";
+    const manualOnly = "Verify dark mode layout manually";
+    const unrun = unrunPlannedTests([pureGradle, proseGradle, chainedGradle, mixedManual, mixedSecondAction, mixedSemicolon, manualOnly]);
+    assert.deepEqual(unrun, [mixedManual, mixedSecondAction, mixedSemicolon, manualOnly]);
+});
+
+test("factoryObserver recovers from builder crash/interruption before apply and supports unchanged modify/delete merge conflict resolutions (#20, #21)", async () => {
+    const f = fixture();
+    const remote = path.join(f.directory, "remote.git");
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const provider = Object.assign(new FakeProvider(), {
+        async prepareRepair(_repo: RepositoryTarget, input: RepairPublicationInput) {
+            return git(path.resolve(f.workspace, input.localPath), "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid",
+                "commit-tree", input.source.tree, "-p", input.expectedHead, ...(input.mergeParent ? ["-p", input.mergeParent] : []), "-m", input.summary);
+        },
+        async publishRepair(_cfg: Configuration, item: PlannedItem, _wi: WorkItem, marker: string, original: LocalPublicationBinding,
+            input: RepairPublicationInput, head: string, beforeSend: () => Promise<void>) {
+            await beforeSend();
+            const root = path.resolve(f.workspace, input.localPath);
+            git(root, "push", remote, `${head}:refs/heads/${original.branch}`);
+            provider.prs.get(item.id)!.head = head;
+            const result = { ...object(provider.dispatches.get(marker) || { branch: original.branch }, "Original receipt"), headSha: head };
+            provider.dispatches.set(marker, result);
+            return result;
+        },
+    });
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace, "class A { fun v() = 1 }\n");
+        writeFileSync(path.join(f.workspace, ".git", "info", "exclude"), ".software-factory-repairs/\n");
+        git(f.workspace, "init", "--bare", "--quiet", remote);
+        git(f.workspace, "remote", "add", "origin", remote);
+        git(f.workspace, "push", "--quiet", "origin", "HEAD:refs/heads/dev");
+
+        // Create a PR branch that modifies A.kt, while origin/dev deletes A.kt (a modify/delete merge conflict where keeping A.kt unchanged is valid!).
+        const defaultBranch = git(f.workspace, "rev-parse", "--abbrev-ref", "HEAD");
+        const prBranch = "factory/conflict-test";
+        git(f.workspace, "checkout", "--quiet", "-b", prBranch);
+        writeFileSync(path.join(f.workspace, "A.kt"), "class A { fun v() = 2 }\n");
+        git(f.workspace, "add", "A.kt");
+        git(f.workspace, "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "--quiet", "-m", "PR edit A.kt");
+        const prHead = git(f.workspace, "rev-parse", "HEAD");
+        git(f.workspace, "push", "--quiet", "origin", `${prHead}:refs/heads/${prBranch}`);
+
+        git(f.workspace, "checkout", "--quiet", defaultBranch);
+        git(f.workspace, "rm", "--quiet", "A.kt");
+        git(f.workspace, "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "--quiet", "-m", "Base deletes A.kt");
+        git(f.workspace, "push", "--quiet", "origin", "HEAD:refs/heads/dev");
+
+        const { feature } = await approvedDispatchWave(app, "local", { ...plan(), items: [plan().items[0]!] });
+        const item = plan().items[0]!;
+        const delivery = { mode: "local" as const, maxReviewRounds: 3 };
+        const grant = app.lifecycle.requireDispatchDecision(feature.id, delivery);
+        const state = app.lifecycle.store.state(feature.id);
+        const planId = state.artifacts.findLast((a) => a.kind === "plan")!.id;
+        const configurationId = app.lifecycle.store.configuration()!.id;
+        const workItem: WorkItem = { key: item.id, adoId: 101, url: "https://dev.azure.com/example/Engineering/_workitems/edit/101", title: item.title, repository: "common", status: "Active" };
+        const pr: PullRequest = {
+            key: item.id, repository: "common", url: "https://github.com/example/common/pull/10",
+            number: 10, title: item.title, status: "open", baseBranch: "dev", head: prHead, checks: "passing", workItemIds: [101],
+        };
+        provider.prs.set(item.id, pr);
+        const prTree = git(f.workspace, "rev-parse", `${prHead}^{tree}`);
+        const pubKey = hash({ itemId: item.id, kind: "dispatch" });
+        const marker = `software-factory-${pubKey}`;
+        const pubReceipt = jsonValue({
+            provider: "github",
+            mode: "local",
+            marker,
+            branch: prBranch,
+            headSha: prHead,
+            prNumber: 10,
+            url: pr.url,
+        });
+        provider.dispatches.set(marker, pubReceipt);
+        const publication: Operation = {
+            key: pubKey,
+            kind: "dispatch",
+            dispatchMode: "local",
+            itemId: item.id,
+            planId,
+            configurationId,
+            approvalId: grant.decision.id,
+            claimId: randomUUID(),
+            status: "completed",
+            receipt: pubReceipt,
+            error: null,
+            updatedAt: new Date().toISOString(),
+            publicationBinding: {
+                branch: prBranch,
+                headSha: prHead,
+                source: { head: prHead, indexTree: prTree, tree: prTree, base: "dev" },
+                target: {
+                    provider: "github",
+                    hostname: "github.com",
+                    slug: "example/common",
+                    baseBranch: "dev",
+                    publisherId: "1",
+                    publisherAccount: "test-account",
+                },
+            },
+        };
+        app.lifecycle.store.change(feature.id, (s) => { s.operations.push(publication); });
+
+        const execution = app.lifecycle.begin(feature.id, "monitor", actor, {}, {}, undefined, undefined, delivery);
+        const h = harness(app, execution);
+        const readerSession = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "fixture",
+                },
+            },
+        };
+        const writerTools = createReaderTools(() => app, () => readerSession);
+        const writeTool = writerTools.find((t) => t.name === "software_factory_write_file")!;
+
+        let builderAttempt = 0;
+        h.context.agent = async (_prompt, options) => {
+            const label = options?.label || "";
+            if (label.startsWith("Tactical repair")) {
+                builderAttempt++;
+                const scope = activeCoderScope(feature.id, execution.id)!;
+                if (builderAttempt === 1) {
+                    // #20 part A: builder writes partial edits to disk, then throws in-process before apply().
+                    await writeTool.handler({ featureId: feature.id, executionId: execution.id, writeToken: scope.writeToken, path: "PartialCrash.kt", content: "broken\n" });
+                    throw new Error("Simulated mid-builder crash");
+                }
+                // #21: keep A.kt unchanged from the prepared merge tree (modify/delete conflict) and explicitly confirm it in resolvedConflicts.
+                return JSON.stringify({
+                    verdict: "pass",
+                    summary: "Resolved modify/delete conflict by keeping A.kt from the PR branch.",
+                    resolvedConflicts: ["A.kt"],
+                });
+            }
+            if (label.startsWith("Verify tactical repair")) {
+                return "**Verdict:** GO\n\nVerified modify/delete resolution keeps A.kt cleanly.";
+            }
+            return "VERDICT: GO";
+        };
+
+        const managed = await factoryObserver({
+            factory: app.lifecycle,
+            featureId: feature.id,
+            executionId: execution.id,
+            publication,
+            item,
+            workItem,
+            ctx: h.context,
+            agent: h.context.agent,
+            assertCurrent: async () => { h.context.signal?.throwIfAborted(); },
+        });
+
+        const conflictArgs = { iteration: 0, snapshot: { headRefOid: prHead }, observation: { repairKind: "merge-conflict" } };
+
+        // #20 part A: prepare -> builder crashes after partial write -> worktree is restored cleanly!
+        const repairRoot = await managed.repairHost.prepare(conflictArgs);
+        assert.ok(repairRoot);
+        await assert.rejects(
+            () => managed.agent("Fix conflict", { label: "Tactical repair 1", agent: "code-builder" }),
+            /Simulated mid-builder crash/,
+        );
+        assert.equal(existsSync(path.join(repairRoot, "PartialCrash.kt")), false, "In-process builder crash must clean partial edits");
+
+        // #20 part B: simulate hard process kill mid-builder (`builderInFlight: true` persisted with dirty file on disk),
+        // then verify prepare() on resume resets cleanly instead of failing with repair_source_changed!
+        writeFileSync(path.join(repairRoot, "OrphanCrashEdit.kt"), "leftover from SIGKILL\n");
+        app.lifecycle.store.change(feature.id, (s) => {
+            const repairOp = s.operations.find((o) => o.kind === "repair")!;
+            repairOp.repair!.builderInFlight = true;
+        });
+
+        const resumedRoot = await managed.repairHost.prepare(conflictArgs);
+        assert.equal(resumedRoot, repairRoot);
+        assert.equal(existsSync(path.join(repairRoot, "OrphanCrashEdit.kt")), false, "Resumed prepare() must clean interrupted builder edits");
+
+        // Genuine external tampering when builderInFlight is false MUST still throw repair_source_changed.
+        writeFileSync(path.join(repairRoot, "ExternalTamper.kt"), "tampered\n");
+        await assert.rejects(
+            () => managed.repairHost.prepare(conflictArgs),
+            (err: unknown) => err instanceof FactoryError && err.code === "repair_source_changed",
+        );
+        git(repairRoot, "clean", "-fd", "--quiet");
+
+        // #21: run builder (returns resolvedConflicts: ["A.kt"] with zero byte diff vs prepared merge tree) and verify apply() succeeds!
+        const builderOut = await managed.agent("Fix modify/delete conflict", { label: "Tactical repair 1", agent: "code-builder" });
+        const parsedBuilder = JSON.parse(String(builderOut));
+        await assert.doesNotReject(() => managed.repairHost.apply({
+            iteration: 0,
+            repairResult: parsedBuilder,
+        }));
+
+        // Also verify that WITHOUT acknowledging A.kt (empty resolvedConflicts and no file diff), apply() rejects with merge_conflicts_unresolved.
+        const secondOpRoot = await managed.repairHost.prepare({ iteration: 1, snapshot: { headRefOid: prHead }, observation: { repairKind: "merge-conflict" } });
+        assert.ok(secondOpRoot);
+        await assert.rejects(
+            () => managed.repairHost.apply({
+                iteration: 1,
+                repairResult: { verdict: "pass", summary: "Forgot to acknowledge conflict" },
+            }),
+            (err: unknown) => err instanceof FactoryError && err.code === "merge_conflicts_unresolved",
+        );
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;

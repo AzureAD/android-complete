@@ -14,7 +14,7 @@ import {
 import { hash } from "../core/lifecycle-store.ts";
 import { parseEvidenceOutput, runDesignFeature, validateContinuation, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import {
-    verifyPublicationSource, extractAllowedGradleVerificationCommands,
+    verifyPublicationSource, extractAllowedGradleVerificationCommands, isPipelineModificationAuthorized,
 } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { prepareFactoryCode } from "./coding.ts";
 import { factoryObserver } from "./observer.ts";
@@ -832,7 +832,17 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                                 Boolean(options?.label?.startsWith("Code builder")) || Boolean(options?.label?.startsWith("Code revision")) ||
                                 Boolean(options?.label?.startsWith("Factory:coder:"));
                             if (isCoder) {
-                                const result = await withCoderWorktreeScope(featureId, executionId, repoRoot, backups, () => agent(prompt, options));
+                                const allowPipelineEdits = isPipelineModificationAuthorized({
+                                    title: item.title,
+                                    targets: [{ title: item.title, repository: item.repository }],
+                                });
+                                const result = await withCoderWorktreeScope(
+                                    featureId,
+                                    executionId,
+                                    repoRoot,
+                                    { backups, allowPipelineEdits },
+                                    () => agent(prompt, options),
+                                );
                                 const after = await sourcePins(factory);
                                 if (JSON.stringify(otherRepoPins(after)) !== JSON.stringify(otherRepoPins(before))) {
                                     throw new FactoryError("source_drift", "A coding worker changed another repository outside its assigned target worktree.", 409);

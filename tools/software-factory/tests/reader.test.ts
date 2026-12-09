@@ -1122,9 +1122,9 @@ test("worktree-scoped coder write tools fail closed outside scope, edit/write/de
 
         // Outside withCoderWorktreeScope, all 3 write tools fail closed with 403 worker_write_denied.
         for (const [toolName, args] of [
-            ["software_factory_edit_file", { ...scope, path: "Sample.kt", old_str: "val x = 1", new_str: "val x = 2" }],
-            ["software_factory_write_file", { ...scope, path: "NewFile.kt", content: "class NewFile\n" }],
-            ["software_factory_delete_file", { ...scope, path: "Obsolete.kt" }],
+            ["software_factory_edit_file", { ...scope, writeToken: "invalid", path: "Sample.kt", old_str: "val x = 1", new_str: "val x = 2" }],
+            ["software_factory_write_file", { ...scope, writeToken: "invalid", path: "NewFile.kt", content: "class NewFile\n" }],
+            ["software_factory_delete_file", { ...scope, writeToken: "invalid", path: "Obsolete.kt" }],
         ] as const) {
             await assert.rejects(
                 () => byName(toolName).handler(args),
@@ -1139,10 +1139,21 @@ test("worktree-scoped coder write tools fail closed outside scope, edit/write/de
         symlinkSync(outsideDir, path.join(f.workspace, "linked-outside"), process.platform === "win32" ? "junction" : "dir");
 
         const backups = new Map<string, LocalBackup>();
-        await withCoderWorktreeScope(feature.id, execution.id, f.workspace, backups, async () => {
+        await withCoderWorktreeScope(feature.id, execution.id, f.workspace, backups, async (coderScope) => {
+            const authorizedScope = { ...scope, writeToken: coderScope.writeToken };
+
+            // #11: Missing or mismatched writeToken fails closed even while a coder scope is active (blocks parent-session calls).
+            for (const badToken of ["", "wrong-token", coderScope.writeToken.slice(0, -1) + (coderScope.writeToken.endsWith("0") ? "1" : "0")]) {
+                await assert.rejects(
+                    () => byName("software_factory_write_file").handler({ ...scope, writeToken: badToken, path: "Spoofed.kt", content: "blocked\n" }),
+                    (err: unknown) => err instanceof FactoryError && err.status === 403 && err.code === "worker_write_denied",
+                    `Must reject write with invalid writeToken=${JSON.stringify(badToken)}`,
+                );
+            }
+
             // Happy paths: edit, create in subdir, delete, and read inside active coder scope without spurious source_drift.
             await byName("software_factory_edit_file").handler({
-                ...scope, path: "Sample.kt", old_str: "val x = 1", new_str: "val x = 2",
+                ...authorizedScope, path: "Sample.kt", old_str: "val x = 1", new_str: "val x = 2",
             });
             assert.equal(readFileSync(trackedFile, "utf8"), "class Sample {\n    val x = 2\n}\n");
 
@@ -1150,16 +1161,16 @@ test("worktree-scoped coder write tools fail closed outside scope, edit/write/de
             assert.match(readAfterEdit, /val x = 2/);
 
             await byName("software_factory_write_file").handler({
-                ...scope, path: "sub/Created.kt", content: "class Created\n",
+                ...authorizedScope, path: "sub/Created.kt", content: "class Created\n",
             });
             assert.equal(readFileSync(path.join(f.workspace, "sub", "Created.kt"), "utf8"), "class Created\n");
 
-            await byName("software_factory_delete_file").handler({ ...scope, path: "Obsolete.kt" });
+            await byName("software_factory_delete_file").handler({ ...authorizedScope, path: "Obsolete.kt" });
             assert.equal(existsSync(deleteTarget), false);
 
             // Missing or ambiguous edit matches fail cleanly.
             await assert.rejects(
-                () => byName("software_factory_edit_file").handler({ ...scope, path: "Sample.kt", old_str: "does not exist", new_str: "nope" }),
+                () => byName("software_factory_edit_file").handler({ ...authorizedScope, path: "Sample.kt", old_str: "does not exist", new_str: "nope" }),
                 (err: unknown) => err instanceof FactoryError && err.code === "worker_edit_not_found",
             );
 
@@ -1176,16 +1187,49 @@ test("worktree-scoped coder write tools fail closed outside scope, edit/write/de
                 "config/detekt/detekt.yml",
             ]) {
                 await assert.rejects(
-                    () => byName("software_factory_write_file").handler({ ...scope, path: badPath, content: "blocked\n" }),
+                    () => byName("software_factory_write_file").handler({ ...authorizedScope, path: badPath, content: "blocked\n" }),
                     (err: unknown) => err instanceof FactoryError && err.status === 403,
                     `Must reject write to ${badPath}`,
                 );
             }
         });
 
+        // #12: Explicitly authorized pipeline work permits protected CI/pipeline paths while still blocking .git/ and local.properties.
+        const pipelineBackups = new Map<string, LocalBackup>();
+        await withCoderWorktreeScope(feature.id, execution.id, f.workspace, { backups: pipelineBackups, allowPipelineEdits: true }, async (coderScope) => {
+            const authorizedScope = { ...scope, writeToken: coderScope.writeToken };
+            await byName("software_factory_write_file").handler({
+                ...authorizedScope, path: ".github/workflows/ci.yml", content: "name: CI\n",
+            });
+            assert.equal(readFileSync(path.join(f.workspace, ".github", "workflows", "ci.yml"), "utf8"), "name: CI\n");
+            for (const stillBlocked of [".git/config", "local.properties", "../escape.kt"]) {
+                await assert.rejects(
+                    () => byName("software_factory_write_file").handler({ ...authorizedScope, path: stillBlocked, content: "blocked\n" }),
+                    (err: unknown) => err instanceof FactoryError && err.status === 403,
+                );
+            }
+        });
+        restoreLocalFiles(f.workspace, pipelineBackups);
+        assert.equal(existsSync(path.join(f.workspace, ".github", "workflows", "ci.yml")), false);
+
+        // #11: runReader injects writeToken ONLY for FACTORY_CODER, never for read-only roles.
+        const capturedPrompts: Record<string, string> = {};
+        const captureContext = {
+            agent: async (prompt: string, opts?: { agent?: string }) => {
+                capturedPrompts[opts?.agent || "unknown"] = prompt;
+                return "ok";
+            },
+        };
+        await withCoderWorktreeScope(feature.id, execution.id, f.workspace, new Map<string, LocalBackup>(), async (coderScope) => {
+            await runReader(captureContext, feature.id, execution.id, "edit files", { label: "coder-check", agent: FACTORY_CODER });
+            await runReader(captureContext, feature.id, execution.id, "review files", { label: "reviewer-check", agent: FACTORY_CODE_REVIEWER });
+            assert.ok(capturedPrompts[FACTORY_CODER]!.includes(coderScope.writeToken), "FACTORY_CODER must receive active writeToken");
+            assert.equal(capturedPrompts[FACTORY_CODE_REVIEWER]!.includes(coderScope.writeToken), false, "Read-only agents must NEVER receive writeToken");
+        });
+
         // Scope clears immediately after withCoderWorktreeScope exits.
         await assert.rejects(
-            () => byName("software_factory_write_file").handler({ ...scope, path: "AfterScope.kt", content: "blocked\n" }),
+            () => byName("software_factory_write_file").handler({ ...scope, writeToken: "expired", path: "AfterScope.kt", content: "blocked\n" }),
             (err: unknown) => err instanceof FactoryError && err.status === 403 && err.code === "worker_write_denied",
         );
 
