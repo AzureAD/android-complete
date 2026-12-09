@@ -19,7 +19,7 @@ import { FACTORY_READER } from "../runtime/reader.ts";
 import { awaitWorkflowRegistration } from "../runtime/registration.ts";
 import { TeamProvider, teamConfig } from "./team-provider.ts";
 import type { Provider } from "../providers/provider.ts";
-import { sharedConfiguration, type WorkItem } from "../core/lifecycle-contracts.ts";
+import { analysisConfiguration, sharedConfiguration, type WorkItem } from "../core/lifecycle-contracts.ts";
 import { hash } from "../core/lifecycle-store.ts";
 import { actor, requirements } from "./helpers.ts";
 import { nextStep } from "../core/progress.ts";
@@ -1355,6 +1355,213 @@ test("mixed-config features preserve real read-only stage and lifecycleStatus on
         const completedMismatched = await app.feature(feature.id);
         assert.equal(completedMismatched.lifecycleStatus, "completed");
         assert.equal(nextStep(completedMismatched, []).stage, 5, "mixed-config completed feature must stay at Stage 6 (index 5)");
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("stale concurrent pull and open after finishRun do not roll back newer shared revisions or wipe artifacts", async () => {
+    const f = teamFixture();
+    let appB: Application | null = null;
+    try {
+        const app = f.create("stale-pull-rollback");
+        const draft = app.execute({ kind: "create_feature", requestId: "stale-pull", input: requirements() }, actor);
+        await submit(app, { kind: "publish_feature", featureId: draft.id, target });
+        const feature = (await f.provider.read(target))!.snapshot.feature;
+        await submit(app, { kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id });
+
+        const execution = app.lifecycle.begin(feature.id, "design", actor);
+        await app.shared.claimRun(feature.id, execution);
+        const staleClaimed = (await f.provider.read(target))!;
+        assert.equal(staleClaimed.snapshot.lock?.id, execution.id);
+
+        // Start a concurrent pull and open whose provider.read resolves with the stale pre-finishRun revision
+        // only AFTER finishRun commits the newer revision with lock: null and the saved artifact.
+        let releaseStalePull!: () => void;
+        let releaseStaleOpen!: () => void;
+        const stalePullGate = new Promise<void>((resolve) => { releaseStalePull = resolve; });
+        const staleOpenGate = new Promise<void>((resolve) => { releaseStaleOpen = resolve; });
+        const originalRead = f.provider.read.bind(f.provider);
+        let interceptIndex = 0;
+        f.provider.read = async (readTarget) => {
+            const call = interceptIndex++;
+            if (call === 0) {
+                await stalePullGate;
+                return structuredClone(staleClaimed);
+            }
+            if (call === 1) {
+                await staleOpenGate;
+                return structuredClone(staleClaimed);
+            }
+            return originalRead(readTarget);
+        };
+
+        const concurrentPull = app.shared.pull(feature.id);
+        const concurrentOpen = app.shared.open(target);
+
+        const artifact = app.lifecycle.store.artifact(feature.id, "design", feature.current.id, { recommendation: "Ready for human review" });
+        await app.shared.finishRun(feature.id, execution.id);
+        app.lifecycle.store.updateExecution(feature.id, execution.id, { status: "completed" });
+        const finished = (await originalRead(target))!;
+        assert.equal(finished.snapshot.lock, null);
+        assert.ok(finished.revision > staleClaimed.revision);
+
+        releaseStalePull();
+        releaseStaleOpen();
+        const pulled = await concurrentPull;
+        const opened = await concurrentOpen;
+        f.provider.read = originalRead;
+
+        assert.equal(pulled?.revision, finished.revision);
+        assert.equal(pulled?.snapshot.lock, null);
+        assert.equal(app.shared.cached(feature.id)?.revision, finished.revision);
+        assert.equal(app.shared.cached(feature.id)?.snapshot.lock, null);
+        assert.equal(app.lifecycle.store.latest(feature.id, "design")?.id, artifact.id);
+        assert.equal(opened.currentArtifacts.design, artifact.id);
+
+        // Cross-process SQLite guard: a second Application sharing the same registry.sqlite file
+        // receiving a stale provider.read must also refuse to overwrite the persisted newer revision.
+        appB = new Application({ database: app.registry.databasePath, workspace: app.registry.project.workspace, sharedProvider: f.provider });
+        f.provider.read = async () => structuredClone(staleClaimed);
+        const crossProcessPulled = await appB.shared.pull(feature.id);
+        f.provider.read = originalRead;
+
+        assert.equal(crossProcessPulled?.revision, finished.revision);
+        assert.equal(appB.shared.cached(feature.id)?.revision, finished.revision);
+        assert.equal(app.shared.cached(feature.id)?.revision, finished.revision);
+        assert.equal(app.lifecycle.store.latest(feature.id, "design")?.id, artifact.id);
+    } finally {
+        appB?.close();
+        f.cleanup();
+    }
+});
+
+test("clean terminal non-resumable failed run hydrates newer ADO revision after lock release while resumable and active runs enforce shared_run_revoked", async () => {
+    const f = teamFixture();
+    try {
+        const app = f.create("terminal-failed-hydrate");
+        const draft = app.execute({ kind: "create_feature", requestId: "terminal-failed", input: requirements() }, actor);
+        await submit(app, { kind: "publish_feature", featureId: draft.id, target });
+        const feature = (await f.provider.read(target))!.snapshot.feature;
+        await submit(app, { kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id });
+
+        const execution = app.lifecycle.begin(feature.id, "design", actor);
+        await app.shared.claimRun(feature.id, execution);
+        app.lifecycle.store.updateExecution(feature.id, execution.id, { status: "running", runtimeId: "run-terminal-failed" });
+
+        // Simulate ADO advancing to rev N+1 with lock: null and an artifact saved while local cache still holds rev N with the claim.
+        const claimed = (await f.provider.read(target))!;
+        const releasedSnap = structuredClone(claimed.snapshot);
+        releasedSnap.lock = null;
+        const designContent = { recommendation: "Ready for human review", summary: "Saved on rev N+1" };
+        releasedSnap.state.artifacts.push({
+            id: "art-rev-n-plus-1",
+            kind: "design",
+            requirementsRevision: feature.current.id,
+            parentId: null,
+            generation: 0,
+            configurationId: app.lifecycle.store.configuration()!.id,
+            analysisHash: hash(analysisConfiguration(app.lifecycle.store.configuration()!.value)),
+            executionId: execution.id,
+            content: designContent,
+            hash: hash(designContent),
+            createdAt: new Date().toISOString(),
+        });
+        const released = await f.provider.write(target, claimed, releasedSnap, f.provider.user);
+        assert.ok(released.revision > claimed.revision);
+
+        // 1. Active running execution must still fail closed with shared_run_revoked.
+        await assert.rejects(() => app.shared.pull(feature.id), (error: unknown) => error instanceof FactoryError && error.code === "shared_run_revoked");
+        await assert.rejects(() => app.feature(feature.id), (error: unknown) => error instanceof FactoryError && error.code === "shared_run_revoked");
+
+        // 2. Resumable error (workflow_limit_reached) must still fail closed with shared_run_revoked.
+        app.lifecycle.store.updateExecution(feature.id, execution.id, {
+            status: "error",
+            errorCode: "workflow_limit_reached",
+            error: "Hit subagent ceiling",
+        });
+        await assert.rejects(() => app.shared.pull(feature.id), (error: unknown) => error instanceof FactoryError && error.code === "shared_run_revoked");
+
+        // 3. Non-resumable error with an uncertain inflight operation must still fail closed with shared_run_revoked.
+        app.lifecycle.store.updateExecution(feature.id, execution.id, {
+            status: "error",
+            errorCode: "implementation_review_no_go",
+            error: "Blocking review findings",
+        });
+        app.lifecycle.store.change(feature.id, (state) => {
+            state.operations.push({
+                key: "op-uncertain", kind: "work_item", status: "inflight", planId: "p1",
+                configurationId: app.lifecycle.store.configuration()!.id, claimId: execution.id,
+                itemId: "PBI-1", approvalId: "a1", error: null, updatedAt: new Date().toISOString(), receipt: null,
+            });
+        });
+        await assert.rejects(() => app.shared.pull(feature.id), (error: unknown) => error instanceof FactoryError && error.code === "shared_run_revoked");
+
+        // 4. Clean terminal non-resumable error with matching operations hydrates ADO's newer released revision cleanly.
+        app.lifecycle.store.change(feature.id, (state) => {
+            state.operations = [];
+        });
+        const pulled = await app.shared.pull(feature.id);
+        assert.equal(pulled?.revision, released.revision);
+        assert.equal(pulled?.snapshot.lock, null);
+        const hydrated = await app.feature(feature.id);
+        assert.equal(hydrated.currentArtifacts.design, "art-rev-n-plus-1");
+        assert.equal(hydrated.factory.executions.find((entry) => entry.id === execution.id)?.status, "error");
+        const approved = await submit(app, {
+            kind: "approve_stage",
+            featureId: feature.id,
+            stage: "design",
+            expectedScopeHash: app.lifecycle.gate(feature.id, "design").scopeHash,
+            approved: true,
+        });
+        assert.ok(approved.feature);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("supersede_execution succeeds when an active run's shared claim was revoked and unblocks subsequent reads", async () => {
+    const f = teamFixture();
+    try {
+        const app = f.create("supersede-revoked-run");
+        const draft = app.execute({ kind: "create_feature", requestId: "supersede-revoked", input: requirements() }, actor);
+        await submit(app, { kind: "publish_feature", featureId: draft.id, target });
+        const feature = (await f.provider.read(target))!.snapshot.feature;
+        await submit(app, { kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id });
+
+        const execution = app.lifecycle.begin(feature.id, "design", actor);
+        await app.shared.claimRun(feature.id, execution);
+        app.lifecycle.store.updateExecution(feature.id, execution.id, { status: "running" });
+
+        // Another collaborator revokes/releases the shared claim remotely.
+        const remote = (await f.provider.read(target))!;
+        const revokedSnap = structuredClone(remote.snapshot);
+        revokedSnap.lock = null;
+        revokedSnap.state.events.push({
+            id: "remote-release", kind: "shared_claim_released", reference: execution.id,
+            createdAt: new Date().toISOString(), message: "Released by teammate",
+        });
+        const revokedRecord = await f.provider.write(target, remote, revokedSnap, f.provider.user);
+
+        // Normal reads fail closed with shared_run_revoked while the local execution is still active.
+        await assert.rejects(() => app.shared.pull(feature.id), (error: unknown) => error instanceof FactoryError && error.code === "shared_run_revoked");
+        await assert.rejects(() => app.feature(feature.id), (error: unknown) => error instanceof FactoryError && error.code === "shared_run_revoked");
+
+        // Local-only supersede_execution must bypass pull() and succeed, unblocking subsequent reads.
+        await submit(app, {
+            kind: "supersede_execution",
+            featureId: feature.id,
+            executionId: execution.id,
+            reason: "Shared claim was released remotely",
+        });
+        assert.equal(app.lifecycle.store.execution(feature.id, execution.id).status, "superseded");
+
+        const pulled = await app.shared.pull(feature.id);
+        assert.equal(pulled?.revision, revokedRecord.revision);
+        assert.equal(pulled?.snapshot.lock, null);
+        const view = await app.feature(feature.id);
+        assert.equal(view.factory.executions.find((entry) => entry.id === execution.id)?.status, "superseded");
+        assert.equal(view.factory.events.some((entry) => entry.id === "remote-release"), true);
     } finally {
         f.cleanup();
     }

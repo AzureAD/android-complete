@@ -74,7 +74,9 @@ export class Application {
 
     async preview(input: unknown) {
         const command = object(input, "Factory command");
-        if (typeof command.featureId === "string" && command.kind !== "reconcile_shared_completion") {
+        if (typeof command.featureId === "string" &&
+            command.kind !== "reconcile_shared_completion" &&
+            command.kind !== "supersede_execution") {
             const shared = await this.shared.pull(command.featureId, ["report_progress", "update_shared_references"].includes(String(command.kind)));
             if (!shared && (["approve_requirements", "approve_stage", "create_backlog", "dispatch_work", "post_pr_feedback",
                 "reconcile_operation", "confirm_operation_not_sent", "set_schedule", "accept_validation_gap"].includes(String(command.kind)) ||

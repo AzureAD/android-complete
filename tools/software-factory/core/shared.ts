@@ -32,6 +32,13 @@ function isResumableError(execution: Execution): boolean {
     }
 }
 
+function hasUncertainOperation(ops: { status: string; kind?: string; repair?: { phase?: string; headSha?: string } }[]): boolean {
+    return ops.some((op) => {
+        const isLocalBuildingRepair = op.kind === "repair" && op.status === "inflight" && op.repair?.phase === "building" && !op.repair.headSha;
+        return (op.status === "inflight" || op.status === "reconciliation_required") && !isLocalBuildingRepair;
+    });
+}
+
 export class SharedAuthority {
     private readonly app: Application;
     readonly provider: SharedProvider;
@@ -131,6 +138,15 @@ export class SharedAuthority {
         this.clearCompletionGuard(featureId);
     }
 
+    private parsePersistedRecord(featureId: string, rawText: string): SharedRecord {
+        const raw = object(JSON.parse(rawText), "Cached shared record");
+        const snapshot = parseSnapshot(raw.snapshot);
+        if (snapshot.feature.id !== featureId || raw.digest !== digest(snapshot) || !Number.isSafeInteger(raw.revision)) {
+            throw new FactoryError("shared_corrupt", "Invalid shared cache.", 409);
+        }
+        return { snapshot, digest: String(raw.digest), revision: Number(raw.revision), target: sharedTarget(raw.target) };
+    }
+
     cached(featureId: string): SharedRecord | null {
         const row = this.app.registry.connection.prepare("SELECT record_json FROM shared_features WHERE feature_id=?").get(featureId);
         if (!row) {
@@ -143,27 +159,39 @@ export class SharedAuthority {
             this.provider.seedVerified?.(hit.record);
             return hit.record;
         }
-        const raw = object(JSON.parse(rawText), "Cached shared record");
-        const snapshot = parseSnapshot(raw.snapshot);
-        if (snapshot.feature.id !== featureId || raw.digest !== digest(snapshot) || !Number.isSafeInteger(raw.revision)) throw new FactoryError("shared_corrupt", "Invalid shared cache.", 409);
-        const record = { snapshot, digest: String(raw.digest), revision: Number(raw.revision), target: sharedTarget(raw.target) };
+        const record = this.parsePersistedRecord(featureId, rawText);
         this.memoryCache.set(featureId, { raw: rawText, record });
         this.provider.seedVerified?.(record);
         return record;
     }
 
-    private save(record: SharedRecord): void {
+    private save(record: SharedRecord): SharedRecord {
+        const featureId = record.snapshot.feature.id;
         const serialized = JSON.stringify(record);
-        this.memoryCache.set(record.snapshot.feature.id, { raw: serialized, record });
-        const existing = this.app.registry.connection.prepare("SELECT record_json FROM shared_features WHERE feature_id=?").get(record.snapshot.feature.id);
-        if (existing && existing.record_json === serialized) return;
-        runWithSqliteRetry(() => {
-            this.app.registry.connection.prepare("INSERT INTO shared_features VALUES (?, ?, ?) ON CONFLICT(feature_id) DO UPDATE SET record_json=excluded.record_json")
-                .run(record.snapshot.feature.id, JSON.stringify(record.target), serialized);
+        const db = this.app.registry.connection;
+        return runImmediateTransaction(db, () => {
+            const existing = db.prepare("SELECT record_json FROM shared_features WHERE feature_id=?").get(featureId);
+            if (existing) {
+                const existingRaw = String(existing.record_json);
+                if (existingRaw === serialized) {
+                    this.memoryCache.set(featureId, { raw: serialized, record });
+                    return record;
+                }
+                const existingRecord = this.parsePersistedRecord(featureId, existingRaw);
+                if (digest(existingRecord.target) === digest(record.target) && existingRecord.revision > record.revision) {
+                    this.memoryCache.set(featureId, { raw: existingRaw, record: existingRecord });
+                    this.provider.seedVerified?.(existingRecord);
+                    return existingRecord;
+                }
+            }
+            db.prepare("INSERT INTO shared_features VALUES (?, ?, ?) ON CONFLICT(feature_id) DO UPDATE SET target_json=excluded.target_json, record_json=excluded.record_json")
+                .run(featureId, JSON.stringify(record.target), serialized);
+            this.memoryCache.set(featureId, { raw: serialized, record });
+            return record;
         });
     }
 
-    private hydrate(app: Application, record: SharedRecord, readOnly = false): void {
+    private hydrate(app: Application, record: SharedRecord, readOnly = false): boolean {
         const snapshot = parseSnapshot(record.snapshot);
         const current = this.app.lifecycle.store.configuration();
         const matches = current && digest(sharedConfiguration(current.value)) === digest(snapshot.configuration.value);
@@ -185,22 +213,37 @@ export class SharedAuthority {
             if (prior && digest(sharedConfiguration(prior.value)) !== digest(sharedConfiguration(localValue))) {
                 throw new FactoryError("shared_mapping_changed", "Shared configuration semantics changed for a cached shared configuration. Reconcile the mapping before continuing this feature.", 409);
             }
-            const sharedValue = sharedConfiguration(localValue);
-            const serializedLocal = JSON.stringify(localValue);
-            runImmediateTransaction(db, () => {
+        }
+        return runImmediateTransaction(db, () => {
+            db.exec("CREATE TABLE IF NOT EXISTS shared_features (feature_id TEXT PRIMARY KEY, target_json TEXT NOT NULL, record_json TEXT NOT NULL)");
+            const existingRow = db.prepare("SELECT record_json FROM shared_features WHERE feature_id=?").get(snapshot.feature.id);
+            if (existingRow) {
+                const existingRaw = String(existingRow.record_json);
+                const existingRecord = this.parsePersistedRecord(snapshot.feature.id, existingRaw);
+                if (digest(existingRecord.target) === digest(record.target) && existingRecord.revision > record.revision) {
+                    if (app === this.app) {
+                        this.memoryCache.set(snapshot.feature.id, { raw: existingRaw, record: existingRecord });
+                        this.provider.seedVerified?.(existingRecord);
+                    }
+                    return false;
+                }
+            }
+            if (matches && localValue) {
+                const config = snapshot.configuration;
+                const prior = app.lifecycle.store.configuration(config.id);
+                const sharedValue = sharedConfiguration(localValue);
+                const serializedLocal = JSON.stringify(localValue);
                 if (!prior) db.prepare("INSERT OR IGNORE INTO factory_configuration VALUES (?, ?, ?, ?, ?, ?)")
                     .run(config.id, app.registry.project.id, hash(sharedValue), JSON.stringify(sharedValue),
                         JSON.stringify({ channel: "web", reference: "shared-cache" }), config.createdAt);
-                app.lifecycle.store.saveLocalRepoBindings(localValue!);
+                app.lifecycle.store.saveLocalRepoBindings(localValue);
                 const existingMapping = db.prepare("SELECT configuration_id, mappings_json FROM factory_local_configuration WHERE project_id=?").get(app.registry.project.id);
                 if (!existingMapping || existingMapping.configuration_id !== config.id || existingMapping.mappings_json !== serializedLocal) {
                     db.prepare("INSERT INTO factory_local_configuration VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET configuration_id=excluded.configuration_id, mappings_json=excluded.mappings_json")
                         .run(app.registry.project.id, config.id, serializedLocal);
                 }
-            });
-        }
-        app.registry.importShared(snapshot.feature);
-        runImmediateTransaction(db, () => {
+            }
+            app.registry.importShared(snapshot.feature);
             const local = app.lifecycle.store.state(snapshot.feature.id);
             const state = { ...snapshot.state, executions: local.executions, sessionBinding: local.sessionBinding || null,
                 controls: local.controls, schedule: local.schedule, progress: local.progress,
@@ -211,10 +254,14 @@ export class SharedAuthority {
                 db.prepare("INSERT INTO factory_state VALUES (?, 1, ?) ON CONFLICT(feature_id) DO UPDATE SET content_json=excluded.content_json, version=version+1")
                     .run(snapshot.feature.id, serializedState);
             }
-            db.exec("CREATE TABLE IF NOT EXISTS shared_features (feature_id TEXT PRIMARY KEY, target_json TEXT NOT NULL, record_json TEXT NOT NULL)");
             const serializedRecord = JSON.stringify(record);
             db.prepare("INSERT INTO shared_features VALUES (?, ?, ?) ON CONFLICT(feature_id) DO UPDATE SET target_json=excluded.target_json, record_json=excluded.record_json")
                 .run(snapshot.feature.id, JSON.stringify(record.target), serializedRecord);
+            if (app === this.app) {
+                this.memoryCache.set(snapshot.feature.id, { raw: serializedRecord, record });
+                this.provider.seedVerified?.(record);
+            }
+            return true;
         });
     }
 
@@ -233,16 +280,27 @@ export class SharedAuthority {
         };
     }
 
-    private preserveOwnedRun(record: SharedRecord): boolean {
+    private isCleanTerminalFailedRun(featureId: string, cached: SharedRecord, execution: Execution | undefined): boolean {
+        if (!execution || !["error", "cancelled"].includes(execution.status) || isResumableError(execution)) return false;
+        const state = this.app.lifecycle.store.state(featureId);
+        if (hasUncertainOperation(state.operations) || hasUncertainOperation(cached.snapshot.state.operations)) return false;
+        return digest(state.operations) === digest(cached.snapshot.state.operations);
+    }
+
+    private preserveOwnedRun(record: SharedRecord, cached: SharedRecord | null = this.cached(record.snapshot.feature.id)): boolean {
         const featureId = record.snapshot.feature.id;
-        const cached = this.cached(featureId);
         if (!cached) return false;
         if (digest(cached.target) !== digest(record.target)) {
             throw new FactoryError("shared_binding_changed", "This feature is already bound to another shared target.", 409);
         }
-        const ownedRun = cached.snapshot.lock && this.app.lifecycle.store.state(featureId).executions.some((entry) =>
-            entry.id === cached.snapshot.lock!.id && entry.status !== "completed" && entry.status !== "superseded");
-        if (!ownedRun) return false;
+        const ownedExecution = cached.snapshot.lock
+            ? this.app.lifecycle.store.state(featureId).executions.find((entry) =>
+                entry.id === cached.snapshot.lock!.id && entry.status !== "completed" && entry.status !== "superseded")
+            : undefined;
+        if (!ownedExecution) return false;
+        if (record.snapshot.lock?.id !== cached.snapshot.lock?.id && this.isCleanTerminalFailedRun(featureId, cached, ownedExecution)) {
+            return false;
+        }
         if (record.digest !== cached.digest || record.snapshot.lock?.id !== cached.snapshot.lock?.id) {
             throw new FactoryError("shared_run_revoked", "The shared run claim or approved inputs changed. No result or downstream action was accepted.", 409);
         }
@@ -255,10 +313,16 @@ export class SharedAuthority {
         if (!cached) return null;
         const record = await this.provider.read(cached.target);
         if (!record || record.snapshot.feature.id !== featureId) throw new FactoryError("shared_binding_changed", "The ADO feature binding was removed or replaced. No cached approval can advance work.", 409);
-        if (this.preserveOwnedRun(record)) return record;
-        this.hydrate(this.app, record, readOnly);
-        this.save(record);
-        return record;
+        this.assertNoCompletionConflict(featureId);
+        const latestCached = this.cached(featureId);
+        if (latestCached && digest(latestCached.target) === digest(record.target) && record.revision < latestCached.revision) {
+            return latestCached;
+        }
+        if (this.preserveOwnedRun(record, latestCached)) return record;
+        if (!this.hydrate(this.app, record, readOnly)) {
+            return this.cached(featureId) || record;
+        }
+        return this.save(record);
     }
 
     configurationMismatch(featureId: string) {
@@ -371,11 +435,17 @@ export class SharedAuthority {
     async open(target: SharedTarget) {
         const record = await this.provider.read(sharedTarget(target));
         if (!record) throw new FactoryError("shared_not_found", "This ADO Feature has no published Software Factory record.", 404);
-        this.assertNoCompletionConflict(record.snapshot.feature.id);
-        if (this.preserveOwnedRun(record)) return this.app.lifecycle.store.view(record.snapshot.feature.id);
-        this.hydrate(this.app, record);
-        this.save(record);
-        return this.app.lifecycle.store.view(record.snapshot.feature.id);
+        const featureId = record.snapshot.feature.id;
+        this.assertNoCompletionConflict(featureId);
+        const latestCached = this.cached(featureId);
+        if (latestCached && digest(latestCached.target) === digest(record.target) && record.revision < latestCached.revision) {
+            return this.app.lifecycle.store.view(featureId);
+        }
+        if (this.preserveOwnedRun(record, latestCached)) return this.app.lifecycle.store.view(featureId);
+        if (this.hydrate(this.app, record)) {
+            this.save(record);
+        }
+        return this.app.lifecycle.store.view(featureId);
     }
 
     async publish(featureId: string, requestedTarget: PublishTarget, actor: Actor, options: { approve?: boolean } = {}) {
@@ -497,18 +567,11 @@ export class SharedAuthority {
         if (!cached || cached.snapshot.lock?.id !== executionId) return;
         const state = this.app.lifecycle.store.state(featureId);
         const execution = state.executions.find((entry) => entry.id === executionId);
-        if (!execution || !["error", "cancelled"].includes(execution.status) || isResumableError(execution)) return;
-        const isLocalBuildingRepair = (op: { status: string; kind?: string; repair?: { phase?: string; headSha?: string } }) =>
-            op.kind === "repair" && op.status === "inflight" && op.repair?.phase === "building" && !op.repair.headSha;
-        const hasUncertainOp = (ops: { status: string; kind?: string; repair?: { phase?: string; headSha?: string } }[]) =>
-            ops.some((op) => (op.status === "inflight" || op.status === "reconciliation_required") && !isLocalBuildingRepair(op));
-        if (hasUncertainOp(state.operations) || hasUncertainOp(cached.snapshot.state.operations)) return;
-        const localSnapshot = this.snapshot(this.app, featureId, cached.snapshot.lock);
-        if (digest(localSnapshot.state.operations) !== digest(cached.snapshot.state.operations)) return;
+        if (!execution || !this.isCleanTerminalFailedRun(featureId, cached, execution)) return;
         const current = await this.provider.read(cached.target);
         if (!current || current.snapshot.lock?.id !== executionId ||
             current.digest !== cached.digest || current.revision !== cached.revision ||
-            hasUncertainOp(current.snapshot.state.operations)) return;
+            hasUncertainOperation(current.snapshot.state.operations)) return;
         const identity = await this.provider.identity(current.target);
         if (current.snapshot.lock.actor.id !== identity.id) return;
         const snapshot = this.snapshot(this.app, featureId, null);
@@ -548,6 +611,9 @@ export class SharedAuthority {
             const scope = object(preview.scope, "Recovery scope");
             await this.reconcileCompletion(id, digest(scope.local));
             return { feature: jsonValue(this.app.lifecycle.store.view(id)) };
+        }
+        if (command.kind === "supersede_execution") {
+            return dispatch(this.app, input, actor, consent);
         }
         if (id && command.kind !== "report_progress" && command.kind !== "release_shared_claim") {
             const priorLockId = this.cached(id)?.snapshot.lock?.id;
