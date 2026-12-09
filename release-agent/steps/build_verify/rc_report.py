@@ -360,6 +360,14 @@ def evaluate_rc_three_leg_state(pipeline_runs: dict, skipped_steps: set[str] | f
             continue
         lane = cur.get(slot) or {}
         tests = lane.get("tests") or {}
+        if (isinstance(tests.get("suites"), list)
+                and tests.get("category_basis") != P.TEST_CATEGORY_BASIS):
+            try:
+                from tools.pipelines.test_evidence import report_snapshot
+                lane = report_snapshot(lane)
+                tests = lane.get("tests") or {}
+            except ValueError:
+                pass
         ui = None
         if tests.get("count_basis") == P.MRWP_COUNT_BASIS:
             try:

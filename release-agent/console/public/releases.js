@@ -79,6 +79,13 @@ function formatNextTickShort(isoStr) {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+function formatDateTime(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr);
+  return d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+}
+
 function phaseVisualPill(visualState) {
   switch (visualState) {
     case 'completed':
@@ -97,6 +104,7 @@ function phaseVisualPill(visualState) {
 function chipToneClass(tone) {
   if (tone === 'ok') return 'ok';
   if (tone === 'active') return 'active';
+  if (tone === 'warn' || tone === 'warning') return 'warn';
   if (tone === 'danger' || tone === 'fail') return 'danger';
   if (tone === 'version' || tone === 'ver') return 'ver';
   return '';
@@ -141,7 +149,8 @@ export class ReleasesController {
     this.activeReleaseId = null;
     this.snapshot = null;
     this.selectedKey = null;
-    this.activeSubTab = 'board'; // 'board' | 'journal'
+    this.activeSubTab = 'board'; // 'board' | 'rc_report' | 'comms' | 'activity'
+    this.selectedRcReportUrl = null;
 
     // UI expansion & transient preview caches
     this.expandedPhasesByRelease = new Map(); // releaseId -> Set<phaseId | 'readiness'>
@@ -172,12 +181,15 @@ export class ReleasesController {
       topCardsStrip: document.getElementById('topCardsStrip'),
       releaseSubTabs: document.getElementById('releaseSubTabs'),
       subTabBoardBtn: document.getElementById('subTabBoardBtn'),
+      subTabRcReportBtn: document.getElementById('subTabRcReportBtn'),
+      rcReportCountBadge: document.getElementById('rcReportCountBadge'),
       subTabCommsBtn: document.getElementById('subTabCommsBtn'),
       commsCountBadge: document.getElementById('commsCountBadge'),
       subTabJournalBtn: document.getElementById('subTabJournalBtn'),
       journalRunCountBadge: document.getElementById('journalRunCountBadge'),
       releasesEmptyState: document.getElementById('releasesEmptyState'),
       releaseSplitWorkspace: document.getElementById('releaseSplitWorkspace'),
+      rcReportPane: document.getElementById('rcReportPane'),
       commsPane: document.getElementById('commsPane'),
       drainJournalPane: document.getElementById('drainJournalPane'),
       boardPane: document.getElementById('boardPane'),
@@ -603,15 +615,21 @@ export class ReleasesController {
     this.renderBoard();
     this.renderInspector();
     this.renderDrainJournal();
+    if (this.activeSubTab === 'rc_report') {
+      this.renderRcReportTab();
+    }
   }
 
   setSubTab(tab) {
     if (tab === 'journal' || tab === 'activity') this.activeSubTab = 'activity';
     else if (tab === 'comms') this.activeSubTab = 'comms';
+    else if (tab === 'rc_report') this.activeSubTab = 'rc_report';
     else this.activeSubTab = 'board';
     this.renderEmptyVsBoard();
     this.renderHeader();
-    if (this.activeSubTab === 'comms') {
+    if (this.activeSubTab === 'rc_report') {
+      this.renderRcReportTab();
+    } else if (this.activeSubTab === 'comms') {
       this.renderCommunications();
     } else if (this.activeSubTab === 'activity') {
       this.renderActivityLog();
@@ -621,6 +639,7 @@ export class ReleasesController {
   renderEmptyVsBoard() {
     const hasRelease = Boolean(this.snapshot);
     const isBoard = hasRelease && this.activeSubTab === 'board';
+    const isRcReport = hasRelease && this.activeSubTab === 'rc_report';
     const isComms = hasRelease && this.activeSubTab === 'comms';
     const isActivity = hasRelease && this.activeSubTab === 'activity';
 
@@ -628,11 +647,13 @@ export class ReleasesController {
     this.els.topCardsStrip.classList.toggle('hidden', !isBoard);
     this.els.releaseSubTabs?.classList.toggle('hidden', !hasRelease);
     this.els.releaseSplitWorkspace.classList.toggle('hidden', !isBoard);
+    this.els.rcReportPane?.classList.toggle('hidden', !isRcReport);
     this.els.commsPane?.classList.toggle('hidden', !isComms);
     this.els.drainJournalPane?.classList.toggle('hidden', !isActivity);
 
     const tabs = [
       [this.els.subTabBoardBtn, isBoard],
+      [this.els.subTabRcReportBtn, isRcReport],
       [this.els.subTabCommsBtn, isComms],
       [this.els.subTabJournalBtn, isActivity],
     ];
@@ -640,6 +661,11 @@ export class ReleasesController {
       if (!btn) continue;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
+    }
+    if (this.els.rcReportCountBadge) {
+      const reports = Array.isArray(this.snapshot?.rc_reports) ? this.snapshot.rc_reports : [];
+      const latest = reports[0];
+      this.els.rcReportCountBadge.textContent = latest?.rc != null ? `RC${latest.rc}` : String(reports.length);
     }
     if (this.els.commsCountBadge) {
       const sentCount = this.snapshot?.drain_journal?.recent_deliveries?.length || 0;
@@ -773,6 +799,7 @@ export class ReleasesController {
 
     const tab = this.activeSubTab || 'board';
     const isBoardTab = tab === 'board';
+    const isRcReportTab = tab === 'rc_report';
     const isCommsTab = tab === 'comms';
     const isActivityTab = tab === 'activity';
 
@@ -785,7 +812,7 @@ export class ReleasesController {
       this.els.commsFocusComposerBtn.disabled = !snap || this.actionBusy;
     }
 
-    this.els.drainReadyBtn.classList.toggle('hidden', !snap || isCommsTab);
+    this.els.drainReadyBtn.classList.toggle('hidden', !snap || isCommsTab || isRcReportTab);
     this.els.drainReadyBtn.textContent = isActivityTab ? '▶ Run Drain Now' : '▶ Drain Ready Steps';
     this.els.drainReadyBtn.disabled = !snap || this.actionBusy || snap.halted;
     if (this.els.forceReverifyBtn) {
@@ -1065,6 +1092,20 @@ export class ReleasesController {
                         const selected = this.selectedKey === key ? 'selected' : '';
                         const sub = this._stepBoardSubtitle(p, st);
                         const typeShort = st.step_type_short || st.kind || '';
+                        const rcReports = Array.isArray(snap.rc_reports) ? snap.rc_reports : [];
+                        const latestRcRep = rcReports[0] || null;
+                        const rowRcBtnHtml =
+                          p.id === 'build_verify' &&
+                          ['rc_report_generate', 'rc_report_gate'].includes(st.id) &&
+                          latestRcRep?.url
+                            ? `<button type="button" class="mini-chip active journal-chip-btn" data-open-rc-report="${escapeHtml(
+                                latestRcRep.url
+                              )}" data-report-title="${escapeHtml(
+                                latestRcRep.label || 'RC Verification Report'
+                              )}" title="Open RC Verification Report">📄 View RC${escapeHtml(
+                                String(latestRcRep.rc ?? '')
+                              )} Report</button>`
+                            : '';
                         return `
                           <div class="step-row ${selected}" data-select-step="${escapeHtml(key)}">
                             <div class="step-icon">${statusIconHtml(st.status)}</div>
@@ -1073,6 +1114,7 @@ export class ReleasesController {
                               <div class="step-sub">${escapeHtml(sub)}</div>
                             </div>
                             <div class="step-id-tag">
+                              ${rowRcBtnHtml}
                               ${typeShort ? `<span class="step-type-chip">${escapeHtml(typeShort)}</span>` : ''}
                               <span>${escapeHtml(st.id)}</span>
                             </div>
@@ -2521,7 +2563,22 @@ export class ReleasesController {
       .join(' · ');
 
     // Prominent in-app RC Verification Report card on rc_report_generate, rc_report_notify, and rc_report_gate
-    const rcReports = Array.isArray(this.snapshot?.rc_reports) ? this.snapshot.rc_reports : [];
+    const rcReports = Array.isArray(this.snapshot?.rc_reports) ? [...this.snapshot.rc_reports] : [];
+    if (rcReports.length === 0) {
+      const fallbackUrl =
+        step.data?.report_url ||
+        (linksList.find((l) => l?.url && normalizeReportHref(l.url)?.startsWith('/api/releases/report')) || {}).url ||
+        null;
+      if (fallbackUrl) {
+        rcReports.push({
+          rc: step.data?.rc ?? null,
+          label: step.data?.rc != null ? `RC${step.data.rc} Verification Report` : 'RC Verification Report',
+          subject: step.data?.subject || '',
+          url: normalizeReportHref(fallbackUrl),
+          generated_at: step.data?.generated_at || step.completed_at || '',
+        });
+      }
+    }
     const showRcReportCard =
       phase.id === 'build_verify' &&
       ['rc_report_generate', 'rc_report_notify', 'rc_report_gate'].includes(step.id) &&
@@ -2920,7 +2977,90 @@ export class ReleasesController {
     `;
   }
 
+  renderRcReportTab() {
+    const pane = this.els.rcReportPane;
+    if (!pane) return;
+    const reports = Array.isArray(this.snapshot?.rc_reports) ? this.snapshot.rc_reports : [];
+    if (reports.length === 0) {
+      pane.innerHTML = `
+        <div class="journal-pane">
+          <div class="card">
+            <div class="card-title"><span>📄 RC Verification Report</span></div>
+            <p style="margin:0 0 12px;color:var(--text-secondary);font-size:13px">
+              No RC verification report has been generated for this release yet. Complete Phase 2
+              (<code>build_verify.rc_report_generate</code>) to generate the consolidated MRWP ECS,
+              MRWP Local, Authenticator ECS, and telemetry report.
+            </p>
+            <button type="button" class="btn btn-primary btn-sm" data-rc-jump-step="build_verify.rc_report_generate">
+              Go to Phase 2 · Generate RC Report →
+            </button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const picked =
+      reports.find((r) => normalizeReportHref(r.url) === normalizeReportHref(this.selectedRcReportUrl)) ||
+      reports[0];
+    const targetUrl = normalizeReportHref(picked.url) || picked.url;
+    this.selectedRcReportUrl = targetUrl;
+
+    const p2 = (this.snapshot?.phases || []).find((p) => p.id === 'build_verify');
+    const gate = (p2?.steps || []).find((s) => s.id === 'rc_report_gate');
+    const showGateJump = Boolean(gate && gate.status !== 'done' && gate.status !== 'skipped');
+
+    const selectHtml =
+      reports.length > 1
+        ? `<select id="rcReportTabSelect" class="input" style="width:auto;min-width:170px;padding:5px 10px;font-size:12.5px" aria-label="Select RC report version">
+            ${reports
+              .map((r) => {
+                const u = normalizeReportHref(r.url) || r.url;
+                const sel = u === targetUrl ? 'selected' : '';
+                return `<option value="${escapeHtml(u)}" ${sel}>${escapeHtml(r.label || `RC${r.rc ?? ''}`)}</option>`;
+              })
+              .join('')}
+          </select>`
+        : '';
+
+    const metaParts = [];
+    if (picked.generated_at) metaParts.push(`Generated ${formatDateTime(picked.generated_at)}`);
+    if (picked.subject) metaParts.push(picked.subject);
+
+    pane.innerHTML = `
+      <div class="rc-report-toolbar">
+        <div class="rc-report-toolbar-meta">
+          <div class="rc-report-toolbar-title">📄 ${escapeHtml(picked.label || 'RC Verification Report')}</div>
+          <div class="toolbar-hint">${escapeHtml(metaParts.join(' · ') || 'Rendered locally from ~/android-release-reports/')}</div>
+        </div>
+        <div class="rc-report-toolbar-actions">
+          ${selectHtml}
+          ${
+            showGateJump
+              ? `<button type="button" class="btn btn-primary btn-sm" data-rc-jump-step="build_verify.rc_report_gate">Go to RC Quality Gate →</button>`
+              : ''
+          }
+        </div>
+      </div>
+      <iframe id="rcReportTabFrame" class="rc-report-tab-frame" title="${escapeHtml(
+        picked.label || 'RC Verification Report'
+      )}" src="${escapeHtml(targetUrl)}"></iframe>
+    `;
+  }
+
   openReportModal({ url, title = 'RC Verification Report', reports = null } = {}) {
+    const resolvedUrl = normalizeReportHref(url);
+    if (!resolvedUrl) return;
+    const list = Array.isArray(reports) && reports.length
+      ? reports
+      : (Array.isArray(this.snapshot?.rc_reports) ? this.snapshot.rc_reports : []);
+    const isRcReport = list.some((r) => normalizeReportHref(r.url) === resolvedUrl) || /-rc\d*-verification-report\.html/i.test(resolvedUrl);
+    if (isRcReport && this.els.rcReportPane) {
+      this.selectedRcReportUrl = resolvedUrl;
+      this.setSubTab('rc_report');
+      return;
+    }
+
     const modal = document.getElementById('rcReportModal');
     const frame = document.getElementById('rcReportFrame');
     const titleEl = document.getElementById('rcReportModalTitle');
@@ -2928,17 +3068,18 @@ export class ReleasesController {
     const openTabEl = document.getElementById('rcReportOpenTabLink');
     const metaEl = document.getElementById('rcReportMeta');
     const jumpGateBtn = document.getElementById('rcReportJumpGateBtn');
-    if (!modal || !frame || !url) return;
+    if (!modal || !frame) {
+      window.open(resolvedUrl, '_blank', 'noopener,noreferrer');
+      return;
+    }
 
-    const list = Array.isArray(reports) && reports.length
-      ? reports
-      : (Array.isArray(this.snapshot?.rc_reports) ? this.snapshot.rc_reports : []);
     this._activeReportModalList = list;
 
     const setReport = (targetUrl, targetTitle, entry = null) => {
+      const normalized = normalizeReportHref(targetUrl) || targetUrl;
       if (titleEl) titleEl.textContent = targetTitle || entry?.label || 'RC Verification Report';
-      if (openTabEl) openTabEl.href = targetUrl;
-      frame.src = targetUrl;
+      if (openTabEl) openTabEl.href = normalized;
+      frame.src = normalized;
       if (metaEl) {
         const parts = [];
         if (entry?.generated_at) parts.push(`Generated ${formatDateTime(entry.generated_at)}`);
@@ -2947,7 +3088,7 @@ export class ReleasesController {
       }
     };
 
-    const matched = list.find((r) => r.url === url) || null;
+    const matched = list.find((r) => normalizeReportHref(r.url) === resolvedUrl) || null;
     if (selectEl) {
       if (list.length > 1 && matched) {
         selectEl.innerHTML = list
@@ -2969,7 +3110,7 @@ export class ReleasesController {
       jumpGateBtn.classList.toggle('hidden', !canJump);
     }
 
-    setReport(url, title, matched);
+    setReport(resolvedUrl, title, matched);
     modal.classList.remove('hidden');
   }
 
@@ -3801,6 +3942,17 @@ export class ReleasesController {
 
     // Left Board click delegation
     this.els.boardPane.addEventListener('click', (e) => {
+      const openRcBtn = e.target.closest('[data-open-rc-report]');
+      if (openRcBtn) {
+        e.stopPropagation();
+        this.openReportModal({
+          url: openRcBtn.dataset.openRcReport,
+          title: openRcBtn.dataset.reportTitle || 'RC Verification Report',
+          reports: this.snapshot?.rc_reports || [],
+        });
+        return;
+      }
+
       const jumpBtn = e.target.closest('[data-jump-phase]');
       if (jumpBtn && this.snapshot) {
         const target = jumpBtn.dataset.jumpPhase;
@@ -4215,6 +4367,31 @@ export class ReleasesController {
         if (this.els.acpActiveSkill) this.els.acpActiveSkill.textContent = 'Idle';
         this._persistCopilotThreads();
         this._renderCopilotThread();
+      });
+    }
+
+    if (this.els.rcReportPane) {
+      this.els.rcReportPane.addEventListener('change', (e) => {
+        if (e.target && e.target.id === 'rcReportTabSelect') {
+          this.selectedRcReportUrl = e.target.value;
+          this.renderRcReportTab();
+        }
+      });
+      this.els.rcReportPane.addEventListener('click', (e) => {
+        const jumpBtn = e.target.closest('[data-rc-jump-step]');
+        if (jumpBtn && this.snapshot) {
+          const key = jumpBtn.dataset.rcJumpStep;
+          if (key) {
+            this.selectedKey = key;
+            const phaseId = key.split('.')[0];
+            if (phaseId) this._ensureExpandedSet(this.snapshot).add(phaseId);
+            this.setSubTab('board');
+            this.renderBoard();
+            this.renderInspector();
+            const row = this.els.boardPane?.querySelector(`[data-select-step="${CSS.escape(key)}"]`);
+            if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+        }
       });
     }
 

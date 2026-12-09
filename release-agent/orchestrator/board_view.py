@@ -7,6 +7,7 @@ Pure read-only projection over `Orchestrator` state, `pipeline_runs`, `versions`
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from orchestrator import diagnosis as DIAG
@@ -21,6 +22,8 @@ from orchestrator import status_email as status_email_mod
 from orchestrator.handler_contracts import HookRole
 from orchestrator.release_contract import HoldKind
 from orchestrator.workflow import StepKind
+from tools import pipelines as P
+from tools.coordinates import coords
 
 
 ADO_ENG_BUILD_URL = "https://identitydivision.visualstudio.com/Engineering/_build/results?buildId="
@@ -54,20 +57,43 @@ def _pass_rate_chip(lane: dict[str, Any] | None, label_prefix: str) -> dict[str,
     complete = lane.get("complete")
     failed_cnt = int(lane.get("failed_stages_count") or len(lane.get("failed_stages") or ()))
     tests = lane.get("tests") if isinstance(lane.get("tests"), dict) else {}
-    passed = tests.get("passed")
-    total = tests.get("total")
-    pct_txt = ""
-    if isinstance(passed, int) and isinstance(total, int) and total > 0:
-        pct = round(100.0 * passed / total, 1)
-        pct_txt = f" ({pct:g}%)"
+    if isinstance(tests.get("suites"), list) and tests.get("category_basis") != P.TEST_CATEGORY_BASIS:
+        try:
+            from tools.pipelines.test_evidence import report_snapshot
+            tests = (report_snapshot(lane).get("tests") or {})
+        except ValueError:
+            pass
+    ui_pct: float | None = None
+    ui_failed: int | None = None
+    if isinstance(tests, dict) and tests.get("categories"):
+        try:
+            ui = P.ui_stress_counts(tests)
+            if ui.get("total", 0) > 0:
+                ui_pct = round(100.0 * ui["passed"] / ui["total"], 1)
+                ui_failed = ui["failed"]
+        except ValueError:
+            pass
+    if ui_pct is None:
+        passed = tests.get("passed")
+        total = tests.get("total")
+        if isinstance(passed, int) and isinstance(total, int) and total > 0:
+            ui_pct = round(100.0 * passed / total, 1)
+            ui_failed = total - passed
+    threshold = float(coords.gate("rc_ui_pass_pct"))
     if complete is False:
         never_ran = lane.get("never_ran") or []
         if never_ran or failed_cnt > 0:
             return {"label": f"{label_prefix} #{rid} Aborted", "tone": "danger", "run_id": rid, "url": url}
         return {"label": f"{label_prefix} #{rid} Running", "tone": "active", "run_id": rid, "url": url}
+    if ui_pct is not None:
+        if ui_pct < threshold:
+            return {"label": f"{label_prefix} #{rid} (UI {ui_pct:g}%)", "tone": "danger", "run_id": rid, "url": url}
+        if (ui_failed or 0) > 0 or failed_cnt > 0:
+            return {"label": f"{label_prefix} #{rid} (UI {ui_pct:g}%)", "tone": "warn", "run_id": rid, "url": url}
+        return {"label": f"{label_prefix} #{rid} (UI {ui_pct:g}%) ✔", "tone": "ok", "run_id": rid, "url": url}
     if failed_cnt > 0:
         return {"label": f"{label_prefix} #{rid} ({failed_cnt} fail)", "tone": "danger", "run_id": rid, "url": url}
-    return {"label": f"{label_prefix} #{rid}{pct_txt} ✔", "tone": "ok", "run_id": rid, "url": url}
+    return {"label": f"{label_prefix} #{rid} ✔", "tone": "ok", "run_id": rid, "url": url}
 
 
 def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[str, Any]:
@@ -76,8 +102,13 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     final_run = pipeline_summary.get("final") if isinstance(pipeline_summary.get("final"), dict) else {}
     final_auth = pipeline_summary.get("final_auth") if isinstance(pipeline_summary.get("final_auth"), dict) else {}
     rc = _latest_rc(pipeline_summary)
-    ecs_lane = rc.get("ecs") if isinstance(rc.get("ecs"), dict) else {}
-    local_lane = rc.get("local") if isinstance(rc.get("local"), dict) else {}
+    raw_rc = _latest_rc(st.pipeline_runs if isinstance(st.pipeline_runs, dict) else {})
+    ecs_lane = raw_rc.get("ecs") if isinstance(raw_rc.get("ecs"), dict) and raw_rc.get("ecs") else (
+        rc.get("ecs") if isinstance(rc.get("ecs"), dict) else {}
+    )
+    local_lane = raw_rc.get("local") if isinstance(raw_rc.get("local"), dict) and raw_rc.get("local") else (
+        rc.get("local") if isinstance(rc.get("local"), dict) else {}
+    )
     auth_lane = rc.get("auth") if isinstance(rc.get("auth"), dict) else {}
     auth_build_obj = auth_lane.get("build") if isinstance(auth_lane.get("build"), dict) else auth_lane
     auth_test = auth_lane.get("test") if isinstance(auth_lane.get("test"), dict) else {}

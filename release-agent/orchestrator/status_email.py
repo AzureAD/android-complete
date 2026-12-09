@@ -198,7 +198,7 @@ def _rc_ui_summary_items(state) -> tuple[list[dict], list[str]]:
     if not rcs:
         return [], []
     cur = rcs[-1]
-    from tools.pipelines import ui_stress_counts
+    from tools.pipelines import TEST_CATEGORY_BASIS, ui_stress_counts
 
     items: list[dict] = []
     holds: list[str] = []
@@ -206,8 +206,16 @@ def _rc_ui_summary_items(state) -> tuple[list[dict], list[str]]:
         lane = cur.get(slot)
         if not isinstance(lane, dict) or not lane:
             continue
+        tests = lane.get("tests")
+        if (isinstance(tests, dict) and isinstance(tests.get("suites"), list)
+                and tests.get("category_basis") != TEST_CATEGORY_BASIS):
+            try:
+                from tools.pipelines.test_evidence import report_snapshot
+                tests = report_snapshot(lane).get("tests")
+            except ValueError:
+                pass
         try:
-            ui = ui_stress_counts(lane.get("tests"))
+            ui = ui_stress_counts(tests)
         except ValueError:
             items.append({"text": f"{label} UI+Stress: evidence unavailable 🔴"})
             holds.append(f"{label} evidence unavailable")

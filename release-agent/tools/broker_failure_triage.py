@@ -26,6 +26,8 @@ def _category(name, _policy):
     category = P.classify_test_run(name)
     if category == "stress":
         return "Stress Tests", category
+    if category == "native_auth_e2e":
+        return "Native Auth E2E", category
     variant, _ = route_suite(name)
     return ("UI Automation" if category == "ui" and variant is not None else
             "Instrumented Tests" if category == "instrumented" else

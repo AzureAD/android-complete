@@ -131,10 +131,13 @@
         <!-- Top 6 Release Pipeline, Version & Rollout Strip -->
         <section id="topCardsStrip" class="artifact-strip"></section>
 
-        <!-- Sub-view Switcher: Release Board vs Communications vs Activity Log -->
+        <!-- Sub-view Switcher: Release Board vs RC Report vs Communications vs Activity Log -->
         <div id="releaseSubTabs" class="release-subtabs hidden" role="tablist">
           <button id="subTabBoardBtn" type="button" class="subtab-btn active" role="tab" aria-selected="true" data-release-subtab="board">
             📋 Release Board
+          </button>
+          <button id="subTabRcReportBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="rc_report">
+            📄 RC Report <span id="rcReportCountBadge" class="subtab-count">0</span>
           </button>
           <button id="subTabCommsBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="comms">
             📣 Communications <span id="commsCountBadge" class="subtab-count">0</span>
@@ -200,6 +203,9 @@
             <button id="acpDrawerSendBtn" type="submit" class="btn btn-ai">Send</button>
           </form>
         </aside>
+
+        <!-- RC Verification Report View (Full-Height Embedded Report + RC Switcher) -->
+        <div id="rcReportPane" class="rc-report-pane hidden"></div>
 
         <!-- Communications View (Partner Update Composer + Sent & Upcoming Messages) -->
         <div id="commsPane" class="journal-pane hidden"></div>

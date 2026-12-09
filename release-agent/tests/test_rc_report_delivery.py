@@ -219,3 +219,128 @@ def test_remediation_distinguishes_ccoa_overlap_finding_from_playwright_failure(
     )
     assert "Playwright" in pw_err["system"]
 
+
+def test_mrwp_four_categories_separate_percentages_and_threshold_colors():
+    """Unit passes cannot mask UI failures; each of the 4 categories has its own percentage
+    and colors align with the 90% gate threshold (green=100%, amber=90-99.9%, red=<90%)."""
+    from steps.build_verify import _rc_report_rendering as H, rc_report as R
+    from tests._auth_evidence import auth_snapshot
+    from tests._mrwp_evidence import snapshot
+    from tools import pipelines as P
+
+    # 100 passing unit tests + 10 failing UI tests -> UI must be 0.0% (red/blocking), NOT ~90.9%
+    ecs = snapshot(301, {
+        "Broker4j's Unit Tests": [(f"u_{i}", "Passed") for i in range(100)],
+        "Broker's Instrumented Tests": [(f"ins_{i}", "Passed") for i in range(10)],
+        "Native Auth's E2E Tests": [(f"na_{i}", "Passed") for i in range(5)],
+        "PROD MSAL / RC Broker Ui Automation": [(f"test_{100+i}_UI", "Failed") for i in range(10)],
+    })
+    # Local has 92% UI (23/25), 99% unit (99/100), 100% instrumented, 100% native_auth_e2e -> amber (not red)
+    local = snapshot(302, {
+        "Common's Unit Tests": [("u_fail", "Failed")] + [(f"u_{i}", "Passed") for i in range(99)],
+        "Common's Instrumented Tests": [(f"ins_{i}", "Passed") for i in range(10)],
+        "Native Auth's E2E Tests": [(f"na_{i}", "Passed") for i in range(5)],
+        "PROD MSAL / RC Broker Ui Automation": (
+            [(f"test_{200+i}_UI", "Failed") for i in range(2)]
+            + [(f"test_{300+i}_UI", "Passed") for i in range(23)]
+        ),
+    })
+
+    model = R.prepare_report_evidence(
+        P.assemble_rc_model(
+            "2026-12",
+            {"fired": True, "run_id": "1", "when": "2026-12-07"},
+            {"found": True, "healthy": True, "run_id": "2"},
+            {"ECS": ecs, "Local": local},
+            rc=2,
+            auth=auth_snapshot(rc=2),
+        )
+    )
+    gate = R.rc_ui_gate(model)
+    assert gate["legs"]["ECS"]["pass_pct"] == 0.0
+    assert gate["legs"]["ECS"]["blocking"] is True
+    assert gate["legs"]["Local"]["pass_pct"] == 92.0
+    assert gate["legs"]["Local"]["blocking"] is False
+
+    ecs_sum = H.mrwp_leg_summary(model, "ECS")
+    local_sum = H.mrwp_leg_summary(model, "Local")
+    assert set(ecs_sum["categories"]) == {"ui", "native_auth_e2e", "instrumented", "unit"}
+    assert ecs_sum["categories"]["unit"]["pass_pct"] == 100.0
+    assert ecs_sum["categories"]["ui"]["pass_pct"] == 0.0
+    assert local_sum["categories"]["unit"]["pass_pct"] == 99.0
+    assert local_sum["categories"]["ui"]["pass_pct"] == 92.0
+
+    html = H.rc_email_html(model, {}, gate, R.auth_report_gate(model), R.rc_next_action(model))
+    # All 4 categories appear in HTML
+    for label in ("UI Automation", "Native Auth E2E", "Instrumented Tests", "Unit Tests"):
+        assert label in html
+    # Local 92.0% and 99.0% must be amber (#b54708), NOT red (#b42318)
+    assert "color:#b54708;white-space:nowrap;'>99.00% pass" in html
+    assert "color:#b54708;white-space:nowrap;'>92.00% pass" in html
+    # ECS 0.0% UI must be red (#b42318)
+    assert "color:#b42318;white-space:nowrap;'>0.00% pass" in html
+
+
+def test_legacy_v1_snapshot_normalizes_to_four_categories_and_board_chip():
+    """Frozen suite_name_stress_v1 snapshots (with space-separated Unit/Instrumented/Native Auth names
+    bucketed under 'ui') normalize cleanly onto suite_name_4cat_v2 without mutating raw evidence."""
+    from copy import deepcopy
+    from orchestrator.board_view import _pass_rate_chip
+    from tools import pipelines as P
+    from tools.pipelines.test_evidence import report_snapshot
+    from tests._mrwp_evidence import snapshot
+
+    # Build a v2 snapshot, then downgrade it to mimic a frozen v1 capture where spaced names landed in 'ui'
+    v2 = snapshot(401, {
+        "Broker4j's Unit Tests": [("u_fail", "Failed")] + [(f"u_{i}", "Passed") for i in range(99)],
+        "Native Auth's E2E Tests": [("na_1", "Passed")],
+        "Broker's Instrumented Tests": [("ins_1", "Passed")],
+        "PROD MSAL / RC Broker Ui Automation": [("test_100_UI", "Failed")] + [(f"test_{101+i}_UI", "Passed") for i in range(11)],
+    })
+    legacy = deepcopy(v2)
+    t = legacy["tests"]
+    t["category_basis"] = "suite_name_stress_v1"
+    for s in t["suites"]:
+        s["category"] = "ui"
+    t["categories"] = {
+        "unit": {"total": 0, "passed": 0, "failed": 0, "na": 0, "recovered": []},
+        "instrumented": {"total": 0, "passed": 0, "failed": 0, "na": 0, "recovered": []},
+        "ui": {"total": t["total"], "passed": t["passed"], "failed": t["failed"], "na": t["na"], "recovered": []},
+        "stress": {"total": 0, "passed": 0, "failed": 0, "na": 0, "recovered": []},
+    }
+    t["failed_suites"] = sorted((s for s in t["suites"] if s["failed"]), key=lambda s: (-s["failed"], s["name"]))
+    legacy["failed_suites"] = t["failed_suites"]
+    before = deepcopy(legacy)
+
+    normalized = report_snapshot(legacy)
+    assert legacy == before  # raw frozen evidence untouched
+    assert normalized["tests"]["category_basis"] == P.TEST_CATEGORY_BASIS
+    cats = normalized["tests"]["categories"]
+    assert cats["unit"]["total"] == 100 and cats["unit"]["failed"] == 1
+    assert cats["native_auth_e2e"]["total"] == 1 and cats["native_auth_e2e"]["passed"] == 1
+    assert cats["instrumented"]["total"] == 1 and cats["instrumented"]["passed"] == 1
+    assert cats["ui"]["total"] == 12 and cats["ui"]["passed"] == 11 and cats["ui"]["failed"] == 1
+
+    # Top card chip uses UI pass rate (11/12 = 91.7% >= 90%) -> amber ('warn'), NOT red ('danger')
+    chip = _pass_rate_chip(legacy, "ECS")
+    assert chip["tone"] == "warn"
+    assert "UI 91.7%" in chip["label"]
+
+
+def test_collect_rc_reports_discovers_disk_reports_without_name_error(tmp_path, monkeypatch):
+    """_collect_rc_reports discovers persisted RC HTML files on disk cleanly."""
+    from orchestrator.board_view import _collect_rc_reports
+    from orchestrator.state import ReleaseState
+
+    monkeypatch.setenv("RELEASE_AGENT_REPORTS_DIR", str(tmp_path))
+    report_file = tmp_path / "2026-12-07-rc2-verification-report.html"
+    report_file.write_text("<html><body>RC2</body></html>", encoding="utf-8")
+
+    st = ReleaseState(release_id="2026-12-07", ccd="2026-12-07")
+    reports = _collect_rc_reports(st)
+    assert len(reports) == 1
+    assert reports[0]["rc"] == 2
+    assert reports[0]["generated_at"]
+    assert "/api/releases/report?path=" in reports[0]["url"]
+
+

@@ -41,7 +41,11 @@ def test_explicit_stress_source_names(name):
     ("distress tests", "ui"), ("stressful tests", "ui"), ("Stress TestsUnexpected", "ui"),
     ("test_stress_concurrentAcquireTokenSilent", "ui"), ("Other Stress Tests", "ui"),
     ("common4j_UnitTests", "unit"), ("common_InstrumentedTests", "instrumented"),
-    ("Lab Api Tests", "ui"), ("Native Auth E2E Tests", "ui"), (PROD, "ui"),
+    ("Broker4j's Unit Tests", "unit"), ("Common's Unit Tests", "unit"),
+    ("Lab API's Unit Tests", "unit"), ("Linux Broker's Unit Tests", "unit"),
+    ("Broker's Instrumented Tests", "instrumented"), ("MSAL's Instrumented Tests", "instrumented"),
+    ("Native Auth's E2E Tests", "native_auth_e2e"), ("Native Auth E2E Tests", "native_auth_e2e"),
+    ("Native Auth Ui Automation", "ui"), ("Lab Api Tests", "ui"), (PROD, "ui"),
 ])
 def test_classification_does_not_guess_from_titles_or_unrelated_names(name, category):
     assert P.classify_test_run(name) == category

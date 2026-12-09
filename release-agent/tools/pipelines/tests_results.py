@@ -6,10 +6,28 @@ import re as _re_mod
 
 
 _UI_API_RE = _re_mod.compile(r"\(API\s*\d+\)", _re_mod.IGNORECASE)
-TEST_CATEGORIES = ("unit", "instrumented", "ui", "stress")
-TEST_CATEGORY_BASIS = "suite_name_stress_v1"
-_CATEGORY_LABEL = {"unit": "Unit", "instrumented": "Instrumented", "ui": "UI automation",
-                   "stress": "Stress Tests"}
+PRIMARY_TEST_CATEGORIES = ("ui", "native_auth_e2e", "instrumented", "unit")
+TEST_CATEGORIES = ("ui", "native_auth_e2e", "instrumented", "unit", "stress")
+TEST_CATEGORY_BASIS = "suite_name_4cat_v2"
+LEGACY_CATEGORY_BASES = (None, "suite_name_stress_v1")
+_CATEGORY_LABEL = {
+    "ui": "UI Automation",
+    "native_auth_e2e": "Native Auth E2E",
+    "instrumented": "Instrumented Tests",
+    "unit": "Unit Tests",
+    "stress": "Stress Tests",
+}
+
+_STRESS_SUITE_RE = _re_mod.compile(r"^\s*stress\s+tests(?:\s*-|\s*$)", _re_mod.IGNORECASE)
+_NATIVE_AUTH_E2E_RE = _re_mod.compile(
+    r"\bnative[\s_-]*auth(?:'s)?[\s_-]+e2e(?:\s+tests?)?\b",
+    _re_mod.IGNORECASE,
+)
+_UNIT_SUITE_RE = _re_mod.compile(r"\bunit[\s_-]*tests?\b|unittest", _re_mod.IGNORECASE)
+_INSTRUMENTED_SUITE_RE = _re_mod.compile(
+    r"\binstrumented[\s_-]*tests?\b|instrumentedtest",
+    _re_mod.IGNORECASE,
+)
 
 _VERSION_KEYS = ("Common", "Msal", "Broker")
 
@@ -31,13 +49,8 @@ def format_release_versions(versions, fallback: str = "") -> str:
                      if v.get(k)) or fallback
 
 
-def classify_test_run(name):
-    """Bucket the source run/suite name, never an individual test title:
-      * 'Stress Tests - ...' / 'Stress Tests' → stress
-      * '*_UnitTests'                         → unit
-      * '*_InstrumentedTests'                 → instrumented
-      * everything else                       → ui
-    """
+def _classify_test_run_v1(name):
+    """Legacy v1 classifier retained solely to validate frozen `suite_name_stress_v1` snapshots."""
     low = (name or "").lower()
     if _re_mod.match(r"^stress tests(?:\s*-|\s*$)", low.strip()):
         return "stress"
@@ -48,6 +61,55 @@ def classify_test_run(name):
     return "ui"
 
 
+def classify_test_run(name):
+    """Deterministically bucket an MRWP test run/suite name (never an individual test title):
+      * 'Stress Tests - ...' / 'Stress Tests'              → stress (legacy standalone runs)
+      * 'Native Auth's E2E Tests' / 'Native Auth E2E ...'  → native_auth_e2e
+      * '*Unit Tests' / '*_UnitTests'                      → unit
+      * '*Instrumented Tests' / '*_InstrumentedTests'      → instrumented
+      * everything else (e.g. '*Ui Automation', Firebase)  → ui
+    """
+    text = (name or "").strip()
+    if _STRESS_SUITE_RE.match(text):
+        return "stress"
+    if _NATIVE_AUTH_E2E_RE.search(text):
+        return "native_auth_e2e"
+    if _UNIT_SUITE_RE.search(text):
+        return "unit"
+    if _INSTRUMENTED_SUITE_RE.search(text):
+        return "instrumented"
+    return "ui"
+
+
+def category_pass_rates(summary) -> dict[str, dict]:
+    """Compute independent pass/fail percentages for each MRWP test category."""
+    cats = (summary or {}).get("categories") if isinstance(summary, dict) else {}
+    out: dict[str, dict] = {}
+    for cat in TEST_CATEGORIES:
+        raw = cats.get(cat) if isinstance(cats, dict) else None
+        if not isinstance(raw, dict):
+            continue
+        total = int(raw.get("total") or 0)
+        passed = int(raw.get("passed") or 0)
+        failed = int(raw.get("failed") or 0)
+        na = int(raw.get("na") or 0)
+        if total <= 0 and na <= 0:
+            continue
+        pass_pct = round(passed * 100.0 / total, 2) if total > 0 else None
+        fail_pct = round(failed * 100.0 / total, 1) if total > 0 else None
+        out[cat] = {
+            "category": cat,
+            "label": _CATEGORY_LABEL.get(cat, cat),
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "na": na,
+            "pass_pct": pass_pct,
+            "fail_pct": fail_pct,
+        }
+    return out
+
+
 def ui_stress_counts(summary):
     """MRWP gate coverage: UI plus Stress, counted once."""
     if not isinstance(summary, dict):
@@ -55,9 +117,10 @@ def ui_stress_counts(summary):
     cats = summary.get("categories")
     if not isinstance(cats, dict) or not isinstance(cats.get("ui"), dict):
         raise ValueError("Missing UI results")
+    valid_bases = (TEST_CATEGORY_BASIS, *LEGACY_CATEGORY_BASES)
     if summary.get("category_basis") is not None or any(
             s.get("category") == "stress" for s in (summary.get("suites") or []) if isinstance(s, dict)):
-        if summary.get("category_basis") not in (None, TEST_CATEGORY_BASIS) or "stress" not in cats:
+        if summary.get("category_basis") not in valid_bases or "stress" not in cats:
             raise ValueError("Missing or invalid Stress Tests coverage")
     counts = {k: 0 for k in ("total", "passed", "failed", "na")}
     for cat in ("ui", "stress") if "stress" in cats else ("ui",):
@@ -332,4 +395,4 @@ def get_failed_tests(org, project, build_id, timeout=90):
     ok, summary, detail = _pp.get_test_summary(org, project, build_id, timeout)
     return (ok, summary["failed_suites"] if ok else None, detail)
 
-__all__ = ['TEST_CATEGORIES', 'TEST_CATEGORY_BASIS', 'MRWP_COUNT_BASIS', '_CATEGORY_LABEL', '_NA_OUTCOMES', '_UI_API_RE', '_VERSION_KEYS', '_msal_variant', '_run_results', '_test_runs', '_suite_base_name', '_ui_case_id_from_result', 'canonical_auth_suite_name', 'classify_test_run', 'ui_stress_counts', 'format_release_versions', 'format_versions', 'get_failed_tests', 'get_test_summary', 'summarize_test_runs', 'reconcile_retries']
+__all__ = ['PRIMARY_TEST_CATEGORIES', 'TEST_CATEGORIES', 'TEST_CATEGORY_BASIS', 'LEGACY_CATEGORY_BASES', 'MRWP_COUNT_BASIS', '_CATEGORY_LABEL', '_NA_OUTCOMES', '_UI_API_RE', '_VERSION_KEYS', '_classify_test_run_v1', '_msal_variant', '_run_results', '_test_runs', '_suite_base_name', '_ui_case_id_from_result', 'canonical_auth_suite_name', 'category_pass_rates', 'classify_test_run', 'ui_stress_counts', 'format_release_versions', 'format_versions', 'get_failed_tests', 'get_test_summary', 'summarize_test_runs', 'reconcile_retries']

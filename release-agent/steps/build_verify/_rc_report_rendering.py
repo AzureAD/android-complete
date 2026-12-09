@@ -5,11 +5,14 @@ import re
 from steps.build_verify._common import build_url, valid_id, valid_counts
 from steps.build_verify.auth_ecs import auth_build_url, auth_pass_pct
 from steps.lib import templating as T
+from tools.coordinates import coords
 from tools.pipelines import (
     format_versions, AUTH_UI_SUITES, AUTH_UI_PASS_THRESHOLD, MRWP_COUNT_BASIS,
     MONTHLY_REPORT_ONLY,
-    TEST_CATEGORIES, _CATEGORY_LABEL, ui_stress_counts,
+    TEST_CATEGORIES, _CATEGORY_LABEL, category_pass_rates, ui_stress_counts,
 )
+
+_MRWP_GATE_THRESHOLD = coords.gate("rc_ui_pass_pct")
 
 
 _URL_RE = re.compile(r"https://[^\s)]+")
@@ -295,14 +298,17 @@ def mrwp_leg_summary(model, provider) -> dict:
         ui = ui_stress_counts(tests)
     except ValueError:
         ui = None
+    cats = category_pass_rates(tests) if tests.get("count_basis") == MRWP_COUNT_BASIS else {}
     if (tests.get("count_basis") != MRWP_COUNT_BASIS or not valid_counts(ui)
             or ui["total"] != ui["passed"] + ui["failed"]):
         return {"available": False, "pass_pct": None, "fail_pct": None,
+                "categories": cats,
                 "headline": "evidence unavailable", "detail": "Refresh UI+Stress verification"}
     passed, failed, total = ui["passed"], ui["failed"], ui["total"]
     pct = round(passed * 100.0 / total, 1)
     return {"available": True, "passed": passed, "failed": failed, "total": total,
             "pass_pct": pct, "fail_pct": _fail_rate(failed, total),
+            "categories": cats,
             "headline": f"{pct}% pass (UI+Stress)",
             "detail": f"{failed} failed / {total} distinct UI+Stress tests"}
 
@@ -369,8 +375,8 @@ def _fail_rate(failed, total) -> float:
 # Test-run category labels (mirrors tools.pipelines.classify_test_run).
 _CAT_LABEL = _CATEGORY_LABEL
 
-# Failing-suite display order: UI first (the RC-critical bucket), then instrumented, unit.
-_SUITE_ORDER = {"ui": 0, "stress": 1, "instrumented": 2, "unit": 3}
+# Failing-suite display order: UI/Stress first (RC-critical), then Native Auth E2E, instrumented, unit.
+_SUITE_ORDER = {"ui": 0, "stress": 1, "native_auth_e2e": 2, "instrumented": 3, "unit": 4}
 
 COUNT_NOTE = ("MRWP counts are distinct tests: one exact title per normalized suite within "
               "each current-RC build/provider; parameterizations and API/device suites stay separate. "
@@ -553,10 +559,18 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
         return (f"<span style='display:inline-block;padding:2px 8px;border-radius:10px;"
                 f"background:{bg};color:{fg};font-size:12px;font-weight:600;'>{text}</span>")
 
-    def _rate_color(rate):
-        if rate is None:
+    def _pass_rate_color(pass_pct, *, failed=None, threshold=_MRWP_GATE_THRESHOLD):
+        """Threshold-aligned color: green = 100%, amber = >=threshold (<100%), red = <threshold."""
+        if pass_pct is None:
             return "#667085"
-        return "#b42318" if rate >= 5 else "#b54708" if rate > 0 else "#067647"
+        if failed == 0 or pass_pct >= 100.0:
+            return "#067647"
+        return "#067647" if pass_pct >= 100.0 else ("#b54708" if pass_pct >= threshold else "#b42318")
+
+    def _rate_color(fail_rate, *, threshold=_MRWP_GATE_THRESHOLD):
+        if fail_rate is None:
+            return "#667085"
+        return _pass_rate_color(100.0 - fail_rate, failed=0 if fail_rate == 0 else 1, threshold=threshold)
 
     def _cat_row(cat, c):
         total = c.get("total") or 0
@@ -567,17 +581,18 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
                         f"0 evaluated · {c['na']} NA · rate unavailable</td></tr>")
             return ""
         passed, failed = c.get("passed") or 0, c.get("failed") or 0
+        pass_pct = passed * 100.0 / total
         fr = _fail_rate(failed, total)
         is_ui = cat == "ui"
         lbl_style = "font-weight:700;color:#101828;" if is_ui else "color:#475467;"
         na = f" · {c['na']} NA" if c.get("na") else ""
-        pct_color = "#b42318" if fr >= 1 else ("#b54708" if fr > 0 else "#067647")
+        pct_color = _pass_rate_color(pass_pct, failed=failed)
         return (f"<tr>"
                 f"<td style='padding:5px 0;font-size:13px;{lbl_style}'>{_CAT_LABEL.get(cat, cat)}{na}</td>"
                 f"<td style='padding:5px 10px;font-size:12px;color:#98a2b3;white-space:nowrap;'>{passed}/{total}</td>"
-                f"<td width='130' style='padding:5px 0;'>{_split_bar(passed * 100 / total, h=6)}</td>"
+                f"<td width='130' style='padding:5px 0;'>{_split_bar(pass_pct, h=6)}</td>"
                 f"<td align='right' style='padding:5px 0 5px 10px;font-size:13px;font-weight:700;"
-                f"color:{pct_color};white-space:nowrap;'>{passed * 100 / total:.2f}% pass"
+                f"color:{pct_color};white-space:nowrap;'>{pass_pct:.2f}% pass"
                 f" &middot; {fr}% fail</td></tr>")
 
     def mrwp_card(prov):
@@ -595,7 +610,8 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
         ui_total, ui_pass, ui_fail = ui.get("total") or 0, ui.get("passed") or 0, ui.get("failed") or 0
         summary = mrwp_leg_summary(model, prov)
         fs = r.get("failed_stages") or []
-        red = (f"<div style='margin:8px 0 0;color:#b42318;font-size:12px;'>Red stages "
+        stage_color = "#b42318" if (not summary["available"] or (summary["pass_pct"] or 0) < _MRWP_GATE_THRESHOLD) else "#b54708"
+        red = (f"<div style='margin:8px 0 0;color:{stage_color};font-size:12px;'>Red stages "
                f"({len(fs)}): {T.esc(', '.join(fs))}</div>" if fs else "")
 
         cat_table = "".join(_cat_row(c, cats.get(c) or {}) for c in
@@ -724,8 +740,14 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
         cells = ""
         for provider in ("ECS", "Local"):
             summary = mrwp_leg_summary(model, provider)
-            colors = (("#ecfdf3", "#067647") if summary.get("fail_pct") == 0 else
-                     ("#fffaeb", "#b54708") if summary["available"] else ("#eef0f3", "#475467"))
+            if not summary["available"]:
+                colors = ("#eef0f3", "#475467")
+            elif summary.get("failed") == 0:
+                colors = ("#ecfdf3", "#067647")
+            elif (summary.get("pass_pct") or 0) >= _MRWP_GATE_THRESHOLD:
+                colors = ("#fffaeb", "#b54708")
+            else:
+                colors = ("#fef3f2", "#b42318")
             text = T.esc(f"MRWP {provider}: {summary['headline']}")
             cells += f"<td style='padding:0 8px 0 0;'>{_chip(text, *colors)}</td>"
         acol = (("#ecfdf3", "#067647") if auth_summary["verdict"] == "clean" else
@@ -741,14 +763,33 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
         for provider in ("ECS", "Local"):
             summary = mrwp_leg_summary(model, provider)
             rate = f"{summary['pass_pct']}%" if summary["available"] else "unavailable"
-            color = _rate_color(summary["fail_pct"])
+            color = _pass_rate_color(summary["pass_pct"], failed=summary.get("failed"))
+            cat_lines = []
+            for cat_key, cat_info in (summary.get("categories") or {}).items():
+                if not cat_info.get("total"):
+                    continue
+                c_col = _pass_rate_color(cat_info["pass_pct"], failed=cat_info["failed"])
+                c_pct = (f"{cat_info['pass_pct']:.2f}%"
+                         if cat_info["failed"] and round(cat_info["pass_pct"], 1) >= 100.0
+                         else f"{cat_info['pass_pct']:.1f}%")
+                cat_lines.append(
+                    f"<div style='font-size:11px;color:#475467;margin-top:2px;'>"
+                    f"{T.esc(cat_info['label'])}: "
+                    f"<strong style='color:{c_col};'>{c_pct}</strong> "
+                    f"<span style='color:#98a2b3;'>({cat_info['passed']}/{cat_info['total']})</span></div>"
+                )
+            cat_block = (
+                f"<div style='margin-top:6px;padding-top:6px;border-top:1px solid #eef0f3;'>{''.join(cat_lines)}</div>"
+                if cat_lines else ""
+            )
             cells.append(
                 f"<td data-result='mrwp-{provider.lower()}' width='33%' "
                 f"style='padding:12px 16px;border-right:1px solid #eef0f3;vertical-align:top;'>"
                 f"<div style='font-size:13px;font-weight:700;'>MRWP {provider}</div>"
                 f"<div style='font-size:22px;font-weight:800;color:{color};'>{rate}</div>"
                 f"<div style='font-size:12px;color:#667085;'>UI+Stress success rate</div>"
-                f"<div style='font-size:12px;color:#98a2b3;'>{summary['detail']}</div></td>")
+                f"<div style='font-size:12px;color:#98a2b3;'>{summary['detail']}</div>"
+                f"{cat_block}</td>")
         worst = auth_summary["worst"]
         failure_pct = round(100 - worst[1], 1) if worst and worst[1] is not None else None
         rate = f"{worst[1]:.1f}%" if worst and worst[1] is not None else "unavailable"

@@ -5,8 +5,9 @@ from collections import Counter
 from copy import deepcopy
 
 from .tests_results import (
-    MRWP_COUNT_BASIS, TEST_CATEGORIES, _RESULT_OUTCOMES, _positive_test_id,
-    _suite_base_name, reconcile_retries, classify_test_run, TEST_CATEGORY_BASIS,
+    LEGACY_CATEGORY_BASES, MRWP_COUNT_BASIS, TEST_CATEGORIES, _RESULT_OUTCOMES,
+    _classify_test_run_v1, _positive_test_id, _suite_base_name, reconcile_retries,
+    classify_test_run, TEST_CATEGORY_BASIS,
 )
 from tools.coordinates import coords
 
@@ -21,7 +22,10 @@ def _counts_match(record, expected):
         type(record.get(k)) is int and record[k] == v for k, v in expected.items())
 
 
-def _snapshot_category(name, _summary):
+def _snapshot_category(name, summary):
+    basis = summary.get("category_basis") if isinstance(summary, dict) else None
+    if basis in LEGACY_CATEGORY_BASES:
+        return _classify_test_run_v1(name)
     return classify_test_run(name)
 
 
@@ -57,10 +61,14 @@ def validate_snapshot_tests(snapshot, *, allow_empty=False, include_all=False):
     seen_suites, seen_runs, seen_results = set(), set(), set()
     recorded_categories = summary.get("categories")
     require(isinstance(recorded_categories, dict), "missing category coverage")
-    explicit_stress = "stress" in recorded_categories or summary.get("category_basis") is not None
-    require(summary.get("category_basis") in (None, TEST_CATEGORY_BASIS),
+    basis = summary.get("category_basis")
+    require(basis in (TEST_CATEGORY_BASIS, *LEGACY_CATEGORY_BASES),
             "unsupported category classification basis")
-    expected_categories = TEST_CATEGORIES if explicit_stress else TEST_CATEGORIES[:-1]
+    if basis == TEST_CATEGORY_BASIS:
+        expected_categories = TEST_CATEGORIES
+    else:
+        explicit_stress = "stress" in recorded_categories or basis is not None
+        expected_categories = ("unit", "instrumented", "ui", "stress") if explicit_stress else ("unit", "instrumented", "ui")
     require(set(recorded_categories) == set(expected_categories), "missing/unknown category coverage")
     categories = {cat: Counter(total=0, passed=0, failed=0, na=0) for cat in expected_categories}
     ui_tests = []
@@ -151,7 +159,7 @@ def report_snapshot(snapshot):
     counts = {cat: {"total": 0, "passed": 0, "failed": 0, "na": 0, "recovered": []}
               for cat in TEST_CATEGORIES}
     for suite in summary["suites"]:
-        cat = suite["category"] = _snapshot_category(suite["name"], summary)
+        cat = suite["category"] = classify_test_run(suite["name"])
         for key in ("total", "passed", "failed", "na"):
             counts[cat][key] += suite[key]
         counts[cat]["recovered"].extend({"suite": suite["name"], "title": t["title"]}
