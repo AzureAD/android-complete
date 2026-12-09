@@ -477,7 +477,23 @@ def _build_drain_journal(
         partner_when = "Paused while release is halted or cancelled."
     elif partner_active:
         partner_status_state = "active"
-        next_partner_eta = f"{orch.now_local.date().isoformat()} 17:00 local (or earlier on milestone change)"
+        from datetime import timedelta
+        now_loc = orch.now_local
+        today_loc = now_loc.date()
+        last_sent_dt = schedule.parse_iso_utc(partner_tracker.get("last_sent_at"))
+        last_sent_loc = last_sent_dt.astimezone(now_loc.tzinfo) if last_sent_dt else None
+        sent_today = bool(last_sent_loc and last_sent_loc.date() == today_loc)
+        today_eod = now_loc.replace(hour=17, minute=0, second=0, microsecond=0)
+        too_close_to_eod = bool(
+            last_sent_loc and (today_eod - last_sent_loc).total_seconds() < 12 * 3600
+        )
+        # Match status_email.py: EOD sends on business days at >=17:00 when no update was sent today (>=12h gap).
+        target_day = today_loc
+        if sent_today or too_close_to_eod or now_loc.hour >= 17 or today_loc.weekday() >= 5:
+            target_day = today_loc + timedelta(days=1)
+            while target_day.weekday() >= 5:
+                target_day += timedelta(days=1)
+        next_partner_eta = f"{target_day.isoformat()} 17:00 local (or earlier on milestone change)"
         partner_when = (
             f"Active in Phase '{frontier_id}' — sends daily at >=17:00 local (or 24h recovery / "
             "milestone transition with 4h cooldown)."
