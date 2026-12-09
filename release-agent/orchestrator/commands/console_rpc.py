@@ -87,6 +87,53 @@ def _gate_is_signed(runs_root: str, config_path: str, release: str) -> bool:
         return False
 
 
+def _refresh_rc_report_html_in_place(runs_root: str, release: str, config_path: str) -> None:
+    """Re-render and persist the RC HTML report in-place after AI triage without invalidating rc_report_gate."""
+    from datetime import datetime, timezone
+    from steps.build_verify import rc_report as R
+
+    try:
+        with C.state_lock(runs_root, release):
+            st, orch = C.load_orch(runs_root, release, config_path)
+            gen_rec = st.get_step("build_verify", "rc_report_generate")
+            if gen_rec.status != "done":
+                return
+            ctx = orch.context("build_verify", "rc_report_generate")
+            composed = R.compose_full_rc_report(ctx)
+            rc_num = composed["rc"]
+            abs_path, report_url = R.write_rc_report_file(
+                st.release_id, rc_num, composed["standalone_html"]
+            )
+            rc_label = f"RC{rc_num}" if rc_num is not None else "RC"
+            generated_at = datetime.now(timezone.utc).isoformat()
+            prev_list = list(((gen_rec.data or {}).get("rc_reports") or []))
+            entry = {
+                "rc": rc_num,
+                "label": f"{rc_label} Verification Report",
+                "subject": composed["subject"],
+                "path": abs_path,
+                "url": report_url,
+                "generated_at": generated_at,
+                "content_sha256": composed["lineage"]["content_sha256"],
+            }
+            rc_reports = [r for r in prev_list if isinstance(r, dict) and r.get("rc") != rc_num]
+            rc_reports.insert(0, entry)
+            gen_rec.data = {
+                **(gen_rec.data or {}),
+                "rc": rc_num,
+                "subject": composed["subject"],
+                "report_path": abs_path,
+                "report_url": report_url,
+                "generated_at": generated_at,
+                "report_lineage": composed["lineage"],
+                "rc_reports": rc_reports,
+            }
+            st.set_step("build_verify", "rc_report_generate", gen_rec)
+            C.save_state(st, runs_root, release)
+    except Exception:
+        pass
+
+
 def _load_snapshot(runs_root: str, config_path: str, release: str) -> dict[str, Any]:
     with C.state_lock(runs_root, release):
         _, orch = C.load_orch(runs_root, release, config_path)
@@ -383,6 +430,8 @@ def handle_rpc(
                 failure_nature=str(p.get("failure_nature") or ""),
                 source=str(p.get("source") or "ai"),
             )
+            if phase == "build_verify" and step in ("rc_report_gate", "rc_report_notify", "rc_report_generate"):
+                _refresh_rc_report_html_in_place(runs_root, release, config_path)
             return {
                 "ok": True,
                 "diagnosis": saved,

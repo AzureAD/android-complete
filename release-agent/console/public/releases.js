@@ -151,6 +151,7 @@ export class ReleasesController {
     this.selectedKey = null;
     this.activeSubTab = 'board'; // 'board' | 'rc_report' | 'comms' | 'activity'
     this.selectedRcReportUrl = null;
+    this._lastRcReportRenderKey = null;
 
     // UI expansion & transient preview caches
     this.expandedPhasesByRelease = new Map(); // releaseId -> Set<phaseId | 'readiness'>
@@ -2982,6 +2983,11 @@ export class ReleasesController {
     if (!pane) return;
     const reports = Array.isArray(this.snapshot?.rc_reports) ? this.snapshot.rc_reports : [];
     if (reports.length === 0) {
+      const emptyKey = `empty:${this.activeReleaseId || ''}`;
+      if (this._lastRcReportRenderKey === emptyKey && pane.querySelector('[data-rc-jump-step]')) {
+        return;
+      }
+      this._lastRcReportRenderKey = emptyKey;
       pane.innerHTML = `
         <div class="journal-pane">
           <div class="card">
@@ -3005,10 +3011,24 @@ export class ReleasesController {
       reports[0];
     const targetUrl = normalizeReportHref(picked.url) || picked.url;
     this.selectedRcReportUrl = targetUrl;
+    const verToken = picked.content_sha256 || picked.generated_at || '';
+    const sep = targetUrl.includes('?') ? '&' : '?';
+    const iframeUrl = verToken ? `${targetUrl}${sep}_v=${encodeURIComponent(String(verToken))}` : targetUrl;
 
     const p2 = (this.snapshot?.phases || []).find((p) => p.id === 'build_verify');
     const gate = (p2?.steps || []).find((s) => s.id === 'rc_report_gate');
     const showGateJump = Boolean(gate && gate.status !== 'done' && gate.status !== 'skipped');
+
+    const renderKey = JSON.stringify({
+      release: this.activeReleaseId || '',
+      iframeUrl,
+      showGateJump,
+      reports: reports.map((r) => [r.rc, r.url, r.content_sha256 || r.generated_at || '']),
+    });
+    if (this._lastRcReportRenderKey === renderKey && document.getElementById('rcReportTabFrame')) {
+      return;
+    }
+    this._lastRcReportRenderKey = renderKey;
 
     const selectHtml =
       reports.length > 1
@@ -3043,9 +3063,13 @@ export class ReleasesController {
           }
         </div>
       </div>
+      <div id="rcReportTriageBanner" class="hidden" style="display:flex;align-items:center;gap:8px;padding:10px 18px;background:rgba(99,102,241,0.14);border-bottom:1px solid rgba(99,102,241,0.35);color:#e2e8f0;font-size:12.5px">
+        <span class="btn-spinner" aria-hidden="true"></span>
+        <span>Running Copilot AI Failure Triage across MRWP Local, MRWP ECS, and Authenticator ECS (typically 15–30s)…</span>
+      </div>
       <iframe id="rcReportTabFrame" class="rc-report-tab-frame" title="${escapeHtml(
         picked.label || 'RC Verification Report'
-      )}" src="${escapeHtml(targetUrl)}"></iframe>
+      )}" src="${escapeHtml(iframeUrl)}"></iframe>
     `;
   }
 
@@ -4381,8 +4405,11 @@ export class ReleasesController {
       this.els.rcReportPane.addEventListener('click', async (e) => {
         const triageBtn = e.target.closest('#rcReportRunTriageBtn');
         if (triageBtn && this.activeReleaseId && !this.actionBusy) {
+          this.actionBusy = true;
           triageBtn.disabled = true;
           triageBtn.textContent = '✨ Running AI Triage…';
+          const banner = document.getElementById('rcReportTriageBanner');
+          if (banner) banner.classList.remove('hidden');
           try {
             const res = await this.fetchJson(
               `/api/releases/${encodeURIComponent(this.activeReleaseId)}/triage-rc-report`,
@@ -4391,16 +4418,18 @@ export class ReleasesController {
             if (res?.snapshot) {
               this._applySnapshot(res.snapshot, { preserveSelection: true });
             }
-            // Bust iframe cache so the regenerated HTML report reloads immediately
-            const frame = document.getElementById('rcReportTabFrame');
-            if (frame && this.selectedRcReportUrl) {
-              const sep = this.selectedRcReportUrl.includes('?') ? '&' : '?';
-              frame.src = `${this.selectedRcReportUrl}${sep}_t=${Date.now()}`;
-            }
             showToast('Copilot AI Failure Triage updated the RC report');
           } catch (err) {
             showToast(`AI Failure Triage failed: ${err?.message || err}`, 'error');
           } finally {
+            this.actionBusy = false;
+            const btn = document.getElementById('rcReportRunTriageBtn');
+            if (btn) {
+              btn.disabled = false;
+              btn.textContent = '✨ Run AI Failure Triage';
+            }
+            const b = document.getElementById('rcReportTriageBanner');
+            if (b) b.classList.add('hidden');
             this.renderRcReportTab();
           }
           return;

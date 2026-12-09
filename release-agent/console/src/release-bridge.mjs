@@ -748,6 +748,14 @@ export class ReleaseBridge extends EventEmitter {
             : [];
         if (!evRes?.ok || !evidence) {
           failureReason = evRes?.error || 'Could not collect pipeline evidence for AI diagnosis.';
+        } else if (
+          item.phase === 'build_verify' &&
+          item.step === 'rc_report_gate' &&
+          !evidence.failure_signature &&
+          !(evidence.test_clusters?.total_failed_tests > 0)
+        ) {
+          // Clean RC with zero failures: nothing to triage.
+          continue;
         } else {
           const parsed = await this._runSingleAiDiagnosis(evidence, item);
           if (!parsed) {
@@ -809,40 +817,59 @@ export class ReleaseBridge extends EventEmitter {
 
   /**
    * Run Copilot/Agency 3-section (Local, ECS, Authenticator) AI Failure Triage for the RC
-   * verification report, save it on `build_verify.rc_report_gate`, and regenerate the HTML report.
+   * verification report. `record_diagnosis` refreshes the persisted HTML report in-place
+   * without invalidating `build_verify.rc_report_gate`.
    */
   async triageRcReport(release) {
     const item = { phase: 'build_verify', step: 'rc_report_gate', scope: 'ai_diagnosis' };
     await this._resolveAiDiagnosisHostWork(release, [item]);
-    const regen = await this.call(
-      'rerun',
-      {
-        release,
-        phase: 'build_verify',
-        step: 'rc_report_generate',
-        reason: 'Refresh RC verification report with Copilot AI Failure Triage',
-      },
-      { emitUpdates: true }
-    );
-    return regen;
+    const snapRes = await this.call('snapshot', { release }, { emitUpdates: false });
+    if (snapRes?.snapshot) {
+      this._emitSnapshotUpdate(release, snapRes.snapshot, 'triage_rc_report');
+    }
+    return snapRes;
   }
 
   /**
    * Invoke a `console-rpc` method on the warm Python worker (auto-restarting if needed).
    * When `drain` pauses in `awaiting_host_work` and a Copilot/Agency bridge is available,
    * automatically runs read-only AI root-cause triage for newly blocked steps before finalizing.
+   * When `rerun_step` targets `build_verify.rc_report_generate`, automatically runs 3-section
+   * RC AI triage right after so `record_diagnosis` refreshes the HTML report in-place.
    */
   async call(method, params = {}, { emitUpdates = true } = {}) {
+    const hasAi = Boolean(this.acpBridge || this.aiDiagnoser);
     const useAiDrain =
       method === 'drain' &&
-      Boolean(this.acpBridge || this.aiDiagnoser) &&
+      hasAi &&
       params?.auto_finalize !== false &&
       Boolean(params?.release);
 
+    const autoTriageRcGenerate =
+      method === 'rerun_step' &&
+      hasAi &&
+      params?._skip_ai_triage !== true &&
+      params?.phase === 'build_verify' &&
+      params?.step === 'rc_report_generate' &&
+      Boolean(params?.release);
+
+    const rpcParams = { ...params };
+    delete rpcParams._skip_ai_triage;
+
     let res = await this._invokeRpc(
       method,
-      useAiDrain ? { ...params, auto_finalize: false } : params
+      useAiDrain ? { ...rpcParams, auto_finalize: false } : rpcParams
     );
+
+    if (autoTriageRcGenerate && res?.ok) {
+      await this._resolveAiDiagnosisHostWork(params.release, [
+        { phase: 'build_verify', step: 'rc_report_gate', scope: 'ai_diagnosis' },
+      ]);
+      const refreshed = await this._invokeRpc('snapshot', { release: params.release });
+      if (refreshed?.snapshot) {
+        res = { ...res, snapshot: refreshed.snapshot };
+      }
+    }
 
     if (
       useAiDrain &&

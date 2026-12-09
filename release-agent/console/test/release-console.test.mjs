@@ -820,4 +820,103 @@ test('ReleaseBridge runs Copilot/Agency AI Root-Cause Triage on awaiting_host_wo
   assert.ok(buildAiDiagnosisPrompt({ release: '2026-12-07' }, { phase: 'build_verify', step: 'mrwp_ecs' }).includes('EVIDENCE JSON'));
 });
 
+test('ReleaseBridge auto-runs 3-section Copilot AI Failure Triage on rc_report_generate rerun and drain', async () => {
+  const scratchRoot = await resetScratchDir('ai-rc-auto-triage');
+  const calls = [];
+
+  const acpBridge = {
+    async createSession() {
+      return { sessionId: 'rc-triage-sess-1' };
+    },
+    async cancelPrompt() {},
+    async streamPrompt({ text, onEvent }) {
+      assert.match(text, /sections\.local/);
+      assert.match(text, /sections\.ecs/);
+      assert.match(text, /sections\.authenticator/);
+      const payload = JSON.stringify({
+        headline: 'Shared lab tenant error in Broker; Auth UI passkey timeout',
+        root_cause: 'MRWP Local and ECS share a lab tenant error; Auth ECS hit a passkey timeout.',
+        failure_nature: 'transient_infra',
+        confidence: 'high',
+        evidence: ['8 overlapping failures between MRWP ECS and Local'],
+        recommended_actions: ['Retry failed UI stages in Azure DevOps.'],
+        sections: {
+          local: { status: 'warn', summary: '92.1% UI pass', likely_cause: 'Lab error', evidence: ['6 UI fails'], recommended_actions: ['Retry stage'] },
+          ecs: { status: 'warn', summary: '92.0% UI pass', likely_cause: 'Lab error', evidence: ['10 UI fails'], recommended_actions: ['Retry stage'] },
+          authenticator: { status: 'attention', summary: '83.3% E2E pass', likely_cause: 'Passkey timeout', evidence: ['4 E2E fails'], recommended_actions: ['Rerun 444678'] },
+        },
+      });
+      onEvent({
+        type: 'session_update',
+        update: { sessionUpdate: 'agent_message_chunk', content: { text: payload } },
+      });
+    },
+  };
+
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => scratchRoot,
+    getRunsRoot: () => scratchRoot,
+    acpBridge,
+    rpcHandler: async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'diagnose_step') {
+        return {
+          ok: true,
+          evidence: {
+            release: '2026-12-07',
+            step: 'build_verify.rc_report_gate',
+            diagnosis_kind: 'rc_test_failures',
+            failure_signature: 'sha256:rc-fail-1',
+            test_clusters: { total_failed_tests: 14 },
+            doc_links: [{ name: 'Broker Cherry-Pick Guide', url: 'https://eng.ms/broker' }],
+          },
+        };
+      }
+      if (method === 'record_diagnosis') {
+        return { ok: true, diagnosis: { source: 'ai', ...params } };
+      }
+      if (method === 'rerun_step' || method === 'snapshot') {
+        return { ok: true, snapshot: makeSnapshot('2026-12-07', 'done') };
+      }
+      if (method === 'drain') {
+        return {
+          ok: true,
+          result: {
+            status: 'awaiting_host_work',
+            run_id: 'run-rc-1',
+            pending_host_work: [
+              { scope: 'ai_diagnosis', phase: 'build_verify', step: 'rc_report_gate', signature: 'sha256:rc-fail-1' },
+            ],
+          },
+        };
+      }
+      if (method === 'finalize_drain') {
+        return { ok: true, result: { status: 'parked', run_id: params.run_id }, snapshot: makeSnapshot('2026-12-07', 'done') };
+      }
+      return { ok: true };
+    },
+  });
+
+  // 1. Direct rerun_step of build_verify.rc_report_generate auto-runs AI triage right after
+  const r1 = await bridge.call('rerun_step', { release: '2026-12-07', phase: 'build_verify', step: 'rc_report_generate', reason: 'test' });
+  assert.equal(r1.ok, true);
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['rerun_step', 'diagnose_step', 'record_diagnosis', 'snapshot']
+  );
+  const rec = calls.find((c) => c.method === 'record_diagnosis');
+  assert.equal(rec.params.source, 'ai');
+  assert.deepEqual(Object.keys(rec.params.sections).sort(), ['authenticator', 'ecs', 'local']);
+
+  // 2. Drain with pending rc_report_gate AI diagnosis records diagnosis (which refreshes HTML in-place) then finalizes
+  calls.length = 0;
+  const r2 = await bridge.call('drain', { release: '2026-12-07', deliver: true, trigger: 'scheduled' });
+  assert.equal(r2.ok, true);
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['drain', 'diagnose_step', 'record_diagnosis', 'finalize_drain']
+  );
+});
+
+
 
