@@ -91,7 +91,9 @@ async function fetchJson(url, options) {
   const res = await fetch(url, options);
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody.error || `HTTP ${res.status}`);
+    const err = new Error(errBody.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }

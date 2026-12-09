@@ -711,8 +711,10 @@ def test_mixed_transient_and_deterministic_mrwp_failures_produce_parity_safe_rc2
     assert ev_ecs["sibling_context"]["has_deterministic_sibling_blocker"] is True
     joined_actions = " ".join(det["recommended_actions"])
     assert "ephemeral" in joined_actions
+    assert "Retry stage" in joined_actions
     assert "Verify MRWP (Local)" in joined_actions and "FIRST before re-running RC" in joined_actions
-    assert "retrigger-rc --release 2026-12" in joined_actions
+    assert "Trigger RC Testing" in joined_actions
+    assert "retrigger-rc" not in joined_actions
     assert "RC2-ECS" in joined_actions and "RC2-Local" in joined_actions
 
     # Record ECS AI diagnosis and verify CTA + `/release-agent status` + `owner_prompt` render parity guidance!
@@ -890,6 +892,35 @@ def test_diagnosis_demotes_aria_consequence_stage_and_follows_cross_org_artifact
     assert "62255918" in det_loc["headline"]
     assert "5000 versions" in det_loc["root_cause"]
     assert "Aria Telemetry Traffic Validation" in " ".join(det_loc["evidence"])
+    loc_actions = " ".join(det_loc["recommended_actions"])
+    assert "AndroidADAL" in loc_actions and "Retry stage" in loc_actions
+    assert "retrigger-rc" not in loc_actions
+
+    # 3. Late-stage Gradle exit code -1 in Generate Test Apps -> transient_infra + Retry stage FIRST, zero CLI jargon
+    det_gradle = DIAG.build_deterministic_brief({
+        "release": "2026-12-07",
+        "step": "build_verify.mrwp_ecs",
+        "step_name": "Verify MRWP (ECS)",
+        "diagnosis_kind": "pipeline_failure",
+        "rc_context": {"current_rc": 2, "next_rc": 3, "orchestrator_run_id": "1737120"},
+        "builds": [{
+            "label": "MRWP ECS",
+            "build_id": 1737768,
+            "build_url": "https://identitydivision.visualstudio.com/Engineering/_build/results?buildId=1737768",
+            "succeeded_stages": ["common4j", "broker4j"],
+            "failed_tasks": [{
+                "stage_name": "Generate Test Apps",
+                "task_name": "Assemble adalTestApp",
+                "issues": ["Gradle execution for task(s) adalTestApp:clean, adalTestApp:assembleDistDebug failed with exit code -1."],
+                "log_excerpt": ["Gradle execution for task(s) adalTestApp:clean failed with exit code -1."],
+            }],
+        }],
+    })
+    assert det_gradle["failure_nature"] == "transient_infra"
+    assert "Try a simple retry first" in det_gradle["recommended_actions"][0]
+    assert "Retry stage" in det_gradle["recommended_actions"][0]
+    assert "retrigger-rc" not in " ".join(det_gradle["recommended_actions"])
+    assert "python -m" not in " ".join(det_gradle["recommended_actions"])
 
 
 

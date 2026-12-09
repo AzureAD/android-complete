@@ -226,6 +226,7 @@ export class ReleasesController {
     };
     this.initInProgress = false;
     this.setCcdInProgress = false;
+    this._refreshInFlight = false;
     this._lastFocusRefreshAt = 0;
     this._reloadScheduled = false;
     this.copilotByRelease = new Map();
@@ -301,8 +302,17 @@ export class ReleasesController {
     this.connectSse();
   }
 
+  _isConnectionError(err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+    if (!err) return false;
+    if (err.status === 502 || err.status === 503) return true;
+    if (typeof err.status === 'number') return false;
+    return err.name === 'TypeError' || /failed to fetch|networkerror|load failed/i.test(String(err.message || ''));
+  }
+
   _wireLiveRefresh() {
     const refreshIfStale = () => {
+      if (this.actionBusy || this.initInProgress || this.setCcdInProgress || this._refreshInFlight) return;
       const now = Date.now();
       if (now - this._lastFocusRefreshAt < 3000) return;
       this._lastFocusRefreshAt = now;
@@ -330,7 +340,8 @@ export class ReleasesController {
 
     let sseOpenedOnce = false;
     es.onopen = () => {
-      if (sseOpenedOnce) {
+      this.els.releasesOfflineBanner.classList.add('hidden');
+      if (sseOpenedOnce && !this.actionBusy && !this.initInProgress && !this._refreshInFlight) {
         this.refreshIndex().catch(() => {});
       }
       sseOpenedOnce = true;
@@ -351,6 +362,7 @@ export class ReleasesController {
 
     es.addEventListener('snapshot', (e) => {
       try {
+        this.els.releasesOfflineBanner.classList.add('hidden');
         const payload = JSON.parse(e.data);
         if (payload.scheduler) this.scheduler = payload.scheduler;
         if (payload.snapshot && payload.snapshot.release_id === this.activeReleaseId) {
@@ -361,6 +373,7 @@ export class ReleasesController {
 
     es.addEventListener('release_updated', (e) => {
       try {
+        this.els.releasesOfflineBanner.classList.add('hidden');
         const payload = JSON.parse(e.data);
         if (payload.scheduler) {
           this.scheduler = payload.scheduler;
@@ -435,6 +448,8 @@ export class ReleasesController {
   }
 
   async refreshIndex() {
+    if (this._refreshInFlight) return;
+    this._refreshInFlight = true;
     try {
       const data = await this.fetchJson('/api/releases');
       this.els.releasesOfflineBanner.classList.add('hidden');
@@ -459,9 +474,15 @@ export class ReleasesController {
         this.snapshot = null;
         this.renderEmptyVsBoard();
       }
-    } catch {
-      this.els.releasesOfflineBanner.classList.remove('hidden');
+    } catch (err) {
+      if (this._isConnectionError(err)) {
+        this.els.releasesOfflineBanner.classList.remove('hidden');
+      } else if (!this.snapshot) {
+        showToast(`Could not refresh releases: ${err?.message || 'RPC error'}`, 'warn');
+      }
       this.renderEmptyVsBoard();
+    } finally {
+      this._refreshInFlight = false;
     }
   }
 
@@ -474,6 +495,7 @@ export class ReleasesController {
 
     try {
       const res = await this.fetchJson(`/api/releases/${encodeURIComponent(releaseId)}`);
+      this.els.releasesOfflineBanner.classList.add('hidden');
       if (res.scheduler) this.scheduler = res.scheduler;
       if (res.snapshot) {
         await saveCachedSnapshot(res.snapshot);
@@ -486,11 +508,17 @@ export class ReleasesController {
         this.connectSse();
       }
     } catch (err) {
+      const isConnErr = this._isConnectionError(err);
       const cached = await getCachedSnapshot(releaseId);
       if (cached) {
-        this.els.releasesOfflineBanner.classList.remove('hidden');
-        this._applySnapshot(cached, { preserveSelection: false, preferredKey });
+        if (isConnErr) {
+          this.els.releasesOfflineBanner.classList.remove('hidden');
+        } else {
+          showToast(`Refresh delayed (${err?.message || 'worker busy'}) — showing latest snapshot`, 'warn');
+        }
+        this._applySnapshot(cached, { preserveSelection: !switchedRelease, preferredKey });
       } else {
+        if (isConnErr) this.els.releasesOfflineBanner.classList.remove('hidden');
         showToast(`Could not load release ${releaseId}: ${err.message}`, 'danger');
       }
     }

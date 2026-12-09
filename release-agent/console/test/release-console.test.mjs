@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ReleaseBridge,
+  buildAiDiagnosisPrompt,
+  parseAiDiagnosisResponse,
   parseWindowSlots,
   computeSchedulerTiming,
   diffSnapshotsForAlerts,
@@ -697,6 +699,125 @@ test('ReleaseBridge watches config, steps, and console/public for live UI refres
     await new Promise((resolve) => server.close(resolve));
     await Promise.allSettled([acpBridge.shutdown(), bridge.shutdown()]);
   }
+});
+
+test('ReleaseBridge runs Copilot/Agency AI Root-Cause Triage on awaiting_host_work drains with safe fallback', async () => {
+  const scratchRoot = await resetScratchDir('ai-drain-triage');
+  const calls = [];
+  let aiShouldThrow = false;
+
+  const acpBridge = {
+    async createSession() {
+      return { sessionId: 'diag-sess-1' };
+    },
+    async cancelPrompt() {},
+    async streamPrompt({ text, onEvent }) {
+      assert.match(text, /STRICTLY READ-ONLY mode/);
+      assert.match(text, /Assemble adalTestApp/);
+      assert.match(text, /NEVER output raw Python CLI commands/);
+      if (aiShouldThrow) throw new Error('ACP offline');
+      const payload = JSON.stringify({
+        headline: 'MRWP ECS #1737768 hit a transient Gradle exit code -1 in Generate Test Apps',
+        root_cause: 'Assemble adalTestApp terminated abruptly with exit code -1 after 16 upstream stages succeeded.',
+        failure_nature: 'transient_infra',
+        confidence: 'high',
+        evidence: ['Generate Test Apps / Assemble adalTestApp exited with -1'],
+        recommended_actions: [
+          'Click Retry stage on Generate Test Apps in MRWP ECS #1737768 in Azure DevOps.',
+        ],
+      });
+      onEvent({
+        type: 'session_update',
+        update: { sessionUpdate: 'agent_message_chunk', content: { text: '```json\n' + payload + '\n```' } },
+      });
+    },
+  };
+
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => scratchRoot,
+    getRunsRoot: () => scratchRoot,
+    acpBridge,
+    rpcHandler: async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'drain') {
+        assert.equal(params.auto_finalize, false);
+        return {
+          ok: true,
+          result: {
+            status: 'awaiting_host_work',
+            run_id: 'run-ai-1',
+            pending_host_work: [
+              {
+                scope: 'ai_diagnosis',
+                phase: 'build_verify',
+                step: 'mrwp_ecs',
+                signature: 'sha256:abc123',
+              },
+            ],
+          },
+        };
+      }
+      if (method === 'diagnose_step') {
+        return {
+          ok: true,
+          evidence: {
+            release: '2026-12-07',
+            step: 'build_verify.mrwp_ecs',
+            failure_signature: 'sha256:abc123',
+            builds: [
+              {
+                label: 'MRWP ECS',
+                build_id: 1737768,
+                failed_tasks: [{ stage_name: 'Generate Test Apps', task_name: 'Assemble adalTestApp' }],
+              },
+            ],
+            deterministic_brief: { links: [{ name: 'Log', url: 'https://ado/log/1' }] },
+          },
+        };
+      }
+      if (method === 'record_diagnosis') {
+        return { ok: true, diagnosis: { source: 'ai', ...params } };
+      }
+      if (method === 'finalize_drain') {
+        return {
+          ok: true,
+          result: { status: 'parked', run_id: params.run_id },
+          snapshot: makeSnapshot('2026-12-07', 'blocked'),
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  // 1. Happy path: drain -> diagnose_step -> Copilot ACP -> record_diagnosis -> finalize_drain
+  const res1 = await bridge.call('drain', { release: '2026-12-07', deliver: true, trigger: 'scheduled' });
+  assert.equal(res1.ok, true);
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['drain', 'diagnose_step', 'record_diagnosis', 'finalize_drain']
+  );
+  const recCall = calls.find((c) => c.method === 'record_diagnosis');
+  assert.equal(recCall.params.failure_nature, 'transient_infra');
+  assert.equal(recCall.params.confidence, 'high');
+  assert.match(recCall.params.recommended_actions[0], /Retry stage/);
+  assert.equal(recCall.params.links.length, 1);
+
+  // 2. Failure visibility path: Copilot fails -> explicitly records `source: 'ai_unavailable'` (no silent deterministic fallback)
+  calls.length = 0;
+  aiShouldThrow = true;
+  const res2 = await bridge.call('drain', { release: '2026-12-07', deliver: true, trigger: 'scheduled' });
+  assert.equal(res2.ok, true);
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['drain', 'diagnose_step', 'record_diagnosis', 'finalize_drain']
+  );
+  const errRecCall = calls.find((c) => c.method === 'record_diagnosis');
+  assert.equal(errRecCall.params.source, 'ai_unavailable');
+  assert.match(errRecCall.params.root_cause, /ACP offline/);
+
+  // 3. Direct parser helper check
+  assert.equal(parseAiDiagnosisResponse('not json at all'), null);
+  assert.ok(buildAiDiagnosisPrompt({ release: '2026-12-07' }, { phase: 'build_verify', step: 'mrwp_ecs' }).includes('EVIDENCE JSON'));
 });
 
 

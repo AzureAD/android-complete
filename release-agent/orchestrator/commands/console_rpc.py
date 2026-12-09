@@ -275,7 +275,130 @@ def handle_rpc(
     if method == "drain":
         deliver = bool(p.get("deliver", True))
         scheduled = p.get("trigger") == "scheduled"
-        code, out = _run_drain_with_finalize(base_flags, release, deliver=deliver, scheduled=scheduled)
+        auto_finalize = bool(p.get("auto_finalize", True))
+        if auto_finalize:
+            code, out = _run_drain_with_finalize(base_flags, release, deliver=deliver, scheduled=scheduled)
+        else:
+            argv = [*base_flags, "drain", "--release", release, "--json"]
+            if deliver:
+                argv.append("--deliver")
+            if scheduled:
+                argv.insert(0, "--scheduled")
+            code, out = _invoke_cli_json(argv)
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+    if method == "diagnose_step":
+        from orchestrator import diagnosis as DIAG, knowledge as know_mod
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        if not phase or not step:
+            return {"ok": False, "error": "diagnose_step requires `phase` and `step`."}
+        with C.state_lock(runs_root, release):
+            st, orch = C.load_orch(runs_root, release, config_path)
+        ev = DIAG.collect_step_evidence(
+            orch,
+            runs_root,
+            config_path,
+            phase,
+            step,
+            fetch_live_logs=bool(p.get("fetch_live_logs", True)),
+        )
+        # Extract direct log links from raw build evidence and remove deterministic_brief so AI reasons from raw evidence + knowledge
+        direct_links: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+        for b in (ev.get("builds") or []):
+            for cb in (b.get("child_builds") or []):
+                for ct in (cb.get("failed_tasks") or []):
+                    u = ct.get("task_log_url")
+                    if u and u not in seen_urls:
+                        seen_urls.add(u)
+                        direct_links.append({"name": f"{cb.get('label', 'Child build')} #{cb.get('build_id')} — {ct.get('task_name')} log", "url": u})
+            for t in (b.get("failed_tasks") or []):
+                if t.get("is_consequence"):
+                    continue
+                u = t.get("task_log_url")
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    direct_links.append({"name": f"{b.get('label', 'Build')} — {t.get('task_name')} log", "url": u})
+        ev.pop("deterministic_brief", None)
+        ev["direct_links"] = direct_links[:6]
+        ev["step_knowledge"] = know_mod.get_knowledge(phase, step) or {}
+
+        # Include full current phase status so AI sees sibling steps, RC status, and overall release posture
+        phase_def = orch.workflow.phase(phase)
+        phase_steps = []
+        if phase_def:
+            for sdef in phase_def.steps:
+                srec = st.get_step(phase, sdef.id)
+                phase_steps.append({
+                    "step": sdef.key,
+                    "name": sdef.name,
+                    "status": srec.status,
+                    "note": (srec.note or "")[:240],
+                })
+        ev["release_context"] = {
+            "release_id": st.release_id,
+            "ccd": st.ccd,
+            "target_month": st.target_month,
+            "versions": dict(st.versions or {}),
+            "active_phase": phase,
+            "phase_steps": phase_steps,
+        }
+        ev["pipeline_knowledge"] = {
+            "mrwp_completion_rule": "MRWP passes if every stage executed (even with red/yellow test stages). It blocks ONLY when a stage aborts and leaves downstream stages pending/skipped/canceled.",
+            "consequence_stages": "Aria Telemetry Traffic Validation fails automatically whenever upstream stages were skipped; always treat it as a secondary consequence, never the root cause.",
+            "retry_vs_new_rc": "Click 'Retry stage' in ADO first for transient/flaky/late-stage failures (Gradle exit code -1, daemon kills, gitVersion/checkout flakes, 1ES VM/network/OOM blips, Generate Test Apps, Broker APKs, UI/Stress tests) when zero code commits changed — this keeps both ECS and Local on the same RC. Only re-run Stage 'Trigger RC Testing' on Release Orchestrator in ADO to advance to RC(N+1) when branch/code/version commits changed or immutable -rc<N>-* packages already collided (409 Conflict). Never queue a standalone single-leg MRWP run.",
+            "known_blockers": {
+                "artifacts_5000_limit": "HTTP 400 'more than the supported number of non-deleted versions (5000 versions)' means Azure Artifacts (IdentityDivision/AndroidADAL and/or office/OneAuth) exceeded 5,000 versions for the package. Fix by soft-deleting old -1ESdev/-dev versions in AndroidADAL (and coordinating with OneAuth feed owner if needed), then clicking Retry stage.",
+                "oneauth_child_build": "Stage 'OneAuthTestApp and Unit Tests' downloads an artifact from a cross-org child build in office/OneAuth. Always cite the child build ID and its actual failing Gradle/Maven error.",
+                "permissions_401_403": "401/403/Access Denied indicates a PAT, Key Vault secret, or feed permission issue; fix permissions then click Retry stage.",
+            },
+        }
+        return {"ok": True, "evidence": ev}
+
+    if method == "record_diagnosis":
+        from orchestrator import diagnosis as DIAG
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        if not phase or not step:
+            return {"ok": False, "error": "record_diagnosis requires `phase` and `step`."}
+        try:
+            saved = DIAG.record_step_diagnosis(
+                runs_root,
+                release,
+                config_path,
+                phase_id=phase,
+                step_id=step,
+                signature=str(p.get("signature") or ""),
+                headline=str(p.get("headline") or ""),
+                root_cause=str(p.get("root_cause") or ""),
+                confidence=str(p.get("confidence") or "medium"),
+                evidence_bullets=list(p.get("evidence") or []),
+                recommended_actions=list(p.get("recommended_actions") or []),
+                links=list(p.get("links") or []),
+                failure_nature=str(p.get("failure_nature") or ""),
+                source=str(p.get("source") or "ai"),
+            )
+            return {
+                "ok": True,
+                "diagnosis": saved,
+                "snapshot": _load_snapshot(runs_root, config_path, release),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    if method == "finalize_drain":
+        run_id = str(p.get("run_id") or "").strip()
+        if not run_id:
+            return {"ok": False, "error": "finalize_drain requires `run_id`."}
+        deliver = bool(p.get("deliver", True))
+        scheduled = p.get("trigger") == "scheduled"
+        fin_argv = [*base_flags, "drain", "--release", release, "--finalize-run", run_id, "--json"]
+        if deliver:
+            fin_argv.append("--deliver")
+        if scheduled:
+            fin_argv.insert(0, "--scheduled")
+        code, out = _invoke_cli_json(fin_argv)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "approve_gate":

@@ -107,6 +107,7 @@ export function createAppServer({
     new ReleaseBridge({
       getReleaseAgentRoot,
       getRunsRoot,
+      acpBridge: bridge,
     });
 
   const releaseSseClients = new Set();

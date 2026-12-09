@@ -14,6 +14,8 @@ const MUTATING_METHODS = new Set([
   'resolve_readiness_item',
   'set_ccd',
   'drain',
+  'finalize_drain',
+  'record_diagnosis',
   'approve_gate',
   'deny_gate',
   'preview_write',
@@ -237,6 +239,123 @@ export function resolvePythonRpcCommand({ releaseAgentRoot, runsRoot }) {
 }
 
 /**
+ * Build a strictly read-only, evidence-grounded prompt for Copilot/Agency AI Root-Cause Triage.
+ * Supplies the live release context, ADO timeline/child-build/log excerpts, matched pipeline YAML
+ * snippets, and step knowledge so the LLM produces concrete, plain-English ADO/Console actions.
+ */
+export function buildAiDiagnosisPrompt(evidence = {}, item = {}) {
+  const compactEvidence = {
+    release: evidence.release || evidence.release_context?.release_id || '',
+    release_context: evidence.release_context || {},
+    step: evidence.step || `${item.phase || ''}.${item.step || ''}`,
+    step_name: evidence.step_name || item.step_name || '',
+    step_note: evidence.step_note || '',
+    diagnosis_kind: evidence.diagnosis_kind || 'pipeline_failure',
+    rc_context: evidence.rc_context || {},
+    sibling_context: evidence.sibling_context || {},
+    step_knowledge: evidence.step_knowledge || {},
+    pipeline_knowledge: evidence.pipeline_knowledge || {},
+    matched_yaml_files: (evidence.matched_yaml_files || []).slice(0, 3),
+    matched_yaml_snippets: Object.fromEntries(
+      Object.entries(evidence.matched_yaml_snippets || {})
+        .slice(0, 2)
+        .map(([k, v]) => [k, String(v || '').slice(0, 1200)])
+    ),
+    builds: (evidence.builds || []).slice(0, 2).map((b) => ({
+      label: b.label,
+      build_id: b.build_id,
+      build_url: b.build_url,
+      succeeded_stages_count: (b.succeeded_stages || []).length,
+      root_failed_stages: (b.root_failed_stages || []).slice(0, 3),
+      consequence_failed_stages: (b.consequence_failed_stages || []).slice(0, 3),
+      failed_tasks: (b.failed_tasks || []).slice(0, 3).map((t) => ({
+        stage_name: t.stage_name,
+        task_name: t.task_name,
+        issues: (t.issues || []).slice(0, 3),
+        log_excerpt: (t.log_excerpt || []).slice(-18),
+        task_log_url: t.task_log_url,
+      })),
+      child_builds: (b.child_builds || []).slice(0, 2).map((cb) => ({
+        label: cb.label,
+        project: cb.project,
+        build_id: cb.build_id,
+        build_url: cb.build_url,
+        failed_tasks: (cb.failed_tasks || []).slice(0, 2).map((ct) => ({
+          stage_name: ct.stage_name,
+          task_name: ct.task_name,
+          issues: (ct.issues || []).slice(0, 3),
+          log_excerpt: (ct.log_excerpt || []).slice(-18),
+          task_log_url: ct.task_log_url,
+        })),
+      })),
+    })),
+    test_clusters: evidence.test_clusters || null,
+  };
+
+  return [
+    'You are the Android Auth Release Triage Assistant running in STRICTLY READ-ONLY mode.',
+    'Do NOT call any write tools, do NOT send emails/Teams messages, and do NOT modify files or pipelines.',
+    'Analyze the structured release & pipeline evidence below and produce a concise, concrete root-cause diagnosis.',
+    '',
+    'OPERATIONAL RULES (MANDATORY):',
+    '1. Identify the TRUE earliest root cause (ignore downstream consequence stages like Aria Telemetry Traffic Validation when earlier stages failed).',
+    '2. Follow cross-org child builds (e.g., office/OneAuth) and extract the exact Gradle/Maven/HTTP/feed/test error — never just parrot "Script failed with exit code: 1" or "N stages never ran".',
+    '3. Classify `failure_nature` accurately: "transient_infra" (Gradle exit code -1, daemon kill, gitVersion/checkout flake, 1ES VM/network/502-504/OOM/timeout), "deterministic_blocker" (5,000-version feed limit, 409 conflict, 403/401 permissions, compile/lint/code bug, missing secret), or "unknown".',
+    '4. Give CONCRETE, PLAIN-ENGLISH actions for Azure DevOps / Release Console:',
+    '   - For transient flakes or late-stage MRWP stages (Generate Test Apps, Broker APKs, UI/Stress tests), recommend clicking **Retry stage** in Azure DevOps FIRST (keeps both legs on the current RC).',
+    '   - For 5,000-version Azure Artifacts limits, explicitly tell the user to prune old `-1ESdev`/`-dev` versions in `IdentityDivision / AndroidADAL` (and coordinate with `office / OneAuth` if needed), then click **Retry stage**.',
+    '   - Only recommend advancing to RC(N+1) by re-running Stage `Trigger RC Testing` on the Release Orchestrator in Azure DevOps when code/branch/version commits changed or `-rc<N>-*` packages already collided.',
+    '   - NEVER output raw Python CLI commands (no `python -m orchestrator.cli`, no `retrigger-rc --release`).',
+    '',
+    'Respond with ONLY a single valid JSON object (no markdown fences, no commentary) with this exact schema:',
+    '{"headline":"...","root_cause":"...","failure_nature":"transient_infra|deterministic_blocker|unknown","confidence":"high|medium|low","evidence":["..."],"recommended_actions":["..."]}',
+    '',
+    'EVIDENCE JSON:',
+    JSON.stringify(compactEvidence),
+  ].join('\n');
+}
+
+/**
+ * Parse a strict JSON AI diagnosis object from Copilot's text response (tolerates ```json fences).
+ */
+export function parseAiDiagnosisResponse(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return null;
+  const fenced = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : txt;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1));
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!String(parsed.headline || '').trim() || !String(parsed.root_cause || '').trim()) return null;
+    const confidence = ['high', 'medium', 'low'].includes(String(parsed.confidence || '').toLowerCase())
+      ? String(parsed.confidence).toLowerCase()
+      : 'medium';
+    const failureNature = ['transient_infra', 'deterministic_blocker', 'unknown'].includes(
+      String(parsed.failure_nature || '').toLowerCase()
+    )
+      ? String(parsed.failure_nature).toLowerCase()
+      : 'unknown';
+    return {
+      headline: String(parsed.headline).trim(),
+      root_cause: String(parsed.root_cause).trim(),
+      failure_nature: failureNature,
+      confidence,
+      evidence: Array.isArray(parsed.evidence)
+        ? parsed.evidence.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6)
+        : [],
+      recommended_actions: Array.isArray(parsed.recommended_actions)
+        ? parsed.recommended_actions.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 5)
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Persistent warm bridge to `python -m orchestrator.cli console-rpc --stdio`,
  * `.release-runs/` debounced file watcher, owner-alert differ, and `07:00-19:00/2h` scheduler.
  */
@@ -245,6 +364,9 @@ export class ReleaseBridge extends EventEmitter {
     getReleaseAgentRoot,
     getRunsRoot,
     rpcHandler = null,
+    acpBridge = null,
+    aiDiagnoser = null,
+    aiDiagnosisTimeoutMs = 60_000,
     spawnImpl = spawn,
     schedulerIntervalMs = 60_000,
     watchDebounceMs = 180,
@@ -254,6 +376,9 @@ export class ReleaseBridge extends EventEmitter {
     this.getReleaseAgentRoot = getReleaseAgentRoot;
     this.getRunsRoot = getRunsRoot;
     this.rpcHandler = rpcHandler;
+    this.acpBridge = acpBridge;
+    this.aiDiagnoser = aiDiagnoser;
+    this.aiDiagnosisTimeoutMs = aiDiagnosisTimeoutMs;
     this.spawnImpl = spawnImpl;
     this.schedulerIntervalMs = schedulerIntervalMs;
     this.watchDebounceMs = watchDebounceMs;
@@ -507,27 +632,175 @@ export class ReleaseBridge extends EventEmitter {
     });
   }
 
-  /**
-   * Invoke a `console-rpc` method on the warm Python worker (auto-restarting if needed).
-   */
-  async call(method, params = {}, { emitUpdates = true } = {}) {
-    let res;
+  async _invokeRpc(method, params = {}) {
     if (this.rpcHandler) {
-      res = await this.rpcHandler(method, params);
-    } else {
-      await this.ensureWorker();
+      return this.rpcHandler(method, params);
+    }
+    await this.ensureWorker();
+    try {
+      return await this._sendRawRpc(method, params);
+    } catch (err) {
+      // Auto-restart once transparently if the worker exited between calls
+      const isReadOnly = method === 'ping' || method === 'list_releases' || method === 'snapshot';
+      if (!this.child && isReadOnly) {
+        await this.ensureWorker();
+        return this._sendRawRpc(method, params);
+      }
+      throw err;
+    }
+  }
+
+  async _runSingleAiDiagnosis(evidence, item) {
+    if (typeof this.aiDiagnoser === 'function') {
+      return this.aiDiagnoser({ evidence, item, prompt: buildAiDiagnosisPrompt(evidence, item) });
+    }
+    if (!this.acpBridge) return null;
+
+    const promptText = buildAiDiagnosisPrompt(evidence, item);
+    const session = await this.acpBridge.createSession();
+    const sessionId = session?.sessionId;
+    if (!sessionId) return null;
+
+    let collected = '';
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
+        reject(new Error(`AI diagnosis timed out after ${this.aiDiagnosisTimeoutMs}ms`));
+      }, this.aiDiagnosisTimeoutMs);
+    });
+
+    try {
+      await Promise.race([
+        this.acpBridge.streamPrompt({
+          sessionId,
+          text: promptText,
+          onEvent: (evt) => {
+            if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
+              collected += evt.update.content?.text || '';
+            } else if (evt?.type === 'chunk' && typeof evt.text === 'string') {
+              collected += evt.text;
+            }
+          },
+        }),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return parseAiDiagnosisResponse(collected);
+  }
+
+  async _resolveAiDiagnosisHostWork(release, pendingHostWork = []) {
+    const diagItems = (Array.isArray(pendingHostWork) ? pendingHostWork : [])
+      .filter((w) => w && w.scope === 'ai_diagnosis' && w.phase && w.step)
+      .slice(0, 3);
+    for (const item of diagItems) {
+      let evidence = null;
+      let detLinks = [];
+      let failureReason = null;
       try {
-        res = await this._sendRawRpc(method, params);
-      } catch (err) {
-        // Auto-restart once transparently if the worker exited between calls
-        const isReadOnly = method === 'ping' || method === 'list_releases' || method === 'snapshot';
-        if (!this.child && isReadOnly) {
-          await this.ensureWorker();
-          res = await this._sendRawRpc(method, params);
+        const evRes = await this._invokeRpc('diagnose_step', {
+          release,
+          phase: item.phase,
+          step: item.step,
+          fetch_live_logs: true,
+        });
+        evidence = evRes?.evidence || null;
+        detLinks = Array.isArray(evidence?.direct_links)
+          ? evidence.direct_links
+          : Array.isArray(evidence?.deterministic_brief?.links)
+            ? evidence.deterministic_brief.links
+            : [];
+        if (!evRes?.ok || !evidence) {
+          failureReason = evRes?.error || 'Could not collect pipeline evidence for AI diagnosis.';
         } else {
-          throw err;
+          const parsed = await this._runSingleAiDiagnosis(evidence, item);
+          if (!parsed) {
+            failureReason = 'Copilot/Agency returned an empty or invalid JSON diagnosis response.';
+          } else {
+            const recRes = await this._invokeRpc('record_diagnosis', {
+              release,
+              phase: item.phase,
+              step: item.step,
+              signature: item.signature || evidence.failure_signature || '',
+              headline: parsed.headline,
+              root_cause: parsed.root_cause,
+              failure_nature: parsed.failure_nature,
+              confidence: parsed.confidence,
+              evidence: parsed.evidence,
+              recommended_actions: parsed.recommended_actions,
+              links: detLinks,
+              source: 'ai',
+            });
+            if (!recRes?.ok) {
+              failureReason = recRes?.error || 'AI diagnosis failed validation when saving.';
+            }
+          }
+        }
+      } catch (err) {
+        failureReason = err?.message || String(err);
+      }
+
+      // Surface AI failures explicitly (no silent deterministic fallback) so the owner always knows if AI is broken.
+      if (failureReason) {
+        this.stderrTail.push(`[ai-diagnosis error] ${item.phase}.${item.step}: ${failureReason}`);
+        if (this.stderrTail.length > 40) this.stderrTail.shift();
+        try {
+          await this._invokeRpc('record_diagnosis', {
+            release,
+            phase: item.phase,
+            step: item.step,
+            signature: item.signature || evidence?.failure_signature || '',
+            headline: `Copilot/Agency AI analysis did not complete for ${item.phase}.${item.step}`,
+            root_cause: failureReason,
+            failure_nature: 'unknown',
+            confidence: 'low',
+            evidence: [],
+            recommended_actions: [
+              'Verify Copilot/Agency is signed in and reachable, then rerun this step or open ✨ AI Assistance in Release Console.',
+              'Inspect the direct pipeline log links below in the meantime.',
+            ],
+            links: detLinks,
+            source: 'ai_unavailable',
+          });
+        } catch {
+          // Best-effort recording; still finalize the drain so alerts aren't lost.
         }
       }
+    }
+  }
+
+  /**
+   * Invoke a `console-rpc` method on the warm Python worker (auto-restarting if needed).
+   * When `drain` pauses in `awaiting_host_work` and a Copilot/Agency bridge is available,
+   * automatically runs read-only AI root-cause triage for newly blocked steps before finalizing.
+   */
+  async call(method, params = {}, { emitUpdates = true } = {}) {
+    const useAiDrain =
+      method === 'drain' &&
+      Boolean(this.acpBridge || this.aiDiagnoser) &&
+      params?.auto_finalize !== false &&
+      Boolean(params?.release);
+
+    let res = await this._invokeRpc(
+      method,
+      useAiDrain ? { ...params, auto_finalize: false } : params
+    );
+
+    if (
+      useAiDrain &&
+      res?.ok &&
+      res?.result?.status === 'awaiting_host_work' &&
+      res?.result?.run_id
+    ) {
+      await this._resolveAiDiagnosisHostWork(params.release, res.result.pending_host_work);
+      res = await this._invokeRpc('finalize_drain', {
+        release: params.release,
+        run_id: res.result.run_id,
+        deliver: params.deliver ?? true,
+        trigger: params.trigger,
+      });
     }
 
     const snap = res?.snapshot;

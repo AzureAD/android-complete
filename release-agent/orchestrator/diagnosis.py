@@ -142,6 +142,7 @@ _GENERIC_ERROR_PREFIXES = (
     "bash exited with code",
     "powershell exited with code",
     "subprocess.calledprocesserror",
+    "gradle execution for task(s)",
     "the process '",
 )
 
@@ -262,6 +263,10 @@ _TRANSIENT_INFRA_TOKENS: tuple[str, ...] = (
     "unable to use git.exe init",
     "git init failed",
     "-1073741502",
+    "failed with exit code -1",
+    "exit code -1",
+    "daemon disappeared",
+    "gradle build daemon disappeared",
     "connection reset",
     "econnreset",
     "etimedout",
@@ -276,10 +281,28 @@ _TRANSIENT_INFRA_TOKENS: tuple[str, ...] = (
     "device offline",
     "instrumentation run failed",
     "value cannot be null. (parameter 'gitversion')",
+    "outofmemoryerror",
+    "java heap space",
     "transient",
     "intermittent",
     "flakiness",
     "flaky",
+)
+
+# Late-stage MRWP stages (downstream of library publishing) that frequently hit transient
+# Gradle/1ES/device/artifact blips and are safe to retry in-place without bumping RC<N>.
+_MRWP_RETRY_FRIENDLY_STAGES: tuple[str, ...] = (
+    "generate test apps",
+    "pull broker apks",
+    "authenticator broker apk",
+    "company portal broker apk",
+    "link to windows",
+    "oneauthtestapp",
+    "pre-ui validation",
+    "ui automation",
+    "stress tests",
+    "native auth e2e",
+    "instrumented tests",
 )
 
 
@@ -1104,7 +1127,6 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
     ]
     is_mrwp_step = step_key in ("build_verify.mrwp_ecs", "build_verify.mrwp_local")
     orch_ref = f"Release Orchestrator #{orch_id}" if orch_id else "the Release Orchestrator"
-    retrigger_cmd = f"retrigger-rc --release {rel_id}"
 
     def _append_mrwp_recovery_actions(
         nature: str,
@@ -1113,39 +1135,96 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
         parent_bid: Any,
         stage_lbl: str,
         task_lbl: str,
+        error_text: str = "",
     ) -> None:
+        low_err = (error_text or "").lower()
+        low_stage = (stage_lbl or "").lower()
+        retry_friendly_stage = any(tok in low_stage for tok in _MRWP_RETRY_FRIENDLY_STAGES)
+
+        # 1. Specific known MRWP playbooks (concrete, plain-English ADO actions — zero raw CLI jargon)
+        if "more than the supported number of non-deleted versions" in low_err:
+            actions.append(
+                "Azure Artifacts hit the 5,000 non-deleted version limit for the package shown above. "
+                "Delete old nightly `-1ESdev` / `-dev` versions in `IdentityDivision / AndroidADAL` "
+                "(and ask the `office / OneAuth` feed owner to prune cached versions if still over 5,000)."
+            )
+            actions.append(
+                f"Once the version count is below 5,000, click **Retry stage** on `{stage_lbl}` in "
+                f"{parent_label} #{parent_bid} in Azure DevOps (no code change or new RC needed)."
+            )
+            return
+
+        if "409 conflict" in low_err or "already exists" in low_err:
+            actions.append(
+                f"An `-rc{cur_rc}-*` package or branch already exists and cannot be overwritten in place. "
+                f"Re-run Stage `Trigger RC Testing` on {orch_ref} in Azure DevOps so BOTH `RC{next_rc}-ECS` "
+                f"and `RC{next_rc}-Local` advance together to `RC{next_rc}`."
+            )
+            return
+
+        if "403 forbidden" in low_err or "401 unauthorized" in low_err or "access denied" in low_err:
+            actions.append(
+                f"Check service-connection / Azure Artifacts feed permissions for `{task_lbl}` "
+                "(e.g., expired PAT, Key Vault secret, or feed Contributor role)."
+            )
+            actions.append(
+                f"Once permissions are restored, click **Retry stage** on `{stage_lbl}` in "
+                f"{parent_label} #{parent_bid} in Azure DevOps."
+            )
+            return
+
+        # 2. Transient / Gradle daemon kill / checkout / agent flakes -> Retry stage FIRST
         if nature == "transient_infra":
             actions.append(
-                f"Investigate `{task_lbl}` logs to confirm this is an intermittent/transient infrastructure flake "
-                f"(1ES workspaces like `D:\\a\\1\\s` are ephemeral — do not attempt manual VM repair or standalone child-build reruns)."
+                f"**Try a simple retry first:** click **Retry stage** on `{stage_lbl}` in "
+                f"{parent_label} #{parent_bid} in Azure DevOps. This looks like a transient 1ES/Gradle/agent "
+                f"flake (hosted workspaces like `D:\\a\\1\\s` are ephemeral) — retrying in place is fast, safe, "
+                f"and keeps both legs on `RC{cur_rc}`."
             )
             if det_siblings:
                 actions.append(
-                    f"Resolve the outstanding deterministic blocker in {', '.join(det_siblings)} FIRST before re-running RC, "
+                    f"Resolve the non-transient blocker in {', '.join(det_siblings)} FIRST before re-running RC, "
                     f"so `RC{next_rc}` does not hit that unresolved issue."
                 )
             elif other_blocked_siblings:
                 actions.append(
-                    f"Verify the outstanding issue in {', '.join(other_blocked_siblings)} is also understood/resolved before re-running RC."
+                    f"Also check {', '.join(other_blocked_siblings)} — if both legs are just flaky, retry each failed stage in ADO."
                 )
             actions.append(
-                f"Once confirmed flaky (and any sibling blocker is resolved), re-run `RC{next_rc}` via `{retrigger_cmd}` "
-                f"(retries Stage `Trigger RC Testing` on {orch_ref}) — this runs BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` "
-                f"together to preserve strict RC-number parity (never queue a standalone single-leg MRWP run). "
-                f"Only use in-place 'Retry stage' on `{stage_lbl}` in {parent_label} #{parent_bid} if zero branch/config commits changed and both legs stay on `RC{cur_rc}`."
+                f"Only if retrying `{stage_lbl}` fails again with a real code/config fix needed: commit the fix to "
+                f"`working/release/*` and re-run Stage `Trigger RC Testing` on {orch_ref} in Azure DevOps so "
+                f"BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` advance together (never queue a single-leg MRWP run)."
             )
-        else:
+            return
+
+        # 3. Late-stage test-app / APK / UI stages with unknown exit codes -> Retry stage FIRST
+        if nature == "unknown" and retry_friendly_stage:
             actions.append(
-                f"Inspect & resolve the root error in `{task_lbl}`"
-                + (f" (and coordinate with {', '.join(det_siblings + other_blocked_siblings)})" if (det_siblings or other_blocked_siblings) else "")
-                + "."
+                f"**Try clicking Retry stage first** on `{stage_lbl}` in {parent_label} #{parent_bid} in Azure DevOps "
+                f"— `{stage_lbl}` runs after library publishing and frequently hits intermittent Gradle/1ES/download blips "
+                f"that clear on retry without needing `RC{next_rc}`."
             )
             actions.append(
-                f"Maintain strict RC-number parity: if your fix changes any branch/submodule/version (or if `-rc{cur_rc}-*` packages "
-                f"already published to the feed), re-run `RC{next_rc}` via `{retrigger_cmd}` (Stage `Trigger RC Testing` on {orch_ref}) "
-                f"so BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` advance together — never queue a standalone MRWP run for one leg. "
-                f"Only click 'Retry stage' on `{stage_lbl}` in {parent_label} #{parent_bid} if zero commits changed and both legs remain on `RC{cur_rc}`."
+                f"If the retry fails with the same error in `{task_lbl}`, open the direct log link below to diagnose the "
+                f"root cause. If a branch/code fix is required, commit it and re-run Stage `Trigger RC Testing` on "
+                f"{orch_ref} in Azure DevOps so both `RC{next_rc}-ECS` and `RC{next_rc}-Local` stay in sync."
             )
+            return
+
+        # 4. Deterministic code/config/compile blocker (or early library stage unknown failure)
+        coord = (
+            f" (and coordinate with {', '.join(det_siblings + other_blocked_siblings)})"
+            if (det_siblings or other_blocked_siblings) else ""
+        )
+        actions.append(
+            f"Open the direct log link for `{task_lbl}` to fix the underlying error{coord}."
+        )
+        actions.append(
+            f"If no code/branch commits changed (e.g., feed/infra fix only), click **Retry stage** on `{stage_lbl}` "
+            f"in {parent_label} #{parent_bid} in Azure DevOps. If your fix changes any branch, submodule, or version, "
+            f"re-run Stage `Trigger RC Testing` on {orch_ref} in Azure DevOps so BOTH `RC{next_rc}-ECS` and "
+            f"`RC{next_rc}-Local` advance together to `RC{next_rc}`."
+        )
 
     failure_nature = "unknown"
     if child_failed_tasks:
@@ -1195,6 +1274,7 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
                 parent_bid=parent_b["build_id"],
                 stage_lbl=parent_stage,
                 task_lbl=f"{child_lbl} #{child_b['build_id']} (`{child_t['task_name']}`)",
+                error_text=child_issue,
             )
         else:
             actions.append(
@@ -1241,6 +1321,7 @@ def build_deterministic_brief(evidence: dict[str, Any]) -> dict[str, Any]:
                 parent_bid=b0["build_id"],
                 stage_lbl=stage_retry_lbl,
                 task_lbl=str(t0["task_name"]),
+                error_text=first_issue,
             )
         else:
             actions.append(f"Open the failing task log (`{t0['task_name']}`) to verify whether the failure is transient or a branch/version/feed issue.")
@@ -1629,7 +1710,11 @@ def effective_diagnosis_for_step(
     *,
     fetch_live_logs: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Return the stored `ai_diagnosis` if fresh & non-redundant, else non-redundant deterministic fallback."""
+    """Return ONLY the stored AI diagnosis (`source: 'ai'` or `'ai_unavailable'`).
+
+    Never silently substitutes a deterministic fallback brief — if AI did not run,
+    returns `None` (or the explicit `ai_unavailable` notice) so AI issues are never masked.
+    """
     target_step = "rc_report_gate" if (phase_id == "build_verify" and step_id == "rc_report_notify") else step_id
     sig = compute_step_failure_signature(orch, runs_root, phase_id, target_step)
     if not sig:
@@ -1637,15 +1722,12 @@ def effective_diagnosis_for_step(
     step_def = orch.workflow.step(phase_id, target_step)
     sname = step_def.name if step_def else ""
     stored = stored_diagnosis(orch.state, phase_id, target_step, expected_signature=sig)
-    if stored is not None and not is_parroted_diagnosis(stored.get("headline", ""), stored.get("root_cause", ""), sname):
+    if stored is not None and (
+        stored.get("source") == "ai_unavailable"
+        or not is_parroted_diagnosis(stored.get("headline", ""), stored.get("root_cause", ""), sname)
+    ):
         return stored
-    ev = collect_step_evidence(
-        orch, runs_root, config_path, phase_id, target_step, fetch_live_logs=fetch_live_logs
-    )
-    det = ev.get("deterministic_brief")
-    if not isinstance(det, dict) or det.get("is_redundant_fallback"):
-        return None
-    return det
+    return None
 
 
 def record_step_diagnosis(
@@ -1753,7 +1835,24 @@ def format_diagnosis_markdown(diag: dict[str, Any], *, indent: str = "  ") -> li
     """Render a compact Markdown triage sub-block for Release Console / `/release-agent status`."""
     if not isinstance(diag, dict) or not diag.get("headline"):
         return []
-    src_badge = "🤖 AI Triage" if diag.get("source") == "ai" else "🔍 Auto-Triage"
+    src = diag.get("source")
+    if src == "ai_unavailable":
+        lines = [
+            f"{indent}- **⚠️ AI Root-Cause Triage Unavailable:** {diag['headline']}",
+            f"{indent}  - **Reason:** {diag.get('root_cause') or 'Copilot/Agency AI analysis failed.'}",
+        ]
+        actions = diag.get("recommended_actions") or []
+        if actions:
+            lines.append(f"{indent}  - **What to check:** {' -> '.join(actions[:3])}")
+        links = [
+            f"[{lnk['name']}]({lnk['url']})"
+            for lnk in (diag.get("links") or [])
+            if isinstance(lnk, dict) and lnk.get("name") and lnk.get("url")
+        ]
+        if links:
+            lines.append(f"{indent}  - **Direct logs:** {' · '.join(links)}")
+        return lines
+    src_badge = "🤖 AI Triage" if src == "ai" else "🔍 Auto-Triage"
     conf = str(diag.get("confidence") or "medium").upper()
     lines = [
         f"{indent}- **{src_badge} ({conf} confidence):** {diag['headline']}",
@@ -1778,9 +1877,35 @@ def format_diagnosis_html(diag: dict[str, Any], *, title_prefix: str = "") -> st
     """Render an Outlook-safe HTML callout card for CTA emails and the RC Verification email."""
     if not isinstance(diag, dict) or not diag.get("headline"):
         return ""
-    src_badge = "AI Root-Cause Triage" if diag.get("source") == "ai" else "Automated Failure Triage"
-    conf = escape(str(diag.get("confidence") or "medium").upper())
+    src = diag.get("source")
     prefix = f"{escape(title_prefix)} &mdash; " if title_prefix else ""
+    links_html = " &middot; ".join(
+        f'<a href="{escape(str(lnk["url"]), quote=True)}" style="color:#175CD3;">{escape(str(lnk["name"]))}</a>'
+        for lnk in (diag.get("links") or [])
+        if isinstance(lnk, dict) and lnk.get("name") and lnk.get("url")
+    )
+    lnk_block = f"<div style=\"margin-top:6px;\"><b>Direct logs:</b> {links_html}</div>" if links_html else ""
+    if src == "ai_unavailable":
+        act_items = "".join(
+            f"<li style=\"margin:2px 0;\">{escape(str(act))}</li>"
+            for act in (diag.get("recommended_actions") or [])[:4]
+        )
+        act_block = (
+            f"<div style=\"margin-top:6px;\"><b>What to check:</b>"
+            f"<ol style=\"margin:4px 0 0 18px;padding:0;\">{act_items}</ol></div>"
+            if act_items else ""
+        )
+        return (
+            "<div style=\"margin:8px 0 10px;padding:10px 12px;background:#FEF3F2;"
+            "border-left:3px solid #D92D20;font-family:-apple-system,Segoe UI,Arial,sans-serif;"
+            "font-size:13px;color:#7A271A;\">"
+            f"<div><b>⚠️ {prefix}AI Root-Cause Triage Unavailable:</b> "
+            f"<b>{escape(str(diag['headline']))}</b></div>"
+            f"<div style=\"margin-top:4px;\"><b>Reason:</b> {escape(str(diag.get('root_cause') or ''))}</div>"
+            f"{act_block}{lnk_block}</div>"
+        )
+    src_badge = "AI Root-Cause Triage" if src == "ai" else "Automated Failure Triage"
+    conf = escape(str(diag.get("confidence") or "medium").upper())
     ev_items = "".join(
         f"<li style=\"margin:2px 0;\">{escape(str(ev))}</li>"
         for ev in (diag.get("evidence") or [])[:4]
@@ -1788,11 +1913,6 @@ def format_diagnosis_html(diag: dict[str, Any], *, title_prefix: str = "") -> st
     act_items = "".join(
         f"<li style=\"margin:2px 0;\">{escape(str(act))}</li>"
         for act in (diag.get("recommended_actions") or [])[:4]
-    )
-    links_html = " &middot; ".join(
-        f'<a href="{escape(str(lnk["url"]), quote=True)}" style="color:#175CD3;">{escape(str(lnk["name"]))}</a>'
-        for lnk in (diag.get("links") or [])
-        if isinstance(lnk, dict) and lnk.get("name") and lnk.get("url")
     )
     ev_block = (
         f"<div style=\"margin-top:6px;\"><b>Key evidence:</b>"
@@ -1804,7 +1924,6 @@ def format_diagnosis_html(diag: dict[str, Any], *, title_prefix: str = "") -> st
         f"<ol style=\"margin:4px 0 0 18px;padding:0;\">{act_items}</ol></div>"
         if act_items else ""
     )
-    lnk_block = f"<div style=\"margin-top:6px;\"><b>Direct logs:</b> {links_html}</div>" if links_html else ""
     return (
         "<div style=\"margin:8px 0 10px;padding:10px 12px;background:#F8FAFC;"
         "border-left:3px solid #1570EF;font-family:-apple-system,Segoe UI,Arial,sans-serif;"
@@ -1905,49 +2024,47 @@ def synthesize_rc_recovery_plan(
     det_legs = [lg for lg in legs if lg["nature"] == "deterministic_blocker"]
     unknown_legs = [lg for lg in legs if lg["nature"] == "unknown"]
 
+    orch_label = f"Release Orchestrator #{orch_id}" if orch_id else "the Release Orchestrator"
     steps_plan: list[str] = []
     if transient_legs and (det_legs or unknown_legs):
         t_names = ", ".join(lg["name"] for lg in transient_legs)
         other_legs = det_legs + unknown_legs
         d_names = ", ".join(lg["name"] for lg in other_legs)
         steps_plan.append(
-            f"Resolve outstanding issue(s) first ({d_names}): before re-running RC, fix the non-transient "
-            f"blocker(s) so `RC{next_rc}` does not hit the same failure (an upstream abort on {t_names} can "
-            f"also mask downstream stages)."
+            f"Resolve outstanding issue(s) first ({d_names}): fix the non-transient blocker(s) before deciding "
+            f"whether to retry in place or advance to `RC{next_rc}`."
         )
         steps_plan.append(
-            f"Investigate & confirm flakiness on {t_names}: if confirmed intermittent, re-run `RC{next_rc}` "
-            f"once step 1 is resolved via `{retrigger_cmd}` (retries Stage `Trigger RC Testing` on "
-            f"{'Release Orchestrator #' + orch_id if orch_id else 'the Release Orchestrator'}). This runs "
-            f"BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` (plus Authenticator `-rc{next_rc}-ecs`) together "
-            f"so RC numbers never diverge."
+            f"For the transient flake on {t_names}: if no code/branch commits changed, click **Retry stage** "
+            f"in Azure DevOps to keep both legs on `RC{cur_rc}`. If a code/branch fix was needed, re-run Stage "
+            f"`Trigger RC Testing` on {orch_label} in Azure DevOps so BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` "
+            f"advance together."
         )
     elif transient_legs:
         t_names = ", ".join(lg["name"] for lg in transient_legs)
         steps_plan.append(
-            f"Investigate {t_names} to confirm the failure is an intermittent/transient flake."
+            f"**Start with a simple retry in Azure DevOps:** click **Retry stage** on the failed stage(s) for "
+            f"{t_names}. Because zero code/branch commits changed, retrying in place is fast and keeps both legs on `RC{cur_rc}`."
         )
         steps_plan.append(
-            f"If confirmed flaky, you can re-run `RC{next_rc}` via `{retrigger_cmd}` (retries Stage "
-            f"`Trigger RC Testing` on {'Release Orchestrator #' + orch_id if orch_id else 'the Release Orchestrator'}), "
-            f"which runs BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` together to maintain strict RC-number parity."
+            f"Only if the retry fails again and requires a branch/config fix: commit the fix and re-run Stage "
+            f"`Trigger RC Testing` on {orch_label} in Azure DevOps so BOTH `RC{next_rc}-ECS` and `RC{next_rc}-Local` advance together."
         )
     else:
         b_names = ", ".join(lg["name"] for lg in legs)
         steps_plan.append(
-            f"Resolve all root-cause blocker(s) across {b_names} first."
+            f"Resolve the root-cause blocker(s) across {b_names} first (or try **Retry stage** in Azure DevOps if the log shows a transient blip)."
         )
         steps_plan.append(
-            f"If the fix modifies any branch/submodule/version (or if `-rc{cur_rc}-*` packages already published), "
-            f"re-run `RC{next_rc}` via `{retrigger_cmd}` (Stage `Trigger RC Testing` on "
-            f"{'Release Orchestrator #' + orch_id if orch_id else 'the Release Orchestrator'}) so BOTH "
-            f"`RC{next_rc}-ECS` and `RC{next_rc}-Local` advance together without RC-number disparity."
+            f"If your fix modifies any branch, submodule, or version (or if `-rc{cur_rc}-*` packages already published), "
+            f"re-run Stage `Trigger RC Testing` on {orch_label} in Azure DevOps so BOTH `RC{next_rc}-ECS` and "
+            f"`RC{next_rc}-Local` advance together."
         )
 
     steps_plan.append(
-        f"Avoid RC-number disparity: NEVER queue a standalone single-leg MRWP (`2519`) or Authenticator (`475778`) "
-        f"build with a mismatched RC number. In-place 'Retry stage' inside an existing `RC{cur_rc}` MRWP run is "
-        f"safe ONLY when zero branch/config commits changed and both ECS & Local remain on `RC{cur_rc}`."
+        f"Keep ECS and Local on the same RC number: NEVER queue a standalone single-leg MRWP (`2519`) or Authenticator "
+        f"(`475778`) build with a mismatched RC number. Retrying a failed stage inside an existing `RC{cur_rc}` run is "
+        f"always safe when zero code commits changed."
     )
 
     return {
