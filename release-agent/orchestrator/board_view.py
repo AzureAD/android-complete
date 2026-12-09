@@ -61,6 +61,9 @@ def _pass_rate_chip(lane: dict[str, Any] | None, label_prefix: str) -> dict[str,
         pct = round(100.0 * passed / total, 1)
         pct_txt = f" ({pct:g}%)"
     if complete is False:
+        never_ran = lane.get("never_ran") or []
+        if never_ran or failed_cnt > 0:
+            return {"label": f"{label_prefix} #{rid} Aborted", "tone": "danger", "run_id": rid, "url": url}
         return {"label": f"{label_prefix} #{rid} Running", "tone": "active", "run_id": rid, "url": url}
     if failed_cnt > 0:
         return {"label": f"{label_prefix} #{rid} ({failed_cnt} fail)", "tone": "danger", "run_id": rid, "url": url}
@@ -125,6 +128,7 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         "id": "mrwp",
         "title": "MRWP (Local & ECS)",
         "version_n": broker_ver,
+        "rc_iteration": rc.get("rc"),
         "chip": {"text": f"v(N): {broker_ver}" if broker_ver else "v(N): TBD", "tone": "version"},
         "ecs": _pass_rate_chip(ecs_lane, "ECS"),
         "local": _pass_rate_chip(local_lane, "Local"),

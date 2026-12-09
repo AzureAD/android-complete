@@ -77,10 +77,20 @@ def verify_mrwp(context, provider):
             return Blocked(f"{label}: could not read build status ({_bdetail}).", links=links)
     if bstatus is None:
         return Blocked(f"{label}: build status is unknown; retry verification.", links=links)
+    rc_tag = f"(RC{rc_num}) " if rc_num is not None else ""
     if bstatus not in (MISSING, None) and bstatus != "completed":
+        in_flight_ev = stash_mrwp(
+            context,
+            provider,
+            {"run_id": mid, "complete": False, "status": bstatus},
+            rc=rc_num,
+        )
         return InProgress(
-            f"{label} run {mid} is still running (status: {bstatus}) — release-drainer checks "
-            f"every 2h and will re-evaluate the RC when it completes.", links=links)
+            f"{label} {rc_tag}run {mid} is still running (status: {bstatus}) — release-drainer checks "
+            f"every 2h and will re-evaluate the RC when it completes.",
+            links=links,
+            updates=(in_flight_ev,),
+        )
 
     # 2) stage-completion rule
     stages = context.input("stages", MISSING)
@@ -91,11 +101,28 @@ def verify_mrwp(context, provider):
             return Blocked(f"{label}: could not read stages for run {mid} ({detail}){hint}.", links=links)
     comp = P.stage_completion(stages)
     if not comp["complete"]:
+        aborted_ev = stash_mrwp(
+            context,
+            provider,
+            {
+                "run_id": mid,
+                "complete": False,
+                "ran": comp["ran"],
+                "total": comp["total"],
+                "failed_stages": comp["failed"],
+                "yellow_stages": comp["yellow"],
+                "never_ran": comp["never_ran"],
+            },
+            rc=rc_num,
+        )
         never = ", ".join(n for n in comp["never_ran"] if n) or "(unknown)"
         return Blocked(
-            f"{label} run {mid} did NOT run to completion — {len(comp['never_ran'])} stage(s) "
+            f"{label} {rc_tag}run {mid} did NOT run to completion — {len(comp['never_ran'])} stage(s) "
             f"never ran (pending/skipped/canceled): {never}. A stage that never ran means the "
-            f"pipeline aborted partway.{UNBLOCK_HELP}", links=links)
+            f"pipeline aborted partway.{UNBLOCK_HELP}",
+            links=links,
+            updates=(aborted_ev,),
+        )
 
     # 3) test summary (missing coverage holds collection; evaluated failures do not)
     tests = context.input("tests", MISSING)

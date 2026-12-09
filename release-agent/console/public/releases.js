@@ -718,8 +718,10 @@ export class ReleasesController {
     const snap = this.snapshot;
     this.els.releaseHeaderId.textContent = snap ? snap.release_id : 'Releases';
     if (snap) {
+      const rcNum = snap.top_cards?.orchestrator_pipeline?.rc_iteration ?? snap.top_cards?.mrwp?.rc_iteration;
+      const rcPart = rcNum != null ? ` · RC${rcNum}` : '';
       const haltedSuffix = snap.halted ? ` · ⏸ HALTED (${snap.halt_reason || 'Paused'})` : '';
-      this.els.releaseCcdLabel.textContent = `CCD ${snap.ccd || 'TBD'} · ${snap.done}/${snap.total} (${snap.percent}%)${haltedSuffix}`;
+      this.els.releaseCcdLabel.textContent = `CCD ${snap.ccd || 'TBD'}${rcPart} · ${snap.done}/${snap.total} (${snap.percent}%)${haltedSuffix}`;
     } else {
       this.els.releaseCcdLabel.textContent = 'No active release selected';
     }
@@ -847,7 +849,7 @@ export class ReleasesController {
       <div class="artifact-tile">
         <div class="artifact-label">
           <span>2. MRWP (Local &amp; ECS)</span>
-          <span class="mini-chip ver">${escapeHtml(c2.chip?.text || 'v(N): TBD')}</span>
+          ${c2.rc_iteration ? `<span class="mini-chip active">RC${escapeHtml(String(c2.rc_iteration))}</span>` : ''}
         </div>
         <div class="artifact-sub" style="margin-top:5px">
           ${renderLaneChip(c2.ecs)}
