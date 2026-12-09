@@ -1939,47 +1939,29 @@ test("runLocalVerificationGate routes pure-JVM common and broker tasks to common
     }
 });
 
-test("runPrObserver recovers from repairHost.apply patch errors via bounded patch-fix retry", async () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), "observer-patch-retry-"));
+test("runPrObserver accepts direct worktree repairs with Markdown summaries and Markdown GO reviews without rigid schemas", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "observer-direct-repair-"));
     try {
         mkdirSync(path.join(root, "common", ".git"), { recursive: true });
         const initialHead = "a".repeat(40);
         const pushedHead = "b".repeat(40);
-        const ambiguousRepair = {
-            verdict: "pass",
-            summary: "Fix import",
-            evidence: ["Foo.kt"],
-            files: [{ path: "Foo.kt", action: "write", content: "<<<<<<< SEARCH\nimport foo.Span\n=======\nimport foo.Span\nimport foo.Status\n>>>>>>> REPLACE" }],
-        };
-        const fixedRepair = {
-            verdict: "pass",
-            summary: "Fix import with surrounding context",
-            evidence: ["Foo.kt"],
-            files: [{ path: "Foo.kt", action: "write", content: "import foo.Span\nimport foo.Status\nclass Foo\n" }],
-        };
-        const context = ctx([ambiguousRepair, fixedRepair, passedReview], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
-        let applyAttempts = 0;
+        const context = ctx([
+            "Updated `Foo.kt` directly in the repair worktree to add the missing import.",
+            "VERDICT: GO\n\nVerified Foo.kt import fix resolves the compile error.",
+        ], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
+        let appliedSummary = "";
         let pushed = false;
         let currentHead = initialHead;
-        const finishedReasons = [];
         const repairHost = {
             firstIteration: 0,
             expectedHead: () => currentHead,
             acceptedHead: (sha) => sha === currentHead,
             prepare: async () => path.join(root, "common"),
-            apply: async ({ repairResult }) => {
-                applyAttempts++;
-                if (applyAttempts === 1) {
-                    const err = new Error("Repair file Foo.kt: Edit hunk #1 oldText matched multiple locations; include more surrounding context lines.");
-                    err.code = "invalid_implementation";
-                    throw err;
-                }
-                assert.equal(repairResult.summary, fixedRepair.summary);
-            },
+            apply: async ({ repairResult }) => { appliedSummary = repairResult.summary; },
             reviewContext: async () => ({ sourceBinding: { head: initialHead } }),
             verifyReview: async () => {},
             push: async () => { pushed = true; currentHead = pushedHead; return { pushed: true, pushedSha: pushedHead }; },
-            finishAttempt: async (_iteration, reason) => { finishedReasons.push(reason); },
+            finishAttempt: async () => { throw new Error("finishAttempt must not be called on passing repair"); },
         };
         let reads = 0;
         const result = await runPrObserver(context, {
@@ -1999,28 +1981,22 @@ test("runPrObserver recovers from repairHost.apply patch errors via bounded patc
                 : snapshot({ number: 42, reviewThreadsComplete: true, headRefOid: pushedHead }),
         });
         assert.equal(result.status, "ready-for-human-merge");
-        assert.equal(applyAttempts, 2);
+        assert.match(appliedSummary, /Updated `Foo\.kt` directly/);
         assert.equal(pushed, true);
-        assert.deepEqual(finishedReasons, []);
-        const patchFixCall = context.calls.find((call) => call.opts.label.includes("patch fix"));
-        assert.ok(patchFixCall, "Expected a targeted patch-fix builder call");
-        assert.match(patchFixCall.prompt, /Edit hunk #1 oldText matched multiple locations/);
+        assert.equal("schema" in context.calls[0].opts, false, "hosted repair builder omits rigid JSON schema");
+        assert.equal("schema" in context.calls[1].opts, false, "hosted repair reviewer omits rigid JSON schema");
     } finally {
         rmSync(root, { recursive: true, force: true });
     }
 });
 
-test("runPrObserver calls repairHost.finishAttempt when patch-apply retries are exhausted", async () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), "observer-patch-exhausted-"));
+test("runPrObserver fails closed and calls repairHost.finishAttempt when repairHost.apply rejects without patch-fix retries", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "observer-repair-failclosed-"));
     try {
         mkdirSync(path.join(root, "common", ".git"), { recursive: true });
-        const badRepair = {
-            verdict: "pass",
-            summary: "Bad patch",
-            evidence: ["Foo.kt"],
-            files: [{ path: "Foo.kt", action: "write", content: "<<<<<<< SEARCH\nmissing\n=======\nreplacement\n>>>>>>> REPLACE" }],
-        };
-        const context = ctx([badRepair, badRepair, badRepair], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
+        const context = ctx([
+            { verdict: "pass", summary: "No files edited.", evidence: [] },
+        ], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
         let applyAttempts = 0;
         const finishedAttempts = [];
         const head = "a".repeat(40);
@@ -2031,7 +2007,7 @@ test("runPrObserver calls repairHost.finishAttempt when patch-apply retries are 
             prepare: async () => path.join(root, "common"),
             apply: async () => {
                 applyAttempts++;
-                const err = new Error("Repair file Foo.kt: Edit hunk #1 oldText was not found in the baseline file.");
+                const err = new Error("Code implementation must modify at least one file.");
                 err.code = "invalid_implementation";
                 throw err;
             },
@@ -2048,21 +2024,21 @@ test("runPrObserver calls repairHost.finishAttempt when patch-apply retries are 
                 slug: "AzureAD/microsoft-authentication-library-common-for-android",
                 baseBranch: "dev",
                 repository: "common",
-                headSha: "a".repeat(40),
+                headSha: head,
                 headBranch: "feature",
             },
             exec: mockedObserverGit,
             fetchPrSnapshot: () => snapshot({
                 number: 42,
                 reviewThreadsComplete: true,
-                headRefOid: "a".repeat(40),
+                headRefOid: head,
                 prBuilds: [{ id: 77, status: "completed", result: "failed", failedTasks: [{ name: "Compile", excerpt: ["Foo.kt:12 Unresolved reference"] }] }],
             }),
         });
-        assert.equal(applyAttempts, 3, "Initial attempt plus 2 bounded patch-fix retries");
+        assert.equal(applyAttempts, 1, "No patch-fix retry loop should run");
         assert.equal(finishedAttempts.length, 1);
         assert.equal(finishedAttempts[0].iteration, 0);
-        assert.match(finishedAttempts[0].reason, /^patch-apply-failed: .*Edit hunk #1 oldText was not found/);
+        assert.match(finishedAttempts[0].reason, /^repair-apply-failed:/);
         assert.equal(result.status, "max-iterations-reached");
     } finally {
         rmSync(root, { recursive: true, force: true });

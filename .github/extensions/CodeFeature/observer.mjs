@@ -35,6 +35,7 @@ const {
     assertNoStagedLocalSdkConfiguration,
     discoverChangedFilesFromGit,
     ensureIsolatedTargetWorktree,
+    extractTrailingJsonMetadata,
     isDefinitiveCodeOrTestFailure,
     pauseForHelp,
     resolveGitHubAccount,
@@ -66,13 +67,95 @@ function loadObserverAgentPrompt(agentName, fallbackPrompt = "") {
 
 export const OBSERVER_AGENT = "pr-observer";
 export const MAX_OBSERVER_ITERATIONS = 2;
-export const MAX_REPAIR_PATCH_RETRIES = 2;
 
-function isRepairPatchApplyError(error) {
-    if (!error) return false;
-    if (error.code === "invalid_implementation") return true;
-    const message = error instanceof Error ? error.message : String(error);
-    return /Edit hunk|SEARCH\/REPLACE|Baseline file/i.test(message);
+function normalizeRepairBuilderResult(raw) {
+    if (record(raw)) {
+        const verdict = typeof raw.verdict === "string"
+            ? raw.verdict.trim().toLowerCase()
+            : raw.pass === false
+                ? "blocked"
+                : "pass";
+        return {
+            ...raw,
+            verdict,
+            summary: typeof raw.summary === "string" ? raw.summary : "",
+            evidence: Array.isArray(raw.evidence) ? raw.evidence.filter(nonempty) : [],
+        };
+    }
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const extracted = extractTrailingJsonMetadata(trimmed);
+    if (record(extracted)) {
+        const prose = trimmed.replace(/```(?:json)?\s*[\s\S]*?```\s*$/i, "").trim();
+        return normalizeRepairBuilderResult({
+            ...extracted,
+            summary: nonempty(extracted.summary) ? extracted.summary : prose,
+        });
+    }
+    const blocked = /^\s*(?:\*{0,2})VERDICT(?:\*{0,2})\s*:\s*BLOCKED\b/im.test(trimmed);
+    return {
+        verdict: blocked ? "blocked" : "pass",
+        summary: trimmed,
+        evidence: [],
+    };
+}
+
+function normalizeRepairReviewResult(raw) {
+    if (record(raw)) {
+        const rawVerdict = typeof raw.verdict === "string"
+            ? raw.verdict.trim().toLowerCase()
+            : typeof raw.pass === "boolean"
+                ? (raw.pass ? "pass" : "repair")
+                : null;
+        if (!rawVerdict) return null;
+        const findings = Array.isArray(raw.findings)
+            ? raw.findings
+                .map((item) => nonempty(item) ? item.trim() : (record(item) ? [item.issue, item.evidence, item.requiredChange, item.description].find(nonempty)?.trim() : ""))
+                .filter(nonempty)
+            : [];
+        const passed = (rawVerdict === "pass" || rawVerdict === "go") && findings.length === 0;
+        return {
+            ...raw,
+            verdict: passed ? "pass" : rawVerdict === "blocked" ? "blocked" : "repair",
+            summary: typeof raw.summary === "string" ? raw.summary : "",
+            findings,
+            evidence: Array.isArray(raw.evidence) ? raw.evidence.filter(nonempty) : [],
+        };
+    }
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const extracted = extractTrailingJsonMetadata(trimmed);
+    if (record(extracted)) return normalizeRepairReviewResult(extracted);
+    const verdictMatch = trimmed.match(/^\s*(?:\*{0,2})VERDICT(?:\*{0,2})\s*:\s*(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|BLOCKED)\b/im);
+    if (!verdictMatch) return null;
+    const token = verdictMatch[1].toUpperCase().replace(/\s+/g, "-");
+    const rawVerdict = token === "GO" || token === "PASS" ? "pass" : token === "BLOCKED" ? "blocked" : "repair";
+    const findings = [];
+    let inFindings = false;
+    for (const line of trimmed.split(/\r?\n/)) {
+        if (/^\s*(?:#{1,4}\s*|\*{0,2})(?:findings|issues|defects|required changes)(?:\*{0,2})\s*:?\s*$/i.test(line)) {
+            inFindings = true;
+            continue;
+        }
+        if (/^\s*#{1,4}\s+/.test(line)) {
+            inFindings = false;
+            continue;
+        }
+        const bullet = line.match(/^\s*(?:[-*+]|\d+[.)])\s+(.+)$/);
+        if (!bullet) continue;
+        const textItem = bullet[1].trim();
+        if (!textItem || /^(?:none|no findings|n\/a|nil)\.?$/i.test(textItem)) continue;
+        if (inFindings || rawVerdict !== "pass") findings.push(textItem);
+    }
+    const passed = rawVerdict === "pass" && findings.length === 0;
+    return {
+        verdict: passed ? "pass" : rawVerdict === "blocked" ? "blocked" : "repair",
+        summary: trimmed.split(/\r?\n/).find((l) => l.trim() && !/^\s*(?:\*{0,2})VERDICT/i.test(l))?.trim() || trimmed.slice(0, 300),
+        findings,
+        evidence: [],
+    };
 }
 export const DEFAULT_CI_POLL_INTERVAL_MS = 60_000;
 export const DEFAULT_MAX_CI_POLL_ATTEMPTS = 60;
@@ -2031,10 +2114,10 @@ Only classify a CI test failure as "needs-owner-decision" for a pre-existing bas
         }
 
         dependencies.onRepairAttempt?.();
-        let repairResult = await step(`repair-${iteration}`, async () => {
+        const rawRepairResult = await step(`repair-${iteration}`, async () => {
             ctx.signal?.throwIfAborted();
             const execution = ctx.agent(
-                `${repairHost ? "You are a read-only structured repair author. In files[].content, prefer compact SEARCH/REPLACE blocks (`<<<<<<< SEARCH\\n<exact existing lines>\\n=======\\n<replacement lines>\\n>>>>>>> REPLACE`) for existing modified files instead of re-emitting entire large files (provide full file content only for brand-new or very short files); the application expands them and performs all Git/verification/provider operations. Do not execute commands or mutate files yourself.\n" : ""}Read and follow these repository skill guides: ${builderGuides.join(", ")}.
+                `${repairHost ? "Edit files directly inside the active repair worktree (`DATA.repositoryRoot`) using `software_factory_edit_file`, `software_factory_write_file`, and `software_factory_delete_file`. Do NOT emit SEARCH/REPLACE blocks or full-file `files[].content` dumps; return a concise Markdown or JSON summary (`{ verdict, summary, evidence }`). The application performs all Git, verification, and provider operations.\n" : ""}Read and follow these repository skill guides: ${builderGuides.join(", ")}.
 Apply a surgical tactical fix in ${target.repository} for the reported PR findings (${observation.repairKind}):
 ${(observation.actionableFindings || []).map((f) => `- ${f}`).join("\n")}
 Follow Android Auth PR maintenance rules:
@@ -2047,7 +2130,7 @@ Do not broaden scope or push directly.\nDATA:\n${JSON.stringify({ pr: parsedPr, 
                 {
                     label: `Tactical repair (round ${iteration + 1})`,
                     agent: BUILDER_AGENT,
-                    schema: repairHost?.builderSchema || slimResultSchema,
+                    ...(repairHost ? {} : { schema: slimResultSchema }),
                 },
             );
             const [result] = await Promise.all([execution, recordMilestone(ctx, {
@@ -2059,63 +2142,18 @@ Do not broaden scope or push directly.\nDATA:\n${JSON.stringify({ pr: parsedPr, 
             })]);
             return result;
         });
-        let patchApplyFailed = false;
-        if (repairHost && record(repairResult) && repairResult.verdict !== "blocked") {
-            let lastPatchError = null;
-            let applied = false;
-            for (let attempt = 0; attempt <= MAX_REPAIR_PATCH_RETRIES; attempt++) {
-                try {
-                    await repairHost.apply({ iteration, repairResult, snapshot });
-                    applied = true;
-                    break;
-                } catch (error) {
-                    if (!isRepairPatchApplyError(error)) throw error;
-                    lastPatchError = error instanceof Error ? error.message : String(error);
-                    if (attempt >= MAX_REPAIR_PATCH_RETRIES) break;
-                    log(`Repair patch apply failed in round ${iteration + 1} (attempt ${attempt + 1}/${MAX_REPAIR_PATCH_RETRIES + 1}): ${lastPatchError}. Requesting patch-format fix...`);
-                    repairResult = await step(`repair-${iteration}-patch-fix-${attempt + 1}`, async () => {
-                        ctx.signal?.throwIfAborted();
-                        return ctx.agent(
-                            `Your previous tactical repair proposal in ${target.repository} failed to apply to the baseline worktree with this exact patch error:\n${lastPatchError}\n\n` +
-                            `Fix ONLY the patch/edit format for the failing file(s) so every edit applies cleanly to the baseline worktree:\n` +
-                            `- Provide unique multi-line surrounding context in \`<<<<<<< SEARCH\\n<exact existing lines>\\n=======\\n<replacement lines>\\n>>>>>>> REPLACE\` blocks (or provide full file content for any failing file).\n` +
-                            `- Keep the exact same tactical fix scope and return the complete files[] array required for this repair (do not drop other files from the repair).\n` +
-                            `- Do not execute commands or mutate files yourself.\nDATA:\n` +
-                            JSON.stringify({
-                                pr: parsedPr,
-                                observation,
-                                snapshot,
-                                repositoryRoot: repoRoot,
-                                patchError: lastPatchError,
-                                previousRepairProposal: repairResult,
-                            }),
-                            {
-                                label: `Tactical repair patch fix (round ${iteration + 1}, retry ${attempt + 1})`,
-                                agent: BUILDER_AGENT,
-                                schema: repairHost?.builderSchema || slimResultSchema,
-                            },
-                        );
-                    });
-                    if (!record(repairResult) || repairResult.verdict === "blocked") {
-                        break;
-                    }
-                }
-            }
-            if (!applied && record(repairResult) && repairResult.verdict !== "blocked") {
-                log(`Repair patch apply failed after ${MAX_REPAIR_PATCH_RETRIES} patch-fix retry attempt(s) in round ${iteration + 1}: ${lastPatchError}`);
-                await repairHost.finishAttempt(iteration, `patch-apply-failed: ${lastPatchError}`);
-                patchApplyFailed = true;
-            }
-        }
-        if (patchApplyFailed) continue;
+        const repairResult = normalizeRepairBuilderResult(rawRepairResult);
 
         if (!record(repairResult) || repairResult.verdict === "blocked") {
             const blockerSummary = repairResult?.summary || "Tactical repair blocked.";
             const combinedInfraText = [
                 blockerSummary,
-                ...(Array.isArray( repairResult?.evidence) ? repairResult.evidence : []),
+                ...(Array.isArray(repairResult?.evidence) ? repairResult.evidence : []),
                 ...(Array.isArray(observation?.evidence) ? observation.evidence : []),
             ].join("\n");
+            if (repairHost) {
+                await repairHost.finishAttempt(iteration, "repair-blocked");
+            }
             if ((!repairHost || dependencies.retryFailedBuilds) && isTransientCiInfrastructureFailure(combinedInfraText) && iteration + 1 < maxIterations) {
                 log(`Detected transient CI infrastructure/network failure on PR #${parsedPr.prNumber}; waiting/retrying CI stage automatically without pausing...`);
                 await (dependencies.retryFailedBuilds || retryFailedAdoBuildStages)(parsedPr, snapshot, { workspaceRoot, exec, stageOnly: false, iteration });
@@ -2133,6 +2171,22 @@ Do not broaden scope or push directly.\nDATA:\n${JSON.stringify({ pr: parsedPr, 
                 evidence: repairResult?.evidence || [],
                 iterations: iteration + 1,
             };
+        }
+
+        if (repairHost) {
+            try {
+                await repairHost.apply({ iteration, repairResult, snapshot });
+            } catch (error) {
+                const code = error && typeof error === "object" ? error.code : "";
+                const message = error instanceof Error ? error.message : String(error);
+                if (code === "invalid_implementation" || code === "repair_apply_failed" || code === "repair_conflict_unresolved") {
+                    log(`Tactical repair validation failed in round ${iteration + 1}: ${message}`);
+                    await repairHost.finishAttempt(iteration, `repair-apply-failed: ${message}`);
+                    continue;
+                }
+                await Promise.resolve(repairHost.finishAttempt(iteration, `repair-error: ${message}`)).catch(() => {});
+                throw error;
+            }
         }
         await recordMilestone(ctx, {
             id: `${prefix}-repair-${iteration}-authored`,
@@ -2171,16 +2225,17 @@ Do not broaden scope or push directly.\nDATA:\n${JSON.stringify({ pr: parsedPr, 
 
         phase("Verify & Push");
         const reviewContext = repairHost ? await repairHost.reviewContext(iteration) : null;
-        const reviewResult = await step(`review-repair-${iteration}`, () => ctx.agent(
+        const rawReviewResult = await step(`review-repair-${iteration}`, () => ctx.agent(
             `Read and apply these repository code-review guides: ${reviewerGuides.join(", ")}.
 Independently verify that the local tactical code/test repair in the worktree resolves the code/test defects in actionableFindings without regressions.
-IMPORTANT: Git commit, git push, PR title/description metadata updates, and remote CI pipeline re-runs (such as Compare Jacoco Coverage or Validate PBI) are executed by the deterministic push-repair step immediately AFTER your review returns verdict "pass". Never return verdict "repair" or raise findings because changes are uncommitted/unpushed in the worktree or because remote CI checks have not re-run yet—return verdict "pass" with findings=[] as soon as the local code and unit-test changes are sound.\nDATA:\n${JSON.stringify({ pr: parsedPr, observation, repairResult, ...(reviewContext ? { reviewContext } : {}) })}`,
+IMPORTANT: Git commit, git push, PR title/description metadata updates, and remote CI pipeline re-runs (such as Compare Jacoco Coverage or Validate PBI) are executed by the deterministic push-repair step immediately AFTER your review returns verdict "pass". Never return verdict "repair" or raise findings because changes are uncommitted/unpushed in the worktree or because remote CI checks have not re-run yet—return VERDICT: GO (or JSON verdict "pass" with findings=[]) as soon as the local code and unit-test changes are sound.\nDATA:\n${JSON.stringify({ pr: parsedPr, observation, repairResult, ...(reviewContext ? { reviewContext } : {}) })}`,
             {
                 label: `Verify tactical repair (round ${iteration + 1})`,
                 agent: REVIEWER_AGENT,
-                schema: slimReviewSchema,
+                ...(repairHost ? {} : { schema: slimReviewSchema }),
             },
         ));
+        const reviewResult = normalizeRepairReviewResult(rawReviewResult);
         if (repairHost) await repairHost.verifyReview({ iteration, reviewResult });
 
         if (!record(reviewResult) || reviewResult.verdict !== "pass" ||

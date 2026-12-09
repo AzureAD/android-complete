@@ -9,10 +9,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import type { CopilotSession } from "@github/copilot-sdk";
 import {
-    createPinnedLookup, createReaderTools, FACTORY_CODER, FACTORY_CODE_REVIEWER, FACTORY_DESIGN_AUTHOR, FACTORY_DESIGN_REVIEWER,
+    coderToolNames, coderWriteToolNames, createPinnedLookup, createReaderTools, FACTORY_CODER, FACTORY_CODE_REVIEWER, FACTORY_DESIGN_AUTHOR, FACTORY_DESIGN_REVIEWER,
     FACTORY_PLANNER, FACTORY_RESEARCHER, formatDocumentationBody, isPrivateOrReservedIp,
-    readerAgent, readerAgents, readerToolNames, runReader,
+    readerAgent, readerAgents, readerToolNames, runReader, withCoderWorktreeScope,
 } from "../runtime/reader.ts";
+import { restoreLocalFiles, type LocalBackup } from "../workflows/lifecycle.ts";
 import { blankState } from "../core/lifecycle-store.ts";
 import { actor, fixture, requirements } from "./helpers.ts";
 import { workerGuidance, workerGuidanceFiles } from "../runtime/guidance.ts";
@@ -42,7 +43,8 @@ test("workers get only scoped native read tools; host denial is never replaced w
         } } } };
         const tools = createReaderTools(() => f.app, () => session);
         assert.deepEqual(readerAgent.tools, readerToolNames);
-        assert.ok(readerAgents.every((agent) => JSON.stringify(agent.tools) === JSON.stringify(readerToolNames)));
+        assert.ok(readerAgents.every((agent) =>
+            JSON.stringify(agent.tools) === JSON.stringify(agent.name === FACTORY_CODER ? coderToolNames : readerToolNames)));
         assert.ok(!readerAgent.tools?.some((name) => /shell|write|approve|command|task/.test(name)));
         const file = path.join(f.workspace, "A.kt");
         writeFileSync(file, "needle");
@@ -287,7 +289,7 @@ test("Factory design roles load specialist guidance without granting workers mut
     }
     for (const name of [FACTORY_RESEARCHER, FACTORY_DESIGN_AUTHOR, FACTORY_DESIGN_REVIEWER, FACTORY_CODER, FACTORY_CODE_REVIEWER]) {
         const worker = readerAgents.find((candidate) => candidate.name === name)!;
-        assert.deepEqual(worker.tools, readerToolNames);
+        assert.deepEqual(worker.tools, name === FACTORY_CODER ? coderToolNames : readerToolNames);
         assert.match(worker.prompt!, /scoped (?:native|Factory)/);
     }
     assert.match(readerAgents.find((candidate) => candidate.name === FACTORY_RESEARCHER)!.prompt!, /codebase-researcher\.agent\.md/);
@@ -1066,5 +1068,132 @@ test("reader tools default omitted featureId/executionId to unique active sessio
             () => byName("software_factory_sources").handler({}),
             (err: unknown) => err instanceof FactoryError && err.code === "worker_scope_unavailable" && err.status === 404,
         );
+    } finally { f.cleanup(); }
+});
+
+test("worktree-scoped coder write tools fail closed outside scope, edit/write/delete with backups inside scope, and reject unsafe/protected paths", async () => {
+    const f = fixture();
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+    try {
+        git(f.workspace, "init", "--quiet");
+        git(f.workspace, "config", "user.name", "Fixture");
+        git(f.workspace, "config", "user.email", "fixture@example.invalid");
+        const trackedFile = path.join(f.workspace, "Sample.kt");
+        writeFileSync(trackedFile, "class Sample {\n    val x = 1\n}\n");
+        const deleteTarget = path.join(f.workspace, "Obsolete.kt");
+        writeFileSync(deleteTarget, "class Obsolete\n");
+        git(f.workspace, "add", "Sample.kt", "Obsolete.kt");
+        git(f.workspace, "commit", "--quiet", "-m", "Initial commit");
+
+        const feature = f.app.execute({ kind: "create_feature", requestId: "coder-write-scope", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const cleanPins = await sourcePins(f.app.lifecycle);
+        const execution = f.app.lifecycle.begin(feature.id, "check", actor, cleanPins);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async (args: Parameters<CopilotSession["rpc"]["tools"]["execute"]>[0]) =>
+                        readFileSync(String((args.arguments as Record<string, unknown> | undefined)?.path), "utf8"),
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const byName = (name: string) => tools.find((t) => t.name === name)!;
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        // Session config keeps built-in write/edit/shell excluded while exposing custom coder write tools ONLY to FACTORY_CODER.
+        const cfg = sessionConfiguration(f.workspace, "Coder test");
+        const excluded = Array.isArray(cfg.excludedTools) ? cfg.excludedTools : [];
+        const available = Array.isArray(cfg.availableTools) ? cfg.availableTools : [];
+        assert.ok(excluded.includes("builtin:write"));
+        assert.ok(excluded.includes("builtin:edit"));
+        assert.ok(excluded.includes("builtin:shell"));
+        for (const name of coderWriteToolNames) {
+            assert.ok(available.includes(`custom:${name}`), `availableTools must include custom:${name}`);
+        }
+        for (const agent of readerAgents) {
+            if (agent.name === FACTORY_CODER) assert.deepEqual(agent.tools, coderToolNames);
+            else assert.deepEqual(agent.tools, readerToolNames);
+        }
+
+        // Outside withCoderWorktreeScope, all 3 write tools fail closed with 403 worker_write_denied.
+        for (const [toolName, args] of [
+            ["software_factory_edit_file", { ...scope, path: "Sample.kt", old_str: "val x = 1", new_str: "val x = 2" }],
+            ["software_factory_write_file", { ...scope, path: "NewFile.kt", content: "class NewFile\n" }],
+            ["software_factory_delete_file", { ...scope, path: "Obsolete.kt" }],
+        ] as const) {
+            await assert.rejects(
+                () => byName(toolName).handler(args),
+                (err: unknown) => err instanceof FactoryError && err.status === 403 && err.code === "worker_write_denied",
+                `${toolName} must fail closed outside active coder worktree scope`,
+            );
+        }
+
+        const outsideDir = path.join(f.directory, "outside-escape");
+        mkdirSync(outsideDir, { recursive: true });
+        writeFileSync(path.join(outsideDir, "Secret.txt"), "secret\n");
+        symlinkSync(outsideDir, path.join(f.workspace, "linked-outside"), process.platform === "win32" ? "junction" : "dir");
+
+        const backups = new Map<string, LocalBackup>();
+        await withCoderWorktreeScope(feature.id, execution.id, f.workspace, backups, async () => {
+            // Happy paths: edit, create in subdir, delete, and read inside active coder scope without spurious source_drift.
+            await byName("software_factory_edit_file").handler({
+                ...scope, path: "Sample.kt", old_str: "val x = 1", new_str: "val x = 2",
+            });
+            assert.equal(readFileSync(trackedFile, "utf8"), "class Sample {\n    val x = 2\n}\n");
+
+            const readAfterEdit = String(await byName("software_factory_read").handler({ ...scope, path: trackedFile }));
+            assert.match(readAfterEdit, /val x = 2/);
+
+            await byName("software_factory_write_file").handler({
+                ...scope, path: "sub/Created.kt", content: "class Created\n",
+            });
+            assert.equal(readFileSync(path.join(f.workspace, "sub", "Created.kt"), "utf8"), "class Created\n");
+
+            await byName("software_factory_delete_file").handler({ ...scope, path: "Obsolete.kt" });
+            assert.equal(existsSync(deleteTarget), false);
+
+            // Missing or ambiguous edit matches fail cleanly.
+            await assert.rejects(
+                () => byName("software_factory_edit_file").handler({ ...scope, path: "Sample.kt", old_str: "does not exist", new_str: "nope" }),
+                (err: unknown) => err instanceof FactoryError && err.code === "worker_edit_not_found",
+            );
+
+            // Reject traversal, absolute escapes, .git/, symlink escapes, local.properties, gradle.properties, and protected CI/quality paths.
+            for (const badPath of [
+                "../escape.kt",
+                path.join(outsideDir, "Secret.txt"),
+                ".git/config",
+                "linked-outside/Secret.txt",
+                "local.properties",
+                "sub/gradle.properties",
+                ".github/workflows/ci.yml",
+                ".pipelines/pr.yml",
+                "config/detekt/detekt.yml",
+            ]) {
+                await assert.rejects(
+                    () => byName("software_factory_write_file").handler({ ...scope, path: badPath, content: "blocked\n" }),
+                    (err: unknown) => err instanceof FactoryError && err.status === 403,
+                    `Must reject write to ${badPath}`,
+                );
+            }
+        });
+
+        // Scope clears immediately after withCoderWorktreeScope exits.
+        await assert.rejects(
+            () => byName("software_factory_write_file").handler({ ...scope, path: "AfterScope.kt", content: "blocked\n" }),
+            (err: unknown) => err instanceof FactoryError && err.status === 403 && err.code === "worker_write_denied",
+        );
+
+        // Recorded backups restore the worktree cleanly to its exact pre-edit state.
+        assert.ok(backups.has("Sample.kt") && backups.has("sub/Created.kt") && backups.has("Obsolete.kt"));
+        restoreLocalFiles(f.workspace, backups);
+        assert.equal(readFileSync(trackedFile, "utf8"), "class Sample {\n    val x = 1\n}\n");
+        assert.equal(existsSync(path.join(f.workspace, "sub", "Created.kt")), false);
+        assert.equal(readFileSync(deleteTarget, "utf8"), "class Obsolete\n");
     } finally { f.cleanup(); }
 });

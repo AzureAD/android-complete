@@ -1,5 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import type { WorkflowAgentOptions } from "@github/copilot-sdk";
 import { FactoryError, object, text } from "../core/contracts.ts";
 import {
@@ -25,6 +27,7 @@ export async function prepareFactoryCode(input: {
     ctx: FactoryContext;
     executionId: string;
     workspace: string;
+    repoRoot?: string;
     item: PlannedItem;
     repository: RepositoryTarget;
     workItemId: number;
@@ -47,6 +50,7 @@ export async function prepareFactoryCode(input: {
     if (requirements.length !== input.item.requirementIds.length) {
         throw new FactoryError("invalid_scope", "The PBI refers to missing approved requirements.", 409);
     }
+    const effectiveRepoRoot = input.repoRoot || path.resolve(input.workspace, input.repository.localPath);
     const task = {
         title: input.item.title, revision: input.revision, workItemId: input.workItemId,
         approval: { approvedRevision: input.revision, approvedBy: "Factory confirmed dispatch", reference: input.approvalReference },
@@ -74,12 +78,18 @@ export async function prepareFactoryCode(input: {
         return parseCodeImplementation({
             summary: "CodeFeature proposed source", files: files.map((entry) => {
                 const file = object(entry, "CodeFeature file");
-                return { path: file.path, action: file.action === "delete" ? "delete" : "write", content: file.content };
+                const relPath = typeof file.path === "string" ? file.path.trim().replace(/\\/g, "/") : file.path;
+                const action = file.action === "delete" ? "delete" : "write";
+                let content = file.content;
+                if (action === "write" && (!content || typeof content !== "string") && typeof relPath === "string" && relPath) {
+                    const diskTarget = path.resolve(effectiveRepoRoot, ...relPath.split("/"));
+                    if (existsSync(diskTarget)) content = readFileSync(diskTarget, "utf8");
+                }
+                return { path: relPath, action, content };
             }), testsAddedOrUpdated: [], blockingUnknowns: [],
         }).files;
     };
-    let previousFiles: CodeImplementationFile[] = [];
-    // Replay the engine's journaled agent results, but reapply structured files after a restored/cancelled attempt.
+    // Replay the engine's journaled agent results; edits accumulate naturally in the worktree across rounds.
     const packet = object(await prepareCodeFeature({
             ...input.ctx, args: { task, options },
             step: (key: string, producer: () => Promise<Json>, stepOptions?: { volatile?: boolean }) =>
@@ -99,11 +109,7 @@ export async function prepareFactoryCode(input: {
                 prepareTarget: async () => input.assertCurrent(),
                 applyFiles: (_target: unknown, files: unknown) => {
                     const parsed = checkedFiles(files);
-                    if (previousFiles.some((file) => !parsed.some((next) => next.path === file.path))) {
-                        throw new FactoryError("invalid_implementation", "Each revision must include every previously changed file.", 409);
-                    }
                     input.apply(parsed);
-                    previousFiles = parsed;
                 },
                 restoreFiles: () => input.restore(),
             },

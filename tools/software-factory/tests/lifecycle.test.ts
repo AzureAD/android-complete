@@ -15,6 +15,7 @@ import { hash } from "../core/lifecycle-store.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "../providers/provider.ts";
 import { applyLocalFiles, buildDesignSourceManifest, compactDesignForDownstream, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
 import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
+import { createReaderTools } from "../runtime/reader.ts";
 import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
 import { digest, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import { rubric as codingRubric } from "../../../.github/extensions/CodeFeature/workflow.mjs";
@@ -282,7 +283,7 @@ function useCodeFeatureFixtures(h: ReturnType<typeof harness>) {
     h.context.agent = async (prompt, options) => {
         if (/^(Observe PR|Tactical repair|Verify tactical repair)/.test(options?.label || "")) return scenario(prompt, options);
         assert.doesNotMatch(prompt, /\/SKILL\.md/, "shared preparation must keep Factory workers on domain references, not phase launchers");
-        const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!.split("\nREAD-ONLY TOOL SCOPE")[0]!);
+        const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!.split(/\n(?:READ-ONLY|WRITABLE WORKTREE) TOOL SCOPE/)[0]!);
         const task = data.task;
         const target = task.targets[0];
         if (options?.label === "Repository evidence") return {
@@ -294,9 +295,12 @@ function useCodeFeatureFixtures(h: ReturnType<typeof harness>) {
         };
         const builder = options?.agent === "software-factory-coder";
         const round = data.round;
-        const result = object(await scenario(prompt, { ...options,
-            label: `Factory:${builder ? "coder" : "code-reviewer"}:${target.id}:round-${round}` }), "Scenario response");
+        const raw = await scenario(prompt, { ...options,
+            label: `Factory:${builder ? "coder" : "code-reviewer"}:${target.id}:round-${round}` });
+        if (typeof raw === "string") return raw;
+        const result = object(raw, "Scenario response");
         if (builder) {
+            if (!Array.isArray(result.files)) return result;
             const files = (result.files as Record<string, Json>[]).map((file) => ({
                 path: file.path, content: file.content, action: file.action === "delete" ? "delete" : "modify", summary: "Fixture change.",
             }));
@@ -320,9 +324,13 @@ function useCodeFeatureFixtures(h: ReturnType<typeof harness>) {
             acceptanceCriteria: (result.criteria as Record<string, Json>[]).map((criterion) => ({
                 targetId: target.id, criterion: criterion.criterion, passed: criterion.status === "addressed", evidence: criterion.evidence,
             })),
-            findings: (result.findings as Record<string, Json>[]).map((finding) => ({
-                ...finding, targetId: target.id, rubricId: "correctnessAndEdgeCases",
-            })),
+            findings: (result.findings as (string | Record<string, Json>)[]).map((finding, index) =>
+                typeof finding === "string"
+                    ? {
+                        id: `F-${index + 1}`, severity: "major", targetId: target.id, rubricId: "correctnessAndEdgeCases",
+                        file: "ATest.kt", location: "1", evidence: finding, requiredChange: finding,
+                    }
+                    : { ...finding, targetId: target.id, rubricId: "correctnessAndEdgeCases" }),
             blockingUnknowns: [],
         };
     };
@@ -1620,7 +1628,7 @@ test(`Factory uses the existing observer repair engine: ${scenario}`, async () =
             };
             if (label.startsWith("Tactical repair")) {
                 repairBuilders++;
-                assert.match(prompt, /read-only structured repair author/);
+                assert.match(prompt, /software_factory_edit_file/);
                 return { verdict: "pass", summary: "Fix A.kt compilation", evidence: ["A.kt compile error corrected"],
                     files: [{ path: "A.kt", action: "write", content: "class A { fun call() = 2 }\n" }] };
             }
@@ -2802,8 +2810,8 @@ test("implementRun passes compacted design payloads to both local and remote cod
     }
 });
 
-for (const scenario of ["patch-fix-recovery", "patch-fix-exhausted"] as const) {
-test(`factoryObserver handles repair patch-apply errors without stranding inflight state: ${scenario}`, async () => {
+for (const scenario of ["direct-repair-success", "direct-repair-empty-failclosed"] as const) {
+test(`factoryObserver supports direct worktree repair and fails closed without stranding inflight state: ${scenario}`, async () => {
     const f = fixture();
     const oldHome = process.env.SOFTWARE_FACTORY_HOME;
     const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
@@ -2853,22 +2861,51 @@ test(`factoryObserver handles repair patch-apply errors without stranding inflig
         };
         const execution = app.lifecycle.begin(feature.id, "implement", actor);
         const h = harness(app, execution);
-        let patchFixCalls = 0;
-        h.context.agent = async (_prompt, options) => {
+        const readerSession = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "fixture",
+                },
+            },
+        };
+        const writerTools = createReaderTools(() => app, () => readerSession);
+        const writeTool = writerTools.find((t) => t.name === "software_factory_write_file")!;
+        const editTool = writerTools.find((t) => t.name === "software_factory_edit_file")!;
+        const scopeIds = { featureId: feature.id, executionId: execution.id };
+        let repairCalls = 0;
+        h.context.agent = async (prompt, options) => {
             const label = options?.label || "";
             if (label === "Factory:coder:A:round-1") {
+                // Direct worktree editing via real worktree-scoped coder tools during implementRun (round 1).
+                await writeTool.handler({ ...scopeIds, path: "A.kt", content: "class A {\n    fun call() = 1\n    fun other() = 1\n}\n" });
+                await writeTool.handler({ ...scopeIds, path: "ATest.kt", content: "class ATest {}\n" });
                 return {
-                    summary: "Implement A",
-                    files: [{ path: "A.kt", action: "write", content: "class A {\n    fun call() = 1\n    fun other() = 1\n}\n" }],
+                    summary: "Implemented A directly in worktree",
                     testsAddedOrUpdated: ["ATest.kt"],
                     blockingUnknowns: [],
                 };
             }
             if (label === "Factory:code-reviewer:A:round-1") {
+                return "VERDICT: REVISE\n\n## Findings\n- ATest.kt needs an assertion for call().\n";
+            }
+            if (label === "Factory:coder:A:round-2") {
+                // Round 2 edits ONLY ATest.kt via software_factory_edit_file — A.kt edit from round 1 stays accumulated naturally on disk.
+                await editTool.handler({
+                    ...scopeIds, path: "ATest.kt",
+                    old_str: "class ATest {}",
+                    new_str: "class ATest { fun verifiesCall() { assert(A().call() == 1) } }",
+                });
                 return {
-                    pass: true, summary: "Contract retained.", findings: [],
-                    criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "A.kt inspected." }],
+                    summary: "Added call() assertion in ATest.kt directly in worktree",
+                    testsAddedOrUpdated: ["ATest.kt"],
+                    blockingUnknowns: [],
                 };
+            }
+            if (label === "Factory:code-reviewer:A:round-2") {
+                return "VERDICT: GO\n\nContract and tests verified in A.kt and ATest.kt.\n";
             }
             if (label.startsWith("Observe PR")) {
                 return {
@@ -2876,45 +2913,21 @@ test(`factoryObserver handles repair patch-apply errors without stranding inflig
                     actionableFindings: ["Fix A.kt compile error."], evidence: ["CI compile failure in A.kt"],
                 };
             }
-            if (label.startsWith("Tactical repair patch fix")) {
-                patchFixCalls++;
-                if (scenario === "patch-fix-recovery") {
-                    return {
-                        verdict: "pass",
-                        summary: "Fix A.kt with unique context",
-                        evidence: ["A.kt updated"],
-                        files: [{
-                            path: "A.kt",
-                            action: "write",
-                            content: "<<<<<<< SEARCH\n    fun call() = 1\n    fun other() = 1\n=======\n    fun call() = 2\n    fun other() = 1\n>>>>>>> REPLACE",
-                        }],
-                    };
-                }
-                return {
-                    verdict: "pass",
-                    summary: "Still unapplicable hunk",
-                    evidence: ["A.kt"],
-                    files: [{
-                        path: "A.kt",
-                        action: "write",
-                        content: "<<<<<<< SEARCH\nnonexistent line\n=======\nreplacement\n>>>>>>> REPLACE",
-                    }],
-                };
-            }
             if (label.startsWith("Tactical repair")) {
-                return {
-                    verdict: "pass",
-                    summary: "Initial unapplicable hunk",
-                    evidence: ["A.kt"],
-                    files: [{
-                        path: "A.kt",
-                        action: "write",
-                        content: "<<<<<<< SEARCH\n= 1\n=======\n= 2\n>>>>>>> REPLACE",
-                    }],
-                };
+                repairCalls++;
+                if (scenario === "direct-repair-success") {
+                    await editTool.handler({
+                        ...scopeIds, path: "A.kt",
+                        old_str: "    fun call() = 1",
+                        new_str: "    fun call() = 2",
+                    });
+                    return "Updated `A.kt` directly in the repair worktree (`fun call() = 2`).";
+                }
+                // Empty/no-op repair must fail closed without stranding inflight.
+                return "Claimed repair without modifying any file.";
             }
             if (label.startsWith("Verify tactical repair")) {
-                return { verdict: "pass", summary: "Reviewed repair.", evidence: ["A.kt"], findings: [] };
+                return "VERDICT: GO\n\nVerified A.kt fix in repair worktree.";
             }
             throw new Error(`Unexpected label: ${label}`);
         };
@@ -2937,15 +2950,17 @@ test(`factoryObserver handles repair patch-apply errors without stranding inflig
                 };
             },
         };
-        if (scenario === "patch-fix-recovery") {
-            const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, dependencies)), "Observer patch-fix result");
+        if (scenario === "direct-repair-success") {
+            const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, dependencies)), "Direct worktree repair result");
             const repairOps = app.lifecycle.store.state(feature.id).operations.filter((entry) => entry.kind === "repair");
             assert.ok(repairOps.length >= 1, "Repair operation must be recorded");
             assert.equal(result.outcome, "implementation_reviewed");
-            assert.equal(patchFixCalls, 1);
+            assert.equal(repairCalls, 1);
             assert.equal(provider.repairs, 1);
             assert.equal(repairOps[0]!.status, "completed");
-            assert.equal(object(repairOps[0]!.repair!.builder, "Persisted repair builder").summary, "Fix A.kt with unique context");
+            assert.match(String(object(repairOps[0]!.repair!.builder, "Persisted repair builder").summary), /Updated `A\.kt` directly/);
+            assert.equal(git(f.workspace, "show", `${provider.prs.get("A")!.head}:A.kt`), "class A {\n    fun call() = 2\n    fun other() = 1\n}");
+            assert.match(git(f.workspace, "show", `${provider.prs.get("A")!.head}:ATest.kt`), /verifiesCall/);
         } else {
             await assert.rejects(
                 () => finished(app, feature.id, execution, () => implementRun(h.context, dependencies)),
@@ -2953,12 +2968,11 @@ test(`factoryObserver handles repair patch-apply errors without stranding inflig
             );
             const repairOps = app.lifecycle.store.state(feature.id).operations.filter((entry) => entry.kind === "repair");
             assert.ok(repairOps.length >= 1, "Repair operation must be recorded");
-            assert.ok(patchFixCalls >= 2, "Bounded patch-fix retries must run");
             assert.equal(provider.repairs, 0);
             for (const op of repairOps) {
-                assert.equal(op.status, "failed", "Exhausted patch-apply repair must transition to failed, never remain inflight");
+                assert.equal(op.status, "failed", "Failed direct repair must transition to failed, never remain inflight");
                 assert.equal(op.repair?.phase, "failed");
-                assert.match(op.error || "", /patch-apply-failed:/);
+                assert.match(op.error || "", /repair-apply-failed:/);
             }
         }
     } finally {
@@ -3008,7 +3022,7 @@ test("implementRun extracts embedded Gradle verification commands from prose ite
         h.context.agent = async (prompt, options) => {
             const label = options?.label || "";
             if (label === "Factory:coder:A:round-1") {
-                const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!.split("\nREAD-ONLY TOOL SCOPE")[0]!);
+                const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!.split(/\n(?:READ-ONLY|WRITABLE WORKTREE) TOOL SCOPE/)[0]!);
                 capturedTaskVerificationCommands = data.task.targets[0].verificationCommands;
                 return {
                     summary: "Implemented A.",

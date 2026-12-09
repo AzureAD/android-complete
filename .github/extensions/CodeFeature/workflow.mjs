@@ -3207,9 +3207,14 @@ export function discoverChangedFilesFromGit(
             ["--no-pager", "status", "--porcelain", "--untracked-files=all"],
             { cwd: repoRoot },
         ) || "";
-        const committed = nonempty(baseBranch)
-            ? exec("git", ["-c", "core.quotepath=false", "--no-pager", "diff", "--name-status", "--no-renames", `origin/${baseBranch}...HEAD`], { cwd: repoRoot }) || ""
-            : "";
+        let committed = "";
+        if (nonempty(baseBranch)) {
+            try {
+                committed = exec("git", ["-c", "core.quotepath=false", "--no-pager", "diff", "--name-status", "--no-renames", `origin/${baseBranch}...HEAD`], { cwd: repoRoot }) || "";
+            } catch {
+                committed = "";
+            }
+        }
         const changes = new Map();
         for (const line of committed.split(/\r?\n/)) {
             const match = line.match(/^([AMD])\t(.+)$/);
@@ -3252,7 +3257,7 @@ export function discoverChangedFilesFromGit(
                 content: "",
                 summary: `Updated ${relPath.replace(/\\/g, "/")} in target worktree.`,
             });
-            if (action !== "delete" && /(?:^|[\\/])(?:src[\\/](?:test|androidTest)[\\/]|.*Test[^\\/]*\.(?:kt|java)$)/i.test(relPath)) {
+            if (action !== "delete" && /(?:^|[\\/])(?:src[\\/](?:test|androidTest)[\\/]|tests?[\\/]|.*Test[^\\/]*\.(?:kt|java|ts|tsx|js|mjs)$)/i.test(relPath)) {
                 testsAddedOrUpdated.push(relPath.replace(/\\/g, "/"));
             }
         }
@@ -3265,7 +3270,7 @@ export function discoverChangedFilesFromGit(
     }
 }
 
-function extractTrailingJsonMetadata(rawText) {
+export function extractTrailingJsonMetadata(rawText) {
     if (typeof rawText !== "string") return null;
     const trimmed = rawText.trim();
     if (!trimmed) return null;
@@ -3486,93 +3491,84 @@ export function buildInspectedFilesContext(workspaceRoot, task, evidence) {
     return results;
 }
 
-const SEARCH_MARKER = `${"<".repeat(7)} SEARCH`;
-const DIVIDER_MARKER = "=".repeat(7);
-const REPLACE_MARKER = `${">".repeat(7)} REPLACE`;
-
-function parseSearchReplaceBlocks(content) {
-    if (typeof content !== "string" || !content.includes(SEARCH_MARKER)) return null;
-    const regex = new RegExp(`${SEARCH_MARKER}\\r?\\n([\\s\\S]*?)\\r?\\n${DIVIDER_MARKER}\\r?\\n([\\s\\S]*?)\\r?\\n${REPLACE_MARKER}`, "g");
-    const edits = [];
-    let match;
-    while ((match = regex.exec(content)) !== null) {
-        edits.push({ oldText: match[1], newText: match[2] });
+function parseFlexibleBuilderOutput(raw) {
+    if (record(raw)) return raw;
+    if (typeof raw !== "string") return raw;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const extracted = extractTrailingJsonMetadata(trimmed);
+    if (record(extracted)) {
+        if (!nonempty(extracted.summary)) {
+            const prose = trimmed.replace(/```(?:json)?\s*[\s\S]*?```\s*$/i, "").trim();
+            if (prose) extracted.summary = prose;
+        }
+        return extracted;
     }
-    return edits.length > 0 ? edits : null;
+    const blockedMatch = trimmed.match(/^\s*(?:\*{0,2})VERDICT(?:\*{0,2})\s*:\s*(BLOCKED)\b/im);
+    return {
+        verdict: blockedMatch ? "blocked" : "pass",
+        summary: trimmed,
+        evidence: [],
+        blockingUnknowns: blockedMatch ? [trimmed] : [],
+    };
 }
 
-function findWholeLineMatches(text, needle) {
-    const matches = [];
-    let from = 0;
-    while (from <= text.length) {
-        const pos = text.indexOf(needle, from);
-        if (pos === -1) break;
-        const end = pos + needle.length;
-        const startAligned = pos === 0 || text[pos - 1] === "\n";
-        const endAligned = end === text.length || text[end] === "\n" || needle.endsWith("\n");
-        if (startAligned && endAligned) {
-            matches.push(pos);
-            if (matches.length > 1) break;
+function parseFlexibleReviewOutput(raw) {
+    if (record(raw)) return raw;
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const extracted = extractTrailingJsonMetadata(trimmed);
+    if (record(extracted)) return extracted;
+
+    const verdictMatch = trimmed.match(/^\s*(?:\*{0,2})VERDICT(?:\*{0,2})\s*:\s*(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|BLOCKED)\b/im);
+    if (!verdictMatch) return null;
+    const rawVerdict = verdictMatch[1].toUpperCase().replace(/\s+/g, "-");
+    const verdict = rawVerdict === "GO" || rawVerdict === "PASS"
+        ? "pass"
+        : rawVerdict === "BLOCKED"
+            ? "blocked"
+            : "revise";
+
+    const lines = trimmed.split(/\r?\n/);
+    const findings = [];
+    const blockingUnknowns = [];
+    let section = "";
+    const isNoneBullet = (item) => /^(?:none|no findings|n\/a|nil)\.?$/i.test(item.trim());
+    for (const line of lines) {
+        if (/^\s*(?:#{1,4}\s*|\*{0,2})(?:findings|issues|defects|required changes)(?:\*{0,2})\s*:?\s*$/i.test(line)) {
+            section = "findings";
+            continue;
         }
-        from = pos + 1;
+        if (/^\s*(?:#{1,4}\s*|\*{0,2})(?:blocking unknowns|blockers)(?:\*{0,2})\s*:?\s*$/i.test(line)) {
+            section = "blocking";
+            continue;
+        }
+        if (/^\s*#{1,4}\s+/.test(line)) {
+            section = "";
+            continue;
+        }
+        const bullet = line.match(/^\s*(?:[-*+]|\d+[.)])\s+(.+)$/);
+        if (!bullet) continue;
+        const textItem = bullet[1].trim();
+        if (!textItem || isNoneBullet(textItem)) continue;
+        if (section === "blocking") {
+            blockingUnknowns.push(textItem);
+        } else if (section === "findings" || verdict !== "pass") {
+            findings.push(textItem);
+        }
     }
-    return matches;
+    return {
+        verdict,
+        summary: trimmed.split(/\r?\n/).find((l) => l.trim() && !/^\s*(?:\*{0,2})VERDICT/i.test(l))?.trim() || trimmed.slice(0, 300),
+        findings,
+        blockingUnknowns,
+        evidence: [],
+    };
 }
 
-function applySurgicalFileEdits(baseContent, edits) {
-    const hasCrlf = baseContent.includes("\r\n");
-    let working = baseContent.replace(/\r\n/g, "\n");
-    for (let i = 0; i < edits.length; i++) {
-        const hunk = edits[i];
-        if (!record(hunk) || typeof hunk.oldText !== "string" || typeof hunk.newText !== "string") {
-            return { error: `Edit hunk #${i + 1} must provide string oldText and newText.` };
-        }
-        const oldLf = hunk.oldText.replace(/\r\n/g, "\n");
-        const newLf = hunk.newText.replace(/\r\n/g, "\n");
-        if (!oldLf) {
-            return { error: `Edit hunk #${i + 1} has empty oldText; provide unique surrounding context lines or use action "create" with full content.` };
-        }
-        if (oldLf === newLf) continue;
-        let idx = -1;
-        let matchLen = oldLf.length;
-        const wholeLineMatches = findWholeLineMatches(working, oldLf);
-        if (wholeLineMatches.length > 1) {
-            return { error: `Edit hunk #${i + 1} oldText matched multiple locations; include more surrounding context lines.` };
-        }
-        if (wholeLineMatches.length === 1) {
-            idx = wholeLineMatches[0];
-        } else {
-            idx = working.indexOf(oldLf);
-            if (idx === -1 && oldLf.trim().length >= 20) {
-                const trimmed = oldLf.trim();
-                const trimIdx = working.indexOf(trimmed);
-                if (trimIdx !== -1 && working.indexOf(trimmed, trimIdx + 1) === -1) {
-                    idx = trimIdx;
-                    matchLen = trimmed.length;
-                }
-            }
-            if (idx === -1) {
-                return { error: `Edit hunk #${i + 1} oldText did not match baseline file content.` };
-            }
-            if (working.indexOf(working.slice(idx, idx + matchLen), idx + 1) !== -1) {
-                return { error: `Edit hunk #${i + 1} oldText matched multiple locations; include more surrounding context lines.` };
-            }
-        }
-        working = working.slice(0, idx) + newLf + working.slice(idx + matchLen);
-    }
-    return { content: hasCrlf ? working.replace(/\n/g, "\r\n") : working };
-}
-
-export function resolveSurgicalFileContent(baseContent, rawContent) {
-    const edits = parseSearchReplaceBlocks(rawContent);
-    if (!edits) return { content: rawContent };
-    if (typeof baseContent !== "string") {
-        return { error: "SEARCH/REPLACE blocks require an existing baseline file; provide full content for brand-new files." };
-    }
-    return applySurgicalFileEdits(baseContent, edits);
-}
-
-export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot = "", exec = defaultExec, previousImplementation = null, requireFullOrEditsContent = false } = {}) {
+export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot = "", exec = defaultExec, previousImplementation = null } = {}) {
+    rawImpl = parseFlexibleBuilderOutput(rawImpl);
     if (!record(rawImpl) || !record(task)) return rawImpl;
     if (Array.isArray(rawImpl.targets)) {
         if (rawImpl.taskRevision === undefined && nonempty(task.revision)) {
@@ -3616,101 +3612,78 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
                 for (const file of actual.files) {
                     if (!record(file) || typeof file.path !== "string") continue;
                     file.path = file.path.trim().replace(/\\/g, "/");
-                    const priorFile = record(priorTarget) && Array.isArray(priorTarget.files)
-                        ? priorTarget.files.find((pf) => pf?.path === file.path)
-                        : null;
-                    const srEdits = file.action === "modify" ? parseSearchReplaceBlocks(file.content) : null;
-                    const effectiveEdits = srEdits || (Array.isArray(file.edits) && file.edits.length > 0 && !nonempty(file.content) ? file.edits : null);
-                    if (file.action !== "delete" && effectiveEdits) {
-                        let baseContent = null;
-                        if (record(priorFile) && typeof priorFile.content === "string" && priorFile.content.length > 0) {
-                            baseContent = priorFile.content;
-                        } else if (nonempty(repoRoot) && isSafeRelativeFilePath(file.path)) {
-                            const diskPath = path.resolve(repoRoot, file.path);
-                            const relCheck = path.relative(repoRoot, diskPath);
-                            if (!relCheck.startsWith("..") && !path.isAbsolute(relCheck) && existsSync(diskPath)) {
-                                baseContent = readFileSync(diskPath, "utf8");
-                            }
-                        }
-                        if (baseContent === null) {
-                            file._editError = `Baseline file ${file.path} was not found on disk or in previousImplementation; use action "create" with full content for new files.`;
-                        } else {
-                            const applied = applySurgicalFileEdits(baseContent, effectiveEdits);
-                            if (applied.error) {
-                                file._editError = applied.error;
-                            } else {
-                                file.content = applied.content;
-                            }
-                        }
-                    } else if (file.action === "modify" && !nonempty(file.content)) {
-                        if (requireFullOrEditsContent && record(priorFile) && typeof priorFile.content === "string" && priorFile.content.length > 0) {
-                            file.content = priorFile.content;
-                        } else if (requireFullOrEditsContent) {
-                            file._editError = `Modified file ${file.path} must provide ${SEARCH_MARKER} ... ${REPLACE_MARKER} blocks or full content.`;
-                        }
-                    }
                     if ("edits" in file) delete file.edits;
                 }
-                if (record(priorTarget) && Array.isArray(priorTarget.files)) {
+            }
+            const discovered = nonempty(repoRoot)
+                ? discoverChangedFilesFromGit(repoRoot, exec, { allowPipelineEdits, baseBranch: expectedTarget.baseBranch })
+                : { files: [], testsAddedOrUpdated: [] };
+            if (record(actual)) {
+                const actualFiles = Array.isArray(actual.files) ? actual.files.filter((f) => record(f) && nonempty(f.path)) : [];
+                const hasExplicitLegacyFiles = actualFiles.length > 0 && actualFiles.some((f) => f.action === "delete" || nonempty(f.content));
+                if (discovered.files.length > 0 && !hasExplicitLegacyFiles) {
+                    const summaryByPath = new Map(
+                        actualFiles
+                            .filter((f) => nonempty(f.summary))
+                            .map((f) => [f.path.trim().replace(/\\/g, "/"), f.summary]),
+                    );
+                    actual.files = discovered.files.map((f) => ({
+                        ...f,
+                        summary: summaryByPath.get(f.path) || f.summary,
+                    }));
+                } else if (record(priorTarget) && Array.isArray(priorTarget.files) && Array.isArray(actual.files)) {
                     for (const pf of priorTarget.files) {
                         if (record(pf) && nonempty(pf.path) && !actual.files.some((f) => f?.path === pf.path)) {
                             actual.files.push(JSON.parse(JSON.stringify(pf)));
                         }
                     }
                 }
-                if (record(priorTarget) && Array.isArray(priorTarget.testsAddedOrUpdated) && Array.isArray(actual.testsAddedOrUpdated)) {
-                    for (const pt of priorTarget.testsAddedOrUpdated) {
-                        if (nonempty(pt) && !actual.testsAddedOrUpdated.includes(pt)) {
-                            actual.testsAddedOrUpdated.push(pt);
-                        }
+                const mergedTests = [];
+                const seenTests = new Set();
+                for (const t of [
+                    ...(Array.isArray(actual.testsAddedOrUpdated) ? actual.testsAddedOrUpdated : []),
+                    ...(!hasExplicitLegacyFiles ? discovered.testsAddedOrUpdated : []),
+                    ...(discovered.files.length === 0 && record(priorTarget) && Array.isArray(priorTarget.testsAddedOrUpdated) ? priorTarget.testsAddedOrUpdated : []),
+                    ...(!hasExplicitLegacyFiles && Array.isArray(actual.files) ? actual.files.filter((f) => record(f) && f.action !== "delete" && nonempty(f.path) && /(?:Test\.java$|Test\.kt$|Tests\.java$|Tests\.kt$|Test\.ts$|Test\.mjs$|\/test\/|\/tests\/|\/androidTest\/)/i.test(f.path)).map((f) => f.path) : []),
+                ]) {
+                    if (!nonempty(t)) continue;
+                    const clean = t.trim().replace(/\\/g, "/");
+                    if (!seenTests.has(clean)) {
+                        seenTests.add(clean);
+                        mergedTests.push(clean);
                     }
                 }
-                if (requireFullOrEditsContent && Array.isArray(actual.testsAddedOrUpdated)) {
-                    for (const f of actual.files) {
-                        if (record(f) && f.action !== "delete" && nonempty(f.path) &&
-                            /(?:Test\.java$|Test\.kt$|Tests\.java$|Tests\.kt$|\/test\/|\/androidTest\/)/i.test(f.path) &&
-                            !actual.testsAddedOrUpdated.includes(f.path)) {
-                            actual.testsAddedOrUpdated.push(f.path);
-                        }
-                    }
-                    if (Array.isArray(rawImpl.traceability)) {
-                        const knownPaths = actual.files.map((f) => f?.path).filter(nonempty);
-                        for (const row of rawImpl.traceability) {
-                            if (!record(row) || !Array.isArray(row.filePaths)) continue;
-                            row.filePaths = row.filePaths.map((fp) => {
-                                const clean = String(fp || "").trim().replace(/\\/g, "/");
-                                if (knownPaths.includes(clean)) return clean;
-                                const suffixMatches = knownPaths.filter((kp) => kp.endsWith(`/${clean}`));
-                                return suffixMatches.length === 1 ? suffixMatches[0] : clean;
-                            });
-                        }
-                    }
-                }
-            }
-            if (record(actual) && (!Array.isArray(actual.files) || actual.files.length === 0) && nonempty(workspaceRoot)) {
-                const repoRoot = path.resolve(workspaceRoot, expectedTarget.localPath || ".");
-                const discovered = discoverChangedFilesFromGit(repoRoot, exec, { allowPipelineEdits, baseBranch: expectedTarget.baseBranch });
-                if (discovered.files.length > 0) {
-                    actual.files = discovered.files;
-                }
-                if ((!Array.isArray(actual.testsAddedOrUpdated) || actual.testsAddedOrUpdated.length === 0) &&
-                    discovered.testsAddedOrUpdated.length > 0) {
-                    actual.testsAddedOrUpdated = discovered.testsAddedOrUpdated;
-                }
+                actual.testsAddedOrUpdated = mergedTests;
             }
         }
         return reconcileImplementationWithTask(rawImpl, task);
     }
 
-    if (typeof rawImpl.verdict !== "string") return rawImpl;
+    const isCompactSummary = typeof rawImpl.verdict === "string" || nonempty(rawImpl.summary);
+    if (!isCompactSummary) return rawImpl;
 
+    const effectiveVerdict = typeof rawImpl.verdict === "string"
+        ? rawImpl.verdict.trim().toLowerCase()
+        : (Array.isArray(rawImpl.blockingUnknowns) && rawImpl.blockingUnknowns.filter(nonempty).length > 0 ? "blocked" : "pass");
     const evidenceList = Array.isArray(rawImpl.evidence) ? rawImpl.evidence.filter(nonempty) : [];
+    const reportedTests = Array.isArray(rawImpl.testsAddedOrUpdated) ? rawImpl.testsAddedOrUpdated.filter(nonempty) : [];
+    const reportedFiles = Array.isArray(rawImpl.files) ? rawImpl.files.filter(record) : [];
+    const reportedPr = record(rawImpl.pr) ? rawImpl.pr : {};
     const targets = (task.targets || []).map((expectedTarget) => {
         const allowPipelineEdits = isPipelineModificationAuthorized(task, expectedTarget);
+        const defaultLocalPath = REPOSITORY_DEFAULTS[normalizeRepositoryKey(expectedTarget.repository)]?.localPath || ".";
         const repoRoot = nonempty(workspaceRoot)
-            ? path.resolve(workspaceRoot, expectedTarget.localPath || ".")
+            ? path.resolve(workspaceRoot, expectedTarget.localPath || defaultLocalPath)
             : "";
         const discovered = discoverChangedFilesFromGit(repoRoot, exec, { allowPipelineEdits, baseBranch: expectedTarget.baseBranch });
+        const legacyMockFiles = reportedFiles
+            .filter((f) => isSafeRelativeFilePath(f.path) && (allowPipelineEdits || !isProtectedPipelineOrQualityPath(f.path)))
+            .map((f) => ({
+                path: f.path.trim().replace(/\\/g, "/"),
+                action: f.action === "write" ? "modify" : (["create", "modify", "delete"].includes(f.action) ? f.action : "modify"),
+                content: typeof f.content === "string" ? f.content : "",
+                summary: nonempty(f.summary) ? f.summary.trim() : (rawImpl.summary || `Updated ${f.path}`),
+            }));
         const fallbackFiles = evidenceList
             .map((item) => item.split(":")[0]?.trim())
             .filter((candidate) =>
@@ -3723,24 +3696,39 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
                 content: "",
                 summary: rawImpl.summary || `Updated ${relPath}`,
             }));
-        const files = discovered.files.length > 0 ? discovered.files : fallbackFiles;
-        const testsAddedOrUpdated = discovered.testsAddedOrUpdated.length > 0
-            ? discovered.testsAddedOrUpdated
-            : files.filter((file) => /(?:Test|src\/test\/|src\/androidTest\/)/i.test(file.path)).map((file) => file.path);
+        const hasExplicitLegacyMock = legacyMockFiles.length > 0 && legacyMockFiles.some((f) => f.action === "delete" || nonempty(f.content));
+        let files;
+        if (discovered.files.length > 0 && !hasExplicitLegacyMock) {
+            files = discovered.files;
+        } else if (discovered.files.length > 0 && hasExplicitLegacyMock) {
+            const byPath = new Map(discovered.files.map((f) => [f.path, f]));
+            for (const f of legacyMockFiles) byPath.set(f.path, f);
+            files = [...byPath.values()];
+        } else if (legacyMockFiles.length > 0) {
+            files = legacyMockFiles;
+        } else {
+            files = fallbackFiles;
+        }
+        const testsSet = new Set([
+            ...discovered.testsAddedOrUpdated,
+            ...reportedTests.map((t) => t.trim().replace(/\\/g, "/")),
+            ...files.filter((file) => file.action !== "delete" && /(?:Test|src\/test\/|src\/androidTest\/|\/tests\/)/i.test(file.path)).map((file) => file.path),
+        ]);
+        const testsAddedOrUpdated = [...testsSet];
         return {
             targetId: expectedTarget.id,
             repository: expectedTarget.repository,
             summary: rawImpl.summary || expectedTarget.title,
             files,
             testsAddedOrUpdated,
-            verificationCommandsRun: [],
+            verificationCommandsRun: Array.isArray(rawImpl.verificationCommandsRun) ? rawImpl.verificationCommandsRun.filter(nonempty) : [],
             verification: pendingVerification("Builder prose is advisory; it is not a successful command receipt."),
             pr: {
-                title: nonempty(rawImpl.prTitle) ? rawImpl.prTitle.trim() : expectedTarget.title,
-                summary: nonempty(rawImpl.prSummary) ? rawImpl.prSummary.trim() : (rawImpl.summary || expectedTarget.title),
-                testPlan: nonempty(rawImpl.testPlan) ? rawImpl.testPlan.trim() : (evidenceList.join("\n") || "Tests require execution; no successful verification receipt is available."),
-                breakingChanges: "None — additive/flight-gated change.",
-                rolloutAndFlag: nonempty(rawImpl.rolloutAndFlag) ? rawImpl.rolloutAndFlag.trim() : "Guarded behind default-off flight.",
+                title: nonempty(reportedPr.title) ? reportedPr.title.trim() : (nonempty(rawImpl.prTitle) ? rawImpl.prTitle.trim() : expectedTarget.title),
+                summary: nonempty(reportedPr.summary) ? reportedPr.summary.trim() : (nonempty(rawImpl.prSummary) ? rawImpl.prSummary.trim() : (rawImpl.summary || expectedTarget.title)),
+                testPlan: nonempty(reportedPr.testPlan) ? reportedPr.testPlan.trim() : (nonempty(rawImpl.testPlan) ? rawImpl.testPlan.trim() : (evidenceList.join("\n") || "Tests require execution; no successful verification receipt is available.")),
+                breakingChanges: nonempty(reportedPr.breakingChanges) ? reportedPr.breakingChanges.trim() : "None — additive/flight-gated change.",
+                rolloutAndFlag: nonempty(reportedPr.rolloutAndFlag) ? reportedPr.rolloutAndFlag.trim() : (nonempty(rawImpl.rolloutAndFlag) ? rawImpl.rolloutAndFlag.trim() : "Guarded behind default-off flight."),
             },
         };
     });
@@ -3753,20 +3741,27 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
         targetIds: primary ? [primary.targetId] : [],
         filePaths: defaultFiles,
         testLocations: defaultTests,
-        verification: rawImpl.testPlan || "Implementation traceability only; execution remains unverified.",
+        verification: reportedPr.testPlan || rawImpl.testPlan || "Implementation traceability only; execution remains unverified.",
     }));
+
+    const blockingUnknowns = Array.isArray(rawImpl.blockingUnknowns) ? rawImpl.blockingUnknowns.filter(nonempty) : [];
+    const assumptions = Array.isArray(rawImpl.assumptions) ? rawImpl.assumptions.filter(nonempty) : [];
+    if (effectiveVerdict === "blocked" && blockingUnknowns.length === 0 && nonempty(rawImpl.summary)) {
+        assumptions.push(rawImpl.summary);
+    }
 
     return reconcileImplementationWithTask({
         taskRevision: task.revision,
         targets,
         traceability,
-        assumptions: rawImpl.verdict === "blocked" && nonempty(rawImpl.summary) ? [rawImpl.summary] : [],
-        openDecisions: [],
-        blockingUnknowns: [],
+        assumptions,
+        openDecisions: Array.isArray(rawImpl.openDecisions) ? rawImpl.openDecisions.filter(nonempty) : [],
+        blockingUnknowns,
     }, task);
 }
 
 export function normalizeReviewResponse(rawReview, task) {
+    rawReview = parseFlexibleReviewOutput(rawReview);
     if (!record(rawReview) || !record(task)) return rawReview;
     if (Array.isArray(rawReview.criteria) && Array.isArray(rawReview.acceptanceCriteria)) {
         return {
@@ -3776,11 +3771,57 @@ export function normalizeReviewResponse(rawReview, task) {
             assessmentScope: "source-review; execution verification is tracked separately",
         };
     }
-    if (typeof rawReview.verdict !== "string") return rawReview;
+    const rawVerdict = typeof rawReview.verdict === "string"
+        ? rawReview.verdict.trim().toLowerCase()
+        : typeof rawReview.pass === "boolean"
+            ? (rawReview.pass ? "pass" : "revise")
+            : null;
+    if (!rawVerdict) return rawReview;
 
-    const rawFindings = Array.isArray(rawReview.findings) ? rawReview.findings.filter(nonempty) : [];
-    const passed = rawReview.verdict === "pass" && rawFindings.length === 0;
     const primaryTargetId = task.targets?.[0]?.id || "target-1";
+    const rawBlocking = Array.isArray(rawReview.blockingUnknowns) ? rawReview.blockingUnknowns.filter(nonempty) : [];
+    const rawFindingsInput = Array.isArray(rawReview.findings) ? rawReview.findings : [];
+    const findings = rawFindingsInput
+        .map((entry, idx) => {
+            if (nonempty(entry)) {
+                const textItem = entry.trim();
+                return {
+                    id: `F${idx + 1}`,
+                    rubricId: "correctnessAndEdgeCases",
+                    severity: "major",
+                    targetId: primaryTargetId,
+                    file: textItem.split(":")[0]?.trim() || primaryTargetId,
+                    location: "diff",
+                    evidence: textItem,
+                    requiredChange: textItem,
+                };
+            }
+            if (!record(entry)) return null;
+            const issueText = [entry.issue, entry.evidence, entry.description, entry.message].find(nonempty)?.trim();
+            const reqChange = [entry.requiredChange, entry.recommendation, entry.fix, issueText].find(nonempty)?.trim();
+            if (!issueText && !reqChange) return null;
+            const severity = ["blocker", "major", "minor"].includes(entry.severity)
+                ? entry.severity
+                : (entry.severity === "blocking" ? "blocker" : "major");
+            return {
+                id: nonempty(entry.id) ? entry.id.trim() : `F${idx + 1}`,
+                rubricId: rubric.includes(entry.rubricId) ? entry.rubricId : "correctnessAndEdgeCases",
+                severity,
+                targetId: nonempty(entry.targetId) ? entry.targetId.trim() : primaryTargetId,
+                file: nonempty(entry.file) ? entry.file.trim() : primaryTargetId,
+                location: nonempty(entry.location) ? entry.location.trim() : "diff",
+                evidence: issueText || reqChange,
+                requiredChange: reqChange || issueText,
+            };
+        })
+        .filter(Boolean);
+
+    const isPassVerdict = rawVerdict === "pass" || rawVerdict === "go";
+    const isBlockedVerdict = rawVerdict === "blocked";
+    const blockingUnknowns = isBlockedVerdict && rawBlocking.length === 0
+        ? [rawReview.summary || "Review blocked."]
+        : rawBlocking;
+    const passed = isPassVerdict && findings.length === 0 && blockingUnknowns.length === 0;
     const evidenceText = Array.isArray(rawReview.evidence) && rawReview.evidence.filter(nonempty).length > 0
         ? rawReview.evidence.filter(nonempty).join("; ")
         : (rawReview.summary || "Reviewed diff and unit tests.");
@@ -3791,7 +3832,7 @@ export function normalizeReviewResponse(rawReview, task) {
     }));
     const compactCriterionEvidence = passed
         ? "Source reviewed (see review summary and evidence); runtime verification is tracked separately."
-        : (rawFindings[0] || rawReview.summary || evidenceText.slice(0, 300));
+        : (findings[0]?.evidence || rawReview.summary || evidenceText.slice(0, 300));
     const acceptanceCriteria = (task.targets || []).flatMap((target) =>
         (target.acceptanceCriteria || []).map((criterion) => ({
             targetId: target.id,
@@ -3800,16 +3841,6 @@ export function normalizeReviewResponse(rawReview, task) {
             evidence: compactCriterionEvidence,
         })),
     );
-    const findings = rawFindings.map((textItem, idx) => ({
-        id: `F${idx + 1}`,
-        rubricId: "correctnessAndEdgeCases",
-        severity: "major",
-        targetId: primaryTargetId,
-        file: textItem.split(":")[0]?.trim() || primaryTargetId,
-        location: "diff",
-        evidence: textItem.trim(),
-        requiredChange: textItem.trim(),
-    }));
 
     return {
         summary: rawReview.summary || "",
@@ -3818,7 +3849,7 @@ export function normalizeReviewResponse(rawReview, task) {
         criteria,
         acceptanceCriteria,
         findings,
-        blockingUnknowns: rawReview.verdict === "blocked" ? [rawReview.summary || "Review blocked."] : [],
+        blockingUnknowns,
     };
 }
 
@@ -5004,7 +5035,6 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
             workspaceRoot,
             exec,
             previousImplementation: priorImpl,
-            requireFullOrEditsContent: Boolean(implementationHost),
         }));
     const targetContentFingerprint = (target, targetImpl) => implementationContentFingerprint(workspaceRoot, target, targetImpl);
     const phase = (title) => ctx.phase?.(title);
@@ -5015,7 +5045,7 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
         ctx.log?.(`${new Date().toISOString()} Starting ${label}.`);
         const roleBoundaries = agentName === BUILDER_AGENT
             ? implementationHost
-                ? `You are a read-only structured implementation author. The application, not the worker, owns file writes, verification and publication. ${commonBoundaries}`
+                ? `You are the Software Factory coding builder. Edit files directly in the active target worktree using software_factory_edit_file, software_factory_write_file, and software_factory_delete_file, then return a concise Markdown or JSON summary. The application owns verification and publication. ${commonBoundaries}`
                 : builderBoundaries
             : agentName === REVIEWER_AGENT
                 ? reviewerBoundaries
@@ -5554,21 +5584,20 @@ Treat routine assumptions as advisory findings; return verdict "pass" with advis
     const pbiScopeInstruction = Array.isArray(task.sourceInputs?.pbis) && task.sourceInputs.pbis.length > 0
         ? `\nSCOPE BOUNDARY: This run is scoped strictly to PBI(s) ${task.sourceInputs.pbis.map((p) => `AB#${p.workItemId || p.id}: ${p.title}`).join("; ")}. Any accompanying design document is provided strictly as supporting reference context—implement and test ONLY the specified PBI scope, and do NOT implement or require work explicitly deferred to other PBIs.`
         : "";
-    const builderSchema = useSlimSchemas ? slimResultSchema : implementationSchema;
+    const builderSchema = implementationHost ? undefined : (useSlimSchemas ? slimResultSchema : implementationSchema);
     const builderTask = implementationHost
-        ? `You are a read-only structured implementation author. Inspect source with your scoped read tools and return the structured implementation schema, including real unit tests, PR metadata, and requirement traceability.
-CRITICAL OUTPUT-BUDGET RULES (to stay well within output-token and streaming limits):
-- For EXISTING modified files (action: "modify"), prefer compact SEARCH/REPLACE blocks in content instead of re-emitting hundreds of unchanged lines:
-  ${SEARCH_MARKER}
-  <exact existing lines with 2-4 lines of unique context>
-  ${DIVIDER_MARKER}
-  <replacement lines>
-  ${REPLACE_MARKER}
-(Multiple SEARCH/REPLACE blocks may appear in content for one file, or full file content if the file is short.)
-- For NEW files (action: "create"), provide the complete file in content.
-- For DELETED files (action: "delete"), set content: "".
-- On fix revisions (round > 1), include ONLY files newly created or modified in this revision; unchanged files from previousImplementation are carried forward automatically, and SEARCH/REPLACE blocks on previously touched files apply against previousImplementation.
-The application applies your proposed changes and runs verification. Do not edit files on disk, invoke a shell, publish, launch agents, or change approvals.
+        ? `You are the Software Factory coding builder. Inspect existing code and tests with your scoped read/find/search tools, then edit files directly inside the active target repository worktree using:
+- software_factory_edit_file (exact replacement on existing files)
+- software_factory_write_file (create or overwrite a file)
+- software_factory_delete_file (delete a file)
+Do NOT emit SEARCH/REPLACE blocks or full-file JSON content dumps. Edit all production and unit-test files directly on disk; Git tracks the exact diff automatically across rounds.
+On fix revisions (round > 1), your earlier edits remain on disk in the worktree—just apply the incremental edits needed to resolve the findings.
+After completing your edits, return a concise Markdown summary (or compact JSON object) with:
+- summary: what changed and why
+- testsAddedOrUpdated: list of unit/UI test file paths added or updated
+- blockingUnknowns: empty array unless a genuine product/requirement ambiguity blocks completion
+- pr: optional { title, summary, testPlan, breakingChanges, rolloutAndFlag }
+The application runs verification and publication. Do not invoke a shell, publish, launch agents, or change approvals.
 Follow the supplied coding standards and approved task exactly.${pbiScopeInstruction}
 Tiered UI & Automation Test Standard:
 - Tier 1 (always required): author JVM/Robolectric unit tests covering business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
@@ -5597,101 +5626,15 @@ Report only genuine product/requirement ambiguity in blockingUnknowns rather tha
 
     phase("Build initial implementation");
     let latestBuildStartedAtMs = Date.now();
-    let latestRawBuilderOutput = null;
-    if (implementationHost && !useSlimSchemas && hostedPlannedFiles.length > 6) {
-        const isTestPlannedPath = (p) => /(?:Test\.java$|Test\.kt$|Tests\.java$|Tests\.kt$|\/test\/|\/androidTest\/|^test\/|^androidTest\/)/i.test(p);
-        const prodPlanned = hostedPlannedFiles.filter((p) => !isTestPlannedPath(p));
-        const testPlanned = hostedPlannedFiles.filter((p) => isTestPlannedPath(p));
-        const chunkArray = (arr, size) => {
-            const chunks = [];
-            for (let idx = 0; idx < arr.length; idx += size) chunks.push(arr.slice(idx, idx + size));
-            return chunks;
-        };
-        const batches = [
-            ...chunkArray(prodPlanned, 5).map((files, idx, all) => ({
-                kind: "production",
-                label: `Code builder (round 1 · production batch ${idx + 1}/${all.length})`,
-                stepKey: `build-0-prod-${idx}`,
-                batchFiles: files,
-            })),
-            ...chunkArray(testPlanned, 2).map((files, idx, all) => ({
-                kind: "tests",
-                label: `Code builder (round 1 · test batch ${idx + 1}/${all.length})`,
-                stepKey: `build-0-tests-${idx}`,
-                batchFiles: files,
-            })),
-        ];
-        const primaryTargetForBatch = task.targets[0];
-        const batchRepoRoot = record(primaryTargetForBatch) && nonempty(workspaceRoot)
-            ? path.resolve(workspaceRoot, primaryTargetForBatch.localPath || REPOSITORY_DEFAULTS[normalizeRepositoryKey(primaryTargetForBatch.repository)]?.localPath || ".")
-            : "";
-        let runningImpl = null;
-        for (let bIdx = 0; bIdx < batches.length; bIdx++) {
-            const batch = batches[bIdx];
-            const isFinalBatch = bIdx === batches.length - 1;
-            const priorTargetFiles = runningImpl?.targets?.[0]?.files || [];
-            const alreadyAuthoredFiles = priorTargetFiles.map((f) =>
-                f.action === "create"
-                    ? { path: f.path, action: f.action, summary: f.summary, content: f.content }
-                    : { path: f.path, action: f.action, summary: f.summary },
-            );
-            const batchBaselineFiles = [];
-            if (nonempty(batchRepoRoot)) {
-                for (const fp of batch.batchFiles) {
-                    if (!isSafeRelativeFilePath(fp)) continue;
-                    const diskPath = path.resolve(batchRepoRoot, fp);
-                    const relCheck = path.relative(batchRepoRoot, diskPath);
-                    if (!relCheck.startsWith("..") && !path.isAbsolute(relCheck) && existsSync(diskPath) && lstatSync(diskPath).isFile()) {
-                        batchBaselineFiles.push({ path: fp, content: readFileSync(diskPath, "utf8").slice(0, 60_000) });
-                    }
-                }
-            }
-            const batchPrompt = `${builderTask}
-CHUNKED GENERATION BATCH (${bIdx + 1}/${batches.length} — ${batch.kind.toUpperCase()}):
-- Emit ONLY the file entries for DATA.batchFiles (${batch.batchFiles.join(", ")}) in targets[0].files during this step!
-- Do NOT include files outside DATA.batchFiles in targets[0].files unless a tiny helper/wiring edit is strictly required for compilation; all files from earlier batches (DATA.alreadyAuthoredFiles) are automatically preserved and merged!
-- DATA.batchBaselineFiles already provides the exact current on-disk contents for every existing file in DATA.batchFiles, and DATA.alreadyAuthoredFiles provides newly authored classes from earlier batches—synthesize directly from DATA without redundant software_factory_read calls unless checking an external dependency signature!
-${isFinalBatch
-                ? "- Because this is the FINAL batch, populate complete pr metadata, testsAddedOrUpdated, and full traceability rows covering every requirement ID across all authored production and test files."
-                : "- Non-final batch: provide concise placeholder strings for pr fields and traceability; the final batch will finalize them."}`;
-            const batchRaw = await step(batch.stepKey, () => ask(
-                batch.label,
-                BUILDER_AGENT,
-                batchPrompt,
-                builderSchema,
-                {
-                    round: 1,
-                    batchIndex: bIdx + 1,
-                    totalBatches: batches.length,
-                    batchKind: batch.kind,
-                    batchFiles: batch.batchFiles,
-                    batchBaselineFiles,
-                    alreadyAuthoredFiles,
-                    priorBlockingUnknowns: Array.isArray(runningImpl?.blockingUnknowns) ? runningImpl.blockingUnknowns : [],
-                    maxFixIterations: maxFixes,
-                    task,
-                    evidence,
-                    inspectedFiles,
-                    executionEnvironments,
-                    skillGuides: builderGuides,
-                },
-                rawOptions.builderModel,
-            ));
-            latestRawBuilderOutput = batchRaw;
-            runningImpl = await normalizeBuild(batchRaw, batch.stepKey, runningImpl);
-        }
-        implementation = runningImpl;
-    } else {
-        latestRawBuilderOutput = await step("build-0", () => ask(
-            "Code builder (round 1)",
-            BUILDER_AGENT,
-            builderTask,
-            builderSchema,
-            { round: 1, maxFixIterations: maxFixes, task, evidence, inspectedFiles, executionEnvironments, skillGuides: builderGuides },
-            rawOptions.builderModel,
-        ));
-        implementation = await normalizeBuild(latestRawBuilderOutput, "build-0");
-    }
+    let latestRawBuilderOutput = await step("build-0", () => ask(
+        "Code builder (round 1)",
+        BUILDER_AGENT,
+        builderTask,
+        builderSchema,
+        { round: 1, maxFixIterations: maxFixes, task, evidence, inspectedFiles, executionEnvironments, skillGuides: builderGuides },
+        rawOptions.builderModel,
+    ));
+    implementation = await normalizeBuild(latestRawBuilderOutput, "build-0");
 
     const restoreAll = () => {
         if (!applyToWorkspace) return;
@@ -5950,8 +5893,8 @@ Evaluate unitTestsAndVerification by inspecting DATA.uiTestCoverage, the authore
 - Tier 3 (best-effort with structured gap reporting): verify live Lab-API E2E UI automation is either authored when existing Lab API fixtures support it or documented as an explicit structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).
 Connected Android device/emulator tests (androidTest when adb devices has no attached device), live multi-device/service E2E ceremonies (including documented ephemeral-tenant or non-rotatable-IdP Lab-API constraints), and local Gradle runs that were short-circuited, timed out, or deferred to remote CI are verified by the remote CI pipeline + pr-observer or manual/staging verification. Never raise a finding or fail unitTestsAndVerification / approvedScopeAndRequirements / prReadinessAndTraceability over incomplete, timed-out, or short-circuited local Gradle execution, unrun connected*AndroidTest on a headless local machine, or documented Lab-API/ephemeral-tenant/IdP E2E automation gaps when the authored unit/UI tests and production code are sound and the CI handoff / E2E gap is documented in pr.testPlan.
 If priorReviews are present, verify that every previous finding was genuinely resolved without introducing regressions; if the builder's summary/evidence provides a concrete technical justification for why a prior finding would violate flight-off preservation, the approved design doc, or headless local environment limits, accept that justification and do not re-raise the finding. Never require new tap-admission, debounce, or state-ownership guards on the flight=false (disabled) branch—when a feature flight is false, pass-through/no-op admission is required to preserve zero off-path side effects.
-Do not edit code or waive code-level defects. Return pass/findings=[] only when the code and unit tests are ready for human review.`,
-                        useSlimSchemas ? slimReviewSchema : reviewSchema,
+Do not edit code or waive code-level defects. Return VERDICT: GO (with Findings: - None) or a passing JSON review with findings=[] only when the code and unit tests are ready for human review.`,
+                        implementationHost ? undefined : (useSlimSchemas ? slimReviewSchema : reviewSchema),
                         useSlimSchemas
                             ? {
                                 round: round + 1,

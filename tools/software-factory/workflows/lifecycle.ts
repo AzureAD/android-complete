@@ -24,7 +24,7 @@ import { loadedWorkflowFingerprint, runtimeFingerprint } from "../core/evidence.
 import { ensureSubrepoWorktree } from "../core/runtime-health.ts";
 import { systemRunner } from "../providers/cli.ts";
 import { optionalRepositorySourceRoot, repositorySourceRoot, sourcePins } from "../runtime/sources.ts";
-import { FACTORY_CODER, FACTORY_CODE_REVIEWER, runReader } from "../runtime/reader.ts";
+import { FACTORY_CODER, FACTORY_CODE_REVIEWER, runReader, withCoderWorktreeScope } from "../runtime/reader.ts";
 
 export type FactoryContext = Pick<WorkflowContext, "runId" | "args" | "agent" | "step" | "pause" | "phase" | "log"> & {
     session: { sessionId: string };
@@ -629,7 +629,8 @@ export function applyLocalFiles(repoRoot: string, files: CodeImplementationFile[
         }
         const backup = backups.get(file.path)!;
         const expected = backup.applied ? backup.written : backup.content;
-        if (!sameContent(currentLocalContent(target), expected)) {
+        const current = currentLocalContent(target);
+        if (!sameContent(current, expected)) {
             throw new FactoryError("local_restore_conflict", `The file ${file.path} changed after the builder wrote it; preserve it and resolve the conflict manually.`, 409);
         }
         if (file.action === "delete") {
@@ -637,7 +638,9 @@ export function applyLocalFiles(repoRoot: string, files: CodeImplementationFile[
             backup.written = null;
         } else {
             const content = Buffer.from(file.content, "utf8");
-            replaceLocalFile(canonicalRoot, file.path, content, backup.mode, expected);
+            if (!sameContent(current, content)) {
+                replaceLocalFile(canonicalRoot, file.path, content, backup.mode, expected);
+            }
             backup.written = content;
         }
         backup.applied = true;
@@ -792,8 +795,19 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                 let builderSummary = "";
 
                 try {
+                    const canonicalTargetRoot = realpathSync(repoRoot);
+                    const otherRepoPins = (pins: Record<string, string>) => {
+                        const filtered: Record<string, string> = {};
+                        const norm = (v: string) => process.platform === "win32" ? v.toLowerCase() : v;
+                        const targetKey = norm(canonicalTargetRoot);
+                        for (const [k, v] of Object.entries(pins)) {
+                            if (norm(k) !== targetKey) filtered[k] = v;
+                        }
+                        return filtered;
+                    };
                     const prepared = await prepareFactoryCode({
                         ctx: { ...ctx, phase }, executionId, workspace: factory.store.registry.project.workspace,
+                        repoRoot,
                         item, repository: repo, workItemId: adoId, revision: execution.requirementsRevision,
                         approvalReference: decision.id, requirements: requirements.requirements, design: compactDesign,
                         dependencyContext: jsonValue(approvedDependencyContext), maxRounds,
@@ -814,6 +828,17 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                         },
                         agent: async (prompt, options) => {
                             const before = await sourcePins(factory);
+                            const isCoder = options?.agent === "code-builder" || options?.agent === FACTORY_CODER ||
+                                Boolean(options?.label?.startsWith("Code builder")) || Boolean(options?.label?.startsWith("Code revision")) ||
+                                Boolean(options?.label?.startsWith("Factory:coder:"));
+                            if (isCoder) {
+                                const result = await withCoderWorktreeScope(featureId, executionId, repoRoot, backups, () => agent(prompt, options));
+                                const after = await sourcePins(factory);
+                                if (JSON.stringify(otherRepoPins(after)) !== JSON.stringify(otherRepoPins(before))) {
+                                    throw new FactoryError("source_drift", "A coding worker changed another repository outside its assigned target worktree.", 409);
+                                }
+                                return result;
+                            }
                             const result = await agent(prompt, options);
                             if (JSON.stringify(await sourcePins(factory)) !== JSON.stringify(before)) {
                                 throw new FactoryError("source_drift", "A read-only coding worker changed source outside its proposed file set.", 409);

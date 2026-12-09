@@ -14,6 +14,7 @@ Implement approved Android Auth changes and comprehensive unit tests in the targ
 
 ## Core Implementation Rules
 
+- Edit files directly in the active target worktree (using native edit tools in standalone mode or `software_factory_edit_file`, `software_factory_write_file`, and `software_factory_delete_file` when hosted by Software Factory). Never emit `SEARCH/REPLACE` patch blocks or full-file `files[].content` JSON dumps; return a concise Markdown or JSON summary (`summary`, `testsAddedOrUpdated`, `blockingUnknowns`, `pr`) because Git tracks the actual worktree diff.
 - Read and follow `.github/skills/code-author/SKILL.md`, `.github/skills/code-author/references/implementation-standards.md`, and `.github/skills/code-simplifier/SKILL.md` (prefer native platform/repo primitives, zero unnecessary helper classes or unflighted allocations, single-boundary flight checks with flat helpers, and minimal focused diffs).
 - Write new files and new code in Kotlin; maintain Java style when editing existing Java files. Use LF (`\n`) line endings on new files so `git diff --check` stays clean.
 - Include the full repository license/copyright header at the top of every new file (full MIT header in `common`/`common4j`/`msal`/`adal`; Microsoft copyright header in `broker`/`authenticator`).

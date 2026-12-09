@@ -15,22 +15,50 @@ import type { ObserverEffectRequest, RepairPublicationInput } from "../providers
 import { ensureSubrepoWorktree } from "../core/runtime-health.ts";
 import { systemRunner } from "../providers/cli.ts";
 import { workerGuidance } from "../runtime/guidance.ts";
+import { FACTORY_CODER, withCoderWorktreeScope } from "../runtime/reader.ts";
 import { applyLocalFiles, type FactoryContext } from "./lifecycle.ts";
 import {
-    capturePublicationSource, renderPublicationDiff, snapshotWorktree, runLocalVerificationGate,
-    verifyPublicationSource, isProtectedPipelineOrQualityPath, resolveSurgicalFileContent,
+    BUILDER_AGENT, capturePublicationSource, renderPublicationDiff, snapshotWorktree, runLocalVerificationGate,
+    verifyPublicationSource, isProtectedPipelineOrQualityPath,
 } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { MAX_OBSERVER_ITERATIONS, selectAddressedReviewThreads, staleAdoBuildPolicies } from "../../../.github/extensions/CodeFeature/observer.mjs";
 
-const strings = { type: "array", items: { type: "string" } };
-const builderSchema = {
-    type: "object", required: ["verdict", "summary", "evidence", "files"],
-    properties: {
-        verdict: { type: "string", enum: ["pass", "repair", "blocked"] }, summary: { type: "string" }, evidence: strings,
-        files: { type: "array", items: { type: "object", required: ["path", "action", "content"],
-            properties: { path: { type: "string" }, action: { type: "string", enum: ["write", "delete"] }, content: { type: "string" } } } },
-    },
-};
+function discoverWorktreeDiffFiles(repairRoot: string): Array<{ path: string; action: "write" | "delete"; content: string }> {
+    const byPath = new Map<string, { path: string; action: "write" | "delete"; content: string }>();
+    const diffOut = execFileSync("git", ["diff", "--name-status", "-z"], { cwd: repairRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const tokens = diffOut.split("\0");
+    for (let i = 0; i < tokens.length; i++) {
+        const status = tokens[i];
+        if (!status) continue;
+        const code = status[0];
+        if (code === "R" || code === "C") {
+            const oldPath = tokens[++i]?.replace(/\\/g, "/");
+            const newPath = tokens[++i]?.replace(/\\/g, "/");
+            if (code === "R" && oldPath) byPath.set(oldPath, { path: oldPath, action: "delete", content: "" });
+            if (newPath) {
+                const full = path.join(repairRoot, ...newPath.split("/"));
+                byPath.set(newPath, { path: newPath, action: "write", content: existsSync(full) ? readFileSync(full, "utf8") : "" });
+            }
+        } else {
+            const relPath = tokens[++i]?.replace(/\\/g, "/");
+            if (!relPath) continue;
+            if (code === "D") {
+                byPath.set(relPath, { path: relPath, action: "delete", content: "" });
+            } else {
+                const full = path.join(repairRoot, ...relPath.split("/"));
+                byPath.set(relPath, { path: relPath, action: "write", content: existsSync(full) ? readFileSync(full, "utf8") : "" });
+            }
+        }
+    }
+    const untracked = execFileSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: repairRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    for (const raw of untracked.split("\0")) {
+        const relPath = raw.replace(/\\/g, "/").trim();
+        if (!relPath || byPath.has(relPath)) continue;
+        const full = path.join(repairRoot, ...relPath.split("/"));
+        byPath.set(relPath, { path: relPath, action: "write", content: existsSync(full) ? readFileSync(full, "utf8") : "" });
+    }
+    return [...byPath.values()];
+}
 
 export async function factoryObserver(input: {
     factory: Lifecycle; featureId: string; executionId: string; publication: Operation;
@@ -178,11 +206,18 @@ export async function factoryObserver(input: {
         },
         agent: async (prompt: string, options: WorkflowAgentOptions = {}) => {
             await assertAuthority();
+            const isRepairBuilder = options.agent === BUILDER_AGENT || options.agent === FACTORY_CODER ||
+                Boolean(options.label?.startsWith("Tactical repair"));
             const before = activeRoot ? fingerprint(activeRoot) : null;
             const previousAttempts = history().filter((operation) => operation.repair!.phase === "failed").map((operation) => operation.repair);
-            const result = await input.agent(`${prompt}\nAPPROVED PBI AND PREVIOUS REPAIR FINDINGS (DATA):\n${JSON.stringify({ item, previousAttempts })}`, options);
+            const fullPrompt = `${prompt}\nAPPROVED PBI AND PREVIOUS REPAIR FINDINGS (DATA):\n${JSON.stringify({ item, previousAttempts })}`;
+            const result = isRepairBuilder && activeRoot
+                ? await withCoderWorktreeScope(featureId, executionId, activeRoot, undefined, () => input.agent(fullPrompt, options))
+                : await input.agent(fullPrompt, options);
             await assertAuthority();
-            if (activeRoot && fingerprint(activeRoot) !== before) throw new FactoryError("repair_source_changed", "A read-only observer worker changed source.", 409);
+            if (!isRepairBuilder && activeRoot && fingerprint(activeRoot) !== before) {
+                throw new FactoryError("repair_source_changed", "A read-only observer worker changed source.", 409);
+            }
             return result;
         },
         step: async (key: string, producer: () => Promise<Json>, options?: { volatile?: boolean }): Promise<Json> => {
@@ -193,30 +228,22 @@ export async function factoryObserver(input: {
                 const cached = entry(round).repair![field];
                 if (cached !== undefined) { await assertAuthority(); return cached; }
                 const result = await ctx.step(`${executionId}:observer:${item.id}:${key}`, producer, options);
+                const isBlockedBuilder = field === "builder" && (
+                    (typeof result === "object" && result !== null && !Array.isArray(result) && (result as Record<string, unknown>).verdict === "blocked") ||
+                    (typeof result === "string" && /^\s*(?:\*{0,2})VERDICT(?:\*{0,2})\s*:\s*BLOCKED\b/im.test(result))
+                );
                 await save(round, (operation) => {
                     operation.repair![field] = result;
-                    if (field === "builder" && object(result, "Repair result").verdict === "blocked") {
+                    if (isBlockedBuilder) {
                         operation.repair!.phase = "failed"; operation.status = "failed"; operation.error = "Repair builder reported a blocker.";
                     }
                 });
                 return result;
             }
-            const patchFixMatch = /-repair-(\d+)-patch-fix-(\d+)$/.exec(key);
-            if (patchFixMatch) {
-                const patchRound = Number(patchFixMatch[1]);
-                const result = await ctx.step(`${executionId}:observer:${item.id}:${key}`, producer, options);
-                if (object(result, "Repair result").verdict === "blocked") {
-                    await save(patchRound, (operation) => {
-                        operation.repair!.builder = result;
-                        operation.repair!.phase = "failed"; operation.status = "failed"; operation.error = "Repair builder reported a blocker.";
-                    });
-                }
-                return result;
-            }
             return ctx.step(`${executionId}:observer:${item.id}:${key}`, producer, options);
         },
         repairHost: {
-            firstIteration, builderSchema, guides: { builder: workerGuidance.code, reviewer: workerGuidance.codeReview },
+            firstIteration, guides: { builder: workerGuidance.code, reviewer: workerGuidance.codeReview },
             expectedHead: () => binding().headSha,
             acceptedHead: (head: unknown) => typeof head === "string" && [publication.publicationBinding!.headSha,
                 ...history().filter((operation) => operation.repair!.phase === "pushed").map((operation) => operation.repair!.headSha)].includes(head),
@@ -282,40 +309,51 @@ export async function factoryObserver(input: {
             },
             apply: async ({ iteration, repairResult }: { iteration: number; repairResult: unknown }) => {
                 await assertAuthority();
-                assertSource(iteration);
                 const result = object(repairResult, "Observer repair");
                 const normalizedResult = jsonValue(result);
                 const existingRepair = entry(iteration).repair!;
                 if (existingRepair.source && JSON.stringify(existingRepair.builder) === JSON.stringify(normalizedResult)) {
+                    assertSource(iteration);
                     return;
                 }
-                const rawFiles = parseCodeImplementation({ summary: result.summary, files: result.files, blockingUnknowns: [] }).files;
-                if (existingRepair.mergeConflicts?.some((file) => !rawFiles.some((proposal) => proposal.path === file))) {
-                    throw new FactoryError("merge_conflicts_unresolved", "Every merge-conflicted file must be explicitly resolved by the reviewed proposal.", 409);
-                }
                 const repairRoot = rootFor(iteration);
-                const files = rawFiles.map((file) => {
-                    if (file.action === "delete") return file;
-                    const existingPath = path.join(repairRoot, ...file.path.split("/"));
-                    const baseContent = existsSync(existingPath) ? readFileSync(existingPath, "utf8") : undefined;
-                    const resolved = resolveSurgicalFileContent(baseContent, file.content);
-                    if ("error" in resolved && resolved.error) {
-                        throw new FactoryError("invalid_implementation", `Repair file ${file.path}: ${resolved.error}`, 409);
+                const diskFiles = discoverWorktreeDiffFiles(repairRoot);
+                const summary = typeof result.summary === "string" && result.summary.trim()
+                    ? result.summary.trim()
+                    : "Applied tactical worktree repair.";
+                let files;
+                if (diskFiles.length > 0) {
+                    files = parseCodeImplementation({ summary, files: diskFiles, blockingUnknowns: [] }).files;
+                } else {
+                    files = parseCodeImplementation({ summary, files: result.files, blockingUnknowns: [] }).files;
+                    for (const file of files) {
+                        if (isProtectedPipelineOrQualityPath(file.path) || /(^|\/)(local\.properties|gradle\.properties)$/i.test(file.path) ||
+                            /^(<{7}|={7}|>{7})(?: |$)/m.test(file.content)) {
+                            throw new FactoryError("repair_scope_changed", `The repair contains protected configuration or unresolved conflict markers: ${file.path}.`, 409);
+                        }
                     }
-                    return { ...file, content: String(resolved.content ?? file.content) };
-                });
+                    applyLocalFiles(repairRoot, files, new Map());
+                }
+                if (existingRepair.mergeConflicts?.length) {
+                    for (const conflictPath of existingRepair.mergeConflicts) {
+                        const target = path.join(repairRoot, ...conflictPath.split("/"));
+                        const stillConflicted = existsSync(target) && /^(<{7}|={7}|>{7})(?: |$)/m.test(readFileSync(target, "utf8"));
+                        if (!files.some((proposal) => proposal.path === conflictPath) || stillConflicted) {
+                            throw new FactoryError("merge_conflicts_unresolved", "Every merge-conflicted file must be explicitly resolved by the reviewed proposal.", 409);
+                        }
+                    }
+                }
                 for (const file of files) {
                     if (isProtectedPipelineOrQualityPath(file.path) || /(^|\/)(local\.properties|gradle\.properties)$/i.test(file.path) ||
                         /^(<{7}|={7}|>{7})(?: |$)/m.test(file.content)) {
                         throw new FactoryError("repair_scope_changed", `The repair contains protected configuration or unresolved conflict markers: ${file.path}.`, 409);
                     }
                 }
-                applyLocalFiles(repairRoot, files, new Map());
-                const source = capturePublicationSource(rootFor(iteration), { id: item.id, baseBranch: repository.baseBranch }, { files });
+                const source = capturePublicationSource(repairRoot, { id: item.id, baseBranch: repository.baseBranch }, { files });
                 await save(iteration, (operation) => {
                     operation.repair!.builder = normalizedResult;
                     operation.repair!.files = files; operation.repair!.source = source;
-                    operation.repair!.sourceFingerprint = fingerprint(rootFor(iteration));
+                    operation.repair!.sourceFingerprint = fingerprint(repairRoot);
                 });
             },
             verify: async (args: Parameters<typeof runLocalVerificationGate>[0]) => {
