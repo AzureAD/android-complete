@@ -617,9 +617,18 @@ function isTrivialFinding(line: string): boolean {
     return /^(?:none|no(?:\s+blocking)?\s+(?:findings|issues|problems|changes)|n\/?a|all\s+clear)\.?$/i.test(line.trim());
 }
 
-function extractReviewFindingsFromJson(rawFindings: unknown): string[] {
+function extractReviewFindingsFromJson(rawFindings: unknown): string[] | null {
     if (rawFindings === undefined || rawFindings === null) return [];
-    const list = typeof rawFindings === "string" ? [rawFindings] : Array.isArray(rawFindings) ? rawFindings : [];
+    let list: unknown[];
+    if (typeof rawFindings === "string") {
+        list = [rawFindings];
+    } else if (Array.isArray(rawFindings)) {
+        list = rawFindings;
+    } else if (typeof rawFindings === "object") {
+        list = [rawFindings];
+    } else {
+        return null;
+    }
     const out: string[] = [];
     const seen = new Set<string>();
     for (const entry of list) {
@@ -630,8 +639,26 @@ function extractReviewFindingsFromJson(rawFindings: unknown): string[] {
             const rec = entry as Record<string, unknown>;
             const severity = typeof rec.severity === "string" ? rec.severity.trim().toLowerCase() : "";
             if (["suggestion", "minor", "nit", "info", "non-blocking"].includes(severity)) continue;
-            const rawText = rec.issue ?? rec.message ?? rec.description ?? rec.text ?? rec.finding;
-            if (typeof rawText === "string") findingText = rawText.trim();
+            const candidates = [
+                rec.issue,
+                rec.message,
+                rec.description,
+                rec.text,
+                rec.finding,
+                rec.reason,
+                rec.summary,
+                rec.requiredChange,
+            ];
+            const matched = candidates.find((v): v is string => typeof v === "string" && v.trim().length > 0);
+            if (matched) {
+                findingText = matched.trim();
+            } else if (Object.keys(rec).length > 0) {
+                findingText = JSON.stringify(rec);
+            } else {
+                return null;
+            }
+        } else {
+            return null;
         }
         if (!findingText || isTrivialFinding(findingText) || seen.has(findingText)) continue;
         seen.add(findingText);
@@ -704,6 +731,7 @@ export function parsePlanReviewOutput(raw: unknown): PlanReviewResult {
         if (verdictPassed === null) return unparseable(reviewMarkdown || undefined);
 
         const findings = extractReviewFindingsFromJson(rec.findings);
+        if (findings === null) return unparseable(reviewMarkdown || undefined);
         const pass = verdictPassed && findings.length === 0;
         return {
             pass,

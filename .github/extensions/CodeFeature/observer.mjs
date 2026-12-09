@@ -101,7 +101,65 @@ function normalizeRepairBuilderResult(raw) {
     };
 }
 
-function normalizeRepairReviewResult(raw) {
+function isTrivialRepairFinding(value) {
+    return /^(?:none|no findings|n\/?a|nil)\.?$/i.test(value.trim());
+}
+
+function normalizeRepairFindingObject(item) {
+    const extracted = [
+        item.issue,
+        item.message,
+        item.evidence,
+        item.requiredChange,
+        item.description,
+        item.text,
+        item.finding,
+    ].find(nonempty);
+    if (extracted) {
+        const trimmed = extracted.trim();
+        return isTrivialRepairFinding(trimmed) ? "" : trimmed;
+    }
+    if (Object.keys(item).length > 0) {
+        return JSON.stringify(item);
+    }
+    return "";
+}
+
+function normalizeRepairReviewFindings(rawFindings) {
+    if (rawFindings === undefined || rawFindings === null) return [];
+    if (typeof rawFindings === "string") {
+        const trimmed = rawFindings.trim();
+        return (!trimmed || isTrivialRepairFinding(trimmed)) ? [] : [trimmed];
+    }
+    if (record(rawFindings)) {
+        const textItem = normalizeRepairFindingObject(rawFindings);
+        return textItem ? [textItem] : [];
+    }
+    if (Array.isArray(rawFindings)) {
+        const findings = [];
+        for (const item of rawFindings) {
+            if (typeof item === "string") {
+                const trimmed = item.trim();
+                if (trimmed && !isTrivialRepairFinding(trimmed)) findings.push(trimmed);
+            } else if (record(item)) {
+                const textItem = normalizeRepairFindingObject(item);
+                if (textItem) findings.push(textItem);
+            } else if (item === null || item === undefined) {
+                return null;
+            } else if (Array.isArray(item)) {
+                findings.push(JSON.stringify(item));
+            } else if (typeof item === "number" || typeof item === "boolean" || typeof item === "bigint") {
+                findings.push(String(item));
+            } else {
+                return null;
+            }
+        }
+        return findings;
+    }
+    return null;
+}
+
+export function normalizeRepairReviewResult(raw) {
     if (record(raw)) {
         const rawVerdict = typeof raw.verdict === "string"
             ? raw.verdict.trim().toLowerCase()
@@ -109,11 +167,8 @@ function normalizeRepairReviewResult(raw) {
                 ? (raw.pass ? "pass" : "repair")
                 : null;
         if (!rawVerdict) return null;
-        const findings = Array.isArray(raw.findings)
-            ? raw.findings
-                .map((item) => nonempty(item) ? item.trim() : (record(item) ? [item.issue, item.evidence, item.requiredChange, item.description].find(nonempty)?.trim() : ""))
-                .filter(nonempty)
-            : [];
+        const findings = normalizeRepairReviewFindings(raw.findings);
+        if (findings === null) return null;
         const passed = (rawVerdict === "pass" || rawVerdict === "go") && findings.length === 0;
         return {
             ...raw,

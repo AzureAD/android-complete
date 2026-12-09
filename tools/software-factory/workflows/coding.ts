@@ -81,9 +81,13 @@ export async function prepareFactoryCode(input: {
                 const relPath = typeof file.path === "string" ? file.path.trim().replace(/\\/g, "/") : file.path;
                 const action = file.action === "delete" ? "delete" : "write";
                 let content = file.content;
-                if (action === "write" && (!content || typeof content !== "string") && typeof relPath === "string" && relPath) {
-                    const diskTarget = path.resolve(effectiveRepoRoot, ...relPath.split("/"));
-                    if (existsSync(diskTarget)) content = readFileSync(diskTarget, "utf8");
+                if (action === "write" && (typeof content !== "string" || !content.length) && typeof relPath === "string" && relPath) {
+                    const safeRel = !relPath.startsWith("/") && !/^[A-Za-z]:/.test(relPath) &&
+                        relPath.split("/").every((segment) => segment && segment !== "." && segment !== ".." && segment.toLowerCase() !== ".git");
+                    if (safeRel) {
+                        const diskTarget = path.resolve(effectiveRepoRoot, ...relPath.split("/"));
+                        if (existsSync(diskTarget)) content = readFileSync(diskTarget, "utf8");
+                    }
                 }
                 return { path: relPath, action, content };
             }), testsAddedOrUpdated: [], blockingUnknowns: [],

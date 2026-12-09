@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -522,6 +523,28 @@ export class ExternalProvider implements Provider {
         if (!existsSync(ancestor) || !isInsidePath(canonicalWorkspace, realpathSync(ancestor))) {
             throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${repo.localPath} resolves outside the workspace.`, 409);
         }
+        const verifyRacedTargetCheckout = async (): Promise<string | null> => {
+            if (!existsSync(target)) return null;
+            const stat = lstatSync(target);
+            if (stat.isSymbolicLink() && !existsSync(target)) return null;
+            const canonicalTarget = realpathSync(target);
+            if (!isInsidePath(canonicalWorkspace, canonicalTarget) || normalize(canonicalTarget) === normalize(canonicalWorkspace)) {
+                return null;
+            }
+            if (!statSync(canonicalTarget).isDirectory() || !existsSync(path.join(canonicalTarget, ".git"))) {
+                return null;
+            }
+            const gitRoot = await this.runner.run("git", ["rev-parse", "--show-toplevel"], { cwd: canonicalTarget });
+            if (normalize(realpathSync(gitRoot)) !== normalize(canonicalTarget)) {
+                return null;
+            }
+            const originUrl = await this.runner.run("git", ["remote", "get-url", "origin"], { cwd: canonicalTarget });
+            if (!sameOrigin(originUrl, repo)) {
+                return null;
+            }
+            return canonicalTarget;
+        };
+
         let targetStat: ReturnType<typeof lstatSync> | null = null;
         try {
             targetStat = lstatSync(target);
@@ -553,7 +576,15 @@ export class ExternalProvider implements Provider {
             if (entries.length > 0) {
                 throw new FactoryError("local_repository_invalid", `Refusing to clone into non-empty directory ${repo.localPath} without a .git checkout.`, 409);
             }
-            rmdirSync(target);
+            try {
+                rmdirSync(target);
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+                    const racedTarget = await verifyRacedTargetCheckout().catch(() => null);
+                    if (racedTarget) return racedTarget;
+                    throw error;
+                }
+            }
         }
 
         assertSafeBranchName(repo.baseBranch);
@@ -582,33 +613,45 @@ export class ExternalProvider implements Provider {
             seed = null;
         }
 
+        const stagingDir = path.join(parentDir, `.${path.basename(target)}.sf-clone-${randomUUID()}`);
         const tempDir = mkdtempSync(path.join(os.tmpdir(), "software-factory-clone-"));
-        let cloneAttempted = false;
         try {
             const { env, canonicalRemote } = await this.isolatedGitEnv(repo, tempDir);
             const cloneArgs = seed
-                ? ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--reference-if-able", seed, "--dissociate", "--branch", repo.baseBranch, "--", canonicalRemote, target]
-                : ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--branch", repo.baseBranch, "--", canonicalRemote, target];
-            cloneAttempted = true;
+                ? ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--reference-if-able", seed, "--dissociate", "--branch", repo.baseBranch, "--", canonicalRemote, stagingDir]
+                : ["clone", "-c", "core.longpaths=true", "--quiet", "--no-hardlinks", "--branch", repo.baseBranch, "--", canonicalRemote, stagingDir];
             await this.runner.run("git", cloneArgs, { cwd: canonicalWorkspace, env, timeoutMs: 300_000 });
-            if (!existsSync(path.join(target, ".git"))) {
+            if (!existsSync(path.join(stagingDir, ".git"))) {
                 throw new FactoryError("local_repository_invalid", `Cloned repository at ${repo.localPath} is missing .git metadata.`, 502);
+            }
+            const canonicalStaging = realpathSync(stagingDir);
+            if (!isInsidePath(canonicalWorkspace, canonicalStaging) || normalize(canonicalStaging) === normalize(canonicalWorkspace)) {
+                throw new FactoryError("source_repository_outside_workspace", `Cloned repository at ${repo.localPath} resolves outside the workspace.`, 409);
+            }
+            const gitRoot = await this.runner.run("git", ["rev-parse", "--show-toplevel"], { cwd: canonicalStaging });
+            if (normalize(realpathSync(gitRoot)) !== normalize(canonicalStaging)) {
+                throw new FactoryError("local_repository_invalid", `Cloned repository at ${repo.localPath} is not the Git checkout root.`, 502);
+            }
+            try {
+                renameSync(canonicalStaging, target);
+            } catch (renameError) {
+                const racedTarget = await verifyRacedTargetCheckout().catch(() => null);
+                if (racedTarget) {
+                    return racedTarget;
+                }
+                throw new FactoryError(
+                    "local_repository_invalid",
+                    `Could not publish cloned repository to ${repo.localPath}: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
+                    409,
+                );
             }
             const canonicalTarget = realpathSync(target);
             if (!isInsidePath(canonicalWorkspace, canonicalTarget) || normalize(canonicalTarget) === normalize(canonicalWorkspace)) {
                 throw new FactoryError("source_repository_outside_workspace", `Cloned repository at ${repo.localPath} resolves outside the workspace.`, 409);
             }
-            const gitRoot = await this.runner.run("git", ["rev-parse", "--show-toplevel"], { cwd: canonicalTarget });
-            if (normalize(realpathSync(gitRoot)) !== normalize(canonicalTarget)) {
-                throw new FactoryError("local_repository_invalid", `Cloned repository at ${repo.localPath} is not the Git checkout root.`, 502);
-            }
             return canonicalTarget;
-        } catch (error) {
-            if (cloneAttempted) {
-                rmSync(target, { recursive: true, force: true });
-            }
-            throw error;
         } finally {
+            rmSync(stagingDir, { recursive: true, force: true });
             rmSync(tempDir, { recursive: true, force: true });
         }
     }

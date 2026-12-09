@@ -986,6 +986,28 @@ test("parsePlanReviewOutput handles Markdown VERDICT: GO, VERDICT: REVISE and fa
     const malformedReview = parsePlanReviewOutput("{not json}");
     assert.equal(malformedReview.pass, false);
     assert.equal(malformedReview.unparseable, true);
+
+    const singleObjFinding = parsePlanReviewOutput({ pass: true, findings: { issue: "PBI A leaves R2 uncovered" } });
+    assert.equal(singleObjFinding.pass, false);
+    assert.equal(singleObjFinding.verdict, "REVISE");
+    assert.deepEqual(singleObjFinding.findings, ["PBI A leaves R2 uncovered"]);
+
+    const singleObjSuggestion = parsePlanReviewOutput({ pass: true, findings: { severity: "suggestion", issue: "Optional naming tweak" } });
+    assert.equal(singleObjSuggestion.pass, true);
+    assert.equal(singleObjSuggestion.verdict, "GO");
+    assert.deepEqual(singleObjSuggestion.findings, []);
+
+    const unknownKeyFinding = parsePlanReviewOutput({ pass: true, findings: { detail: "Missing rollback step" } });
+    assert.equal(unknownKeyFinding.pass, false);
+    assert.equal(unknownKeyFinding.verdict, "REVISE");
+    assert.equal(unknownKeyFinding.findings.length, 1);
+    assert.match(unknownKeyFinding.findings[0]!, /Missing rollback step/);
+
+    for (const invalidFindings of [true, 42, {}, [null], [123]]) {
+        const parsed = parsePlanReviewOutput({ pass: true, findings: invalidFindings });
+        assert.equal(parsed.pass, false, `findings=${JSON.stringify(invalidFindings)} must never pass`);
+        assert.equal(parsed.unparseable, true, `findings=${JSON.stringify(invalidFindings)} must fail closed as unparseable`);
+    }
 });
 
 test("planRun accepts Markdown + fenced JSON planner output and Markdown plan-review verdicts", async () => {
@@ -3051,6 +3073,123 @@ test("implementRun extracts embedded Gradle verification commands from prose ite
         const verification = items[0]?.verification as Record<string, Json>;
         assert.equal((verification?.local as Record<string, Json>)?.status, "passed");
         assert.deepEqual(verification?.unrun, ["Manual rollout check: verify telemetry after deployment."]);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("implementRun journal replay restores both modified and newly created disk-edited files after reviewer error rollback", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        const baselineA = "class A { fun baseline() = 0 }\n";
+        writeFileSync(path.join(f.workspace, "A.kt"), baselineA);
+        execFileSync("git", ["add", "A.kt"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "-m", "Add baseline A.kt"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["update-ref", "refs/remotes/origin/dev", "HEAD"], { cwd: f.workspace, stdio: "pipe" });
+
+        const { feature } = await approvedDispatchWave(app, "local", { ...plan(), items: [plan().items[0]!] });
+        const execution = app.lifecycle.begin(feature.id, "implement", actor);
+
+        // Shared durable journal across the aborted run and the replay run.
+        const durableSteps = new Map<string, Json>();
+        let builderCalls = 0;
+        let reviewerCalls = 0;
+        const editedA = "class A { fun updated() = 42 }\n";
+        const createdNewFile = "class NewFeatureTest { fun passes() = assert(A().updated() == 42) }\n";
+
+        const makeContext = (runId?: string) => {
+            const h = harness(app, execution);
+            if (runId) (h.context as { runId: string }).runId = runId;
+            const readerSession = {
+                sessionId: execution.sessionId,
+                rpc: {
+                    tools: {
+                        initializeAndValidate: async () => ({ toolNames: [] }),
+                        getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                        execute: async () => "fixture",
+                    },
+                },
+            };
+            const writerTools = createReaderTools(() => app, () => readerSession);
+            const editTool = writerTools.find((t) => t.name === "software_factory_edit_file")!;
+            const writeTool = writerTools.find((t) => t.name === "software_factory_write_file")!;
+            const scopeIds = { featureId: feature.id, executionId: execution.id };
+
+            const baseStep = h.context.step;
+            h.context.step = async (key: string, producer: () => Json | Promise<Json>, options?: { volatile?: boolean }): Promise<Json> => {
+                if (options?.volatile) return baseStep(key, producer, options);
+                if (durableSteps.has(key)) return structuredClone(durableSteps.get(key))!;
+                const value = await baseStep(key, producer, options);
+                durableSteps.set(key, structuredClone(value));
+                return value;
+            };
+            h.context.agent = async (_prompt, options) => {
+                const label = options?.label || "";
+                if (label === "Factory:coder:A:round-1") {
+                    builderCalls++;
+                    await editTool.handler({
+                        ...scopeIds, path: "A.kt",
+                        old_str: "fun baseline() = 0",
+                        new_str: "fun updated() = 42",
+                    });
+                    await writeTool.handler({
+                        ...scopeIds, path: "NewFeatureTest.kt",
+                        content: createdNewFile,
+                    });
+                    return {
+                        summary: "Updated A.kt and created NewFeatureTest.kt directly in worktree",
+                        testsAddedOrUpdated: ["NewFeatureTest.kt"],
+                        blockingUnknowns: [],
+                    };
+                }
+                if (label === "Factory:code-reviewer:A:round-1") {
+                    reviewerCalls++;
+                    if (reviewerCalls === 1) {
+                        throw new Error("Simulated reviewer crash after build");
+                    }
+                    // Verify both restored files are actually present on disk during replay!
+                    assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), editedA);
+                    assert.equal(readFileSync(path.join(f.workspace, "NewFeatureTest.kt"), "utf8"), createdNewFile);
+                    return "VERDICT: GO\n\nBoth A.kt and NewFeatureTest.kt verified on disk after journal replay.\n";
+                }
+                throw new Error(`Unexpected label: ${label}`);
+            };
+            useCodeFeatureFixtures(h);
+            return h;
+        };
+
+        // Run 1: builder edits A.kt & creates NewFeatureTest.kt, then reviewer crashes and triggers restoreLocalFiles().
+        const run1 = makeContext();
+        await assert.rejects(
+            () => implementRun(run1.context, { provider }),
+            /Simulated reviewer crash after build/,
+        );
+        assert.equal(builderCalls, 1);
+        assert.equal(reviewerCalls, 1);
+        assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), baselineA, "Run 1 cleanup must revert A.kt to baseline");
+        assert.equal(existsSync(path.join(f.workspace, "NewFeatureTest.kt")), false, "Run 1 cleanup must delete newly created NewFeatureTest.kt");
+
+        // Run 2: replay from journal without re-running the builder — must restore both files from journaled content!
+        const run2 = makeContext(run1.context.runId);
+        const replayResult = object(await finished(app, feature.id, execution, () => implementRun(run2.context, { provider })), "Journal replay implement result");
+        assert.equal(replayResult.outcome, "implementation_reviewed");
+        assert.equal(builderCalls, 1, "Replay must NOT re-run the builder when build steps are cached in the journal");
+        assert.equal(reviewerCalls, 2);
+        const dispatchOp = app.lifecycle.store.state(feature.id).operations.find((entry) => entry.kind === "dispatch");
+        assert.ok(dispatchOp?.publicationBinding?.source.tree, "Replay must publish a verified Git tree");
+        const publishedA = execFileSync("git", ["show", `${dispatchOp.publicationBinding.source.tree}:A.kt`], { cwd: f.workspace, encoding: "utf8" });
+        const publishedNew = execFileSync("git", ["show", `${dispatchOp.publicationBinding.source.tree}:NewFeatureTest.kt`], { cwd: f.workspace, encoding: "utf8" });
+        assert.equal(publishedA, editedA);
+        assert.equal(publishedNew, createdNewFile);
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;

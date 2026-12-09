@@ -14,7 +14,7 @@ import {
     BUILDER_AGENT, EVIDENCE_AGENT, REVIEWER_AGENT, rubric,
 } from "./workflow.mjs";
 import {
-    ciEvidenceFromSnapshot, ciWaitingSummary, deduplicateStatusCheckRollup, fetchPullRequestSnapshot, isSnapshotReadyForHumanMerge, isSnapshotWaitingForCiOnly, parsePullRequestUrl, publishObserverStatus, refreshStaleAdoBuildPolicies, runPrObserver,
+    ciEvidenceFromSnapshot, ciWaitingSummary, deduplicateStatusCheckRollup, fetchPullRequestSnapshot, isSnapshotReadyForHumanMerge, isSnapshotWaitingForCiOnly, normalizeRepairReviewResult, parsePullRequestUrl, publishObserverStatus, refreshStaleAdoBuildPolicies, runPrObserver,
 } from "./observer.mjs";
 import { ciVerificationSummary, deliveryOutcome, localVerificationSummary, pendingVerification, verificationFromGate, verificationSummary } from "./verification.mjs";
 import { fitAdoDescription, parseMarkerBlock, renderCurrentStatusBlock, renderVerificationBlock, deliveryDecisionMarkers, verificationMarkers, statusMarkers } from "./status.mjs";
@@ -2043,4 +2043,36 @@ test("runPrObserver fails closed and calls repairHost.finishAttempt when repairH
     } finally {
         rmSync(root, { recursive: true, force: true });
     }
+});
+
+test("normalizeRepairReviewResult fails closed on non-array, single-object, unknown-key, and malformed findings", () => {
+    const stringFinding = normalizeRepairReviewResult({ verdict: "pass", findings: "The repair still fails compilation" });
+    assert.equal(stringFinding?.verdict, "repair");
+    assert.deepEqual(stringFinding?.findings, ["The repair still fails compilation"]);
+
+    const trivialString = normalizeRepairReviewResult({ verdict: "pass", findings: "None" });
+    assert.equal(trivialString?.verdict, "pass");
+    assert.deepEqual(trivialString?.findings, []);
+
+    const singleObject = normalizeRepairReviewResult({ verdict: "pass", findings: { issue: "Missing null check in Foo.kt" } });
+    assert.equal(singleObject?.verdict, "repair");
+    assert.deepEqual(singleObject?.findings, ["Missing null check in Foo.kt"]);
+
+    const unknownKeyObject = normalizeRepairReviewResult({ verdict: "pass", findings: { reason: "Still fails lint" } });
+    assert.equal(unknownKeyObject?.verdict, "repair");
+    assert.equal(unknownKeyObject?.findings.length, 1);
+    assert.match(unknownKeyObject.findings[0], /Still fails lint/);
+
+    const unknownKeyInArray = normalizeRepairReviewResult({ verdict: "pass", findings: [{ detail: "Broken import" }] });
+    assert.equal(unknownKeyInArray?.verdict, "repair");
+    assert.equal(unknownKeyInArray?.findings.length, 1);
+    assert.match(unknownKeyInArray.findings[0], /Broken import/);
+
+    const primitiveInArray = normalizeRepairReviewResult({ verdict: "pass", findings: [42] });
+    assert.equal(primitiveInArray?.verdict, "repair");
+    assert.deepEqual(primitiveInArray?.findings, ["42"]);
+
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: [null] }), null);
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: true }), null);
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: 123 }), null);
 });

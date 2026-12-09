@@ -3244,9 +3244,11 @@ export function discoverChangedFilesFromGit(
                     ? "create"
                     : "modify";
             if (isLocalSdkConfiguration(relPath) && action !== "delete") continue;
+            let content = "";
             if (action !== "delete") {
                 try {
                     if (!existsSync(fullPath) || !lstatSync(fullPath).isFile()) continue;
+                    content = readFileSync(fullPath, "utf8");
                 } catch {
                     continue;
                 }
@@ -3254,7 +3256,8 @@ export function discoverChangedFilesFromGit(
             files.push({
                 path: relPath.replace(/\\/g, "/"),
                 action,
-                content: "",
+                content,
+                onDisk: true,
                 summary: `Updated ${relPath.replace(/\\/g, "/")} in target worktree.`,
             });
             if (action !== "delete" && /(?:^|[\\/])(?:src[\\/](?:test|androidTest)[\\/]|tests?[\\/]|.*Test[^\\/]*\.(?:kt|java|ts|tsx|js|mjs)$)/i.test(relPath)) {
@@ -4047,7 +4050,7 @@ export function applyTargetFiles(repoRoot, files, backups) {
         }
         if (!backups.has(file.path)) {
             const existed = existsSync(destination);
-            if (!nonempty(file.content) && existsSync(path.join(canonicalRoot, ".git"))) {
+            if ((file.onDisk === true || !nonempty(file.content)) && existsSync(path.join(canonicalRoot, ".git"))) {
                 backups.set(file.path, {
                     exists: existed,
                     content: null,
@@ -4136,9 +4139,10 @@ const MAX_SINGLE_FILE_DIFF_CHARS = 24000;
 
 export function renderUnifiedDiff(backups, files, { repoRoot = "", exec = defaultExec } = {}) {
     return files.map((file) => {
+        const prior = backups.get(file.path);
         if (nonempty(repoRoot) && existsSync(path.join(repoRoot, ".git"))) {
             const fullPath = path.resolve(repoRoot, file.path);
-            if (!nonempty(file.content)) {
+            if (!nonempty(file.content) || file.onDisk === true || !prior || prior.onDiskGit) {
                 try {
                     const gitDiff = exec("git", ["--no-pager", "diff", "HEAD", "--", file.path], { cwd: repoRoot });
                     if (nonempty(gitDiff)) {
@@ -4149,7 +4153,7 @@ export function renderUnifiedDiff(backups, files, { repoRoot = "", exec = defaul
                 } catch {
                     // Fall back to reading file from disk.
                 }
-                if (existsSync(fullPath)) {
+                if (!nonempty(file.content) && existsSync(fullPath)) {
                     const diskText = readFileSync(fullPath, "utf8");
                     const renderedNew = `--- /dev/null\n+++ b/${file.path}\n${diskText.split(/\r?\n/).map((line) => `+${line}`).join("\n")}`;
                     return renderedNew.length > MAX_SINGLE_FILE_DIFF_CHARS
@@ -4158,7 +4162,6 @@ export function renderUnifiedDiff(backups, files, { repoRoot = "", exec = defaul
                 }
             }
         }
-        const prior = backups.get(file.path);
         const beforeText = prior?.exists && prior.content ? prior.content.toString("utf8") : "";
         if (file.action === "delete") {
             return `--- a/${file.path}\n+++ /dev/null\n${beforeText.split(/\r?\n/).map((line) => `-${line}`).join("\n")}`;
@@ -5753,7 +5756,7 @@ Return verdict "pass" when the manual repair is in scope and ready for review, "
                         const repoRoot = path.resolve(workspaceRoot, target.localPath || ".");
                         const hasOnDiskEdits = manageWorkspace &&
                             (existsSync(path.join(repoRoot, "gradlew.bat")) || existsSync(path.join(repoRoot, "PhoneFactor", "gradlew.bat"))) &&
-                            targetImpl.files.some((f) => !nonempty(f.content) && existsSync(path.resolve(repoRoot, f.path)));
+                            targetImpl.files.some((f) => (f.onDisk === true || !nonempty(f.content)) && existsSync(path.resolve(repoRoot, f.path)));
                         const hasVerifiedReceipt = hasVerifiedBuildReceiptOnDisk(repoRoot, latestBuildStartedAtMs);
                         const builderShortCircuitedToCi =
                             useSlimSchemas &&

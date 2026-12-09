@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { adoObserverFixture, fixture } from "./helpers.ts";
 import test from "node:test";
@@ -1277,6 +1277,63 @@ test("ExternalProvider.ensureLocalRepository clones missing repos in isolation, 
         const clonedIntoEmpty = await provider.ensureLocalRepository({ ...commonRepo, localPath: "empty-slot" }, linkedWorktree);
         assert.equal(clonedIntoEmpty, realpathSync(emptyDir));
         assert.equal(existsSync(path.join(clonedIntoEmpty, ".git")), true);
+
+        // 6. Failed clone into staging dir must never delete a concurrently created target checkout.
+        const racedFailedTarget = path.join(linkedWorktree, "raced-fail");
+        const sentinelFile = path.join(racedFailedTarget, "keep-winner.txt");
+        const failingRaceProvider = new ExternalProvider({
+            run: async (command, args, options) => {
+                if (command === "gh" && args[0] === "auth") return "fixture-token";
+                if (command === "git" && args[0] === "clone") {
+                    // Simulate another concurrent caller creating target while our clone fails.
+                    mkdirSync(racedFailedTarget, { recursive: true });
+                    writeFileSync(sentinelFile, "winner-content");
+                    throw new FactoryError("provider_command_failed", "simulated network reset", 502);
+                }
+                return systemRunner.run(command, args, options);
+            },
+        });
+        await assert.rejects(
+            () => failingRaceProvider.ensureLocalRepository({ ...commonRepo, localPath: "raced-fail" }, linkedWorktree),
+            (error: unknown) => error instanceof FactoryError && error.code === "provider_command_failed",
+        );
+        assert.equal(existsSync(sentinelFile), true, "failed clone cleanup must never delete target");
+        assert.equal(readFileSync(sentinelFile, "utf8"), "winner-content");
+        assert.equal(
+            readdirSync(linkedWorktree).some((entry) => entry.includes(".sf-clone-")),
+            false,
+            "failed clone must clean up its staging directory",
+        );
+
+        // 7. Rename race where another caller finishes creating a valid matching target checkout
+        // returns target intact and cleans up only the staging directory.
+        const racedWinTarget = path.join(linkedWorktree, "raced-win");
+        const winnerMarker = path.join(racedWinTarget, "winner-marker.txt");
+        const renameRaceProvider = new ExternalProvider({
+            run: async (command, args, options) => {
+                if (command === "gh" && args[0] === "auth") return "fixture-token";
+                if (command === "git" && args[0] === "clone") {
+                    const rewritten = args.map((arg) =>
+                        arg === "https://github.com/example/common.git" ? upstreamCommon : arg);
+                    const result = await systemRunner.run("git", rewritten, options);
+                    // Simulate another concurrent caller winning the rename to racedWinTarget.
+                    gitSync(linkedWorktree, "clone", "--quiet", "--branch", "dev", upstreamCommon, racedWinTarget);
+                    gitSync(racedWinTarget, "remote", "set-url", "origin", "https://github.com/example/common.git");
+                    writeFileSync(winnerMarker, "winner-checkout");
+                    return result;
+                }
+                return systemRunner.run(command, args, options);
+            },
+        });
+        const racedResolved = await renameRaceProvider.ensureLocalRepository({ ...commonRepo, localPath: "raced-win" }, linkedWorktree);
+        assert.equal(racedResolved, realpathSync(racedWinTarget));
+        assert.equal(existsSync(winnerMarker), true, "rename race must preserve winner checkout");
+        assert.equal(readFileSync(winnerMarker, "utf8"), "winner-checkout");
+        assert.equal(
+            readdirSync(linkedWorktree).some((entry) => entry.includes(".sf-clone-")),
+            false,
+            "rename race must remove losing staging directory",
+        );
     } finally {
         f.cleanup();
     }
