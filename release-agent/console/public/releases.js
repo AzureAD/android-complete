@@ -152,6 +152,7 @@ export class ReleasesController {
     this.activeSubTab = 'board'; // 'board' | 'rc_report' | 'comms' | 'activity'
     this.selectedRcReportUrl = null;
     this._lastRcReportRenderKey = null;
+    this.runningStepKey = null;
 
     // UI expansion & transient preview caches
     this.expandedPhasesByRelease = new Map(); // releaseId -> Set<phaseId | 'readiness'>
@@ -1107,9 +1108,13 @@ export class ReleasesController {
                                 String(latestRcRep.rc ?? '')
                               )} Report</button>`
                             : '';
+                        const isRunningNow = this.runningStepKey === key;
+                        const rowIcon = isRunningNow
+                          ? '<span class="btn-spinner" aria-label="Re-running step"></span>'
+                          : statusIconHtml(st.status);
                         return `
                           <div class="step-row ${selected}" data-select-step="${escapeHtml(key)}">
-                            <div class="step-icon">${statusIconHtml(st.status)}</div>
+                            <div class="step-icon">${rowIcon}</div>
                             <div>
                               <div class="step-title">${escapeHtml(st.name)}</div>
                               <div class="step-sub">${escapeHtml(sub)}</div>
@@ -3314,7 +3319,7 @@ export class ReleasesController {
     if (existing) existing.remove();
 
     const actionSelector =
-      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-rerun], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
+      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-rerun], button[data-rc-recover-step], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
     for (const btn of container.querySelectorAll(actionSelector)) {
       btn.disabled = Boolean(busy);
     }
@@ -3353,7 +3358,10 @@ export class ReleasesController {
     if (!this.activeReleaseId || this.actionBusy) return null;
     const label = busyLabel || `Running ${method.replace(/_/g, ' ')}…`;
     this.actionBusy = true;
+    this.runningStepKey =
+      method === 'rerun_step' && params?.phase && params?.step ? `${params.phase}.${params.step}` : null;
     this.renderHeader();
+    if (this.runningStepKey) this.renderBoard();
     this._setInspectorBusy(true, label, triggerBtn);
     try {
       const res = await this.fetchJson(`/api/releases/${encodeURIComponent(this.activeReleaseId)}/action`, {
@@ -3378,9 +3386,12 @@ export class ReleasesController {
       showToast(`${method} failed: ${err.message}`, 'danger', 5000);
       return null;
     } finally {
+      const hadRunningStep = Boolean(this.runningStepKey);
       this.actionBusy = false;
+      this.runningStepKey = null;
       this._setInspectorBusy(false, '', triggerBtn);
       this.renderHeader();
+      if (hadRunningStep) this.renderBoard();
     }
   }
 
@@ -4378,7 +4389,8 @@ export class ReleasesController {
         await this.runAction(
           'rerun_step',
           { phase: 'build_verify', step: targetStep, reason: reason.trim() || defaultReason },
-          `Reopened build_verify.${targetStep}`
+          `Reopened build_verify.${targetStep}`,
+          { triggerBtn: recoverBtn, busyLabel: `Reopening build_verify.${targetStep}…` }
         );
         this.selectedKey = `build_verify.${targetStep}`;
         this.renderBoard();
@@ -4434,16 +4446,22 @@ export class ReleasesController {
       }
 
       // Universal Rerun Step with dynamic parameter_fields
-      if (e.target.closest('[data-step-rerun]')) {
+      const rerunBtn = e.target.closest('[data-step-rerun]');
+      if (rerunBtn) {
         const params = {};
         for (const inp of this.els.inspectorContent.querySelectorAll('[data-rerun-param]')) {
           const val = inp.value.trim();
           if (val) params[inp.dataset.rerunParam] = val;
         }
+        const busyLabel =
+          phase.id === 'build_verify' && step.id === 'rc_report_generate'
+            ? `Re-running ${step.id} & Copilot AI Failure Triage…`
+            : `Re-running ${step.id}…`;
         await this.runAction(
           'rerun_step',
           { phase: phase.id, step: step.id, reason: 'Re-run requested from Release Console', params },
-          `Re-ran ${stepKey} and drained ready work`
+          `Re-ran ${stepKey} and drained ready work`,
+          { triggerBtn: rerunBtn, busyLabel }
         );
         return;
       }
