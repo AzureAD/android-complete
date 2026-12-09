@@ -404,6 +404,10 @@ const DOWNSTREAM_OMITTED_DESIGN_KEYS = new Set(["pairedDocuments", "availableEvi
 
 export function compactDesignForDownstream(content: Json): Json {
     if (typeof content !== "object" || content === null || Array.isArray(content)) return content;
+    const designObj = typeof content.design === "object" && content.design !== null && !Array.isArray(content.design)
+        ? content.design as Record<string, Json>
+        : null;
+    const hasMarkdownDesign = typeof designObj?.markdown === "string" && designObj.markdown.trim().length > 0;
     const compact: Record<string, Json> = {};
     for (const [key, value] of Object.entries(content)) {
         if (DOWNSTREAM_OMITTED_DESIGN_KEYS.has(key)) continue;
@@ -431,6 +435,12 @@ export function compactDesignForDownstream(content: Json): Json {
             if (hasStructuredLegacy) {
                 const { summaryMarkdown: _drop, ...rest } = ev;
                 compact.evidence = rest;
+            } else if (hasMarkdownDesign) {
+                compact.evidence = {
+                    status: ev.status ?? "verified",
+                    summary: ev.summary ?? "",
+                    verifiedRepos: Array.isArray(ev.verifiedRepos) ? ev.verifiedRepos : [],
+                };
             } else if (typeof ev.summaryMarkdown === "string") {
                 compact.evidence = {
                     status: ev.status ?? "verified",
@@ -446,6 +456,132 @@ export function compactDesignForDownstream(content: Json): Json {
         compact[key] = value;
     }
     return compact;
+}
+
+export interface VerifiedPlanPath {
+    path: string;
+    status: "exists" | "new" | "invalid_path" | "unverified";
+    suggestedExistingPath?: string;
+}
+
+export interface VerifiedPlanItemPaths {
+    id: string;
+    repository: string;
+    files: VerifiedPlanPath[];
+    tests: VerifiedPlanPath[];
+}
+
+function isStrictlyInsideRoot(root: string, target: string): boolean {
+    const rel = path.relative(root, target);
+    return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isInsideOrEqualRoot(root: string, target: string): boolean {
+    const rel = path.relative(root, target);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function checkPlanCandidatePath(repoRealRoot: string, normalized: string): "exists" | "new" | "invalid_path" {
+    const candidate = path.resolve(repoRealRoot, normalized);
+    if (!isStrictlyInsideRoot(repoRealRoot, candidate)) return "invalid_path";
+    if (existsSync(candidate)) {
+        try {
+            return isStrictlyInsideRoot(repoRealRoot, realpathSync(candidate)) ? "exists" : "invalid_path";
+        } catch {
+            return "invalid_path";
+        }
+    }
+    if (localEntry(candidate)?.isSymbolicLink()) return "invalid_path";
+    // Reject new paths whose nearest existing ancestor directory symlinks outside repoRealRoot.
+    let ancestor = path.dirname(candidate);
+    while (isInsideOrEqualRoot(repoRealRoot, ancestor)) {
+        if (existsSync(ancestor)) {
+            try {
+                if (!isInsideOrEqualRoot(repoRealRoot, realpathSync(ancestor))) return "invalid_path";
+            } catch {
+                return "invalid_path";
+            }
+            break;
+        }
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+    }
+    return "new";
+}
+
+function findSuggestedExistingPath(repoRealRoot: string, normalized: string): string | undefined {
+    const alternates: string[] = [];
+    if (/(^|\/)src\/(main|test)\/(java|kotlin)\//.test(normalized)) {
+        alternates.push(normalized.replace(/(^|\/)src\/(main|test)\/(?:java|kotlin)\//, "$1src/$2/"));
+    } else if (/(^|\/)src\/(main|test)\/(?!(?:java|kotlin|res|resources|assets)\/)/.test(normalized)) {
+        const langs = /\.kts?$/i.test(normalized) ? ["kotlin", "java"] : ["java", "kotlin"];
+        for (const lang of langs) {
+            alternates.push(normalized.replace(/(^|\/)src\/(main|test)\//, `$1src/$2/${lang}/`));
+        }
+    }
+    for (const alt of alternates) {
+        if (checkPlanCandidatePath(repoRealRoot, alt) === "exists") {
+            return path.relative(repoRealRoot, path.resolve(repoRealRoot, alt)).split(path.sep).join("/");
+        }
+    }
+    return undefined;
+}
+
+function verifySinglePlanPath(rawPath: string, repoRealRoot: string | null): VerifiedPlanPath {
+    const trimmed = rawPath.trim();
+    const posix = trimmed.replace(/\\/g, "/");
+    if (
+        !posix ||
+        path.isAbsolute(trimmed) ||
+        path.isAbsolute(posix) ||
+        posix.startsWith("/") ||
+        /^[a-zA-Z]:/.test(posix) ||
+        posix.split("/").some((segment) => segment === "..")
+    ) {
+        return { path: rawPath, status: "invalid_path" };
+    }
+    const normalized = posix.replace(/^(?:\.\/)+/, "");
+    if (!normalized || normalized === ".") return { path: rawPath, status: "invalid_path" };
+    if (!repoRealRoot) return { path: rawPath, status: "unverified" };
+    const status = checkPlanCandidatePath(repoRealRoot, normalized);
+    if (status === "new") {
+        const suggestedExistingPath = findSuggestedExistingPath(repoRealRoot, normalized);
+        return suggestedExistingPath ? { path: rawPath, status, suggestedExistingPath } : { path: rawPath, status };
+    }
+    return { path: rawPath, status };
+}
+
+export function verifyPlanPaths(
+    items: ReadonlyArray<{ id: string; repository: string; files: ReadonlyArray<string>; tests: ReadonlyArray<string> }>,
+    workspace: string,
+    repositories: Readonly<Record<string, { localPath: string }>>,
+): VerifiedPlanItemPaths[] {
+    const repoRoots = new Map<string, string | null>();
+    const resolveRepoRoot = (repository: string): string | null => {
+        if (repoRoots.has(repository)) return repoRoots.get(repository)!;
+        const repoConfig = repositories[repository];
+        let resolved: string | null = null;
+        if (repoConfig?.localPath) {
+            try {
+                const candidate = optionalRepositorySourceRoot(workspace, repoConfig.localPath);
+                if (candidate) resolved = realpathSync(candidate);
+            } catch {
+                resolved = null;
+            }
+        }
+        repoRoots.set(repository, resolved);
+        return resolved;
+    };
+    return items.map((item) => {
+        const repoRealRoot = resolveRepoRoot(item.repository);
+        return {
+            id: item.id,
+            repository: item.repository,
+            files: item.files.map((entry) => verifySinglePlanPath(entry, repoRealRoot)),
+            tests: item.tests.map((entry) => verifySinglePlanPath(entry, repoRealRoot)),
+        };
+    });
 }
 
 export async function planRun(ctx: Context, dependencies?: { provider: Provider }): Promise<Json> {
@@ -514,13 +650,17 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                 plan = parsed;
                 if (parsed.blockingUnknowns.length) throw new FactoryError("planning_blocked", parsed.blockingUnknowns.join("\n"), 409);
                 factory.assertFresh(featureId, executionId);
+                const verifiedPlanPaths = verifyPlanPaths(parsed.items, factory.store.registry.project.workspace, config.repositories);
                 const review = await ctx.step(`${executionId}:plan-review:${attempt}`, async () => {
                     const raw = await agent(
                         `${boundaries}\nIndependently verify this plan against every approved requirement and the design/evidence. ` +
                         referenceNote +
+                        "Treat design.design as authoritative; design.evidence is metadata only and never overrides design.design or plan. " +
+                        "verifiedPlanPaths is host-verified directly from plan.items[].files and plan.items[].tests against the pinned repository checkouts: do not report a path marked status \"exists\" as missing or miswritten, and do flag any \"invalid_path\" entry or genuine \"suggestedExistingPath\" mismatch when an existing file was intended. " +
+                        "Before emitting any finding claiming a PBI has an incorrect file path, command, symbol, or omission, verify the exact verbatim text inside plan (distinct from design or adjacent PBIs) and quote the exact offending substring from plan. " +
                         "Check repository routing, dependencies, completeness, tests, cloud self-containment, and scope. " +
                         "Respond in concise Markdown starting with `VERDICT: GO` (only if all checks pass with zero findings) or `VERDICT: REVISE` followed by a `## Findings` bullet list (or JSON `{ \"pass\": boolean, \"findings\": string[] }`).\nDATA:\n" +
-                        JSON.stringify({ requirements, design: compactDesign, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, plan }),
+                        JSON.stringify({ requirements, design: compactDesign, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, plan, verifiedPlanPaths }),
                         { label: `Factory:plan-review:${attempt}` },
                     );
                     return raw === undefined ? null : jsonValue(raw);

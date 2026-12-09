@@ -13,7 +13,7 @@ import { diffPlanSnapshots } from "../core/diff.ts";
 import { nextStep } from "../core/progress.ts";
 import { hash } from "../core/lifecycle-store.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "../providers/provider.ts";
-import { applyLocalFiles, buildDesignSourceManifest, compactDesignForDownstream, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
+import { applyLocalFiles, buildDesignSourceManifest, compactDesignForDownstream, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, verifyPlanPaths, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
 import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
 import { activeCoderScope, createReaderTools } from "../runtime/reader.ts";
 import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
@@ -2621,7 +2621,7 @@ test("compactDesignForDownstream strips redundant prompt bloat while preserving 
     assert.ok("pairedDocuments" in original);
     assert.ok("summaryMarkdown" in (original.evidence as Record<string, Json>));
 
-    // Markdown-first design preserves clean markdown + metadata and evidence.summaryMarkdown while omitting briefMarkdown & pairedDocuments
+    // Markdown-first design preserves clean markdown + metadata and compact evidence metadata while omitting briefMarkdown, pairedDocuments, and raw evidence.summaryMarkdown
     const mdPacket: Record<string, Json> = {
         recommendation: "Ready for human review",
         design: {
@@ -2653,7 +2653,258 @@ test("compactDesignForDownstream strips redundant prompt bloat while preserving 
     assert.equal("briefMarkdown" in compactedMdDesign, false);
     assert.deepEqual(compactedMdDesign.targetRepos, ["common"]);
     const compactedMdEvidence = object(compactedMd.evidence, "Compacted Markdown evidence");
-    assert.equal(compactedMdEvidence.summaryMarkdown, "## Verified Pins\n- common@abc123");
+    assert.equal("summaryMarkdown" in compactedMdEvidence, false);
+    assert.equal(compactedMdEvidence.status, "verified");
+    assert.equal(compactedMdEvidence.summary, "Verified OAuth2Client");
+    assert.deepEqual(compactedMdEvidence.verifiedRepos, ["common@abc123"]);
+    assert.equal((mdPacket.evidence as Record<string, Json>).summaryMarkdown, "## Verified Pins\n- common@abc123");
+
+    // When design.markdown is absent (and no legacy structured arrays exist), preserve evidence.summaryMarkdown as fallback
+    const fallbackPacket: Record<string, Json> = {
+        recommendation: "Ready for human review",
+        design: {
+            title: "Fallback",
+            summary: "Legacy summary-only design",
+        },
+        evidence: {
+            status: "verified",
+            summary: "Verified OAuth2Client",
+            summaryMarkdown: "## Verified Pins\n- common@abc123",
+            verifiedRepos: ["common@abc123"],
+        },
+    };
+    const compactedFallback = object(compactDesignForDownstream(fallbackPacket), "Compacted fallback design");
+    const compactedFallbackEvidence = object(compactedFallback.evidence, "Compacted fallback evidence");
+    assert.equal(compactedFallbackEvidence.summaryMarkdown, "## Verified Pins\n- common@abc123");
+    assert.equal(compactedFallbackEvidence.status, "verified");
+    assert.equal(compactedFallbackEvidence.summary, "Verified OAuth2Client");
+    assert.deepEqual(compactedFallbackEvidence.verifiedRepos, ["common@abc123"]);
+});
+
+test("verifyPlanPaths classifies existing, new, alternate source-set suggestions, invalid/escaping paths, and missing repos", () => {
+    const f = fixture();
+    try {
+        const brokerRoot = path.join(f.workspace, "broker");
+        mkdirSync(path.join(brokerRoot, ".git"), { recursive: true });
+        const attrTest = path.join(brokerRoot, "broker4j", "src", "test", "com", "microsoft", "identity", "broker4j", "opentelemetry", "AttributeNameTest.java");
+        const attrMain = path.join(brokerRoot, "broker4j", "src", "main", "java", "com", "microsoft", "identity", "broker4j", "opentelemetry", "AttributeName.java");
+        const kotlinTest = path.join(brokerRoot, "broker4j", "src", "test", "kotlin", "com", "microsoft", "identity", "broker4j", "KotlinHelperTest.kt");
+        mkdirSync(path.dirname(attrTest), { recursive: true });
+        mkdirSync(path.dirname(attrMain), { recursive: true });
+        mkdirSync(path.dirname(kotlinTest), { recursive: true });
+        writeFileSync(attrTest, "class AttributeNameTest {}\n");
+        writeFileSync(attrMain, "enum AttributeName {}\n");
+        writeFileSync(kotlinTest, "class KotlinHelperTest\n");
+
+        const outsideDir = path.join(f.directory, "outside-repo");
+        mkdirSync(outsideDir, { recursive: true });
+        writeFileSync(path.join(outsideDir, "secret.txt"), "outside\n");
+        const escapedDir = path.join(brokerRoot, "escaped-link");
+        let createdEscapeLink = false;
+        try {
+            symlinkSync(outsideDir, escapedDir, process.platform === "win32" ? "junction" : "dir");
+            createdEscapeLink = true;
+        } catch {
+            // Skip symlink-escape assertion if the host disallows directory links.
+        }
+
+        const repos = {
+            broker: { localPath: "broker" },
+            missing: { localPath: "does-not-exist" },
+        };
+        const results = verifyPlanPaths(
+            [
+                {
+                    id: "PBI-1",
+                    repository: "broker",
+                    files: [
+                        "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+                        "broker4j\\src\\main\\java\\com\\microsoft\\identity\\broker4j\\opentelemetry\\AttributeName.java",
+                        "broker4j/src/main/com/microsoft/identity/broker4j/opentelemetry/AttributeName.java",
+                        "broker4j/src/main/java/com/microsoft/identity/broker4j/opentelemetry/BrandNewClass.java",
+                        "../outside-repo/secret.txt",
+                        "/etc/passwd",
+                        "C:\\Windows\\win.ini",
+                        "   ",
+                        ".",
+                        ...(createdEscapeLink ? ["escaped-link/secret.txt", "escaped-link/new-child.txt"] : []),
+                    ],
+                    tests: [
+                        "broker4j/src/test/java/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+                        "broker4j/src/test/com/microsoft/identity/broker4j/KotlinHelperTest.kt",
+                        "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/BrandNewTest.java",
+                    ],
+                },
+                {
+                    id: "PBI-2",
+                    repository: "missing",
+                    files: ["src/main/java/Foo.java", "../escape.java"],
+                    tests: ["src/test/java/FooTest.java"],
+                },
+            ],
+            f.workspace,
+            repos,
+        );
+
+        const pbi1 = results[0]!;
+        assert.equal(pbi1.id, "PBI-1");
+        assert.equal(pbi1.repository, "broker");
+        assert.deepEqual(pbi1.files.slice(0, 9), [
+            { path: "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java", status: "exists" },
+            { path: "broker4j\\src\\main\\java\\com\\microsoft\\identity\\broker4j\\opentelemetry\\AttributeName.java", status: "exists" },
+            {
+                path: "broker4j/src/main/com/microsoft/identity/broker4j/opentelemetry/AttributeName.java",
+                status: "new",
+                suggestedExistingPath: "broker4j/src/main/java/com/microsoft/identity/broker4j/opentelemetry/AttributeName.java",
+            },
+            { path: "broker4j/src/main/java/com/microsoft/identity/broker4j/opentelemetry/BrandNewClass.java", status: "new" },
+            { path: "../outside-repo/secret.txt", status: "invalid_path" },
+            { path: "/etc/passwd", status: "invalid_path" },
+            { path: "C:\\Windows\\win.ini", status: "invalid_path" },
+            { path: "   ", status: "invalid_path" },
+            { path: ".", status: "invalid_path" },
+        ]);
+        if (createdEscapeLink) {
+            assert.deepEqual(pbi1.files.slice(9), [
+                { path: "escaped-link/secret.txt", status: "invalid_path" },
+                { path: "escaped-link/new-child.txt", status: "invalid_path" },
+            ]);
+        }
+        assert.deepEqual(pbi1.tests, [
+            {
+                path: "broker4j/src/test/java/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+                status: "new",
+                suggestedExistingPath: "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+            },
+            {
+                path: "broker4j/src/test/com/microsoft/identity/broker4j/KotlinHelperTest.kt",
+                status: "new",
+                suggestedExistingPath: "broker4j/src/test/kotlin/com/microsoft/identity/broker4j/KotlinHelperTest.kt",
+            },
+            { path: "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/BrandNewTest.java", status: "new" },
+        ]);
+
+        const pbi2 = results[1]!;
+        assert.deepEqual(pbi2, {
+            id: "PBI-2",
+            repository: "missing",
+            files: [
+                { path: "src/main/java/Foo.java", status: "unverified" },
+                { path: "../escape.java", status: "invalid_path" },
+            ],
+            tests: [
+                { path: "src/test/java/FooTest.java", status: "unverified" },
+            ],
+        });
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("planRun passes verifiedPlanPaths and omits stale evidence.summaryMarkdown for Markdown-first designs in plan-review", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        mkdirSync(path.join(f.workspace, ".git"), { recursive: true });
+        const attrTestRel = "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java";
+        const attrTestFull = path.join(f.workspace, attrTestRel);
+        mkdirSync(path.dirname(attrTestFull), { recursive: true });
+        writeFileSync(attrTestFull, "class AttributeNameTest {}\n");
+
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "plan-verified-paths", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "Ready for human review",
+            design: {
+                title: "AttributeName telemetry",
+                summary: "Add AttributeName entries",
+                markdown: `# Design\n\nUpdate \`${attrTestRel}\`.`,
+                briefMarkdown: "# Brief\n\nHuman summary.",
+                targetRepos: ["common"],
+                assumptions: [],
+                openDecisions: [],
+                blockingUnknowns: [],
+                featureFlags: [],
+            },
+            evidence: {
+                status: "verified",
+                summary: "Verified broker4j layout",
+                summaryMarkdown: "STALE_EVIDENCE_SENTINEL: broker4j/src/test/java/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+                verifiedRepos: ["common@abc123"],
+            },
+        });
+        approve(app, feature.id, "design");
+
+        const execution = app.lifecycle.begin(feature.id, "plan", actor);
+        const h = harness(app, execution);
+        let reviewPrompt = "";
+        let reviewData: Record<string, unknown> = {};
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            assert.equal(prompt.includes("STALE_EVIDENCE_SENTINEL"), false, `${label} must not receive stale evidence.summaryMarkdown`);
+            const data = object(JSON.parse(prompt.split("\nDATA:\n")[1]!.split("\n")[0]!), `${label} DATA`);
+            const designPayload = object(data.design, `${label} design`);
+            const evidencePayload = object(designPayload.evidence, `${label} evidence`);
+            assert.equal("summaryMarkdown" in evidencePayload, false);
+            assert.equal(evidencePayload.status, "verified");
+            assert.equal(evidencePayload.summary, "Verified broker4j layout");
+            assert.deepEqual(evidencePayload.verifiedRepos, ["common@abc123"]);
+
+            if (label === "Factory:planner:0") {
+                return {
+                    summary: "Update AttributeNameTest.",
+                    items: [{
+                        id: "PBI-2",
+                        title: "Add AttributeName tests",
+                        repository: "common",
+                        description: `Update ${attrTestRel}.`,
+                        requirementIds: ["R1"],
+                        acceptanceCriteria: ["Tests cover new AttributeName values."],
+                        dependsOn: [],
+                        files: [attrTestRel, "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/NewHelper.java"],
+                        tests: [attrTestRel],
+                    }],
+                    blockingUnknowns: [],
+                };
+            }
+            if (label === "Factory:plan-review:0") {
+                reviewPrompt = prompt;
+                reviewData = data;
+                return { pass: true, findings: [] };
+            }
+            throw new Error(`Unexpected label: ${label}`);
+        };
+
+        const result = object(await finished(app, feature.id, execution, () => planRun(h.context, { provider })), "Plan result");
+        assert.equal(result.outcome, "plan_ready_for_review");
+        assert.deepEqual(reviewData.verifiedPlanPaths, [{
+            id: "PBI-2",
+            repository: "common",
+            files: [
+                { path: attrTestRel, status: "exists" },
+                { path: "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/NewHelper.java", status: "new" },
+            ],
+            tests: [
+                { path: attrTestRel, status: "exists" },
+            ],
+        }]);
+        assert.match(reviewPrompt, /Treat design\.design as authoritative; design\.evidence is metadata only/i);
+        assert.match(reviewPrompt, /verifiedPlanPaths is host-verified/i);
+        assert.match(reviewPrompt, /do not report a path marked status "exists" as missing or miswritten/i);
+        assert.match(reviewPrompt, /quote the exact offending substring from plan/i);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close();
+        f.cleanup();
+    }
 });
 
 test("planRun compacts design payloads, guides attempt-0 repo checks, and preserves prior fixes with priorResolvedFindings on fix rounds", async () => {
