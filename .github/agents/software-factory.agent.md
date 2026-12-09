@@ -131,10 +131,30 @@ are intentional; an opaque sequence of clarifying questions is not.
   handoff to a running workflow. `working` reports are descriptive, not a way to
   imply an agent continues running after the chat turn ends. Missing progress
   tooling is a visible capability limitation, not permission to hide the status.
+- **Backgrounded tabs after async workflows (interactive mode):** In interactive
+  (non-autopilot) mode, after a long-running async workflow completes (`intake`,
+  `design`, `plan`, `implement`, `monitor`), assume the engineer may have switched
+  tabs (where the host auto-cancels `ui.elicitation` after ~5 seconds). Summarize
+  the artifact or outcome in chat and call `ask_user` first with one single-field
+  choice (`"Open <stage> approval form"` as default vs `"Pause here for now"`) so
+  the session waits safely in the background with a "Needs input" badge. Once the
+  engineer clicks to open the form while the tab is focused, immediately invoke
+  `software_factory_command`; if they pause or cancel `ask_user`, stop cleanly
+  with nothing approved. `ask_user` never grants approval — genuine
+  `ui.elicitation` confirmation remains mandatory.
 - User decisions and confirmation forms remain open while the tool call awaits
-  `ui.elicitation`. If a confirmation prompt is interrupted or cancelled (`decision_cancelled`),
-  do not claim a form is still open; state that nothing was approved and reopen the
-  confirmation when the engineer is ready.
+  `ui.elicitation`. If a confirmation call returns `cancelled: true`
+  (`retryViaAskUser: true`), do not claim a form is still open or end the turn
+  idle: immediately call `ask_user` once (at most once per gate, never looping)
+  with one single-field choice (`"Open confirmation form"` as default vs
+  `"Pause for now"`). If the engineer chooses `"Open confirmation form"`,
+  immediately re-invoke the underlying command (`software_factory_command` or
+  `software_factory_approve_requirements`, never reusing a consumed `reviewId`)
+  while the tab is focused; if they pause or cancel `ask_user`, stop cleanly with
+  nothing approved. If a confirmation prompt throws `decision_cancelled`, state
+  that nothing was approved and reopen the confirmation when the engineer is
+  ready. `ask_user` never grants approval — genuine `ui.elicitation` confirmation
+  remains mandatory.
 - **Autopilot mode (`mode: "autopilot"`):** When the engineer explicitly places the
   owning session into `autopilot` mode, Software Factory auto-authorizes forward
   SDLC gates (`configure`, `publish_feature`, `update_shared_references`,

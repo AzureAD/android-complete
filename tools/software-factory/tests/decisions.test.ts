@@ -204,13 +204,40 @@ test("host cancel is distinguished from user decline or explicit Not now without
         const cancelled = await runWithResponse({ action: "cancel" }, "host-cancel");
         assert.equal(cancelled.outcome, "not_approved");
         assert.equal(cancelled.cancelled, true);
+        assert.equal(cancelled.retryViaAskUser, true);
+        assert.equal(typeof cancelled.decisionTitle, "string");
+        assert.ok(String(cancelled.decisionTitle).length > 0);
         assert.match(String(cancelled.message), /host cancelled or could not display/i);
+        assert.match(String(cancelled.message), /ask_user/i);
+        assert.match(String(cancelled.message), /Open confirmation form/);
+        assert.match(String(cancelled.message), /Pause for now/);
         assert.doesNotMatch(String(cancelled.message), /Paused on the user's choice/);
         const afterCancel = f.app.lifecycle.store.view(feature.id);
-        assert.equal(afterCancel.currentProgress?.status, "idle");
-        assert.match(afterCancel.currentProgress?.summary ?? "", /dismissed or could not be displayed/i);
+        assert.equal(afterCancel.currentProgress?.status, "waiting_for_user");
+        assert.match(afterCancel.currentProgress?.summary ?? "", /Waiting for you to return to open the confirmation form/i);
+        assert.match(afterCancel.currentProgress?.summary ?? "", /Nothing new was approved or started/i);
         assert.match(afterCancel.currentProgress?.requestId ?? "", /:decision-cancelled$/);
         assert.equal(afterCancel.approvals.length, 0);
+
+        let resolveDeferredCancel!: (value: ElicitationResult) => void;
+        const deferredCancelHost: ChatHost = {
+            sessionId: actor.sessionId!,
+            capabilities: { ui: { elicitation: true } },
+            ui: {
+                confirm: async () => { throw new Error("Use elicitation."); },
+                elicitation: () => new Promise<ElicitationResult>((resolve) => { resolveDeferredCancel = resolve; }),
+            },
+        };
+        const deferredApprove = createChatTools(() => f.app, () => deferredCancelHost, { decisionWaitMs: 0 })
+            .find((entry) => entry.name === "software_factory_approve_requirements")!;
+        const pending = await deferredApprove.handler(args, { sessionId: deferredCancelHost.sessionId, toolCallId: "deferred-host-cancel" }) as Record<string, unknown>;
+        assert.equal(pending.outcome, "decision_pending");
+        resolveDeferredCancel({ action: "cancel" });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const afterDeferredCancel = f.app.lifecycle.store.view(feature.id);
+        assert.equal(afterDeferredCancel.currentProgress?.status, "idle");
+        assert.match(afterDeferredCancel.currentProgress?.requestId ?? "", /:decision-cancelled$/);
+        assert.equal(afterDeferredCancel.approvals.length, 0);
 
         for (const [response, callId] of [
             [{ action: "decline", content: { decision: "approve" } } as ElicitationResult, "user-decline"],
@@ -219,6 +246,7 @@ test("host cancel is distinguished from user decline or explicit Not now without
             const paused = await runWithResponse(response, callId);
             assert.equal(paused.outcome, "not_approved");
             assert.equal("cancelled" in paused, false);
+            assert.equal("retryViaAskUser" in paused, false);
             assert.match(String(paused.message), /Paused on the user's choice/);
             const state = f.app.lifecycle.store.view(feature.id);
             assert.equal(state.currentProgress?.status, "idle");

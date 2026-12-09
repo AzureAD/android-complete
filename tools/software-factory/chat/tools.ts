@@ -279,11 +279,20 @@ export function createChatTools(
             const decisionSeq = ++activeDecisionSeq;
             const handleDecision = async (decision: Awaited<ReturnType<typeof requestDecision>>, background = false): Promise<Record<string, unknown>> => {
                 if (decision === "cancelled") {
-                    note("idle", "The decision form was dismissed or could not be displayed (for example, if this session tab was in the background). Nothing new was approved or started.", "decision-cancelled");
+                    const decisionTitle = preview.decision!.title;
+                    note(
+                        background ? "idle" : "waiting_for_user",
+                        background
+                            ? "The decision form was dismissed or could not be displayed (for example, if this session tab was in the background). Nothing new was approved or started."
+                            : `Waiting for you to return to open the confirmation form for ${decisionTitle}. Nothing new was approved or started.`,
+                        "decision-cancelled",
+                    );
                     return {
                         outcome: "not_approved",
                         cancelled: true,
-                        message: "The host cancelled or could not display the decision form (for example, if this session was in the background when the prompt was sent or the dialog was dismissed). Nothing new was approved or started. Do not claim the user chose to pause; tell the user the confirmation form did not display or complete and offer to reopen it once they are viewing this session.",
+                        decisionTitle,
+                        retryViaAskUser: true,
+                        message: `The host cancelled or could not display the confirmation form for "${decisionTitle}" (for example, because this session tab was in the background past the host's 5-second elicitation timeout, or the dialog was dismissed). Nothing new was approved or started. Do not claim the user chose to pause and do not end the turn idle; immediately call ask_user (at most once per gate, never looping) with one single-field choice ("Open confirmation form" as default vs "Pause for now") so the tab waits safely until the user returns. If the user picks "Open confirmation form", immediately re-invoke the underlying command (software_factory_command or software_factory_approve_requirements; never reuse a consumed reviewId) while the tab is focused. If they choose "Pause for now" or cancel ask_user, stop cleanly with nothing approved. ask_user never grants approval; genuine ui.elicitation confirmation remains mandatory.`,
                     };
                 }
                 if (decision === "not_now") {
