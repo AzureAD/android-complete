@@ -6,10 +6,10 @@
 
 ## 1. Current Project Status & Live Integrations
 
-- **Production-Ready v2 Engine + Co-located Release Console PWA (`9 phases P0–P8`, `65 steps`, `100%` `config/knowledge.yaml` SOP coverage, zero Scout dependencies):**
+- **Production-Ready v2 Engine + Co-located Release Console PWA (`9 phases P0–P8`, `66 steps`, `100%` `config/knowledge.yaml` SOP coverage, zero Scout dependencies):**
   - Phases `0`–`6` (`preflight`, `ccd`, `build_verify`, `bug_bash`, `finalize`, `rollout_start`, `monitor`) have full provider-backed automation, owner-approved checked writes, and `rerun` / `skip` / `complete-manually` controls. Phase `7` (`partner`) has curated EngHub runbook coverage (`config/knowledge.yaml` + `docs/phases/partner.md`), and Phase `8` (`cleanup`) tears down local Windows scheduled tasks (`setup/uninstall-autostart.ps1`).
   - **Local-First Release Console PWA (`release-agent/console/`, `start-console.cmd`, `:4317`):** Zero-npm-dependency Node 22 server + IndexedDB PWA connected to a warm Python `console-rpc --stdio` worker (`orchestrator/commands/console_rpc.py` + `orchestrator/board_view.py`), organized into **3 purpose-built tabs** with a context-aware top header:
-    1. **`📋 Release Board`:** Top 6 telemetry/pipeline/version/rollout cards, Octagonal `⬡ Entry Gate`, sticky quick-jump phase bar (`⬡ Gate`, `P0–P8`), full-height Step Inspector (human-first Task Guide + Completion Details with clickable `Depends On` chips), and a full-height slide-over **`✨ AI Assistance`** drawer (multi-turn per-release IndexedDB sessions, model picker, automatic full release-run context injection, 1 smart read-only quick action).
+    1. **`📋 Release Board`:** Top 6 telemetry/pipeline/version/rollout cards, Octagonal `⬡ Entry Gate`, sticky quick-jump phase bar (`⬡ Gate`, `P0–P8`), full-height Step Inspector (human-first Task Guide + Completion Details with clickable `Depends On` chips + plain-language `Readiness Actions` / `Step Actions`), header **`📅 Change CCD`** & inline `ccd_confirmed` **`📅 Reconcile / Set CCD (Pipeline 3155)`** modal, streamlined 2-candidate **Initialize Monthly Android Release** modal (CCD-as-Release-ID `YYYY-MM-DD` text + `📅` picker, auto-detected owner & timezone, loading spinner), and a full-height slide-over **`✨ AI Assistance`** drawer (multi-turn per-release IndexedDB sessions, model picker, automatic full release-run context injection, `/release-orchestrator` on Entry Gate + all 8 core repo skills).
     2. **`📣 Communications`:** On-demand **Send Partner Update & Owner Note** composer (`save_partner_note` / `send_partner_update` RPCs, preview-before-send in `PROD`, unified `status_email.compose(owner_note=...)` card), Partner Progress & Owner Alert forecasts projected from the single `state.notification_deliveries` ledger (`delivery.classify_audience`), Audience-filtered Sent Messages (`Partner`, `Owner`, `Team`, `Calendar`), and Upcoming Workflow Notifications.
     3. **`📜 Activity Log`:** 2-Hour Auto-Drain schedule & today's slots, `drain-runs.jsonl` history (with automatic Copilot/Agency **AI Root-Cause Triage** in `release-bridge.mjs` via `drain(auto_finalize=false)` → `diagnose_step` → `acp-bridge.mjs` read-only synthesis → `record_diagnosis` → `finalize_drain`; AI failures explicitly record `source: "ai_unavailable"` with the error reason rather than silently substituting a deterministic brief), and Completed Steps Ledger (`Release Console (automated)` vs `Release Owner`).
   - **Live Watchers & Locked-PC Auto-Start (`setup/verify-env.ps1`, `setup/install-autostart.ps1`, `setup/wake-drain.ps1`, `setup/keep-awake-ac.ps1`, `setup/uninstall-autostart.ps1`):** `release-bridge.mjs` watches `.release-runs/`, `config/`, `steps/`, `orchestrator/`, and `console/public/` over SSE for live UI updates. One-time setup registers `AndroidReleaseConsole-AutoStart` (At Logon) and `AndroidReleaseConsole-WakeDrain` (`07:00–19:00/2h` -> `POST /api/releases/scheduler/tick`). While Auto-Drain is enabled on Windows, `release-bridge.mjs` runs `setup/keep-awake-ac.ps1` (`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` on AC power only; released on battery/pause) so Modern Standby (`S0`) does not suspend the scheduler while the screen is locked.
@@ -45,7 +45,7 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 ```mermaid
 flowchart TB
     subgraph UI["Release Console PWA (release-agent/console/, :4317)"]
-        PWA["public/ (index.html, releases.js, app.js, styles.css, db.js)<br/>Top 6 Cards · ⬡ Entry Gate · P0–P7 Board · Upfront Task Guides · SSE"]
+        PWA["public/ (index.html, releases.js, app.js, styles.css, db.js)<br/>Top 6 Cards · ⬡ Entry Gate · P0–P8 Board · Upfront Task Guides · SSE"]
         NODE["src/server.mjs (Node 22, zero npm deps)<br/>HTTP/SSE API · Native 07:00–19:00/2h Scheduler · fs.watch"]
         BRIDGE["src/release-bridge.mjs & src/acp-bridge.mjs<br/>Warm stdio JSON-RPC pipe + Scoped ACP /skill co-processors"]
         PWA <--> NODE
@@ -60,15 +60,15 @@ flowchart TB
     subgraph CORE["Deterministic Engine (orchestrator/)"]
         ENGINE["engine.py (Orchestrator) · workflow.py · handlers.py<br/>CSafeLoader + SHA-256/stat workflow & handler caches"]
         PROJ["projection.py (StateProjection, zero-deepcopy step_complete)<br/>transitions.py · authority.py · effects.py · invariants.py"]
-        GATE["readiness.py (ReadinessGate) · m365_capabilities.py"]
+        GATE["readiness.py (ReadinessGate) · ccd_check.py · m365_capabilities.py"]
         BOARD["board_view.py (build_board_snapshot)<br/>Pure read-only UI projection + get_knowledge() hydration"]
         KNOW["knowledge.py (get_knowledge) · environment.py · schedule.py"]
         SAFE["write_review.py · delivery.py · locking.py · state.py<br/>drain.py · diagnosis.py · status_email.py · agency_mcp.py"]
     end
 
     subgraph DOMAIN["Step Modules & Verifiers"]
-        STEPS["steps/&lt;phase&gt;/&lt;step&gt;.py (64 single-source modules)<br/>Co-located ID/KIND/PARAMETERS/WRITES/KNOWLEDGE"]
-        PHASES["phases/readiness_verifiers.py<br/>7 Python [auto] Entry Gate verifiers"]
+        STEPS["steps/&lt;phase&gt;/&lt;step&gt;.py (66 steps across P0–P8)<br/>Co-located ID/KIND/PARAMETERS/WRITES/KNOWLEDGE"]
+        PHASES["phases/readiness_verifiers.py<br/>8 Python [auto] Entry Gate verifiers"]
     end
 
     subgraph TOOLS["Pure Provider & Domain Tools (tools/ & tools/pipelines/)"]
@@ -119,15 +119,16 @@ Before writing new helpers or loaders, reuse these existing canonical entrypoint
 
 | Need | Canonical API / Source | Important Notes / Gotchas |
 |---|---|---|
-| **Step & Readiness Runbooks / Instructions / FAQs** | `orchestrator.knowledge.get_knowledge(phase_id, step_id)` + `config/knowledge.yaml` | Covers **all 12 `readiness.<id>` items** and **all 64 `<phase>.<step>` steps** (YAML base + step-module `KNOWLEDGE` overlay). **There is NO `load_knowledge()` function** — always call `get_knowledge(phase_id, step_id)`. |
-| **Console Board Snapshot** | `orchestrator.board_view.build_board_snapshot(orch, runs_root=..., config_path=...)` | Hydrates top 6 cards, `entry_gate` (`auto_done/total`, `attest_done/total`, `verified_at`, `required_tools`, `window`, merged `links`, `knowledge`), and all `phases[].steps[]` (`knowledge`, `diagnosis`, `remediation`, `parameter_fields`, `recommended_skills`). |
+| **Step & Readiness Runbooks / Instructions / FAQs** | `orchestrator.knowledge.get_knowledge(phase_id, step_id)` + `config/knowledge.yaml` | Covers **all 12 `readiness.<id>` items** and **all 66 `<phase>.<step>` steps** (YAML base + step-module `KNOWLEDGE` overlay). **There is NO `load_knowledge()` function** — always call `get_knowledge(phase_id, step_id)`. |
+| **CCD Validation & Pipeline 3155 Reconciliation** | `orchestrator.ccd_check.evaluate_ccd(state)` + `cmd_set_ccd` / `set_ccd` RPC | Shared by `check-ccd` CLI and `verify_ccd_confirmed`. `set-ccd --confirm` updates pipeline `3155`, clears `ccd_conflict`, re-binds `m365_access`, and marks `ccd_confirmed` as `pass`. `init` accepts `YYYY-MM-DD` (CCD as Release ID) as well as `YYYY-MM`. |
+| **Console Board Snapshot** | `orchestrator.board_view.build_board_snapshot(orch, runs_root=..., config_path=...)` | Hydrates top 6 cards, `entry_gate` (`auto_done/total`, `attest_done/total`, `verified_at`, `required_tools`, `window`, merged `links`, `knowledge`; maps `fail`/`blocked`/`declined`/`unable`/`needs_input` → `blocked`), and all `phases[].steps[]` (`knowledge`, `diagnosis`, `remediation`, `parameter_fields`, `recommended_skills`). Full button matrix in `docs/console-step-actions.md`. |
 | **Static Coordinates (ADO orgs, defs, Teams chats, Key Vault)** | `tools.coordinates.coords` + `config/coordinates.yaml` | Single source for pipeline IDs (`3155`, `2828`, `2519`, `475778`, `444678`, `397224`, `405133`), Teams chats, and `monitoring.play_console_kv`. |
 | **Distribution / Roster Config** | `tools.distribution.load_config()` + `config/distribution.yaml` | Cached by `(abs_path, mtime_ns, size)` with `yaml.CSafeLoader`. Do not open `distribution.yaml` manually. |
 | **Environment Profile Routing (`test` vs `prod`)** | `orchestrator.environment` + `config/environment.yaml` | Controls recipients, `[TEST] ` prefixes, Teams `"self"` redirect, and `step_defaults` (always `{}` in `prod`). |
 | **Copilot Agency MCP Calls** | `orchestrator.agency_mcp.AgencyMcpSession` | Persistent stdio JSON-RPC pipe to `agency.exe mcp <mail\|teams\|workiq\|kusto\|icm>`. |
 | **Checked Writes & Delivery Claims** | `orchestrator.write_review` & `orchestrator.delivery` | Pre-IO hash-bound preview/execute (`review_hash`), `.state.lock` fencing, and idempotent notification receipts. |
 | **Hot-Path Engine Performance** | `orchestrator/engine.py`, `orchestrator/handlers.py`, `orchestrator/projection.py` | `engine.py` caches compiled `(normalized_tpl, workflow)` by `(sha256, id(resolver))` using `yaml.CSafeLoader`; `handlers.py` caches `StepHandler` per step keyed by module callable IDs + `CONFIG["fire_at_local"]` (monkeypatch-safe); `projection.py` reads raw step `status` directly in `step_complete()` without `deepcopy()`. |
-| **Release Console UX Invariants** | `console/public/releases.js` & `console/public/styles.css` | (1) **Never add a bulk "Attest All" button** — each manual readiness attestation must be confirmed individually. (2) Keep **Readiness Actions** ("Verify All Auto Checks" vs "Verify Pending Only") clearly explained inline. (3) Surface **📖 Task Guide & Instructions** upfront above Actions for both readiness checks and workflow steps. (4) After editing Python `board_view.py` / `console_rpc.py`, **restart `start-console.cmd`** (warm stdio worker) and hard-refresh the browser (`Ctrl+Shift+R`). |
+| **Release Console UX Invariants** | `console/public/releases.js`, `console/public/app.js` & `console/public/styles.css` | (1) **Never add a bulk "Attest All" button** — each manual readiness attestation must be confirmed individually. (2) Use plain user-facing headers (**`Readiness Actions`**, **`Step Actions`**, **`✨ AI Assistance`** — no internal jargon like `0 LLM Tokens` or `Warm ACP`). (3) Surface **📖 Task Guide & Instructions** upfront above Actions for both readiness checks and workflow steps. (4) **Offline banner accuracy:** `fetchJson` attaches `err.status` and `_isConnectionError()` only shows `#releasesOfflineBanner` on true network / `502` / `503` failures (never on busy/timed-out Python RPCs), focus refreshes skip when busy/in-flight, and successful fetches/SSE events clear the banner. (5) After editing Python `board_view.py` / `console_rpc.py`, restart the warm worker (`POST /api/bridge/restart` or `start-console.cmd`); `console/public/` edits auto-reload via SSE `assets_updated`. |
 
 ---
 
@@ -171,7 +172,8 @@ Before writing new helpers or loaders, reuse these existing canonical entrypoint
 | **4. `finalize`** | after P3 | `remove_rc_tags_gate` → `orchestrator_finalization` → `integ_prs` → `integ_prs_merged` → `publish_notes_gate` (`verify_release_notes`), `verify_pub`, `oneauth_common_pr` → `release_announcement` → `final_status_email`. |
 | **5. `rollout_start`** | after P4 | `identify_auth_build` (def `475778`, depends on `finalize.integ_prs_merged`) → `tag_authenticator`, `wiki_payload`, `signoff_start` (def `397224`) → `upload_alpha` → `verify_alpha_uploaded` → `upload_whats_new` → `beta_play_store` (owner-approved; Friday requires `--manager-approved-by`). |
 | **6. `monitor`** | after P5 | Alternating 2-business-day automated ring bakes and owner-approved Play Store promotions (`397224`): `bake_beta` → `prod_5_play_store` → `bake_prod_5` (`>=20%` adoption) → `prod_25_play_store` → `bake_prod_25` (`>=15%`) → `prod_50_play_store` → `bake_prod_50` (`>=15%`) → `prod_100_play_store` → `bake_prod_100`.<br>• **Bake signals (`steps/monitor/_ring_bake.py`):** (1) ADO stage finish time + 2-business-day clock, (2) IcM team `78848` Sev 0–2 / version-attributed incident check, (3) Live Google Play Console API (`tools/play_console.py` via `mobilebuildvault` remote RS256 signing) for review status + ANR `< 0.47%`, (4) Kusto MV adoption % (`tools/rollout_signals.py`).<br>• **Friday rule (`_ring_promote.py`):** Promotions below 25% (`prod_5`, `prod_25`) require `--manager-approved-by` on Fridays; `prod_50` and `prod_100` are allowed on Fridays. |
-| **7. `partner`** | after P6 | `china`, `samsung`, `ngms`, `teams_dev` → `approvals` → `review_times` (human actions today; final phase of the release). |
+| **7. `partner`** | after P6 | `china`, `samsung`, `ngms`, `teams_dev` → `approvals` → `review_times` (human actions today). |
+| **8. `cleanup`** | after P7 | Local Windows scheduled-task teardown (`setup/uninstall-autostart.ps1`; final phase of the release). |
 
 ---
 
@@ -189,14 +191,16 @@ All 6 Phase 7 SOPs have been audited against `authenticator/.pipelines/AndroidRe
 
 ---
 
-## 8. Active Rehearsal Snapshot (`2026-12` on Disk)
+## 8. Active Rehearsal Snapshot (`2026-12-07` on Disk)
 
-- **State location:** `C:\repos\android-complete\.release-runs\2026-12\release-state.json` (`active_profile: test`, owner `pedroro@microsoft.com`).
-- **Current position:** Phase 2 `build_verify` (`8/9` steps done), holding at `build_verify.rc_report_gate` (`threshold_blocked: true`).
-  - `mrwp_ecs` (`#1716069`) & `mrwp_local` (`#1716070`): both `>= 90%` UI+Stress.
-  - `auth_ecs` (`#193115754`) & `auth_ecs_ui` (`#193129143`): captured with `Monthly UI Tests` at `97.9%` (`424/433` ✅) and `UIAutomator E2E Tests` at `22.2%` (`6/27` 🔴 — 21 `LabApiException: FAILED_TO_GET_SECRET_FROM_LAB` Key Vault `Unauthorized` lab failures).
-  - `rc_report_notify`: delivered directly via Agency MCP (`Teams` + HTML email).
-- **Next options in new chat:** Retry def `444678` in ADO once lab Key Vault access is restored and run `rerun --release 2026-12 --phase build_verify --step auth_ecs_ui --reason "..."`, or test explicit threshold override via `approve --release 2026-12 --override-threshold --comment "..." --json`.
+- **State location:** `C:\repos\android-complete\.release-runs\2026-12-07\release-state.json` (`active_profile: test`, owner `pedroro@microsoft.com`, `ccd: 2026-12-07` manual, `ccd_conflict: null`).
+- **Current position:** **`21/66` steps done (`32%`)**, `lifecycle_status: holding_gate`:
+  - **Entry Gate:** `12/12 signed off` (all 8 Python auto verifiers including `ccd_confirmed` + 4 human attestations).
+  - **Phase 0 (`preflight`):** `8/8` completed.
+  - **Phase 1 (`ccd`):** `4/4` completed.
+  - **Phase 2 (`build_verify`):** `9/10` done, holding at **`build_verify.rc_report_gate`** (RC versions: `Broker`/`MSAL`/`Common` `0.045.3325`, `Auth App` `0.045.3325-rc2-ecs`).
+  - **Phase 3 (`bug_bash`)** is `next` (`0/10`) and unlocks once `build_verify.rc_report_gate` is approved.
+- **Next options in new chat:** Review the RC verification report in the Console (`#rcReportModal`) and approve `build_verify.rc_report_gate` (or test `--override-threshold` if needed) to advance into Phase 3 (`bug_bash`).
 
 ---
 
@@ -229,4 +233,5 @@ node --test test/*.test.mjs
 
 ## 10. Deferred Enhancements / Backlog Notes
 
-- **Background Console Daemon (Windows Task Scheduler):** Currently `release-agent\start-console.cmd` (`node console/src/server.mjs`) must stay running in an open terminal for the Release Console PWA (`:4317`) and its in-process `07:00–19:00/2h` Auto-Drain scheduler to remain alive. Future task: add a lightweight `setup/install-background-service.ps1` script to register a hidden Windows Task Scheduler job on user logon so the console & Auto-Drain survive terminal close and reboots without keeping a console window open.
+- **Phase 7 (`partner`) Automation:** Implement Tier 1 (`ngms`, `teams_dev`, `approvals`, `review_times`) and Tier 2 (`samsung`, `china`) items detailed in Section 7.
+- **Console Step Actions Audit:** Review `docs/console-step-actions.md` against real rehearsal runs to confirm every step's primary buttons, dynamic rerun parameters, and recommended AI skills match owner expectations.
