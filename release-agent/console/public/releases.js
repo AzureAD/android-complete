@@ -2727,6 +2727,35 @@ export class ReleasesController {
             </button>
             <button type="button" class="btn btn-danger" data-step-deny-gate="1">✖ Deny Gate</button>
           </div>
+          ${
+            phase.id === 'build_verify' && step.id === 'rc_report_gate'
+              ? `
+                <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">
+                  <div class="field-label">Phase-2 Recovery Actions (Flaky Retry vs. Code Patch / New RC)</div>
+                  <div class="toolbar-hint" style="margin-bottom:8px">
+                    Legs &ge;90% UI are safe to proceed. For a blocking leg, choose whether you retried a flaky stage on the same RC or landed a code patch requiring upstream reopen:
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button type="button" class="btn btn-sm" data-rc-recover-step="auth_ecs_ui" data-rc-recover-reason="Retried flaky/OOM Authenticator Firebase UI stage on same APK" title="Reopens auth_ecs_ui -> rc_report_generate -> rc_report_gate (keeps MRWP &amp; APK build untouched)">
+                      🔁 Re-verify Auth UI (auth_ecs_ui)
+                    </button>
+                    <button type="button" class="btn btn-sm" data-rc-recover-step="mrwp_ecs" data-rc-recover-reason="Retried flaky MRWP ECS stage on same RC" title="Reopens mrwp_ecs -> rc_report_generate -> rc_report_gate">
+                      🔁 Re-verify MRWP ECS
+                    </button>
+                    <button type="button" class="btn btn-sm" data-rc-recover-step="mrwp_local" data-rc-recover-reason="Retried flaky MRWP Local stage on same RC" title="Reopens mrwp_local -> rc_report_generate -> rc_report_gate">
+                      🔁 Re-verify MRWP Local
+                    </button>
+                    <button type="button" class="btn btn-sm" data-rc-recover-step="auth_ecs" data-rc-recover-reason="Authenticator code patch cherry-picked; reopening from auth_ecs for new APK + UI tests" title="Reopens auth_ecs -> telemetry_verify + auth_ecs_ui -> RC report (keeps MRWP intact)">
+                      🩹 Auth Patch — Reopen from auth_ecs
+                    </button>
+                    <button type="button" class="btn btn-sm" data-rc-recover-step="orchestrator_health" data-rc-recover-reason="Broker/SDK code patch cherry-picked; reopening from orchestrator_health for RC(N+1)" title="Reopens full Phase 2 from orchestrator_health for a fresh RC(N+1) with ECS/Local parity">
+                      🚀 New RC — Reopen from orchestrator_health
+                    </button>
+                  </div>
+                </div>
+              `
+              : ''
+          }
         </div>
       `;
     } else if (isCheckedWrite) {
@@ -3071,6 +3100,136 @@ export class ReleasesController {
         picked.label || 'RC Verification Report'
       )}" src="${escapeHtml(iframeUrl)}"></iframe>
     `;
+    const frame = document.getElementById('rcReportTabFrame');
+    if (frame) {
+      frame.addEventListener('load', () => this._applyDarkThemeToReportFrame(frame));
+    }
+  }
+
+  _applyDarkThemeToReportFrame(frame) {
+    try {
+      const doc = frame?.contentDocument;
+      if (!doc || !doc.head || doc.getElementById('console-dark-theme')) return;
+      const style = doc.createElement('style');
+      style.id = 'console-dark-theme';
+      style.textContent = `
+        html, body {
+          background: #0b0f19 !important;
+          color: #f1f5f9 !important;
+          color-scheme: dark;
+        }
+        .rc-report-shell {
+          max-width: 960px !important;
+          background: rgba(22, 31, 51, 0.72) !important;
+          border: 1px solid #26334d !important;
+          box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35) !important;
+          color: #f1f5f9 !important;
+        }
+        .rc-report-shell > div[style*="max-width:720px"] {
+          max-width: 100% !important;
+          color: #f1f5f9 !important;
+        }
+        /* Banner header */
+        table[style*="background:#0b5cad"] {
+          background: linear-gradient(135deg, #0c4a6e, #1e3a8a) !important;
+          border: 1px solid rgba(56, 189, 248, 0.25) !important;
+        }
+        /* Cards & inner surfaces */
+        [style*="background:#ffffff"],
+        [style*="background:#fff"],
+        [style*="background:#F8FAFC"],
+        [style*="background:#f8fafc"],
+        [style*="background:#f9fafb"] {
+          background: rgba(17, 24, 39, 0.78) !important;
+          color: #f1f5f9 !important;
+        }
+        table[style*="border:1px solid #e4e7ec"] {
+          background: rgba(17, 24, 39, 0.65) !important;
+          border-color: #26334d !important;
+        }
+        [style*="border-color:#e4e7ec"],
+        [style*="border:1px solid #e4e7ec"],
+        [style*="border-top:1px solid #eef0f3"],
+        [style*="border-right:1px solid #eef0f3"],
+        [style*="border:1px solid #eef0f3"] {
+          border-color: #26334d !important;
+        }
+        /* Status-tinted boxes & chips */
+        [style*="background:#fef3f2"],
+        [style*="background:#FEF3F2"] {
+          background: rgba(248, 113, 113, 0.12) !important;
+          border-color: rgba(248, 113, 113, 0.35) !important;
+          color: #fecaca !important;
+        }
+        [style*="background:#fffaeb"] {
+          background: rgba(251, 191, 36, 0.12) !important;
+          border-color: rgba(251, 191, 36, 0.35) !important;
+          color: #fde68a !important;
+        }
+        [style*="background:#ecfdf3"] {
+          background: rgba(52, 211, 153, 0.12) !important;
+          border-color: rgba(52, 211, 153, 0.35) !important;
+          color: #a7f3d0 !important;
+        }
+        [style*="background:#eef4ff"] {
+          background: rgba(56, 189, 248, 0.16) !important;
+          color: #7dd3fc !important;
+        }
+        [style*="background:#eef0f3"] {
+          background: rgba(148, 163, 184, 0.16) !important;
+          color: #cbd5e1 !important;
+        }
+        /* Neutral text remapping */
+        [style*="color:#101828"],
+        [style*="color:#1d2939"],
+        [style*="color:#1D2939"] {
+          color: #f1f5f9 !important;
+        }
+        [style*="color:#344054"] {
+          color: #e2e8f0 !important;
+        }
+        [style*="color:#475467"],
+        [style*="color:#667085"] {
+          color: #94a3b8 !important;
+        }
+        [style*="color:#98a2b3"] {
+          color: #64748b !important;
+        }
+        /* Semantic status colors tuned for dark surfaces */
+        [style*="color:#067647"],
+        [style*="color:#12b76a"] {
+          color: #34d399 !important;
+        }
+        [style*="color:#b54708"] {
+          color: #fbbf24 !important;
+        }
+        [style*="color:#b42318"],
+        [style*="color:#7A271A"] {
+          color: #f87171 !important;
+        }
+        /* Links & inline code */
+        a,
+        a[style*="color:#0b5cad"],
+        a[style*="color:#175CD3"] {
+          color: #38bdf8 !important;
+        }
+        a:hover {
+          color: #7dd3fc !important;
+        }
+        code {
+          background: rgba(148, 163, 184, 0.18) !important;
+          color: #e2e8f0 !important;
+        }
+        /* Scrollbars */
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: #0b0f19; }
+        ::-webkit-scrollbar-thumb { background: #26334d; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #334155; }
+      `;
+      doc.head.appendChild(style);
+    } catch {
+      // Best-effort theme injection; report still renders cleanly if unavailable.
+    }
   }
 
   openReportModal({ url, title = 'RC Verification Report', reports = null } = {}) {
@@ -4203,6 +4362,27 @@ export class ReleasesController {
       if (e.target.closest('[data-step-deny-gate]')) {
         const comment = document.getElementById('gateCommentInput')?.value?.trim() || 'Denied in Release Console';
         await this.runAction('deny_gate', { phase: phase.id, step: step.id, comment }, `Denied gate ${stepKey}`);
+        return;
+      }
+
+      // Guided Phase-2 Recovery Actions on rc_report_gate (Flaky retry vs Code patch / New RC)
+      const recoverBtn = e.target.closest('[data-rc-recover-step]');
+      if (recoverBtn) {
+        const targetStep = recoverBtn.dataset.rcRecoverStep;
+        const defaultReason = recoverBtn.dataset.rcRecoverReason || `Reopen build_verify.${targetStep} from RC Quality Gate`;
+        const reason = window.prompt(
+          `Reopen Phase 2 from build_verify.${targetStep}?\n\nAudit reason:`,
+          defaultReason
+        );
+        if (reason === null) return;
+        await this.runAction(
+          'rerun_step',
+          { phase: 'build_verify', step: targetStep, reason: reason.trim() || defaultReason },
+          `Reopened build_verify.${targetStep}`
+        );
+        this.selectedKey = `build_verify.${targetStep}`;
+        this.renderBoard();
+        this.renderInspector();
         return;
       }
 

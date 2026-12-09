@@ -15,7 +15,7 @@ from tools.pipelines import (
 _MRWP_GATE_THRESHOLD = coords.gate("rc_ui_pass_pct")
 
 
-_MD_LINK_OR_URL_RE = re.compile(r"\[([^\]]+)\]\((https://[^)\s]+)\)|`([^`]+)`|(https://[^\s)]+)")
+_MD_LINK_OR_URL_RE = re.compile(r"\[([^\]]+)\]\((https://[^)\s]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|(https://[^\s)]+)")
 
 
 def _link_urls_html(text: str) -> str:
@@ -28,13 +28,15 @@ def _link_urls_html(text: str) -> str:
                 f"{T.esc(match.group(1))}</a>"
             )
         elif match.group(3):
+            parts.append(f"<strong>{T.esc(match.group(3))}</strong>")
+        elif match.group(4):
             parts.append(
                 f"<code style='background:#eef2f6;padding:1px 5px;border-radius:4px;"
                 f"font-family:Consolas,ui-monospace,monospace;font-size:12px;color:#1d2939;'>"
-                f"{T.esc(match.group(3))}</code>"
+                f"{T.esc(match.group(4))}</code>"
             )
         else:
-            url = match.group(4)
+            url = match.group(5)
             parts.append(f"<a href='{T.esc(url)}' target='_blank' rel='noopener noreferrer' style='color:#0b5cad;'>{T.esc(url)}</a>")
         last = match.end()
     parts.append(T.esc((text or "")[last:]))
@@ -146,7 +148,7 @@ def _next_html(next_action: str):
             f"<div style='margin-top:10px;padding-top:8px;border-top:1px solid {border};'>"
             f"<div style='font-weight:700;font-size:13px;color:#1d2939;margin-bottom:4px;'>"
             f"{T.esc(section['title'])}</div>"
-            f"<ol style='margin:4px 0 0 20px;padding:0;font-size:13px;color:#344054;'>{items}</ol></div>")
+            f"<ul style='margin:4px 0 0 20px;padding:0;font-size:13px;color:#344054;'>{items}</ul></div>")
     return (
         f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0' "
         f"style='margin:14px 0;border-radius:8px;background:{bg};border:1px solid {border};"

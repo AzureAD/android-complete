@@ -488,27 +488,40 @@ def auth_report_gate(model) -> dict:
     return {"present": True, "verdict": v, "blocking": v == "attention", "detail": detail}
 
 
-def _mrwp_next_steps(model) -> dict:
+def _mrwp_next_steps(model, diag=None) -> dict:
     ecs_id = ((model.get("mrwp") or {}).get("ECS") or {}).get("run_id")
     local_id = ((model.get("mrwp") or {}).get("Local") or {}).get("run_id")
-    run_links = []
-    if ecs_id:
-        run_links.append(f"[MRWP ECS #{ecs_id}]({build_url(ecs_id)})")
-    if local_id:
-        run_links.append(f"[MRWP Local #{local_id}]({build_url(local_id)})")
-    runs_txt = " and ".join(run_links) or "the MRWP ECS / Local runs above"
+    gate = rc_ui_gate(model)
+    legs = gate.get("legs") or {}
+    blocked_runs = []
+    if (legs.get("ECS") or {}).get("blocking") and ecs_id:
+        blocked_runs.append(f"[MRWP ECS #{ecs_id}]({build_url(ecs_id)}) ({legs['ECS']['pass_pct']}% UI)")
+    if (legs.get("Local") or {}).get("blocking") and local_id:
+        blocked_runs.append(f"[MRWP Local #{local_id}]({build_url(local_id)}) ({legs['Local']['pass_pct']}% UI)")
+    runs_txt = " and ".join(blocked_runs) or "the blocking MRWP run(s) above"
+    nature = str((diag or {}).get("failure_nature") or "").strip().lower() if isinstance(diag, dict) else ""
+
+    retry_item = (
+        f"**{'Recommended now (retry — no code change)' if nature == 'transient_infra' else 'If flaky / lab infra (same RC)'}:** "
+        "retry the failed UI stage in Azure DevOps, then click **Re-verify MRWP** on `rc_report_gate` in Release Console (keeps the same RC)."
+    )
+    patch_item = (
+        f"**{'Recommended now (Broker / SDK code patch)' if nature == 'deterministic_blocker' else 'Only if retries still fail and owners confirm a Broker / SDK product bug'}:** "
+        f"follow the [Broker Cherry-Pick Guide]({CHERRY_PICK_TSG}), trigger RC(N+1) on the Release Orchestrator for ECS/Local parity, "
+        "then click **New RC — Reopen from `orchestrator_health`** on `rc_report_gate` in Release Console."
+    )
+    ordered = [patch_item, retry_item] if nature == "deterministic_blocker" else [retry_item, patch_item]
     return {
         "title": "MRWP UI action",
         "items": [
-            f"Inspect failing suites, test owners, and AI triage for {runs_txt}.",
-            "Flaky / lab infra: retry the failed stage in Azure DevOps (or use Retry RC Testing for RC parity), then rerun verification in Release Console.",
-            f"Product bug: follow the [Broker Cherry-Pick Guide]({CHERRY_PICK_TSG}); once the orchestrator produces the next RC, rerun verification in Release Console.",
-            "Decide the RC Quality Gate in Release Console (`Approve` once >=90%, `Override Threshold` with written justification for confirmed lab flake, or `Deny` to hold).",
+            f"**Inspect:** review failing UI tests, assigned owners, and Copilot AI triage for {runs_txt}.",
+            *ordered,
+            "**Gate decision:** once all 3 UI legs clear >=90%, approve `rc_report_gate` in Release Console (or use **Override Threshold** with written justification only for confirmed lab flake).",
         ],
     }
 
 
-def _auth_next_steps(model) -> dict:
+def _auth_next_steps(model, diag=None) -> dict:
     auth = model.get("auth") or {}
     build = auth.get("build") or {}
     test = auth.get("test") or {}
@@ -523,23 +536,50 @@ def _auth_next_steps(model) -> dict:
             missing.append(label)
         elif pct < A.AUTH_UI_PASS_THRESHOLD:
             failing.append(f"{label} ({pct:.1f}%)")
-    focus = ", ".join(failing + [f"{name}: no result" for name in missing]) or "the failing Firebase suite(s)"
     test_id = test.get("run_id")
     build_id = build.get("run_id")
     test_ref = f"[Authenticator UI Tests #{test_id}]({A.auth_build_url(test_id)})" if valid_id(test_id) else "the Authenticator UI-test run"
-    build_ref = f"[Authenticator Build #{build_id}]({A.auth_build_url(build_id)})" if valid_id(build_id) else "the Authenticator ECS build"
+    build_ref = f"[Authenticator APK Build #{build_id}]({A.auth_build_url(build_id)})" if valid_id(build_id) else "the Authenticator ECS build"
+
+    ai_auth_sec = ((diag or {}).get("sections") or {}).get("authenticator") if isinstance(diag, dict) else None
+    ai_cause = str((ai_auth_sec or {}).get("likely_cause") or "").strip()
+    nature = str((diag or {}).get("failure_nature") or "").strip().lower() if isinstance(diag, dict) else ""
+    prefer_retry = nature == "transient_infra" or bool(missing)
+
+    if missing and failing:
+        issue_desc = f"{', '.join(missing)} did not execute (no result) and {', '.join(failing)} is below 90%"
+    elif missing:
+        issue_desc = f"{', '.join(missing)} did not execute (no result)"
+    elif failing:
+        issue_desc = f"{', '.join(failing)} is below the 90% threshold"
+    else:
+        issue_desc = "the Authenticator ECS gate is blocked"
+    cause_suffix = f" AI triage: {ai_cause}" if ai_cause else ""
+
+    retry_item = (
+        f"**{'Recommended now (retry — no code change)' if prefer_retry else 'If flaky / infra failure (same APK)'}:** "
+        f"retry the failed stage(s) directly on {test_ref} (same APK {build_ref}) in Azure DevOps, "
+        "then click **Re-verify Auth UI (`auth_ecs_ui`)** on `rc_report_gate` in Release Console (keeps MRWP and the APK build intact)."
+    )
+    patch_item = (
+        f"**{'Recommended now (Authenticator code patch)' if nature == 'deterministic_blocker' and not missing else 'Only if retries still fail and owners confirm a real Authenticator product bug'}:** "
+        f"follow the [Android Authenticator Cherry-Pick Guide]({AUTH_CHERRY_PICK_TSG}); "
+        "once the new APK build and UI tests finish, click **Auth Patch — Reopen from `auth_ecs`** on `rc_report_gate` in Release Console (keeps MRWP intact)."
+    )
+    ordered = [patch_item, retry_item] if (nature == "deterministic_blocker" and not missing) else [retry_item, patch_item]
+
     return {
         "title": "Authenticator ECS action",
         "items": [
-            f"Open {test_ref} and review {focus} along with the assigned test owners above.",
-            f"Flaky / lab infra: retry the failed Firebase UI stage for {build_ref} in Azure DevOps, then rerun `auth_ecs_ui` in Release Console.",
-            f"Product bug: follow the [Android Authenticator Cherry-Pick Guide]({AUTH_CHERRY_PICK_TSG}); once the new build and UI tests finish, rerun `auth_ecs` in Release Console.",
-            "Decide the RC Quality Gate in Release Console (`Approve` once all 3 UI legs clear >=90%, `Override Threshold` with justification if lab flake is confirmed, or `Deny` to hold).",
+            f"**Blocker:** open {test_ref} — {issue_desc}.{cause_suffix}",
+            *ordered,
+            "**Gate decision:** once all 3 UI legs clear >=90%, approve `rc_report_gate` in Release Console "
+            "(or use **Override Threshold** with written justification only if the team aligns on confirmed lab flake).",
         ],
     }
 
 
-def rc_next_action_detail(model):
+def rc_next_action_detail(model, diag=None):
     readiness = report_readiness(model)
     if not readiness["ready"]:
         return {
@@ -552,48 +592,60 @@ def rc_next_action_detail(model):
     gate, auth = rc_ui_gate(model), auth_report_gate(model)
     legs = gate.get("legs") or {}
     holding = []
-    if (legs.get("ECS") or {}).get("blocking"):
-        holding.append("MRWP ECS")
-    if (legs.get("Local") or {}).get("blocking"):
-        holding.append("MRWP Local")
+    passing_legs = []
+    for key, label in (("ECS", "MRWP ECS"), ("Local", "MRWP Local")):
+        leg = legs.get(key) or {}
+        if leg.get("blocking"):
+            holding.append(label)
+        elif leg.get("pass_pct") is not None:
+            passing_legs.append(f"{label} ({leg['pass_pct']}% UI)")
     if not holding and gate["blocking"]:
         holding.append("MRWP UI")
     if auth["blocking"]:
         holding.append("Authenticator ECS UI")
+    else:
+        passing_legs.append("Authenticator ECS UI (>=90%)")
+
     if holding:
         actions = []
         if gate["blocking"]:
-            actions.append(_mrwp_next_steps(model))
+            actions.append(_mrwp_next_steps(model, diag=diag))
         if auth["blocking"]:
-            actions.append(_auth_next_steps(model))
+            actions.append(_auth_next_steps(model, diag=diag))
+        if passing_legs:
+            intro = (
+                f"Safe to proceed: {' and '.join(passing_legs)} exceed the 90% UI threshold "
+                "(assigned test owners investigate remaining failures in parallel). "
+                f"Blocker: {' and '.join(holding)} must be resolved before approving `rc_report_gate`."
+            )
+        else:
+            intro = (
+                "Recommend holding for investigation. Resolve the blocking leg(s) below before "
+                "approving `rc_report_gate` in Release Console."
+            )
         return {
-            "headline": f"STOP / HOLD — {' and '.join(holding)} did not clear the quality gate.",
-            "intro": "Recommend holding for investigation. No automatic advance; the owner "
-                     "must approve or deny the separate HUMAN rc_report_gate after report "
-                     "delivery and telemetry verification.",
+            "headline": f"STOP / HOLD — {' and '.join(holding)} blocked the quality gate.",
+            "intro": intro,
             "sections": actions,
         }
     if gate["verdict"] == "warn":
         return {
-            "headline": "CONTINUE WITH WARNINGS — both quality gates clear.",
+            "headline": "CONTINUE WITH WARNINGS — all 3 UI legs exceed 90% (safe to proceed).",
             "sections": [{"title": "Release-owner follow-up", "items": [
-                "Proceed to Bug Bash after recording this report and completing all prerequisites.",
-                "Investigate remaining MRWP UI failures in parallel. The separate HUMAN "
-                "rc_report_gate still requires approve/deny after report delivery and telemetry verification.",
+                "All 3 UI legs clear the >=90% threshold — safe to approve `rc_report_gate` in Release Console and proceed to Bug Bash.",
+                "Assigned test owners will investigate remaining MRWP UI failures in parallel.",
             ]}],
         }
     return {
-        "headline": "PROCEED — both quality gates are clean.",
+        "headline": "PROCEED — all quality gates are 100% clean.",
         "sections": [{"title": "Release-owner follow-up", "items": [
-            "Proceed to Bug Bash after recording this report and completing all prerequisites.",
-            "The separate HUMAN rc_report_gate requires approve/deny after report delivery "
-            "and telemetry verification; clean quality recommendations do not grant approval.",
+            "All 3 UI legs are 100% clean — approve `rc_report_gate` in Release Console to proceed to Bug Bash.",
         ]}],
     }
 
 
-def rc_next_action(model):
-    detail = rc_next_action_detail(model)
+def rc_next_action(model, diag=None):
+    detail = rc_next_action_detail(model, diag=diag)
     parts = [detail["headline"]]
     if detail.get("intro"):
         parts.append(detail["intro"])
@@ -613,7 +665,9 @@ def rc_email(context):
     enrich_failure_owners(model)
     ctx = release_ctx(context)
     gate, auth = rc_ui_gate(model), auth_report_gate(model)
-    next_action = rc_next_action(model)
+    gate_step = context.evidence.step("build_verify", "rc_report_gate")
+    stored_diag = (gate_step.data or {}).get("ai_diagnosis") if gate_step else None
+    next_action = rc_next_action(model, diag=stored_diag if isinstance(stored_diag, dict) else None)
     return (R.rc_email_subject(model, gate, auth),
             R.rc_email_html(model, ctx, gate, auth, next_action),
             R.rc_email_plain(model, ctx, gate, auth, next_action), model)

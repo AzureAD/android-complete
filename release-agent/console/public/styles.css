@@ -764,7 +764,7 @@ body {
   height: 100%;
   min-height: 0;
   border: none;
-  background: #f8fafc;
+  background: var(--bg-root);
 }
 
 .journal-header-banner {
