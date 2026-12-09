@@ -290,7 +290,17 @@ export function buildAiDiagnosisPrompt(evidence = {}, item = {}) {
       })),
     })),
     test_clusters: evidence.test_clusters || null,
+    doc_links: evidence.doc_links || [],
   };
+
+  const isRcTriage = compactEvidence.diagnosis_kind === 'rc_test_failures';
+  const schemaLine = isRcTriage
+    ? '{"headline":"...","root_cause":"...","failure_nature":"transient_infra|deterministic_blocker|unknown","confidence":"high|medium|low","evidence":["..."],"recommended_actions":["..."],"sections":{"local":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]},"ecs":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]},"authenticator":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]}}}'
+    : '{"headline":"...","root_cause":"...","failure_nature":"transient_infra|deterministic_blocker|unknown","confidence":"high|medium|low","evidence":["..."],"recommended_actions":["..."]}';
+
+  const rcRule = isRcTriage
+    ? '5. Because this is RC test failure triage, you MUST populate `sections.local` (MRWP Local), `sections.ecs` (MRWP ECS), and `sections.authenticator` (Authenticator ECS) separately, referencing the specific failing tests, error messages, cross-provider overlap, pipeline status, and relevant technical docs.'
+    : '';
 
   return [
     'You are the Android Auth Release Triage Assistant running in STRICTLY READ-ONLY mode.',
@@ -306,9 +316,10 @@ export function buildAiDiagnosisPrompt(evidence = {}, item = {}) {
     '   - For 5,000-version Azure Artifacts limits, explicitly tell the user to prune old `-1ESdev`/`-dev` versions in `IdentityDivision / AndroidADAL` (and coordinate with `office / OneAuth` if needed), then click **Retry stage**.',
     '   - Only recommend advancing to RC(N+1) by re-running Stage `Trigger RC Testing` on the Release Orchestrator in Azure DevOps when code/branch/version commits changed or `-rc<N>-*` packages already collided.',
     '   - NEVER output raw Python CLI commands (no `python -m orchestrator.cli`, no `retrigger-rc --release`).',
+    ...(rcRule ? [rcRule] : []),
     '',
     'Respond with ONLY a single valid JSON object (no markdown fences, no commentary) with this exact schema:',
-    '{"headline":"...","root_cause":"...","failure_nature":"transient_infra|deterministic_blocker|unknown","confidence":"high|medium|low","evidence":["..."],"recommended_actions":["..."]}',
+    schemaLine,
     '',
     'EVIDENCE JSON:',
     JSON.stringify(compactEvidence),
@@ -338,6 +349,28 @@ export function parseAiDiagnosisResponse(rawText) {
     )
       ? String(parsed.failure_nature).toLowerCase()
       : 'unknown';
+    let sections = null;
+    if (parsed.sections && typeof parsed.sections === 'object') {
+      sections = {};
+      for (const key of ['local', 'ecs', 'authenticator']) {
+        const s = parsed.sections[key];
+        if (!s || typeof s !== 'object') continue;
+        sections[key] = {
+          status: ['clean', 'warn', 'attention'].includes(String(s.status || '').toLowerCase())
+            ? String(s.status).toLowerCase()
+            : 'attention',
+          summary: String(s.summary || '').trim(),
+          likely_cause: String(s.likely_cause || '').trim(),
+          evidence: Array.isArray(s.evidence)
+            ? s.evidence.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 5)
+            : [],
+          recommended_actions: Array.isArray(s.recommended_actions)
+            ? s.recommended_actions.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 4)
+            : [],
+        };
+      }
+      if (Object.keys(sections).length === 0) sections = null;
+    }
     return {
       headline: String(parsed.headline).trim(),
       root_cause: String(parsed.root_cause).trim(),
@@ -349,6 +382,7 @@ export function parseAiDiagnosisResponse(rawText) {
       recommended_actions: Array.isArray(parsed.recommended_actions)
         ? parsed.recommended_actions.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 5)
         : [],
+      ...(sections ? { sections } : {}),
     };
   } catch {
     return null;
@@ -731,6 +765,8 @@ export class ReleaseBridge extends EventEmitter {
               evidence: parsed.evidence,
               recommended_actions: parsed.recommended_actions,
               links: detLinks,
+              ...(parsed.sections ? { sections: parsed.sections } : {}),
+              ...(Array.isArray(evidence?.doc_links) ? { doc_links: evidence.doc_links } : {}),
               source: 'ai',
             });
             if (!recRes?.ok) {
@@ -769,6 +805,26 @@ export class ReleaseBridge extends EventEmitter {
         }
       }
     }
+  }
+
+  /**
+   * Run Copilot/Agency 3-section (Local, ECS, Authenticator) AI Failure Triage for the RC
+   * verification report, save it on `build_verify.rc_report_gate`, and regenerate the HTML report.
+   */
+  async triageRcReport(release) {
+    const item = { phase: 'build_verify', step: 'rc_report_gate', scope: 'ai_diagnosis' };
+    await this._resolveAiDiagnosisHostWork(release, [item]);
+    const regen = await this.call(
+      'rerun',
+      {
+        release,
+        phase: 'build_verify',
+        step: 'rc_report_generate',
+        reason: 'Refresh RC verification report with Copilot AI Failure Triage',
+      },
+      { emitUpdates: true }
+    );
+    return regen;
   }
 
   /**

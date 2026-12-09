@@ -15,15 +15,27 @@ from tools.pipelines import (
 _MRWP_GATE_THRESHOLD = coords.gate("rc_ui_pass_pct")
 
 
-_URL_RE = re.compile(r"https://[^\s)]+")
+_MD_LINK_OR_URL_RE = re.compile(r"\[([^\]]+)\]\((https://[^)\s]+)\)|`([^`]+)`|(https://[^\s)]+)")
 
 
 def _link_urls_html(text: str) -> str:
     parts, last = [], 0
-    for match in _URL_RE.finditer(text or ""):
+    for match in _MD_LINK_OR_URL_RE.finditer(text or ""):
         parts.append(T.esc(text[last:match.start()]))
-        url = match.group(0)
-        parts.append(f"<a href='{T.esc(url)}' style='color:#0b5cad;'>{T.esc(url)}</a>")
+        if match.group(1) and match.group(2):
+            parts.append(
+                f"<a href='{T.esc(match.group(2))}' target='_blank' rel='noopener noreferrer' style='color:#0b5cad;font-weight:600;'>"
+                f"{T.esc(match.group(1))}</a>"
+            )
+        elif match.group(3):
+            parts.append(
+                f"<code style='background:#eef2f6;padding:1px 5px;border-radius:4px;"
+                f"font-family:Consolas,ui-monospace,monospace;font-size:12px;color:#1d2939;'>"
+                f"{T.esc(match.group(3))}</code>"
+            )
+        else:
+            url = match.group(4)
+            parts.append(f"<a href='{T.esc(url)}' target='_blank' rel='noopener noreferrer' style='color:#0b5cad;'>{T.esc(url)}</a>")
         last = match.end()
     parts.append(T.esc((text or "")[last:]))
     return "".join(parts)
@@ -108,21 +120,42 @@ def _parse_next_action(next_action: str) -> dict:
     return {"headline": headline, "intro": intro, "sections": sections}
 
 
+def _next_box_theme(headline: str) -> tuple[str, str, str, str, str]:
+    """Return (bg, border, accent, title_color, icon) matching the Next-box verdict."""
+    low = str(headline or "").lower()
+    if "stop" in low or "hold" in low or "wait" in low:
+        return ("#fef3f2", "#fecdca", "#d92d20", "#b42318", "&#9940;")
+    if "warning" in low:
+        return ("#fffaeb", "#fedf89", "#dc6803", "#b54708", "&#9888;")
+    return ("#ecfdf3", "#abefc6", "#039855", "#067647", "&#9989;")
+
+
 def _next_html(next_action: str):
     detail = _parse_next_action(next_action)
-    intro = f"<p style='margin:6px 0;color:#475467;'>{_link_urls_html(detail.get('intro', ''))}</p>" if detail.get("intro") else ""
+    bg, border, accent, title_col, icon = _next_box_theme(detail.get("headline", ""))
+    intro = (
+        f"<p style='margin:6px 0 0;color:#475467;font-size:13px;'>{_link_urls_html(detail.get('intro', ''))}</p>"
+        if detail.get("intro") else ""
+    )
     sections = []
     for section in detail.get("sections", []):
         items = "".join(
-            f"<li style='margin:4px 0;'>{_link_urls_html(item)}</li>"
+            f"<li style='margin:5px 0;line-height:1.45;'>{_link_urls_html(item)}</li>"
             for item in section.get("items", []))
         sections.append(
-            f"<div style='margin-top:10px;'><div style='font-weight:700;color:#1d2939;'>"
+            f"<div style='margin-top:10px;padding-top:8px;border-top:1px solid {border};'>"
+            f"<div style='font-weight:700;font-size:13px;color:#1d2939;margin-bottom:4px;'>"
             f"{T.esc(section['title'])}</div>"
-            f"<ol style='margin:4px 0 0 20px;padding:0;color:#475467;'>{items}</ol></div>")
+            f"<ol style='margin:4px 0 0 20px;padding:0;font-size:13px;color:#344054;'>{items}</ol></div>")
     return (
-        f"<strong>Next:</strong> {T.esc(detail['headline'])}"
+        f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0' "
+        f"style='margin:14px 0;border-radius:8px;background:{bg};border:1px solid {border};"
+        f"border-left:4px solid {accent};'>"
+        f"<tr><td style='padding:14px 16px;'>"
+        f"<div style='font-size:14px;font-weight:800;color:{title_col};'>"
+        f"{icon} Next: {T.esc(detail['headline'])}</div>"
         f"{intro}{''.join(sections)}"
+        f"</td></tr></table>"
     )
 
 
@@ -175,9 +208,28 @@ def source_evidence_lines(model):
 
 def source_result_links_html(links):
     return " &middot; ".join(
-        f"<a href='{T.esc(link['url'])}' style='color:#0b5cad;'>"
+        f"<a href='{T.esc(link['url'])}' target='_blank' rel='noopener noreferrer' style='color:#0b5cad;'>"
         f"Source {T.esc(link['run_id'])}/{T.esc(link['result_id'])}</a>"
         for link in sorted(links, key=lambda l: (l["run_id"], l["result_id"], l["url"])))
+
+
+def _owner_badge_html(owner: dict | None) -> str:
+    if not isinstance(owner, dict) or not owner.get("name"):
+        return ""
+    name = T.esc(owner["name"])
+    case_part = (
+        f" &middot; <a href='{T.esc(owner['url'])}' target='_blank' rel='noopener noreferrer' style='color:#0b5cad;'>Case #{T.esc(owner['case_id'])}</a>"
+        if owner.get("case_id") and owner.get("url")
+        else ""
+    )
+    return f"<span style='color:#344054;'>Owner: <strong>{name}</strong>{case_part}</span>"
+
+
+def _owner_plain(owner: dict | None) -> str:
+    if not isinstance(owner, dict) or not owner.get("name"):
+        return ""
+    cid = f" (Case #{owner['case_id']})" if owner.get("case_id") else ""
+    return f"Owner: {owner['name']}{cid}"
 
 
 def _auth_suite_label(name: str) -> str:
@@ -226,7 +278,8 @@ def auth_failure_details_plain(model):
         suffix = " (report-only; no test-plan case map)" if name == "Firebase Test Lab - Monthly UI Tests" else ""
         lines.append(f"      {len(failures)} unresolved failing title(s){suffix}:")
         for failure in failures:
-            lines.append(f"      - {failure['title']}")
+            owner_txt = _owner_plain(failure.get("owner"))
+            lines.append(f"      - {failure['title']}" + (f" — {owner_txt}" if owner_txt else ""))
             lines.extend(
                 f"          Source {link['run_id']}/{link['result_id']}: {link['url']}"
                 for link in sorted(
@@ -260,10 +313,13 @@ def auth_failure_details_html(model):
         items = []
         for failure in failures:
             links = source_result_links_html(failure["links"])
+            owner_html = _owner_badge_html(failure.get("owner"))
+            meta_parts = [p for p in (owner_html, links) if p]
+            meta_line = f"<div style='font-size:12px;margin-top:2px;'>{' &middot; '.join(meta_parts)}</div>" if meta_parts else ""
             items.append(
                 f"<li style='margin:4px 0;color:#475467;'>"
                 f"<span style='font-family:Consolas,ui-monospace,monospace;'>{T.esc(failure['title'])}</span>"
-                f"<div style='font-size:12px;'>{links}</div></li>")
+                f"{meta_line}</li>")
         report_only = name == MONTHLY_REPORT_ONLY
         tag = (" <span style='font-size:12px;color:#0b5cad;'>(report-only; no test-plan case map)</span>"
                if report_only else "")
@@ -540,6 +596,10 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
         (f["provider"], f["suite"], f["title"]): f["links"]
         for f in (model.get("ui_evidence") or {}).get("failures", [])
         if f["product"] == "Broker"}
+    broker_failure_owners = {
+        (f["provider"], f["suite"], f["title"]): f.get("owner")
+        for f in (model.get("ui_evidence") or {}).get("failures", [])
+        if f["product"] == "Broker" and f.get("owner")}
     park = ("parked at &lsquo;Remove RC Tags&rsquo;"
             if o.get("parked") else "gate cleared")
 
@@ -625,8 +685,14 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
             items = []
             for name in failure_test_names(s):
                 links = source_result_links_html(broker_failure_links.get((prov, s["name"], name), []))
-                detail = f"<div style='font-size:12px;'>{links}</div>" if links else ""
-                items.append(f"<li style='margin:1px 0;color:#475467;'>{T.esc(name)}{detail}</li>")
+                owner_html = _owner_badge_html(broker_failure_owners.get((prov, s["name"], name)))
+                meta_parts = [p for p in (owner_html, links) if p]
+                detail = (
+                    f"<div style='font-size:12px;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin-top:2px;'>"
+                    f"{' &middot; '.join(meta_parts)}</div>"
+                    if meta_parts else ""
+                )
+                items.append(f"<li style='margin:3px 0;color:#475467;'>{T.esc(name)}{detail}</li>")
             tag = _chip(_CAT_LABEL.get(s.get("category", "ui"), "UI automation"), "#eef4ff", "#0b5cad")
             suite_html += (
                 f"<div style='margin:9px 0 0;'>"
@@ -859,10 +925,6 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
   {issues}
   {retry_warn}
 
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:14px 0;border-radius:8px;background:#f9fafb;border:1px solid #eef0f3;">
-    <tr><td style="padding:12px 16px;">
-      {_next_html(next_action)}
-    </td></tr>
-  </table>
+  {_next_html(next_action)}
   <p style="color:#98a2b3;font-size:12px;">&mdash; Android Release Orchestrator</p>
 </div>"""

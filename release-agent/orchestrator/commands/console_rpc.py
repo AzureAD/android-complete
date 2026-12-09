@@ -323,6 +323,8 @@ def handle_rpc(
         ev.pop("deterministic_brief", None)
         ev["direct_links"] = direct_links[:6]
         ev["step_knowledge"] = know_mod.get_knowledge(phase, step) or {}
+        if ev.get("diagnosis_kind") == "rc_test_failures":
+            ev["doc_links"] = list(DIAG.RC_TRIAGE_DOC_LINKS)
 
         # Include full current phase status so AI sees sibling steps, RC status, and overall release posture
         phase_def = orch.workflow.phase(phase)
@@ -376,6 +378,8 @@ def handle_rpc(
                 evidence_bullets=list(p.get("evidence") or []),
                 recommended_actions=list(p.get("recommended_actions") or []),
                 links=list(p.get("links") or []),
+                sections=p.get("sections") if isinstance(p.get("sections"), dict) else None,
+                doc_links=list(p.get("doc_links") or []) or None,
                 failure_nature=str(p.get("failure_nature") or ""),
                 source=str(p.get("source") or "ai"),
             )

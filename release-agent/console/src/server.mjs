@@ -326,6 +326,14 @@ export function createAppServer({
       return sendJson(res, 200, data);
     }
 
+    // POST /api/releases/:id/triage-rc-report (Run 3-section Copilot AI Failure Triage + regenerate report)
+    const rcTriageMatch = pathname.match(/^\/api\/releases\/([^/]+)\/triage-rc-report$/);
+    if (req.method === 'POST' && rcTriageMatch) {
+      const releaseId = decodeURIComponent(rcTriageMatch[1]);
+      const data = await releases.triageRcReport(releaseId);
+      return sendJson(res, data?.ok === false ? 400 : 200, data);
+    }
+
     // POST /api/releases/:id/skill-run (Contextual multi-turn ACP Copilot SSE stream)
     const skillRunMatch = pathname.match(/^\/api\/releases\/([^/]+)\/skill-run$/);
     if (req.method === 'POST' && skillRunMatch) {

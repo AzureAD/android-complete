@@ -3035,6 +3035,7 @@ export class ReleasesController {
         </div>
         <div class="rc-report-toolbar-actions">
           ${selectHtml}
+          <button id="rcReportRunTriageBtn" type="button" class="btn btn-ai btn-sm" title="Run Copilot AI Failure Triage across Local, ECS, and Authenticator">✨ Run AI Failure Triage</button>
           ${
             showGateJump
               ? `<button type="button" class="btn btn-primary btn-sm" data-rc-jump-step="build_verify.rc_report_gate">Go to RC Quality Gate →</button>`
@@ -4377,7 +4378,33 @@ export class ReleasesController {
           this.renderRcReportTab();
         }
       });
-      this.els.rcReportPane.addEventListener('click', (e) => {
+      this.els.rcReportPane.addEventListener('click', async (e) => {
+        const triageBtn = e.target.closest('#rcReportRunTriageBtn');
+        if (triageBtn && this.activeReleaseId && !this.actionBusy) {
+          triageBtn.disabled = true;
+          triageBtn.textContent = '✨ Running AI Triage…';
+          try {
+            const res = await this.fetchJson(
+              `/api/releases/${encodeURIComponent(this.activeReleaseId)}/triage-rc-report`,
+              { method: 'POST', body: JSON.stringify({}) }
+            );
+            if (res?.snapshot) {
+              this._applySnapshot(res.snapshot, { preserveSelection: true });
+            }
+            // Bust iframe cache so the regenerated HTML report reloads immediately
+            const frame = document.getElementById('rcReportTabFrame');
+            if (frame && this.selectedRcReportUrl) {
+              const sep = this.selectedRcReportUrl.includes('?') ? '&' : '?';
+              frame.src = `${this.selectedRcReportUrl}${sep}_t=${Date.now()}`;
+            }
+            showToast('Copilot AI Failure Triage updated the RC report');
+          } catch (err) {
+            showToast(`AI Failure Triage failed: ${err?.message || err}`, 'error');
+          } finally {
+            this.renderRcReportTab();
+          }
+          return;
+        }
         const jumpBtn = e.target.closest('[data-rc-jump-step]');
         if (jumpBtn && this.snapshot) {
           const key = jumpBtn.dataset.rcJumpStep;

@@ -118,9 +118,11 @@ def prepare_report_evidence(model):
                               "source_executions": sum(len(t["attempts"]) for _, t in tests)})
             for suite, test in tests:
                 if test["verdict"] == "Failed":
+                    cid = P._ui_case_id_from_result({"testCaseTitle": test["title"]})
                     failures.append({"product": "Broker", "provider": flight, "suite": suite,
                                      "category": P.classify_test_run(suite),
                                      "title": test["title"],
+                                     "case_id": cid,
                                      "links": result_links(test["attempts"], "engineering")})
             for suite in snapshot["tests"]["suites"]:
                 for test in suite["test_results"]:
@@ -141,8 +143,10 @@ def prepare_report_evidence(model):
             else:
                 auth_facts = source["provenance"]
                 for failure in source["failures"]:
+                    cid = failure.get("case_id") or P._ui_case_id_from_result({"testCaseTitle": failure["title"]})
                     failures.append({"product": "Authenticator", "provider": "ECS",
                                      "suite": failure["suite"], "title": failure["title"],
+                                     "case_id": cid,
                                      "report_only": failure["suite"] == P.MONTHLY_REPORT_ONLY,
                                      "links": failure["links"]})
     model["ui_evidence"] = {
@@ -150,6 +154,33 @@ def prepare_report_evidence(model):
         "policy": P.AUTH_MAPPING_NOTE if model.get("auth") else "",
         "recovered": sorted(recovered, key=lambda r: (r["provider"], r["suite"], r["title"])),
     }
+    return model
+
+
+def enrich_failure_owners(model, *, force: bool = False) -> dict:
+    """Attach ADO Test Case owners (`System.AssignedTo`) to failing UI tests in `model['ui_evidence']`.
+
+    Skipped automatically under pytest unless `force=True` so unit tests stay offline/fast.
+    """
+    import os
+    if not force and os.environ.get("PYTEST_CURRENT_TEST"):
+        return model
+    failures = ((model.get("ui_evidence") or {}).get("failures")) or []
+    case_ids = [
+        f.get("case_id") or P._ui_case_id_from_result({"testCaseTitle": f.get("title")})
+        for f in failures
+        if isinstance(f, dict)
+    ]
+    owners = P.fetch_test_case_owners(case_ids)
+    if not owners:
+        return model
+    for f in failures:
+        if not isinstance(f, dict):
+            continue
+        cid = f.get("case_id") or P._ui_case_id_from_result({"testCaseTitle": f.get("title")})
+        if cid and cid in owners:
+            f["case_id"] = cid
+            f["owner"] = owners[cid]
     return model
 
 
@@ -457,27 +488,27 @@ def auth_report_gate(model) -> dict:
     return {"present": True, "verdict": v, "blocking": v == "attention", "detail": detail}
 
 
-def _mrwp_next_steps(model) -> str:
-    release = model.get("release") or "<id>"
+def _mrwp_next_steps(model) -> dict:
+    ecs_id = ((model.get("mrwp") or {}).get("ECS") or {}).get("run_id")
+    local_id = ((model.get("mrwp") or {}).get("Local") or {}).get("run_id")
+    run_links = []
+    if ecs_id:
+        run_links.append(f"[MRWP ECS #{ecs_id}]({build_url(ecs_id)})")
+    if local_id:
+        run_links.append(f"[MRWP Local #{local_id}]({build_url(local_id)})")
+    runs_txt = " and ".join(run_links) or "the MRWP ECS / Local runs above"
     return {
         "title": "MRWP UI action",
         "items": [
-            "Use the MRWP ECS/Local suite cards above to identify the failing suite(s), "
-            "exact failing titles, and source run/result links.",
-            "If the owner judges these failures flaky, re-run the failed RC test run(s), "
-            f"then run `rerun --release {release} --phase build_verify --step orchestrator_health --reason \"...\"` so the orchestrator tracks "
-            "the newest RC and re-applies the gate.",
-            "If this is a product bug, patch/cherry-pick through the broker release process; "
-            f"after the orchestrator creates a fresh RC, run `rerun --release {release} --phase build_verify --step orchestrator_health --reason \"...\"`.",
-            "After reviewing the delivered report and telemetry verification, the owner "
-            "must approve or deny the separate HUMAN rc_report_gate with an audited comment. "
-            "Approval can accept known quality risks; never skip the gate.",
+            f"Inspect failing suites, test owners, and AI triage for {runs_txt}.",
+            "Flaky / lab infra: retry the failed stage in Azure DevOps (or use Retry RC Testing for RC parity), then rerun verification in Release Console.",
+            f"Product bug: follow the [Broker Cherry-Pick Guide]({CHERRY_PICK_TSG}); once the orchestrator produces the next RC, rerun verification in Release Console.",
+            "Decide the RC Quality Gate in Release Console (`Approve` once >=90%, `Override Threshold` with written justification for confirmed lab flake, or `Deny` to hold).",
         ],
     }
 
 
-def _auth_next_steps(model) -> str:
-    release = model.get("release") or "<id>"
+def _auth_next_steps(model) -> dict:
     auth = model.get("auth") or {}
     build = auth.get("build") or {}
     test = auth.get("test") or {}
@@ -491,40 +522,19 @@ def _auth_next_steps(model) -> str:
         if not suite.get("present") or pct is None:
             missing.append(label)
         elif pct < A.AUTH_UI_PASS_THRESHOLD:
-            failing.append(f"{label} {pct:.2f}%")
-    focus = "; ".join(failing + [f"{name}: no result" for name in missing])
-    focus = focus or "the Firebase suite(s) called out in the Authenticator ECS card"
-    test_id = test.get("run_id") or "<UI-test run>"
-    build_id = build.get("run_id") or "<auth build>"
-    test_url = A.auth_build_url(test_id) if valid_id(test_id) else ""
-    build_url = A.auth_build_url(build_id) if valid_id(build_id) else ""
-    test_ref = f"{test_id}" + (f" ({test_url})" if test_url else "")
-    build_ref = f"{build_id}" + (f" ({build_url})" if build_url else "")
+            failing.append(f"{label} ({pct:.1f}%)")
+    focus = ", ".join(failing + [f"{name}: no result" for name in missing]) or "the failing Firebase suite(s)"
+    test_id = test.get("run_id")
+    build_id = build.get("run_id")
+    test_ref = f"[Authenticator UI Tests #{test_id}]({A.auth_build_url(test_id)})" if valid_id(test_id) else "the Authenticator UI-test run"
+    build_ref = f"[Authenticator Build #{build_id}]({A.auth_build_url(build_id)})" if valid_id(build_id) else "the Authenticator ECS build"
     return {
         "title": "Authenticator ECS action",
         "items": [
-            "Open the Authenticator ECS UI-test run "
-            f"{test_ref} and start with {focus}; use the failing-title/source links in the "
-            "Authenticator ECS card.",
-            "Monthly UI failures are not mapped to ADO test-plan cases (canonical mapping). "
-            "Phase 2 never creates cases or forces mappings; investigate failures by name "
-            "and source link. Explicit fresh Monthly-v2 Phase-3 layouts may separately own "
-            "failed-scenario investigations; historical/v1 layouts remain report-only.",
-            "If this is test flake or lab infrastructure, retry the failed stage/run in "
-            f"post-build Firebase UI tests for Authenticator build {build_ref} (def 444678). "
-            f"After the rerun completes, run "
-            f"`rerun --release {release} --phase build_verify --step auth_ecs_ui "
-            "--reason \"Auth ECS UI tests reran\"` and `next --release "
-            f"{release} --deliver --json` to refresh and deliver the updated RC report.",
-            "If this is a real Authenticator product bug, follow the Android Authenticator "
-            f"cherry-pick instructions ({AUTH_CHERRY_PICK_TSG}). After the cherry-pick "
-            f"produces a new Authenticator ECS APK build + UI-test run, run "
-            f"`rerun --release {release} --phase build_verify --step auth_ecs --reason \"New Auth RC build\"` "
-            f"followed by `next --release {release} --deliver --json`.",
-            "Standard `approve` at `rc_report_gate` requires all 3 UI legs (MRWP ECS, MRWP Local, "
-            "and Authenticator ECS UI) to clear >=90%. Only if the team confirms lab/infra flakiness "
-            "may the owner approve with `approve --release "
-            f"{release} --override-threshold --comment \"<why>\"`; never skip the gate.",
+            f"Open {test_ref} and review {focus} along with the assigned test owners above.",
+            f"Flaky / lab infra: retry the failed Firebase UI stage for {build_ref} in Azure DevOps, then rerun `auth_ecs_ui` in Release Console.",
+            f"Product bug: follow the [Android Authenticator Cherry-Pick Guide]({AUTH_CHERRY_PICK_TSG}); once the new build and UI tests finish, rerun `auth_ecs` in Release Console.",
+            "Decide the RC Quality Gate in Release Console (`Approve` once all 3 UI legs clear >=90%, `Override Threshold` with justification if lab flake is confirmed, or `Deny` to hold).",
         ],
     }
 
@@ -600,6 +610,7 @@ def rc_email(context):
     readiness = report_readiness(model)
     if not readiness["ready"]:
         raise ValueError(readiness["detail"])
+    enrich_failure_owners(model)
     ctx = release_ctx(context)
     gate, auth = rc_ui_gate(model), auth_report_gate(model)
     next_action = rc_next_action(model)
@@ -692,31 +703,67 @@ def compose_full_rc_report(context) -> dict:
     else:
         tv_line = ""
 
+    from orchestrator import diagnosis as DIAG
+
     diag_html = ""
     gate_step = context.evidence.step("build_verify", "rc_report_gate")
     stored_diag = (gate_step.data or {}).get("ai_diagnosis") if gate_step else None
-    if isinstance(stored_diag, dict) and stored_diag.get("headline"):
-        from orchestrator import diagnosis as DIAG
-        diag_html = DIAG.format_diagnosis_html(stored_diag, title_prefix="RC Test Failure Triage")
-    else:
-        failures = ((model.get("ui_evidence") or {}).get("failures")) or []
-        if failures:
-            from orchestrator import diagnosis as DIAG
-            try:
-                clusters = DIAG.collect_rc_test_clusters(
-                    "",
-                    context.release.release_id,
-                    SimpleNamespace(pipeline_runs=context.evidence.pipeline_runs),
-                )
-                if clusters["total_failed_tests"] > 0:
-                    det = DIAG.build_deterministic_brief({
-                        "step": "build_verify.rc_report_gate",
-                        "diagnosis_kind": "rc_test_failures",
-                        "test_clusters": clusters,
-                    })
-                    diag_html = DIAG.format_diagnosis_html(det, title_prefix="RC Test Failure Triage")
-            except Exception:
-                pass
+    failures = ((model.get("ui_evidence") or {}).get("failures")) or []
+    auth_leg = R.auth_leg_summary(model, auth)
+
+    def _leg_status(leg_sum: dict, is_auth: bool = False) -> str:
+        if is_auth:
+            return "clean" if leg_sum.get("verdict") == "clean" else "attention"
+        if not leg_sum.get("available"):
+            return "attention"
+        if leg_sum.get("failed") == 0:
+            return "clean"
+        return "warn" if (leg_sum.get("pass_pct") or 0) >= RC_UI_PASS_THRESHOLD else "attention"
+
+    mrwp_ecs_id = ((model.get("mrwp") or {}).get("ECS") or {}).get("run_id")
+    mrwp_local_id = ((model.get("mrwp") or {}).get("Local") or {}).get("run_id")
+    auth_build_id = ((model.get("auth") or {}).get("build") or {}).get("run_id")
+    auth_test_id = ((model.get("auth") or {}).get("test") or {}).get("run_id")
+
+    leg_summaries = {
+        "local": {
+            "status": _leg_status(local),
+            "summary": f"{local['headline']} ({local['detail']})",
+            "links": (
+                [{"name": f"MRWP Local #{mrwp_local_id}", "url": build_url(mrwp_local_id)}]
+                if mrwp_local_id else []
+            ),
+        },
+        "ecs": {
+            "status": _leg_status(ecs),
+            "summary": f"{ecs['headline']} ({ecs['detail']})",
+            "links": (
+                [{"name": f"MRWP ECS #{mrwp_ecs_id}", "url": build_url(mrwp_ecs_id)}]
+                if mrwp_ecs_id else []
+            ),
+        },
+        "authenticator": {
+            "status": _leg_status(auth_leg, is_auth=True),
+            "summary": f"Authenticator ECS: {_auth_summary_line(model, auth)}",
+            "links": [
+                *(
+                    [{"name": f"Auth Build #{auth_build_id}", "url": A.auth_build_url(auth_build_id)}]
+                    if auth_build_id else []
+                ),
+                *(
+                    [{"name": f"Auth UI Tests #{auth_test_id}", "url": A.auth_build_url(auth_test_id)}]
+                    if auth_test_id else []
+                ),
+            ],
+        },
+    }
+    if failures or (isinstance(stored_diag, dict) and stored_diag.get("headline")) or auth.get("blocking"):
+        diag_html = DIAG.format_rc_triage_html(
+            stored_diag if isinstance(stored_diag, dict) else None,
+            pipeline_links=links,
+            doc_links=list(DIAG.RC_TRIAGE_DOC_LINKS),
+            leg_summaries=leg_summaries,
+        )
 
     summary_banner = (
         f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
@@ -734,6 +781,7 @@ def compose_full_rc_report(context) -> dict:
         "<!doctype html>\n<html lang=\"en\">\n<head>\n"
         "<meta charset=\"utf-8\">\n"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+        "<base target=\"_blank\">\n"
         f"<title>{escape(subject)}</title>\n"
         "<style>"
         "body{margin:0;padding:24px;background:#f8fafc;color:#101828;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;}"

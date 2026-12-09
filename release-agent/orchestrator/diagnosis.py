@@ -1746,6 +1746,8 @@ def record_step_diagnosis(
     recommended_actions: Optional[list[str]] = None,
     skills_used: Optional[list[str]] = None,
     links: Optional[list[dict[str, str]]] = None,
+    sections: Optional[dict[str, Any]] = None,
+    doc_links: Optional[list[dict[str, str]]] = None,
     source: str = "ai",
 ) -> dict[str, Any]:
     """Persist an AI (or deterministic) root-cause diagnosis on `step_rec.data['ai_diagnosis']`."""
@@ -1790,6 +1792,22 @@ def record_step_diagnosis(
         ).get("deterministic_brief") or {}
         merged_links = list(det.get("links") or [])
 
+    norm_sections: dict[str, dict[str, Any]] = {}
+    if isinstance(sections, dict):
+        for sec_key in ("local", "ecs", "authenticator"):
+            sec = sections.get(sec_key)
+            if not isinstance(sec, dict):
+                continue
+            norm_sections[sec_key] = {
+                "status": str(sec.get("status") or "attention").strip().lower(),
+                "summary": str(sec.get("summary") or "").strip(),
+                "likely_cause": str(sec.get("likely_cause") or "").strip(),
+                "evidence": [str(x).strip() for x in (sec.get("evidence") or []) if str(x).strip()][:5],
+                "recommended_actions": [
+                    str(x).strip() for x in (sec.get("recommended_actions") or []) if str(x).strip()
+                ][:4],
+            }
+
     payload = {
         "signature": eff_sig,
         "source": source,
@@ -1800,9 +1818,17 @@ def record_step_diagnosis(
         "evidence": [str(x).strip() for x in (evidence_bullets or []) if str(x).strip()][:6],
         "recommended_actions": [str(x).strip() for x in (recommended_actions or []) if str(x).strip()][:5],
         "skills_used": [str(x).strip() for x in (skills_used or []) if str(x).strip()],
-        "links": merged_links[:4],
+        "links": merged_links[:6],
         "diagnosed_at": datetime.now(timezone.utc).isoformat(),
     }
+    if norm_sections:
+        payload["sections"] = norm_sections
+    if doc_links:
+        payload["doc_links"] = [
+            {"name": str(d["name"]), "url": str(d["url"])}
+            for d in doc_links
+            if isinstance(d, dict) and d.get("name") and d.get("url")
+        ][:6]
     rec = st.get_step(phase_id, target_step)
     rec.data = {**(rec.data or {}), "ai_diagnosis": payload}
     # Merge any new task-log deep links onto blocked step links for one-click access.
@@ -1933,6 +1959,156 @@ def format_diagnosis_html(diag: dict[str, Any], *, title_prefix: str = "") -> st
         f"<b>{escape(str(diag['headline']))}</b></div>"
         f"<div style=\"margin-top:4px;\"><b>Likely cause:</b> {escape(str(diag.get('root_cause') or ''))}</div>"
         f"{ev_block}{act_block}{lnk_block}</div>"
+    )
+
+
+RC_TRIAGE_DOC_LINKS: tuple[dict[str, str], ...] = (
+    {
+        "name": "Broker Cherry-Pick Guide",
+        "url": (
+            "https://eng.ms/docs/microsoft-security/identity/"
+            "entra-developer-application-platform/auth-client/"
+            "authn-sdk-msal-android/android-auth-libraries/releases/"
+            "internal-release-checklist/cherry-pick-process-for-broker-libraries"
+        ),
+    },
+    {
+        "name": "Android Authenticator Cherry-Pick Guide",
+        "url": (
+            "https://identitydivision.visualstudio.com/IdentityWiki/_git/"
+            "IdentityWiki.wiki?path=/IdentityWiki/Services/"
+            "Microsoft-Authenticator/Release/Android/"
+            "Cherry%252DPick-to-Android-Release-Instructions.md"
+            "&version=GBwikiMaster&line=1&_a=preview"
+        ),
+    },
+)
+
+
+def format_rc_triage_html(
+    diag: Optional[dict[str, Any]],
+    *,
+    pipeline_links: Optional[list[dict[str, str]]] = None,
+    doc_links: Optional[list[dict[str, str]]] = None,
+    leg_summaries: Optional[dict[str, dict[str, Any]]] = None,
+) -> str:
+    """Render the 3-section (Local, ECS, Authenticator) Copilot AI Failure Triage block.
+
+    Never silently substitutes a deterministic brief: when Copilot AI triage has not run yet
+    or failed (`source == 'ai_unavailable'`), surfaces that explicitly alongside per-leg status,
+    pipeline links, and technical documentation.
+    """
+    src = (diag or {}).get("source") if isinstance(diag, dict) else None
+    is_ai = src == "ai" and isinstance(diag, dict) and bool(diag.get("headline"))
+    is_unavailable = src == "ai_unavailable" and isinstance(diag, dict)
+    sections_data = (diag.get("sections") or {}) if isinstance(diag, dict) else {}
+    legs = leg_summaries or {}
+
+    def _status_pill(st: str) -> str:
+        low = str(st or "").lower()
+        if low in ("clean", "pass", "ok"):
+            return "<span style='display:inline-block;padding:2px 8px;border-radius:10px;background:#ecfdf3;color:#067647;font-size:11px;font-weight:700;'>CLEAN</span>"
+        if low in ("warn", "warning"):
+            return "<span style='display:inline-block;padding:2px 8px;border-radius:10px;background:#fffaeb;color:#b54708;font-size:11px;font-weight:700;'>WARNINGS</span>"
+        return "<span style='display:inline-block;padding:2px 8px;border-radius:10px;background:#fef3f2;color:#b42318;font-size:11px;font-weight:700;'>ATTENTION</span>"
+
+    def _render_leg_section(key: str, title: str) -> str:
+        ai_sec = sections_data.get(key) if isinstance(sections_data, dict) else None
+        leg_info = legs.get(key) if isinstance(legs, dict) else {}
+        status = (ai_sec or {}).get("status") or (leg_info or {}).get("status") or "attention"
+        leg_links = [
+            f"<a href='{escape(str(lnk['url']), quote=True)}' target='_blank' rel='noopener noreferrer' style='color:#0b5cad;font-weight:600;'>{escape(str(lnk['name']))}</a>"
+            for lnk in ((leg_info or {}).get("links") or [])
+            if isinstance(lnk, dict) and lnk.get("name") and lnk.get("url")
+        ]
+        leg_link_html = (
+            f"<div style='margin-top:6px;font-size:12px;color:#475467;'><b>Pipeline:</b> {' &middot; '.join(leg_links)}</div>"
+            if leg_links else ""
+        )
+        if is_ai and isinstance(ai_sec, dict) and (ai_sec.get("summary") or ai_sec.get("likely_cause")):
+            ev_li = "".join(
+                f"<li style='margin:2px 0;'>{escape(str(e))}</li>"
+                for e in (ai_sec.get("evidence") or [])[:5]
+            )
+            act_li = "".join(
+                f"<li style='margin:2px 0;'>{escape(str(a))}</li>"
+                for a in (ai_sec.get("recommended_actions") or [])[:4]
+            )
+            body = ""
+            if ai_sec.get("summary"):
+                body += f"<div style='margin-top:4px;font-size:13px;color:#1d2939;'>{escape(str(ai_sec['summary']))}</div>"
+            if ai_sec.get("likely_cause"):
+                body += f"<div style='margin-top:4px;font-size:12.5px;color:#344054;'><b>Likely cause:</b> {escape(str(ai_sec['likely_cause']))}</div>"
+            if ev_li:
+                body += f"<div style='margin-top:5px;font-size:12.5px;color:#344054;'><b>Evidence:</b><ul style='margin:3px 0 0 18px;padding:0;'>{ev_li}</ul></div>"
+            if act_li:
+                body += f"<div style='margin-top:5px;font-size:12.5px;color:#344054;'><b>Recommended actions:</b><ol style='margin:3px 0 0 18px;padding:0;'>{act_li}</ol></div>"
+        else:
+            fallback_sum = (leg_info or {}).get("summary") or "No failures recorded for this leg."
+            body = f"<div style='margin-top:4px;font-size:12.5px;color:#475467;'>{escape(str(fallback_sum))}</div>"
+        return (
+            f"<div style='margin-top:10px;padding:10px 12px;background:#ffffff;border:1px solid #e4e7ec;border-radius:8px;'>"
+            f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0'><tr>"
+            f"<td style='font-size:13.5px;font-weight:700;color:#101828;'>{escape(title)}</td>"
+            f"<td align='right'>{_status_pill(status)}</td></tr></table>"
+            f"{body}{leg_link_html}</div>"
+        )
+
+    sec_blocks = "".join([
+        _render_leg_section("local", "1. MRWP Local"),
+        _render_leg_section("ecs", "2. MRWP ECS"),
+        _render_leg_section("authenticator", "3. Authenticator ECS"),
+    ])
+
+    all_pipe_links = " &middot; ".join(
+        f"<a href='{escape(str(lnk['url']), quote=True)}' target='_blank' rel='noopener noreferrer' style='color:#0b5cad;'>{escape(str(lnk['name']))}</a>"
+        for lnk in (pipeline_links or [])
+        if isinstance(lnk, dict) and lnk.get("name") and lnk.get("url")
+    )
+    eff_docs = list(doc_links or (diag.get("doc_links") if isinstance(diag, dict) else None) or RC_TRIAGE_DOC_LINKS)
+    all_doc_links = " &middot; ".join(
+        f"<a href='{escape(str(lnk['url']), quote=True)}' target='_blank' rel='noopener noreferrer' style='color:#0b5cad;'>{escape(str(lnk['name']))}</a>"
+        for lnk in eff_docs
+        if isinstance(lnk, dict) and lnk.get("name") and lnk.get("url")
+    )
+    footer_lines = []
+    if all_pipe_links:
+        footer_lines.append(f"<div style='margin-top:8px;font-size:12px;color:#475467;'><b>Pipeline Status:</b> {all_pipe_links}</div>")
+    if all_doc_links:
+        footer_lines.append(f"<div style='margin-top:4px;font-size:12px;color:#475467;'><b>Technical Docs:</b> {all_doc_links}</div>")
+    footer_html = "".join(footer_lines)
+
+    if is_ai:
+        conf = escape(str(diag.get("confidence") or "medium").upper())
+        header = (
+            f"<div><b>✨ Copilot AI Failure Triage</b> "
+            f"<span style='color:#475467;font-size:12px;'>({conf} confidence)</span>: "
+            f"<b>{escape(str(diag['headline']))}</b></div>"
+            f"<div style='margin-top:4px;font-size:13px;color:#344054;'>{escape(str(diag.get('root_cause') or ''))}</div>"
+        )
+        bg, border = "#F8FAFC", "#1570EF"
+    elif is_unavailable:
+        header = (
+            f"<div style='color:#7A271A;'><b>⚠️ Copilot AI Failure Triage Unavailable:</b> "
+            f"{escape(str(diag.get('root_cause') or diag.get('headline') or 'AI service unavailable'))}</div>"
+            f"<div style='margin-top:4px;font-size:12.5px;color:#7A271A;'>"
+            f"Click <b>✨ Run AI Failure Triage</b> in the Release Console RC Report tab once Copilot/Agency is reachable.</div>"
+        )
+        bg, border = "#FEF3F2", "#D92D20"
+    else:
+        header = (
+            f"<div><b>✨ Copilot AI Failure Triage</b> "
+            f"<span style='color:#475467;font-size:12px;'>(awaiting AI analysis)</span></div>"
+            f"<div style='margin-top:4px;font-size:12.5px;color:#475467;'>"
+            f"Click <b>✨ Run AI Failure Triage</b> in the Release Console RC Report tab to run Copilot root-cause analysis across Local, ECS, and Authenticator.</div>"
+        )
+        bg, border = "#F8FAFC", "#1570EF"
+
+    return (
+        f"<div style='margin:14px 0 10px;padding:12px 14px;background:{bg};"
+        f"border:1px solid #e4e7ec;border-left:4px solid {border};border-radius:8px;"
+        f"font-family:-apple-system,Segoe UI,Arial,sans-serif;font-size:13px;color:#1D2939;'>"
+        f"{header}{sec_blocks}{footer_html}</div>"
     )
 
 

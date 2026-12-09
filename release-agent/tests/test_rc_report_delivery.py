@@ -344,3 +344,129 @@ def test_collect_rc_reports_discovers_disk_reports_without_name_error(tmp_path, 
     assert "/api/releases/report?path=" in reports[0]["url"]
 
 
+def test_rc_report_renders_ado_ui_test_owners_and_improved_next_box(monkeypatch):
+    """Failing UI tests display ADO Test Case owners and the Next box renders clickable links."""
+    from steps.build_verify import _rc_report_rendering as H, rc_report as R
+    from tests._auth_evidence import auth_snapshot
+    from tests._mrwp_evidence import snapshot
+    from tools import pipelines as P
+
+    def fake_ado_get(url, timeout=30):
+        return (
+            True,
+            {
+                "value": [
+                    {
+                        "id": 1400731,
+                        "fields": {
+                            "System.AssignedTo": {
+                                "displayName": "Shahzaib Jameel",
+                                "uniqueName": "shjameel@microsoft.com",
+                            }
+                        },
+                    },
+                    {
+                        "id": 2916347,
+                        "fields": {
+                            "System.AssignedTo": {
+                                "displayName": "Melissa Ahn",
+                                "uniqueName": "melissaahn@microsoft.com",
+                            }
+                        },
+                    },
+                ]
+            },
+            "",
+        )
+
+    monkeypatch.setattr(P, "_ado_rest_get", fake_ado_get)
+    ecs = snapshot(501, {"PROD MSAL / RC Broker Ui Automation": [("test_1400731_CrossCloud", "Failed")]})
+    local = snapshot(502, {"PROD MSAL / RC Broker Ui Automation": [("test_1400731_CrossCloud", "Passed")]})
+    auth = auth_snapshot(
+        rc=2,
+        rows={
+            P.AUTH_UI_SUITES[0]: [("test_2916347_passkey", "Failed")],
+            P.AUTH_UI_SUITES[1]: [("test_999_monthly", "Passed")],
+        },
+    )
+    model = R.prepare_report_evidence(
+        P.assemble_rc_model(
+            "2026-12",
+            {"fired": True, "run_id": "1", "when": "2026-12-07"},
+            {"found": True, "healthy": True, "run_id": "2"},
+            {"ECS": ecs, "Local": local},
+            rc=2,
+            auth=auth,
+        )
+    )
+    R.enrich_failure_owners(model, force=True)
+    gate, auth_g = R.rc_ui_gate(model), R.auth_report_gate(model)
+    html = H.rc_email_html(model, {}, gate, auth_g, R.rc_next_action(model))
+    assert "Shahzaib Jameel" in html
+    assert "shjameel@microsoft.com" not in html
+    assert "Case #1400731" in html
+    assert "Melissa Ahn" in html
+    assert "melissaahn@microsoft.com" not in html
+    assert "Case #2916347" in html
+    # Improved Next box has status styling and clean link labels (no raw CLI commands)
+    assert "Broker Cherry-Pick Guide</a>" in html
+    assert "Android Authenticator Cherry-Pick Guide</a>" in html
+    assert "border-left:4px solid #d92d20" in html
+
+
+def test_format_rc_triage_html_three_sections_and_no_silent_deterministic_fallback():
+    """RC failure triage renders 3 structured sections (Local, ECS, Authenticator) with pipeline
+    links & TSGs, and never silently substitutes a deterministic brief."""
+    from orchestrator import diagnosis as DIAG
+
+    ai_diag = {
+        "source": "ai",
+        "confidence": "high",
+        "headline": "Shared lab account token error in Broker; Auth UI passkey timeout",
+        "root_cause": "Cross-provider Broker failures share the same lab tenant response; Auth failure is isolated.",
+        "sections": {
+            "local": {
+                "status": "warn",
+                "summary": "6/76 UI failures (92.1% pass)",
+                "likely_cause": "Lab tenant returning unexpected content-type on guest sign-in.",
+                "evidence": ["6 tests failed with MsalClientException"],
+                "recommended_actions": ["Retry failed UI stage in MRWP Local."],
+            },
+            "ecs": {
+                "status": "warn",
+                "summary": "10/125 UI failures (92.0% pass)",
+                "likely_cause": "Same lab tenant error as Local plus 2 WPJ enroll prompts.",
+                "evidence": ["8 tests overlap with Local"],
+                "recommended_actions": ["Retry failed UI stages in MRWP ECS."],
+            },
+            "authenticator": {
+                "status": "attention",
+                "summary": "4/24 E2E failures (83.3% pass); Monthly UI missing",
+                "likely_cause": "Firebase device timeout on passkey wizard and missing Monthly UI job.",
+                "evidence": ["test_2916347_passkey timed out"],
+                "recommended_actions": ["Rerun Firebase UI pipeline 444678."],
+            },
+        },
+    }
+    html = DIAG.format_rc_triage_html(
+        ai_diag,
+        pipeline_links=[{"name": "MRWP ECS run", "url": "https://example.test/ecs"}],
+        doc_links=list(DIAG.RC_TRIAGE_DOC_LINKS),
+    )
+    assert "Copilot AI Failure Triage" in html
+    assert "1. MRWP Local" in html
+    assert "2. MRWP ECS" in html
+    assert "3. Authenticator ECS" in html
+    assert "Broker Cherry-Pick Guide" in html
+    assert "Android Authenticator Cherry-Pick Guide" in html
+    assert "Pipeline Status:" in html
+
+    # When AI hasn't run yet, explicitly shows awaiting AI analysis (never fakes deterministic triage)
+    pending_html = DIAG.format_rc_triage_html(None, pipeline_links=[], doc_links=list(DIAG.RC_TRIAGE_DOC_LINKS))
+    assert "awaiting AI analysis" in pending_html
+    assert "1. MRWP Local" in pending_html
+    assert "2. MRWP ECS" in pending_html
+    assert "3. Authenticator ECS" in pending_html
+
+
+

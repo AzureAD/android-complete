@@ -389,10 +389,61 @@ def _suite_base_name(name):
     return stripped or "(unnamed suite)"
 
 
+def fetch_test_case_owners(case_ids, *, org=None, project=None, timeout=30) -> dict[int, dict]:
+    """Batch-fetch ADO Test Case `System.AssignedTo` owners for a collection of case IDs.
+
+    Best-effort read-only lookup: returns `{case_id: {name, email, url}}` and silently omits
+    missing or inaccessible IDs so offline/unit-test runs never fail.
+    """
+    from tools.coordinates import coords
+
+    ids = sorted({cid for cid in (_positive_test_id(c) for c in (case_ids or [])) if cid})
+    if not ids:
+        return {}
+    base_org = (org or coords.org_url("engineering")).rstrip("/")
+    proj = project or coords.project("engineering")
+    owners: dict[int, dict] = {}
+    for start in range(0, len(ids), 200):
+        batch = ids[start:start + 200]
+        id_csv = ",".join(str(i) for i in batch)
+        url = (
+            f"{base_org}/{proj}/_apis/wit/workitems?ids={id_csv}"
+            "&fields=System.Id,System.AssignedTo&errorPolicy=Omit&api-version=7.1"
+        )
+        try:
+            ok, data, _ = _pp._ado_rest_get(url, timeout)
+        except Exception:
+            continue
+        if not ok or not isinstance(data, dict):
+            continue
+        for item in data.get("value") or []:
+            if not isinstance(item, dict):
+                continue
+            cid = _positive_test_id(item.get("id"))
+            if not cid:
+                continue
+            fields = item.get("fields") if isinstance(item.get("fields"), dict) else {}
+            assigned = fields.get("System.AssignedTo")
+            name, email = "", ""
+            if isinstance(assigned, dict):
+                name = str(assigned.get("displayName") or "").strip()
+                email = str(assigned.get("uniqueName") or "").strip()
+            elif isinstance(assigned, str):
+                name = assigned.strip()
+            if name or email:
+                owners[cid] = {
+                    "case_id": cid,
+                    "name": name or email,
+                    "email": email,
+                    "url": f"{base_org}/{proj}/_workitems/edit/{cid}",
+                }
+    return owners
+
+
 def get_failed_tests(org, project, build_id, timeout=90):
     """Standalone failure query using the same complete pass-any evidence as the summary.
     Report collectors reuse summary['failed_suites'] instead of fetching a second time."""
     ok, summary, detail = _pp.get_test_summary(org, project, build_id, timeout)
     return (ok, summary["failed_suites"] if ok else None, detail)
 
-__all__ = ['PRIMARY_TEST_CATEGORIES', 'TEST_CATEGORIES', 'TEST_CATEGORY_BASIS', 'LEGACY_CATEGORY_BASES', 'MRWP_COUNT_BASIS', '_CATEGORY_LABEL', '_NA_OUTCOMES', '_UI_API_RE', '_VERSION_KEYS', '_classify_test_run_v1', '_msal_variant', '_run_results', '_test_runs', '_suite_base_name', '_ui_case_id_from_result', 'canonical_auth_suite_name', 'category_pass_rates', 'classify_test_run', 'ui_stress_counts', 'format_release_versions', 'format_versions', 'get_failed_tests', 'get_test_summary', 'summarize_test_runs', 'reconcile_retries']
+__all__ = ['PRIMARY_TEST_CATEGORIES', 'TEST_CATEGORIES', 'TEST_CATEGORY_BASIS', 'LEGACY_CATEGORY_BASES', 'MRWP_COUNT_BASIS', '_CATEGORY_LABEL', '_NA_OUTCOMES', '_UI_API_RE', '_VERSION_KEYS', '_classify_test_run_v1', '_msal_variant', '_run_results', '_test_runs', '_suite_base_name', '_ui_case_id_from_result', 'canonical_auth_suite_name', 'category_pass_rates', 'classify_test_run', 'fetch_test_case_owners', 'ui_stress_counts', 'format_release_versions', 'format_versions', 'get_failed_tests', 'get_test_summary', 'summarize_test_runs', 'reconcile_retries']
