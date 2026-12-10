@@ -60,7 +60,7 @@ def call_mcp_tool(
     tool_name: str,
     arguments: dict[str, Any],
     *,
-    timeout: float = 60.0,
+    timeout: float = 300.0,
     agency_exe: str | None = None,
 ) -> dict[str, Any]:
     """Invoke one MCP tool on `agency.exe mcp <server>` over stdio JSON-RPC."""
@@ -194,7 +194,7 @@ def _unwrap_mcp_result(server: str, tool_name: str, call_resp: dict[str, Any]) -
 class AgencyMcpSession:
     """Persistent stdio JSON-RPC client for multi-call read workflows (e.g. `agency mcp workiq`)."""
 
-    def __init__(self, server: str, *, agency_exe: str | None = None, startup_timeout: float = 45.0):
+    def __init__(self, server: str, *, agency_exe: str | None = None, startup_timeout: float = 120.0):
         self.server = server
         self.exe = resolve_agency_exe(agency_exe)
         self._lock = threading.Lock()
@@ -281,7 +281,7 @@ class AgencyMcpSession:
     def alive(self) -> bool:
         return self._proc.poll() is None
 
-    def call(self, tool_name: str, arguments: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+    def call(self, tool_name: str, arguments: dict[str, Any], *, timeout: float = 300.0) -> dict[str, Any]:
         with self._lock:
             req_id = self._alloc_id()
             self._send({
@@ -290,7 +290,13 @@ class AgencyMcpSession:
                 "method": "tools/call",
                 "params": {"name": tool_name, "arguments": arguments},
             })
-            resp = self._recv(req_id, tool_name, time.monotonic() + timeout)
+            try:
+                resp = self._recv(req_id, tool_name, time.monotonic() + timeout)
+            except RuntimeError as exc:
+                if "Timed out" in str(exc):
+                    # Recycle poisoned stdio session so the next call starts clean.
+                    self.close()
+                raise
             return _unwrap_mcp_result(self.server, tool_name, resp)
 
     def close(self) -> None:
@@ -359,7 +365,7 @@ def fetch_workiq_entity(
     path: str,
     owner: str,
     *,
-    timeout: float = 60.0,
+    timeout: float = 300.0,
     agency_exe: str | None = None,
 ) -> Any:
     """Read a single Graph-relative entity URL via `agency.exe mcp workiq` (`fetch`),
@@ -430,7 +436,7 @@ def query_kusto(
     database: str,
     query: str,
     *,
-    timeout: float = 60.0,
+    timeout: float = 300.0,
     agency_exe: str | None = None,
     mcp_caller: MCPCaller | None = None,
 ) -> list[dict[str, Any]]:
@@ -479,7 +485,7 @@ def inspect_icm_oncall(
     team_id: int,
     owner_email: str | None = None,
     *,
-    timeout: float = 60.0,
+    timeout: float = 300.0,
     agency_exe: str | None = None,
     mcp_caller: MCPCaller | None = None,
 ) -> dict[str, Any]:

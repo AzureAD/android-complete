@@ -47,28 +47,61 @@ def _az_json(args, timeout):
 
 
 # ADO resource id for Azure DevOps — used to mint an access token for the few REST
+import os
+import threading
+
 # endpoints `az devops invoke` mis-routes (e.g. the Test Runs API).
 _ADO_RESOURCE = coords.resource_id()
 
 
 _TRANSIENT_HTTP = {429, 502, 503, 504}
+_TOKEN_TTL_SECONDS = 600.0
+_TOKEN_LOCK = threading.Lock()
+_TOKEN_CACHE: dict = {"token": None, "expires_at": 0.0}
 
 
-def _ado_rest_fetch(url, timeout, *, retries=2):
-    """GET an ADO REST url with an az-minted bearer token and bounded transient retry."""
+def _invalidate_ado_token() -> None:
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE["token"] = None
+        _TOKEN_CACHE["expires_at"] = 0.0
+
+
+def _get_ado_token(timeout):
+    """Mint (or return cached) ADO bearer token via `az account get-access-token`.
+
+    Caches the token in-process for 10 minutes outside pytest so multi-call Phase-2/Phase-3
+    operations don't spawn dozens of ~2s `az.cmd` subprocesses. Invalidated automatically on 401/403.
+    """
+    use_cache = not os.environ.get("PYTEST_CURRENT_TEST")
+    if use_cache:
+        with _TOKEN_LOCK:
+            if _TOKEN_CACHE["token"] and time.monotonic() < _TOKEN_CACHE["expires_at"]:
+                return (True, _TOKEN_CACHE["token"], "")
     az = shutil.which("az")
     if az is None:
-        return (False, None, {}, "az CLI not found")
+        return (False, None, "az CLI not found")
     try:
         tok = subprocess.run(
             [az, "account", "get-access-token", "--resource", _ADO_RESOURCE,
              "--query", "accessToken", "-o", "tsv"],
             capture_output=True, text=True, timeout=timeout, encoding="utf-8")
     except (subprocess.TimeoutExpired, OSError) as e:
-        return (False, None, {}, f"failed to get token: {e}")
+        return (False, None, f"failed to get token: {e}")
     if tok.returncode != 0 or not (tok.stdout or "").strip():
-        return (False, None, {}, "AUTH: could not get an ADO token (run `az login`)")
+        return (False, None, "AUTH: could not get an ADO token (run `az login`)")
     token = tok.stdout.strip()
+    if use_cache:
+        with _TOKEN_LOCK:
+            _TOKEN_CACHE["token"] = token
+            _TOKEN_CACHE["expires_at"] = time.monotonic() + _TOKEN_TTL_SECONDS
+    return (True, token, "")
+
+
+def _ado_rest_fetch(url, timeout, *, retries=2):
+    """GET an ADO REST url with an az-minted bearer token and bounded transient retry."""
+    ok_tok, token, tok_detail = _get_ado_token(timeout)
+    if not ok_tok:
+        return (False, None, {}, tok_detail)
     import urllib.request
     import urllib.error
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
@@ -78,6 +111,8 @@ def _ado_rest_fetch(url, timeout, *, retries=2):
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
                 return (True, _json.loads(resp.read().decode("utf-8")), hdrs, "")
         except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                _invalidate_ado_token()
             detail = f"AUTH: HTTP {e.code} (run `az login` / check access)" if e.code in (401, 403) else f"HTTP {e.code}"
             if e.code in _TRANSIENT_HTTP and attempt < retries:
                 time.sleep(0.25 * (attempt + 1))
@@ -132,26 +167,19 @@ def _ado_rest_get_all(url, timeout, cap_pages=60):
 
 def _ado_rest_get_text(url, timeout):
     """GET an ADO REST url returning PLAIN TEXT (e.g. a build log). (ok, text, detail)."""
-    az = shutil.which("az")
-    if az is None:
-        return (False, None, "az CLI not found")
-    try:
-        tok = subprocess.run(
-            [az, "account", "get-access-token", "--resource", _ADO_RESOURCE,
-             "--query", "accessToken", "-o", "tsv"],
-            capture_output=True, text=True, timeout=timeout, encoding="utf-8")
-    except (subprocess.TimeoutExpired, OSError) as e:
-        return (False, None, f"failed to get token: {e}")
-    if tok.returncode != 0 or not (tok.stdout or "").strip():
-        return (False, None, "AUTH: could not get an ADO token (run `az login`)")
+    ok_tok, token, tok_detail = _get_ado_token(timeout)
+    if not ok_tok:
+        return (False, None, tok_detail)
     import urllib.request
     import urllib.error
     req = urllib.request.Request(
-        url, headers={"Authorization": f"Bearer {(tok.stdout or '').strip()}"})
+        url, headers={"Authorization": f"Bearer {token}"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return (True, resp.read().decode("utf-8", "replace"), "")
     except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            _invalidate_ado_token()
         detail = f"AUTH: HTTP {e.code}" if e.code in (401, 403) else f"HTTP {e.code}"
         return (False, None, detail)
     except (urllib.error.URLError, ValueError, TimeoutError) as e:
@@ -162,19 +190,9 @@ def _ado_rest_send(url, method, body, timeout):
     """Send a JSON REST request (POST/PATCH/PUT) to ADO with an az-minted bearer token.
     Returns (ok, json, detail). The ONE write primitive — used for test-plan creates
     where `az devops invoke` has no clean surface."""
-    az = shutil.which("az")
-    if az is None:
-        return (False, None, "az CLI not found")
-    try:
-        tok = subprocess.run(
-            [az, "account", "get-access-token", "--resource", _ADO_RESOURCE,
-             "--query", "accessToken", "-o", "tsv"],
-            capture_output=True, text=True, timeout=timeout, encoding="utf-8")
-    except (subprocess.TimeoutExpired, OSError) as e:
-        return (False, None, f"failed to get token: {e}")
-    if tok.returncode != 0 or not (tok.stdout or "").strip():
-        return (False, None, "AUTH: could not get an ADO token (run `az login`)")
-    token = tok.stdout.strip()
+    ok_tok, token, tok_detail = _get_ado_token(timeout)
+    if not ok_tok:
+        return (False, None, tok_detail)
     import urllib.request
     import urllib.error
     data = _json.dumps(body or {}).encode("utf-8")
@@ -190,6 +208,7 @@ def _ado_rest_send(url, method, body, timeout):
     except urllib.error.HTTPError as e:
         detail = f"HTTP {e.code}"
         if e.code in (401, 403):
+            _invalidate_ado_token()
             detail = f"AUTH: HTTP {e.code} (run `az login` / check access)"
         else:
             try:

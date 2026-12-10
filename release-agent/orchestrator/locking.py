@@ -8,7 +8,7 @@ import time
 
 
 @contextmanager
-def file_lock(path: str, timeout: float = 30.0):
+def file_lock(path: str, timeout: float = 300.0):
     """Hold one byte of a stable lock file until the context exits or process dies."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     deadline = time.monotonic() + timeout

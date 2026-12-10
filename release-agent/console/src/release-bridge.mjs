@@ -400,6 +400,10 @@ const LONG_RUNNING_RPC_METHODS = new Set([
   'finalize_drain',
   'diagnose_step',
   'verify_readiness',
+  'attest_readiness',
+  'resolve_readiness_item',
+  'set_ccd',
+  'preview_write',
   'execute_write',
   'init_release',
   'approve_gate',
@@ -417,7 +421,7 @@ export class ReleaseBridge extends EventEmitter {
     rpcHandler = null,
     acpBridge = null,
     aiDiagnoser = null,
-    aiDiagnosisTimeoutMs = 120_000,
+    aiDiagnosisTimeoutMs = 300_000,
     spawnImpl = spawn,
     schedulerIntervalMs = 60_000,
     watchDebounceMs = 180,
@@ -671,7 +675,7 @@ export class ReleaseBridge extends EventEmitter {
     }
   }
 
-  _sendRawRpc(method, params = {}, timeoutMs = 120_000) {
+  _sendRawRpc(method, params = {}, timeoutMs = 300_000) {
     if (!this.child || !this.child.stdin?.writable) {
       return Promise.reject(new Error('Python console-rpc worker is not running'));
     }
@@ -722,7 +726,7 @@ export class ReleaseBridge extends EventEmitter {
       return this.rpcHandler(method, params);
     }
     await this.ensureWorker();
-    const timeoutMs = LONG_RUNNING_RPC_METHODS.has(method) ? 360_000 : 120_000;
+    const timeoutMs = LONG_RUNNING_RPC_METHODS.has(method) ? 600_000 : 300_000;
     const noisy = method === 'ping' || method === 'list_releases' || method === 'snapshot';
     const targetTag =
       params?.phase && params?.step
@@ -774,37 +778,40 @@ export class ReleaseBridge extends EventEmitter {
     if (!this.acpBridge) return null;
 
     const promptText = buildAiDiagnosisPrompt(evidence, item);
-    const session = await this.acpBridge.createSession();
-    const sessionId = session?.sessionId;
-    if (!sessionId) return null;
-
+    let sessionId = null;
     let collected = '';
     let timer = null;
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
-        this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
+        if (sessionId) this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
         reject(new Error(`AI diagnosis timed out after ${this.aiDiagnosisTimeoutMs}ms`));
       }, this.aiDiagnosisTimeoutMs);
     });
 
     try {
       await Promise.race([
-        this.acpBridge.streamPrompt({
-          sessionId,
-          text: promptText,
-          onEvent: (evt) => {
-            if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
-              collected += evt.update.content?.text || '';
-            } else if (evt?.type === 'chunk' && typeof evt.text === 'string') {
-              collected += evt.text;
-            }
-          },
-        }),
+        (async () => {
+          const session = await this.acpBridge.createSession();
+          sessionId = session?.sessionId || null;
+          if (!sessionId) return;
+          await this.acpBridge.streamPrompt({
+            sessionId,
+            text: promptText,
+            onEvent: (evt) => {
+              if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
+                collected += evt.update.content?.text || '';
+              } else if (evt?.type === 'chunk' && typeof evt.text === 'string') {
+                collected += evt.text;
+              }
+            },
+          });
+        })(),
         timeoutPromise,
       ]);
     } finally {
       if (timer) clearTimeout(timer);
     }
+    if (!sessionId) return null;
     return parseAiDiagnosisResponse(collected);
   }
 
