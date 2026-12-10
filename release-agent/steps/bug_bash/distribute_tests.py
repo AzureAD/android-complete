@@ -141,6 +141,18 @@ def _auth_cases(context):
 def _owner_triage(context, cases, cfg):
     result = None if context.input("auth_automated", MISSING) is not MISSING else completed_result(context)
     failed = context.input("auth_failed", []) if result is None else result["auth"]["failed_case_ids"]
+    ui_step = context.evidence.step("bug_bash", "ui_test_status") if result is not None else None
+    ui_data = (ui_step.data or {}) if ui_step else {}
+    default_owner = context.release.owner_email.strip().casefold()
+
+    def _assigned(mapping, cid):
+        upn = (mapping or {}).get(str(cid))
+        return upn.strip().casefold() if isinstance(upn, str) and upn.strip() else default_owner
+
+    auth_assigned = (ui_data.get("auth") or {}).get("assigned_testers")
+    broker_assigned = (ui_data.get("broker") or {}).get("assigned_testers")
+    monthly_assigned = ui_data.get("monthly_assigned_testers")
+
     blocked_tags = {t.casefold() for t in cfg["authenticator"]["triage_tags"]}
     triage = {}
     for case in cases:
@@ -152,19 +164,21 @@ def _owner_triage(context, cases, cfg):
         if int(case["id"]) in failed:
             reasons.append("failed_automation")
         if reasons:
-            triage[f"A:{case['id']}"] = {
-                "assignee": context.release.owner_email.strip().casefold(), "reasons": reasons}
+            assignee = (_assigned(auth_assigned, case["id"])
+                        if "failed_automation" in reasons and "blocked" not in reasons
+                        else default_owner)
+            triage[f"A:{case['id']}"] = {"assignee": assignee, "reasons": reasons}
     if result is not None:
         if "monthly" in result:
             for group in _monthly_groups(context, result):
                 for point in group["points"]:
                     if point.get("outcome", "").casefold() not in ("passed", "notapplicable"):
                         triage[f"A:{point['case_id']}"] = {
-                            "assignee": context.release.owner_email.strip().casefold(),
+                            "assignee": _assigned(monthly_assigned, point["case_id"]),
                             "reasons": ["monthly_investigation"]}
         for cid in result["broker"]["failed_case_ids"]:
             triage[f"B:{cid}"] = {
-                "assignee": context.release.owner_email.strip().casefold(), "reasons": ["failed_automation"]}
+                "assignee": _assigned(broker_assigned, cid), "reasons": ["failed_automation"]}
     return dict(sorted(triage.items()))
 
 def _monthly_groups(context, completed):
@@ -488,7 +502,8 @@ KNOWLEDGE = {'summary': 'Validate live Current Tester distribution and apply onl
          "ui_test_status's completed result through its public accessor, NOT from the "
          "cross-platform 'Automated' tag. Cases with a configured triage tag (Blocked) remain "
          'explicit owner-triage work, not silently discarded or treated as runnable. Applied '
-         'automated failures also belong to owner triage. The remaining manual cases are '
+         'automated failures stay in triage assigned to their test owner from ui_test_status '
+         '(falling back to the release owner when unowned). The remaining manual cases are '
          'evenly distributed; triage is not counted in the manual workload. Eligible = the '
          "roster DL 'androididentity@microsoft.com' MINUS the always-excluded people (jialh, "
          'moghosh, veenasoman), the release owner, the current on-call engineer (OCE), and '

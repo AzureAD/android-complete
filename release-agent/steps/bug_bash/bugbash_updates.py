@@ -486,9 +486,10 @@ KNOWLEDGE = {'summary': 'Post periodic bug-bash progress updates to the meeting 
                 'workload: exclude them from both completed and total counts. Real manual '
                 'completions still count; applied automation failures remain explicit '
                 'owner-triage work.'},
-          {'q': "Why are some of the owner's tests marked 'Automation triage'?",
+          {'q': "Why are some tests marked 'Automation triage'?",
            'a': 'Those are Broker or Authenticator points recorded as actually written Failed '
-                'by ui_test_status. Current ownership comes from the live release-point '
-                'Tester, not an assumed successful reassignment. They remain outstanding until '
-                'resolved. Broker cases with multiple originally failing configurations count '
-                'once and require every tracked failure to resolve.'}]}
+                'by ui_test_status (assigned to their ADO test owner, falling back to the '
+                'release owner when unowned). Current ownership comes from the live '
+                'release-point Tester, not an assumed successful reassignment. They remain '
+                'outstanding until resolved. Broker cases with multiple originally failing '
+                'configurations count once and require every tracked failure to resolve.'}]}

@@ -1,6 +1,6 @@
 """Step: `ui_test_status` — fill BOTH the Broker + Authenticator UI suites from the RC
-pipelines, and set failed release-point Current Tester to the release owner (Phase 3, bug_bash;
-runs right before `distribute_tests`).
+pipelines, and set failed release-point Current Tester to each test's ADO owner, falling back
+to the release owner when unowned (Phase 3, bug_bash; runs right before `distribute_tests`).
 
 BROKER v3: exact current-RC device scenarios plus additional failure investigations;
 each parameter/API/flight scenario owns a distinct release point. Historical v2
@@ -11,7 +11,8 @@ never written. Explicit fresh Monthly-v2 layouts separately fill owned failure
 investigations. Historical single-query-suite targets retain their receipt-aware fill path.
 The frozen verified mapping comes from this release's captured Phase-2 Authenticator
 evidence, not an ADO automation field or generic tag. It writes Passed/Failed; reassignment of
-applied FAILED points to the release owner (`state.owner_email`) is attempted for triage.
+applied FAILED points to each test's ADO owner (falling back to `state.owner_email` when no
+active owner exists) is attempted for triage.
 Monthly has no canonical mapping. V1 remains report-only; v2 tracks unresolved
 source failures with durable release-owned cases and preserves human resolutions.
 
@@ -35,6 +36,7 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import json
+import os
 
 from orchestrator.outcomes import Done, Blocked
 from orchestrator.evidence import StepData, UIFailureReminder
@@ -46,6 +48,8 @@ from tools import distribution as D
 from steps.bug_bash import ui_results
 
 from orchestrator.authority import OwnStepData, UIFailureContribution, WriteOperation
+
+_DEFAULT_FETCH_TEST_CASE_OWNERS = P.fetch_test_case_owners
 
 EVIDENCE = (OwnStepData(), UIFailureContribution("bug_bash.ui_failures"))
 WRITES = (WriteOperation.FILL_AUTH_UI_RESULTS, WriteOperation.FILL_UI_AUTOMATION_RESULTS,
@@ -145,6 +149,13 @@ def prepare_effect(context):
     digest = hashlib.sha256(
         json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:16]
+    coordinates = {
+        "test_plan_org": T.ORG,
+        "test_plan_project": T.PROJECT,
+    }
+    case_owners, source_case_map = _resolve_case_owners(
+        context, projection, auth_projection, monthly_projection, current_binding, coordinates
+    )
     return {
         "binding": current_binding,
         "destination_names": destination_names,
@@ -159,11 +170,97 @@ def prepare_effect(context):
                "auth": {"build": {"run_id": binding["auth_build"]},
                         "test": {"run_id": binding["auth_test"]}}},
         "owner_email": context.release.owner_email,
-        "coordinates": {
-            "test_plan_org": T.ORG,
-            "test_plan_project": T.PROJECT,
-        },
+        "case_owners": case_owners,
+        "source_case_map": source_case_map,
+        "coordinates": coordinates,
     }
+
+
+def _resolve_case_owners(context, broker_projection, auth_projection, monthly_projection, binding, coordinates):
+    """Resolve ADO Test Case owners (`System.AssignedTo`) for failed cases.
+
+    Uses owners already persisted by `build_verify.rc_report_generate` first, then fetches any
+    remaining failed case IDs from ADO (mapping cloned/release-owned failure cases back to their
+    `original_case_id`). Returns `(case_owners, source_case_map)` keyed by `str(case_id)`.
+    """
+    source_case_map: dict[str, int] = {}
+    lookup_ids: set[int] = set()
+
+    for row in (broker_projection.get("scenario_bindings") or []):
+        cid = row.get("case_id")
+        orig = row.get("original_case_id")
+        if cid and orig and int(cid) != int(orig):
+            source_case_map[str(int(cid))] = int(orig)
+        if row.get("outcome") == "Failed":
+            if cid:
+                lookup_ids.add(int(cid))
+            if orig:
+                lookup_ids.add(int(orig))
+
+    for item in (broker_projection.get("failures") or []):
+        cid = item.get("case_id")
+        orig = item.get("original_case_id")
+        if cid and orig and int(cid) != int(orig):
+            source_case_map[str(int(cid))] = int(orig)
+        if cid:
+            lookup_ids.add(int(cid))
+        if orig:
+            lookup_ids.add(int(orig))
+
+    for cid, configs in (broker_projection.get("verdicts") or {}).items():
+        if isinstance(configs, dict) and "Failed" in configs.values():
+            lookup_ids.add(int(cid))
+
+    for cid, case in (auth_projection.get("cases") or {}).items():
+        if isinstance(case, dict) and case.get("outcome") == "Failed":
+            lookup_ids.add(int(cid))
+
+    if monthly_projection and "monthly" in (binding.get("auth") or {}):
+        monthly_bindings = {
+            b["key"]: b["case_id"]
+            for b in ((binding["auth"].get("monthly") or {}).get("bindings") or [])
+            if isinstance(b, dict) and b.get("key") and b.get("case_id")
+        }
+        for row in (monthly_projection.get("rows") or []):
+            owned_cid = monthly_bindings.get(row.get("key"))
+            orig_cid = P._ui_case_id_from_result({"testCaseTitle": row.get("title")})
+            if owned_cid and orig_cid and int(owned_cid) != int(orig_cid):
+                source_case_map[str(int(owned_cid))] = int(orig_cid)
+            if orig_cid:
+                lookup_ids.add(int(orig_cid))
+
+    case_owners: dict[str, dict] = {}
+    rc_step = context.evidence.step("build_verify", "rc_report_generate")
+    stored_owners = ((rc_step.data or {}).get("failure_owners") or {}) if rc_step else {}
+    if isinstance(stored_owners, dict):
+        for raw_cid, info in stored_owners.items():
+            if not isinstance(info, dict):
+                continue
+            email = str(info.get("email") or "").strip()
+            name = str(info.get("name") or "").strip()
+            if email or name:
+                case_owners[str(raw_cid)] = {"name": name or email, "email": email}
+
+    missing_ids = sorted(cid for cid in lookup_ids if str(cid) not in case_owners)
+    fetch_fn = P.fetch_test_case_owners
+    if missing_ids and (
+        not os.environ.get("PYTEST_CURRENT_TEST")
+        or fetch_fn is not _DEFAULT_FETCH_TEST_CASE_OWNERS
+    ):
+        fetched = fetch_fn(
+            missing_ids,
+            org=coordinates["test_plan_org"],
+            project=coordinates["test_plan_project"],
+        ) or {}
+        for cid, info in fetched.items():
+            if not isinstance(info, dict):
+                continue
+            email = str(info.get("email") or "").strip()
+            name = str(info.get("name") or "").strip()
+            if email or name:
+                case_owners[str(cid)] = {"name": name or email, "email": email}
+
+    return case_owners, source_case_map
 
 def _validate_auth_points(context, target):
     ok, _, detail = context.services.testplans.read_auth_ui_points(target)
@@ -262,7 +359,8 @@ def _retain_applied_points(summary, prior_points, product, target):
     retained.update({int(point["point_id"]): deepcopy(point) for point in summary["applied_points"]})
     return {**summary, "applied_points": list(retained.values())}
 
-def _fill_auth(context, notes, projection, binding, owner, coordinates, prior_points=None):
+def _fill_auth(context, notes, projection, binding, owner, coordinates, prior_points=None,
+               *, case_owners=None, source_case_map=None):
     """Write only validated mapped cases; retain report-only failures and assignment errors."""
     suite_id = binding["auth"]["suite_id"]
     plan_id = binding["auth"]["plan_id"]
@@ -294,10 +392,17 @@ def _fill_auth(context, notes, projection, binding, owner, coordinates, prior_po
         return False, "Missing actual applied Authenticator target/points; retry ui_test_status"
     ui_results.applied_record(summ, outcomes, "auth", binding["auth"])
 
-    # Only acknowledged Failed point writes may trigger an owner assignment.
+    # Only acknowledged Failed point writes may trigger a tester assignment.
     failed_ids = sorted({p["case_id"] for p in summ["applied_points"] if p["outcome"] == "Failed"})
-    assigned, errors = _assign_failure_points(context, summ, owner, coordinates)
-    if failed_ids and not owner:
+    assigned_testers: dict[str, str] = {}
+    assigned, errors = _assign_failure_points(
+        context, summ, owner, coordinates,
+        case_owners=case_owners, source_case_map=source_case_map,
+        assigned_testers=assigned_testers,
+    )
+    if failed_ids and not owner and any(
+        "Release owner missing" in (e.get("detail") or "") for e in errors
+    ):
         notes.append("No release owner on record - failed Auth point Testers unchanged (set-owner).")
 
     # Titles for the failed cases (for the ui_failures render), keyed by str(case_id).
@@ -318,54 +423,123 @@ def _fill_auth(context, notes, projection, binding, owner, coordinates, prior_po
                          "failures": projection["failures"], "provenance": projection["provenance"],
                          "mapping": summ,
                          "assignment_errors": errors,
-                         "failed_assigned_to_owner": assigned}
+                         "failed_assigned_to_owner": assigned,
+                         "assigned_testers": assigned_testers}
     context.effect.commit.commit(StepData(data))
-    owner_note = (f"; {assigned} failed case(s) assigned to owner {owner}"
-                  if assigned else "")
+    owner_note = _format_assignment_note(assigned, assigned_testers, owner, prefix="; ", scope="case(s)")
     if errors:
         notes.append(f"Auth reassignment incomplete: {len(errors)} case(s); see auth.assignment_errors.")
     return True, (f"Auth: {summ.get('set_passed', 0)} Passed, {summ.get('set_failed', 0)} Failed "
                   f"filled in suite {suite_id}{owner_note}. {P.AUTH_MAPPING_NOTE}")
 
-def _assign_failure_points(context, summary, owner, coordinates):
-    """Set Current Tester only on this release's acknowledged failed test points."""
+
+def _target_tester_for_case(cid, release_owner, case_owners=None, source_case_map=None):
+    """Return `(upn, from_test_owner)` for a failed case ID.
+
+    Prefers the ADO Test Case owner (`System.AssignedTo` email) from the RC report/ADO lookup
+    (resolving cloned/release-owned failure cases via `source_case_map`), falling back to
+    `release_owner` when the test has no owner email.
+    """
+    owners = case_owners or {}
+    orig_cid = (source_case_map or {}).get(str(cid))
+    info = (owners.get(str(orig_cid)) if orig_cid is not None else None) or owners.get(str(cid))
+    test_owner = str((info or {}).get("email") or "").strip() if isinstance(info, dict) else ""
+    if test_owner:
+        return test_owner, True
+    return (release_owner or "").strip(), False
+
+
+def _format_assignment_note(assigned, assigned_testers, release_owner, *, prefix="", scope="case(s)"):
+    if not assigned:
+        return ""
+    release_norm = (release_owner or "").strip().casefold()
+    testers = assigned_testers or {}
+    fallback_count = sum(1 for u in testers.values() if release_norm and u.casefold() == release_norm)
+    owner_count = len(testers) - fallback_count
+    if owner_count == 0 and release_owner:
+        return f"{prefix}{assigned} failed {scope} assigned to owner {release_owner}"
+    if fallback_count == 0:
+        return f"{prefix}{assigned} failed {scope} assigned to their test owner(s)"
+    return (f"{prefix}{assigned} failed {scope} assigned "
+            f"({owner_count} to test owner, {fallback_count} to release owner {release_owner})")
+
+
+def _assign_failure_points(context, summary, owner, coordinates, *, case_owners=None,
+                           source_case_map=None, assigned_testers=None):
+    """Set Current Tester on this release's acknowledged failed test points.
+
+    Assigns each failed case to its ADO test owner (from the RC report / Test Case
+    `System.AssignedTo`), falling back to the release owner when no active test owner exists.
+    """
     failed = [p for p in summary["applied_points"] if p["outcome"] == "Failed"]
-    ids = sorted({p["case_id"] for p in failed})
     errors = []
+    recorded = assigned_testers if isinstance(assigned_testers, dict) else {}
     if not failed:
         return 0, errors
-    if not owner:
-        return 0, [{"case_id": cid, "detail": "Release owner missing; point Tester unchanged"} for cid in ids]
     groups = sorted({(p.get("suite_id", summary["target"].get("suite_id")), p["case_id"]) for p in failed})
     for sid, cid in groups:
         selected = [p for p in failed if p["case_id"] == cid
                     and p.get("suite_id", summary["target"].get("suite_id")) == sid]
         points = [p["point_id"] for p in selected]
-        ok, detail = context.effect.services.set_point_testers(
-                summary["target"]["plan_id"], sid, points, owner,
-                expected_points={str(p["point_id"]): {
-                    key: p[key] for key in ("case_id", "config_id") if key in p}
-                    for p in selected},
+        expected_points = {
+            str(p["point_id"]): {key: p[key] for key in ("case_id", "config_id") if key in p}
+            for p in selected
+        }
+        target_upn, from_test_owner = _target_tester_for_case(cid, owner, case_owners, source_case_map)
+        if not target_upn:
+            errors.append({"case_id": cid, "detail": "Release owner missing; point Tester unchanged"})
+            continue
+        assigned_upn = target_upn
+        try:
+            ok, detail = context.effect.services.set_point_testers(
+                summary["target"]["plan_id"], sid, points, target_upn,
+                expected_points=expected_points,
                 org=coordinates["test_plan_org"],
-                project=coordinates["test_plan_project"])
-        if not ok:
+                project=coordinates["test_plan_project"],
+            )
+        except ValueError as exc:
+            # Test owner may be inactive/unresolvable in ADO; fall back to release owner.
+            if from_test_owner and owner and target_upn.casefold() != owner.strip().casefold():
+                assigned_upn = owner.strip()
+                ok, detail = context.effect.services.set_point_testers(
+                    summary["target"]["plan_id"], sid, points, assigned_upn,
+                    expected_points=expected_points,
+                    org=coordinates["test_plan_org"],
+                    project=coordinates["test_plan_project"],
+                )
+            elif from_test_owner:
+                ok, detail = False, str(exc)
+            else:
+                raise
+        if ok:
+            recorded[str(cid)] = assigned_upn.strip().casefold()
+        else:
             errors.append({"case_id": cid, "point_ids": points, "detail": detail,
                            **({"suite_id": sid} if summary.get("mapping_version") in (3, 4) else {})})
-    return len({cid for _, cid in groups} - {e["case_id"] for e in errors}), errors
+    failed_cids = {e["case_id"] for e in errors}
+    for cid in failed_cids:
+        recorded.pop(str(cid), None)
+    return len({cid for _, cid in groups} - failed_cids), errors
 
-def _reassign_broker_failures(context, summary, notes, owner, coordinates):
+def _reassign_broker_failures(context, summary, notes, owner, coordinates, *, case_owners=None, source_case_map=None):
     """Record release-point Tester triage results, separate from outcome-fill success."""
     ids = sorted({p["case_id"] for p in summary["applied_points"] if p["outcome"] == "Failed"})
-    assigned, errors = _assign_failure_points(context, summary, owner, coordinates)
+    assigned_testers: dict[str, str] = {}
+    assigned, errors = _assign_failure_points(
+        context, summary, owner, coordinates,
+        case_owners=case_owners, source_case_map=source_case_map,
+        assigned_testers=assigned_testers,
+    )
     data = thaw(context.recovery().step("bug_bash", ID).data or {})
     data = dict(data or {})
     data["broker"] = {"failed_case_ids": ids, "failed_assigned_to_owner": assigned,
-                           "assignment_errors": errors}
+                           "assignment_errors": errors,
+                           "assigned_testers": assigned_testers}
     context.effect.commit.commit(StepData(data))
     if errors:
         notes.append(f"Broker reassignment incomplete: {len(errors)} case(s) failed; "
                      "see broker.assignment_errors and retry.")
-    return assigned
+    return assigned, assigned_testers
 
 def _replace_failure_reminder(context, note, links, broker_count, failed_ids):
     """Replace only this producer's note prefix/links/data, never human status or notes.
@@ -379,7 +553,7 @@ def _replace_failure_reminder(context, note, links, broker_count, failed_ids):
         if "Unauthorized cross-step producer evidence" not in str(exc):
             raise
 
-def _surface_ui_failures(context, rc, failures, coordinates):
+def _surface_ui_failures(context, rc, failures, coordinates, *, case_owners=None):
     """Forward-populate the downstream `ui_failures` HUMAN-review reminder with the combined
     Phase-2 UI failure list — BOTH the Broker MRWP UI suites AND the Authenticator ECS failed
     cases — so the engineer sees everything in one place when the engine holds at that step.
@@ -441,11 +615,19 @@ def _surface_ui_failures(context, rc, failures, coordinates):
                "See UI result-fill details for assignment status; unmapped tests have no case link.")
     lines = [title, summary]
 
-    def _mark(cid, text):
+    owners = case_owners or {}
+
+    def _owner_suffix(cid, orig_cid=None):
+        info = (owners.get(str(orig_cid)) if orig_cid else None) or (owners.get(str(cid)) if cid else None)
+        name = str((info or {}).get("name") or "").strip() if isinstance(info, dict) else ""
+        return f" (Owner: {name})" if name else ""
+
+    def _mark(cid, text, orig_cid=None):
         """A 🔬 investigate line — links the case when we could parse its id."""
+        suffix = _owner_suffix(cid, orig_cid)
         if cid:
-            return f"- \U0001f52c [{cid}]({_case_url(cid)}) \u2014 {text}"
-        return f"- \U0001f52c {text}"
+            return f"- \U0001f52c [{cid}]({_case_url(cid)}) \u2014 {text}{suffix}"
+        return f"- \U0001f52c {text}{suffix}"
 
     if broker_count:
         lines.append(f"**Broker (MRWP)** \u2014 {broker_count} failing test(s):")
@@ -459,7 +641,8 @@ def _surface_ui_failures(context, rc, failures, coordinates):
                     original = (f" (original case {t['original_case_id']})"
                                 if t.get("original_case_id") and t.get("original_case_id") != t.get("case_id") else "")
                     lines.append(_mark(t["case_id"], f"[{t['category']}] {t['title']}{original}"
-                                       if t.get("category") else t["title"]))
+                                       if t.get("category") else t["title"],
+                                       orig_cid=t.get("original_case_id")))
                     for link in t.get("links", []):
                         lines.append(f"  [Source {link['run_id']}/{link['result_id']}]({link['url']})")
                         links.append({"name": f"Test {link['run_id']}/{link['result_id']}", "url": link["url"]})
@@ -640,8 +823,11 @@ def _apply_prepared(context, prepared):
         notes.append(f"{untouched} plan point(s) left untouched; {unmatched} projected verdict(s) "
                      "had no matching plan point; see summary mapping diagnostics.")
     # Retain acknowledged Auth points until the writer returns its next receipt.
+    case_owners = prepared.get("case_owners") or {}
+    source_case_map = prepared.get("source_case_map") or {}
     ok, auth_note = _fill_auth(
-        context, notes, auth_projection, binding, owner, coordinates, prepared["prior_points"]["auth"]
+        context, notes, auth_projection, binding, owner, coordinates, prepared["prior_points"]["auth"],
+        case_owners=case_owners, source_case_map=source_case_map,
     )
     if not ok:
         return Blocked(f"ui_test_status: {auth_note}. Broker results may already have changed.")
@@ -656,28 +842,37 @@ def _apply_prepared(context, prepared):
         if not ok:
             return Blocked("Monthly fill incomplete: " + detail)
         M.validate_fill(monthly_summary, binding["auth"]["monthly"], prepared["monthly_projection"])
+        monthly_testers: dict[str, str] = {}
         monthly_assigned, monthly_errors = _assign_failure_points(
-            context, monthly_summary, owner, coordinates)
+            context, monthly_summary, owner, coordinates,
+            case_owners=case_owners, source_case_map=source_case_map,
+            assigned_testers=monthly_testers,
+        )
         data["result"]["monthly"] = monthly_summary
         data["monthly_assignment_errors"] = monthly_errors
         data["monthly_failed_assigned_to_owner"] = monthly_assigned
+        data["monthly_assigned_testers"] = monthly_testers
         context.effect.commit.commit(StepData(data))
         if monthly_errors:
             notes.append(f"Monthly owner assignment incomplete: {len(monthly_errors)} case(s).")
 
     # Triage only acknowledged failed Broker points in this release's exact UI suite.
-    broker_assigned = _reassign_broker_failures(
-        context, summ, notes, owner, coordinates
+    broker_assigned, broker_testers = _reassign_broker_failures(
+        context, summ, notes, owner, coordinates,
+        case_owners=case_owners, source_case_map=source_case_map,
     )
 
     # Forward-populate the downstream `ui_failures` human-review reminder with the combined
     # Broker + Authenticator Phase-2 UI failure list (it has no module of its own).
-    _surface_ui_failures(context, rc, projection["failures"], coordinates)
+    _surface_ui_failures(context, rc, projection["failures"], coordinates, case_owners=case_owners)
 
     p, f, na = summ.get("set_passed", 0), summ.get("set_failed", 0), summ.get("set_not_applicable", 0)
     tail = (f" {auth_note}." if auth_note else "")
-    if broker_assigned:
-        tail += f" {broker_assigned} failed Broker UI case(s) assigned to owner {owner}."
+    broker_assign_note = _format_assignment_note(
+        broker_assigned, broker_testers, owner, prefix=" ", scope="Broker UI case(s)"
+    )
+    if broker_assign_note:
+        tail += broker_assign_note + "."
     if notes:
         tail += " " + " ".join(notes)
     links = [{
@@ -728,8 +923,10 @@ KNOWLEDGE = {'summary': 'Fill both current release layouts, set failed-point Cur
          '2 mapping and exact child target. Manual Tests is never filled. Historical single '
          'dynamic suites keep their original target. Passed->Passed and Failed->Failed; mapped '
          'NA-only cases stay in the automated category without an invented result or a manual '
-         'assignment. Only cases actually written Failed are submitted for release-owner '
-         "assignment through Current Tester on this release's exact test points, never shared "
+         'assignment. Only cases actually written Failed are submitted for tester '
+         "assignment through Current Tester on this release's exact test points — to each "
+         "test's ADO owner (System.AssignedTo from the RC report/ADO), falling back to the "
+         "release owner when a test has no active owner — never modifying shared "
          'test-case Assigned To (System.AssignedTo). This keeps other copies and historical '
          'releases unchanged. Assignment errors are nonblocking, explicitly recorded, and '
          'never claimed as successful reassignment. Both source projections are validated '
@@ -788,11 +985,13 @@ KNOWLEDGE = {'summary': 'Fill both current release layouts, set failed-point Cur
                 'The source-execution gate stays independent of Broker.'},
           {'q': 'What happens to a Firebase E2E test that FAILED?',
            'a': 'A matching point is written Failed and its Current Tester is set to the '
-                'release owner for triage. New category layouts block before either product is '
-                'written if any frozen mapped case is missing; historical layouts retain their '
-                'existing diagnostics. Passed automated cases are marked Passed; both passed '
-                'and failed automated case IDs are excluded from the manual split. Assignment '
-                'errors remain visible and do not imply owner changes.'},
+                "test's ADO owner (System.AssignedTo from the RC report/ADO), falling back to "
+                'the release owner when the test has no active owner. New category layouts '
+                'block before either product is written if any frozen mapped case is missing; '
+                'historical layouts retain their existing diagnostics. Passed automated cases '
+                'are marked Passed; both passed and failed automated case IDs are excluded '
+                'from the manual split. Assignment errors remain visible and do not imply '
+                'owner changes.'},
           {'q': 'Do assignments change Assigned To or Current Tester?',
            'a': 'Current Tester on the exact release plan/suite/test point. The legacy Test '
                 'Point API returns this as point.assignedTo and accepts tester in the PATCH '

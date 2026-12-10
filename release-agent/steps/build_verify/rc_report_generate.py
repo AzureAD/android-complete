@@ -60,6 +60,18 @@ def build(context: StepContext):
     rc_reports = [r for r in prev_list if isinstance(r, dict) and r.get("rc") != rc_num]
     rc_reports.insert(0, entry)
 
+    failure_owners = {}
+    for item in ((composed.get("model") or {}).get("ui_evidence") or {}).get("failures") or []:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("case_id")
+        owner = item.get("owner")
+        if cid and isinstance(owner, dict) and (owner.get("email") or owner.get("name")):
+            failure_owners[str(cid)] = {
+                "name": str(owner.get("name") or "").strip(),
+                "email": str(owner.get("email") or "").strip(),
+            }
+
     return Done(
         f"{rc_label} verification report generated and ready in Release Console",
         links=links,
@@ -72,6 +84,7 @@ def build(context: StepContext):
             "report_lineage": composed["lineage"],
             "gate_preconditions": composed["matches"],
             "rc_reports": rc_reports,
+            "failure_owners": failure_owners,
         }),),
     )
 

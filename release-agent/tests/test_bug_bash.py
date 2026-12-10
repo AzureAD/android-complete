@@ -311,6 +311,133 @@ def test_ui_test_status_uses_current_recorded_evidence(monkeypatch):
     assert not st.get_step("bug_bash", "ui_failures").note
 
 
+def test_ui_test_status_assigns_to_test_owner_with_release_owner_fallback(monkeypatch):
+    """Failed Broker + Auth points are assigned to each test's owner (from the RC report / ADO
+    Test Case System.AssignedTo), falling back to the release owner when no active owner exists,
+    and distribute_tests._owner_triage preserves those per-test assignees."""
+    import steps as _steps
+    from steps.bug_bash import distribute_tests as DT
+    from tests import _fixtures as mockctx
+    from tests._auth_evidence import auth_snapshot
+    from orchestrator.outcomes import as_dict
+    from orchestrator.state import StepState
+    from tools import pipelines as P, testplans as T, distribution as D
+
+    st = _ui_state(plan_id="3737697")
+    st.owner_email = "release.owner@microsoft.com"
+    st.set_step("bug_bash", "clone_plans_auth", StepState(status="done", data={"suite_id": 714999}))
+    # Simulate owners already captured in the RC report (one Broker case + one Auth case owned,
+    # one Broker case + one Auth case unowned, one Auth case with an inactive owner).
+    st.set_step("build_verify", "rc_report_generate", StepState(status="done", data={
+        "failure_owners": {
+            "831126": {"name": "Alice Dev", "email": "alice@microsoft.com"},
+            "2916347": {"name": "Bob Tester", "email": "bob@microsoft.com"},
+            "3094649": {"name": "Former Emp", "email": "former@microsoft.com"},
+        },
+    }))
+    rc = current_rc(ecs={PROD: [
+        ("test_831126_OwnedBrokerFail", "Failed"),
+        ("test_3321136_UnownedBrokerFail", "Failed"),
+    ]})
+    rc["auth"] = auth_snapshot(rc=rc["rc"], apk=178685087, build=178777988, rows={
+        "Firebase Test Lab - UIAutomator E2E": [
+            ("test_2916347_OwnedAuthFail", "Failed"),
+            ("test_2916524_UnownedAuthFail", "Failed"),
+            ("test_3094649_InactiveOwnerAuthFail", "Failed"),
+        ],
+    })
+    st.pipeline_runs = {"rcs": [rc]}
+
+    assigned = {}
+
+    def fake_set_point_testers(plan, suite, point_ids, upn, **kwargs):
+        if upn == "former@microsoft.com":
+            raise ValueError("ADO tester former@microsoft.com did not resolve to one exact active identity")
+        product = "auth" if suite == 714999 else "broker"
+        data = st.get_step("bug_bash", "ui_test_status").data
+        rows = (data["auth"]["mapping"] if product == "auth" else data["summary"])["applied_points"]
+        for row in rows:
+            if row["point_id"] in point_ids:
+                assigned[str(row["case_id"])] = upn
+        return True, ""
+
+    monkeypatch.setattr(T, "fill_ui_automation_results", broker_fill)
+    monkeypatch.setattr(T, "fill_auth_ui_results", auth_fill)
+    monkeypatch.setattr(D, "set_point_testers", fake_set_point_testers)
+    # No extra ADO fetch needed for unowned IDs when mocked to empty
+    monkeypatch.setattr(P, "fetch_test_case_owners", lambda *a, **kw: {})
+
+    with mockctx.active({}):
+        out = as_dict(_invoke(_steps.get_step("bug_bash", "ui_test_status").build, st))
+    assert out["kind"] == "done"
+    assert assigned == {
+        "831126": "alice@microsoft.com",
+        "3321136": "release.owner@microsoft.com",
+        "2916347": "bob@microsoft.com",
+        "2916524": "release.owner@microsoft.com",
+        "3094649": "release.owner@microsoft.com",
+    }
+    step_data = st.get_step("bug_bash", "ui_test_status").data
+    assert step_data["broker"]["assigned_testers"] == {
+        "831126": "alice@microsoft.com",
+        "3321136": "release.owner@microsoft.com",
+    }
+    assert step_data["auth"]["assigned_testers"] == {
+        "2916347": "bob@microsoft.com",
+        "2916524": "release.owner@microsoft.com",
+        "3094649": "release.owner@microsoft.com",
+    }
+    assert "(Owner: Alice Dev)" in st.get_step("bug_bash", "ui_failures").note
+    assert "(Owner: Bob Tester)" in st.get_step("bug_bash", "ui_failures").note
+
+    # Downstream distribute_tests._owner_triage must preserve per-test owners rather than
+    # overwriting them back to the release owner.
+    triage = DT._owner_triage(
+        _context(st),
+        cases=[
+            {"id": 2916347, "tags": []},
+            {"id": 2916524, "tags": []},
+            {"id": 3094649, "tags": []},
+            {"id": 9999999, "tags": ["Blocked"]},
+        ],
+        cfg={"authenticator": {"triage_tags": ["Blocked"]}},
+    )
+    assert triage["B:831126"]["assignee"] == "alice@microsoft.com"
+    assert triage["B:3321136"]["assignee"] == "release.owner@microsoft.com"
+    assert triage["A:2916347"]["assignee"] == "bob@microsoft.com"
+    assert triage["A:2916524"]["assignee"] == "release.owner@microsoft.com"
+    assert triage["A:3094649"]["assignee"] == "release.owner@microsoft.com"
+    assert triage["A:9999999"]["assignee"] == "release.owner@microsoft.com"
+
+
+def test_ui_test_status_resolves_cloned_case_owner_via_original_case_id():
+    """Cloned/release-owned failure cases look up their owner via original_case_id."""
+    from types import SimpleNamespace
+    from steps.bug_bash import ui_test_status as U
+
+    calls = []
+    ctx = SimpleNamespace(effect=SimpleNamespace(services=SimpleNamespace(
+        set_point_testers=lambda plan, suite, pts, upn, **kw: (calls.append((pts, upn)) is None, ""))))
+    summary = {
+        "target": {"plan_id": 900, "suite_id": 901},
+        "applied_points": [
+            {"point_id": 11, "case_id": 5001, "outcome": "Failed"},
+            {"point_id": 12, "case_id": 5002, "outcome": "Failed"},
+        ],
+    }
+    recorded = {}
+    assigned, errors = U._assign_failure_points(
+        ctx, summary, "release.owner@microsoft.com",
+        {"test_plan_org": "org", "test_plan_project": "project"},
+        case_owners={"831126": {"name": "Alice", "email": "alice@microsoft.com"}},
+        source_case_map={"5001": 831126},
+        assigned_testers=recorded,
+    )
+    assert assigned == 2 and not errors
+    assert calls == [([11], "alice@microsoft.com"), ([12], "release.owner@microsoft.com")]
+    assert recorded == {"5001": "alice@microsoft.com", "5002": "release.owner@microsoft.com"}
+
+
 
 
 def test_clone_plans_auth_creates_query_suite_then_idempotent():
