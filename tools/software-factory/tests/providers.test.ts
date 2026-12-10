@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFi
 import path from "node:path";
 import { adoObserverFixture, fixture } from "./helpers.ts";
 import test from "node:test";
-import { ExternalProvider } from "../providers/external.ts";
+import { ExternalProvider, SOFTWARE_FACTORY_PR_LABEL } from "../providers/external.ts";
 import { sourcePins } from "../runtime/sources.ts";
 import { systemRunner, type CommandRunner } from "../providers/cli.ts";
 import type { Configuration, Json, PlannedItem, RepositoryTarget, WorkItem } from "../core/lifecycle-contracts.ts";
@@ -1064,91 +1064,334 @@ test("GitHub PR publication delimits Fixes AB# with a literal space and inspectP
     }
 });
 
-test("GitHub PR publication applies default changelog:* labels without overwriting existing labels or failing on permission errors", async () => {
-    for (const scenario of ["apply-minor", "apply-patch", "no-changelog-labels", "preserve-existing", "permission-denied"] as const) {
-        const base = publicationFixture(config().repositories.broker!);
+test("GitHub.com and GHE PR publication and repair apply software-factory and default changelog:* labels with isolation and idempotency", async () => {
+    const hosts: RepositoryTarget[] = [
+        { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", account: "fixture-user", localPath: "broker" },
+        { provider: "github", hostname: "msft.ghe.com", slug: "example/broker", baseBranch: "dev", account: "fixture-user", localPath: "broker" },
+    ];
+    for (const repo of hosts) {
+        for (const scenario of [
+            "apply-minor",
+            "apply-patch",
+            "no-changelog-labels",
+            "preserve-existing",
+            "canonical-casing",
+            "already-has-factory-and-changelog",
+            "factory-post-rejected",
+            "repo-labels-list-failed",
+            "permission-denied",
+        ] as const) {
+            const base = publicationFixture(repo);
+            try {
+                let repoLabels: { name: string }[] = [{ name: "changelog:minor" }, { name: "changelog:patch" }, { name: "bug" }];
+                let prLabels: { name: string }[] = [];
+                const postedLabels: string[][] = [];
+                const events: string[] = [];
+                let prCreatePosts = 0;
+                if (scenario === "no-changelog-labels") repoLabels = [{ name: "bug" }, { name: "documentation" }];
+                if (scenario === "preserve-existing") prLabels = [{ name: "changelog:none" }];
+                if (scenario === "canonical-casing") repoLabels = [{ name: "Software-Factory" }, { name: "changelog:minor" }];
+                if (scenario === "already-has-factory-and-changelog") prLabels = [{ name: "Software-Factory" }, { name: "changelog:none" }];
+
+                let createdPr: {
+                    number: number; state: string; merged_at: null; title: string; body: string; labels: { name: string }[];
+                    html_url: string; user: { id: number; login: string };
+                    head: { ref: string; sha: string; repo: { full_name: string } };
+                    base: { ref: string; repo: { full_name: string } };
+                } | null = null;
+                const provider = new ExternalProvider({
+                    run: async (command, args, options = {}) => {
+                        if (command === "git") {
+                            if (args[0]?.startsWith("--git-dir=") && args[1] === "push") {
+                                const remoteIndex = args.indexOf(base.origin);
+                                assert.ok(remoteIndex >= 0);
+                                const rewritten = [...args];
+                                rewritten[remoteIndex] = base.bare;
+                                const result = await systemRunner.run(command, rewritten, options);
+                                if (createdPr) {
+                                    createdPr.head.sha = git(base.repoDir, `--git-dir=${base.bare}`, "rev-parse", `refs/heads/${createdPr.head.ref}`);
+                                }
+                                return result;
+                            }
+                            return systemRunner.run(command, args, options);
+                        }
+                        if (args[0] === "auth") return "fixture-token";
+                        assert.equal(args[2], repo.hostname);
+                        const method = args[4]!;
+                        const endpoint = args[5]!;
+                        if (endpoint === "user") return JSON.stringify({ id: 7, login: "fixture-user" });
+                        if (endpoint === `repos/${repo.slug}`) return JSON.stringify({ full_name: repo.slug });
+                        if (endpoint === `repos/${repo.slug}/branches/dev`) {
+                            return JSON.stringify({ commit: { sha: base.implementation.sourceBinding.base } });
+                        }
+                        if (endpoint === `repos/${repo.slug}/pulls` && method === "POST") {
+                            prCreatePosts++;
+                            events.push("pr-create");
+                            const payload = JSON.parse(options.input || "{}") as { title: string; head: string; base: string; body: string };
+                            createdPr = {
+                                number: 77,
+                                state: "open",
+                                merged_at: null,
+                                title: payload.title,
+                                body: payload.body,
+                                labels: prLabels,
+                                html_url: `https://${repo.hostname}/${repo.slug}/pull/77`,
+                                user: { id: 7, login: "fixture-user" },
+                                head: { ref: payload.head, sha: git(base.repoDir, `--git-dir=${base.bare}`, "rev-parse", `refs/heads/${payload.head}`), repo: { full_name: repo.slug } },
+                                base: { ref: payload.base, repo: { full_name: repo.slug } },
+                            };
+                            return JSON.stringify(createdPr);
+                        }
+                        if (endpoint.startsWith(`repos/${repo.slug}/pulls?`)) {
+                            return JSON.stringify(createdPr ? [{ number: 77 }] : []);
+                        }
+                        if (endpoint === `repos/${repo.slug}/pulls/77`) {
+                            events.push("pr-verify");
+                            return JSON.stringify(createdPr);
+                        }
+                        if (endpoint === `repos/${repo.slug}/labels?per_page=100` && method === "GET") {
+                            events.push("repo-labels-get");
+                            if (scenario === "repo-labels-list-failed") {
+                                throw new FactoryError("provider_command_failed", "HTTP 500: Internal Server Error", 502);
+                            }
+                            return JSON.stringify(repoLabels);
+                        }
+                        if (endpoint === `repos/${repo.slug}/issues/77/labels?per_page=100` && method === "GET") {
+                            events.push("pr-labels-get");
+                            return JSON.stringify(prLabels);
+                        }
+                        if (endpoint === `repos/${repo.slug}/issues/77/labels` && method === "POST") {
+                            events.push("pr-labels-post");
+                            if (scenario === "permission-denied") {
+                                throw new FactoryError("provider_command_failed", "HTTP 403: Resource not accessible by integration", 502);
+                            }
+                            const body = JSON.parse(options.input || "{}") as { labels: string[] };
+                            if (scenario === "factory-post-rejected" && body.labels.some((name) => name.toLowerCase() === SOFTWARE_FACTORY_PR_LABEL)) {
+                                throw new FactoryError("provider_command_failed", "HTTP 422: Validation Failed", 502);
+                            }
+                            postedLabels.push(body.labels);
+                            prLabels = [...prLabels, ...body.labels.map((name) => ({ name }))];
+                            return JSON.stringify(prLabels);
+                        }
+                        throw new Error(`Unexpected GitHub endpoint: ${method} ${endpoint}`);
+                    },
+                });
+
+                const scenarioItem: PlannedItem = scenario === "apply-patch"
+                    ? { ...item, title: "Fix compatibility regression" }
+                    : item;
+                const binding = await provider.prepareLocalPublication(base.localConfig, scenarioItem, wi, base.marker, base.implementation);
+                const receipt = await provider.publishLocal(base.localConfig, scenarioItem, wi, base.marker, base.implementation, binding);
+                assert.equal(object(receipt, "Verified receipt").prNumber, 77, `${repo.hostname}:${scenario}`);
+                assert.equal(prCreatePosts, 1, `${repo.hostname}:${scenario}`);
+
+                // Label operations must run strictly after findLocalPublication verifies the PR receipt.
+                const verifyIndex = events.indexOf("pr-verify");
+                const firstLabelIndex = events.findIndex((event) => event.includes("labels"));
+                if (firstLabelIndex >= 0) {
+                    assert.ok(verifyIndex >= 0 && firstLabelIndex > verifyIndex, `${repo.hostname}:${scenario} labeled before verification: ${events.join(",")}`);
+                }
+
+                if (scenario === "apply-minor") {
+                    assert.deepEqual(postedLabels, [[SOFTWARE_FACTORY_PR_LABEL], ["changelog:minor"]], repo.hostname);
+                } else if (scenario === "apply-patch") {
+                    assert.deepEqual(postedLabels, [[SOFTWARE_FACTORY_PR_LABEL], ["changelog:patch"]], repo.hostname);
+                } else if (scenario === "no-changelog-labels" || scenario === "preserve-existing" || scenario === "repo-labels-list-failed") {
+                    assert.deepEqual(postedLabels, [[SOFTWARE_FACTORY_PR_LABEL]], `${repo.hostname}:${scenario}`);
+                } else if (scenario === "canonical-casing") {
+                    assert.deepEqual(postedLabels, [["Software-Factory"], ["changelog:minor"]], repo.hostname);
+                } else if (scenario === "factory-post-rejected") {
+                    assert.deepEqual(postedLabels, [["changelog:minor"]], repo.hostname);
+                } else {
+                    assert.deepEqual(postedLabels, [], `${repo.hostname}:${scenario}`);
+                }
+
+                // Exercise publishRepair idempotency and error resilience on the verified PR.
+                if (scenario === "apply-minor" || scenario === "permission-denied" || scenario === "preserve-existing") {
+                    const postsBeforeRepair = postedLabels.length;
+                    const repairRoot = path.join(base.f.workspace, `repair-${scenario}`);
+                    git(base.repoDir, "worktree", "add", "--detach", repairRoot, binding.headSha);
+                    const repairFiles: RepairPublicationInput["files"] = [{ path: "A.kt", action: "write", content: "class A { fun value() = \"repaired\" }\n" }];
+                    writeFileSync(path.join(repairRoot, "A.kt"), repairFiles[0]!.content);
+                    const repairInput: RepairPublicationInput = {
+                        localPath: `repair-${scenario}`, expectedHead: binding.headSha, summary: "Repair compatibility",
+                        files: repairFiles, source: capturePublicationSource(repairRoot, { id: "A", baseBranch: "dev" }, { files: repairFiles }),
+                    };
+                    const repairHead = await provider.prepareRepair(base.localConfig.repositories.broker!, repairInput);
+                    const repairReceipt = await provider.publishRepair(base.localConfig, scenarioItem, wi, base.marker, binding, repairInput, repairHead, async () => {});
+                    assert.equal(object(repairReceipt, "Verified repair receipt").prNumber, 77, `${repo.hostname}:${scenario}:repair`);
+                    assert.equal(postedLabels.length, postsBeforeRepair, `${repo.hostname}:${scenario}:repair must not duplicate labels`);
+                }
+            } finally {
+                base.cleanup();
+            }
+        }
+    }
+});
+
+test("Azure DevOps PR publication and repair attach software-factory label best-effort without affecting PR creation", async () => {
+    for (const scenario of ["apply-label", "already-on-created", "already-on-get", "inactive-reapply", "get-permission-denied", "post-permission-denied"] as const) {
+        const repo: RepositoryTarget = {
+            provider: "ado", hostname: "dev.azure.com", slug: "boards-org/Engineering/broker",
+            baseBranch: "dev", account: "", localPath: "broker",
+        };
+        const base = publicationFixture(repo);
         try {
-            let repoLabels: { name: string }[] = [{ name: "changelog:minor" }, { name: "changelog:patch" }, { name: "bug" }];
-            let prLabels: { name: string }[] = [];
-            const postedLabels: string[][] = [];
-            if (scenario === "no-changelog-labels") repoLabels = [{ name: "bug" }, { name: "documentation" }];
-            if (scenario === "preserve-existing") prLabels = [{ name: "changelog:none" }];
+            const publisher = "11111111-1111-1111-1111-111111111111";
+            let prLabels: { id?: string; name: string; active?: boolean }[] = [];
+            if (scenario === "already-on-created") prLabels = [{ id: "1", name: "Software-Factory", active: true }];
+            if (scenario === "already-on-get") prLabels = [{ id: "1", name: "SOFTWARE-FACTORY", active: true }];
+            if (scenario === "inactive-reapply") prLabels = [{ id: "1", name: "software-factory", active: false }];
 
-            let createdPr: Record<string, unknown> | null = null;
-            const provider = new ExternalProvider({
+            const postedLabels: unknown[] = [];
+            const events: string[] = [];
+            let prCreatePosts = 0;
+            let prCreateBody: Record<string, unknown> | null = null;
+            let pr: {
+                pullRequestId: number; status: string; repository: { id: string };
+                createdBy: { id: string }; sourceRefName: string; targetRefName: string;
+                lastMergeSourceCommit: { commitId: string }; description: string;
+            } | null = null;
+
+            const runner: CommandRunner = {
                 run: async (command, args, options = {}) => {
-                    if (command === "git") {
-                        if (args[0]?.startsWith("--git-dir=") && args[1] === "push") {
-                            const remoteIndex = args.indexOf(base.origin);
-                            assert.ok(remoteIndex >= 0);
-                            const rewritten = [...args];
-                            rewritten[remoteIndex] = base.bare;
-                            return systemRunner.run(command, rewritten, options);
+                    if (command === "az") return "fixture-ado-token";
+                    if (command === "git" && args[0]?.startsWith("--git-dir=") && args[1] === "push") {
+                        const remoteIndex = args.indexOf(base.origin);
+                        assert.ok(remoteIndex >= 0);
+                        const rewritten = [...args];
+                        rewritten[remoteIndex] = base.bare;
+                        const output = await systemRunner.run(command, rewritten, options);
+                        if (pr) {
+                            pr.lastMergeSourceCommit.commitId = git(base.repoDir, `--git-dir=${base.bare}`, "rev-parse", pr.sourceRefName);
                         }
-                        return systemRunner.run(command, args, options);
+                        return output;
                     }
-                    if (args[0] === "auth") return "fixture-token";
-                    const method = args[4]!;
-                    const endpoint = args[5]!;
-                    if (endpoint === "user") return JSON.stringify({ id: 7, login: "fixture-user" });
-                    if (endpoint === "repos/example/broker") return JSON.stringify({ full_name: "example/broker" });
-                    if (endpoint === "repos/example/broker/branches/dev") {
-                        return JSON.stringify({ commit: { sha: base.implementation.sourceBinding.base } });
-                    }
-                    if (endpoint === "repos/example/broker/pulls" && method === "POST") {
-                        const payload = JSON.parse(options.input || "{}") as { title: string; head: string; base: string; body: string };
-                        createdPr = {
-                            number: 77,
-                            state: "open",
-                            merged_at: null,
-                            title: payload.title,
-                            body: payload.body,
-                            labels: prLabels,
-                            html_url: "https://msft.ghe.com/example/broker/pull/77",
-                            user: { id: 7, login: "fixture-user" },
-                            head: { ref: payload.head, sha: git(base.repoDir, `--git-dir=${base.bare}`, "rev-parse", `refs/heads/${payload.head}`), repo: { full_name: "example/broker" } },
-                            base: { ref: payload.base, repo: { full_name: "example/broker" } },
-                        };
-                        return JSON.stringify(createdPr);
-                    }
-                    if (endpoint.startsWith("repos/example/broker/pulls?")) {
-                        return JSON.stringify(createdPr ? [{ number: 77 }] : []);
-                    }
-                    if (endpoint === "repos/example/broker/pulls/77") {
-                        return JSON.stringify(createdPr);
-                    }
-                    if (endpoint === "repos/example/broker/labels?per_page=100" && method === "GET") {
-                        return JSON.stringify(repoLabels);
-                    }
-                    if (endpoint === "repos/example/broker/issues/77/labels?per_page=100" && method === "GET") {
-                        return JSON.stringify(prLabels);
-                    }
-                    if (endpoint === "repos/example/broker/issues/77/labels" && method === "POST") {
-                        if (scenario === "permission-denied") {
-                            throw new FactoryError("provider_command_failed", "HTTP 403: Resource not accessible by integration", 502);
-                        }
-                        const body = JSON.parse(options.input || "{}") as { labels: string[] };
-                        postedLabels.push(body.labels);
-                        prLabels = [...prLabels, ...body.labels.map((name) => ({ name }))];
-                        return JSON.stringify(prLabels);
-                    }
-                    throw new Error(`Unexpected GitHub endpoint: ${method} ${endpoint}`);
+                    return systemRunner.run(command, args, options);
                 },
-            });
+            };
 
-            const scenarioItem: PlannedItem = scenario === "apply-patch"
-                ? { ...item, title: "Fix compatibility regression" }
-                : item;
-            const binding = await provider.prepareLocalPublication(base.localConfig, scenarioItem, wi, base.marker, base.implementation);
-            const receipt = await provider.publishLocal(base.localConfig, scenarioItem, wi, base.marker, base.implementation, binding);
-            assert.equal(object(receipt, "Verified receipt").prNumber, 77, scenario);
+            const fetcher: typeof fetch = async (input, init) => {
+                const url = new URL(String(input));
+                const method = init?.method || "GET";
+                const prefix = "/boards-org/Engineering/_apis/git/repositories/broker";
+                if (url.pathname === "/boards-org/_apis/connectionData") {
+                    return Response.json({ authenticatedUser: { id: publisher }, authorizedUser: { id: publisher } });
+                }
+                if (url.pathname === prefix && method === "GET") {
+                    return Response.json({ id: "repository-id", name: "broker", project: { name: "Engineering" } });
+                }
+                if (url.pathname === `${prefix}/refs`) {
+                    return Response.json({ value: [{ name: "refs/heads/dev", objectId: base.implementation.sourceBinding.base }] });
+                }
+                if (url.pathname === `${prefix}/pullrequests` && method === "POST") {
+                    prCreatePosts++;
+                    events.push("pr-create");
+                    const submitted = JSON.parse(String(init?.body)) as Record<string, unknown>;
+                    prCreateBody = submitted;
+                    const sha = git(base.repoDir, `--git-dir=${base.bare}`, "rev-parse", String(submitted.sourceRefName));
+                    pr = {
+                        pullRequestId: 77, status: "active", repository: { id: "repository-id" },
+                        createdBy: { id: publisher }, sourceRefName: String(submitted.sourceRefName),
+                        targetRefName: String(submitted.targetRefName), lastMergeSourceCommit: { commitId: sha },
+                        description: String(submitted.description),
+                    };
+                    return Response.json({
+                        pullRequestId: 77,
+                        ...(scenario === "already-on-created" || scenario === "inactive-reapply" ? { labels: prLabels } : {}),
+                    });
+                }
+                if (url.pathname === `${prefix}/pullrequests` && method === "GET") {
+                    return Response.json({ value: pr ? [{ pullRequestId: pr.pullRequestId }] : [] });
+                }
+                if (url.pathname === `${prefix}/pullrequests/77` && method === "GET") {
+                    events.push("pr-verify");
+                    return Response.json(pr);
+                }
+                if (url.pathname === `${prefix}/pullrequests/77/workitems` && method === "GET") {
+                    return Response.json({ value: [{ id: 42 }] });
+                }
+                if (url.pathname === `${prefix}/pullrequests/77/labels` && method === "GET") {
+                    assert.equal(url.searchParams.get("api-version"), "7.1");
+                    events.push("pr-labels-get");
+                    if (scenario === "get-permission-denied") {
+                        return new Response("Forbidden", { status: 403 });
+                    }
+                    return Response.json({ count: prLabels.length, value: prLabels });
+                }
+                if (url.pathname === `${prefix}/pullrequests/77/labels` && method === "POST") {
+                    assert.equal(url.searchParams.get("api-version"), "7.1");
+                    events.push("pr-labels-post");
+                    if (scenario === "post-permission-denied") {
+                        return new Response("Forbidden", { status: 403 });
+                    }
+                    const payload = JSON.parse(String(init?.body)) as { name: string };
+                    postedLabels.push(payload);
+                    prLabels = [{ id: "2", name: payload.name, active: true }];
+                    return Response.json({ id: "2", name: payload.name, active: true });
+                }
+                throw new Error(`Unexpected ADO endpoint: ${method} ${url.pathname}`);
+            };
 
-            if (scenario === "apply-minor") {
-                assert.deepEqual(postedLabels, [["changelog:minor"]]);
-            } else if (scenario === "apply-patch") {
-                assert.deepEqual(postedLabels, [["changelog:patch"]]);
+            const provider = new ExternalProvider(runner, fetcher);
+            const binding = await provider.prepareLocalPublication(base.localConfig, item, wi, base.marker, base.implementation);
+            const receipt = await provider.publishLocal(base.localConfig, item, wi, base.marker, base.implementation, binding);
+            assert.equal(object(receipt, "Verified ADO receipt").prNumber, 77, scenario);
+            assert.equal(prCreatePosts, 1, `${scenario}: must not retry PR creation`);
+            assert.equal("labels" in (prCreateBody ?? {}), false, `${scenario}: PR creation body must omit labels`);
+
+            // Labels must run strictly after findLocalPublication receipt verification.
+            const verifyIndex = events.indexOf("pr-verify");
+            const firstLabelIndex = events.findIndex((event) => event.includes("labels"));
+            if (firstLabelIndex >= 0) {
+                assert.ok(verifyIndex >= 0 && firstLabelIndex > verifyIndex, `${scenario}: labeled before verification: ${events.join(",")}`);
+            }
+
+            if (scenario === "apply-label" || scenario === "inactive-reapply") {
+                assert.deepEqual(postedLabels, [{ name: SOFTWARE_FACTORY_PR_LABEL }], scenario);
             } else {
                 assert.deepEqual(postedLabels, [], scenario);
+            }
+            if (scenario === "already-on-created") {
+                assert.equal(events.includes("pr-labels-get"), false, "short-circuit when created.labels already includes active software-factory");
+            }
+
+            // Exercise publishRepair on ADO: idempotent when already tagged, attaches if missing, never fails on 403.
+            if (scenario === "apply-label" || scenario === "post-permission-denied") {
+                const repairRoot = path.join(base.f.workspace, `ado-repair-${scenario}`);
+                git(base.repoDir, "worktree", "add", "--detach", repairRoot, binding.headSha);
+                const repairFiles: RepairPublicationInput["files"] = [{ path: "A.kt", action: "write", content: "class A { fun value() = \"repaired\" }\n" }];
+                writeFileSync(path.join(repairRoot, "A.kt"), repairFiles[0]!.content);
+                const repairInput: RepairPublicationInput = {
+                    localPath: `ado-repair-${scenario}`, expectedHead: binding.headSha, summary: "Repair compatibility",
+                    files: repairFiles, source: capturePublicationSource(repairRoot, { id: "A", baseBranch: "dev" }, { files: repairFiles }),
+                };
+                const repairHead = await provider.prepareRepair(base.localConfig.repositories.broker!, repairInput);
+                const repairReceipt = await provider.publishRepair(base.localConfig, item, wi, base.marker, binding, repairInput, repairHead, async () => {});
+                assert.equal(object(repairReceipt, "Verified ADO repair receipt").prNumber, 77, `${scenario}:repair`);
+                assert.equal(prCreatePosts, 1, `${scenario}:repair must not create duplicate PRs`);
+                if (scenario === "apply-label") {
+                    assert.deepEqual(postedLabels, [{ name: SOFTWARE_FACTORY_PR_LABEL }], "repair must skip duplicate ADO label POST");
+                } else {
+                    assert.deepEqual(postedLabels, [], "repair must tolerate ADO label permission errors");
+                }
+            }
+
+            // Also verify publishRepair attaches software-factory on an ADO PR that does not yet have it.
+            if (scenario === "already-on-get") {
+                prLabels = [];
+                const repairRoot = path.join(base.f.workspace, "ado-repair-missing-label");
+                git(base.repoDir, "worktree", "add", "--detach", repairRoot, binding.headSha);
+                const repairFiles: RepairPublicationInput["files"] = [{ path: "A.kt", action: "write", content: "class A { fun value() = \"repaired\" }\n" }];
+                writeFileSync(path.join(repairRoot, "A.kt"), repairFiles[0]!.content);
+                const repairInput: RepairPublicationInput = {
+                    localPath: "ado-repair-missing-label", expectedHead: binding.headSha, summary: "Repair compatibility",
+                    files: repairFiles, source: capturePublicationSource(repairRoot, { id: "A", baseBranch: "dev" }, { files: repairFiles }),
+                };
+                const repairHead = await provider.prepareRepair(base.localConfig.repositories.broker!, repairInput);
+                const repairReceipt = await provider.publishRepair(base.localConfig, item, wi, base.marker, binding, repairInput, repairHead, async () => {});
+                assert.equal(object(repairReceipt, "Verified ADO repair receipt").prNumber, 77);
+                assert.deepEqual(postedLabels, [{ name: SOFTWARE_FACTORY_PR_LABEL }]);
             }
         } finally {
             base.cleanup();

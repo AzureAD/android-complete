@@ -240,6 +240,8 @@ const GITHUB_AUTH_ENV_KEYS = new Set([
     "GH_HOST",
 ]);
 
+export const SOFTWARE_FACTORY_PR_LABEL = "software-factory";
+
 export function stripGitHubAuthEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {};
     for (const [key, value] of Object.entries(baseEnv)) {
@@ -881,11 +883,9 @@ export class ExternalProvider implements Provider {
         });
         const receipt = await this.findLocalPublication(config, item, workItem, marker, { ...original, headSha });
         if (!receipt) throw new FactoryError("reconciliation_required", "The repair push could not be verified. Do not resend it.", 409);
-        if (repo.provider === "github") {
-            const prNumber = Number(object(receipt, "Verified repair publication").prNumber);
-            if (Number.isSafeInteger(prNumber) && prNumber > 0) {
-                await this.applyDefaultChangelogLabel(repo, prNumber, item);
-            }
+        const prNumber = Number(object(receipt, "Verified repair publication").prNumber);
+        if (Number.isSafeInteger(prNumber) && prNumber > 0) {
+            await this.applyPublicationLabels(repo, prNumber, item);
         }
         return receipt;
     }
@@ -1214,14 +1214,13 @@ export class ExternalProvider implements Provider {
         ].join("\n");
         const title = new RegExp(`\\bAB#${workItem.adoId}(?!\\d)`).test(item.title) ? item.title : `${item.title} (Fixes AB#${workItem.adoId})`;
         let createdNumber: number;
+        let createdLabels: unknown;
         if (repo.provider === "github") {
             const created = object(await this.github(repo, `repos/${repo.slug}/pulls`, "POST", {
                 title, head: binding.branch, base: repo.baseBranch, body,
             }), "Created GitHub PR");
             createdNumber = Number(created.number);
-            if (Number.isSafeInteger(createdNumber) && createdNumber > 0) {
-                await this.applyDefaultChangelogLabel(repo, createdNumber, item, created.labels);
-            }
+            createdLabels = created.labels;
         } else {
             const [organization, project, repository] = repo.slug.split("/");
             if (!organization || !project || !repository) throw new FactoryError("invalid_configuration", "ADO repository mapping is incomplete.");
@@ -1230,16 +1229,26 @@ export class ExternalProvider implements Provider {
                 title, description: body, workItemRefs: [{ id: String(workItem.adoId) }],
             }), "Created ADO PR");
             createdNumber = Number(created.pullRequestId);
+            createdLabels = created.labels;
         }
         const receipt = await this.findLocalPublication(config, item, workItem, marker, binding);
         if (!receipt || !Number.isSafeInteger(createdNumber) || createdNumber <= 0 ||
             object(receipt, "Verified publication").prNumber !== createdNumber) {
             throw new FactoryError("reconciliation_required", "The created PR could not be verified against its reviewed commit. Do not retry publication.", 409);
         }
+        await this.applyPublicationLabels(repo, createdNumber, item, createdLabels);
         return receipt;
     }
 
-    private async applyDefaultChangelogLabel(repo: RepositoryTarget, prNumber: number, item: PlannedItem, existingPrLabels?: unknown): Promise<void> {
+    private async applyPublicationLabels(repo: RepositoryTarget, prNumber: number, item: PlannedItem, existingPrLabels?: unknown): Promise<void> {
+        if (repo.provider === "github") {
+            await this.applyGitHubPublicationLabels(repo, prNumber, item, existingPrLabels);
+            return;
+        }
+        await this.applyAdoPublicationLabels(repo, prNumber, existingPrLabels);
+    }
+
+    private async applyGitHubPublicationLabels(repo: RepositoryTarget, prNumber: number, item: PlannedItem, existingPrLabels?: unknown): Promise<void> {
         const extractLabelNames = (entries: unknown): string[] =>
             Array.isArray(entries)
                 ? entries
@@ -1250,28 +1259,90 @@ export class ExternalProvider implements Provider {
                       )
                       .filter(Boolean)
                 : [];
-        const hasChangelogLabel = (entries: unknown): boolean =>
-            extractLabelNames(entries).some((name) => name.toLowerCase().startsWith("changelog:"));
+        const hasChangelogLabel = (names: string[]): boolean =>
+            names.some((name) => name.toLowerCase().startsWith("changelog:"));
+        const hasFactoryLabel = (names: string[]): boolean =>
+            names.some((name) => name.toLowerCase() === SOFTWARE_FACTORY_PR_LABEL);
+
+        const initialLabels = Array.isArray(existingPrLabels) ? extractLabelNames(existingPrLabels) : null;
+        const needsFactory = !(initialLabels && hasFactoryLabel(initialLabels));
+        const needsChangelog = !(initialLabels && hasChangelogLabel(initialLabels));
+        if (!needsFactory && !needsChangelog) return;
+
+        let currentLabels: string[] | null = null;
         try {
-            if (Array.isArray(existingPrLabels) && hasChangelogLabel(existingPrLabels)) return;
+            const fetched = await this.github(repo, `repos/${repo.slug}/issues/${prNumber}/labels?per_page=100`);
+            if (Array.isArray(fetched)) currentLabels = extractLabelNames(fetched);
+        } catch {
+            // Best-effort PR label lookup; changelog tagging requires verified current labels while software-factory can still be attempted.
+        }
+
+        const shouldApplyFactory = needsFactory && !(currentLabels && hasFactoryLabel(currentLabels));
+        const shouldCheckChangelog = needsChangelog && currentLabels !== null && !hasChangelogLabel(currentLabels);
+        if (!shouldApplyFactory && !shouldCheckChangelog) return;
+
+        let available: Map<string, string> | null = null;
+        try {
             const labels = await this.github(repo, `repos/${repo.slug}/labels?per_page=100`);
-            if (!Array.isArray(labels)) return;
-            const available = new Map<string, string>();
-            for (const name of extractLabelNames(labels)) {
-                const lower = name.toLowerCase();
-                if (!available.has(lower)) available.set(lower, name);
+            if (Array.isArray(labels)) {
+                available = new Map<string, string>();
+                for (const name of extractLabelNames(labels)) {
+                    const lower = name.toLowerCase();
+                    if (!available.has(lower)) available.set(lower, name);
+                }
             }
+        } catch {
+            // Best-effort repo label discovery; software-factory tagging still proceeds with its canonical name.
+        }
+
+        if (shouldApplyFactory) {
+            const factoryLabel = available?.get(SOFTWARE_FACTORY_PR_LABEL) ?? SOFTWARE_FACTORY_PR_LABEL;
+            try {
+                await this.github(repo, `repos/${repo.slug}/issues/${prNumber}/labels`, "POST", { labels: [factoryLabel] });
+            } catch {
+                // Best-effort Factory PR tagging; never fail publication or block changelog labeling.
+            }
+        }
+
+        if (shouldCheckChangelog && available) {
             const isPatchScoped = /^(?:\[[^\]]+\]\s*)?(?:fix|bug|hotfix|repair|test|tests|chore)\b/i.test(item.title.trim()) ||
                 (item.files.length > 0 && item.files.every((file) => /(?:^|\/)(?:test|tests|androidTest)\/|Test\.(?:kt|java|ts|js|mjs)$/i.test(file)));
             const preferred = isPatchScoped
                 ? available.get("changelog:patch") ?? available.get("changelog:minor") ?? ""
                 : available.get("changelog:minor") ?? available.get("changelog:patch") ?? "";
-            if (!preferred) return;
-            const currentLabels = await this.github(repo, `repos/${repo.slug}/issues/${prNumber}/labels?per_page=100`);
-            if (!Array.isArray(currentLabels) || hasChangelogLabel(currentLabels)) return;
-            await this.github(repo, `repos/${repo.slug}/issues/${prNumber}/labels`, "POST", { labels: [preferred] });
+            if (preferred) {
+                try {
+                    await this.github(repo, `repos/${repo.slug}/issues/${prNumber}/labels`, "POST", { labels: [preferred] });
+                } catch {
+                    // Best-effort CI hygiene; never fail or trigger reconciliation after PR creation.
+                }
+            }
+        }
+    }
+
+    private async applyAdoPublicationLabels(repo: RepositoryTarget, prNumber: number, existingPrLabels?: unknown): Promise<void> {
+        const hasActiveFactoryLabel = (entries: unknown): boolean =>
+            Array.isArray(entries) && entries.some((entry) =>
+                entry !== null &&
+                typeof entry === "object" &&
+                "name" in entry &&
+                typeof entry.name === "string" &&
+                entry.name.trim().toLowerCase() === SOFTWARE_FACTORY_PR_LABEL &&
+                (!("active" in entry) || entry.active !== false),
+            );
+        try {
+            if (hasActiveFactoryLabel(existingPrLabels)) return;
+            const [organization, project, repository] = repo.slug.split("/");
+            if (!organization || !project || !repository) return;
+            const endpoint = `git/repositories/${segment(repository)}/pullrequests/${prNumber}/labels`;
+            const current = await this.ado(organization, project, endpoint);
+            const currentLabels = current && typeof current === "object" && !Array.isArray(current)
+                ? (current as Record<string, unknown>).value
+                : undefined;
+            if (hasActiveFactoryLabel(currentLabels)) return;
+            await this.ado(organization, project, endpoint, "POST", { name: SOFTWARE_FACTORY_PR_LABEL });
         } catch {
-            // Best-effort CI hygiene; never fail or trigger reconciliation after PR creation.
+            // Best-effort Factory PR tagging; never fail publication or trigger duplicate PR retries.
         }
     }
 
