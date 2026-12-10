@@ -214,6 +214,37 @@ def test_duplicate_normalized_ids_and_cross_provider_build_reuse_block(offline):
     assert "same MRWP build" in P.project_mrwp_ui_results(rc)[2]
 
 
+@pytest.mark.parametrize("suite_name,expected_variant,expected_routing", [
+    # Legacy hyphenated names
+    ("PROD MSAL - RC Broker (API 32)", "prod_msal_rc_broker", "exact_combination"),
+    ("RC MSAL - PROD Broker (API 29)", "rc_msal_prod_broker", "exact_combination"),
+    ("RC MSAL - RC Broker (API 32)", "rc_msal_rc_broker", "exact_combination"),
+    ("LTW, RC MSAL - RC Broker (API 32)", "rc_msal_rc_broker", "ltw_exact_combination"),
+    ("Stress Tests - RC MSAL with RC Broker (API 32)", "rc_msal_rc_broker", "stress_exact_combination"),
+    ("PROD MSAL - RC BrokerHost (API 32)", "prod_msal_rc_broker", "brokerhost_explicit_rollup"),
+    # Current MRWP slash + Ui Automation names
+    ("PROD MSAL / RC Broker Ui Automation", "prod_msal_rc_broker", "exact_combination"),
+    ("RC MSAL / PROD Broker Ui Automation", "rc_msal_prod_broker", "exact_combination"),
+    ("RC MSAL / RC Broker Ui Automation", "rc_msal_rc_broker", "exact_combination"),
+    ("PROD MSAL / RC BrokerHost Ui Automation", "prod_msal_rc_broker", "brokerhost_explicit_rollup"),
+    ("RC ADAL / RC Broker Ui Automation", "rc_msal_rc_broker", "adal_exact_combination"),
+    ("RC MSAL / RC Broker Ui Automation (Firebase, API30+, LTW, Attempt 2)", "rc_msal_rc_broker", "ltw_exact_combination"),
+    ("RC MSAL / RC Broker Ui Automation (Firebase, API30+, Stress, Attempt 2)", "rc_msal_rc_broker", "stress_exact_combination"),
+    # Future formatting / casing / separator variations
+    ("prod msal with rc broker UI Automation (API 35)", "prod_msal_rc_broker", "exact_combination"),
+    ("RC_MSAL_PROD_Broker UI Tests # 20261210.1", "rc_msal_prod_broker", "exact_combination"),
+    # Negative / ambiguous names must NOT be guessed
+    ("Unrecognized UI Automation (API 35)", None, "unknown_suite_variant"),
+    ("Lab Api Tests", None, "unknown_suite_variant"),
+    ("PROD MSAL UI Automation", None, "unknown_suite_variant"),
+    ("PROD MSAL / PROD Broker Ui Automation", None, "unknown_suite_variant"),
+])
+def test_route_suite_resilient_to_naming_and_separator_changes(suite_name, expected_variant, expected_routing):
+    from tools.ui_mapping import route_suite
+    assert route_suite(suite_name) == (expected_variant, expected_routing)
+
+
+
 def test_rerun_clears_generated_failures_but_preserves_human_work(offline, monkeypatch):
     st = state_for(current_rc(ecs={PROD: [("test_100_X", "Failed")]}))
     plan_stub(monkeypatch, [point(100)])
