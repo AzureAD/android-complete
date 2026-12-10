@@ -187,23 +187,38 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     ui_rec = st.get_step("build_verify", "auth_ecs_ui")
     suites = auth_test.get("suites") if isinstance(auth_test.get("suites"), dict) else {}
     suite_parts: list[str] = []
+    suite_chips: list[dict[str, str]] = []
     any_suite_below_90 = False
-    for s_name, s_val in suites.items():
+    any_suite_warn = False
+    auth_thr = float(coords.gate("auth_ui_pass_pct"))
+    for s_name in P.AUTH_UI_SUITES:
+        s_val = suites.get(s_name)
+        short = "E2E" if "uiautomator" in s_name.lower() or "e2e" in s_name.lower() else "Monthly"
         if isinstance(s_val, dict):
             p = s_val.get("passed")
             t = s_val.get("total")
             if isinstance(p, int) and isinstance(t, int) and t > 0:
                 pct = round(100.0 * p / t, 1)
-                if pct < 90.0:
+                if pct < auth_thr:
                     any_suite_below_90 = True
-                short = "E2E" if "uiautomator" in s_name.lower() or "e2e" in s_name.lower() else "Monthly"
+                    tone = "danger"
+                elif p < t:
+                    any_suite_warn = True
+                    tone = "warn"
+                else:
+                    tone = "ok"
                 suite_parts.append(f"{short} {pct:g}%")
+                suite_chips.append({"label": f"{short} {pct:g}%", "tone": tone})
+            elif ui_run_id:
+                any_suite_below_90 = True
+                suite_parts.append(f"{short} no result")
+                suite_chips.append({"label": f"{short}: no result", "tone": "danger"})
     if ui_rec.status == "blocked" or any_suite_below_90:
         ui_chip = {"text": "Attention", "tone": "danger"}
     elif ui_rec.status == "in_flight":
         ui_chip = {"text": "Running", "tone": "active"}
     elif ui_rec.status == "done" or ui_run_id:
-        ui_chip = {"text": "Passed", "tone": "ok"}
+        ui_chip = {"text": "Passed" if not any_suite_warn else "≥90% Pass", "tone": "ok" if not any_suite_warn else "warn"}
     else:
         ui_chip = {"text": "Pending", "tone": "muted"}
 
@@ -213,6 +228,7 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         "chip": ui_chip,
         "primary": f"#{ui_run_id}" if ui_run_id else "—",
         "url": auth_test.get("url") or _one_url(ui_run_id),
+        "suites": suite_chips,
         "sub": " · ".join(suite_parts) if suite_parts else (ui_rec.note[:48] if ui_rec.note else "Depends on Auth ECS"),
     }
 

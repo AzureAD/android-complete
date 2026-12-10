@@ -984,7 +984,15 @@ export class ReleasesController {
           <span class="mini-chip ${chipToneClass(c4.chip?.tone)}">${escapeHtml(c4.chip?.text || 'Pending')}</span>
         </div>
         <div class="artifact-val">${renderPrimaryLink(c4.primary, c4.url)}</div>
-        <div class="artifact-sub"><span>${escapeHtml(c4.sub || '')}</span></div>
+        <div class="artifact-sub" style="margin-top:4px;gap:4px">
+          ${
+            Array.isArray(c4.suites) && c4.suites.length > 0
+              ? c4.suites
+                  .map((s) => `<span class="mini-chip ${chipToneClass(s.tone)}">${escapeHtml(s.label)}</span>`)
+                  .join('')
+              : `<span>${escapeHtml(c4.sub || '')}</span>`
+          }
+        </div>
       </div>
 
       <!-- 5. SDK & App Versions -->
@@ -4598,15 +4606,22 @@ export class ReleasesController {
             override_threshold: overrideThreshold,
             review_hash: reviewHash,
           },
-          `Approved gate ${stepKey}`
+          `Approved gate ${stepKey}`,
+          { triggerBtn: approveGateBtn, busyLabel: `Approving ${step.id} & advancing next phase…` }
         );
         return;
       }
 
       // Deny Gate
-      if (e.target.closest('[data-step-deny-gate]')) {
+      const denyGateBtn = e.target.closest('[data-step-deny-gate]');
+      if (denyGateBtn) {
         const comment = document.getElementById('gateCommentInput')?.value?.trim() || 'Denied in Release Console';
-        await this.runAction('deny_gate', { phase: phase.id, step: step.id, comment }, `Denied gate ${stepKey}`);
+        await this.runAction(
+          'deny_gate',
+          { phase: phase.id, step: step.id, comment },
+          `Denied gate ${stepKey}`,
+          { triggerBtn: denyGateBtn, busyLabel: `Denying ${step.id}…` }
+        );
         return;
       }
 

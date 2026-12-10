@@ -780,9 +780,16 @@ def compose_full_rc_report(context) -> dict:
     failures = ((model.get("ui_evidence") or {}).get("failures")) or []
     auth_leg = R.auth_leg_summary(model, auth)
 
+    auth_suites = ((model.get("auth") or {}).get("test") or {}).get("suites") or {}
+    auth_passed = sum(((auth_suites.get(n) or {}).get("passed") or 0) for n in A.AUTH_UI_SUITES)
+    auth_failed = sum(((auth_suites.get(n) or {}).get("failed") or 0) for n in A.AUTH_UI_SUITES)
+    auth_total = auth_passed + auth_failed
+
     def _leg_status(leg_sum: dict, is_auth: bool = False) -> str:
         if is_auth:
-            return "clean" if leg_sum.get("verdict") == "clean" else "attention"
+            if leg_sum.get("verdict") != "clean":
+                return "attention"
+            return "warn" if auth_failed > 0 else "clean"
         if not leg_sum.get("available"):
             return "attention"
         if leg_sum.get("failed") == 0:
@@ -793,6 +800,12 @@ def compose_full_rc_report(context) -> dict:
     mrwp_local_id = ((model.get("mrwp") or {}).get("Local") or {}).get("run_id")
     auth_build_id = ((model.get("auth") or {}).get("build") or {}).get("run_id")
     auth_test_id = ((model.get("auth") or {}).get("test") or {}).get("run_id")
+    auth_worst = auth_leg.get("worst")
+    auth_triage_summary = (
+        f"{auth_worst[1]:.1f}% pass (UI) ({auth_failed} failed / {auth_total} distinct UI tests)"
+        if auth_worst and auth_worst[1] is not None and auth_total > 0
+        else f"Authenticator ECS: {_auth_summary_line(model, auth)}"
+    )
 
     leg_summaries = {
         "local": {
@@ -813,7 +826,7 @@ def compose_full_rc_report(context) -> dict:
         },
         "authenticator": {
             "status": _leg_status(auth_leg, is_auth=True),
-            "summary": f"Authenticator ECS: {_auth_summary_line(model, auth)}",
+            "summary": auth_triage_summary,
             "links": [
                 *(
                     [{"name": f"Auth Build #{auth_build_id}", "url": A.auth_build_url(auth_build_id)}]

@@ -184,6 +184,16 @@ export function createAppServer({
 
     // GET /api/releases
     if (req.method === 'GET' && pathname === '/api/releases') {
+      if (releases.activeUserActions > 0) {
+        const cached = releases.getCachedListReleases?.();
+        if (cached) {
+          return sendJson(res, 200, {
+            ...cached,
+            busy: true,
+            scheduler: releases.getSchedulerState(),
+          });
+        }
+      }
       const data = await releases.call('list_releases', {}, { emitUpdates: false });
       return sendJson(res, 200, {
         ...data,

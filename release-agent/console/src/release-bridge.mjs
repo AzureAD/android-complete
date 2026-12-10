@@ -402,6 +402,12 @@ const LONG_RUNNING_RPC_METHODS = new Set([
   'verify_readiness',
   'execute_write',
   'init_release',
+  'approve_gate',
+  'deny_gate',
+  'skip_step',
+  'complete_manually',
+  'queue_auth_ui_tests',
+  'send_partner_update',
 ]);
 
 export class ReleaseBridge extends EventEmitter {
@@ -441,6 +447,7 @@ export class ReleaseBridge extends EventEmitter {
     this.startPromise = null;
 
     this.lastSnapshots = new Map();
+    this.lastListReleases = null;
     this.watcher = null;
     this.watchedPath = null;
     this.watchTimers = new Map();
@@ -674,6 +681,14 @@ export class ReleaseBridge extends EventEmitter {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Timed out waiting for console-rpc '${method}'`));
+        // If a long-running RPC timed out, recycle the wedged single-threaded worker so
+        // subsequent requests don't pile up and time out behind it.
+        if (LONG_RUNNING_RPC_METHODS.has(method) && this.child) {
+          this.emitLog('warn', 'rpc', `Recycling unresponsive Python worker after '${method}' timeout`);
+          try {
+            this.child.kill();
+          } catch {}
+        }
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer, method });
       this.child.stdin.write(line);
@@ -1012,6 +1027,9 @@ export class ReleaseBridge extends EventEmitter {
     }
 
     const snap = res?.snapshot;
+    if (method === 'list_releases' && res?.ok) {
+      this.lastListReleases = res;
+    }
     if (snap && snap.release_id) {
       this._ingestSnapshot(snap, {
         emitReleaseUpdated: emitUpdates && MUTATING_METHODS.has(method),
@@ -1027,6 +1045,10 @@ export class ReleaseBridge extends EventEmitter {
 
   getCachedSnapshot(releaseId) {
     return this.lastSnapshots.get(releaseId) || null;
+  }
+
+  getCachedListReleases() {
+    return this.lastListReleases;
   }
 
   _ingestSnapshot(snapshot, { emitReleaseUpdated = false, reason = 'rpc' } = {}) {

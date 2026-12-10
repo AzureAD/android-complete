@@ -712,6 +712,14 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
             suite_html += f"<p>{T.esc(failure_evidence_error(r))}</p>"
 
         rate_color = _rate_color(summary["fail_pct"])
+        if r.get("complete") is not True or not summary["available"]:
+            mrwp_chip = _chip("INCOMPLETE" if r.get("complete") is not True else "UNAVAILABLE", "#eef0f3", "#475467")
+        elif summary.get("failed") == 0:
+            mrwp_chip = _chip("PASS 100%", "#ecfdf3", "#067647")
+        elif (summary.get("pass_pct") or 0) >= _MRWP_GATE_THRESHOLD:
+            mrwp_chip = _chip("PASS &ge;90%", "#fffaeb", "#b54708")
+        else:
+            mrwp_chip = _chip("HOLD", "#fef3f2", "#b42318")
         return (
             f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0' "
             f"style='border:1px solid #e4e7ec;border-radius:10px;margin:10px 0;'>"
@@ -720,7 +728,7 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
             f"<td style='font-size:15px;font-weight:700;color:#101828;'>MRWP {prov}"
             f"<span style='color:#98a2b3;font-weight:400;font-size:13px;'> &middot; run {r.get('run_id')} "
             f"&middot; {r.get('ran')}/{r.get('total')} stages</span></td>"
-            f"<td align='right'>{_chip('completed' if r.get('complete') is True else 'incomplete', '#eef0f3', '#475467')}</td></tr></table>"
+            f"<td align='right'>{mrwp_chip}</td></tr></table>"
             # Headline uses success; failure counts remain explicit alongside it.
             f"<div style='margin:10px 0 2px;'>"
             f"<span style='font-size:26px;font-weight:800;color:{rate_color};'>{str(summary['pass_pct']) + '%' if summary['available'] else 'unavailable'}</span>"
@@ -745,17 +753,30 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
         t = a.get("test") or {}
         suites = t.get("suites") or {}
         clean = auth["verdict"] == "clean"
-        chip = (_chip("PASS &ge;90%", "#ecfdf3", "#067647") if clean
-                else _chip("HOLD", "#fef3f2", "#b42318"))
+        any_auth_failed = any(((suites.get(n) or {}).get("failed") or 0) > 0 for n in AUTH_UI_SUITES)
+        if clean and not any_auth_failed:
+            chip = _chip("PASS 100%", "#ecfdf3", "#067647")
+        elif clean:
+            chip = _chip("PASS &ge;90%", "#fffaeb", "#b54708")
+        else:
+            chip = _chip("HOLD", "#fef3f2", "#b42318")
         rows = ""
+        total_auth_passed = 0
+        total_auth_failed = 0
         for name in AUTH_UI_SUITES:
             s = suites.get(name) or {}
             present = s.get("present")
             pct = auth_pass_pct(s)
-            ok = present and pct is not None and pct >= AUTH_UI_PASS_THRESHOLD
-            pcol = "#067647" if ok else "#b42318"
             passed, failed = s.get("passed", 0) or 0, s.get("failed", 0) or 0
             denom = passed + failed
+            if present and denom > 0:
+                total_auth_passed += passed
+                total_auth_failed += failed
+            pcol = (
+                _pass_rate_color(pct, failed=failed, threshold=AUTH_UI_PASS_THRESHOLD)
+                if present and pct is not None
+                else "#b42318"
+            )
             disp = ("no result" if not present else
                     f"{pct:.2f}% pass &middot; {_fail_rate(failed, denom)}% fail"
                     if pct is not None else "n/a")
@@ -777,11 +798,18 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
                    f"UI tests {tid} &rsaquo;</a>" if tid else "") + "</div>")
         worst = auth_summary["worst"]
         worst_rate = round(worst[1], 1) if worst and worst[1] is not None else None
+        total_auth_denom = total_auth_passed + total_auth_failed
+        counts_span = (
+            f" &nbsp;&middot;&nbsp; <strong style='color:#12b76a;'>{total_auth_passed}</strong> passed / "
+            f"<strong style='color:#b42318;'>{total_auth_failed}</strong> failed of {total_auth_denom} distinct UI tests"
+            if total_auth_denom > 0 else ""
+        )
         headline = (
             f"<div data-auth-success-rate style='margin:10px 0 2px;'>"
-            f"<span style='font-size:26px;font-weight:800;color:{_rate_color(100 - worst[1])};'>{worst_rate}%</span>"
+            f"<span style='font-size:26px;font-weight:800;color:{_pass_rate_color(worst[1], failed=total_auth_failed, threshold=AUTH_UI_PASS_THRESHOLD)};'>{worst_rate}%</span>"
             f"<span style='font-size:13px;color:#667085;'> UI-automation success rate "
-            f"(worst gated suite: {T.esc(worst[0])})</span></div>"
+            f"(worst gated suite: {T.esc(worst[0])}){counts_span}</span></div>"
+            f"{_split_bar(worst[1])}"
             if worst and worst[1] is not None else
             f"<p style='color:#667085;'>UI-automation success rate unavailable: "
             f"{T.esc(auth_summary['headline'])}</p>")
@@ -818,10 +846,24 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
                 colors = ("#fef3f2", "#b42318")
             text = T.esc(f"MRWP {provider}: {summary['headline']}")
             cells += f"<td style='padding:0 8px 0 0;'>{_chip(text, *colors)}</td>"
-        acol = (("#ecfdf3", "#067647") if auth_summary["verdict"] == "clean" else
-                ("#eef0f3", "#475467") if auth_summary["verdict"] == "unavailable" else ("#fef3f2", "#b42318"))
-        atxt = "Auth ECS: " + ("pass" if auth_summary["verdict"] == "clean" else
-                              "unavailable" if auth_summary["verdict"] == "unavailable" else "HOLD")
+        worst = auth_summary["worst"]
+        auth_suites = ((model.get("auth") or {}).get("test") or {}).get("suites") or {}
+        auth_any_fail = any(
+            ((auth_suites.get(n) or {}).get("failed") or 0) > 0 for n in AUTH_UI_SUITES
+        )
+        if auth_summary["verdict"] == "unavailable":
+            acol = ("#eef0f3", "#475467")
+            atxt = "Auth ECS: unavailable"
+        elif auth_summary["verdict"] == "clean":
+            acol = ("#fffaeb", "#b54708") if auth_any_fail else ("#ecfdf3", "#067647")
+            atxt = (
+                f"Auth ECS: {worst[1]:.1f}% pass (UI)"
+                if worst and worst[1] is not None
+                else "Auth ECS: pass"
+            )
+        else:
+            acol = ("#fef3f2", "#b42318")
+            atxt = "Auth ECS: HOLD"
         cells += f"<td style='padding:0 8px;'>{_chip(atxt, *acol)}</td>"
         return ("<table role='presentation' cellpadding='0' cellspacing='0' style='margin:12px 0 0;'>"
                 f"<tr>{cells}</tr></table>")
@@ -859,15 +901,58 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
                 f"<div style='font-size:12px;color:#98a2b3;'>{summary['detail']}</div>"
                 f"{cat_block}</td>")
         worst = auth_summary["worst"]
-        failure_pct = round(100 - worst[1], 1) if worst and worst[1] is not None else None
+        auth_suites = ((model.get("auth") or {}).get("test") or {}).get("suites") or {}
+        auth_passed = 0
+        auth_failed = 0
+        auth_suite_lines = []
+        for s_name in AUTH_UI_SUITES:
+            s = auth_suites.get(s_name) or {}
+            short_lbl = _auth_suite_label(s_name)
+            passed_s = s.get("passed", 0) or 0
+            failed_s = s.get("failed", 0) or 0
+            denom_s = passed_s + failed_s
+            pct_s = auth_pass_pct(s)
+            if s.get("present") and pct_s is not None and denom_s > 0:
+                auth_passed += passed_s
+                auth_failed += failed_s
+                s_col = _pass_rate_color(pct_s, failed=failed_s, threshold=AUTH_UI_PASS_THRESHOLD)
+                s_pct = (f"{pct_s:.2f}%"
+                         if failed_s and round(pct_s, 1) >= 100.0
+                         else f"{pct_s:.1f}%")
+                auth_suite_lines.append(
+                    f"<div style='font-size:11px;color:#475467;margin-top:2px;'>"
+                    f"{T.esc(short_lbl)}: "
+                    f"<strong style='color:{s_col};'>{s_pct}</strong> "
+                    f"<span style='color:#98a2b3;'>({passed_s}/{denom_s})</span></div>"
+                )
+            else:
+                auth_suite_lines.append(
+                    f"<div style='font-size:11px;color:#475467;margin-top:2px;'>"
+                    f"{T.esc(short_lbl)}: <strong style='color:#b42318;'>no result</strong></div>"
+                )
+        auth_suite_block = (
+            f"<div style='margin-top:6px;padding-top:6px;border-top:1px solid #eef0f3;'>{''.join(auth_suite_lines)}</div>"
+            if auth_suite_lines and model.get("auth") else ""
+        )
+        auth_total = auth_passed + auth_failed
         rate = f"{worst[1]:.1f}%" if worst and worst[1] is not None else "unavailable"
-        detail = f"Worst suite: {worst[0]}" if worst and worst[1] is not None else auth_summary["headline"]
+        auth_color = _pass_rate_color(
+            worst[1] if worst and worst[1] is not None else None,
+            failed=auth_failed if auth_total > 0 else None,
+            threshold=AUTH_UI_PASS_THRESHOLD,
+        )
+        detail = (
+            f"{auth_failed} failed / {auth_total} distinct UI tests"
+            if worst and worst[1] is not None and auth_total > 0
+            else (f"Worst suite: {worst[0]}" if worst and worst[1] is not None else auth_summary["headline"])
+        )
         cells.append(
             f"<td data-result='auth-ecs' width='34%' style='padding:12px 16px;vertical-align:top;'>"
             f"<div style='font-size:13px;font-weight:700;'>Authenticator ECS</div>"
-            f"<div style='font-size:22px;font-weight:800;color:{_rate_color(failure_pct)};'>{rate}</div>"
+            f"<div style='font-size:22px;font-weight:800;color:{auth_color};'>{rate}</div>"
             f"<div style='font-size:12px;color:#667085;'>UI-automation success rate</div>"
-            f"<div style='font-size:12px;color:#98a2b3;'>{T.esc(detail)}</div></td>")
+            f"<div style='font-size:12px;color:#98a2b3;'>{T.esc(detail)}</div>"
+            f"{auth_suite_block}</td>")
         return "".join(cells)
 
     probs = model.get("problems") or []
