@@ -376,6 +376,8 @@ def _pin_suite_configs(pid, sid, configs, identity, record, checkpoint, timeout)
     if not saved or saved["status"] != "applied":
         record["operations"][key] = {"status": "applied", "sha256": digest(body)}
         checkpoint()
+        from orchestrator.progress_log import emit_progress
+        emit_progress(f"Broker plan {pid}: pinned configs {configs} on suite {sid}")
 
 
 def build(dest_name, source, description, record, checkpoint, timeout=120):
@@ -434,6 +436,8 @@ def build(dest_name, source, description, record, checkpoint, timeout=120):
                 "POST", body, timeout), checkpoint)
             suites[key] = sid
             checkpoint()
+            from orchestrator.progress_log import emit_progress
+            emit_progress(f"Broker plan {pid}: suite '{name}' ready (id={sid})")
             if not native:
                 _pin_suite_configs(pid, sid, configs,
                                    {k: body[k] for k in ("name", "suiteType", "parentSuite")},
@@ -480,6 +484,8 @@ def build(dest_name, source, description, record, checkpoint, timeout=120):
                 continue
             ledger[key]["status"] = "applied"
             checkpoint()
+            from orchestrator.progress_log import emit_progress
+            emit_progress(f"Broker plan {pid}: added {len(pairs)} test point(s) to suite {sid}", level="ok")
         return True, pid, ""
     except ValueError as exc:
         return False, pid, str(exc)

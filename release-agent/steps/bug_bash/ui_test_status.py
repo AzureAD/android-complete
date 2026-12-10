@@ -784,6 +784,8 @@ def _apply_prepared(context, prepared):
                         "report_only_or_unmapped_auth": [s for s in auth_projection["sources"]
                                                         if s["status"] != "mapped"]})
     context.effect.commit.commit(StepData(data))
+    from orchestrator.progress_log import emit_progress
+    emit_progress(f"Filling Broker UI automation results in plan {plan_id}…")
     ok, summ, d = context.effect.services.fill_ui_automation_results(
         plan_id,
         projection["verdicts"],
@@ -823,6 +825,7 @@ def _apply_prepared(context, prepared):
         notes.append(f"{untouched} plan point(s) left untouched; {unmatched} projected verdict(s) "
                      "had no matching plan point; see summary mapping diagnostics.")
     # Retain acknowledged Auth points until the writer returns its next receipt.
+    emit_progress("Filling Authenticator UI automation results…")
     case_owners = prepared.get("case_owners") or {}
     source_case_map = prepared.get("source_case_map") or {}
     ok, auth_note = _fill_auth(

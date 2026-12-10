@@ -88,3 +88,31 @@ def test_merge_ai_findings_deduplicates_and_sanitizes():
     assert by_id["ai_retry_loop"]["source"] == "copilot"
     assert by_id["ai_retry_loop"]["unblock_action"] is None
     assert by_id["ai_idle"]["unblock_action"]["type"] == "drain"
+
+
+def test_audit_prompt_includes_drains_attempts_metrics_and_collapses_invalidations(tmp_path):
+    st = ReleaseState(release_id="2026-12-07", owner_email="owner@microsoft.com")
+    st.task_attempts = {
+        "build_verify.auth_ecs_ui": {"attempt": 3, "parameters": {"test_build_id": "195635881"}},
+    }
+    for sid in ("activate_chat", "send_invite", "distribute_tests"):
+        st.set_step("bug_bash", sid, StepState(status="pending", note="Invalidated: Owner rerun for clone_plans_broker"))
+    st.set_step("build_verify", "rc_report_generate", StepState(
+        status="done", data={"rc": 2, "generated_at": "2026-12-10T18:00:00Z", "failure_owners": {"831126": {"name": "Alice"}}}
+    ))
+    run_dir = tmp_path / "2026-12-07"
+    run_dir.mkdir(parents=True)
+    (run_dir / "drain-runs.jsonl").write_text(
+        '{"started_at":"2026-12-10T18:00:00Z","trigger":"scheduled","status":"parked","duration_ms":5000,'
+        '"executed_steps":[{"step":"build_verify.auth_ecs_ui","from_status":"pending","to_status":"blocked","note":"APK mismatch"}],'
+        '"waiting":{"items":[{"step":"build_verify.auth_ecs_ui","category":"blocked","reason":"APK mismatch"}]},"risk":{"level":"normal"}}\n',
+        encoding="utf-8",
+    )
+    out = HA.audit_release(st, runs_root=tmp_path)
+    prompt = out["ai_prompt"]
+    assert '"task_attempts"' in prompt and '"test_build_id": "195635881"' in prompt
+    assert '"recent_drains"' in prompt and '"APK mismatch"' in prompt
+    assert '"failure_owners_count": 1' in prompt
+    assert '"Invalidated: Owner rerun for clone_plans_broker": 3' in prompt
+    assert '"bug_bash.activate_chat"' not in prompt
+

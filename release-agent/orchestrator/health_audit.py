@@ -359,22 +359,198 @@ def _check_idle_ready_steps(orch) -> list[dict[str, Any]]:
     return findings
 
 
+def _read_recent_drains(runs_root: Path | None, release_id: str, limit: int = 8) -> list[dict[str, Any]]:
+    if not runs_root:
+        return []
+    path = Path(runs_root) / release_id / "drain-runs.jsonl"
+    if not path.exists():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in lines[-limit:]:
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        executed = [
+            {
+                "step": e.get("step"),
+                "from": e.get("from_status"),
+                "to": e.get("to_status"),
+                "note": str(e.get("note") or "")[:180],
+            }
+            for e in (item.get("executed_steps") or [])[:6]
+            if isinstance(e, dict)
+        ]
+        waiting = [
+            {
+                "step": w.get("step"),
+                "category": w.get("category"),
+                "waiting_minutes": w.get("waiting_minutes"),
+                "reason": str(w.get("reason") or "")[:180],
+            }
+            for w in ((item.get("waiting") or {}).get("items") or [])[:5]
+            if isinstance(w, dict)
+        ]
+        out.append({
+            "started_at": item.get("started_at"),
+            "trigger": item.get("trigger"),
+            "status": item.get("status"),
+            "duration_ms": item.get("duration_ms"),
+            "missed_slot_count": item.get("missed_slot_count"),
+            "executed_steps": executed,
+            "waiting": waiting,
+            "risk": (item.get("risk") or {}).get("level"),
+        })
+    return out
+
+
+def _collect_task_attempts_summary(state: ReleaseState) -> dict[str, dict[str, Any]]:
+    summary: dict[str, dict[str, Any]] = {}
+    for key, raw in sorted((getattr(state, "task_attempts", None) or {}).items()):
+        if not isinstance(raw, dict):
+            continue
+        params = raw.get("parameters") if isinstance(raw.get("parameters"), dict) else {}
+        non_empty_params = {k: v for k, v in params.items() if v not in (None, "", [], {})}
+        attempt = raw.get("attempt") or raw.get("count") or 1
+        if non_empty_params or (isinstance(attempt, int) and attempt > 1):
+            summary[key] = {
+                "attempt": attempt,
+                "parameters": non_empty_params,
+                **({"reason": str(raw.get("reason") or "")[:160]} if raw.get("reason") else {}),
+            }
+    return summary
+
+
+def _collect_phase_metrics(state: ReleaseState) -> dict[str, Any]:
+    from tools import pipelines as P
+
+    rcs = (state.pipeline_runs or {}).get("rcs") or []
+    latest_rc = rcs[-1] if rcs and isinstance(rcs[-1], dict) else {}
+    phase2: dict[str, Any] = {"rc": latest_rc.get("rc")}
+    for slot in ("ecs", "local"):
+        leg = latest_rc.get(slot)
+        if not isinstance(leg, dict):
+            continue
+        rates = {}
+        try:
+            from tools.pipelines import test_evidence as TE
+            normalized = TE.report_snapshot(leg)
+            norm_tests = normalized.get("tests") if isinstance(normalized, dict) else None
+            if isinstance(norm_tests, dict):
+                rates = {
+                    cat: {"passed": v.get("passed"), "failed": v.get("failed"), "pass_pct": v.get("pass_pct")}
+                    for cat, v in P.category_pass_rates(norm_tests).items()
+                }
+        except Exception:
+            rates = {}
+        phase2[f"mrwp_{slot}"] = {
+            "run_id": leg.get("run_id"),
+            "complete": leg.get("complete"),
+            "category_pass_rates": rates,
+            "failed_stages": leg.get("failed_stages") or [],
+        }
+
+    auth = latest_rc.get("auth") if isinstance(latest_rc.get("auth"), dict) else {}
+    auth_test = auth.get("test") if isinstance(auth.get("test"), dict) else {}
+    if auth_test:
+        suites = auth_test.get("suites") if isinstance(auth_test.get("suites"), dict) else {}
+        suite_rates = {}
+        for sname, sdata in suites.items():
+            if isinstance(sdata, dict):
+                passed = sdata.get("passed")
+                total = sdata.get("total")
+                rate = sdata.get("pass_rate")
+                if rate is None and isinstance(passed, (int, float)) and isinstance(total, (int, float)) and total > 0:
+                    rate = round((passed / total) * 100.0, 1)
+                suite_rates[sname] = {
+                    "passed": passed,
+                    "failed": sdata.get("failed"),
+                    "total": total,
+                    "pass_rate": rate,
+                }
+        phase2["auth_test"] = {
+            "run_id": auth_test.get("run_id"),
+            "apk_build_id": auth_test.get("apk_build_id"),
+            "complete": auth_test.get("complete"),
+            "suites": suite_rates,
+        }
+
+    rc_gen = state.get_step("build_verify", "rc_report_generate")
+    rc_gen_data = _step_attr(rc_gen, "data") or {}
+    if isinstance(rc_gen_data, dict) and rc_gen_data:
+        phase2["rc_report_generate"] = {
+            "rc": rc_gen_data.get("rc"),
+            "generated_at": rc_gen_data.get("generated_at"),
+            "failure_owners_count": len(rc_gen_data.get("failure_owners") or {}),
+        }
+
+    phase3: dict[str, Any] = {}
+    broker_res = (state.resources or {}).get("broker_test_plan")
+    if isinstance(broker_res, dict):
+        sp = ((broker_res.get("source") or {}).get("scenario_projection") or {})
+        triage = sp.get("triage") if isinstance(sp.get("triage"), list) else []
+        cats: dict[str, int] = {}
+        cfgs: dict[str, int] = {}
+        for row in triage:
+            if not isinstance(row, dict):
+                continue
+            c = str(row.get("category") or "unknown")
+            cats[c] = cats.get(c, 0) + 1
+            ck = f"{row.get('flight')}:{row.get('config_id')}"
+            cfgs[ck] = cfgs.get(ck, 0) + 1
+        phase3["broker_test_plan"] = {
+            "status": broker_res.get("status"),
+            "plan_id": broker_res.get("plan_id"),
+            "plan_name": broker_res.get("plan_name"),
+            "triage_categories": cats,
+            "triage_configs": cfgs,
+        }
+
+    uts = state.get_step("bug_bash", "ui_test_status")
+    uts_data = _step_attr(uts, "data") or {}
+    if isinstance(uts_data, dict) and uts_data:
+        bdata = uts_data.get("broker") if isinstance(uts_data.get("broker"), dict) else {}
+        adata = uts_data.get("auth") if isinstance(uts_data.get("auth"), dict) else {}
+        phase3["ui_test_status"] = {
+            "fill_status": uts_data.get("fill_status"),
+            "broker_failed": len(bdata.get("failed_case_ids") or []),
+            "broker_assigned_testers": bdata.get("assigned_testers") or {},
+            "broker_assignment_errors": len(bdata.get("assignment_errors") or []),
+            "auth_failed": len(adata.get("failed_case_ids") or []),
+            "auth_assigned_testers": adata.get("assigned_testers") or {},
+            "auth_assignment_errors": len(adata.get("assignment_errors") or []),
+            "monthly_assignment_errors": len(uts_data.get("monthly_assignment_errors") or []),
+        }
+
+    return {"phase2": phase2, "phase3": phase3}
+
+
 def build_audit_prompt(
     state: ReleaseState,
     deterministic_findings: list[dict[str, Any]],
     recent_events: list[dict[str, Any]],
+    recent_drains: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build a compact, structured prompt for the Copilot AI Health Auditor."""
-    step_summary = []
+    """Build a compact, high-signal structured prompt for the Copilot AI Health Auditor."""
+    active_or_done_steps = []
+    invalidated_by_reason: dict[str, int] = {}
     for key, step in sorted((state.steps or {}).items()):
         st_status = _step_attr(step, "status")
-        st_note = _step_attr(step, "note") or ""
-        if st_status == "pending" and not st_note:
+        st_note = str(_step_attr(step, "note") or "").strip()
+        if st_status == "pending":
+            if st_note.startswith("Invalidated:"):
+                invalidated_by_reason[st_note[:160]] = invalidated_by_reason.get(st_note[:160], 0) + 1
             continue
-        step_summary.append({
+        active_or_done_steps.append({
             "step": key,
             "status": st_status,
-            "note": str(st_note)[:240],
+            "note": st_note[:220],
         })
     rcs = (state.pipeline_runs or {}).get("rcs") or []
     latest_rc = rcs[-1] if rcs and isinstance(rcs[-1], dict) else {}
@@ -391,14 +567,6 @@ def build_audit_prompt(
             for k in ("run_id", "complete", "result", "apk_build_id")
         },
     }
-    res_summary = {}
-    broker_res = (state.resources or {}).get("broker_test_plan")
-    if isinstance(broker_res, dict):
-        res_summary["broker_test_plan"] = {
-            "status": broker_res.get("status"),
-            "plan_id": broker_res.get("plan_id"),
-            "plan_name": broker_res.get("plan_name"),
-        }
     compact_events = [
         {k: ev.get(k) for k in ("ts", "event", "phase", "step", "driver", "status", "reason") if ev.get(k) is not None}
         for ev in recent_events[-15:]
@@ -408,9 +576,12 @@ def build_audit_prompt(
         "owner_email": state.owner_email,
         "halted": getattr(state, "halted", False),
         "latest_rc": rc_compact,
-        "resources": res_summary,
-        "non_pending_steps": step_summary,
+        "metrics": _collect_phase_metrics(state),
+        "task_attempts": _collect_task_attempts_summary(state),
+        "steps": active_or_done_steps,
+        "invalidated_pending_summary": invalidated_by_reason,
         "deterministic_findings": deterministic_findings,
+        "recent_drains": recent_drains or [],
         "recent_events": compact_events,
     }
     return (
@@ -495,6 +666,7 @@ def audit_release(
     findings.sort(key=lambda f: (_SEVERITY_RANK.get(f["severity"], 9), f["id"]))
 
     recent_events = _read_recent_events(runs_root, state.release_id)
+    recent_drains = _read_recent_drains(runs_root, state.release_id)
     critical_n = sum(1 for f in findings if f["severity"] == "critical")
     warning_n = sum(1 for f in findings if f["severity"] == "warning")
     if critical_n:
@@ -517,5 +689,5 @@ def audit_release(
         },
         "summary": summary,
         "findings": findings,
-        "ai_prompt": build_audit_prompt(state, findings, recent_events),
+        "ai_prompt": build_audit_prompt(state, findings, recent_events, recent_drains),
     }

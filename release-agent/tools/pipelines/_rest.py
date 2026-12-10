@@ -115,6 +115,8 @@ def _ado_rest_fetch(url, timeout, *, retries=2):
                 _invalidate_ado_token()
             detail = f"AUTH: HTTP {e.code} (run `az login` / check access)" if e.code in (401, 403) else f"HTTP {e.code}"
             if e.code in _TRANSIENT_HTTP and attempt < retries:
+                from orchestrator.progress_log import emit_progress
+                emit_progress(f"ADO REST transient HTTP {e.code} on GET (retry {attempt + 1}/{retries})…", level="warn")
                 time.sleep(0.25 * (attempt + 1))
                 continue
             return (False, None, {}, detail)

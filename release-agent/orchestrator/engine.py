@@ -667,6 +667,10 @@ class Orchestrator(StatusViewMixin):
         if isinstance(permit, TransitionResult):
             return self._next_from_transition(permit)
         if outcome is None:
+            import time as _time
+            from orchestrator.progress_log import emit_progress
+            _step_t0 = _time.monotonic()
+            emit_progress(f"Starting {pid}.{step['id']}…")
             effect = handler.effect
             if effect is not None:
                 execution = self.step_execution(pid, step["id"])
@@ -766,6 +770,15 @@ class Orchestrator(StatusViewMixin):
                 except (FileNotFoundError, OSError) as exc:
                     outcome = Blocked(f"Required tool/connector error: {exc}")
         outcome = require_auto_outcome(outcome)
+        if "_step_t0" in locals():
+            _elapsed = _time.monotonic() - _step_t0
+            _lvl = "ok" if outcome.kind == "done" else ("error" if outcome.kind == "blocked" else "info")
+            _summary = str(getattr(outcome, "note", None) or getattr(outcome, "reason", None) or "").strip()[:160]
+            emit_progress(
+                f"Finished {pid}.{step['id']} -> {outcome.kind} ({_elapsed:.1f}s)"
+                + (f": {_summary}" if _summary else ""),
+                level=_lvl,
+            )
         if refresh:
             if rejected := kernel.validate_outcome_application(permit, outcome):
                 return self._next_from_transition(rejected)

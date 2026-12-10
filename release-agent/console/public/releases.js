@@ -1237,8 +1237,8 @@ export class ReleasesController {
     try {
       const url = `/api/releases/${encodeURIComponent(releaseId)}/audit`;
       const data = includeAi
-        ? await jsonFetch(url, { method: 'POST', body: JSON.stringify({ include_ai: true }) })
-        : await jsonFetch(url);
+        ? await this.fetchJson(url, { method: 'POST', body: JSON.stringify({ include_ai: true }) })
+        : await this.fetchJson(url);
       if (data?.ok && data?.audit && this.activeReleaseId === releaseId) {
         this.healthAudit = data.audit;
         if (includeAi) {
@@ -1275,7 +1275,7 @@ export class ReleasesController {
     this.unblockBusyId = findingId;
     this.renderBoard();
     try {
-      const res = await jsonFetch(`/api/releases/${encodeURIComponent(rid)}/unblock`, {
+      const res = await this.fetchJson(`/api/releases/${encodeURIComponent(rid)}/unblock`, {
         method: 'POST',
         body: JSON.stringify({ action }),
       });
