@@ -136,6 +136,10 @@ export function createAppServer({
   releases.on('scheduler_tick', (payload) => {
     broadcastReleaseSse('scheduler_tick', payload);
   });
+
+  releases.on('audit_update', (payload) => {
+    broadcastReleaseSse('audit_update', payload);
+  });
   releases.on('assets_updated', (payload) => {
     broadcastReleaseSse('assets_updated', payload);
   });
@@ -357,6 +361,31 @@ export function createAppServer({
     if (req.method === 'POST' && rcTriageMatch) {
       const releaseId = decodeURIComponent(rcTriageMatch[1]);
       const data = await releases.triageRcReport(releaseId);
+      return sendJson(res, data?.ok === false ? 400 : 200, data);
+    }
+
+    // GET/POST /api/releases/:id/audit (Deterministic + Copilot AI Health Audit)
+    const auditMatch = pathname.match(/^\/api\/releases\/([^/]+)\/audit$/);
+    if (auditMatch && (req.method === 'GET' || req.method === 'POST')) {
+      const releaseId = decodeURIComponent(auditMatch[1]);
+      if (req.method === 'GET') {
+        const cached = releases.getCachedAudit(releaseId);
+        if (cached) return sendJson(res, 200, { ok: true, audit: cached, cached: true });
+        const data = await releases.auditRelease(releaseId, { includeAi: false, trigger: 'initial' });
+        return sendJson(res, data?.ok === false ? 400 : 200, data);
+      }
+      const body = await readJsonBody(req);
+      const includeAi = body?.include_ai !== false;
+      const data = await releases.auditRelease(releaseId, { includeAi, trigger: 'manual' });
+      return sendJson(res, data?.ok === false ? 400 : 200, data);
+    }
+
+    // POST /api/releases/:id/unblock (Execute an allowlisted Health Auditor unblock action)
+    const unblockMatch = pathname.match(/^\/api\/releases\/([^/]+)\/unblock$/);
+    if (req.method === 'POST' && unblockMatch) {
+      const releaseId = decodeURIComponent(unblockMatch[1]);
+      const body = await readJsonBody(req);
+      const data = await releases.executeUnblock(releaseId, body?.action);
       return sendJson(res, data?.ok === false ? 400 : 200, data);
     }
 

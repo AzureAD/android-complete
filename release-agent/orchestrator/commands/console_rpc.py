@@ -750,6 +750,78 @@ def handle_rpc(
             C.save_state(st, runs_root, release)
         return {"ok": True, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
+    if method == "audit_release":
+        from orchestrator import health_audit as HA
+
+        st, orch = C.load_orch(runs_root, release, config_path)
+        audit = HA.audit_release(st, orch=orch, runs_root=runs_root)
+        return {"ok": True, "audit": audit}
+
+    if method == "execute_unblock":
+        from orchestrator import health_audit as HA
+
+        action = HA.sanitize_unblock_action(p.get("action"))
+        if not action:
+            return {"ok": False, "error": "Unsupported or invalid unblock action"}
+        kind = action["type"]
+        notes = []
+        if kind == "rerun_step":
+            plan_id = action.get("delete_ado_plan_id")
+            if plan_id:
+                from tools import pipelines as P, testplans as T
+                ok_get, pdata, _ = P._ado_rest_get(
+                    f"{T.ORG}/{T.PROJECT}/_apis/testplan/plans/{plan_id}?api-version=7.1", 30
+                )
+                pname = str((pdata or {}).get("name") or "") if ok_get and isinstance(pdata, dict) else ""
+                if "[TEST]" in pname:
+                    ok_del, _, del_detail = P._ado_rest_send(
+                        f"{T.ORG}/{T.PROJECT}/_apis/testplan/plans/{plan_id}?api-version=7.1",
+                        "DELETE", None, 30,
+                    )
+                    if ok_del:
+                        notes.append(f"Deleted partial [TEST] ADO plan {plan_id}.")
+                    else:
+                        notes.append(f"Could not delete [TEST] plan {plan_id}: {del_detail}")
+            res = handle_rpc(
+                "rerun_step",
+                {
+                    "release": release,
+                    "phase": action["phase"],
+                    "step": action["step"],
+                    "reason": action.get("reason") or "Unblocked via Release Health Auditor",
+                    "prior_writer_stopped": bool(action.get("prior_writer_stopped")),
+                    "auto_drain": bool(p.get("auto_drain", True)),
+                },
+                runs_root=runs_root,
+                config_path=config_path,
+            )
+        elif kind == "retry_step":
+            res = handle_rpc(
+                "retry_step",
+                {"release": release, "phase": action["phase"], "step": action["step"]},
+                runs_root=runs_root,
+                config_path=config_path,
+            )
+        elif kind == "queue_auth_ui_tests":
+            res = handle_rpc(
+                "queue_auth_ui_tests",
+                {"release": release},
+                runs_root=runs_root,
+                config_path=config_path,
+            )
+        elif kind == "drain":
+            res = handle_rpc(
+                "drain",
+                {"release": release, "deliver": True},
+                runs_root=runs_root,
+                config_path=config_path,
+            )
+        else:
+            return {"ok": False, "error": f"Action {kind!r} is client-only and cannot be executed server-side"}
+        st, orch = C.load_orch(runs_root, release, config_path)
+        fresh_audit = HA.audit_release(st, orch=orch, runs_root=runs_root)
+        return {**res, "notes": notes, "audit": fresh_audit}
+
     return {"ok": False, "error": f"Unknown console RPC method: {method!r}"}
 
 

@@ -273,6 +273,10 @@ export class ReleasesController {
     this._refreshInFlight = false;
     this._lastFocusRefreshAt = 0;
     this._reloadScheduled = false;
+    this.healthAudit = null;
+    this.healthAuditLoading = false;
+    this.unblockBusyId = null;
+    this._healthAuditFetchedFor = null;
     this.copilotByRelease = new Map();
     this._renderedCopilotReleaseId = null;
     this.aiDrawerOpen = false;
@@ -485,6 +489,24 @@ export class ReleasesController {
         }
       } catch {}
     });
+
+    es.addEventListener('audit_update', (e) => {
+      try {
+        const payload = JSON.parse(e.data);
+        if (payload?.releaseId === this.activeReleaseId && payload?.audit) {
+          this.healthAudit = payload.audit;
+          this.renderBoard();
+          const crit = payload.audit.counts?.critical || 0;
+          if (payload.trigger === 'scheduled' && crit > 0) {
+            showToast(
+              `🩺 Health Audit flagged ${crit} critical issue(s) on ${payload.releaseId} — click Unblock on the board.`,
+              'danger',
+              10000
+            );
+          }
+        }
+      } catch {}
+    });
   }
 
   _handleOwnerAlert(alert) {
@@ -643,9 +665,15 @@ export class ReleasesController {
   }
 
   _applySnapshot(snap, { preserveSelection = true, preferredKey = null } = {}) {
+    const releaseChanged = snap.release_id && snap.release_id !== this._healthAuditFetchedFor;
     this.snapshot = snap;
     if (snap.active_profile) this.activeProfile = snap.active_profile;
     this._upsertSidebarSummaryFromSnapshot(snap);
+    if (releaseChanged) {
+      this._healthAuditFetchedFor = snap.release_id;
+      this.healthAudit = null;
+      this._fetchHealthAudit(snap.release_id, { includeAi: false }).catch(() => {});
+    }
 
     const expanded = this._ensureExpandedSet(snap);
 
@@ -1197,8 +1225,149 @@ export class ReleasesController {
       })
       .join('');
 
-    this.els.boardPane.innerHTML = jumpBarHtml + legendHtml + octagonHtml + phasesHtml;
+    const auditHtml = this._renderHealthAuditHtml();
+    this.els.boardPane.innerHTML = auditHtml + jumpBarHtml + legendHtml + octagonHtml + phasesHtml;
     this.els.boardPane.scrollTop = prevScrollTop;
+  }
+
+  async _fetchHealthAudit(releaseId, { includeAi = false } = {}) {
+    if (!releaseId) return;
+    this.healthAuditLoading = includeAi;
+    if (includeAi) this.renderBoard();
+    try {
+      const url = `/api/releases/${encodeURIComponent(releaseId)}/audit`;
+      const data = includeAi
+        ? await jsonFetch(url, { method: 'POST', body: JSON.stringify({ include_ai: true }) })
+        : await jsonFetch(url);
+      if (data?.ok && data?.audit && this.activeReleaseId === releaseId) {
+        this.healthAudit = data.audit;
+        if (includeAi) {
+          const crit = data.audit.counts?.critical || 0;
+          const warn = data.audit.counts?.warning || 0;
+          if (crit > 0) {
+            showToast(`🩺 AI Audit found ${crit} critical issue(s)`, 'danger', 8000);
+          } else if (warn > 0) {
+            showToast(`🩺 AI Audit found ${warn} warning(s)`, 'warn', 8000);
+          } else {
+            showToast('🩺 AI Health Audit: Release looks healthy', 'ok', 4500);
+          }
+        }
+      }
+    } catch (err) {
+      if (includeAi) {
+        showToast(`Health Audit failed: ${err.message}`, 'danger', 10000);
+      }
+    } finally {
+      this.healthAuditLoading = false;
+      this.renderBoard();
+    }
+  }
+
+  async _executeAuditUnblock(findingId) {
+    const rid = this.activeReleaseId;
+    const finding = (this.healthAudit?.findings || []).find((f) => f.id === findingId);
+    const action = finding?.unblock_action;
+    if (!rid || !action) return;
+    if (action.type === 'open_url' && action.url) {
+      window.open(action.url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    this.unblockBusyId = findingId;
+    this.renderBoard();
+    try {
+      const res = await jsonFetch(`/api/releases/${encodeURIComponent(rid)}/unblock`, {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      });
+      if (res?.ok === false) {
+        showToast(`Unblock failed: ${res.error || 'Unknown error'}`, 'danger', 12000);
+      } else {
+        const extra = Array.isArray(res?.notes) && res.notes.length ? ` (${res.notes.join(' ')})` : '';
+        showToast(`✅ Unblocked: ${action.label}${extra}`, 'ok', 6000);
+      }
+      if (res?.audit) {
+        this.healthAudit = res.audit;
+      }
+      if (res?.snapshot) {
+        this._applySnapshot(res.snapshot, { preserveSelection: true });
+      } else {
+        await this.refreshActive({ silent: true });
+      }
+    } catch (err) {
+      showToast(`Unblock failed: ${err.message}`, 'danger', 12000);
+    } finally {
+      this.unblockBusyId = null;
+      this.renderBoard();
+    }
+  }
+
+  _renderHealthAuditHtml() {
+    const audit = this.healthAudit;
+    const busy = this.healthAuditLoading;
+    const findings = Array.isArray(audit?.findings) ? audit.findings : [];
+    const crit = audit?.counts?.critical || 0;
+    const warn = audit?.counts?.warning || 0;
+    const toneClass = crit > 0 ? 'audit-critical' : warn > 0 ? 'audit-warn' : 'audit-healthy';
+    const statusLabel = busy
+      ? 'Running Copilot AI Health Audit…'
+      : !audit
+      ? 'Health Auditor ready'
+      : audit.summary || (audit.healthy ? 'Release looks healthy' : `${crit + warn} issue(s) detected`);
+    const metaParts = [];
+    if (audit?.audited_at) metaParts.push(`Checked ${formatDateTime(audit.audited_at)}`);
+    if (audit?.ai_used) metaParts.push('Copilot AI');
+    else if (audit) metaParts.push('Deterministic checks');
+    const metaText = metaParts.join(' · ');
+
+    const findingsHtml = findings
+      .map((f) => {
+        const act = f.unblock_action;
+        const isUnblocking = this.unblockBusyId === f.id;
+        const sevClass =
+          f.severity === 'critical' ? 'sev-critical' : f.severity === 'warning' ? 'sev-warn' : 'sev-info';
+        const srcBadge = f.source === 'copilot' ? '✨ Copilot AI' : 'Check';
+        const stepTag = f.phase && f.step ? `<span class="audit-step-tag">${escapeHtml(f.phase)}.${escapeHtml(f.step)}</span>` : '';
+        const actionHtml = act
+          ? `<div class="audit-action-row">
+               ${act.description ? `<div class="audit-what"><strong>What this does:</strong> ${escapeHtml(act.description)}</div>` : ''}
+               <button type="button" class="btn btn-sm ${f.severity === 'critical' ? 'btn-primary' : 'btn-secondary'} audit-unblock-btn"
+                       data-audit-unblock="${escapeHtml(f.id)}" ${isUnblocking ? 'disabled' : ''}>
+                 ${isUnblocking ? '<span class="btn-spinner"></span> Unblocking…' : `⚡ ${escapeHtml(act.label || 'Unblock')}`}
+               </button>
+             </div>`
+          : '';
+        return `
+          <div class="audit-finding ${sevClass}">
+            <div class="audit-finding-head">
+              <span class="audit-sev-pill ${sevClass}">${escapeHtml(String(f.severity || 'info').toUpperCase())}</span>
+              <span class="audit-src-pill">${srcBadge}</span>
+              ${stepTag}
+              <strong class="audit-finding-title">${escapeHtml(f.title)}</strong>
+            </div>
+            <div class="audit-finding-detail">${escapeHtml(f.detail)}</div>
+            ${actionHtml}
+          </div>
+        `;
+      })
+      .join('');
+
+    return `
+      <div class="health-audit-panel ${toneClass}">
+        <div class="health-audit-bar">
+          <div class="health-audit-left">
+            <span class="health-audit-icon">🩺</span>
+            <span class="health-audit-summary">${escapeHtml(statusLabel)}</span>
+            ${metaText ? `<span class="health-audit-meta">${escapeHtml(metaText)}</span>` : ''}
+          </div>
+          <div class="health-audit-actions">
+            <button type="button" class="btn btn-xs btn-secondary" data-audit-run="ai" ${busy ? 'disabled' : ''}>
+              ${busy ? '<span class="btn-spinner"></span> Auditing…' : '✨ Run AI Audit'}
+            </button>
+          </div>
+        </div>
+        ${findings.length ? `<div class="health-audit-list">${findingsHtml}</div>` : ''}
+      </div>
+    `;
   }
 
   renderDrainJournal() {
@@ -4379,6 +4548,20 @@ export class ReleasesController {
 
     // Left Board click delegation
     this.els.boardPane.addEventListener('click', (e) => {
+      const runAuditBtn = e.target.closest('[data-audit-run]');
+      if (runAuditBtn && this.activeReleaseId) {
+        e.stopPropagation();
+        this._fetchHealthAudit(this.activeReleaseId, { includeAi: true });
+        return;
+      }
+
+      const unblockBtn = e.target.closest('[data-audit-unblock]');
+      if (unblockBtn && this.activeReleaseId) {
+        e.stopPropagation();
+        this._executeAuditUnblock(unblockBtn.dataset.auditUnblock);
+        return;
+      }
+
       const openRcBtn = e.target.closest('[data-open-rc-report]');
       if (openRcBtn) {
         e.stopPropagation();

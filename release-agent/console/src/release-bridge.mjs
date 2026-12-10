@@ -22,6 +22,7 @@ const MUTATING_METHODS = new Set([
   'execute_write',
   'rerun_step',
   'queue_auth_ui_tests',
+  'execute_unblock',
   'skip_step',
   'complete_manually',
   'save_partner_note',
@@ -465,6 +466,8 @@ export class ReleaseBridge extends EventEmitter {
     this.schedulerTimer = null;
     this.schedulerTickInFlight = false;
     this.keepAwakeProc = null;
+    this.auditCache = new Map();
+    this.aiAuditor = null;
     this.schedulerState = {
       enabled: true,
       window: DEFAULT_SCHEDULE_WINDOW,
@@ -935,6 +938,226 @@ export class ReleaseBridge extends EventEmitter {
     } finally {
       this.activeUserActions = Math.max(0, this.activeUserActions - 1);
     }
+  }
+
+  _sanitizeUnblockAction(action) {
+    if (!action || typeof action !== 'object') return null;
+    const type = String(action.type || '').trim();
+    const allowed = new Set(['rerun_step', 'retry_step', 'queue_auth_ui_tests', 'drain', 'open_url']);
+    if (!allowed.has(type)) return null;
+    const label = String(action.label || '').trim();
+    const description = String(action.description || '').trim();
+    if (type === 'rerun_step' || type === 'retry_step') {
+      const phase = String(action.phase || '').trim();
+      const step = String(action.step || '').trim();
+      if (!phase || !step) return null;
+      const out = {
+        type,
+        phase,
+        step,
+        label: label || (type === 'rerun_step' ? `Rerun ${step}` : `Retry ${step}`),
+        description: description || `Execute ${type} on ${phase}.${step}.`,
+      };
+      if (type === 'rerun_step') {
+        if (action.reason) out.reason = String(action.reason).trim().slice(0, 300);
+        if (action.prior_writer_stopped) out.prior_writer_stopped = true;
+        if (Number.isInteger(action.delete_ado_plan_id) && action.delete_ado_plan_id > 0) {
+          out.delete_ado_plan_id = action.delete_ado_plan_id;
+        }
+      }
+      return out;
+    }
+    if (type === 'queue_auth_ui_tests') {
+      return {
+        type,
+        label: label || 'Queue Auth UI Tests (444678) for RC APK',
+        description: description || 'Queue pipeline 444678 pinned to the RC working branch and exact RC APK.',
+      };
+    }
+    if (type === 'drain') {
+      return {
+        type,
+        label: label || 'Run Drain Now',
+        description: description || 'Run an orchestrator drain pass to advance ready automatic steps.',
+      };
+    }
+    if (type === 'open_url') {
+      const url = String(action.url || '').trim();
+      if (!/^https?:\/\//i.test(url)) return null;
+      return { type, url, label: label || 'Open Link', description };
+    }
+    return null;
+  }
+
+  _parseAiAuditJson(rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return null;
+    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const candidate = fenced ? fenced[1].trim() : text;
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start === -1 || end <= start) return null;
+    try {
+      const parsed = JSON.parse(candidate.slice(start, end + 1));
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async _runAiAuditPrompt(promptText, release) {
+    if (typeof this.aiAuditor === 'function') {
+      return this.aiAuditor({ release, prompt: promptText });
+    }
+    if (!this.acpBridge || !promptText) return null;
+    let sessionId = null;
+    let collected = '';
+    let timer = null;
+    const timeoutMs = Math.min(this.aiDiagnosisTimeoutMs || 180_000, 180_000);
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if (sessionId) this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
+        reject(new Error(`AI health audit timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+    try {
+      await Promise.race([
+        (async () => {
+          const session = await this.acpBridge.createSession();
+          sessionId = session?.sessionId || null;
+          if (!sessionId) return;
+          await this.acpBridge.streamPrompt({
+            sessionId,
+            text: promptText,
+            onEvent: (evt) => {
+              if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
+                collected += evt.update.content?.text || '';
+              } else if (evt?.type === 'chunk' && typeof evt.text === 'string') {
+                collected += evt.text;
+              }
+            },
+          });
+        })(),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!sessionId) return null;
+    return this._parseAiAuditJson(collected);
+  }
+
+  getCachedAudit(release) {
+    return this.auditCache.get(release) || null;
+  }
+
+  /**
+   * Run deterministic invariant checks + optional Copilot AI semantic audit for a release.
+   * Caches and broadcasts `audit_update` over SSE so Release Console stays updated.
+   */
+  async auditRelease(release, { includeAi = true, trigger = 'manual' } = {}) {
+    if (trigger === 'manual') this.activeUserActions += 1;
+    try {
+      const res = await this.call('audit_release', { release }, { emitUpdates: false });
+      if (!res?.ok || !res?.audit) {
+        return { ok: false, error: res?.error || 'Health audit failed' };
+      }
+      const audit = { ...res.audit };
+      const promptText = audit.ai_prompt || '';
+      delete audit.ai_prompt;
+      audit.ai_used = false;
+      audit.ai_error = null;
+      audit.trigger = trigger;
+
+      if (includeAi && promptText && (this.acpBridge || this.aiAuditor)) {
+        try {
+          const aiPayload = await this._runAiAuditPrompt(promptText, release);
+          if (aiPayload && typeof aiPayload === 'object') {
+            audit.ai_used = true;
+            if (typeof aiPayload.summary === 'string' && aiPayload.summary.trim()) {
+              audit.ai_summary = aiPayload.summary.trim();
+            }
+            const existing = Array.isArray(audit.findings) ? [...audit.findings] : [];
+            const seenIds = new Set(existing.map((f) => f.id));
+            const seenKeys = new Set(
+              existing.map((f) => `${f.phase || ''}:${f.step || ''}:${String(f.title || '').toLowerCase()}`)
+            );
+            for (const raw of Array.isArray(aiPayload.findings) ? aiPayload.findings : []) {
+              if (!raw || typeof raw !== 'object') continue;
+              const title = String(raw.title || '').trim();
+              const detail = String(raw.detail || '').trim();
+              if (!title || !detail) continue;
+              const phase = raw.phase ? String(raw.phase).trim() : null;
+              const step = raw.step ? String(raw.step).trim() : null;
+              const id = String(raw.id || `ai_${existing.length + 1}`).trim();
+              const key = `${phase || ''}:${step || ''}:${title.toLowerCase()}`;
+              if (seenIds.has(id) || seenKeys.has(key)) continue;
+              seenIds.add(id);
+              seenKeys.add(key);
+              const sev = ['critical', 'warning', 'info'].includes(String(raw.severity || '').toLowerCase())
+                ? String(raw.severity).toLowerCase()
+                : 'warning';
+              existing.push({
+                id,
+                severity: sev,
+                phase,
+                step,
+                title,
+                detail,
+                source: 'copilot',
+                unblock_action: this._sanitizeUnblockAction(raw.unblock_action),
+              });
+            }
+            const rank = { critical: 0, warning: 1, info: 2 };
+            existing.sort((a, b) => (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9));
+            audit.findings = existing;
+            const crit = existing.filter((f) => f.severity === 'critical').length;
+            const warn = existing.filter((f) => f.severity === 'warning').length;
+            const info = existing.filter((f) => f.severity === 'info').length;
+            audit.counts = { critical: crit, warning: warn, info };
+            audit.healthy = crit === 0 && warn === 0;
+            if (crit) {
+              audit.summary = `${crit} critical issue(s) need attention` + (warn ? ` (${warn} warning)` : '');
+            } else if (warn) {
+              audit.summary = `${warn} warning(s) detected`;
+            } else if (audit.ai_summary) {
+              audit.summary = audit.ai_summary;
+            }
+          }
+        } catch (err) {
+          audit.ai_error = String(err?.message || err);
+        }
+      }
+
+      this.auditCache.set(release, audit);
+      this.emit('audit_update', { releaseId: release, trigger, audit });
+      return { ok: true, audit };
+    } finally {
+      if (trigger === 'manual') {
+        this.activeUserActions = Math.max(0, this.activeUserActions - 1);
+      }
+    }
+  }
+
+  /**
+   * Execute an allowlisted unblock action surfaced by the Health Auditor and re-audit.
+   */
+  async executeUnblock(release, action) {
+    const clean = this._sanitizeUnblockAction(action);
+    if (!clean) {
+      return { ok: false, error: 'Unsupported or invalid unblock action' };
+    }
+    const res = await this.call('execute_unblock', { release, action: clean });
+    if (res?.audit) {
+      const fresh = { ...res.audit };
+      delete fresh.ai_prompt;
+      fresh.ai_used = false;
+      fresh.trigger = 'post_unblock';
+      this.auditCache.set(release, fresh);
+      this.emit('audit_update', { releaseId: release, trigger: 'post_unblock', audit: fresh });
+      res.audit = fresh;
+    }
+    return res;
   }
 
   /**
@@ -1410,6 +1633,15 @@ export class ReleaseBridge extends EventEmitter {
           release_id: rel.release_id,
           ok: Boolean(drainRes?.ok),
         });
+        // Run periodic Health Audit (deterministic + Copilot AI when available) after each drain.
+        try {
+          await this.auditRelease(rel.release_id, {
+            includeAi: Boolean(this.acpBridge || this.aiAuditor),
+            trigger: 'scheduled',
+          });
+        } catch {
+          // Best-effort periodic audit; never fail the scheduled tick.
+        }
       }
 
       this.schedulerState.lastSlotKey = timing.dueSlotKey;

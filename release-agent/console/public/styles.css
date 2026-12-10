@@ -2906,6 +2906,161 @@ code {
   filter: brightness(1.15);
 }
 
+/* Copilot Release Health Auditor */
+.health-audit-panel {
+  margin-bottom: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.health-audit-panel.audit-critical {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(127, 29, 29, 0.16);
+}
+
+.health-audit-panel.audit-warn {
+  border-color: rgba(251, 191, 36, 0.5);
+  background: rgba(120, 53, 15, 0.16);
+}
+
+.health-audit-panel.audit-healthy {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(6, 95, 70, 0.12);
+}
+
+.health-audit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.health-audit-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.health-audit-summary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.health-audit-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.health-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 10px;
+}
+
+.audit-finding {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(11, 15, 25, 0.65);
+  padding: 9px 11px;
+}
+
+.audit-finding.sev-critical {
+  border-left: 3px solid var(--danger);
+}
+
+.audit-finding.sev-warn {
+  border-left: 3px solid var(--warning);
+}
+
+.audit-finding.sev-info {
+  border-left: 3px solid var(--accent);
+}
+
+.audit-finding-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.audit-sev-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  letter-spacing: 0.04em;
+}
+
+.audit-sev-pill.sev-critical {
+  background: rgba(248, 113, 113, 0.22);
+  color: #fecaca;
+}
+
+.audit-sev-pill.sev-warn {
+  background: rgba(251, 191, 36, 0.22);
+  color: #fde68a;
+}
+
+.audit-sev-pill.sev-info {
+  background: rgba(56, 189, 248, 0.2);
+  color: #bae6fd;
+}
+
+.audit-src-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(129, 140, 248, 0.16);
+  color: #c7d2fe;
+}
+
+.audit-step-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.audit-finding-title {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.audit-finding-detail {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.audit-action-row {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.audit-what {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex: 1 1 240px;
+}
+
+.audit-unblock-btn {
+  white-space: nowrap;
+}
+
 @media (max-width: 780px) {
   .sidebar {
     position: fixed;
