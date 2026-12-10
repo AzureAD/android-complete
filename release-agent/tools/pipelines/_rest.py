@@ -46,12 +46,72 @@ def _az_json(args, timeout):
         return (False, None, "could not parse az output")
 
 
-# ADO resource id for Azure DevOps — used to mint an access token for the few REST
+import http.client
 import os
 import threading
+import urllib.parse
+import urllib.request
 
 # endpoints `az devops invoke` mis-routes (e.g. the Test Runs API).
 _ADO_RESOURCE = coords.resource_id()
+
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_HTTPS_POOL = threading.local()
+
+
+def _pooled_https_request(url: str, method: str, headers: dict, body: bytes | None, timeout: float):
+    """Send an HTTPS request reusing a thread-local Keep-Alive connection when safe."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    conns: dict = getattr(_HTTPS_POOL, "conns", None)
+    if conns is None:
+        conns = {}
+        _HTTPS_POOL.conns = conns
+    key = (parsed.hostname, parsed.port or 443)
+    path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    req_headers = {"Connection": "keep-alive", **headers}
+    for attempt in range(2):
+        conn = conns.get(key)
+        if conn is None:
+            conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout)
+            conns[key] = conn
+        else:
+            conn.timeout = timeout
+        try:
+            conn.request(method, path, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            status = resp.status
+            if hdrs.get("connection", "").lower() == "close":
+                conn.close()
+                conns.pop(key, None)
+            return status, raw, hdrs
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+            if attempt == 0 and method == "GET":
+                continue
+            raise
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+            raise
+    return None
+
+
+def _use_keepalive_pool() -> bool:
+    return (
+        not os.environ.get("PYTEST_CURRENT_TEST")
+        and urllib.request.urlopen is _DEFAULT_URLOPEN
+    )
 
 
 _TRANSIENT_HTTP = {429, 502, 503, 504}
@@ -102,12 +162,28 @@ def _ado_rest_fetch(url, timeout, *, retries=2):
     ok_tok, token, tok_detail = _get_ado_token(timeout)
     if not ok_tok:
         return (False, None, {}, tok_detail)
-    import urllib.request
     import urllib.error
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    headers = {"Authorization": f"Bearer {token}"}
+    use_pool = _use_keepalive_pool()
+    req = None if use_pool else urllib.request.Request(url, headers=headers)
     for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if use_pool:
+                pooled = _pooled_https_request(url, "GET", headers, None, timeout)
+                if pooled is not None:
+                    status, raw, hdrs = pooled
+                    if 200 <= status < 300:
+                        return (True, _json.loads(raw.decode("utf-8")), hdrs, "")
+                    if status in (401, 403):
+                        _invalidate_ado_token()
+                    detail = f"AUTH: HTTP {status} (run `az login` / check access)" if status in (401, 403) else f"HTTP {status}"
+                    if status in _TRANSIENT_HTTP and attempt < retries:
+                        from orchestrator.progress_log import emit_progress
+                        emit_progress(f"ADO REST transient HTTP {status} on GET (retry {attempt + 1}/{retries})…", level="warn")
+                        time.sleep(0.25 * (attempt + 1))
+                        continue
+                    return (False, None, {}, detail)
+            with urllib.request.urlopen(req or urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
                 return (True, _json.loads(resp.read().decode("utf-8")), hdrs, "")
         except urllib.error.HTTPError as e:
@@ -195,15 +271,37 @@ def _ado_rest_send(url, method, body, timeout):
     ok_tok, token, tok_detail = _get_ado_token(timeout)
     if not ok_tok:
         return (False, None, tok_detail)
-    import urllib.request
     import urllib.error
     data = _json.dumps(body or {}).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=data, method=method,
-        headers={"Authorization": f"Bearer {token}", "Content-Type":
-                 "application/json-patch+json" if "/_apis/wit/workitems/$" in url.lower()
-                 else "application/json"})
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": (
+            "application/json-patch+json"
+            if "/_apis/wit/workitems/$" in url.lower()
+            else "application/json"
+        ),
+    }
     try:
+        if _use_keepalive_pool():
+            pooled = _pooled_https_request(url, method, headers, data, timeout)
+            if pooled is not None:
+                status, raw_bytes, _ = pooled
+                raw = raw_bytes.decode("utf-8", "replace")
+                if 200 <= status < 300:
+                    return (True, (_json.loads(raw) if raw.strip() else {}), "")
+                detail = f"HTTP {status}"
+                if status in (401, 403):
+                    _invalidate_ado_token()
+                    detail = f"AUTH: HTTP {status} (run `az login` / check access)"
+                else:
+                    try:
+                        msg = _json.loads(raw).get("message")
+                        if msg:
+                            detail = f"HTTP {status}: {str(msg)[:200]}"
+                    except Exception:
+                        pass
+                return (False, None, detail)
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return (True, (_json.loads(raw) if raw.strip() else {}), "")

@@ -146,6 +146,45 @@ def _check_stuck_running_steps(state: ReleaseState) -> list[dict[str, Any]]:
             continue
         phase, sid = key.split(".", 1)
         note = _step_attr(step, "note") or "none"
+        execution = _step_attr(step, "execution") or {}
+        is_transactional = isinstance(execution, dict) and execution.get("effect_mode") == "transactional"
+        broker_res = (state.resources or {}).get("broker_test_plan") if key == "bug_bash.clone_plans_broker" else None
+        has_valid_broker_checkpoint = (
+            isinstance(broker_res, dict)
+            and broker_res.get("status") == "created"
+            and bool(broker_res.get("plan_id"))
+            and not any(
+                isinstance(r, dict) and r.get("category") == "Other UI Automation"
+                for r in (((broker_res.get("source") or {}).get("scenario_projection") or {}).get("triage") or [])
+            )
+        )
+        if is_transactional and (has_valid_broker_checkpoint or key != "bug_bash.clone_plans_broker"):
+            ops_n = len((broker_res or {}).get("operations") or {}) if isinstance(broker_res, dict) else 0
+            plan_info = (
+                f" (plan {broker_res.get('plan_id')}, {ops_n} checkpointed op(s))"
+                if isinstance(broker_res, dict) and broker_res.get("plan_id")
+                else ""
+            )
+            findings.append(_finding(
+                f"resumable_running:{key}",
+                "warning",
+                f"Step {sid} paused mid-run with a resumable checkpoint",
+                (
+                    f"{key} was interrupted while running{plan_info}. Its checkpoint is intact — "
+                    "running Drain will resume from the last checkpointed operation without duplicating work."
+                ),
+                phase=phase,
+                step=sid,
+                unblock_action={
+                    "type": "drain",
+                    "label": f"Resume {sid} via Drain",
+                    "description": (
+                        f"Runs a drain pass so {key} resumes cleanly from its saved checkpoint "
+                        "without discarding already-created ADO resources."
+                    ),
+                },
+            ))
+            continue
         findings.append(_finding(
             f"stuck_running:{key}",
             "critical",

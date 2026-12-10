@@ -20,6 +20,26 @@ def test_audit_flags_stuck_running_step_with_rerun_unblock():
     assert act["prior_writer_stopped"] is True
 
 
+def test_audit_recommends_resume_via_drain_for_valid_transactional_broker_checkpoint():
+    st = ReleaseState(release_id="2026-12-07", owner_email="owner@microsoft.com")
+    st.set_step("bug_bash", "clone_plans_broker", StepState(
+        status="running",
+        execution={"effect_mode": "transactional", "id": "exec-1"},
+    ))
+    st.resources["broker_test_plan"] = {
+        "status": "created",
+        "plan_id": 3848674,
+        "operations": {"plan": {"status": "created"}, "suite:broker": {"status": "created"}},
+        "source": {"scenario_projection": {"triage": [{"category": "UI Automation"}]}},
+    }
+    out = HA.audit_release(st)
+    assert out["counts"]["critical"] == 0
+    assert out["counts"]["warning"] == 1
+    f = out["findings"][0]
+    assert f["id"] == "resumable_running:bug_bash.clone_plans_broker"
+    assert f["unblock_action"]["type"] == "drain"
+
+
 def test_audit_flags_stale_broker_plan_other_ui_and_only_deletes_test_plans():
     st = ReleaseState(release_id="2026-12-07", owner_email="owner@microsoft.com")
     st.resources["broker_test_plan"] = {

@@ -628,11 +628,11 @@ export class ReleaseBridge extends EventEmitter {
         if (!line) continue;
         const progMatch = line.match(/^\[progress(?::(info|ok|warn|error))?\]\s+(.+)$/i);
         if (progMatch) {
-          this._emitOperationLog({
-            level: (progMatch[1] || 'info').toLowerCase(),
-            method: 'progress',
-            message: progMatch[2].trim(),
-          });
+          this.emitLog(
+            (progMatch[1] || 'info').toLowerCase(),
+            'progress',
+            progMatch[2].trim()
+          );
           continue;
         }
         this.stderrTail.push(line);
@@ -1068,12 +1068,12 @@ export class ReleaseBridge extends EventEmitter {
   async auditRelease(release, { includeAi = true, trigger = 'manual' } = {}) {
     if (trigger === 'manual') this.activeUserActions += 1;
     const startedMs = Date.now();
-    this._emitOperationLog({
-      level: 'info',
-      method: 'audit_release',
-      release,
-      message: `${includeAi ? 'Running Copilot AI Health Audit' : 'Running deterministic health checks'} (${trigger})…`,
-    });
+    this.emitLog(
+      'info',
+      'audit',
+      `${includeAi ? 'Running Copilot AI Health Audit' : 'Running deterministic health checks'} (${trigger})…`,
+      `release=${release}`
+    );
     try {
       const res = await this.call('audit_release', { release }, { emitUpdates: false });
       if (!res?.ok || !res?.audit) {
@@ -1148,13 +1148,12 @@ export class ReleaseBridge extends EventEmitter {
 
       this.auditCache.set(release, audit);
       this.emit('audit_update', { releaseId: release, trigger, audit });
-      this._emitOperationLog({
-        level: audit.healthy ? 'ok' : audit.counts?.critical ? 'error' : 'warn',
-        method: 'audit_release',
-        release,
-        durationMs: Date.now() - startedMs,
-        message: `Health Audit (${audit.ai_used ? 'Copilot AI' : 'Checks'}): ${audit.summary}`,
-      });
+      this.emitLog(
+        audit.healthy ? 'ok' : audit.counts?.critical ? 'error' : 'warn',
+        'audit',
+        `Health Audit (${audit.ai_used ? 'Copilot AI' : 'Checks'}, ${((Date.now() - startedMs) / 1000).toFixed(1)}s): ${audit.summary}`,
+        `release=${release}`
+      );
       return { ok: true, audit };
     } finally {
       if (trigger === 'manual') {

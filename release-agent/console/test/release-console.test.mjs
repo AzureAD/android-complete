@@ -929,5 +929,76 @@ test('ReleaseBridge auto-runs 3-section Copilot AI Failure Triage on rc_report_g
   bridge.activeUserActions = 0;
 });
 
+test('ReleaseBridge auditRelease runs Copilot AI audit, emits operation logs, and executes allowlisted unblock actions', async () => {
+  const scratchRoot = await resetScratchDir('ai-health-audit');
+  const logs = [];
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => scratchRoot,
+    getRunsRoot: () => scratchRoot,
+    rpcHandler: async (method, params) => {
+      if (method === 'audit_release') {
+        return {
+          ok: true,
+          audit: {
+            release_id: params.release,
+            audited_at: '2026-12-10T22:00:00Z',
+            healthy: true,
+            counts: { critical: 0, warning: 0, info: 0 },
+            summary: 'Release state looks healthy',
+            findings: [],
+            ai_prompt: 'RELEASE STATE JSON: {}',
+          },
+        };
+      }
+      if (method === 'execute_unblock') {
+        return {
+          ok: true,
+          notes: ['Unblocked'],
+          audit: {
+            release_id: params.release,
+            audited_at: '2026-12-10T22:01:00Z',
+            healthy: true,
+            counts: { critical: 0, warning: 0, info: 0 },
+            summary: 'Clean after unblock',
+            findings: [],
+          },
+        };
+      }
+      return { ok: true };
+    },
+  });
+  bridge.aiAuditor = async () => ({
+    summary: '1 retry loop detected',
+    findings: [
+      {
+        id: 'ai_loop',
+        severity: 'warning',
+        phase: 'bug_bash',
+        step: 'clone_plans_broker',
+        title: 'Repeated timeout',
+        detail: 'Step timed out twice',
+        unblock_action: { type: 'drain', label: 'Run Drain' },
+      },
+    ],
+  });
+  bridge.on('operation_log', (entry) => logs.push(entry));
+
+  const res = await bridge.auditRelease('2026-12-07', { includeAi: true, trigger: 'manual' });
+  assert.equal(res.ok, true);
+  assert.equal(res.audit.ai_used, true);
+  assert.equal(res.audit.findings.length, 1);
+  assert.equal(res.audit.findings[0].unblock_action.type, 'drain');
+  assert.ok(logs.some((l) => l.source === 'audit' && /Running Copilot AI Health Audit/.test(l.message)));
+  assert.ok(logs.some((l) => l.source === 'audit' && /Health Audit \(Copilot AI/.test(l.message)));
+
+  const unblocked = await bridge.executeUnblock('2026-12-07', { type: 'drain', label: 'Run Drain' });
+  assert.equal(unblocked.ok, true);
+  assert.equal(unblocked.audit.summary, 'Clean after unblock');
+
+  const rejected = await bridge.executeUnblock('2026-12-07', { type: 'shell', cmd: 'bad' });
+  assert.equal(rejected.ok, false);
+});
+
+
 
 
