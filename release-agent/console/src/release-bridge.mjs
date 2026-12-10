@@ -393,6 +393,16 @@ export function parseAiDiagnosisResponse(rawText) {
  * Persistent warm bridge to `python -m orchestrator.cli console-rpc --stdio`,
  * `.release-runs/` debounced file watcher, owner-alert differ, and `07:00-19:00/2h` scheduler.
  */
+const LONG_RUNNING_RPC_METHODS = new Set([
+  'rerun_step',
+  'drain',
+  'finalize_drain',
+  'diagnose_step',
+  'verify_readiness',
+  'execute_write',
+  'init_release',
+]);
+
 export class ReleaseBridge extends EventEmitter {
   constructor({
     getReleaseAgentRoot,
@@ -413,6 +423,9 @@ export class ReleaseBridge extends EventEmitter {
     this.acpBridge = acpBridge;
     this.aiDiagnoser = aiDiagnoser;
     this.aiDiagnosisTimeoutMs = aiDiagnosisTimeoutMs;
+    this.activeUserActions = 0;
+    this.operationLogs = [];
+    this._logSeq = 1;
     this.spawnImpl = spawnImpl;
     this.schedulerIntervalMs = schedulerIntervalMs;
     this.watchDebounceMs = watchDebounceMs;
@@ -666,19 +679,73 @@ export class ReleaseBridge extends EventEmitter {
     });
   }
 
+  emitLog(level, source, message, detail = '') {
+    const entry = {
+      id: this._logSeq++,
+      at: new Date().toISOString(),
+      level: level || 'info',
+      source: source || 'console',
+      message: String(message || '').trim(),
+      detail: String(detail || '').trim(),
+    };
+    if (!entry.message) return entry;
+    this.operationLogs.push(entry);
+    if (this.operationLogs.length > 200) {
+      this.operationLogs.splice(0, this.operationLogs.length - 200);
+    }
+    this.emit('operation_log', entry);
+    return entry;
+  }
+
+  getOperationLogs() {
+    return this.operationLogs.slice(-100);
+  }
+
   async _invokeRpc(method, params = {}) {
     if (this.rpcHandler) {
       return this.rpcHandler(method, params);
     }
     await this.ensureWorker();
+    const timeoutMs = LONG_RUNNING_RPC_METHODS.has(method) ? 360_000 : 120_000;
+    const noisy = method === 'ping' || method === 'list_releases' || method === 'snapshot';
+    const targetTag =
+      params?.phase && params?.step
+        ? ` ${params.phase}.${params.step}`
+        : params?.release
+          ? ` (${params.release})`
+          : '';
+    const t0 = Date.now();
+    if (!noisy) {
+      this.emitLog('info', 'rpc', `Starting ${method}${targetTag}…`);
+    }
     try {
-      return await this._sendRawRpc(method, params);
+      const out = await this._sendRawRpc(method, params, timeoutMs);
+      if (!noisy) {
+        const secs = ((Date.now() - t0) / 1000).toFixed(1);
+        const summary =
+          out?.error ||
+          out?.result?.summary ||
+          out?.result?.status ||
+          out?.diagnosis?.headline ||
+          (out?.ok === false ? 'reported an issue' : 'ok');
+        this.emitLog(
+          out?.ok === false ? 'warn' : 'ok',
+          'rpc',
+          `Finished ${method}${targetTag} (${secs}s)`,
+          typeof summary === 'string' ? summary.slice(0, 260) : ''
+        );
+      }
+      return out;
     } catch (err) {
+      if (!noisy) {
+        const secs = ((Date.now() - t0) / 1000).toFixed(1);
+        this.emitLog('error', 'rpc', `Failed ${method}${targetTag} (${secs}s)`, err?.message || String(err));
+      }
       // Auto-restart once transparently if the worker exited between calls
       const isReadOnly = method === 'ping' || method === 'list_releases' || method === 'snapshot';
       if (!this.child && isReadOnly) {
         await this.ensureWorker();
-        return this._sendRawRpc(method, params);
+        return this._sendRawRpc(method, params, timeoutMs);
       }
       throw err;
     }
@@ -757,10 +824,17 @@ export class ReleaseBridge extends EventEmitter {
           // Clean RC with zero failures: nothing to triage.
           continue;
         } else {
+          this.emitLog('info', 'ai', `Running Copilot AI triage for ${item.phase}.${item.step}…`);
           const parsed = await this._runSingleAiDiagnosis(evidence, item);
           if (!parsed) {
             failureReason = 'Copilot/Agency returned an empty or invalid JSON diagnosis response.';
           } else {
+            this.emitLog(
+              'ok',
+              'ai',
+              `Copilot AI triage completed for ${item.phase}.${item.step} (${parsed.failure_nature}, ${parsed.confidence})`,
+              parsed.headline
+            );
             const recRes = await this._invokeRpc('record_diagnosis', {
               release,
               phase: item.phase,
@@ -788,6 +862,7 @@ export class ReleaseBridge extends EventEmitter {
 
       // Surface AI failures explicitly (no silent deterministic fallback) so the owner always knows if AI is broken.
       if (failureReason) {
+        this.emitLog('error', 'ai', `Copilot AI triage unavailable for ${item.phase}.${item.step}`, failureReason);
         this.stderrTail.push(`[ai-diagnosis error] ${item.phase}.${item.step}: ${failureReason}`);
         if (this.stderrTail.length > 40) this.stderrTail.shift();
         try {
@@ -821,17 +896,22 @@ export class ReleaseBridge extends EventEmitter {
    * without invalidating `build_verify.rc_report_gate`.
    */
   async triageRcReport(release) {
-    const item = { phase: 'build_verify', step: 'rc_report_gate', scope: 'ai_diagnosis' };
-    await this._resolveAiDiagnosisHostWork(release, [item]);
-    const snapRes = await this.call('snapshot', { release }, { emitUpdates: false });
-    if (snapRes?.snapshot) {
-      this.emit('release_updated', {
-        releaseId: release,
-        reason: 'triage_rc_report',
-        snapshot: snapRes.snapshot,
-      });
+    this.activeUserActions += 1;
+    try {
+      const item = { phase: 'build_verify', step: 'rc_report_gate', scope: 'ai_diagnosis' };
+      await this._resolveAiDiagnosisHostWork(release, [item]);
+      const snapRes = await this.call('snapshot', { release }, { emitUpdates: false });
+      if (snapRes?.snapshot) {
+        this.emit('release_updated', {
+          releaseId: release,
+          reason: 'triage_rc_report',
+          snapshot: snapRes.snapshot,
+        });
+      }
+      return snapRes;
+    } finally {
+      this.activeUserActions = Math.max(0, this.activeUserActions - 1);
     }
-    return snapRes;
   }
 
   /**
@@ -842,6 +922,12 @@ export class ReleaseBridge extends EventEmitter {
    * RC AI triage right after so `record_diagnosis` refreshes the HTML report in-place.
    */
   async call(method, params = {}, { emitUpdates = true } = {}) {
+    if (method === 'drain' && params?.trigger === 'scheduled' && this.activeUserActions > 0) {
+      return { ok: true, deferred: true, reason: 'active_user_action' };
+    }
+    const trackUserAction = MUTATING_METHODS.has(method) && params?.trigger !== 'scheduled';
+    if (trackUserAction) this.activeUserActions += 1;
+    try {
     const hasAi = Boolean(this.acpBridge || this.aiDiagnoser);
     const useAiDrain =
       method === 'drain' &&
@@ -854,24 +940,58 @@ export class ReleaseBridge extends EventEmitter {
       hasAi &&
       params?._skip_ai_triage !== true &&
       params?.phase === 'build_verify' &&
-      params?.step === 'rc_report_generate' &&
+      ['rc_report_generate', 'auth_ecs_ui', 'mrwp_ecs', 'mrwp_local', 'auth_ecs'].includes(params?.step) &&
       Boolean(params?.release);
 
     const rpcParams = { ...params };
     delete rpcParams._skip_ai_triage;
+    // For Phase-2 verification reruns, defer auto_drain to the AI-aware drain path below so
+    // Copilot 3-section AI triage runs BEFORE rc_report_notify sends the email and both the
+    // Console HTML file and email contain the updated triage.
+    const deferDrainForAiTriage = autoTriageRcGenerate && params?.auto_drain !== false;
+    if (deferDrainForAiTriage) {
+      rpcParams.auto_drain = false;
+    }
 
     let res = await this._invokeRpc(
       method,
       useAiDrain ? { ...rpcParams, auto_finalize: false } : rpcParams
     );
 
-    if (autoTriageRcGenerate && res?.ok) {
-      await this._resolveAiDiagnosisHostWork(params.release, [
-        { phase: 'build_verify', step: 'rc_report_gate', scope: 'ai_diagnosis' },
-      ]);
-      const refreshed = await this._invokeRpc('snapshot', { release: params.release });
-      if (refreshed?.snapshot) {
-        res = { ...res, snapshot: refreshed.snapshot };
+    if (deferDrainForAiTriage && res?.ok) {
+      const drainRes = await this._invokeRpc('drain', {
+        release: params.release,
+        deliver: true,
+        auto_finalize: false,
+      });
+      if (
+        drainRes?.ok &&
+        drainRes?.result?.status === 'awaiting_host_work' &&
+        drainRes?.result?.run_id
+      ) {
+        await this._resolveAiDiagnosisHostWork(params.release, drainRes.result.pending_host_work);
+        const finRes = await this._invokeRpc('finalize_drain', {
+          release: params.release,
+          run_id: drainRes.result.run_id,
+          deliver: true,
+        });
+        if (finRes?.snapshot) {
+          res = { ...res, snapshot: finRes.snapshot };
+        }
+      } else {
+        // Drain completed without pausing (e.g. rc_report_generate rerun when rc_report_gate
+        // already has a pending signature or clean RC): run RC triage directly if report is done.
+        const p2 = (drainRes?.snapshot?.phases || res?.snapshot?.phases || []).find((p) => p.id === 'build_verify');
+        const gen = (p2?.steps || []).find((s) => s.id === 'rc_report_generate');
+        if (!p2 || !gen || gen.status === 'done') {
+          await this._resolveAiDiagnosisHostWork(params.release, [
+            { phase: 'build_verify', step: 'rc_report_gate', scope: 'ai_diagnosis' },
+          ]);
+        }
+        const refreshed = await this._invokeRpc('snapshot', { release: params.release });
+        if (refreshed?.snapshot) {
+          res = { ...res, snapshot: refreshed.snapshot };
+        }
       }
     }
 
@@ -899,6 +1019,13 @@ export class ReleaseBridge extends EventEmitter {
     }
 
     return res;
+    } finally {
+      if (trackUserAction) this.activeUserActions = Math.max(0, this.activeUserActions - 1);
+    }
+  }
+
+  getCachedSnapshot(releaseId) {
+    return this.lastSnapshots.get(releaseId) || null;
   }
 
   _ingestSnapshot(snapshot, { emitReleaseUpdated = false, reason = 'rpc' } = {}) {
@@ -1077,6 +1204,9 @@ export class ReleaseBridge extends EventEmitter {
 
     const timer = setTimeout(async () => {
       this.watchTimers.delete(releaseId);
+      if (this.activeUserActions > 0) {
+        return;
+      }
       try {
         const res = await this.call('snapshot', { release: releaseId }, { emitUpdates: false });
         if (res?.ok && res.snapshot) {
@@ -1203,8 +1333,13 @@ export class ReleaseBridge extends EventEmitter {
    * non-halted releases and persist `lastRunAt` & `nextSlot`.
    */
   async checkAndRunScheduledDrain(now = this.nowFn()) {
-    if (!this.schedulerState.enabled || this.schedulerTickInFlight) {
-      return { ran: false, scheduler: this.getSchedulerState(), drainedReleases: [] };
+    if (!this.schedulerState.enabled || this.schedulerTickInFlight || this.activeUserActions > 0) {
+      return {
+        ran: false,
+        deferred: this.activeUserActions > 0,
+        scheduler: this.getSchedulerState(),
+        drainedReleases: [],
+      };
     }
 
     const timing = computeSchedulerTiming(

@@ -138,6 +138,9 @@ export function createAppServer({
   releases.on('assets_updated', (payload) => {
     broadcastReleaseSse('assets_updated', payload);
   });
+  releases.on('operation_log', (entry) => {
+    broadcastReleaseSse('operation_log', entry);
+  });
 
   async function handleApi(req, res, url) {
     const { pathname } = url;
@@ -222,6 +225,7 @@ export function createAppServer({
       };
 
       writeEvent('scheduler_tick', { scheduler: releases.getSchedulerState(), reason: 'connected' });
+      writeEvent('operation_log_init', { logs: releases.getOperationLogs?.() || [] });
 
       const requestedRelease = url.searchParams.get('release');
       if (requestedRelease) {
@@ -300,6 +304,17 @@ export function createAppServer({
     const releaseGetMatch = pathname.match(/^\/api\/releases\/([^/]+)$/);
     if (req.method === 'GET' && releaseGetMatch) {
       const releaseId = decodeURIComponent(releaseGetMatch[1]);
+      if (releases.activeUserActions > 0) {
+        const cached = releases.getCachedSnapshot?.(releaseId);
+        if (cached) {
+          return sendJson(res, 200, {
+            ok: true,
+            snapshot: cached,
+            busy: true,
+            scheduler: releases.getSchedulerState(),
+          });
+        }
+      }
       const data = await releases.call('snapshot', { release: releaseId }, { emitUpdates: false });
       if (!data?.ok) {
         return sendJson(res, 404, { ok: false, error: data?.error || `Release '${releaseId}' not found` });
@@ -733,6 +748,10 @@ export function createAppServer({
       }
     }
   });
+
+  // Allow long-running rerun_step / drain / AI triage calls without Node dropping the socket.
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
 
   return { server, bridge, releaseBridge: releases };
 }

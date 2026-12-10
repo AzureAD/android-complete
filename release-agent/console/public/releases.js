@@ -153,6 +153,8 @@ export class ReleasesController {
     this.selectedRcReportUrl = null;
     this._lastRcReportRenderKey = null;
     this.runningStepKey = null;
+    this.operationLogs = [];
+    this.outputConsoleOpen = false;
 
     // UI expansion & transient preview caches
     this.expandedPhasesByRelease = new Map(); // releaseId -> Set<phaseId | 'readiness'>
@@ -194,6 +196,12 @@ export class ReleasesController {
       rcReportPane: document.getElementById('rcReportPane'),
       commsPane: document.getElementById('commsPane'),
       drainJournalPane: document.getElementById('drainJournalPane'),
+      outputConsoleBar: document.getElementById('outputConsoleBar'),
+      outputConsoleBody: document.getElementById('outputConsoleBody'),
+      outputConsoleCount: document.getElementById('outputConsoleCount'),
+      outputConsolePreview: document.getElementById('outputConsolePreview'),
+      outputConsoleClearBtn: document.getElementById('outputConsoleClearBtn'),
+      outputConsoleToggleBtn: document.getElementById('outputConsoleToggleBtn'),
       boardPane: document.getElementById('boardPane'),
       inspectorContent: document.getElementById('inspectorContent'),
       openAiDrawerBtn: document.getElementById('openAiDrawerBtn'),
@@ -381,6 +389,29 @@ export class ReleasesController {
         if (payload.scheduler) this.scheduler = payload.scheduler;
         if (payload.snapshot && payload.snapshot.release_id === this.activeReleaseId) {
           this._applySnapshot(payload.snapshot, { preserveSelection: true });
+        }
+      } catch {}
+    });
+
+    es.addEventListener('operation_log_init', (e) => {
+      try {
+        const payload = JSON.parse(e.data);
+        if (Array.isArray(payload?.logs)) {
+          this.operationLogs = payload.logs.slice(-150);
+          this.renderOutputConsole();
+        }
+      } catch {}
+    });
+
+    es.addEventListener('operation_log', (e) => {
+      try {
+        const entry = JSON.parse(e.data);
+        if (entry && entry.message) {
+          this.operationLogs.push(entry);
+          if (this.operationLogs.length > 150) {
+            this.operationLogs.splice(0, this.operationLogs.length - 150);
+          }
+          this.renderOutputConsole();
         }
       } catch {}
     });
@@ -3008,30 +3039,35 @@ export class ReleasesController {
         label: '🔁 Re-verify Auth UI (auth_ecs_ui)',
         reason: 'Retried flaky/OOM Authenticator Firebase UI stage on same APK',
         title: 'Reopens auth_ecs_ui -> rc_report_generate -> rc_report_gate (keeps MRWP & APK build untouched)',
+        effect: 'Re-reads the latest 444678 UI test run for the same APK, regenerates the RC report + AI triage, and reopens rc_report_gate. MRWP ECS/Local and the APK build stay untouched.',
       },
       {
         step: 'mrwp_ecs',
         label: '🔁 Re-verify MRWP ECS',
         reason: 'Retried flaky MRWP ECS stage on same RC',
         title: 'Reopens mrwp_ecs -> rc_report_generate -> rc_report_gate',
+        effect: 'Re-reads the current MRWP ECS run, regenerates the RC report + AI triage, and reopens rc_report_gate. Keeps the same RC number.',
       },
       {
         step: 'mrwp_local',
         label: '🔁 Re-verify MRWP Local',
         reason: 'Retried flaky MRWP Local stage on same RC',
         title: 'Reopens mrwp_local -> rc_report_generate -> rc_report_gate',
+        effect: 'Re-reads the current MRWP Local run, regenerates the RC report + AI triage, and reopens rc_report_gate. Keeps the same RC number.',
       },
       {
         step: 'auth_ecs',
         label: '🩹 Auth Patch — Reopen from auth_ecs',
         reason: 'Authenticator code patch cherry-picked; reopening from auth_ecs for new APK + UI tests',
         title: 'Reopens auth_ecs -> telemetry_verify + auth_ecs_ui -> RC report (keeps MRWP intact)',
+        effect: 'Reopens auth_ecs → telemetry_verify + auth_ecs_ui → RC report to pick up a new cherry-picked Authenticator APK build. MRWP ECS/Local stay untouched.',
       },
       {
         step: 'orchestrator_health',
         label: '🚀 New RC — Reopen from orchestrator_health',
         reason: 'Broker/SDK code patch cherry-picked; reopening from orchestrator_health for RC(N+1)',
         title: 'Reopens full Phase 2 from orchestrator_health for a fresh RC(N+1) with ECS/Local parity',
+        effect: 'Reopens all of Phase 2 from orchestrator_health to track a fresh RC(N+1) across MRWP ECS, MRWP Local, Authenticator APK, UI tests, and a new RC report.',
       },
     ];
 
@@ -3076,6 +3112,9 @@ export class ReleasesController {
           <div class="field-label" style="color:#7dd3fc">Recommended Recovery Action</div>
           <div class="toolbar-hint" style="margin-bottom:8px">${escapeHtml(hint)}</div>
           ${renderBtn(primaryOpt, true)}
+          <div class="toolbar-hint" style="margin-top:6px">
+            <strong>What this does:</strong> ${escapeHtml(primaryOpt.effect)}
+          </div>
         </div>
       `
       : '';
@@ -3091,8 +3130,17 @@ export class ReleasesController {
           <summary style="cursor:pointer;font-size:12px;color:var(--text-secondary);user-select:none">
             ${escapeHtml(summaryLabel)}
           </summary>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-            ${secondaryOpts.map((o) => renderBtn(o, false)).join('')}
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+            ${secondaryOpts
+              .map(
+                (o) => `
+                  <div>
+                    ${renderBtn(o, false)}
+                    <div class="toolbar-hint" style="margin-top:3px">${escapeHtml(o.effect)}</div>
+                  </div>
+                `
+              )
+              .join('')}
           </div>
         </details>
       </div>
@@ -3441,9 +3489,64 @@ export class ReleasesController {
     }
   }
 
+  setOutputConsoleOpen(open) {
+    this.outputConsoleOpen = Boolean(open);
+    if (this.els.outputConsoleBody) {
+      this.els.outputConsoleBody.classList.toggle('hidden', !this.outputConsoleOpen);
+    }
+    if (this.els.outputConsoleToggleBtn) {
+      this.els.outputConsoleToggleBtn.textContent = this.outputConsoleOpen ? '▾' : '▴';
+    }
+    if (this.els.outputConsoleBar) {
+      this.els.outputConsoleBar.setAttribute('aria-expanded', String(this.outputConsoleOpen));
+    }
+    if (this.outputConsoleOpen && this.els.outputConsoleBody) {
+      this.els.outputConsoleBody.scrollTop = this.els.outputConsoleBody.scrollHeight;
+    }
+  }
+
+  renderOutputConsole() {
+    const logs = this.operationLogs || [];
+    if (this.els.outputConsoleCount) {
+      this.els.outputConsoleCount.textContent = String(logs.length);
+    }
+    if (this.els.outputConsolePreview) {
+      const latest = logs[logs.length - 1];
+      this.els.outputConsolePreview.textContent = latest
+        ? `${latest.message}${latest.detail ? ` — ${latest.detail}` : ''}`
+        : 'Idle — operations and results will stream here live.';
+    }
+    if (!this.els.outputConsoleBody) return;
+    if (logs.length === 0) {
+      this.els.outputConsoleBody.innerHTML =
+        '<div style="color:var(--text-muted)">No operations logged yet. Trigger a rerun, drain, or AI triage to watch live progress here.</div>';
+      return;
+    }
+    this.els.outputConsoleBody.innerHTML = logs
+      .map((entry) => {
+        const t = entry.at ? new Date(entry.at).toLocaleTimeString([], { hour12: false }) : '';
+        const lvl = ['ok', 'warn', 'error'].includes(entry.level) ? entry.level : 'info';
+        const det = entry.detail ? `<span class="output-log-detail">— ${escapeHtml(entry.detail)}</span>` : '';
+        return `
+          <div class="output-log-line ${lvl}">
+            <span class="output-log-time">${escapeHtml(t)}</span>
+            <span class="output-log-src">[${escapeHtml(entry.source || 'log')}]</span>
+            <span class="output-log-msg">${escapeHtml(entry.message)}${det}</span>
+          </div>
+        `;
+      })
+      .join('');
+    if (this.outputConsoleOpen) {
+      this.els.outputConsoleBody.scrollTop = this.els.outputConsoleBody.scrollHeight;
+    }
+  }
+
   async runAction(method, params = {}, successToast = null, { triggerBtn = null, busyLabel = null } = {}) {
     if (!this.activeReleaseId || this.actionBusy) return null;
     const label = busyLabel || `Running ${method.replace(/_/g, ' ')}…`;
+    if (['rerun_step', 'drain', 'verify_readiness', 'execute_write', 'approve_gate'].includes(method)) {
+      this.setOutputConsoleOpen(true);
+    }
     this.actionBusy = true;
     this.runningStepKey =
       method === 'rerun_step' && params?.phase && params?.step ? `${params.phase}.${params.step}` : null;
@@ -4690,6 +4793,7 @@ export class ReleasesController {
       this.els.rcReportPane.addEventListener('click', async (e) => {
         const triageBtn = e.target.closest('#rcReportRunTriageBtn');
         if (triageBtn && this.activeReleaseId && !this.actionBusy) {
+          this.setOutputConsoleOpen(true);
           this.actionBusy = true;
           triageBtn.disabled = true;
           triageBtn.textContent = '✨ Running AI Triage…';
@@ -4733,6 +4837,20 @@ export class ReleasesController {
             if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           }
         }
+      });
+    }
+
+    if (this.els.outputConsoleBar) {
+      this.els.outputConsoleBar.addEventListener('click', (e) => {
+        if (e.target.closest('#outputConsoleClearBtn')) return;
+        this.setOutputConsoleOpen(!this.outputConsoleOpen);
+      });
+    }
+    if (this.els.outputConsoleClearBtn) {
+      this.els.outputConsoleClearBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.operationLogs = [];
+        this.renderOutputConsole();
       });
     }
 

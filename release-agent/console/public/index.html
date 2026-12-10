@@ -212,6 +212,22 @@
 
         <!-- Activity Log View (Auto-Drain Schedule, Run History & Completed Steps) -->
         <div id="drainJournalPane" class="journal-pane hidden"></div>
+
+        <!-- Docked Collapsible Live Output Console -->
+        <section id="outputConsoleDrawer" class="output-console" aria-label="Output Console">
+          <div id="outputConsoleBar" class="output-console-bar" role="button" tabindex="0" aria-expanded="false">
+            <div class="output-console-bar-left">
+              <span class="output-console-title">🖥 Output Console</span>
+              <span id="outputConsoleCount" class="subtab-count">0</span>
+              <span id="outputConsolePreview" class="output-console-preview">Idle — operations and results will stream here live.</span>
+            </div>
+            <div class="output-console-bar-actions">
+              <button id="outputConsoleClearBtn" type="button" class="btn btn-xs" title="Clear output console">Clear</button>
+              <button id="outputConsoleToggleBtn" type="button" class="btn btn-xs" title="Expand or collapse output console">▴</button>
+            </div>
+          </div>
+          <div id="outputConsoleBody" class="output-console-body hidden" aria-live="polite"></div>
+        </section>
       </main>
 
       <!-- Main Workspace 2: Interactive Multi-Turn Chat Area -->

@@ -897,13 +897,15 @@ test('ReleaseBridge auto-runs 3-section Copilot AI Failure Triage on rc_report_g
     },
   });
 
-  // 1. Direct rerun_step of build_verify.rc_report_generate auto-runs AI triage right after
+  // 1. Direct rerun_step of build_verify.rc_report_generate defers auto_drain -> AI-aware drain ->
+  //    diagnose_step -> record_diagnosis (refreshes HTML in-place) -> finalize_drain (emails updated report)
   const r1 = await bridge.call('rerun_step', { release: '2026-12-07', phase: 'build_verify', step: 'rc_report_generate', reason: 'test' });
   assert.equal(r1.ok, true);
   assert.deepEqual(
     calls.map((c) => c.method),
-    ['rerun_step', 'diagnose_step', 'record_diagnosis', 'snapshot']
+    ['rerun_step', 'drain', 'diagnose_step', 'record_diagnosis', 'finalize_drain']
   );
+  assert.equal(calls[0].params.auto_drain, false);
   const rec = calls.find((c) => c.method === 'record_diagnosis');
   assert.equal(rec.params.source, 'ai');
   assert.deepEqual(Object.keys(rec.params.sections).sort(), ['authenticator', 'ecs', 'local']);
@@ -916,6 +918,15 @@ test('ReleaseBridge auto-runs 3-section Copilot AI Failure Triage on rc_report_g
     calls.map((c) => c.method),
     ['drain', 'diagnose_step', 'record_diagnosis', 'finalize_drain']
   );
+
+  // 3. Scheduled drain defers cleanly while a user rerun_step is in flight
+  bridge.activeUserActions = 1;
+  const deferred = await bridge.checkAndRunScheduledDrain(new Date('2026-12-09T11:05:00'));
+  assert.equal(deferred.ran, false);
+  assert.equal(deferred.deferred, true);
+  const deferredCall = await bridge.call('drain', { release: '2026-12-07', deliver: true, trigger: 'scheduled' });
+  assert.equal(deferredCall.deferred, true);
+  bridge.activeUserActions = 0;
 });
 
 
