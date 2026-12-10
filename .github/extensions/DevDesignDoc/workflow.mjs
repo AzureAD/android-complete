@@ -127,7 +127,12 @@ function renderLegacyEvidenceMarkdown(raw) {
         for (const s of sources) {
             if (!record(s)) continue;
             const rev = clean(s.revision) ? `@${clean(s.revision).slice(0, 12)}` : "";
-            lines.push(`- **${clean(s.repository) || "repo"}${rev}**: ${clean(s.rationale) || "Verified"}`);
+            const detail = clean(s.rationale || s.reason || s.error);
+            if (s.verified === false) {
+                lines.push(`- **${clean(s.repository) || "repo"}${rev}**: ${detail ? `Unverified — ${detail}` : "Unverified"}`);
+            } else {
+                lines.push(`- **${clean(s.repository) || "repo"}${rev}**: ${detail || "Verified"}`);
+            }
         }
     }
     if (facts.length) {
@@ -157,6 +162,23 @@ function renderLegacyEvidenceMarkdown(raw) {
     return lines.join("\n").trim();
 }
 
+function repoBaseName(value) {
+    const trimmed = clean(value);
+    const at = trimmed.indexOf("@");
+    return (at > 0 ? trimmed.slice(0, at) : trimmed).trim().toLowerCase();
+}
+
+function extractRepoName(entry) {
+    if (typeof entry === "string") return clean(entry);
+    if (!record(entry)) return "";
+    return clean(entry.repository || entry.repo || entry.name || entry.id);
+}
+
+function extractFailureDetail(entry) {
+    if (!record(entry)) return "";
+    return clean(entry.rationale || entry.reason || entry.error || entry.message);
+}
+
 export function parseEvidenceOutput(raw, sourceManifest = []) {
     const { data, markdown } = splitMarkdownAndMetadata(raw);
     const meta = data ?? {};
@@ -166,25 +188,95 @@ export function parseEvidenceOutput(raw, sourceManifest = []) {
         summaryMarkdown = renderLegacyEvidenceMarkdown(data);
     }
 
-    const blockingReason = clean(meta.blockingReason || meta.blockedReason);
-    const rawStatus = clean(meta.status).toLowerCase();
-    const status = rawStatus === "blocked" || Boolean(blockingReason) ? "blocked" : "verified";
+    const explicitUnverified = [];
+    const failureDetails = new Map();
+    const recordFailure = (repoName, rationale) => {
+        const name = clean(repoName) || "unknown";
+        const key = repoBaseName(name);
+        if (!explicitUnverified.some((existing) => repoBaseName(existing) === key)) {
+            explicitUnverified.push(name);
+        }
+        if (rationale && !failureDetails.has(key)) {
+            failureDetails.set(key, rationale);
+        }
+    };
 
-    let verifiedRepos = toStringList(meta.verifiedRepos);
-    if (!verifiedRepos.length && Array.isArray(meta.sourceVerification)) {
-        verifiedRepos = toStringList(
-            meta.sourceVerification
-                .filter((entry) => record(entry) && entry.verified !== false && nonempty(entry.repository))
-                .map((entry) => entry.repository),
-        );
+    const hasExplicitVerifiedRepos = Array.isArray(meta.verifiedRepos);
+    const hasExplicitSourceVerification = Array.isArray(meta.sourceVerification);
+    const verifiedCandidates = [];
+
+    if (hasExplicitVerifiedRepos) {
+        for (const entry of meta.verifiedRepos) {
+            if (typeof entry === "string") {
+                const trimmed = clean(entry);
+                if (trimmed) verifiedCandidates.push(trimmed);
+            } else if (record(entry)) {
+                const name = extractRepoName(entry);
+                const entryStatus = clean(entry.status).toLowerCase();
+                if (entry.verified === false || ["unverified", "failed", "blocked", "error"].includes(entryStatus)) {
+                    recordFailure(name, extractFailureDetail(entry));
+                } else {
+                    const label = name || toStringList([entry])[0] || "";
+                    if (label) verifiedCandidates.push(label);
+                }
+            }
+        }
     }
-    if (!verifiedRepos.length && Array.isArray(meta.references)) {
+
+    if (hasExplicitSourceVerification) {
+        for (const entry of meta.sourceVerification) {
+            if (!record(entry)) continue;
+            const name = extractRepoName(entry);
+            const entryStatus = clean(entry.status).toLowerCase();
+            if (entry.verified === false || ["unverified", "failed", "blocked", "error"].includes(entryStatus)) {
+                recordFailure(name, extractFailureDetail(entry));
+            } else if (!hasExplicitVerifiedRepos && nonempty(name)) {
+                verifiedCandidates.push(name);
+            }
+        }
+    }
+
+    if (Array.isArray(meta.unverifiedRepos)) {
+        for (const entry of meta.unverifiedRepos) {
+            const name = extractRepoName(entry);
+            if (name) {
+                recordFailure(name, extractFailureDetail(entry));
+            } else if (record(entry)) {
+                recordFailure("unknown", extractFailureDetail(entry));
+            }
+        }
+    }
+
+    const unverifiedBaseNames = new Set(explicitUnverified.map(repoBaseName));
+    const hasVerificationFailures = explicitUnverified.length > 0;
+    const rawStatus = clean(meta.status).toLowerCase();
+    const isNonVerifiedStatus = Boolean(rawStatus) && rawStatus !== "verified";
+
+    let blockingReason = clean(meta.blockingReason || meta.blockedReason);
+    const status = isNonVerifiedStatus || Boolean(blockingReason) || hasVerificationFailures ? "blocked" : "verified";
+
+    if (!blockingReason && hasVerificationFailures) {
+        const formatted = explicitUnverified.map((repo) => {
+            const detail = failureDetails.get(repoBaseName(repo));
+            return detail ? `${repo} (${detail})` : repo;
+        });
+        blockingReason = `Repository source verification failed for: ${formatted.join("; ")}.`;
+    } else if (!blockingReason && isNonVerifiedStatus && rawStatus !== "blocked") {
+        blockingReason = `Repository evidence reported non-verified status "${rawStatus}".`;
+    }
+
+    let verifiedRepos = [...new Set(verifiedCandidates)]
+        .filter((repo) => !unverifiedBaseNames.has(repoBaseName(repo)));
+
+    const allowFallbackInference = !hasExplicitSourceVerification && !hasExplicitVerifiedRepos && !hasVerificationFailures && status !== "blocked";
+    if (!verifiedRepos.length && allowFallbackInference && Array.isArray(meta.references)) {
         verifiedRepos = toStringList(
             meta.references.filter((entry) => record(entry) && nonempty(entry.repository)).map((entry) => entry.repository),
-        );
+        ).filter((repo) => !unverifiedBaseNames.has(repoBaseName(repo)));
     }
-    if (!verifiedRepos.length && status === "verified" && summaryMarkdown && Array.isArray(sourceManifest)) {
-        verifiedRepos = toStringList(sourceManifest.filter((s) => record(s) && nonempty(s.repository)).map((s) => s.repository));
+    if (!verifiedRepos.length && allowFallbackInference && status === "verified" && summaryMarkdown && Array.isArray(sourceManifest)) {
+        verifiedRepos = toStringList(sourceManifest.filter((s) => record(s) && nonempty(s.repository)).map((s) => s.repository))
+            .filter((repo) => !unverifiedBaseNames.has(repoBaseName(repo)));
     }
 
     const summary = clean(meta.summary) || firstSummaryLine(summaryMarkdown) || (blockingReason ? `Blocked: ${blockingReason}` : "");
@@ -194,14 +286,26 @@ export function parseEvidenceOutput(raw, sourceManifest = []) {
         summary,
         summaryMarkdown,
         verifiedRepos,
+        unverifiedRepos: explicitUnverified,
         blockingReason,
     };
 }
 
 export function validateEvidence(evidence) {
     if (!record(evidence)) return ["Repository evidence returned invalid output."];
+    const unverified = Array.isArray(evidence.unverifiedRepos)
+        ? evidence.unverifiedRepos.map(extractRepoName).filter(Boolean)
+        : [];
     if (evidence.status === "blocked") {
-        return [clean(evidence.blockingReason) || clean(evidence.summary) || "Repository evidence reported blocked status."];
+        return [
+            clean(evidence.blockingReason)
+            || (unverified.length ? `Repository source verification failed for: ${unverified.join("; ")}.` : "")
+            || clean(evidence.summary)
+            || "Repository evidence reported blocked status.",
+        ];
+    }
+    if (unverified.length > 0) {
+        return [clean(evidence.blockingReason) || `Repository source verification failed for: ${unverified.join("; ")}.`];
     }
     if (!nonempty(evidence.summaryMarkdown)) {
         return ["Repository evidence returned empty evidenceMarkdown."];
@@ -315,10 +419,50 @@ export function validateDesign(design) {
     return [];
 }
 
+const REVIEW_METADATA_KEYS = ["verdict", "pass", "findings", "summary", "reviewMarkdown", "markdown"];
+const isReviewMetadataRecord = (obj) => record(obj) && REVIEW_METADATA_KEYS.some((key) => Object.hasOwn(obj, key));
+
+const VERDICT_RANK = { GO: 0, REVISE: 1, "NO-GO": 2 };
+
+function normalizeVerdictToken(rawVerdict) {
+    const token = clean(rawVerdict).toUpperCase().replace(/[\s_]+/g, "-");
+    if (token === "GO" || token === "PASS" || token === "APPROVE" || token === "APPROVED") return "GO";
+    if (token === "NO-GO" || token === "NOGO" || token === "REJECT" || token === "REJECTED" || token === "BLOCKED") return "NO-GO";
+    if (token === "REVISE" || token === "NEEDS-REVISION" || token === "NEEDS-CHANGES" || token === "CHANGES-REQUESTED" || token === "FAIL" || token === "FAILED") return "REVISE";
+    return "";
+}
+
+function stricterVerdict(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    return VERDICT_RANK[b] > VERDICT_RANK[a] ? b : a;
+}
+
+const EXPLICIT_BLOCKING_BULLET_RE = /^(?:\*{1,2})?(?:\[(blocking|blocker|critical|major)\](?:\*{1,2})?(?:[ \t]*[:\-–—][ \t]*|[ \t]+)|(blocking|blocker|critical|major)(?:\*{1,2})?[ \t]*[:\-–—](?:\*{1,2})?[ \t]*)(.+)$/i;
+const EXPLICIT_SUGGESTION_BULLET_RE = /^(?:\*{1,2})?(?:\[(suggestion|minor|nit|non[- ]?blocking|info|low)\](?:\*{1,2})?(?:[ \t]*[:\-–—][ \t]*|[ \t]+)|(suggestion|minor|nit|non[- ]?blocking|info|low)(?:\*{1,2})?[ \t]*[:\-–—](?:\*{1,2})?[ \t]*)(.+)$/i;
+const KNOWN_MARKDOWN_VERDICT_RE = /^(NO[\s_-]?GO|NOGO|GO|PASS|APPROVED?|REVISE|NEEDS[\s_-]?REVISION|NEEDS[\s_-]?CHANGES|CHANGES[\s_-]?REQUESTED|FAIL(?:ED)?|REJECT(?:ED)?|BLOCKED)(?=$|[\s.,;:!?()\[\]*_`—–])/i;
+const VERDICT_LINE_PREFIX_RE = /^[ \t]*(?:#{1,6}[ \t]+)?(?:\*{1,2}|_{1,2})?verdict(?:\*{1,2}|_{1,2})?[ \t]*[:\-–—][ \t]*(.+)$/i;
+const VERDICT_HEADING_ONLY_RE = /^[ \t]*#{1,6}[ \t]+verdict[ \t]*:?[ \t]*$/i;
+const SUGGESTION_HEADING_RE = /\b(?:suggestions?|non[- ]?blocking|minor(?:\s+(?:comments?|findings?|issues?|notes?))?|nits?|nice[- ]to[- ]haves?|optional(?:\s+(?:improvements?|suggestions?))?)\b/i;
+const BLOCKING_HEADING_RE = /\b(?:blocking(?:\s+(?:findings?|issues?|items?|concerns?))?|blockers?|findings?|issues?|problems?|defects?|gaps?|required\s+changes?|must[- ]fix|critical(?:\s+(?:issues?|findings?))?|major(?:\s+(?:issues?|findings?))?)\b/i;
+
+function isTrivialBullet(text) {
+    const normalized = clean(text).replace(/^[`*_]+|[`*_]+$/g, "").replace(/[.!]+$/, "").trim().toLowerCase();
+    if (!normalized) return true;
+    return /^(?:none|n\/a|na|nil|nothing|no\s+(?:blocking\s+)?(?:findings?|issues?|blockers?|concerns?|changes?|required\s+changes?|suggestions?|nits?)(?:\s+(?:found|identified|remaining|noted))?)$/.test(normalized);
+}
+
 function normalizeFinding(item) {
     if (typeof item === "string") {
-        const issue = item.trim();
-        return issue ? { severity: "blocking", area: "", issue, recommendation: "" } : null;
+        const trimmed = item.trim();
+        if (!trimmed) return null;
+        const suggestionMatch = trimmed.match(EXPLICIT_SUGGESTION_BULLET_RE);
+        if (suggestionMatch) {
+            const body = clean(suggestionMatch[3]);
+            if (!body || isTrivialBullet(body)) return null;
+            return { severity: "suggestion", area: "", issue: body, recommendation: "" };
+        }
+        return { severity: "blocking", area: "", issue: trimmed, recommendation: "" };
     }
     if (!record(item)) return null;
     const issue = clean(item.issue || item.evidence || item.message || item.problem || item.summary || item.description);
@@ -337,66 +481,257 @@ function normalizeFinding(item) {
     };
 }
 
-function normalizeVerdict(rawVerdict, passFlag) {
-    const token = clean(rawVerdict).toUpperCase().replace(/\s+/g, "-");
-    if (token === "GO" || token === "PASS" || token === "APPROVE" || token === "APPROVED") return "GO";
-    if (token === "NO-GO" || token === "NOGO" || token === "REJECT" || token === "REJECTED" || token === "BLOCKED") return "NO-GO";
-    if (token === "REVISE" || token === "NEEDS-REVISION" || token === "NEEDS-CHANGES" || token === "FAIL" || token === "FAILED") return "REVISE";
-    if (typeof passFlag === "boolean") return passFlag ? "GO" : "REVISE";
-    return "";
+function parseProseReview(markdown) {
+    const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+    let verdict = "";
+    let unrecognizedVerdict = "";
+    let inFence = false;
+    let awaitingVerdictLine = false;
+    let section = "neutral";
+    let sawBlockingHeading = false;
+
+    const sectionOrLabeledFindings = [];
+    const neutralBullets = [];
+
+    const atxHeadingRe = /^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/;
+    const boldHeadingRe = /^[ \t]*\*{2}([^*\n]+?)\*{2}[ \t]*:?[ \t]*$/;
+    const labelHeadingRe = /^[ \t]*([A-Za-z][A-Za-z0-9 /&_-]{1,50}):[ \t]*$/;
+    const bulletRe = /^[ \t]*(?:[-*•]|\d+[.)])[ \t]+(.+?)[ \t]*$/;
+
+    const classifyHeading = (title) => {
+        if (SUGGESTION_HEADING_RE.test(title)) return "suggestion";
+        if (BLOCKING_HEADING_RE.test(title)) {
+            sawBlockingHeading = true;
+            return "blocking";
+        }
+        return "neutral";
+    };
+
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (/^```/.test(trimmed)) {
+            inFence = !inFence;
+            awaitingVerdictLine = false;
+            continue;
+        }
+        if (inFence) continue;
+
+        if (awaitingVerdictLine) {
+            if (!trimmed) continue;
+            awaitingVerdictLine = false;
+            const stripped = trimmed.replace(/^[*_`"\s]+/, "");
+            const tokenMatch = stripped.match(KNOWN_MARKDOWN_VERDICT_RE);
+            if (tokenMatch) {
+                verdict = stricterVerdict(verdict, normalizeVerdictToken(tokenMatch[1]));
+                continue;
+            }
+            if (!bulletRe.test(line) && !atxHeadingRe.test(line)) {
+                unrecognizedVerdict = unrecognizedVerdict || trimmed.slice(0, 80);
+                continue;
+            }
+        }
+
+        if (VERDICT_HEADING_ONLY_RE.test(line)) {
+            awaitingVerdictLine = true;
+            section = "neutral";
+            continue;
+        }
+
+        const verdictLineMatch = line.match(VERDICT_LINE_PREFIX_RE);
+        if (verdictLineMatch && !bulletRe.test(line)) {
+            const rest = verdictLineMatch[1].trim().replace(/^[*_`"\s]+/, "");
+            const tokenMatch = rest.match(KNOWN_MARKDOWN_VERDICT_RE);
+            if (tokenMatch) {
+                verdict = stricterVerdict(verdict, normalizeVerdictToken(tokenMatch[1]));
+            } else if (rest) {
+                unrecognizedVerdict = unrecognizedVerdict || rest.slice(0, 80);
+            }
+            section = "neutral";
+            continue;
+        }
+
+        const bulletMatch = line.match(bulletRe);
+        if (!bulletMatch) {
+            const headingMatch = line.match(atxHeadingRe) || line.match(boldHeadingRe) || line.match(labelHeadingRe);
+            if (headingMatch && !/^verdict\b/i.test(headingMatch[1].trim())) {
+                section = classifyHeading(headingMatch[1].trim());
+            }
+            continue;
+        }
+
+        const rawBody = bulletMatch[1].trim();
+        if (!rawBody || /^(?:\*{1,2}|_{1,2})?verdict\b/i.test(rawBody)) continue;
+
+        const blockingMatch = rawBody.match(EXPLICIT_BLOCKING_BULLET_RE);
+        if (blockingMatch) {
+            const body = clean(blockingMatch[3]);
+            if (body && !isTrivialBullet(body)) {
+                sectionOrLabeledFindings.push({ severity: "blocking", area: "", issue: body, recommendation: "" });
+            }
+            continue;
+        }
+
+        const suggestionMatch = rawBody.match(EXPLICIT_SUGGESTION_BULLET_RE);
+        if (suggestionMatch) {
+            const body = clean(suggestionMatch[3]);
+            if (body && !isTrivialBullet(body)) {
+                sectionOrLabeledFindings.push({ severity: "suggestion", area: "", issue: body, recommendation: "" });
+            }
+            continue;
+        }
+
+        if (isTrivialBullet(rawBody)) continue;
+
+        if (section === "blocking") {
+            sectionOrLabeledFindings.push({ severity: "blocking", area: "", issue: rawBody, recommendation: "" });
+        } else if (section === "suggestion") {
+            sectionOrLabeledFindings.push({ severity: "suggestion", area: "", issue: rawBody, recommendation: "" });
+        } else {
+            neutralBullets.push({ severity: "blocking", area: "", issue: rawBody, recommendation: "" });
+        }
+    }
+
+    return {
+        verdict,
+        unrecognizedVerdict,
+        sectionOrLabeledFindings,
+        neutralBullets,
+        sawBlockingHeading,
+    };
+}
+
+function unparseableReview(reason, reviewMarkdown = "") {
+    return {
+        verdict: "NO-GO",
+        pass: false,
+        unparseable: true,
+        summary: reason,
+        findings: [{
+            severity: "blocking",
+            area: "review",
+            issue: reason,
+            recommendation: "Return a clear GO, REVISE, or NO-GO verdict with concrete findings.",
+        }],
+        reviewMarkdown,
+    };
+}
+
+function mergeFindings(primary, secondary) {
+    const out = [];
+    const indexByIssue = new Map();
+    for (const finding of [...primary, ...secondary]) {
+        if (!finding || !nonempty(finding.issue)) continue;
+        const key = finding.issue.trim().toLowerCase();
+        const existingIdx = indexByIssue.get(key);
+        if (existingIdx !== undefined) {
+            if (finding.severity === "blocking" && out[existingIdx].severity !== "blocking") {
+                out[existingIdx] = { ...out[existingIdx], severity: "blocking" };
+            }
+            continue;
+        }
+        indexByIssue.set(key, out.length);
+        out.push(finding);
+    }
+    return out;
 }
 
 export function parseReviewOutput(raw) {
-    const { data, markdown } = splitMarkdownAndMetadata(raw);
-    const meta = data ?? {};
+    if (raw === null || raw === undefined) {
+        return unparseableReview("Independent reviewer returned empty or unparseable output.");
+    }
+    if (typeof raw !== "string" && !record(raw)) {
+        return unparseableReview("Independent reviewer returned empty or unparseable output.");
+    }
 
-    let verdict = normalizeVerdict(meta.verdict, meta.pass);
-    let summary = clean(meta.summary);
-    let findings = Array.isArray(meta.findings)
-        ? meta.findings.map(normalizeFinding).filter(Boolean)
-        : [];
-    const reviewMarkdown = clean(meta.reviewMarkdown || meta.markdown) || markdown;
-
-    if (!verdict && reviewMarkdown) {
-        const verdictMatch = reviewMarkdown.match(/\bverdict\s*[:\-]\s*\**(GO|REVISE|NO[-\s]?GO|PASS|FAIL)\**/i);
-        if (verdictMatch) {
-            verdict = normalizeVerdict(verdictMatch[1], undefined);
+    let meta = null;
+    let outerMarkdown = "";
+    if (record(raw)) {
+        meta = raw;
+    } else {
+        const trimmed = raw.trim();
+        if (!trimmed) {
+            return unparseableReview("Independent reviewer returned empty or unparseable output.");
         }
-        if (!findings.length) {
-            const bulletFindings = [];
-            for (const line of reviewMarkdown.split(/\r?\n/)) {
-                const match = line.match(/^\s*[-*]\s+(?:\[?(blocking|suggestion|blocker|major|minor)\]?\s*[:\-]?\s*)?(.+)$/i);
-                if (!match) continue;
-                const sevToken = (match[1] || "").toLowerCase();
-                const body = match[2].trim();
-                if (!body || /^verdict\b/i.test(body)) continue;
-                const severity = ["suggestion", "minor"].includes(sevToken) ? "suggestion" : "blocking";
-                bulletFindings.push({ severity, area: "", issue: body, recommendation: "" });
+        const split = splitMarkdownAndMetadata(trimmed);
+        if (split.data && isReviewMetadataRecord(split.data)) {
+            meta = split.data;
+            outerMarkdown = split.markdown;
+        } else if (split.data && !split.markdown) {
+            return unparseableReview("Independent reviewer returned JSON without a recognizable verdict.");
+        } else {
+            outerMarkdown = trimmed;
+        }
+    }
+
+    const proseSources = [...new Set([
+        outerMarkdown,
+        meta ? clean(meta.reviewMarkdown) : "",
+        meta ? clean(meta.markdown) : "",
+    ].filter(Boolean))];
+    const reviewMarkdown = proseSources.join("\n\n");
+
+    let verdict = "";
+    let summary = meta ? clean(meta.summary) : "";
+    const jsonFindings = [];
+
+    if (meta) {
+        if (meta.pass !== undefined && meta.pass !== null && typeof meta.pass !== "boolean") {
+            return unparseableReview("Independent reviewer returned non-boolean pass value.", reviewMarkdown);
+        }
+        if (meta.verdict !== undefined && meta.verdict !== null) {
+            if (typeof meta.verdict !== "string") {
+                return unparseableReview("Independent reviewer returned non-string verdict value.", reviewMarkdown);
             }
-            if (verdict !== "GO") findings = bulletFindings;
+            const rawVerdictText = clean(meta.verdict);
+            if (rawVerdictText) {
+                const normalized = normalizeVerdictToken(rawVerdictText);
+                if (!normalized) {
+                    return unparseableReview(`Independent reviewer returned unrecognized verdict "${rawVerdictText}".`, reviewMarkdown);
+                }
+                verdict = normalized;
+            }
         }
-        if (!summary) summary = firstSummaryLine(reviewMarkdown);
+        if (typeof meta.pass === "boolean") {
+            const passVerdict = meta.pass ? "GO" : "REVISE";
+            verdict = verdict ? stricterVerdict(verdict, passVerdict) : passVerdict;
+        }
+        if (meta.findings !== undefined && meta.findings !== null) {
+            if (!Array.isArray(meta.findings)) {
+                return unparseableReview("Independent reviewer returned malformed non-array findings.", reviewMarkdown);
+            }
+            for (const entry of meta.findings) {
+                const normalized = normalizeFinding(entry);
+                if (!normalized) {
+                    return unparseableReview("Independent reviewer returned a malformed or empty finding entry.", reviewMarkdown);
+                }
+                jsonFindings.push(normalized);
+            }
+        }
+    }
+
+    const parsedProse = proseSources.map(parseProseReview);
+    for (const prose of parsedProse) {
+        if (prose.unrecognizedVerdict && !prose.verdict) {
+            return unparseableReview(`Independent reviewer returned unrecognized verdict "${prose.unrecognizedVerdict}".`, reviewMarkdown);
+        }
+        if (prose.verdict) {
+            verdict = stricterVerdict(verdict, prose.verdict);
+        }
     }
 
     if (!verdict) {
-        if (!findings.length && !summary && !reviewMarkdown) {
-            return {
-                verdict: "NO-GO",
-                pass: false,
-                unparseable: true,
-                summary: "Independent reviewer returned empty or unparseable output.",
-                findings: [{
-                    severity: "blocking",
-                    area: "review",
-                    issue: "Independent reviewer returned empty or unparseable output.",
-                    recommendation: "Return a clear GO, REVISE, or NO-GO verdict with concrete findings.",
-                }],
-                reviewMarkdown: "",
-            };
-        }
-        verdict = findings.some((f) => f.severity === "blocking") ? "REVISE" : "GO";
+        return unparseableReview("Independent reviewer returned output without a recognizable verdict.", reviewMarkdown);
     }
 
+    const proseFindings = [];
+    for (const prose of parsedProse) {
+        proseFindings.push(...prose.sectionOrLabeledFindings);
+        if (verdict !== "GO" && !prose.sawBlockingHeading) {
+            proseFindings.push(...prose.neutralBullets);
+        }
+    }
+
+    const findings = mergeFindings(jsonFindings, proseFindings);
     const hasBlocking = findings.some((f) => f.severity === "blocking");
     if (verdict === "GO" && hasBlocking) verdict = "REVISE";
     const pass = verdict === "GO" && !hasBlocking;
@@ -409,6 +744,8 @@ export function parseReviewOutput(raw) {
             recommendation: "Address the reviewer's summary concerns before resubmitting.",
         });
     }
+
+    if (!summary && reviewMarkdown) summary = firstSummaryLine(reviewMarkdown);
 
     return {
         verdict,
@@ -666,6 +1003,7 @@ export async function runDesignFeature(ctx) {
             round: round + 1,
             verdict: review.verdict,
             pass: review.pass,
+            unparseable: review.unparseable,
             summary: review.summary,
             findings: review.findings,
             reviewMarkdown: review.reviewMarkdown,

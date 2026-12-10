@@ -10,6 +10,7 @@ import {
     readyRecommendation,
     runDesignFeature,
     splitMarkdownAndMetadata,
+    validateEvidence,
     validateStage0,
     workflowDefinition,
 } from "./workflow.mjs";
@@ -385,4 +386,216 @@ test("parsers handle edge cases: blocking findings override GO verdict, empty re
     const emptyReview = parseReviewOutput("");
     assert.equal(emptyReview.verdict, "NO-GO");
     assert.equal(emptyReview.pass, false);
+    assert.equal(emptyReview.unparseable, true);
+});
+
+test("parseEvidenceOutput and validateEvidence preserve explicit verification failures and never promote unverified repos", async () => {
+    const manifest = [
+        { repository: "common", revision: revA },
+        { repository: "broker", revision: revB },
+    ];
+
+    const soleFailure = parseEvidenceOutput({
+        sourceVerification: [{ repository: "common", revision: revA, verified: false, rationale: "checkout missing" }],
+        references: [{ id: "ref-1", repository: "common", path: "OAuth2Client.java", locator: "1-20" }],
+    }, manifest);
+    assert.equal(soleFailure.status, "blocked");
+    assert.deepEqual(soleFailure.verifiedRepos, []);
+    assert.deepEqual(soleFailure.unverifiedRepos, ["common"]);
+    assert.match(soleFailure.blockingReason, /common/);
+    assert.match(soleFailure.blockingReason, /checkout missing/);
+    assert.match(soleFailure.summaryMarkdown, /Unverified/);
+    assert.doesNotMatch(soleFailure.summaryMarkdown, /\*\*common@.*?\*\*:\s*Verified\b/);
+    assert.ok(validateEvidence(soleFailure).length > 0);
+
+    // Idempotent when re-parsed (as lifecycle continuation reuse does)
+    const reparsed = parseEvidenceOutput(soleFailure, manifest);
+    assert.equal(reparsed.status, "blocked");
+    assert.deepEqual(reparsed.verifiedRepos, []);
+    assert.deepEqual(reparsed.unverifiedRepos, ["common"]);
+
+    // Mixed verified + unverified strips unverified repo even if listed with @rev in verifiedRepos
+    const mixedFailure = parseEvidenceOutput({
+        status: "verified",
+        verifiedRepos: ["common", `broker@${revB.slice(0, 8)}`],
+        sourceVerification: [
+            { repository: "common", revision: revA, verified: true },
+            { repository: "broker", revision: revB, verified: false, reason: "dirty worktree" },
+        ],
+        evidenceMarkdown: "## Findings\nChecked common; broker failed.",
+    }, manifest);
+    assert.equal(mixedFailure.status, "blocked");
+    assert.deepEqual(mixedFailure.verifiedRepos, ["common"]);
+    assert.deepEqual(mixedFailure.unverifiedRepos, ["broker"]);
+    assert.match(mixedFailure.blockingReason, /broker \(dirty worktree\)/);
+    assert.ok(validateEvidence(mixedFailure).length > 0);
+
+    // Explicit verified: false inside verifiedRepos or non-verified status string blocks
+    const failedStatus = parseEvidenceOutput({
+        status: "failed",
+        verifiedRepos: [{ repository: "common", verified: false, error: "pin mismatch" }],
+        evidenceMarkdown: "## Findings\nPin mismatch.",
+    }, manifest);
+    assert.equal(failedStatus.status, "blocked");
+    assert.deepEqual(failedStatus.verifiedRepos, []);
+    assert.deepEqual(failedStatus.unverifiedRepos, ["common"]);
+
+    // validateEvidence rejects unverifiedRepos even if status was forced to "verified"
+    assert.ok(validateEvidence({
+        status: "verified",
+        summaryMarkdown: "## Findings\nSomething",
+        verifiedRepos: ["common"],
+        unverifiedRepos: ["broker"],
+        blockingReason: "",
+    }).length > 0);
+
+    // End-to-end: runDesignFeature blocks and skips design author/reviewer
+    const { ctx, calls } = makeCtx(baseArgs(), (label) => {
+        if (label === "Repository evidence") {
+            return {
+                sourceVerification: [{ repository: "common", revision: revA, verified: false }],
+                evidenceMarkdown: "## Findings\nUnable to verify common.",
+            };
+        }
+        throw new Error(`Should not call ${label}`);
+    });
+    const packet = await runDesignFeature(ctx);
+    assert.equal(packet.recommendation, "Blocked");
+    assert.equal(packet.verdict, "NO-GO");
+    assert.equal(packet.evidence.status, "blocked");
+    assert.deepEqual(packet.evidence.verifiedRepos, []);
+    assert.deepEqual(packet.evidence.unverifiedRepos, ["common"]);
+    assert.equal(packet.design, null);
+    assert.deepEqual(calls.map((c) => c.label), ["Repository evidence"]);
+});
+
+test("parseReviewOutput fails closed on ambiguous output and reconciles GO with explicit blocking findings", async () => {
+    // VERDICT: GO followed by explicit blocking bullets downgrades to REVISE
+    for (const bullet of [
+        "- Blocking: Missing rollback kill switch.",
+        "- [blocking] Missing rollback kill switch.",
+        "- **Blocker:** Missing rollback kill switch.",
+        "- [critical] Missing rollback kill switch.",
+        "- Major: Missing rollback kill switch.",
+    ]) {
+        const parsed = parseReviewOutput(`VERDICT: GO\n\n${bullet}`);
+        assert.equal(parsed.verdict, "REVISE", `expected REVISE for ${bullet}`);
+        assert.equal(parsed.pass, false);
+        assert.equal(parsed.unparseable, false);
+        assert.ok(parsed.findings.some((f) => f.severity === "blocking" && /rollback kill switch/i.test(f.issue)));
+    }
+
+    // VERDICT: GO with ## Blocking Findings section downgrades to REVISE
+    const headingBlocked = parseReviewOutput("VERDICT: GO\n\n## Blocking Findings\n- Missing default-off flight gate.");
+    assert.equal(headingBlocked.verdict, "REVISE");
+    assert.equal(headingBlocked.pass, false);
+    assert.ok(headingBlocked.findings.some((f) => f.severity === "blocking" && /flight gate/i.test(f.issue)));
+
+    // JSON { verdict: "GO", findings: [] } paired with blocking prose or stricter prose verdict downgrades
+    const jsonWithBlockingProse = parseReviewOutput({
+        verdict: "GO",
+        findings: [],
+        reviewMarkdown: "Verdict: GO\n\n- [blocking] Breaks OneAuth IPC compatibility.",
+    });
+    assert.equal(jsonWithBlockingProse.verdict, "REVISE");
+    assert.equal(jsonWithBlockingProse.pass, false);
+    assert.ok(jsonWithBlockingProse.findings.some((f) => f.severity === "blocking"));
+
+    const jsonWithStricterProse = parseReviewOutput({
+        verdict: "GO",
+        findings: [],
+        reviewMarkdown: "## Verdict: NO-GO\n\nIncompatible protocol change.",
+    });
+    assert.equal(jsonWithStricterProse.verdict, "NO-GO");
+    assert.equal(jsonWithStricterProse.pass, false);
+
+    // Conflicting verdict & pass fields cannot pass
+    const conflictPassFalse = parseReviewOutput({ verdict: "GO", pass: false, findings: [] });
+    assert.equal(conflictPassFalse.verdict, "REVISE");
+    assert.equal(conflictPassFalse.pass, false);
+
+    const conflictPassTrue = parseReviewOutput({ verdict: "REVISE", pass: true, findings: [] });
+    assert.equal(conflictPassTrue.verdict, "REVISE");
+    assert.equal(conflictPassTrue.pass, false);
+
+    // Fail closed on missing/unrecognized verdict or malformed fields
+    for (const bad of [
+        "Looks reasonable overall, double check caching edge cases.",
+        "Verdict: MAYBE\n\nNeeds more thought.",
+        { summary: "Looks fine", findings: [] },
+        { verdict: "MAYBE", findings: [] },
+        { verdict: "GO", pass: "yes", findings: [] },
+        { verdict: "GO", findings: "none" },
+        { verdict: "GO", findings: [{}] },
+    ]) {
+        const parsed = parseReviewOutput(bad);
+        assert.equal(parsed.verdict, "NO-GO");
+        assert.equal(parsed.pass, false);
+        assert.equal(parsed.unparseable, true);
+        assert.ok(parsed.findings.some((f) => f.severity === "blocking"));
+    }
+
+    // Valid GO cases remain passing: suggestion-only bullets, summary bullets, trivial None under Blocking Findings, non-review JSON snippet
+    const goWithSuggestions = parseReviewOutput([
+        "VERDICT: GO",
+        "",
+        "## Summary",
+        "- Preserves OneAuth IPC contract",
+        "",
+        "## Blocking Findings",
+        "- None",
+        "",
+        "## Suggestions",
+        "- Consider adding a sequence diagram",
+        "",
+        "- [nit] Fix minor typo in heading",
+    ].join("\n"));
+    assert.equal(goWithSuggestions.verdict, "GO");
+    assert.equal(goWithSuggestions.pass, true);
+    assert.equal(goWithSuggestions.unparseable, false);
+    assert.equal(goWithSuggestions.findings.filter((f) => f.severity === "blocking").length, 0);
+    assert.equal(goWithSuggestions.findings.filter((f) => f.severity === "suggestion").length, 2);
+
+    const goWithExampleJson = parseReviewOutput([
+        "Verdict: GO",
+        "",
+        "Example telemetry payload looks good:",
+        "```json",
+        JSON.stringify({ event: "retry_after_throttled", count: 1 }),
+        "```",
+    ].join("\n"));
+    assert.equal(goWithExampleJson.verdict, "GO");
+    assert.equal(goWithExampleJson.pass, true);
+    assert.equal(goWithExampleJson.unparseable, false);
+
+    // End-to-end: VERDICT: GO with blocking bullet triggers revision instead of approving
+    let round = 0;
+    const { ctx: reviseCtx, calls: reviseCalls } = makeCtx(baseArgs(), (label) => {
+        if (label === "Repository evidence") return sampleEvidenceJson;
+        if (label === "Design author" || label === "Design revision") return sampleDesignJson;
+        if (label === "Independent design reviewer") {
+            round++;
+            if (round === 1) return "VERDICT: GO\n\n- Blocking: Missing default-off flight rollback note.";
+            return "Verdict: GO\n\n- [suggestion] Optional diagram would help.";
+        }
+        throw new Error(`Unexpected label: ${label}`);
+    });
+    const revisedPacket = await runDesignFeature(reviseCtx);
+    assert.equal(revisedPacket.recommendation, readyRecommendation);
+    assert.equal(revisedPacket.fixIterations, 1);
+    assert.equal(revisedPacket.reviews[0].verdict, "REVISE");
+    assert.equal(revisedPacket.reviews[1].verdict, "GO");
+    assert.equal(reviseCalls.filter((c) => c.label === "Design revision").length, 1);
+
+    // End-to-end: verdictless prose fails closed and never approves
+    const { ctx: ambiguousCtx } = makeCtx(baseArgs(), (label) => {
+        if (label === "Repository evidence") return sampleEvidenceJson;
+        if (label === "Design author" || label === "Design revision") return sampleDesignJson;
+        if (label === "Independent design reviewer") return "Interesting design, please review caching details.";
+        throw new Error(`Unexpected label: ${label}`);
+    });
+    const ambiguousPacket = await runDesignFeature(ambiguousCtx);
+    assert.equal(ambiguousPacket.recommendation, "Needs clarification");
+    assert.equal(ambiguousPacket.verdict, "NO-GO");
+    assert.equal(ambiguousPacket.reviews.every((r) => r.unparseable === true), true);
 });
