@@ -4000,6 +4000,28 @@ export function validateImplementation(implementation, task, { workspaceRoot = "
     return errors;
 }
 
+const REVIEW_CRITERION_INSTRUCTION = "Return exactly one acceptanceCriteria entry for every acceptance criterion of every target in DATA.task.targets, with targetId equal to that target's id and criterion copied character-for-character from the task's acceptanceCriteria. Never summarize, shorten, reword, merge or omit a criterion; put your reasoning in evidence.";
+
+function matchedAcceptanceCriterion(review, task, target, idx) {
+    const targetEntries = review.acceptanceCriteria.filter(
+        (entry) => record(entry) && (entry.targetId === target.id || (task.targets.length === 1 && task.inputMode !== "structured")),
+    );
+    const expectedCriterion = target.acceptanceCriteria[idx];
+    const match = targetEntries.find(
+        (entry) => entry.criterion === expectedCriterion ||
+            (typeof entry.criterion === "string" && entry.criterion.trim().toLowerCase() === expectedCriterion.trim().toLowerCase()),
+    ) || (task.inputMode !== "structured" && targetEntries.length === target.acceptanceCriteria.length ? targetEntries[idx] : null);
+    return match && typeof match.passed === "boolean" && nonempty(match.evidence) ? match : null;
+}
+
+/** Lists the target acceptance criteria that the review does not cover with a valid entry, using the exact rule of validateReview. */
+export function unmatchedAcceptanceCriteria(review, task) {
+    if (!record(review) || !Array.isArray(review.acceptanceCriteria) || !record(task) || !Array.isArray(task.targets)) return [];
+    return task.targets.flatMap((target) => target.acceptanceCriteria
+        .filter((_criterion, idx) => !matchedAcceptanceCriterion(review, task, target, idx))
+        .map((criterion) => ({ targetId: target.id, criterion })));
+}
+
 export function validateReview(review, task) {
     if (!record(review) || !Array.isArray(review.criteria) || review.criteria.length !== rubric.length ||
         !unique(review.criteria.map((c) => c?.id)) ||
@@ -4010,18 +4032,8 @@ export function validateReview(review, task) {
     }
     const targetIds = new Set(task.targets.map((t) => t.id));
     for (const target of task.targets) {
-        const targetEntries = review.acceptanceCriteria.filter(
-            (entry) => record(entry) && (entry.targetId === target.id || (task.targets.length === 1 && task.inputMode !== "structured")),
-        );
         for (let idx = 0; idx < target.acceptanceCriteria.length; idx++) {
-            const expectedCriterion = target.acceptanceCriteria[idx];
-            const match = targetEntries.find(
-                (entry) => entry.criterion === expectedCriterion ||
-                    (typeof entry.criterion === "string" && entry.criterion.trim().toLowerCase() === expectedCriterion.trim().toLowerCase()),
-            ) || (task.inputMode !== "structured" && targetEntries.length === target.acceptanceCriteria.length ? targetEntries[idx] : null);
-            if (!match || typeof match.passed !== "boolean" || !nonempty(match.evidence)) {
-                return false;
-            }
+            if (!matchedAcceptanceCriterion(review, task, target, idx)) return false;
         }
     }
     return unique(review.findings.map((f) => f?.id)) && review.findings.every((f) =>
@@ -5889,7 +5901,7 @@ Return verdict "pass" when the manual repair is in scope and ready for review, "
 Independently review the builder's code changes, unit tests, diffs, and PR metadata against the approved task and evidence.${pbiScopeInstruction}
 Apply the fixed rubric: ${rubric.join(", ")}.
 Verify every approved requirement, every target acceptance criterion, Android IPC/API compatibility, lock/concurrency safety (including calls/callbacks under held locks), security/privacy/Logger rules, resource/performance bounds, telemetry, unit test coverage, and false-positive suppression.
-Evaluate unitTestsAndVerification by inspecting DATA.uiTestCoverage, the authored unit and androidTest UI tests, source diffs, and pr.testPlan directly:
+${useSlimSchemas ? "" : `${REVIEW_CRITERION_INSTRUCTION}\n`}Evaluate unitTestsAndVerification by inspecting DATA.uiTestCoverage, the authored unit and androidTest UI tests, source diffs, and pr.testPlan directly:
 - Tier 1 (always required): verify JVM/Robolectric unit tests cover business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
 - Tier 2 (required when Android UI or navigation changes): when DATA.uiTestCoverage or the diff shows added/modified Android UI screens, composables, Activities, Fragments, Dialogs, Views, XML layouts, or navigation, verify that hermetic in-process androidTest Compose/Espresso UI tests using local fakes/mocks were added or updated (covering key flows, flight-on vs. flight-off UI states, and accessibility/interaction semantics). Raise a unitTestsAndVerification finding if UI/navigation changed with no Tier 2 hermetic androidTest UI test code and no justified non-UI/scope rationale in pr.testPlan.
 - Tier 3 (best-effort with structured gap reporting): verify live Lab-API E2E UI automation is either authored when existing Lab API fixtures support it or documented as an explicit structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).
@@ -5930,22 +5942,54 @@ Do not edit code or waive code-level defects. Return VERDICT: GO (with Findings:
                             },
                         rawOptions.reviewerModel,
                     ));
-                    const review = normalizeReviewResponse(rawReview, task);
+                    let review = normalizeReviewResponse(rawReview, task);
 
-                    const reviewDrift = verifyReadOnlySnapshots(
-                        beforeReviewSnaps,
-                        `Independent code reviewer (round ${round + 1})`,
-                    );
+                    const reviewLabel = `Independent code reviewer (round ${round + 1})`;
+                    const reviewSourceProblems = (snapshots, label) => {
+                        const drift = verifyReadOnlySnapshots(snapshots, label);
+                        if (drift.length > 0) return drift;
+                        if (bindPublication) {
+                            for (const target of task.targets) {
+                                const targetImpl = implementation.targets.find((item) => item.targetId === target.id);
+                                const binding = sourceBindings.find((item) => item.targetId === target.id);
+                                verifyPublicationSource(path.resolve(workspaceRoot, target.localPath || "."), targetImpl, binding.publicationSource, exec);
+                            }
+                        }
+                        return [];
+                    };
+                    const reviewDrift = reviewSourceProblems(beforeReviewSnaps, reviewLabel);
                     if (reviewDrift.length > 0) {
                         restoreAll();
                         return packet("NO-GO", reviewDrift);
                     }
-                    if (bindPublication) {
-                        for (const target of task.targets) {
-                            const targetImpl = implementation.targets.find((item) => item.targetId === target.id);
-                            const binding = sourceBindings.find((item) => item.targetId === target.id);
-                            verifyPublicationSource(path.resolve(workspaceRoot, target.localPath || "."), targetImpl, binding.publicationSource, exec);
+
+                    // A complete review that only mis-shapes its criteria is re-asked once; the same fixed source is re-verified before the correction is used.
+                    if (!validateReview(review, task) && !useSlimSchemas && record(review) &&
+                        Array.isArray(review.criteria) && Array.isArray(review.acceptanceCriteria)) {
+                        log(`${reviewLabel} returned an invalid review shape; requesting one format-only correction.`);
+                        const beforeCorrectionSnaps = captureTargetSnapshots();
+                        const correctedReview = normalizeReviewResponse(await step(`independent-review-v2-${round}-${reviewFingerprint}-format`, () => ask(
+                            `${reviewLabel}, format correction`,
+                            REVIEWER_AGENT,
+                            `Your previous review was rejected because its shape was invalid. This is a format-only correction: do not re-review the code and do not change any judgment. Keep every rubric pass value, finding and blocking unknown, and the passed value and evidence of every acceptance criterion you already assessed.
+${REVIEW_CRITERION_INSTRUCTION}
+DATA.unmatchedCriteria lists the criteria without a valid entry. Map each of your earlier entries to the criterion it addressed; give a criterion that an earlier entry combined with others its own entry with the same passed value. Assess a criterion you never covered now from the source, and set passed=false if you cannot confirm it. Every entry needs a boolean passed and non-empty evidence. criteria needs exactly one {id, pass} entry for each id in DATA.rubric, and every finding needs all of its required fields.`,
+                            reviewSchema,
+                            {
+                                round: round + 1,
+                                task: { targets: task.targets.map((target) => ({ id: target.id, acceptanceCriteria: target.acceptanceCriteria })) },
+                                rubric,
+                                unmatchedCriteria: unmatchedAcceptanceCriteria(review, task),
+                                previousReview: review,
+                            },
+                            rawOptions.reviewerModel,
+                        )), task);
+                        const correctionDrift = reviewSourceProblems(beforeCorrectionSnaps, `${reviewLabel}, format correction`);
+                        if (correctionDrift.length > 0) {
+                            restoreAll();
+                            return packet("NO-GO", correctionDrift);
                         }
+                        review = correctedReview;
                     }
 
                     if (!validateReview(review, task)) {

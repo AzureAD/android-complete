@@ -87,6 +87,7 @@ import {
     slimResultSchema,
     slimReviewSchema,
     snapshotWorktree,
+    unmatchedAcceptanceCriteria,
     validateEvidence,
     validateImplementation,
     validateReview,
@@ -2633,6 +2634,124 @@ test("interrupted review preserves builder edits instead of treating cancellatio
         assert.equal(readFileSync(editedFile, "utf8"), implementation().targets[0].files[0].content);
     } finally {
         rmSync(root, { recursive: true, force: true });
+    }
+});
+
+// Mirrors a Factory task: six long requirement-derived criteria plus three short ones, with no pbis, design doc or prompt.
+const longCriterion = (n) => `R${n}: The approved behavior is preserved exactly while the retired switch and its dead OFF-only branch are removed, keeping capability fallbacks #${n}.`;
+const structuredTask = () => {
+    const base = task();
+    base.targets[0].acceptanceCriteria = [
+        ...[1, 2, 3, 4, 5, 6].map(longCriterion),
+        "Focused tests cover the retained behavior",
+        "No replacement flight or kill switch is added",
+        "Older binaries keep their configuration",
+    ];
+    return base;
+};
+const paraphrasedReview = (normalized) => {
+    const full = review(normalized);
+    full.acceptanceCriteria = full.acceptanceCriteria.map((entry, idx) => (
+        idx < 6 ? { ...entry, criterion: `Summary of requirement ${idx + 1}, reworded by the reviewer` } : entry
+    ));
+    return full;
+};
+const reviewerData = (call) => JSON.parse(call.prompt.split("\nDATA:\n").at(-1));
+const MALFORMED_REVIEW = ["Independent code reviewer failed or returned malformed output."];
+
+test("structured tasks still require verbatim acceptance criteria and report exactly the unmatched ones", () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    assert.equal(normalized.inputMode, "structured");
+    const paraphrased = paraphrasedReview(normalized);
+    assert.equal(validateReview(paraphrased, normalized), false);
+    assert.deepEqual(
+        unmatchedAcceptanceCriteria(paraphrased, normalized),
+        [1, 2, 3, 4, 5, 6].map((n) => ({ targetId: "common-throttle", criterion: longCriterion(n) })),
+    );
+    assert.equal(validateReview(review(normalized), normalized), true);
+    assert.deepEqual(unmatchedAcceptanceCriteria(review(normalized), normalized), []);
+    assert.deepEqual(unmatchedAcceptanceCriteria({ acceptanceCriteria: "none" }, normalized), []);
+    // Prompt, PBI and design-doc tasks keep their same-count positional fallback.
+    assert.equal(validateReview(paraphrased, { ...normalized, inputMode: "pbi" }), true);
+});
+
+test("the independent reviewer is told to copy every acceptance criterion verbatim", async () => {
+    const ctx = context([evidence(), implementation(), review(normalizeTask({ task: structuredTask() }))], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "GO to PR Review");
+    assert.equal(ctx.calls.length, 3);
+    assert.match(ctx.calls[2].prompt, /copied character-for-character from the task's acceptanceCriteria/);
+    assert.equal(ctx.keys.some((key) => key.endsWith("-format")), false);
+});
+
+test("a structured review that paraphrases criteria gets one format-only correction and then proceeds", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const ctx = context([evidence(), implementation(), paraphrasedReview(normalized), review(normalized)], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "GO to PR Review");
+    assert.equal(ctx.calls.length, 4);
+    const [first, correction] = ctx.calls.slice(2);
+    assert.equal(first.options.label, "Independent code reviewer (round 1)");
+    assert.equal(correction.options.label, "Independent code reviewer (round 1), format correction");
+    assert.equal(correction.options.agent, REVIEWER_AGENT);
+    assert.ok(correction.options.schema);
+    assert.match(correction.prompt, /format-only correction/);
+    assert.match(correction.prompt, /copied character-for-character/);
+    const data = reviewerData(correction);
+    assert.deepEqual(data.unmatchedCriteria.map((item) => item.criterion), [1, 2, 3, 4, 5, 6].map(longCriterion));
+    assert.equal(data.previousReview.acceptanceCriteria.length, 9);
+    assert.deepEqual(data.task.targets[0].acceptanceCriteria, normalized.targets[0].acceptanceCriteria);
+    assert.equal(ctx.keys.filter((key) => key.includes("-independent-review-v2-0-")).length, 2);
+    assert.equal(ctx.keys.filter((key) => key.endsWith("-format")).length, 1);
+    assert.equal(packet.reviews.length, 1);
+    assert.equal(validateReview(packet.reviews[0].review, packet.task), true);
+});
+
+test("a structured review that stays malformed after the format correction is the same NO-GO as before", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const ctx = context([evidence(), implementation(), paraphrasedReview(normalized), paraphrasedReview(normalized)], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "NO-GO");
+    assert.deepEqual(packet.reasons, MALFORMED_REVIEW);
+    assert.equal(ctx.calls.filter((call) => call.options.agent === REVIEWER_AGENT).length, 2);
+    assert.equal(packet.pullRequests.length, 0);
+});
+
+test("an unrecognizable review object is not re-asked", async () => {
+    const ctx = context([evidence(), implementation(), null], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "NO-GO");
+    assert.deepEqual(packet.reasons, MALFORMED_REVIEW);
+    assert.equal(ctx.calls.filter((call) => call.options.agent === REVIEWER_AGENT).length, 1);
+});
+
+test("source drift during the review or during the format correction is never re-asked or accepted", async () => {
+    for (const driftOnCorrection of [false, true]) {
+        const root = mkdtempSync(path.join(os.tmpdir(), "code-feature-review-drift-"));
+        try {
+            mkdirSync(path.join(root, "common", ".git"), { recursive: true });
+            let head = "head-0";
+            const exec = (_cmd, args) => (args.includes("rev-parse") && args.includes("HEAD") ? head : "");
+            const normalized = normalizeTask({ task: structuredTask() });
+            const results = [evidence(), implementation(), paraphrasedReview(normalized), review(normalized)];
+            const ctx = context(results, structuredTask(), { workspaceRoot: root, applyToWorkspace: true });
+            const agent = ctx.agent;
+            let reviewerCalls = 0;
+            ctx.agent = async (prompt, options) => {
+                if (options.agent === REVIEWER_AGENT) {
+                    reviewerCalls += 1;
+                    if (reviewerCalls === (driftOnCorrection ? 2 : 1)) head = "head-1";
+                }
+                return agent(prompt, options);
+            };
+            const packet = await runCodeFeature(ctx, { exec });
+            assert.equal(packet.recommendation, "NO-GO");
+            assert.match(packet.reasons.join("\n"), /Read-only stage "Independent code reviewer/);
+            assert.equal(reviewerCalls, driftOnCorrection ? 2 : 1);
+            assert.equal(packet.reviews.length, 0);
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
     }
 });
 

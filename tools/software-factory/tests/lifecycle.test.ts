@@ -1405,6 +1405,77 @@ test("a flight-retirement note reaches independently reviewed local coding witho
     }
 });
 
+for (const correction of ["verbatim", "still-paraphrased"] as const) test(`a retirement review that paraphrases the derived criteria gets one format correction (${correction})`, async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: `retirement-format-${correction}`, input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor, { granted: true, revisionId: feature.current.id, actor });
+        app.lifecycle.saveRetirementNote(feature.id, feature.current.id, {
+            flights: ["compat_v1_enabled"], repository: "common",
+            permanentBehavior: "The compatible response shape returned while the flight is ON becomes the only behavior.",
+            deletionBoundaries: ["Flight definition compat_v1_enabled", "The OFF-only branch in A.call"],
+            retainedFallbacks: ["The error path for an unavailable provider"],
+            exposureUncertainty: "Production exposure has not been confirmed from this note.",
+            focusedTests: ["A compatibility test"], proposedReviewer: "Example Reviewer",
+            rollbackConfiguration: "Keep the remote configuration entry until older binaries age out.",
+            exceptions: { apiIpcContractChange: false, behaviorChangeBeyondSwitch: false, addsReplacementSwitch: false, removesIndependentFallback: false, unresolvedDecisions: [] },
+            files: ["A.kt"],
+        });
+        app.lifecycle.decide(feature.id, "retirement", app.lifecycle.gate(feature.id, "retirement").scopeHash, true,
+            { ...actor, reference: randomUUID(), ado: { id: "ado-approver-1", displayName: "Example Approver" } });
+        approve(app, feature.id, "backlog");
+        await app.lifecycle.backlog(feature.id);
+        approve(app, feature.id, "dispatch");
+
+        const implementExec = app.lifecycle.begin(feature.id, "implement", actor);
+        const h = harness(app, implementExec);
+        const criteria = app.lifecycle.plan(feature.id).value.items[0]!.acceptanceCriteria;
+        const reviews: string[][] = [];
+        const baseAgent = h.context.agent;
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            h.labels.push(label);
+            if (label === "Factory:coder:FLIGHT-RETIREMENT:round-1") {
+                return { summary: "Remove the retired flight.", files: [{ path: "A.kt", action: "write", content: "class A { fun call() = \"v1\" }\n" }],
+                    testsAddedOrUpdated: ["A compatibility test"], blockingUnknowns: [] };
+            }
+            if (label === "Factory:code-reviewer:FLIGHT-RETIREMENT:round-1") {
+                const returned = reviews.length === 0 || correction === "still-paraphrased"
+                    ? criteria.map((criterion) => `Reviewer summary of: ${criterion.slice(0, 24)}`) : criteria;
+                reviews.push(returned);
+                if (reviews.length === 2) assert.match(prompt, /unmatchedCriteria/, "the format correction names the criteria that did not match");
+                return { pass: true, summary: "Only the approved flight was removed.", findings: [],
+                    criteria: returned.map((criterion) => ({ criterion, status: "addressed", evidence: "A.kt inspected against the approved note." })) };
+            }
+            return baseAgent(prompt, options);
+        };
+        useCodeFeatureFixtures(h);
+        const run = () => finished(app, feature.id, implementExec, () => implementRun(h.context, { provider }));
+        if (correction === "verbatim") {
+            const result = object(await run(), "Implement result");
+            assert.equal(result.outcome, "implementation_reviewed");
+            assert.equal(provider.localPublishes, 1);
+        } else {
+            await assert.rejects(run, (error: unknown) => error instanceof FactoryError && error.code === "implementation_review_no_go");
+            assert.equal(provider.localPublishes, 0, "an invalid review after the one correction still publishes nothing");
+        }
+        assert.equal(reviews.length, 2, "exactly one format correction is requested");
+        assert.equal(provider.sends, 0);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
 for (const initialState of ["failing", "pending", "cancelled", "cancelled-review"] as const) test(`Stage 3 continues the original publication after ${initialState} observation`, async () => {
     const f = fixture();
     const provider = new FakeProvider();
