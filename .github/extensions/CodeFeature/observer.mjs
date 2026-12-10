@@ -35,6 +35,7 @@ const {
     assertNoStagedLocalSdkConfiguration,
     discoverChangedFilesFromGit,
     ensureIsolatedTargetWorktree,
+    extractTrailingJsonMetadata,
     isDefinitiveCodeOrTestFailure,
     pauseForHelp,
     resolveGitHubAccount,
@@ -66,6 +67,313 @@ function loadObserverAgentPrompt(agentName, fallbackPrompt = "") {
 
 export const OBSERVER_AGENT = "pr-observer";
 export const MAX_OBSERVER_ITERATIONS = 2;
+
+const DEFAULT_REPAIR_BUILDER_SUMMARY = "Applied tactical worktree repair.";
+const MARKDOWN_VERDICT_LINE_RE = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?VERDICT(?:\*{1,2})?[ \t]*[:\-](?:\*{1,2})?[ \t]*(?:\*{1,2})?(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|NOGO|BLOCKED)(?:\*{1,2})?\b/im;
+const REPAIR_FINDINGS_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2})(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|blockers?|problems?|gaps?|required\s+changes?)(?:\*{1,2})?[ \t]*:?[ \t]*$/i;
+const REPAIR_ANY_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2}[^*\n]+\*{1,2}[ \t]*:?[ \t]*$)/;
+const REPAIR_BULLET_RE = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+(.+)$/;
+const REPAIR_EXPLICIT_BLOCKING_BULLET_RE = /^(?:\*{1,2})?(?:\[(?:blocking|blocker|critical|defect|finding|issue|required\s+change)\](?:\*{1,2})?(?:\s*[:\-]|\s+)|(?:blocking|blocker|critical|defect|finding|issue|required\s+change)(?:\*{1,2})?\s*[:\-](?:\*{1,2})?)/i;
+
+export function parseMarkdownVerdictToken(textValue) {
+    if (typeof textValue !== "string") return null;
+    const match = textValue.match(MARKDOWN_VERDICT_LINE_RE);
+    if (!match) return null;
+    const token = match[1].toUpperCase().replace(/\s+/g, "-");
+    if (token === "GO" || token === "PASS") return "pass";
+    if (token === "BLOCKED") return "blocked";
+    return "repair";
+}
+
+function extractFencedJsonFromText(rawText) {
+    if (typeof rawText !== "string") return { prose: "", data: null };
+    const trimmed = rawText.trim();
+    if (!trimmed) return { prose: "", data: null };
+    try {
+        const direct = JSON.parse(trimmed);
+        if (record(direct)) return { prose: "", data: direct };
+    } catch {
+        // Not pure JSON.
+    }
+    const matches = [];
+    const lines = rawText.split(/\r?\n/);
+    let offset = 0;
+    let openFence = null;
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const lineStart = offset;
+        const newlineMatch = rawText.slice(lineStart + line.length).match(/^\r?\n/);
+        const lineEnd = lineStart + line.length + (newlineMatch ? newlineMatch[0].length : 0);
+        if (!openFence) {
+            const openMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+            if (openMatch && !(openMatch[1][0] === "`" && openMatch[2].includes("`"))) {
+                openFence = {
+                    char: openMatch[1][0],
+                    length: openMatch[1].length,
+                    start: lineStart,
+                    bodyStart: lineEnd,
+                };
+            }
+        } else {
+            const closeMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+            if (closeMatch && closeMatch[1][0] === openFence.char && closeMatch[1].length >= openFence.length) {
+                const body = rawText.slice(openFence.bodyStart, lineStart).trim();
+                try {
+                    const parsed = JSON.parse(body);
+                    if (record(parsed)) {
+                        matches.push({ start: openFence.start, end: lineEnd, data: parsed });
+                    }
+                } catch {
+                    // Non-JSON fenced block.
+                }
+                openFence = null;
+            }
+        }
+        offset = lineEnd;
+    }
+    if (matches.length > 0) {
+        const chosen = matches[matches.length - 1];
+        const before = rawText.slice(0, chosen.start).trim();
+        const after = rawText.slice(chosen.end).trim();
+        return {
+            prose: [before, after].filter(Boolean).join("\n\n").trim(),
+            data: chosen.data,
+        };
+    }
+    const fallback = extractTrailingJsonMetadata(trimmed);
+    if (record(fallback)) {
+        return { prose: trimmed, data: fallback };
+    }
+    return { prose: trimmed, data: null };
+}
+
+export function normalizeRepairBuilderResult(raw) {
+    if (record(raw)) {
+        const verdict = typeof raw.verdict === "string"
+            ? raw.verdict.trim().toLowerCase()
+            : raw.pass === false
+                ? "blocked"
+                : "pass";
+        const summary = nonempty(raw.summary) ? raw.summary.trim() : DEFAULT_REPAIR_BUILDER_SUMMARY;
+        return {
+            ...raw,
+            verdict,
+            summary,
+            evidence: Array.isArray(raw.evidence) ? raw.evidence.filter(nonempty) : [],
+        };
+    }
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const { prose, data: extracted } = extractFencedJsonFromText(trimmed);
+    if (record(extracted)) {
+        const proseVerdict = parseMarkdownVerdictToken(prose);
+        const summary = nonempty(extracted.summary)
+            ? extracted.summary.trim()
+            : (nonempty(prose) ? prose : DEFAULT_REPAIR_BUILDER_SUMMARY);
+        const merged = {
+            ...extracted,
+            summary,
+        };
+        if (proseVerdict === "blocked" && merged.verdict === undefined && merged.pass === undefined) {
+            merged.verdict = "blocked";
+        }
+        return normalizeRepairBuilderResult(merged);
+    }
+    const blocked = parseMarkdownVerdictToken(trimmed) === "blocked";
+    return {
+        verdict: blocked ? "blocked" : "pass",
+        summary: trimmed,
+        evidence: [],
+    };
+}
+
+function isTrivialRepairFinding(value) {
+    return /^(?:none|no(?:\s+blocking)?\s+(?:findings?|issues?|problems?|changes?)|n\/?a|nil|all\s+clear)\.?$/i.test(value.trim());
+}
+
+function normalizeRepairFindingObject(item) {
+    const extracted = [
+        item.issue,
+        item.message,
+        item.evidence,
+        item.requiredChange,
+        item.description,
+        item.text,
+        item.finding,
+    ].find(nonempty);
+    if (extracted) {
+        const trimmed = extracted.trim();
+        return isTrivialRepairFinding(trimmed) ? "" : trimmed;
+    }
+    if (Object.keys(item).length > 0) {
+        return JSON.stringify(item);
+    }
+    return null;
+}
+
+function normalizeRepairReviewFindings(rawFindings) {
+    if (rawFindings === undefined || rawFindings === null) return [];
+    if (typeof rawFindings === "string") {
+        const trimmed = rawFindings.trim();
+        return (!trimmed || isTrivialRepairFinding(trimmed)) ? [] : [trimmed];
+    }
+    if (record(rawFindings)) {
+        const textItem = normalizeRepairFindingObject(rawFindings);
+        if (textItem === null) return null;
+        return textItem ? [textItem] : [];
+    }
+    if (Array.isArray(rawFindings)) {
+        const findings = [];
+        for (const item of rawFindings) {
+            if (typeof item === "string") {
+                const trimmed = item.trim();
+                if (trimmed && !isTrivialRepairFinding(trimmed)) findings.push(trimmed);
+            } else if (record(item)) {
+                const textItem = normalizeRepairFindingObject(item);
+                if (textItem === null) return null;
+                if (textItem) findings.push(textItem);
+            } else if (item === null || item === undefined) {
+                return null;
+            } else if (Array.isArray(item)) {
+                findings.push(JSON.stringify(item));
+            } else if (typeof item === "number" || typeof item === "boolean" || typeof item === "bigint") {
+                findings.push(String(item));
+            } else {
+                return null;
+            }
+        }
+        return findings;
+    }
+    return null;
+}
+
+function parseRepairReviewMarkdown(markdownText) {
+    if (typeof markdownText !== "string") return { rawVerdict: null, findings: [], summary: "" };
+    const trimmed = markdownText.trim();
+    if (!trimmed) return { rawVerdict: null, findings: [], summary: "" };
+    const rawVerdict = parseMarkdownVerdictToken(trimmed);
+    const findings = [];
+    const seen = new Set();
+    let inFindings = false;
+    for (const line of trimmed.split(/\r?\n/)) {
+        const isBullet = REPAIR_BULLET_RE.test(line);
+        if (!isBullet && REPAIR_FINDINGS_HEADING_RE.test(line)) {
+            inFindings = true;
+            continue;
+        }
+        if (!isBullet && REPAIR_ANY_HEADING_RE.test(line)) {
+            inFindings = false;
+            continue;
+        }
+        const bullet = line.match(REPAIR_BULLET_RE);
+        if (!bullet) continue;
+        const textItem = bullet[1].trim();
+        if (!textItem || isTrivialRepairFinding(textItem)) continue;
+        const explicitBlocking = REPAIR_EXPLICIT_BLOCKING_BULLET_RE.test(textItem);
+        if ((inFindings || explicitBlocking || (rawVerdict !== null && rawVerdict !== "pass")) && !seen.has(textItem)) {
+            seen.add(textItem);
+            findings.push(textItem);
+        }
+    }
+    const summary = trimmed.split(/\r?\n/).find((l) => l.trim() && !MARKDOWN_VERDICT_LINE_RE.test(l))?.trim() || trimmed.slice(0, 300);
+    return { rawVerdict, findings, summary };
+}
+
+function normalizeRepairVerdictField(raw) {
+    let hasDecision = false;
+    let verdict = "pass";
+    if (raw.pass !== undefined) {
+        if (typeof raw.pass !== "boolean") return null;
+        hasDecision = true;
+        if (!raw.pass) verdict = "repair";
+    }
+    if (raw.verdict !== undefined) {
+        if (typeof raw.verdict !== "string") return null;
+        const norm = raw.verdict.trim().toLowerCase().replace(/\s+/g, "-");
+        if (norm === "pass" || norm === "go") {
+            hasDecision = true;
+        } else if (norm === "blocked") {
+            hasDecision = true;
+            verdict = "blocked";
+        } else if (["repair", "revise", "fail", "no-go", "nogo", "reject", "changes_requested", "changes-requested"].includes(norm)) {
+            hasDecision = true;
+            verdict = "repair";
+        } else {
+            return null;
+        }
+    }
+    return hasDecision ? verdict : null;
+}
+
+function reconcileRepairReview(raw, proseOutsideJson = "") {
+    const jsonVerdict = normalizeRepairVerdictField(raw);
+    if (!jsonVerdict) return null;
+    const jsonFindings = normalizeRepairReviewFindings(raw.findings);
+    if (jsonFindings === null) return null;
+
+    const proseSources = [];
+    for (const candidate of [proseOutsideJson, raw.reviewMarkdown, raw.markdown]) {
+        if (nonempty(candidate)) {
+            const cleaned = candidate.trim();
+            if (!proseSources.includes(cleaned)) proseSources.push(cleaned);
+        }
+    }
+
+    const findings = [...jsonFindings];
+    const seen = new Set(findings);
+    let anyBlocked = jsonVerdict === "blocked";
+    let anyRepair = jsonVerdict === "repair";
+
+    for (const source of proseSources) {
+        const parsedMd = parseRepairReviewMarkdown(source);
+        if (parsedMd.rawVerdict === "blocked") anyBlocked = true;
+        else if (parsedMd.rawVerdict === "repair") anyRepair = true;
+        for (const item of parsedMd.findings) {
+            if (!seen.has(item)) {
+                seen.add(item);
+                findings.push(item);
+            }
+        }
+    }
+
+    const passed = !anyBlocked && !anyRepair && findings.length === 0;
+    return {
+        ...raw,
+        verdict: passed ? "pass" : anyBlocked && !anyRepair ? "blocked" : "repair",
+        summary: typeof raw.summary === "string" && raw.summary.trim()
+            ? raw.summary.trim()
+            : (proseSources[0] ? parseRepairReviewMarkdown(proseSources[0]).summary : ""),
+        findings,
+        evidence: Array.isArray(raw.evidence) ? raw.evidence.filter(nonempty) : [],
+    };
+}
+
+function isRepairReviewJsonRecord(rec) {
+    return ["verdict", "pass", "findings", "reviewMarkdown", "markdown"].some((key) => Object.hasOwn(rec, key));
+}
+
+export function normalizeRepairReviewResult(raw) {
+    if (record(raw)) {
+        return reconcileRepairReview(raw);
+    }
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const { prose, data: extracted } = extractFencedJsonFromText(trimmed);
+    if (record(extracted) && isRepairReviewJsonRecord(extracted)) {
+        return reconcileRepairReview(extracted, prose);
+    }
+    const parsedMd = parseRepairReviewMarkdown(trimmed);
+    if (!parsedMd.rawVerdict) return null;
+    const passed = parsedMd.rawVerdict === "pass" && parsedMd.findings.length === 0;
+    return {
+        verdict: passed ? "pass" : parsedMd.rawVerdict === "blocked" ? "blocked" : "repair",
+        summary: parsedMd.summary,
+        findings: parsedMd.findings,
+        evidence: [],
+    };
+}
 export const DEFAULT_CI_POLL_INTERVAL_MS = 60_000;
 export const DEFAULT_MAX_CI_POLL_ATTEMPTS = 60;
 export const MAX_JS_POLLS_BEFORE_HEARTBEAT = 7;
@@ -2023,10 +2331,10 @@ Only classify a CI test failure as "needs-owner-decision" for a pre-existing bas
         }
 
         dependencies.onRepairAttempt?.();
-        const repairResult = await step(`repair-${iteration}`, async () => {
+        const rawRepairResult = await step(`repair-${iteration}`, async () => {
             ctx.signal?.throwIfAborted();
             const execution = ctx.agent(
-                `${repairHost ? "You are a read-only structured repair author. In files[].content, prefer compact SEARCH/REPLACE blocks (`<<<<<<< SEARCH\\n<exact existing lines>\\n=======\\n<replacement lines>\\n>>>>>>> REPLACE`) for existing modified files instead of re-emitting entire large files (provide full file content only for brand-new or very short files); the application expands them and performs all Git/verification/provider operations. Do not execute commands or mutate files yourself.\n" : ""}Read and follow these repository skill guides: ${builderGuides.join(", ")}.
+                `${repairHost ? "Edit files directly inside the active repair worktree (`DATA.repositoryRoot`) using `software_factory_edit_file`, `software_factory_write_file`, and `software_factory_delete_file`. Do NOT emit SEARCH/REPLACE blocks or full-file `files[].content` dumps; return a concise Markdown or JSON summary (`{ verdict, summary, evidence, resolvedConflicts? }`, listing any modify/delete merge-conflict paths explicitly kept unchanged in `resolvedConflicts`). The application performs all Git, verification, and provider operations.\n" : ""}Read and follow these repository skill guides: ${builderGuides.join(", ")}.
 Apply a surgical tactical fix in ${target.repository} for the reported PR findings (${observation.repairKind}):
 ${(observation.actionableFindings || []).map((f) => `- ${f}`).join("\n")}
 Follow Android Auth PR maintenance rules:
@@ -2039,7 +2347,7 @@ Do not broaden scope or push directly.\nDATA:\n${JSON.stringify({ pr: parsedPr, 
                 {
                     label: `Tactical repair (round ${iteration + 1})`,
                     agent: BUILDER_AGENT,
-                    schema: repairHost?.builderSchema || slimResultSchema,
+                    ...(repairHost ? {} : { schema: slimResultSchema }),
                 },
             );
             const [result] = await Promise.all([execution, recordMilestone(ctx, {
@@ -2051,17 +2359,18 @@ Do not broaden scope or push directly.\nDATA:\n${JSON.stringify({ pr: parsedPr, 
             })]);
             return result;
         });
-        if (repairHost && record(repairResult) && repairResult.verdict !== "blocked") {
-            await repairHost.apply({ iteration, repairResult, snapshot });
-        }
+        const repairResult = normalizeRepairBuilderResult(rawRepairResult);
 
         if (!record(repairResult) || repairResult.verdict === "blocked") {
             const blockerSummary = repairResult?.summary || "Tactical repair blocked.";
             const combinedInfraText = [
                 blockerSummary,
-                ...(Array.isArray( repairResult?.evidence) ? repairResult.evidence : []),
+                ...(Array.isArray(repairResult?.evidence) ? repairResult.evidence : []),
                 ...(Array.isArray(observation?.evidence) ? observation.evidence : []),
             ].join("\n");
+            if (repairHost) {
+                await repairHost.finishAttempt(iteration, "repair-blocked");
+            }
             if ((!repairHost || dependencies.retryFailedBuilds) && isTransientCiInfrastructureFailure(combinedInfraText) && iteration + 1 < maxIterations) {
                 log(`Detected transient CI infrastructure/network failure on PR #${parsedPr.prNumber}; waiting/retrying CI stage automatically without pausing...`);
                 await (dependencies.retryFailedBuilds || retryFailedAdoBuildStages)(parsedPr, snapshot, { workspaceRoot, exec, stageOnly: false, iteration });
@@ -2079,6 +2388,22 @@ Do not broaden scope or push directly.\nDATA:\n${JSON.stringify({ pr: parsedPr, 
                 evidence: repairResult?.evidence || [],
                 iterations: iteration + 1,
             };
+        }
+
+        if (repairHost) {
+            try {
+                await repairHost.apply({ iteration, repairResult, snapshot });
+            } catch (error) {
+                const code = error && typeof error === "object" ? error.code : "";
+                const message = error instanceof Error ? error.message : String(error);
+                if (code === "invalid_implementation" || code === "repair_apply_failed" || code === "merge_conflicts_unresolved" || code === "repair_conflict_unresolved") {
+                    log(`Tactical repair validation failed in round ${iteration + 1}: ${message}`);
+                    await repairHost.finishAttempt(iteration, `repair-apply-failed: ${message}`);
+                    continue;
+                }
+                await Promise.resolve(repairHost.finishAttempt(iteration, `repair-error: ${message}`)).catch(() => {});
+                throw error;
+            }
         }
         await recordMilestone(ctx, {
             id: `${prefix}-repair-${iteration}-authored`,
@@ -2117,16 +2442,17 @@ Do not broaden scope or push directly.\nDATA:\n${JSON.stringify({ pr: parsedPr, 
 
         phase("Verify & Push");
         const reviewContext = repairHost ? await repairHost.reviewContext(iteration) : null;
-        const reviewResult = await step(`review-repair-${iteration}`, () => ctx.agent(
+        const rawReviewResult = await step(`review-repair-${iteration}`, () => ctx.agent(
             `Read and apply these repository code-review guides: ${reviewerGuides.join(", ")}.
 Independently verify that the local tactical code/test repair in the worktree resolves the code/test defects in actionableFindings without regressions.
-IMPORTANT: Git commit, git push, PR title/description metadata updates, and remote CI pipeline re-runs (such as Compare Jacoco Coverage or Validate PBI) are executed by the deterministic push-repair step immediately AFTER your review returns verdict "pass". Never return verdict "repair" or raise findings because changes are uncommitted/unpushed in the worktree or because remote CI checks have not re-run yet—return verdict "pass" with findings=[] as soon as the local code and unit-test changes are sound.\nDATA:\n${JSON.stringify({ pr: parsedPr, observation, repairResult, ...(reviewContext ? { reviewContext } : {}) })}`,
+IMPORTANT: Git commit, git push, PR title/description metadata updates, and remote CI pipeline re-runs (such as Compare Jacoco Coverage or Validate PBI) are executed by the deterministic push-repair step immediately AFTER your review returns verdict "pass". Never return verdict "repair" or raise findings because changes are uncommitted/unpushed in the worktree or because remote CI checks have not re-run yet—return VERDICT: GO (or JSON verdict "pass" with findings=[]) as soon as the local code and unit-test changes are sound.\nDATA:\n${JSON.stringify({ pr: parsedPr, observation, repairResult, ...(reviewContext ? { reviewContext } : {}) })}`,
             {
                 label: `Verify tactical repair (round ${iteration + 1})`,
                 agent: REVIEWER_AGENT,
-                schema: slimReviewSchema,
+                ...(repairHost ? {} : { schema: slimReviewSchema }),
             },
         ));
+        const reviewResult = normalizeRepairReviewResult(rawReviewResult);
         if (repairHost) await repairHost.verifyReview({ iteration, reviewResult });
 
         if (!record(reviewResult) || reviewResult.verdict !== "pass" ||

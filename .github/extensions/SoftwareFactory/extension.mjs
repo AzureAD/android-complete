@@ -45,7 +45,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
         tools: [...tools, ...createReaderTools(getApplication, () => {
             if (!session) throw new Error("Factory readers are not attached to an owning session.");
             return session;
-        }), {
+        }, { structuredErrors: true }), {
             name: "software_factory_workflow_registration",
             description: "Read this exact session's Software Factory workflow registration and implementation fingerprint. Does not prove registration in another session or launch agents.",
             parameters: { type: "object", properties: {}, additionalProperties: false }, skipPermission: true,

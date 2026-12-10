@@ -210,7 +210,7 @@ function roleDisplayName(role?: string, label?: string): {
         return {
             title: "Design Author",
             badge: "BUILDER",
-            purpose: "Authors the 10-section technical design, component contracts, failure modes, rollout telemetry, and requirement traceability grounded in Researcher evidence.",
+            purpose: "Authors the Markdown engineering design document and executive human-review brief grounded in Researcher evidence.",
             guideKey: "design",
         };
     }
@@ -283,9 +283,54 @@ export function DesignStudioExplorer({
 }) {
     const body = isRecord(artifact.content) ? artifact.content : {};
     const design = isRecord(body.design) ? body.design : {};
-    const sections = isRecord(design.sections) ? design.sections : {};
-    const sectionEntries = Object.entries(sections);
+    const legacySections = isRecord(design.sections) ? design.sections : {};
+    const isMarkdownFirst = (typeof design.markdown === "string" || typeof design.briefMarkdown === "string") && Object.keys(legacySections).length === 0;
+    const sectionEntries: Array<[string, Json]> = isMarkdownFirst
+        ? [
+            ...(typeof design.briefMarkdown === "string" && design.briefMarkdown.trim()
+                ? [["humanReviewBrief", design.briefMarkdown] as [string, Json]]
+                : []),
+            ...(typeof design.markdown === "string" && design.markdown.trim()
+                ? [["detailedEngineeringDesign", design.markdown] as [string, Json]]
+                : []),
+        ]
+        : Object.entries(legacySections);
+    const targetRepos = asArray(design.targetRepos).map(String).filter(Boolean);
+    const featureFlags = asArray(design.featureFlags).filter(isRecord);
     const evidence = isRecord(body.evidence) ? body.evidence : {};
+    const evidenceMarkdown = typeof evidence.summaryMarkdown === "string" ? evidence.summaryMarkdown.trim() : "";
+    const sourceManifest = asArray(body.sourceManifest).filter(isRecord);
+    const manifestRevisionByRepo = new Map<string, string>();
+    for (const entry of sourceManifest) {
+        const repoName = typeof entry.repository === "string"
+            ? entry.repository.trim()
+            : (typeof entry.alias === "string" ? entry.alias.trim() : "");
+        const revision = typeof entry.revision === "string" ? entry.revision.trim() : "";
+        if (repoName && revision) {
+            manifestRevisionByRepo.set(repoName.toLowerCase(), revision);
+        }
+    }
+    const verifiedRepos = asArray(evidence.verifiedRepos).flatMap((entry): Array<{ repository: string; revision: string }> => {
+        if (typeof entry === "string") {
+            const trimmed = entry.trim();
+            if (!trimmed) return [];
+            const atIdx = trimmed.lastIndexOf("@");
+            const hasInlineRevision = atIdx > 0 && atIdx < trimmed.length - 1;
+            const repository = (hasInlineRevision ? trimmed.slice(0, atIdx) : trimmed).trim();
+            if (!repository) return [];
+            const inlineRevision = hasInlineRevision ? trimmed.slice(atIdx + 1).trim() : "";
+            const revision = inlineRevision || manifestRevisionByRepo.get(repository.toLowerCase()) || "";
+            return [{ repository, revision }];
+        }
+        if (isRecord(entry)) {
+            const repository = typeof entry.repository === "string" ? entry.repository.trim() : "";
+            if (!repository) return [];
+            const rawRevision = typeof entry.revision === "string" ? entry.revision.trim() : "";
+            const revision = rawRevision || manifestRevisionByRepo.get(repository.toLowerCase()) || "";
+            return [{ repository, revision }];
+        }
+        return [];
+    });
     const references = asArray(evidence.references).filter(isRecord);
     const facts = asArray(evidence.facts).filter(isRecord);
     const traceability = asArray(design.traceability).filter(isRecord);
@@ -329,15 +374,20 @@ export function DesignStudioExplorer({
     const designSnapshots = buildDesignSnapshots(artifact, allDesignArtifacts);
 
     const selectedTrace = traceability.find((row) => String(row.requirementId) === selectedReqId);
-    const highlightedSections = new Set(asArray(selectedTrace?.sectionIds).map(String));
     const highlightedEvidence = new Set(asArray(selectedTrace?.evidenceIds).map(String));
 
     const currentReviewEntry = reviews[selectedRoundIdx];
-    const currentReview = isRecord(currentReviewEntry?.review) ? currentReviewEntry.review : null;
+    const currentReview = isRecord(currentReviewEntry?.review)
+        ? currentReviewEntry.review
+        : (currentReviewEntry ?? null);
     const currentValidationErrors = asArray(currentReviewEntry?.validationErrors).map(String);
     const reviewCriteria = asArray(currentReview?.criteria).filter(isRecord);
     const reviewFindings = asArray(currentReview?.findings).filter(isRecord);
+    const reviewVerdict = typeof currentReview?.verdict === "string" ? currentReview.verdict : "";
+    const reviewSummary = typeof currentReview?.summary === "string" ? currentReview.summary : "";
+    const reviewMarkdown = typeof currentReview?.reviewMarkdown === "string" ? currentReview.reviewMarkdown.trim() : "";
     const passedCriteriaCount = reviewCriteria.filter((c) => c.pass === true).length;
+    const hasEvidenceTab = traceability.length > 0 || references.length > 0 || Boolean(evidenceMarkdown) || verifiedRepos.length > 0;
 
     const isGo = recommendation === "Ready for human review" || recommendation === "GO to Planning";
 
@@ -345,15 +395,30 @@ export function DesignStudioExplorer({
         <article className="design-document studio-explorer">
             <div className="studio-banner">
                 <div className="studio-banner-main">
-                    <span className={`studio-pill ${isGo ? "emerald" : recommendation === "NO-GO" ? "crimson" : "amber"}`}>
+                    <span className={`studio-pill ${isGo ? "emerald" : recommendation === "NO-GO" || recommendation === "Blocked" ? "crimson" : "amber"}`}>
                         {recommendation}
                     </span>
                     <span className="studio-pill neutral">
-                        {sectionEntries.length} section{sectionEntries.length === 1 ? "" : "s"}
+                        {isMarkdownFirst ? "Markdown Design" : `${sectionEntries.length} section${sectionEntries.length === 1 ? "" : "s"}`}
                     </span>
+                    {targetRepos.length > 0 && (
+                        <span className="studio-pill neutral">
+                            Repos: {targetRepos.join(", ")}
+                        </span>
+                    )}
+                    {featureFlags.length > 0 && (
+                        <span className="studio-pill neutral">
+                            {featureFlags.length} feature flag{featureFlags.length === 1 ? "" : "s"}
+                        </span>
+                    )}
                     {references.length > 0 && (
                         <span className="studio-pill neutral">
                             {references.length} source ref{references.length === 1 ? "" : "s"} · {facts.length} verified fact{facts.length === 1 ? "" : "s"}
+                        </span>
+                    )}
+                    {references.length === 0 && verifiedRepos.length > 0 && (
+                        <span className="studio-pill neutral">
+                            {verifiedRepos.length} verified repo{verifiedRepos.length === 1 ? "" : "s"}
                         </span>
                     )}
                     {reviews.length > 0 && (
@@ -367,14 +432,14 @@ export function DesignStudioExplorer({
                         </span>
                     )}
                 </div>
-                {(reviews.length > 0 || traceability.length > 0 || references.length > 0 || designSnapshots.length > 1) && (
+                {(reviews.length > 0 || hasEvidenceTab || designSnapshots.length > 1) && (
                     <div className="studio-subnav" role="tablist" aria-label="Design studio views">
                         <button
                             type="button"
                             className={studioTab === "sections" ? "studio-tab active" : "studio-tab"}
                             onClick={() => setStudioTab("sections")}
                         >
-                            Design Specification ({sectionEntries.length})
+                            {isMarkdownFirst ? "Design & Brief" : `Design Specification (${sectionEntries.length})`}
                         </button>
                         {reviews.length > 0 && (
                             <button
@@ -392,22 +457,22 @@ export function DesignStudioExplorer({
                         >
                             Revision Diff ({designSnapshots.length})
                         </button>
-                        {(traceability.length > 0 || references.length > 0) && (
+                        {hasEvidenceTab && (
                             <button
                                 type="button"
                                 className={studioTab === "traceability" ? "studio-tab active" : "studio-tab"}
                                 onClick={() => setStudioTab("traceability")}
                             >
-                                Traceability &amp; Evidence ({references.length})
+                                {references.length > 0 ? `Traceability & Evidence (${references.length})` : "Verified Evidence"}
                             </button>
                         )}
-                        {(assumptions.length > 0 || openDecisions.length > 0 || blockingUnknowns.length > 0 || conflicts.length > 0) && (
+                        {(assumptions.length > 0 || openDecisions.length > 0 || blockingUnknowns.length > 0 || conflicts.length > 0 || featureFlags.length > 0) && (
                             <button
                                 type="button"
                                 className={studioTab === "risks" ? "studio-tab active" : "studio-tab"}
                                 onClick={() => setStudioTab("risks")}
                             >
-                                Decisions &amp; Assumptions ({assumptions.length + openDecisions.length + blockingUnknowns.length + conflicts.length})
+                                Decisions &amp; Metadata ({assumptions.length + openDecisions.length + blockingUnknowns.length + conflicts.length + featureFlags.length})
                             </button>
                         )}
                     </div>
@@ -523,11 +588,15 @@ export function DesignStudioExplorer({
                         <span className="eyebrow">ADVERSARIAL REVIEW ROUNDS</span>
                         <div className="round-buttons">
                             {reviews.map((entry, idx) => {
-                                const rev = isRecord(entry.review) ? entry.review : null;
+                                const rev = isRecord(entry.review) ? entry.review : entry;
                                 const findings = asArray(rev?.findings);
                                 const valErrors = asArray(entry.validationErrors);
                                 const criteria = asArray(rev?.criteria).filter(isRecord);
-                                const passed = rev !== null && findings.length === 0 && valErrors.length === 0 && criteria.every((c) => c.pass === true);
+                                const verdict = typeof rev?.verdict === "string" ? rev.verdict : "";
+                                const passed = rev !== null && valErrors.length === 0 && (
+                                    verdict === "GO" || rev.pass === true ||
+                                    (findings.length === 0 && criteria.length > 0 && criteria.every((c) => c.pass === true))
+                                );
                                 return (
                                     <button
                                         type="button"
@@ -536,7 +605,7 @@ export function DesignStudioExplorer({
                                         onClick={() => setSelectedRoundIdx(idx)}
                                     >
                                         <strong>Round {Number(entry.round ?? idx) + 1}</strong>
-                                        <span>{passed ? "✓ Passed Rubric" : valErrors.length ? `${valErrors.length} Schema Issue(s)` : `${findings.length} Finding(s)`}</span>
+                                        <span>{passed ? "✓ Passed Review" : valErrors.length ? `${valErrors.length} Schema Issue(s)` : `${verdict || "REVISE"} · ${findings.length} Finding(s)`}</span>
                                     </button>
                                 );
                             })}
@@ -574,13 +643,20 @@ export function DesignStudioExplorer({
                         <div className="arena-pane reviewer-pane">
                             <div className="arena-pane-header">
                                 <span className="studio-pill purple">INDEPENDENT REVIEWER</span>
-                                <h4>Rubric &amp; Findings — Round {selectedRoundIdx + 1}</h4>
+                                <h4>Review &amp; Findings — Round {selectedRoundIdx + 1}</h4>
+                                {reviewVerdict && (
+                                    <span className={`studio-pill ${reviewVerdict === "GO" ? "emerald" : reviewVerdict === "NO-GO" ? "crimson" : "amber"}`}>
+                                        {reviewVerdict}
+                                    </span>
+                                )}
                                 {reviewCriteria.length > 0 && (
                                     <span className={`studio-pill ${passedCriteriaCount === reviewCriteria.length && reviewFindings.length === 0 ? "emerald" : "amber"}`}>
                                         {passedCriteriaCount}/{reviewCriteria.length} Rubric Passed
                                     </span>
                                 )}
                             </div>
+
+                            {reviewSummary && <p className="muted">{reviewSummary}</p>}
 
                             {currentValidationErrors.length > 0 && (
                                 <div className="studio-callout warning">
@@ -607,21 +683,24 @@ export function DesignStudioExplorer({
                             {reviewFindings.length > 0 ? (
                                 <div className="findings-list">
                                     <h5>Independent Reviewer Findings ({reviewFindings.length})</h5>
-                                    {reviewFindings.map((finding) => {
-                                        const id = String(finding.id);
-                                        const severity = String(finding.severity || "major");
+                                    {reviewFindings.map((finding, fIdx) => {
+                                        const id = String(finding.id || `F-${fIdx + 1}`);
+                                        const severity = String(finding.severity || "blocking");
+                                        const areaOrLoc = String(finding.location || finding.area || "");
+                                        const issueText = String(finding.issue || finding.evidence || "");
+                                        const recText = String(finding.recommendation || finding.requiredChange || "");
                                         const resolvedLater = selectedRoundIdx < reviews.length - 1;
                                         return (
-                                            <div key={id} className={`finding-card severity-${severity}`}>
+                                            <div key={`${id}-${fIdx}`} className={`finding-card severity-${severity}`}>
                                                 <div className="finding-header">
                                                     <span className={`severity-badge ${severity}`}>{severity.toUpperCase()}</span>
                                                     <code className="mono-chip">{id}</code>
-                                                    <span className="mono-chip">{String(finding.rubricId || "")}</span>
-                                                    <code className="location-chip">{String(finding.location || "")}</code>
+                                                    {finding.rubricId && <span className="mono-chip">{String(finding.rubricId)}</span>}
+                                                    {areaOrLoc && <code className="location-chip">{areaOrLoc}</code>}
                                                     {resolvedLater && <span className="studio-pill emerald">Addressed in next round ✓</span>}
                                                 </div>
-                                                <p className="finding-evidence"><strong>Evidence:</strong> {String(finding.evidence || "")}</p>
-                                                <p className="finding-fix"><strong>Required Change:</strong> {String(finding.requiredChange || "")}</p>
+                                                {issueText && <p className="finding-evidence"><strong>Issue:</strong> {issueText}</p>}
+                                                {recText && <p className="finding-fix"><strong>Recommendation:</strong> {recText}</p>}
                                                 <div className="studio-badge-row">
                                                     {onAskAi && (
                                                         <button
@@ -630,8 +709,8 @@ export function DesignStudioExplorer({
                                                             onClick={() => onAskAi({
                                                                 kind: "review-finding",
                                                                 title: `Design Finding ${id} (${severity.toUpperCase()})`,
-                                                                subtitle: String(finding.location || ""),
-                                                                snippet: `Evidence: ${String(finding.evidence || "")}\nRequired Change: ${String(finding.requiredChange || "")}`,
+                                                                subtitle: areaOrLoc,
+                                                                snippet: `Issue: ${issueText}\nRecommendation: ${recText}`,
                                                             })}
                                                         >
                                                             <SparklesIcon size={12} />
@@ -642,7 +721,7 @@ export function DesignStudioExplorer({
                                                         <button
                                                             type="button"
                                                             className="ghost-chip-btn"
-                                                            onClick={() => onAppendFeedback(`[Finding ${id} (${finding.location})]: ${finding.requiredChange} `)}
+                                                            onClick={() => onAppendFeedback(`[Finding ${id}${areaOrLoc ? ` (${areaOrLoc})` : ""}]: ${recText || issueText} `)}
                                                         >
                                                             + Copy into human revision feedback
                                                         </button>
@@ -655,9 +734,19 @@ export function DesignStudioExplorer({
                             ) : (
                                 currentValidationErrors.length === 0 && (
                                     <div className="studio-callout success">
-                                        <strong>Zero findings in Round {selectedRoundIdx + 1}.</strong> All independent rubric checks passed.
+                                        <strong>Zero findings in Round {selectedRoundIdx + 1}.</strong> Independent design review passed.
                                     </div>
                                 )
+                            )}
+                            {reviewMarkdown && (
+                                <details className="compact-section-card">
+                                    <summary><strong>Reviewer Notes (Markdown)</strong></summary>
+                                    <div className="markdown-prose">
+                                        <Markdown remarkPlugins={[remarkGfm]} skipHtml>
+                                            {reviewMarkdown}
+                                        </Markdown>
+                                    </div>
+                                </details>
                             )}
                         </div>
                     </div>
@@ -674,6 +763,28 @@ export function DesignStudioExplorer({
 
             {studioTab === "traceability" && (
                 <div className="traceability-studio">
+                    {evidenceMarkdown && (
+                        <section className="studio-doc-section">
+                            <div className="studio-section-head">
+                                <h4>Verified Repository Evidence</h4>
+                                {verifiedRepos.length > 0 && (
+                                    <div className="chip-wrap">
+                                        {verifiedRepos.map((repo, idx) => (
+                                            <span key={idx} className="mono-chip blue">
+                                                {repo.revision ? `${repo.repository}@${repo.revision.slice(0, 10)}` : repo.repository}
+                                            </span>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                            <div className="markdown-prose">
+                                <Markdown remarkPlugins={[remarkGfm]} skipHtml>
+                                    {evidenceMarkdown}
+                                </Markdown>
+                            </div>
+                        </section>
+                    )}
+
                     {traceability.length > 0 && (
                         <section className="traceability-matrix-section">
                             <div className="studio-section-head">
@@ -772,6 +883,22 @@ export function DesignStudioExplorer({
 
             {studioTab === "risks" && (
                 <div className="risks-studio-grid">
+                    {featureFlags.length > 0 && (
+                        <div className="studio-info-card">
+                            <h4>Feature Flags ({featureFlags.length})</h4>
+                            <ul>
+                                {featureFlags.map((flag, i) => {
+                                    const name = String(flag.name || flag.key || flag.id || `flag-${i + 1}`);
+                                    const repo = flag.repo || flag.repository ? ` [${String(flag.repo || flag.repository)}]` : "";
+                                    const state = flag.defaultState !== undefined
+                                        ? ` (default: ${String(flag.defaultState)})`
+                                        : (flag.defaultValue !== undefined ? ` (default: ${String(flag.defaultValue)})` : "");
+                                    const purpose = flag.purpose ? ` — ${String(flag.purpose)}` : "";
+                                    return <li key={i}><code>{name}</code>{repo}{state}{purpose}</li>;
+                                })}
+                            </ul>
+                        </div>
+                    )}
                     <div className="studio-info-card">
                         <h4>Open Decisions ({openDecisions.length})</h4>
                         {openDecisions.length ? (
@@ -894,7 +1021,10 @@ export function PlanStudioExplorer({
     };
 
     const rawPlanSummary = typeof body.summary === "string" ? body.summary.trim() : "";
-    const planSummaryPreview = summarizePlainPreview(rawPlanSummary, 240);
+    const rawPlanMarkdown = typeof body.planMarkdown === "string" ? body.planMarkdown.trim() : "";
+    const fullPlanOverview = rawPlanMarkdown || rawPlanSummary;
+    const planSummaryPreview = summarizePlainPreview(rawPlanSummary || rawPlanMarkdown, 240);
+    const canExpandOverview = planSummaryPreview.truncated || (Boolean(rawPlanMarkdown) && rawPlanMarkdown !== rawPlanSummary);
 
     return (
         <div className="plan-document studio-explorer">
@@ -931,19 +1061,19 @@ export function PlanStudioExplorer({
                 </div>
             </div>
 
-            {rawPlanSummary && (
+            {fullPlanOverview && (
                 <div className="plan-overview-card">
                     <div className="plan-overview-head">
                         <span className="eyebrow">ARCHITECTURE &amp; ROLLOUT OVERVIEW</span>
-                        {planSummaryPreview.truncated && (
+                        {canExpandOverview && (
                             <button type="button" className="ghost-chip-btn" onClick={() => setSummaryExpanded(!summaryExpanded)}>
                                 {summaryExpanded ? "Collapse overview ▴" : "Read full overview ▾"}
                             </button>
                         )}
                     </div>
-                    {summaryExpanded || !planSummaryPreview.truncated ? (
+                    {summaryExpanded || !canExpandOverview ? (
                         <div className="markdown-prose compact-prose">
-                            <Markdown remarkPlugins={[remarkGfm]} skipHtml>{rawPlanSummary}</Markdown>
+                            <Markdown remarkPlugins={[remarkGfm]} skipHtml>{fullPlanOverview}</Markdown>
                         </div>
                     ) : (
                         <p className="plan-overview-preview">{planSummaryPreview.preview}</p>

@@ -32,6 +32,7 @@ export interface Provider {
     linkWorkItem(config: Configuration, item: WorkItem, dependencies: WorkItem[]): Promise<Json>;
     inspectWorkItem(config: Configuration, item: WorkItem): Promise<WorkItem>;
     dispatch(config: Configuration, item: PlannedItem, workItem: WorkItem, marker: string): Promise<Json>;
+    ensureLocalRepository?(repo: RepositoryTarget, workspace: string): Promise<string>;
     verifyLocalReadiness?(repo: RepositoryTarget, expectedBase: string): Promise<void>;
     fetchRepairRefs?(repo: RepositoryTarget, sourceRoot: string, branches: string[]): Promise<void>;
     prepareLocalPublication?(config: Configuration, item: PlannedItem, workItem: WorkItem, marker: string, implementation: LocalImplementationInput): Promise<LocalPublicationBinding>;

@@ -23,7 +23,11 @@ export function repositorySourceRoot(workspace: string, localPath: string): stri
     return target;
 }
 
-export async function sourcePin(root: string, pinnedRoots: Set<string>): Promise<string> {
+export async function sourcePin(
+    root: string,
+    pinnedRoots: Set<string>,
+    skippedOptionalRoots: Set<string> = new Set(),
+): Promise<string> {
     const head = await systemRunner.run("git", ["rev-parse", "HEAD"], { cwd: root });
     const digest = createHash("sha256").update(await systemRunner.run("git", ["--no-pager", "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"], { cwd: root }));
     const files = await systemRunner.run("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: root });
@@ -35,10 +39,15 @@ export async function sourcePin(root: string, pinnedRoots: Set<string>): Promise
         const absolute = path.join(root, file);
         digest.update(file);
         if (lstatSync(absolute).isDirectory()) {
-            if (!existsSync(path.join(absolute, ".git")) || !pinnedRoots.has(realpathSync(absolute))) {
-                throw new FactoryError("source_repository_unpinned", `Untracked directory ${file} is not a configured, independently pinned Git checkout.`, 409);
+            const canonical = realpathSync(absolute);
+            if (hasNormalizedRoot(skippedOptionalRoots, canonical)) {
+                digest.update("skipped-optional-reference-repository");
+            } else {
+                if (!existsSync(path.join(absolute, ".git")) || !hasNormalizedRoot(pinnedRoots, canonical)) {
+                    throw new FactoryError("source_repository_unpinned", `Untracked directory ${file} is not a configured, independently pinned Git checkout.`, 409);
+                }
+                digest.update("independently-pinned-repository");
             }
-            digest.update("independently-pinned-repository");
         } else {
             digest.update(fileEvidence(absolute));
         }
@@ -46,15 +55,158 @@ export async function sourcePin(root: string, pinnedRoots: Set<string>): Promise
     return `${head}:${digest.digest("hex")}`;
 }
 
+export interface WorkspaceProvisioningSummary {
+    cloned: { alias: string; localPath: string; path: string }[];
+    existing: { alias: string; localPath: string; path: string }[];
+    skippedReferences: { alias: string; localPath: string; reason: string }[];
+}
+
+export function optionalRepositorySourceRoot(workspace: string, localPath: string): string | null {
+    const root = realpathSync(workspace);
+    const location = path.resolve(root, localPath);
+    const lexicalRel = path.relative(root, location);
+    if (lexicalRel === ".." || lexicalRel.startsWith(`..${path.sep}`) || path.isAbsolute(lexicalRel)) {
+        throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${localPath} resolves outside the workspace.`, 409);
+    }
+    try {
+        lstatSync(location);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+        throw error;
+    }
+    if (!existsSync(location)) {
+        throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${localPath} resolves outside the workspace.`, 409);
+    }
+    const target = realpathSync(location);
+    const relative = path.relative(root, target);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        throw new FactoryError("source_repository_outside_workspace", `The configured repository at ${localPath} resolves outside the workspace.`, 409);
+    }
+    if (!existsSync(path.join(target, ".git"))) {
+        return null;
+    }
+    return target;
+}
+
+export async function ensureWorkspaceRepositories(
+    factory: Lifecycle,
+    onProgress?: (detail: string) => void,
+): Promise<WorkspaceProvisioningSummary> {
+    const summary: WorkspaceProvisioningSummary = { cloned: [], existing: [], skippedReferences: [] };
+    const config = factory.store.configuration()?.value || null;
+    if (!config || !factory.provider.ensureLocalRepository) return summary;
+    const workspace = factory.store.registry.project.workspace;
+    const canonicalWorkspace = realpathSync(workspace);
+    const hasGitCheckout = (localPath: string): boolean => {
+        const candidate = path.resolve(canonicalWorkspace, localPath);
+        const rel = path.relative(canonicalWorkspace, candidate);
+        if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+        return existsSync(path.join(candidate, ".git"));
+    };
+    for (const [alias, repo] of Object.entries(config.repositories)) {
+        const existed = hasGitCheckout(repo.localPath);
+        if (!existed) onProgress?.(`Cloning ${alias} (${repo.slug})`);
+        const resolved = await factory.provider.ensureLocalRepository(repo, workspace);
+        (existed ? summary.existing : summary.cloned).push({ alias, localPath: repo.localPath, path: resolved });
+    }
+    for (const [alias, repo] of Object.entries(config.referenceRepositories || {})) {
+        const existed = hasGitCheckout(repo.localPath);
+        if (!existed) onProgress?.(`Cloning reference ${alias} (${repo.slug})`);
+        try {
+            const resolved = await factory.provider.ensureLocalRepository(repo, workspace);
+            (existed ? summary.existing : summary.cloned).push({ alias, localPath: repo.localPath, path: resolved });
+        } catch (error) {
+            summary.skippedReferences.push({
+                alias,
+                localPath: repo.localPath,
+                reason: error instanceof Error ? error.message : String(error),
+            });
+        }
+    }
+    return summary;
+}
+
 export async function sourcePins(factory: Lifecycle): Promise<Record<string, string>> {
     const workspace = factory.store.registry.project.workspace;
-    const roots = new Set([repositorySourceRoot(workspace, ".")]);
-    for (const repo of Object.values(sourceRepositories(factory.store.configuration()?.value || null))) {
-        roots.add(repositorySourceRoot(workspace, repo.localPath));
+    const config = factory.store.configuration()?.value || null;
+    const requiredRoots = new Set([repositorySourceRoot(workspace, ".")]);
+    for (const repo of Object.values(config?.repositories || {})) {
+        requiredRoots.add(repositorySourceRoot(workspace, repo.localPath));
     }
+    const activeOptionalRoots = new Set<string>();
+    for (const repo of Object.values(config?.referenceRepositories || {})) {
+        const refRoot = optionalRepositorySourceRoot(workspace, repo.localPath);
+        if (refRoot && !hasNormalizedRoot(requiredRoots, refRoot)) activeOptionalRoots.add(refRoot);
+    }
+    const skippedOptionalRoots = new Set<string>();
+    const optionalPins = new Map<string, string>();
+    // Stabilize optional pins against the final pinnedRoots and skippedOptionalRoots sets
+    // so surviving optional checkouts match what sourceReceipt() computes later.
+    for (;;) {
+        const candidateRoots = new Set([...requiredRoots, ...activeOptionalRoots]);
+        optionalPins.clear();
+        let failedAny = false;
+        for (const refRoot of [...activeOptionalRoots].sort()) {
+            try {
+                optionalPins.set(refRoot, await sourcePin(refRoot, candidateRoots, skippedOptionalRoots));
+            } catch {
+                activeOptionalRoots.delete(refRoot);
+                skippedOptionalRoots.add(refRoot);
+                failedAny = true;
+            }
+        }
+        if (!failedAny) break;
+    }
+    const pinnedRoots = new Set([...requiredRoots, ...optionalPins.keys()]);
     const pins: Record<string, string> = {};
-    for (const root of [...roots].sort()) pins[root] = await sourcePin(root, roots);
+    for (const root of [...pinnedRoots].sort()) {
+        pins[root] = optionalPins.get(root) ?? await sourcePin(root, pinnedRoots, skippedOptionalRoots);
+    }
     return pins;
+}
+
+export function deniedOptionalReferenceRoots(
+    factory: Lifecycle,
+    pinnedRoots: Set<string>,
+): Set<string> {
+    const workspace = factory.store.registry.project.workspace;
+    const canonicalWorkspace = realpathSync(workspace);
+    const config = factory.store.configuration()?.value || null;
+    const requiredRoots = new Set<string>([canonicalWorkspace]);
+    for (const repo of Object.values(config?.repositories || {})) {
+        try {
+            requiredRoots.add(repositorySourceRoot(workspace, repo.localPath));
+        } catch {
+            const lexical = path.resolve(canonicalWorkspace, repo.localPath);
+            if (contains(canonicalWorkspace, lexical)) requiredRoots.add(lexical);
+        }
+    }
+    const denied = new Set<string>();
+    for (const repo of Object.values(config?.referenceRepositories || {})) {
+        const lexical = path.resolve(canonicalWorkspace, repo.localPath);
+        const rel = path.relative(canonicalWorkspace, lexical);
+        if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+        let canonical: string | null = null;
+        try {
+            if (existsSync(lexical)) {
+                const resolved = realpathSync(lexical);
+                const canonicalRel = path.relative(canonicalWorkspace, resolved);
+                if (canonicalRel && canonicalRel !== ".." && !canonicalRel.startsWith(`..${path.sep}`) && !path.isAbsolute(canonicalRel)) {
+                    canonical = resolved;
+                }
+            }
+        } catch {
+            canonical = null;
+        }
+        const isAdmitted = (candidate: string) =>
+            hasNormalizedRoot(pinnedRoots, candidate) || hasNormalizedRoot(requiredRoots, candidate);
+        if (isAdmitted(lexical) || (canonical && isAdmitted(canonical))) {
+            continue;
+        }
+        denied.add(lexical);
+        if (canonical) denied.add(canonical);
+    }
+    return denied;
 }
 
 export async function gitlinks(root: string): Promise<{ path: string; revision: string }[]> {
@@ -71,6 +223,13 @@ export async function gitlinks(root: string): Promise<{ path: string; revision: 
 }
 
 const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+const hasNormalizedRoot = (roots: Set<string>, candidate: string): boolean => {
+    const target = normalize(candidate);
+    for (const root of roots) {
+        if (normalize(root) === target) return true;
+    }
+    return false;
+};
 const contains = (root: string, value: string) => normalize(value) === normalize(root) || normalize(value).startsWith(normalize(root) + path.sep);
 const emptyFingerprint = createHash("sha256").digest("hex");
 const gitlinkTreeCache = new Map<string, boolean>();
@@ -188,6 +347,17 @@ export async function sourceReceipt(factory: Lifecycle, execution: Execution, ta
             clean: currentPin.split(":")[1] === emptyFingerprint,
         };
     }
+    const pinnedSet = new Set(Object.keys(execution.sourcePins));
+    const deniedRefs = deniedOptionalReferenceRoots(factory, pinnedSet);
+    for (const deniedRoot of deniedRefs) {
+        if (contains(deniedRoot, target)) {
+            throw new FactoryError(
+                "source_repository_unpinned",
+                "The requested path is inside an optional reference repository that was not admitted or pinned for this execution.",
+                409,
+            );
+        }
+    }
     const entry = Object.entries(execution.sourcePins).filter(([root]) => contains(root, target))
         .sort(([a], [b]) => b.length - a.length)[0];
     if (!entry) return null;
@@ -212,14 +382,32 @@ export async function sourceReceipt(factory: Lifecycle, execution: Execution, ta
             throw new FactoryError("worker_source_unpinned", "The requested path is inside a gitlink without a separately admitted checkout pin. Inspect software_factory_sources; a sibling repository is not an implicit substitute.", 409);
         }
     }
-    const currentPin = await sourcePin(root, new Set(Object.keys(execution.sourcePins)));
+    const configuration = factory.store.configuration()?.value || null;
+    const skippedOptionalRoots = new Set<string>();
+    for (const repo of Object.values(configuration?.referenceRepositories || {})) {
+        try {
+            const refRoot = optionalRepositorySourceRoot(factory.store.registry.project.workspace, repo.localPath);
+            if (refRoot && !hasNormalizedRoot(pinnedSet, refRoot)) skippedOptionalRoots.add(refRoot);
+        } catch {
+            // Unresolvable optional references stay excluded from pinned roots.
+        }
+    }
+    const currentPin = await sourcePin(root, pinnedSet, skippedOptionalRoots);
     if (execution.kind !== "implement" && currentPin !== admittedPin) {
         throw new FactoryError("source_drift", "The source snapshot changed after admission. No read is attested to the old revision; inspect a successor run.", 409);
     }
-    const configuration = factory.store.configuration()?.value || null;
-    const repositories = Object.entries(sourceRepositories(configuration))
-        .filter(([, repo]) => normalize(repositorySourceRoot(factory.store.registry.project.workspace, repo.localPath)) === normalize(root))
-        .map(([repository]) => repository);
+    const repositories: string[] = [];
+    for (const [alias, repo] of Object.entries(configuration?.repositories || {})) {
+        if (normalize(repositorySourceRoot(factory.store.registry.project.workspace, repo.localPath)) === normalize(root)) {
+            repositories.push(alias);
+        }
+    }
+    for (const [alias, repo] of Object.entries(configuration?.referenceRepositories || {})) {
+        const refRoot = optionalRepositorySourceRoot(factory.store.registry.project.workspace, repo.localPath);
+        if (refRoot && normalize(refRoot) === normalize(root)) {
+            repositories.push(alias);
+        }
+    }
     if (!repositories.length && normalize(root) === normalize(factory.store.registry.project.workspace)) {
         let alias = "android-complete";
         const aliases = Object.keys(sourceRepositories(configuration));

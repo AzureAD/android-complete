@@ -688,106 +688,77 @@ test("AB#3822864: GET /api/events streams connected, live state-changed pushes, 
     }
 });
 
-test("diffDesignSnapshots compares and exposes canonical change-record behavioral fields", async () => {
+test("diffDesignSnapshots compares Markdown-first designs and preserves legacy change-record fallback", async () => {
     const evalsMod = await import("../evals/design.mjs");
     const workflowMod = await import("../../../.github/extensions/DevDesignDoc/workflow.mjs");
     const clean = evalsMod.fixture("clean-control");
-    const baseDesign = structuredClone(clean.design);
-    const baseChange = baseDesign.changes[0]!;
-    assert.deepEqual(workflowMod.validateDesign(baseDesign, clean.stage0, clean.evidence), []);
+    const baseDesign = workflowMod.parseDesignOutput(clean.design, clean.stage0);
+    assert.deepEqual(workflowMod.validateDesign(baseDesign), []);
 
-    // Identical canonical designs remain unchanged
+    // Identical Markdown-first designs remain unchanged
     const sameDiff = diffDesignSnapshots(baseDesign, structuredClone(baseDesign));
     assert.equal(sameDiff.changed, false);
-    assert.equal(sameDiff.changes[0]?.status, "unchanged");
-    assert.deepEqual(sameDiff.changes[0]?.changedFields, []);
-    assert.deepEqual(sameDiff.changes[0]?.fieldDiffs, []);
-    assert.equal(sameDiff.changes[0]?.before?.requestedDelta, baseChange.requestedDelta);
+    assert.equal(sameDiff.summaryCounts.sectionsModified, 0);
 
-    // Changing only requestedDelta on a valid canonical design must be detected and exposed
-    const deltaDesign = structuredClone(baseDesign);
-    const deltaTarget = deltaDesign.changes[0]!;
-    deltaTarget.requestedDelta = "Add flag-gated shadow v2 cache experiment with strict telemetry counters while preserving response.result and v1 rollback.";
-    assert.deepEqual(workflowMod.validateDesign(deltaDesign, clean.stage0, clean.evidence), []);
-
-    const deltaDiff = diffDesignSnapshots(baseDesign, deltaDesign);
-    assert.equal(deltaDiff.changed, true);
-    assert.equal(deltaDiff.summaryCounts.changesModified, 1);
-    const deltaChange = deltaDiff.changes[0]!;
-    assert.equal(deltaChange.status, "modified");
-    assert.deepEqual(deltaChange.changedFields, ["requestedDelta"]);
-    assert.equal(deltaChange.beforeSummary, baseChange.requestedDelta);
-    assert.equal(deltaChange.afterSummary, deltaTarget.requestedDelta);
-    assert.ok(deltaChange.summaryTokens?.some((t) => t.kind === "add" && t.text.includes("telemetry")));
-    assert.equal(deltaChange.before?.requestedDelta, baseChange.requestedDelta);
-    assert.equal(deltaChange.after?.requestedDelta, deltaTarget.requestedDelta);
-    const reqDeltaField = deltaChange.fieldDiffs.find((f) => f.field === "requestedDelta");
-    assert.ok(reqDeltaField);
-    assert.equal(reqDeltaField.before, baseChange.requestedDelta);
-    assert.equal(reqDeltaField.after, deltaTarget.requestedDelta);
-    assert.ok(reqDeltaField.tokens?.some((t) => t.kind === "add"));
-
-    // Changing baselineBehavior, classification, implementation, necessity, flags, and counterevidence must all be detected and exposed
-    const mandateDesign = structuredClone(baseDesign);
-    const mandateTarget = mandateDesign.changes[0]!;
-    mandateTarget.classification = "preserve-existing";
-    mandateTarget.implementation = "regression-only";
-    mandateTarget.runtimeBehaviorChange = false;
-    mandateTarget.flagIds = [];
-    mandateTarget.noFlagReason = "No runtime code path changes; regression tests only.";
-    mandateDesign.featureFlags = [];
-    mandateTarget.baselineBehavior = "Existing v1 cache and response.result contract already satisfy both R1 and R2.";
-    mandateTarget.necessity = "Regression-only verification is sufficient.";
-    mandateTarget.counterevidence = {
-        ...mandateTarget.counterevidence,
-        result: "already-handled",
-        conclusion: "Verified existing v1 path already meets contract without shadow v2.",
+    // Updating Markdown, brief, targetRepos, featureFlags, and openDecisions is detected cleanly
+    const updatedDesign = structuredClone(baseDesign) as typeof baseDesign & {
+        featureFlags: Array<{ name: string; repo?: string; purpose?: string; defaultState?: string }>;
     };
-    assert.deepEqual(workflowMod.validateDesign(mandateDesign, clean.stage0, clean.evidence), []);
+    updatedDesign.markdown = `${baseDesign.markdown}\n\n## Telemetry Update\nEmit shadow_cache_v2_shadow_miss counter.\n`;
+    updatedDesign.briefMarkdown = `${baseDesign.briefMarkdown}\n\nAdded shadow telemetry counter.`;
+    updatedDesign.targetRepos = [...baseDesign.targetRepos, "msal"];
+    updatedDesign.featureFlags = [
+        ...baseDesign.featureFlags,
+        { name: "shadow_cache_v2_telemetry", repo: "msal", purpose: "Emit shadow cache counters", defaultState: "false" },
+    ];
+    updatedDesign.openDecisions = [...baseDesign.openDecisions, "Validate rollback in enabled E2E cohort."];
+    assert.deepEqual(workflowMod.validateDesign(updatedDesign), []);
 
-    const mandateDiff = diffDesignSnapshots(baseDesign, mandateDesign);
-    assert.equal(mandateDiff.changed, true);
-    const mandateChange = mandateDiff.changes[0]!;
-    assert.equal(mandateChange.status, "modified");
-    for (const expectedField of [
-        "classification",
-        "implementation",
-        "runtimeBehaviorChange",
-        "flagIds",
-        "noFlagReason",
-        "baselineBehavior",
-        "necessity",
-        "counterevidence",
-    ]) {
-        assert.ok(mandateChange.changedFields.includes(expectedField), `expected changedFields to include ${expectedField}`);
-        assert.ok(mandateChange.fieldDiffs.some((fd) => fd.field === expectedField), `expected fieldDiffs to include ${expectedField}`);
-    }
-    assert.equal(mandateChange.before?.classification, "new-feature");
-    assert.equal(mandateChange.after?.classification, "preserve-existing");
-    assert.equal(mandateChange.before?.implementation, "required");
-    assert.equal(mandateChange.after?.implementation, "regression-only");
-    assert.equal(mandateChange.before?.counterevidence?.result, "confirmed-gap");
-    assert.equal(mandateChange.after?.counterevidence?.result, "already-handled");
+    const mdDiff = diffDesignSnapshots(baseDesign, updatedDesign);
+    assert.equal(mdDiff.changed, true);
+    assert.ok(mdDiff.summaryCounts.sectionsModified >= 2);
+    assert.ok(mdDiff.sections.some((s) => s.key === "designMarkdown" && s.status === "modified"));
+    assert.ok(mdDiff.sections.some((s) => s.key === "briefMarkdown" && s.status === "modified"));
+    assert.deepEqual(mdDiff.targetRepos?.added, ["msal"]);
+    assert.ok(mdDiff.featureFlags?.added.some((entry) => entry.includes("shadow_cache_v2_telemetry")));
+    assert.ok(mdDiff.openDecisions.added.includes("Validate rollback in enabled E2E cohort."));
 
-    // Changing canonical decisionRegister entries must be detected in openDecisions / blockingUnknowns diffs
-    const decisionDesign = structuredClone(baseDesign);
-    decisionDesign.decisionRegister.push({
+    // Historical legacy designs with sections, changes, and decisionRegister continue to diff safely
+    const legacyBefore: Record<string, unknown> & {
+        changes: Array<Record<string, unknown>>;
+        decisionRegister: Array<Record<string, unknown>>;
+    } = {
+        sections: { problemAndScope: "Original scope" },
+        changes: [{
+            id: "C1",
+            repository: "common",
+            component: "Cache",
+            classification: "new-feature",
+            implementation: "required",
+            runtimeBehaviorChange: true,
+            flagIds: ["FF1"],
+            noFlagReason: "",
+            baselineBehavior: "Legacy v1 cache",
+            requestedDelta: "Add flag-gated shadow v2 cache.",
+            necessity: "Required for shadow experiment.",
+            counterevidence: { result: "confirmed-gap", conclusion: "No shadow path exists." },
+        }],
+        decisionRegister: [],
+    };
+    const legacyAfter = structuredClone(legacyBefore);
+    legacyAfter.changes[0]!.requestedDelta = "Add flag-gated shadow v2 cache with telemetry.";
+    legacyAfter.changes[0]!.classification = "preserve-existing";
+    legacyAfter.decisionRegister.push({
         id: "L2",
         category: "release-check",
         status: "open",
         question: "Validate rollback in enabled E2E cohort.",
-        owner: "Release owner (unassigned)",
-        requirementIds: ["R1"],
-        changeIds: ["C1"],
-        sectionIds: ["featureFlagsAndIsolation"],
-        evidenceIds: ["E1"],
-        recommendation: "",
-        rejectedAlternatives: [],
-        tradeoffs: "",
-        resolution: "",
-        resolutionReference: "",
     });
-    const decisionDiff = diffDesignSnapshots(baseDesign, decisionDesign);
-    assert.equal(decisionDiff.changed, true);
-    assert.ok(decisionDiff.openDecisions.added.some((entry) => entry.includes("L2 [release-check/open]")));
+
+    const legacyDiff = diffDesignSnapshots(legacyBefore, legacyAfter);
+    assert.equal(legacyDiff.changed, true);
+    assert.equal(legacyDiff.summaryCounts.changesModified, 1);
+    assert.ok(legacyDiff.changes[0]!.changedFields.includes("requestedDelta"));
+    assert.ok(legacyDiff.changes[0]!.changedFields.includes("classification"));
+    assert.ok(legacyDiff.openDecisions.added.some((entry) => entry.includes("L2 [release-check/open]")));
 });

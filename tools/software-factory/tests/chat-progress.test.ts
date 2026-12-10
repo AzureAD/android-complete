@@ -91,24 +91,57 @@ test("retries are idempotent and scope changes retire old conversational status"
     } finally { f.cleanup(); }
 });
 
-test("the top-level chat reports progress with real provenance; workers and other sessions cannot impersonate it", async () => {
+test("report_progress allows subagents when idle, rejects them during active runs, and keeps approvals top-level only", async () => {
     const f = fixture();
     const host: ChatHost = { sessionId: actor.sessionId!, capabilities: {}, ui: { confirm: async () => { throw new Error("No confirmation is needed for descriptive status."); } } };
     const tools = createChatTools(() => f.app, () => host);
     const report = tools.find((tool) => tool.name === "software_factory_report_progress")!;
     const generic = tools.find((tool) => tool.name === "software_factory_command")!;
+    const decide = tools.find((tool) => tool.name === "software_factory_decide_after_review")!;
     try {
         const feature = f.app.execute({ kind: "create_feature", requestId: "reported-progress", input: requirements() }, actor);
         const input = { featureId: feature.id, expectedRevision: feature.current.id, requestId: "report-tool", progress: research() };
         const invocation = { sessionId: host.sessionId, toolCallId: "actual-host-call" };
         await assert.rejects(async () => report.handler(input, { ...invocation, sessionId: "other-session" }), /owning session/);
-        await assert.rejects(async () => report.handler(input, { ...invocation, agentId: "worker" }), /Conversational progress/);
-        await assert.rejects(async () => generic.handler({ command: { kind: "report_progress", ...input } }, { ...invocation, agentId: "worker" }), /Conversational progress/);
+
+        // When no workflow execution is active on the feature, subagents may report descriptive progress.
+        await report.handler(
+            { ...input, requestId: "subagent-idle-report" },
+            { ...invocation, toolCallId: "subagent-call-1", agentId: "interactive-subagent" },
+        );
+        assert.equal(f.app.lifecycle.store.view(feature.id).currentProgress?.actor.reference, "subagent-call-1");
+        assert.equal(f.app.registry.get(feature.id).approvals.length, 0, "subagent progress must never grant approval");
+        await generic.handler(
+            { command: { kind: "report_progress", ...input, requestId: "subagent-idle-generic" } },
+            { ...invocation, toolCallId: "subagent-call-2", agentId: "interactive-subagent" },
+        );
+        assert.equal(f.app.lifecycle.store.view(feature.id).currentProgress?.actor.reference, "subagent-call-2");
+
+        // Protected commands and decision forms remain strictly forbidden for subagents even when idle, with top-level guidance.
+        await assert.rejects(
+            async () => generic.handler({ command: { kind: "cancel_feature", featureId: feature.id } }, { ...invocation, agentId: "worker" }),
+            /Background workers.*top-level chat/,
+        );
+        await assert.rejects(
+            async () => decide.handler({ reviewId: "any-review" }, { ...invocation, agentId: "worker" }),
+            /workers cannot present.*top-level chat/,
+        );
+
         await report.handler(input, invocation);
         const progress = f.app.lifecycle.store.view(feature.id).currentProgress!;
         assert.equal(progress.actor.reference, "actual-host-call");
         assert.equal(progress.actor.sessionId, host.sessionId);
+
+        // Once a native workflow execution is active on the feature, subagent report_progress is rejected.
         const run = f.app.lifecycle.begin(feature.id, "intake", actor);
+        await assert.rejects(
+            async () => report.handler({ ...input, requestId: "subagent-active-report" }, { ...invocation, agentId: "worker" }),
+            /Conversational progress/,
+        );
+        await assert.rejects(
+            async () => generic.handler({ command: { kind: "report_progress", ...input, requestId: "subagent-active-generic" } }, { ...invocation, agentId: "worker" }),
+            /Conversational progress/,
+        );
         const view = f.app.lifecycle.store.view(feature.id);
         assert.equal(nextStep(view, []).run?.id, run.id, "native execution remains authoritative over conversational intent");
         assert.equal(nextStep(view, []).report, undefined);

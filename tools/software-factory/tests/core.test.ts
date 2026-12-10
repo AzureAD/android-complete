@@ -12,7 +12,7 @@ import { createBackup, inspectBackup, restoreClone } from "../core/backups.ts";
 import { FactoryError, MAX_COMMAND_BYTES, parseRequirements, validateActor } from "../core/contracts.ts";
 import { parseConfiguration, type Operation } from "../core/lifecycle-contracts.ts";
 import { LifecycleStore, now } from "../core/lifecycle-store.ts";
-import { isSqliteBusyError, Registry, runImmediateTransaction } from "../core/registry.ts";
+import { isSqliteBusyError, Registry, runImmediateTransaction, runWithSqliteRetry } from "../core/registry.ts";
 import { currentPublicationBinding } from "../core/repairs.ts";
 import { ensureSubrepoWorktree, projectSdkRoot, resolveRepositoryRoot } from "../core/runtime-health.ts";
 import { systemRunner } from "../providers/cli.ts";
@@ -597,6 +597,192 @@ test("runImmediateTransaction retries transient SQLITE_BUSY errors and Registry 
             },
         }, () => "never", { maxAttempts: 4, baseDelayMs: 1 }), /disk I\/O error/);
         assert.equal(nonBusyAttempts, 1);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("factory_configuration stores pure shared config while factory_local_repo_bindings preserves repo paths across settings switches", () => {
+    const f = fixture();
+    try {
+        const boards = {
+            organization: "example-org",
+            project: "ExampleProject",
+            workItemType: "Product Backlog Item",
+            areaPath: "ExampleProject\\Android",
+            iterationPath: "ExampleProject",
+            assignee: "",
+            parentId: null,
+        };
+        const events: string[] = [];
+        f.store.onChange((event) => events.push(event.kind));
+
+        const configA = f.store.configure(parseConfiguration({
+            boards,
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", localPath: "worktrees/a/common", account: "acct-common" },
+                broker: { provider: "github", hostname: "ghe.example.com", slug: "example/broker", baseBranch: "dev", localPath: "worktrees/a/broker", account: "acct-broker" },
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", localPath: "worktrees/a/msal", account: "acct-msal" },
+            },
+        }), actor);
+
+        // Verify factory_configuration.content_json contains zero machine-local paths or accounts.
+        const rawRow = f.registry.connection.prepare("SELECT content_json FROM factory_configuration WHERE project_id = ? AND id = ?").get(f.registry.project.id, configA.id) as { content_json: string };
+        const persistedShared = JSON.parse(rawRow.content_json);
+        assert.equal(persistedShared.repositories.common.localPath, ".");
+        assert.equal(persistedShared.repositories.common.account, "local-account-required");
+        assert.equal(persistedShared.repositories.msal.localPath, ".");
+        assert.equal(persistedShared.repositories.msal.account, "local-account-required");
+
+        // Local-only path/account update must not create a new factory_configuration row, while updating bindings and emitting configuration_updated.
+        const countBefore = Number((f.registry.connection.prepare("SELECT COUNT(*) AS n FROM factory_configuration WHERE project_id = ?").get(f.registry.project.id) as { n: number }).n);
+        const configARemapped = f.store.configure(parseConfiguration({
+            boards,
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", localPath: "worktrees/a-moved/common", account: "acct-common-2" },
+                broker: { provider: "github", hostname: "ghe.example.com", slug: "example/broker", baseBranch: "dev", localPath: "worktrees/a/broker", account: "acct-broker" },
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", localPath: "worktrees/a/msal", account: "acct-msal" },
+            },
+        }), actor);
+        const countAfter = Number((f.registry.connection.prepare("SELECT COUNT(*) AS n FROM factory_configuration WHERE project_id = ?").get(f.registry.project.id) as { n: number }).n);
+        assert.equal(configARemapped.id, configA.id);
+        assert.equal(countAfter, countBefore);
+        assert.equal(events.filter((kind) => kind === "configuration_updated").length, 2);
+
+        // Switch Settings to Repo Set B (common, broker, authenticator — dropping msal from active set).
+        const configB = f.store.configure(parseConfiguration({
+            boards,
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", localPath: "worktrees/b/common", account: "acct-common-b" },
+                broker: { provider: "github", hostname: "ghe.example.com", slug: "example/broker", baseBranch: "dev", localPath: "worktrees/b/broker", account: "acct-broker-b" },
+                authenticator: { provider: "ado", hostname: "dev.azure.com", slug: "org/proj/authenticator", baseBranch: "main", localPath: "worktrees/b/authenticator", account: "" },
+            },
+        }), actor);
+        assert.notEqual(configB.id, configA.id);
+
+        // Loading historical Config A must still resolve msal's preserved localPath & account from factory_local_repo_bindings,
+        // and use the latest local bindings for common & broker.
+        const historicalA = f.store.configuration(configA.id);
+        assert.ok(historicalA);
+        assert.equal(historicalA.value.repositories.msal?.localPath, "worktrees/a/msal");
+        assert.equal(historicalA.value.repositories.msal?.account, "acct-msal");
+        assert.equal(historicalA.value.repositories.common?.localPath, "worktrees/b/common");
+        assert.equal(historicalA.value.repositories.common?.account, "acct-common-b");
+        assert.equal(historicalA.value.repositories.broker?.localPath, "worktrees/b/broker");
+        assert.equal(historicalA.value.repositories.broker?.account, "acct-broker-b");
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("upgrading from legacy mappings_json backfills remapped bindings into factory_local_repo_bindings before switching repo sets", () => {
+    const f = fixture();
+    try {
+        const boards = {
+            organization: "example-org",
+            project: "ExampleProject",
+            workItemType: "Product Backlog Item",
+            areaPath: "ExampleProject\\Android",
+            iterationPath: "ExampleProject",
+            assignee: "",
+            parentId: null,
+        };
+        const legacyImmutableConfig = parseConfiguration({
+            boards,
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", localPath: "stale/common", account: "stale-common" },
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", localPath: "stale/msal", account: "stale-msal" },
+            },
+        });
+        const remappedMappings = parseConfiguration({
+            boards,
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", localPath: "remapped/common", account: "remapped-common" },
+                msal: { provider: "github", hostname: "github.com", slug: "example/msal", baseBranch: "dev", localPath: "remapped/msal", account: "remapped-msal" },
+            },
+        });
+        const legacyId = "legacy-upgraded-config-a";
+        const db = f.registry.connection;
+        // Simulate an upgraded DB: immutable row has stale paths, mappings_json holds the remapped paths, and factory_local_repo_bindings is empty.
+        db.prepare("INSERT INTO factory_configuration (id, project_id, hash, content_json, actor_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .run(legacyId, f.registry.project.id, legacyId, JSON.stringify(legacyImmutableConfig), JSON.stringify(actor), "2026-01-01T00:00:00.000Z");
+        db.prepare("INSERT INTO factory_local_configuration (project_id, configuration_id, mappings_json) VALUES (?, ?, ?)")
+            .run(f.registry.project.id, legacyId, JSON.stringify(remappedMappings));
+        assert.equal(
+            Number((db.prepare("SELECT COUNT(*) AS n FROM factory_local_repo_bindings").get() as { n: number }).n),
+            0,
+        );
+
+        // Immediately switch to a replacement repo set that drops msal.
+        const replacement = f.store.configure(parseConfiguration({
+            boards,
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", localPath: "new/common", account: "new-common" },
+                authenticator: { provider: "ado", hostname: "dev.azure.com", slug: "org/proj/authenticator", baseBranch: "main", localPath: "new/authenticator", account: "" },
+            },
+        }), actor);
+        assert.notEqual(replacement.id, legacyId);
+
+        // Historical read of legacyId must recover the remapped msal binding (backfilled before mappings_json was overwritten), NOT stale/msal.
+        const historical = f.store.configuration(legacyId);
+        assert.ok(historical);
+        assert.equal(historical.value.repositories.msal?.localPath, "remapped/msal");
+        assert.equal(historical.value.repositories.msal?.account, "remapped-msal");
+        assert.equal(historical.value.repositories.common?.localPath, "new/common");
+        assert.equal(historical.value.repositories.common?.account, "new-common");
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("Registry enables wal_autocheckpoint and runWithSqliteRetry retries transient SQLITE_BUSY writes", () => {
+    const f = fixture();
+    try {
+        const walRow = f.registry.connection.prepare("PRAGMA wal_autocheckpoint").get() as { wal_autocheckpoint?: number };
+        assert.equal(Number(walRow?.wal_autocheckpoint), 1000);
+
+        let attempts = 0;
+        const value = runWithSqliteRetry(() => {
+            attempts += 1;
+            if (attempts < 3) {
+                const err = new Error("database is locked") as Error & { errstr?: string };
+                err.errstr = "SQLITE_BUSY";
+                throw err;
+            }
+            return "recovered";
+        }, { maxAttempts: 4, baseDelayMs: 5 });
+        assert.equal(value, "recovered");
+        assert.equal(attempts, 3);
+
+        let nonBusyAttempts = 0;
+        assert.throws(() => {
+            runWithSqliteRetry(() => {
+                nonBusyAttempts += 1;
+                throw new Error("constraint failed");
+            }, { maxAttempts: 4, baseDelayMs: 5 });
+        }, /constraint failed/);
+        assert.equal(nonBusyAttempts, 1);
+
+        // Nested runImmediateTransaction calls use SAVEPOINT so outer transactions stay atomic.
+        const db = f.registry.connection;
+        db.exec("CREATE TABLE IF NOT EXISTS nested_tx_test (id INTEGER PRIMARY KEY, val TEXT)");
+        runImmediateTransaction(db, () => {
+            db.prepare("INSERT INTO nested_tx_test (id, val) VALUES (?, ?)").run(1, "outer");
+            runImmediateTransaction(db, () => {
+                db.prepare("INSERT INTO nested_tx_test (id, val) VALUES (?, ?)").run(2, "inner-ok");
+            });
+            assert.throws(() => {
+                runImmediateTransaction(db, () => {
+                    db.prepare("INSERT INTO nested_tx_test (id, val) VALUES (?, ?)").run(3, "inner-rollback");
+                    throw new Error("inner failure");
+                });
+            }, /inner failure/);
+        });
+        const rows = db.prepare("SELECT id, val FROM nested_tx_test ORDER BY id").all() as Array<{ id: number; val: string }>;
+        assert.deepEqual(rows.map((r) => ({ id: r.id, val: r.val })), [
+            { id: 1, val: "outer" },
+            { id: 2, val: "inner-ok" },
+        ]);
     } finally {
         f.cleanup();
     }

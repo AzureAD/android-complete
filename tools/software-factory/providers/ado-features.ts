@@ -2,6 +2,7 @@
 
 import { FactoryError, object, text } from "../core/contracts.ts";
 import { digest, parseSnapshot, sharedTarget, validateTransition, type AdoIdentity, type SharedProvider, type SharedRecord, type SharedSnapshot, type SharedTarget } from "../core/shared-contracts.ts";
+import { AdoAccessTokenCache, type AdoTokenCacheOptions } from "./ado-token.ts";
 import { systemRunner, type CommandRunner } from "./cli.ts";
 
 const encode = encodeURIComponent;
@@ -11,22 +12,16 @@ const quote = (value: string) => value.replaceAll("'", "''");
 const escapeHtml = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
 export class AdoFeatureProvider implements SharedProvider {
-    private readonly runner: CommandRunner;
     private readonly fetcher: typeof fetch;
     private readonly verified = new Map<string, SharedRecord>();
-    private tokenCache?: { value: string; expiresAt: number };
-    private tokenPending?: Promise<string>;
-    constructor(runner = systemRunner, fetcher = fetch) { this.runner = runner; this.fetcher = fetcher; }
+    private readonly tokens: AdoAccessTokenCache;
+    constructor(runner: CommandRunner = systemRunner, fetcher = fetch, tokenOptions: AdoTokenCacheOptions = {}) {
+        this.fetcher = fetcher;
+        this.tokens = new AdoAccessTokenCache(runner, tokenOptions);
+    }
 
     private async accessToken(): Promise<string> {
-        if (this.tokenCache && Date.now() < this.tokenCache.expiresAt) return this.tokenCache.value;
-        this.tokenPending ??= this.runner.run("az", ["account", "get-access-token", "--resource", "499b84ac-1321-427f-aa17-267ca6975798", "--query", "accessToken", "-o", "tsv"])
-            .then((value) => {
-                this.tokenCache = { value, expiresAt: Date.now() + 4 * 60_000 };
-                return value;
-            })
-            .finally(() => { this.tokenPending = undefined; });
-        return this.tokenPending;
+        return this.tokens.getToken();
     }
 
     private async request(target: SharedTarget, suffix: string, method = "GET", body?: string, contentType = "application/json"): Promise<Response> {
@@ -37,7 +32,7 @@ export class AdoFeatureProvider implements SharedProvider {
             headers: { Authorization: `Bearer ${token}`, "Content-Type": contentType },
         });
         if (!response.ok) {
-            this.tokenCache = undefined;
+            this.tokens.invalidate();
             throw new FactoryError(response.status === 409 || response.status === 412 ? "shared_conflict" : "shared_unavailable",
                 `ADO returned HTTP ${response.status}. No local approval substitutes for the shared record. Refresh and reconcile before retrying.`, response.status === 403 ? 403 : 409);
         }
@@ -55,7 +50,7 @@ export class AdoFeatureProvider implements SharedProvider {
             redirect: "error", signal: AbortSignal.timeout(60_000), headers: { Authorization: `Bearer ${token}` },
         });
         if (!response.ok) {
-            this.tokenCache = undefined;
+            this.tokens.invalidate();
             throw new FactoryError("ado_identity_unavailable", "Cannot verify the signed-in ADO identity. No shared approval was recorded.", 403);
         }
         const identity = object(object(await response.json(), "ADO connection").authenticatedUser, "Authenticated ADO user");

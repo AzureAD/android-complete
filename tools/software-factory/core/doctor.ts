@@ -2,13 +2,27 @@
 
 import { runtimeHealth } from "./runtime-health.ts";
 
-export function runtimeReport(host?: { sessionId: string; elicitation: boolean }) {
+export function runtimeReport(host?: { sessionId: string; elicitation: boolean }, options?: { sdkRoot?: string }) {
+    const nodeSupported = Number(process.versions.node.split(".")[0]) >= 24;
+    const standaloneRuntime = runtimeHealth(options?.sdkRoot);
+    const runtime = host && nodeSupported && !standaloneRuntime.ready
+        ? {
+            ready: true as const,
+            code: "joined_chat_runtime" as const,
+            sdkRoot: standaloneRuntime.sdkRoot,
+            runtimeExecutable: null,
+            hostExecutable: process.execPath,
+            message: "Using the connected Copilot chat host runtime. Local tools/software-factory dependencies are only required for standalone Studio/CLI runs.",
+            recoveryCommand: null,
+        }
+        : standaloneRuntime;
     return {
         product: "Software Factory",
         version: "0.1.0",
         node: process.version,
-        nodeSupported: Number(process.versions.node.split(".")[0]) >= 24,
-        runtime: runtimeHealth(),
+        nodeSupported,
+        runtime,
+        standaloneRuntime,
         implemented: ["feature_registry", "requirements_revisions", "requirements_approval", "chat_tools", "local_ui",
             "native_dynamic_workflows", "plain_language_intake", "draft_success_criteria", "conversational_progress", "guarded_design", "reviewed_planning", "approval_checkpoints",
             "backlog_reconciliation", "provider_dispatch", "monitoring", "native_run_controls", "legacy_import", "local_schedules"],

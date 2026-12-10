@@ -3,18 +3,22 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { Application } from "../core/application.ts";
 import { FactoryError, object } from "../core/contracts.ts";
-import { analysisConfiguration, jsonValue, parseConfiguration, parsePlan, sharedConfiguration, type Configuration, type Execution, type Json, type LocalPublicationBinding, type ObserverEffectPlan, type ObserverMutation, type Operation, type Plan, type PlannedItem, type PullRequest, type RepositoryTarget, type WorkItem } from "../core/lifecycle-contracts.ts";
+import { analysisConfiguration, jsonValue, parseCodeImplementation, parseConfiguration, parsePlan, parsePlanOutput, parsePlanReviewOutput, sharedConfiguration, type Configuration, type Execution, type Json, type LocalPublicationBinding, type ObserverEffectPlan, type ObserverMutation, type Operation, type Plan, type PlannedItem, type PullRequest, type RepositoryTarget, type WorkItem } from "../core/lifecycle-contracts.ts";
+import { diffPlanSnapshots } from "../core/diff.ts";
 import { nextStep } from "../core/progress.ts";
 import { hash } from "../core/lifecycle-store.ts";
 import type { LocalImplementationInput, ObserverEffectRequest, Provider, RepairPublicationInput } from "../providers/provider.ts";
-import { applyLocalFiles, buildDesignSourceManifest, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
-import { repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
-import { digest, pairRevision, riskCategories, rubric, sections, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
+import { applyLocalFiles, buildDesignSourceManifest, compactDesignForDownstream, designRun, designWorkflow, implementRun, implementWorkflow, intakeWorkflow, planRun, planWorkflow, monitorRun, monitorWorkflow, restoreLocalFiles, verifyPlanPaths, type FactoryContext, type LocalBackup } from "../workflows/lifecycle.ts";
+import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
+import { activeCoderScope, createReaderTools } from "../runtime/reader.ts";
+import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
+import { resolveCheckedFiles, unrunPlannedTests } from "../workflows/coding.ts";
+import { digest, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import { rubric as codingRubric } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { renderObserverDescription, runPrObserver } from "../../../.github/extensions/CodeFeature/observer.mjs";
 import { factoryObserver } from "../workflows/observer.ts";
@@ -166,12 +170,13 @@ function harness(app: Application, execution: Execution) {
     const journal = new Map<string, Json>();
     const labels: string[] = [];
     const checkpoints: string[] = [];
+    const phases: string[] = [];
     const stage0 = app.lifecycle.stage0(app.registry.list()[0]!.id);
     const revision = Object.values(execution.sourcePins)[0]?.split(":")[0] || "";
     const context: FactoryContext = {
         args: { featureId: app.registry.list()[0]!.id, executionId: execution.id }, runId: randomUUID(),
         session: { sessionId: execution.sessionId },
-        phase: () => undefined, log: () => undefined,
+        phase: (title) => { phases.push(title); }, log: () => undefined,
         pause: async (key) => { checkpoints.push(key); throw new Checkpoint(key); },
         step: async (key, producer, options) => {
             if (options?.volatile) return producer();
@@ -185,146 +190,64 @@ function harness(app: Application, execution: Execution) {
                 for (const task of stage0.designTasks || []) assert.ok(prompt.includes(task), "approved design obligations must reach every design worker and reviewer");
             }
             const mockEvidence = (rev: string) => ({
-                approvalVerification: { verified: true, revision: stage0.revision, reference: stage0.approval.reference, rationale: "Fixture read the actual approval record." },
-                priorReviewVerification: null,
-                references: [{ id: "E1", repository: "common", revision: rev, path: "A.kt", locator: "A" }],
-                facts: [{ statement: "The compatibility contract exists.", referenceIds: ["E1"] }],
-                sourceVerification: [{ repository: "common", revision: rev, verified: true, rationale: "Inspected pinned test fixture." }],
-                scenarioTraces: [{
-                    id: "T1",
-                    requirementIds: ["R1"],
-                    scenario: "Compatibility",
-                    trigger: "Caller request",
-                    conditions: "Supported caller",
-                    steps: [{ behavior: "A accepts the request.", referenceIds: ["E1"] }],
-                    terminalOutcome: { behavior: "A returns compatible response.", referenceIds: ["E1"] },
-                    status: "verified",
-                    uncertaintyIds: [],
-                }],
-                assumptions: [],
-                decisionRegister: [],
+                status: "verified",
+                summary: "Inspected pinned test fixture A.kt.",
+                evidenceMarkdown: [
+                    "## Verified Repositories",
+                    `- common@${rev.slice(0, 12)}: Inspected pinned test fixture.`,
+                    "",
+                    "## Findings",
+                    "- `common:A.kt:1`: Baseline compatibility contract exists and returns compatible response.",
+                ].join("\n"),
+                verifiedRepos: [`common@${rev}`],
+                blockingReason: "",
             });
-            const mockDesign = (ev: ReturnType<typeof mockEvidence>) => ({
-                stage0Revision: stage0.revision,
-                evidenceDigest: digest(ev),
-                sections: Object.fromEntries(sections.map((key: string) => [key, `Evidence-backed content for ${key}.`])),
-                featureFlags: [{
-                    id: "F1",
-                    key: "common.compatibility_v1",
-                    repository: "common",
-                    framework: "CommonFlightProvider",
-                    owner: "Common owner",
-                    defaultValue: false,
-                    configurationFailureValue: false,
-                    productionDefaultValue: false,
-                    evidenceIds: ["E1"],
-                    entryPoints: [{
-                        repository: "common",
-                        entryPoint: "A.call",
-                        guardPlacement: "Entry of A.call before new behavior",
-                        disabledBehavior: "Preserves existing baseline response shape without side effects.",
-                        evidenceIds: ["E1"],
-                    }],
-                    configurationPolicy: "Defaults false on missing, invalid, unavailable, or expired configuration.",
-                    productionEnablement: "Remains false in production until separate release-owner approval.",
-                    testCohort: "Approved E2E validation cohort.",
-                    rollback: "Disable F1 to restore baseline behavior immediately.",
-                    verification: "Unit and CI tests verify false defaults, off-path parity, enabled behavior, and rollback.",
-                }],
-                traceability: [{ requirementId: "R1", sectionIds: ["requirements"], evidenceIds: ["E1"], verification: "Run the compatibility test." }],
-                changes: [{
-                    id: "C1",
-                    requirementIds: ["R1"],
-                    sectionIds: ["requirements"],
-                    traceIds: ["T1"],
-                    evidenceIds: ["E1"],
-                    classification: "new-feature",
-                    implementation: "required",
-                    runtimeBehaviorChange: true,
-                    flagIds: ["F1"],
-                    noFlagReason: "",
-                    baselineBehavior: "Existing baseline contract.",
-                    requestedDelta: "Implement R1 compatibility.",
-                    necessity: "Required by R1.",
-                    verification: "Run the compatibility test.",
-                    counterevidence: {
-                        referenceIds: ["E1"],
-                        searchSummary: "Inspected A.kt and callers.",
-                        conclusion: "Confirmed feature delta.",
-                        result: "confirmed-gap",
-                    },
-                }],
+            const mockDesign = () => ({
+                title: stage0.title,
+                summary: "Preserve R1 response compatibility behind default-off flag common.compatibility_v1.",
+                targetRepos: ["common"],
                 assumptions: [],
-                decisionRegister: [{
-                    id: "D1",
-                    category: "design-acceptance",
-                    status: "open",
-                    question: "How should R1 compatibility be isolated during rollout?",
-                    owner: "Common owner",
-                    requirementIds: ["R1"],
-                    changeIds: ["C1"],
-                    sectionIds: ["alternativesAndDecision", "featureFlagsAndIsolation"],
-                    evidenceIds: ["E1"],
-                    recommendation: "Gate C1 behind default-off flag F1 at A.call.",
-                    rejectedAlternatives: ["Unflagged direct rollout"],
-                    tradeoffs: "Adds flag-state test matrix in exchange for instant rollback.",
-                    resolution: "",
-                    resolutionReference: "",
+                openDecisions: ["How should R1 compatibility be isolated during rollout?"],
+                blockingUnknowns: [],
+                featureFlags: [{
+                    name: "common.compatibility_v1",
+                    repo: "common",
+                    purpose: "Isolate R1 compatibility path behind default-off flag at A.call.",
+                    defaultState: "false",
                 }],
-                humanReviewBrief: {
-                    outcomeAndScope: { text: "Preserve R1 response compatibility behind default-off flag F1.", sectionIds: ["problemAndScope", "requirements"], evidenceIds: ["E1"] },
-                    behaviorSummary: [
-                        { situation: "Flag F1 is OFF (default or rollback)", behavior: "A.call preserves the existing baseline response shape without side effects." },
-                        { situation: "Flag F1 is ON for an approved test cohort", behavior: "A.call runs the R1 compatibility path." },
-                    ],
-                    architecture: { text: "Guard A.call in common behind F1 while preserving baseline response contracts.", sectionIds: ["architectureAndDataControlFlow"], evidenceIds: ["E1"] },
-                    flowDiagram: "Caller -> A.call (F1=false -> baseline | F1=true -> R1 path) -> compatible response",
-                    evidenceAndUncertainty: { text: "Pinned source E1 in A.kt verifies the baseline contract; no open blockers remain.", sectionIds: ["requirements", "testsAndEvals"], evidenceIds: ["E1"] },
-                    risks: riskCategories.map((category: string) => ({
-                        category,
-                        applicability: category === "accessibility" ? "not-applicable" : "applicable",
-                        impact: category === "accessibility" ? "No UI surface is touched in common." : `Managed ${category} risk for C1.`,
-                        safeguards: category === "accessibility" ? "Non-UI library scope verified against A.kt." : "Guarded by F1 default-off isolation and compatibility tests.",
-                        owner: "Common owner",
-                        sectionIds: [category === "accessibility" ? "accessibility" : "securityPrivacyPerformance"],
-                        evidenceIds: ["E1"],
-                    })),
-                    changesSincePriorReview: "Initial human review; no prior paired review exists.",
-                },
+                designMarkdown: [
+                    `# ${stage0.title}`,
+                    "",
+                    "## Problem & Goals",
+                    "Preserve R1 response compatibility behind default-off flag `common.compatibility_v1`.",
+                    "",
+                    "## Architecture & Data Flow",
+                    "Guard `A.call` in `common` (`A.kt`) behind `common.compatibility_v1`.",
+                    "",
+                    "## Telemetry & Feature Flags",
+                    "- `common.compatibility_v1` (default `false`): rollback immediately restores baseline.",
+                    "",
+                    "## Rollout & Testing Plan",
+                    "- Run compatibility tests with flag OFF and ON.",
+                ].join("\n"),
+                briefMarkdown: [
+                    `# Executive Brief: ${stage0.title}`,
+                    "",
+                    "Guard `A.call` in `common` behind default-off flag `common.compatibility_v1` so baseline behavior is unchanged when OFF.",
+                ].join("\n"),
             });
             if (label.endsWith("Repository evidence")) {
                 return mockEvidence(revision);
             }
             if (label.endsWith("Design author") || label.endsWith("Design revision")) {
-                return mockDesign(mockEvidence(revision));
+                return mockDesign();
             }
             if (label.endsWith("Independent design reviewer")) {
-                const ev = mockEvidence(revision);
-                const d = mockDesign(ev);
                 return {
-                    designDigest: digest(d),
-                    evidenceDigest: digest(ev),
-                    pairRevision: pairRevision(d),
-                    references: [],
-                    changeChecks: [{
-                        changeId: "C1",
-                        baselineVerified: true,
-                        necessityConfirmed: true,
-                        counterevidenceVerified: true,
-                        referenceIds: ["E1"],
-                        rationale: "Independently verified.",
-                    }],
-                    criteria: rubric.map((id: string) => ({ id, pass: true })),
-                    briefChecks: {
-                        consistent: true,
-                        complete: true,
-                        risksVisible: true,
-                        evidenceDistinguished: true,
-                        revisionChangesAccurate: true,
-                        rationale: "Independently verified brief against detailed design and evidence.",
-                    },
+                    verdict: "GO",
+                    summary: "Independently verified design and brief against Stage 0 and pinned evidence.",
                     findings: [],
-                    decisionRegister: [],
+                    reviewMarkdown: "All Stage 0 requirements and design tasks satisfied.",
                 };
             }
             if (label.includes(":planner:")) return plan();
@@ -346,7 +269,7 @@ function harness(app: Application, execution: Execution) {
             throw new Error(`Unexpected model task: ${label}`);
         },
     };
-    return { context, labels, checkpoints };
+    return { context, labels, checkpoints, phases };
 }
 
 async function finished(app: Application, featureId: string, execution: Execution, action: () => Promise<Json>) {
@@ -361,7 +284,7 @@ function useCodeFeatureFixtures(h: ReturnType<typeof harness>) {
     h.context.agent = async (prompt, options) => {
         if (/^(Observe PR|Tactical repair|Verify tactical repair)/.test(options?.label || "")) return scenario(prompt, options);
         assert.doesNotMatch(prompt, /\/SKILL\.md/, "shared preparation must keep Factory workers on domain references, not phase launchers");
-        const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!.split("\nREAD-ONLY TOOL SCOPE")[0]!);
+        const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!.split(/\n(?:READ-ONLY|WRITABLE WORKTREE) TOOL SCOPE/)[0]!);
         const task = data.task;
         const target = task.targets[0];
         if (options?.label === "Repository evidence") return {
@@ -373,9 +296,12 @@ function useCodeFeatureFixtures(h: ReturnType<typeof harness>) {
         };
         const builder = options?.agent === "software-factory-coder";
         const round = data.round;
-        const result = object(await scenario(prompt, { ...options,
-            label: `Factory:${builder ? "coder" : "code-reviewer"}:${target.id}:round-${round}` }), "Scenario response");
+        const raw = await scenario(prompt, { ...options,
+            label: `Factory:${builder ? "coder" : "code-reviewer"}:${target.id}:round-${round}` });
+        if (typeof raw === "string") return raw;
+        const result = object(raw, "Scenario response");
         if (builder) {
+            if (!Array.isArray(result.files)) return result;
             const files = (result.files as Record<string, Json>[]).map((file) => ({
                 path: file.path, content: file.content, action: file.action === "delete" ? "delete" : "modify", summary: "Fixture change.",
             }));
@@ -399,9 +325,13 @@ function useCodeFeatureFixtures(h: ReturnType<typeof harness>) {
             acceptanceCriteria: (result.criteria as Record<string, Json>[]).map((criterion) => ({
                 targetId: target.id, criterion: criterion.criterion, passed: criterion.status === "addressed", evidence: criterion.evidence,
             })),
-            findings: (result.findings as Record<string, Json>[]).map((finding) => ({
-                ...finding, targetId: target.id, rubricId: "correctnessAndEdgeCases",
-            })),
+            findings: (result.findings as (string | Record<string, Json>)[]).map((finding, index) =>
+                typeof finding === "string"
+                    ? {
+                        id: `F-${index + 1}`, severity: "major", targetId: target.id, rubricId: "correctnessAndEdgeCases",
+                        file: "ATest.kt", location: "1", evidence: finding, requiredChange: finding,
+                    }
+                    : { ...finding, targetId: target.id, rubricId: "correctnessAndEdgeCases" }),
             blockingUnknowns: [],
         };
     };
@@ -992,6 +922,162 @@ test("plan semantics reject cycles, missing coverage and unknown repositories", 
     assert.throws(() => parsePlan(unknown, config(), ["R1"]), /Unknown repository/);
 });
 
+test("parsePlanOutput accepts Markdown narrative + trailing fenced JSON, dedupes criteria and allows omitted tests", () => {
+    const raw = [
+        "# Rollout Plan",
+        "",
+        "Deliver the common flag guard in wave 1 with full unit coverage.",
+        "",
+        "```json",
+        JSON.stringify({
+            items: [{
+                id: "C1",
+                title: "Add common guard",
+                repository: "common",
+                description: "Implement the common guard cleanly.",
+                requirementIds: ["R1", "R1"],
+                acceptanceCriteria: ["Guarded by default-off flag", "Guarded by default-off flag", "Unit test passes"],
+                files: ["src/Guard.kt", "src/Guard.kt"],
+            }],
+        }, null, 2),
+        "```",
+    ].join("\n");
+
+    const parsed = parsePlanOutput(raw, config(), ["R1"]);
+    assert.equal(parsed.summary, "Deliver the common flag guard in wave 1 with full unit coverage.");
+    assert.match(parsed.planMarkdown ?? "", /^# Rollout Plan/);
+    assert.deepEqual(parsed.items[0]?.requirementIds, ["R1"]);
+    assert.deepEqual(parsed.items[0]?.acceptanceCriteria, ["Guarded by default-off flag", "Unit test passes"]);
+    assert.deepEqual(parsed.items[0]?.files, ["src/Guard.kt"]);
+    assert.deepEqual(parsed.items[0]?.tests, []);
+    assert.deepEqual(parsed.blockingUnknowns, []);
+
+    const diff = diffPlanSnapshots(
+        parsed as unknown as Record<string, unknown>,
+        { ...parsed, planMarkdown: "# Rollout Plan\n\nWave 1 and wave 2 rollout details." } as unknown as Record<string, unknown>,
+    );
+    assert.equal(diff.changed, true);
+    assert.equal(diff.markdownDiff?.changed, true);
+});
+
+test("parsePlanReviewOutput handles Markdown VERDICT: GO, VERDICT: REVISE and fail-closed edge cases", () => {
+    const go = parsePlanReviewOutput("VERDICT: GO\n\nAll requirements, repositories, and dependencies check out.\n\n## Findings\n- None");
+    assert.equal(go.pass, true);
+    assert.equal(go.verdict, "GO");
+    assert.deepEqual(go.findings, []);
+
+    const revise = parsePlanReviewOutput("VERDICT: REVISE\n\n## Findings\n- PBI C1 omits rollback criteria\n- Missing test command for common");
+    assert.equal(revise.pass, false);
+    assert.equal(revise.verdict, "REVISE");
+    assert.deepEqual(revise.findings, ["PBI C1 omits rollback criteria", "Missing test command for common"]);
+
+    const goWithBlocker = parsePlanReviewOutput("VERDICT: GO\n\n## Findings\n- Blocking: requirement R2 is uncovered");
+    assert.equal(goWithBlocker.pass, false);
+    assert.equal(goWithBlocker.verdict, "REVISE");
+    assert.deepEqual(goWithBlocker.findings, ["Blocking: requirement R2 is uncovered"]);
+
+    const jsonGo = parsePlanReviewOutput({ pass: true, findings: [] });
+    assert.equal(jsonGo.pass, true);
+
+    const empty = parsePlanReviewOutput("");
+    assert.equal(empty.pass, false);
+    assert.equal(empty.unparseable, true);
+
+    assert.throws(() => parsePlanOutput("{not json}", config(), ["R1"]), /invalid_plan|JSON object/i);
+    const malformedReview = parsePlanReviewOutput("{not json}");
+    assert.equal(malformedReview.pass, false);
+    assert.equal(malformedReview.unparseable, true);
+
+    const singleObjFinding = parsePlanReviewOutput({ pass: true, findings: { issue: "PBI A leaves R2 uncovered" } });
+    assert.equal(singleObjFinding.pass, false);
+    assert.equal(singleObjFinding.verdict, "REVISE");
+    assert.deepEqual(singleObjFinding.findings, ["PBI A leaves R2 uncovered"]);
+
+    const singleObjSuggestion = parsePlanReviewOutput({ pass: true, findings: { severity: "suggestion", issue: "Optional naming tweak" } });
+    assert.equal(singleObjSuggestion.pass, true);
+    assert.equal(singleObjSuggestion.verdict, "GO");
+    assert.deepEqual(singleObjSuggestion.findings, []);
+
+    const unknownKeyFinding = parsePlanReviewOutput({ pass: true, findings: { detail: "Missing rollback step" } });
+    assert.equal(unknownKeyFinding.pass, false);
+    assert.equal(unknownKeyFinding.verdict, "REVISE");
+    assert.equal(unknownKeyFinding.findings.length, 1);
+    assert.match(unknownKeyFinding.findings[0]!, /Missing rollback step/);
+
+    for (const invalidFindings of [true, 42, {}, [null], [123]]) {
+        const parsed = parsePlanReviewOutput({ pass: true, findings: invalidFindings });
+        assert.equal(parsed.pass, false, `findings=${JSON.stringify(invalidFindings)} must never pass`);
+        assert.equal(parsed.unparseable, true, `findings=${JSON.stringify(invalidFindings)} must fail closed as unparseable`);
+    }
+});
+
+test("planRun accepts Markdown + fenced JSON planner output and Markdown plan-review verdicts", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    const app = new Application({ ...f.options, provider });
+    try {
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "md-plan", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor, { granted: true, revisionId: feature.current.id, actor });
+        app.lifecycle.store.artifact(feature.id, "design", feature.current.id, { recommendation: "Ready for human review", design: { title: "Guard", summary: "Markdown design", markdown: "# Design\nDetails." } });
+        approve(app, feature.id, "design");
+
+        const execution = app.lifecycle.begin(feature.id, "plan", actor);
+        let plannerCalls = 0;
+        let reviewCalls = 0;
+        const schemasSeen: unknown[] = [];
+        const h = harness(app, execution);
+        h.context.agent = async (_prompt, options) => {
+            schemasSeen.push(options?.schema);
+            if (options?.label?.startsWith("Factory:planner:")) {
+                plannerCalls++;
+                return [
+                    "## Rollout Waves",
+                    "",
+                    `Wave ${plannerCalls}: implement guard in common.`,
+                    "",
+                    "```json",
+                    JSON.stringify({
+                        items: [{
+                            id: "C1",
+                            title: "Common guard",
+                            repository: "common",
+                            description: `Round ${plannerCalls} self-contained spec`,
+                            requirementIds: ["R1"],
+                            acceptanceCriteria: ["Guard default off", "Guard default off"],
+                            files: ["src/Guard.kt"],
+                        }],
+                    }),
+                    "```",
+                ].join("\n");
+            }
+            reviewCalls++;
+            return reviewCalls === 1
+                ? "VERDICT: REVISE\n\n## Findings\n- Clarify rollback verification in C1"
+                : "VERDICT: GO\n\n## Findings\n- None";
+        };
+
+        const result = object(await finished(app, feature.id, execution, () => planRun(h.context, { provider })), "Plan result");
+        assert.equal(result.outcome, "plan_ready_for_review");
+        assert.equal(plannerCalls, 2);
+        assert.equal(reviewCalls, 2);
+        assert.ok(schemasSeen.every((s) => s === undefined), "planRun should not pass rigid JSON schemas");
+        const planArtifact = app.lifecycle.store.state(feature.id).artifacts.findLast((a) => a.kind === "plan");
+        const content = object(planArtifact?.content, "saved plan");
+        assert.match(String(content.planMarkdown ?? ""), /Wave 2: implement guard in common/);
+        assert.equal(Array.isArray(content.reviewHistory) ? content.reviewHistory.length : 0, 2);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close();
+        f.cleanup();
+    }
+});
+
 test("external success followed by connection loss is reconciled, never duplicated", async () => {
     const f = fixture();
     const provider = new FakeProvider();
@@ -1206,6 +1292,12 @@ test("Stage 3 defaults to local coding mode and runs the multi-round builder <->
         const resultItems = result.items as Record<string, unknown>[];
         assert.equal(resultItems[0]?.observerStatus, "ready-for-human-merge", "implementRun must automatically continue into runPrObserver until ready-for-human-merge");
         assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), "// baseline\n");
+        const declaredImplementPhases = implementWorkflow.meta.phases.map((entry) => entry.title);
+        assert.ok(h.phases.length > 0);
+        for (const emitted of h.phases) {
+            assert.ok(declaredImplementPhases.includes(emitted), `undeclared implement phase emitted: ${emitted}`);
+        }
+        assert.deepEqual(h.phases, declaredImplementPhases);
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
@@ -1559,7 +1651,7 @@ test(`Factory uses the existing observer repair engine: ${scenario}`, async () =
             };
             if (label.startsWith("Tactical repair")) {
                 repairBuilders++;
-                assert.match(prompt, /read-only structured repair author/);
+                assert.match(prompt, /software_factory_edit_file/);
                 return { verdict: "pass", summary: "Fix A.kt compilation", evidence: ["A.kt compile error corrected"],
                     files: [{ path: "A.kt", action: "write", content: "class A { fun call() = 2 }\n" }] };
             }
@@ -1855,6 +1947,11 @@ test("Stage 3 remote PR mode runs the independent reviewer loop and posts feedba
         assert.equal(items[0]?.status, "review_passed");
         assert.equal(items[0]?.roundsCompleted, 2);
         assert.equal(nextStep(app.lifecycle.store.view(feature.id), gates()).action?.command?.workflow, "monitor");
+        const declaredImplementPhases = implementWorkflow.meta.phases.map((entry) => entry.title);
+        assert.ok(h.phases.length > 0);
+        for (const emitted of h.phases) {
+            assert.ok(declaredImplementPhases.includes(emitted), `undeclared remote implement phase emitted: ${emitted}`);
+        }
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
@@ -1895,7 +1992,11 @@ test("remote review remains pending while awaiting a PR or updated head and pres
                 return review;
             };
             const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, { provider })), "Remote review result");
-            return { execution, result, item: (result.items as Record<string, unknown>[])[0]!, labels };
+            const declaredImplementPhases = implementWorkflow.meta.phases.map((entry) => entry.title);
+            for (const emitted of h.phases) {
+                assert.ok(declaredImplementPhases.includes(emitted), `undeclared remote review phase emitted: ${emitted}`);
+            }
+            return { execution, result, item: (result.items as Record<string, unknown>[])[0]!, labels, phases: h.phases };
         };
         const waitingForPr = await runReview();
         assert.equal(waitingForPr.result.outcome, "implementation_pending");
@@ -2224,28 +2325,1555 @@ test("designRun normalizes prior Stage-1 evidence via parseEvidenceOutput before
             if (options?.label === "Repository evidence") {
                 throw new Error("Repository evidence worker must not re-crawl when normalized prior evidence is reusable");
             }
-            const dataText = prompt.split("\nDATA:\n")[1];
-            const payload = dataText ? JSON.parse(dataText.split("\nREVISION FEEDBACK (DATA):\n")[0]!) : null;
-            if (options?.label === "Design author" && payload?.evidence) {
-                // Rebind mock design to the reused normalized evidence digest
-                const res = await baseAgent(prompt, options) as Record<string, Json>;
-                return { ...res, evidenceDigest: digest(payload.evidence) };
-            }
-            if (options?.label === "Independent design reviewer" && payload?.design && payload?.evidence) {
-                const res = await baseAgent(prompt, options) as Record<string, Json>;
-                return {
-                    ...res,
-                    designDigest: digest(payload.design),
-                    evidenceDigest: digest(payload.evidence),
-                    pairRevision: payload.pairRevision,
-                };
-            }
             return baseAgent(prompt, options);
         };
 
         const result = object(await finished(app, feature.id, execution, () => designRun(h.context, { provider })), "Reused design result");
         assert.equal(result.outcome, "design_ready_for_review");
         assert.ok(!h.labels.includes("Repository evidence"), "normalized prior evidence should skip Stage 1 re-crawl");
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("designRun wires native from-draft continuation and resets to fresh when requirements change", async () => {
+    const f = fixture();
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    try {
+        initializeRepository(f.workspace);
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "design-host-prov-cont", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+
+        // First run: gathers evidence, authors design, passes review.
+        const execution1 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const h1 = harness(app, execution1);
+        const res1 = object(await finished(app, feature.id, execution1, () => designRun(h1.context, { provider })), "Fresh design result");
+        assert.equal(res1.outcome, "design_ready_for_review", JSON.stringify(res1));
+        assert.ok(h1.labels.some((label) => label.endsWith("Repository evidence")));
+        assert.ok(h1.labels.some((label) => label.endsWith("Design author")));
+
+        // Add design feedback and re-run -> native from-draft continuation skips Repository evidence and runs Design revision.
+        app.lifecycle.feedback(feature.id, "design", String(res1.artifactId), "Clarify rollback path.");
+        const execution2 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const h2 = harness(app, execution2);
+        const baseAgent2 = h2.context.agent;
+        h2.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label.endsWith("Repository evidence")) {
+                throw new Error("Repository evidence must not run when native continuation has validated evidence and draft");
+            }
+            return baseAgent2(prompt, options);
+        };
+        const res2 = object(await finished(app, feature.id, execution2, () => designRun(h2.context, { provider })), "From-draft continuation result");
+        assert.equal(res2.outcome, "design_ready_for_review", JSON.stringify(res2));
+        assert.ok(!h2.labels.some((label) => label.endsWith("Repository evidence")));
+        assert.ok(!h2.labels.some((label) => label.endsWith("Design author")));
+        assert.ok(h2.labels.some((label) => label.endsWith("Design revision")));
+        const savedArtifact = app.lifecycle.store.latest(feature.id, "design");
+        assert.equal((savedArtifact?.content as Record<string, Json>)?.continuationMode, "from-draft");
+
+        // Revise requirement text while keeping the same requirement ID (R1) and identical sourceManifest pins ->
+        // automatic continuation MUST NOT fire; Stage 1 Repository evidence must run fresh with older evidence only as advisory context.
+        const revised = app.execute({
+            kind: "revise_requirements",
+            featureId: feature.id,
+            expectedRevision: feature.current.id,
+            input: {
+                ...requirements(),
+                requirements: [{ id: "R1", text: "Require explicit nonce binding on every passkey challenge." }],
+            },
+        }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: revised.current.id }, actor,
+            { granted: true, revisionId: revised.current.id, actor });
+        const execution3 = app.lifecycle.begin(feature.id, "design", actor, await sourcePins(app.lifecycle));
+        const h3 = harness(app, execution3);
+        const baseAgent3 = h3.context.agent;
+        let sawAdvisoryPriorEvidence = false;
+        h3.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label.endsWith("Repository evidence")) {
+                sawAdvisoryPriorEvidence = /EARLIER Stage 0 requirements revision/i.test(prompt);
+            }
+            return baseAgent3(prompt, options);
+        };
+        const res3 = object(await finished(app, feature.id, execution3, () => designRun(h3.context, { provider })), "Revised-requirements design result");
+        assert.equal(res3.outcome, "design_ready_for_review", JSON.stringify(res3));
+        assert.ok(h3.labels.some((label) => label.endsWith("Repository evidence")), "Stage 1 must run fresh when requirementsRevision changed");
+        assert.ok(h3.labels.some((label) => label.endsWith("Design author")));
+        assert.equal(sawAdvisoryPriorEvidence, true);
+        const revisedArtifact = app.lifecycle.store.latest(feature.id, "design");
+        assert.equal((revisedArtifact?.content as Record<string, Json>)?.continuationMode, "fresh");
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("ensureWorkspaceRepositories, sourcePins, sourceReceipt, and buildDesignSourceManifest auto-clone missing repos and treat optional referenceRepositories as non-blocking", async () => {
+    const f = fixture();
+    try {
+        const rootRevision = initializeRepository(f.workspace);
+        const presentRefDir = path.join(f.workspace, "ref-present");
+        mkdirSync(presentRefDir);
+        const presentRefRevision = initializeRepository(presentRefDir, "// present reference\n");
+
+        const cloneAttempts: string[] = [];
+        const provider: Provider = Object.assign(new FakeProvider(), {
+            ensureLocalRepository: async (repo: RepositoryTarget, workspace: string) => {
+                cloneAttempts.push(repo.localPath);
+                if (repo.localPath === "ref-unavailable") {
+                    throw new FactoryError("provider_command_failed", "optional reference unavailable", 502);
+                }
+                const target = path.resolve(workspace, repo.localPath);
+                if (existsSync(path.join(target, ".git"))) return target;
+                mkdirSync(target, { recursive: true });
+                initializeRepository(target, `// cloned ${repo.localPath}\n`);
+                return target;
+            },
+        });
+        const app = new Application({ ...f.options, provider });
+        try {
+            const cfg: Configuration = {
+                ...config(),
+                repositories: {
+                    common: { ...config().repositories.common!, localPath: "common" },
+                },
+                referenceRepositories: {
+                    presentRef: { ...config().repositories.common!, slug: "example/ref-present", localPath: "ref-present" },
+                    clonedRef: { ...config().repositories.common!, slug: "example/ref-cloned", localPath: "ref-cloned" },
+                    unavailableRef: { ...config().repositories.common!, slug: "example/ref-unavailable", localPath: "ref-unavailable" },
+                },
+            };
+            app.lifecycle.configure(cfg, actor);
+
+            // Delivery repo missing before provisioning still fails closed in sourcePins.
+            await assert.rejects(
+                () => sourcePins(app.lifecycle),
+                (error: unknown) => error instanceof FactoryError && error.code === "source_repository_missing",
+            );
+
+            // Preflight silently provisions missing repos and gracefully records unavailable optional references.
+            const preflightResult = await app.dispatch({ kind: "preflight" }, actor);
+            const provisioning = object(preflightResult.provisioning, "Provisioning summary");
+            const clonedAliases = (provisioning.cloned as { alias: string }[]).map((entry) => entry.alias);
+            const existingAliases = (provisioning.existing as { alias: string }[]).map((entry) => entry.alias);
+            const skippedRefs = provisioning.skippedReferences as { alias: string; reason: string }[];
+            assert.deepEqual(clonedAliases, ["common", "clonedRef"]);
+            assert.deepEqual(existingAliases, ["presentRef"]);
+            assert.equal(skippedRefs.length, 1);
+            assert.equal(skippedRefs[0]!.alias, "unavailableRef");
+            assert.match(skippedRefs[0]!.reason, /optional reference unavailable/);
+
+            // With unavailableRef still absent on disk, sourcePins, buildDesignSourceManifest, sourceReceipt, and sourceInventory all succeed.
+            const pins = await sourcePins(app.lifecycle);
+            const manifest = buildDesignSourceManifest(app.lifecycle, { sourcePins: pins });
+            assert.deepEqual(manifest.map((entry) => entry.repository), ["common", "clonedRef", "presentRef", "android-complete"]);
+            assert.equal(manifest.find((entry) => entry.repository === "presentRef")?.revision, presentRefRevision);
+            assert.equal(manifest.find((entry) => entry.repository === "android-complete")?.revision, rootRevision);
+
+            const feature = app.execute({ kind: "create_feature", requestId: "optional-ref-receipt", input: requirements() }, actor);
+            app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+                { granted: true, revisionId: feature.current.id, actor });
+            const execution = app.lifecycle.begin(feature.id, "design", actor, pins);
+            const receipt = await sourceReceipt(app.lifecycle, execution, path.join(f.workspace, "common"));
+            assert.ok(receipt);
+            assert.deepEqual(receipt.repositories, ["common"]);
+            const inventory = await sourceInventory(app.lifecycle, execution, feature.id);
+            assert.equal(inventory.repositories.length, 4);
+
+            // Optional reference pointing outside workspace still fails closed with source_repository_outside_workspace.
+            app.lifecycle.configure({
+                ...cfg,
+                referenceRepositories: {
+                    escapedRef: { ...config().repositories.common!, slug: "example/escaped", localPath: "../outside" },
+                },
+            }, actor);
+            await assert.rejects(
+                () => sourcePins(app.lifecycle),
+                (error: unknown) => error instanceof FactoryError && error.code === "source_repository_outside_workspace",
+            );
+
+            // Delivery repo failure in ensureWorkspaceRepositories still fails closed.
+            const failingProvider: Provider = Object.assign(new FakeProvider(), {
+                ensureLocalRepository: async () => {
+                    throw new FactoryError("provider_command_failed", "delivery clone failed", 502);
+                },
+            });
+            const app2 = new Application({ ...f.options, provider: failingProvider });
+            try {
+                app2.lifecycle.configure({
+                    ...config(),
+                    repositories: {
+                        missingDelivery: { ...config().repositories.common!, localPath: "missing-delivery" },
+                    },
+                }, actor);
+                await assert.rejects(
+                    () => ensureWorkspaceRepositories(app2.lifecycle),
+                    /delivery clone failed/,
+                );
+            } finally {
+                app2.close();
+            }
+        } finally {
+            app.close();
+        }
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("designRun emits only declared designWorkflow.meta.phases titles while preserving store execution phase", async () => {
+    const f = fixture();
+    const app = new Application({ ...f.options, provider: new FakeProvider() });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "design-phases", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const pins = await sourcePins(app.lifecycle);
+        const declared = designWorkflow.meta.phases.map((entry) => entry.title);
+
+        // Fresh designRun emits all 5 declared phase titles in exact order and preserves rich store phase label.
+        const firstExec = app.lifecycle.begin(feature.id, "design", actor, pins);
+        const first = harness(app, firstExec);
+        const firstResult = object(await finished(app, feature.id, firstExec, () => designRun(first.context)), "Fresh design result");
+        assert.equal(firstResult.outcome, "design_ready_for_review");
+        assert.deepEqual(first.phases, declared);
+        assert.equal(app.lifecycle.store.execution(feature.id, firstExec.id).phase, "Ready for human design review");
+
+        // Continuation designRun (reusing prior evidence + design) also emits only declared phase titles with zero phantom phases.
+        app.lifecycle.feedback(feature.id, "design", String(firstResult.artifactId), "Clarify rollout details.");
+        const secondExec = app.lifecycle.begin(feature.id, "design", actor, pins);
+        const second = harness(app, secondExec);
+        const secondResult = object(await finished(app, feature.id, secondExec, () => designRun(second.context)), "Continuation design result");
+        assert.equal(secondResult.outcome, "design_ready_for_review");
+        assert.deepEqual(second.phases, declared);
+        assert.equal(app.lifecycle.store.execution(feature.id, secondExec.id).phase, "Ready for human design review");
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close();
+        f.cleanup();
+    }
+});
+
+test("compactDesignForDownstream strips redundant prompt bloat while preserving structured design/evidence and non-object inputs", () => {
+    assert.equal(compactDesignForDownstream(null), null);
+    assert.equal(compactDesignForDownstream("minimal"), "minimal");
+    assert.deepEqual(compactDesignForDownstream(["a", 1]), ["a", 1]);
+    assert.deepEqual(compactDesignForDownstream({ recommendation: "GO to Planning" }), { recommendation: "GO to Planning" });
+
+    const original: Record<string, Json> = {
+        recommendation: "GO to Planning",
+        stage0: { revision: "rev-1" },
+        sourceManifest: [{ repository: "common", revision: "abc123" }],
+        design: { summary: "Compact summary", changes: [{ id: "C1" }] },
+        decisionRegister: [{ id: "D1", status: "resolved" }],
+        humanDecisions: [{ id: "H1", choice: "approve" }],
+        pairedDocuments: { detailedMarkdown: "x".repeat(5000), briefMarkdown: "y".repeat(2000) },
+        availableEvidence: [{ id: "E-redundant" }],
+        reviews: [{ round: 0, verdict: "PASS" }],
+        evidence: {
+            summaryMarkdown: "# Redundant prose summary\n" + "z".repeat(2000),
+            references: [{ id: "E1", path: "A.kt" }],
+            facts: [{ statement: "Fact 1", referenceIds: ["E1"] }],
+            sourceVerification: [{ repository: "common", verified: true }],
+            scenarioTraces: [{ id: "T1", status: "verified" }],
+            assumptions: ["A1"],
+            decisionRegister: [{ id: "D1" }],
+            approvalVerification: { verified: true, revision: "rev-1" },
+        },
+    };
+    const compacted = object(compactDesignForDownstream(original), "Compacted design");
+    assert.equal("pairedDocuments" in compacted, false);
+    assert.equal("availableEvidence" in compacted, false);
+    assert.equal("reviews" in compacted, false);
+    assert.deepEqual(compacted.design, original.design);
+    assert.deepEqual(compacted.decisionRegister, original.decisionRegister);
+    assert.deepEqual(compacted.humanDecisions, original.humanDecisions);
+    assert.deepEqual(compacted.stage0, original.stage0);
+    assert.deepEqual(compacted.sourceManifest, original.sourceManifest);
+    const compactedEvidence = object(compacted.evidence, "Compacted evidence");
+    assert.equal("summaryMarkdown" in compactedEvidence, false);
+    assert.deepEqual(compactedEvidence.references, (original.evidence as Record<string, Json>).references);
+    assert.deepEqual(compactedEvidence.facts, (original.evidence as Record<string, Json>).facts);
+    assert.deepEqual(compactedEvidence.sourceVerification, (original.evidence as Record<string, Json>).sourceVerification);
+    assert.deepEqual(compactedEvidence.scenarioTraces, (original.evidence as Record<string, Json>).scenarioTraces);
+    assert.deepEqual(compactedEvidence.assumptions, (original.evidence as Record<string, Json>).assumptions);
+    assert.deepEqual(compactedEvidence.decisionRegister, (original.evidence as Record<string, Json>).decisionRegister);
+    assert.deepEqual(compactedEvidence.approvalVerification, (original.evidence as Record<string, Json>).approvalVerification);
+    // Original object and nested evidence must not be mutated
+    assert.ok("pairedDocuments" in original);
+    assert.ok("summaryMarkdown" in (original.evidence as Record<string, Json>));
+
+    // Markdown-first design preserves clean markdown + metadata and compact evidence metadata while omitting briefMarkdown, pairedDocuments, and raw evidence.summaryMarkdown
+    const mdPacket: Record<string, Json> = {
+        recommendation: "Ready for human review",
+        design: {
+            title: "Retry-After",
+            summary: "Honor Retry-After behind flag",
+            markdown: "# Retry-After\n\nDetailed design.",
+            briefMarkdown: "# Brief\n\nSummary for humans.",
+            targetRepos: ["common"],
+            assumptions: ["Clock skew < 5s"],
+            openDecisions: [],
+            blockingUnknowns: [],
+            featureFlags: [{ name: "retry_after", repo: "common", defaultState: "false" }],
+        },
+        evidence: {
+            status: "verified",
+            summary: "Verified OAuth2Client",
+            summaryMarkdown: "## Verified Pins\n- common@abc123",
+            verifiedRepos: ["common@abc123"],
+            blockingReason: "",
+        },
+        pairedDocuments: { detailedDesignMarkdown: "dup", humanReviewBriefMarkdown: "dup" },
+        reviews: [{ round: 1, verdict: "GO" }],
+    };
+    const compactedMd = object(compactDesignForDownstream(mdPacket), "Compacted Markdown-first design");
+    assert.equal("pairedDocuments" in compactedMd, false);
+    assert.equal("reviews" in compactedMd, false);
+    const compactedMdDesign = object(compactedMd.design, "Compacted Markdown design");
+    assert.equal(compactedMdDesign.markdown, "# Retry-After\n\nDetailed design.");
+    assert.equal("briefMarkdown" in compactedMdDesign, false);
+    assert.deepEqual(compactedMdDesign.targetRepos, ["common"]);
+    const compactedMdEvidence = object(compactedMd.evidence, "Compacted Markdown evidence");
+    assert.equal("summaryMarkdown" in compactedMdEvidence, false);
+    assert.equal(compactedMdEvidence.status, "verified");
+    assert.equal(compactedMdEvidence.summary, "Verified OAuth2Client");
+    assert.deepEqual(compactedMdEvidence.verifiedRepos, ["common@abc123"]);
+    assert.equal((mdPacket.evidence as Record<string, Json>).summaryMarkdown, "## Verified Pins\n- common@abc123");
+
+    // When design.markdown is absent (and no legacy structured arrays exist), preserve evidence.summaryMarkdown as fallback
+    const fallbackPacket: Record<string, Json> = {
+        recommendation: "Ready for human review",
+        design: {
+            title: "Fallback",
+            summary: "Legacy summary-only design",
+        },
+        evidence: {
+            status: "verified",
+            summary: "Verified OAuth2Client",
+            summaryMarkdown: "## Verified Pins\n- common@abc123",
+            verifiedRepos: ["common@abc123"],
+        },
+    };
+    const compactedFallback = object(compactDesignForDownstream(fallbackPacket), "Compacted fallback design");
+    const compactedFallbackEvidence = object(compactedFallback.evidence, "Compacted fallback evidence");
+    assert.equal(compactedFallbackEvidence.summaryMarkdown, "## Verified Pins\n- common@abc123");
+    assert.equal(compactedFallbackEvidence.status, "verified");
+    assert.equal(compactedFallbackEvidence.summary, "Verified OAuth2Client");
+    assert.deepEqual(compactedFallbackEvidence.verifiedRepos, ["common@abc123"]);
+});
+
+test("verifyPlanPaths classifies existing, new, alternate source-set suggestions, invalid/escaping paths, and missing repos", () => {
+    const f = fixture();
+    try {
+        const brokerRoot = path.join(f.workspace, "broker");
+        mkdirSync(path.join(brokerRoot, ".git"), { recursive: true });
+        const attrTest = path.join(brokerRoot, "broker4j", "src", "test", "com", "microsoft", "identity", "broker4j", "opentelemetry", "AttributeNameTest.java");
+        const attrMain = path.join(brokerRoot, "broker4j", "src", "main", "java", "com", "microsoft", "identity", "broker4j", "opentelemetry", "AttributeName.java");
+        const kotlinTest = path.join(brokerRoot, "broker4j", "src", "test", "kotlin", "com", "microsoft", "identity", "broker4j", "KotlinHelperTest.kt");
+        mkdirSync(path.dirname(attrTest), { recursive: true });
+        mkdirSync(path.dirname(attrMain), { recursive: true });
+        mkdirSync(path.dirname(kotlinTest), { recursive: true });
+        writeFileSync(attrTest, "class AttributeNameTest {}\n");
+        writeFileSync(attrMain, "enum AttributeName {}\n");
+        writeFileSync(kotlinTest, "class KotlinHelperTest\n");
+
+        const outsideDir = path.join(f.directory, "outside-repo");
+        mkdirSync(outsideDir, { recursive: true });
+        writeFileSync(path.join(outsideDir, "secret.txt"), "outside\n");
+        const escapedDir = path.join(brokerRoot, "escaped-link");
+        let createdEscapeLink = false;
+        try {
+            symlinkSync(outsideDir, escapedDir, process.platform === "win32" ? "junction" : "dir");
+            createdEscapeLink = true;
+        } catch {
+            // Skip symlink-escape assertion if the host disallows directory links.
+        }
+
+        const repos = {
+            broker: { localPath: "broker" },
+            missing: { localPath: "does-not-exist" },
+        };
+        const results = verifyPlanPaths(
+            [
+                {
+                    id: "PBI-1",
+                    repository: "broker",
+                    files: [
+                        "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+                        "broker4j\\src\\main\\java\\com\\microsoft\\identity\\broker4j\\opentelemetry\\AttributeName.java",
+                        "broker4j/src/main/com/microsoft/identity/broker4j/opentelemetry/AttributeName.java",
+                        "broker4j/src/main/java/com/microsoft/identity/broker4j/opentelemetry/BrandNewClass.java",
+                        "../outside-repo/secret.txt",
+                        "/etc/passwd",
+                        "C:\\Windows\\win.ini",
+                        "   ",
+                        ".",
+                        ...(createdEscapeLink ? ["escaped-link/secret.txt", "escaped-link/new-child.txt"] : []),
+                    ],
+                    tests: [
+                        "broker4j/src/test/java/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+                        "broker4j/src/test/com/microsoft/identity/broker4j/KotlinHelperTest.kt",
+                        "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/BrandNewTest.java",
+                    ],
+                },
+                {
+                    id: "PBI-2",
+                    repository: "missing",
+                    files: ["src/main/java/Foo.java", "../escape.java"],
+                    tests: ["src/test/java/FooTest.java"],
+                },
+            ],
+            f.workspace,
+            repos,
+        );
+
+        const pbi1 = results[0]!;
+        assert.equal(pbi1.id, "PBI-1");
+        assert.equal(pbi1.repository, "broker");
+        assert.deepEqual(pbi1.files.slice(0, 9), [
+            { path: "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java", status: "exists" },
+            { path: "broker4j\\src\\main\\java\\com\\microsoft\\identity\\broker4j\\opentelemetry\\AttributeName.java", status: "exists" },
+            {
+                path: "broker4j/src/main/com/microsoft/identity/broker4j/opentelemetry/AttributeName.java",
+                status: "new",
+                suggestedExistingPath: "broker4j/src/main/java/com/microsoft/identity/broker4j/opentelemetry/AttributeName.java",
+            },
+            { path: "broker4j/src/main/java/com/microsoft/identity/broker4j/opentelemetry/BrandNewClass.java", status: "new" },
+            { path: "../outside-repo/secret.txt", status: "invalid_path" },
+            { path: "/etc/passwd", status: "invalid_path" },
+            { path: "C:\\Windows\\win.ini", status: "invalid_path" },
+            { path: "   ", status: "invalid_path" },
+            { path: ".", status: "invalid_path" },
+        ]);
+        if (createdEscapeLink) {
+            assert.deepEqual(pbi1.files.slice(9), [
+                { path: "escaped-link/secret.txt", status: "invalid_path" },
+                { path: "escaped-link/new-child.txt", status: "invalid_path" },
+            ]);
+        }
+        assert.deepEqual(pbi1.tests, [
+            {
+                path: "broker4j/src/test/java/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+                status: "new",
+                suggestedExistingPath: "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+            },
+            {
+                path: "broker4j/src/test/com/microsoft/identity/broker4j/KotlinHelperTest.kt",
+                status: "new",
+                suggestedExistingPath: "broker4j/src/test/kotlin/com/microsoft/identity/broker4j/KotlinHelperTest.kt",
+            },
+            { path: "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/BrandNewTest.java", status: "new" },
+        ]);
+
+        const pbi2 = results[1]!;
+        assert.deepEqual(pbi2, {
+            id: "PBI-2",
+            repository: "missing",
+            files: [
+                { path: "src/main/java/Foo.java", status: "unverified" },
+                { path: "../escape.java", status: "invalid_path" },
+            ],
+            tests: [
+                { path: "src/test/java/FooTest.java", status: "unverified" },
+            ],
+        });
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("planRun passes verifiedPlanPaths and omits stale evidence.summaryMarkdown for Markdown-first designs in plan-review", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        mkdirSync(path.join(f.workspace, ".git"), { recursive: true });
+        const attrTestRel = "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java";
+        const attrTestFull = path.join(f.workspace, attrTestRel);
+        mkdirSync(path.dirname(attrTestFull), { recursive: true });
+        writeFileSync(attrTestFull, "class AttributeNameTest {}\n");
+
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "plan-verified-paths", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "Ready for human review",
+            design: {
+                title: "AttributeName telemetry",
+                summary: "Add AttributeName entries",
+                markdown: `# Design\n\nUpdate \`${attrTestRel}\`.`,
+                briefMarkdown: "# Brief\n\nHuman summary.",
+                targetRepos: ["common"],
+                assumptions: [],
+                openDecisions: [],
+                blockingUnknowns: [],
+                featureFlags: [],
+            },
+            evidence: {
+                status: "verified",
+                summary: "Verified broker4j layout",
+                summaryMarkdown: "STALE_EVIDENCE_SENTINEL: broker4j/src/test/java/com/microsoft/identity/broker4j/opentelemetry/AttributeNameTest.java",
+                verifiedRepos: ["common@abc123"],
+            },
+        });
+        approve(app, feature.id, "design");
+
+        const execution = app.lifecycle.begin(feature.id, "plan", actor);
+        const h = harness(app, execution);
+        let reviewPrompt = "";
+        let reviewData: Record<string, unknown> = {};
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            assert.equal(prompt.includes("STALE_EVIDENCE_SENTINEL"), false, `${label} must not receive stale evidence.summaryMarkdown`);
+            const data = object(JSON.parse(prompt.split("\nDATA:\n")[1]!.split("\n")[0]!), `${label} DATA`);
+            const designPayload = object(data.design, `${label} design`);
+            const evidencePayload = object(designPayload.evidence, `${label} evidence`);
+            assert.equal("summaryMarkdown" in evidencePayload, false);
+            assert.equal(evidencePayload.status, "verified");
+            assert.equal(evidencePayload.summary, "Verified broker4j layout");
+            assert.deepEqual(evidencePayload.verifiedRepos, ["common@abc123"]);
+
+            if (label === "Factory:planner:0") {
+                return {
+                    summary: "Update AttributeNameTest.",
+                    items: [{
+                        id: "PBI-2",
+                        title: "Add AttributeName tests",
+                        repository: "common",
+                        description: `Update ${attrTestRel}.`,
+                        requirementIds: ["R1"],
+                        acceptanceCriteria: ["Tests cover new AttributeName values."],
+                        dependsOn: [],
+                        files: [attrTestRel, "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/NewHelper.java"],
+                        tests: [attrTestRel],
+                    }],
+                    blockingUnknowns: [],
+                };
+            }
+            if (label === "Factory:plan-review:0") {
+                reviewPrompt = prompt;
+                reviewData = data;
+                return { pass: true, findings: [] };
+            }
+            throw new Error(`Unexpected label: ${label}`);
+        };
+
+        const result = object(await finished(app, feature.id, execution, () => planRun(h.context, { provider })), "Plan result");
+        assert.equal(result.outcome, "plan_ready_for_review");
+        assert.deepEqual(reviewData.verifiedPlanPaths, [{
+            id: "PBI-2",
+            repository: "common",
+            files: [
+                { path: attrTestRel, status: "exists" },
+                { path: "broker4j/src/test/com/microsoft/identity/broker4j/opentelemetry/NewHelper.java", status: "new" },
+            ],
+            tests: [
+                { path: attrTestRel, status: "exists" },
+            ],
+        }]);
+        assert.match(reviewPrompt, /Treat design\.design as authoritative; design\.evidence is metadata only/i);
+        assert.match(reviewPrompt, /verifiedPlanPaths is host-verified/i);
+        assert.match(reviewPrompt, /do not report a path marked status "exists" as missing or miswritten/i);
+        assert.match(reviewPrompt, /quote the exact offending substring from plan/i);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close();
+        f.cleanup();
+    }
+});
+
+test("planRun compacts design payloads, guides attempt-0 repo checks, and preserves prior fixes with priorResolvedFindings on fix rounds", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "plan-compact-rounds", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "GO to Planning",
+            design: { summary: "Verified design" },
+            pairedDocuments: { detailedMarkdown: "BLOAT_PAIRED_DOCS_SENTINEL" },
+            availableEvidence: ["BLOAT_AVAILABLE_EVIDENCE_SENTINEL"],
+            reviews: [{ round: 0, note: "BLOAT_REVIEWS_SENTINEL" }],
+            evidence: {
+                summaryMarkdown: "BLOAT_SUMMARY_MARKDOWN_SENTINEL",
+                references: [{ id: "E1", path: "A.kt" }],
+            },
+        });
+        approve(app, feature.id, "design");
+
+        const execution = app.lifecycle.begin(feature.id, "plan", actor);
+        const h = harness(app, execution);
+        const captured: Array<{ label: string; prompt: string; data: Record<string, unknown> }> = [];
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            const data = object(JSON.parse(prompt.split("\nDATA:\n")[1]!.split("\n")[0]!), `${label} DATA`);
+            captured.push({ label, prompt, data });
+
+            // Neither planner nor plan-review may receive stripped bloat fields
+            for (const sentinel of [
+                "BLOAT_PAIRED_DOCS_SENTINEL",
+                "BLOAT_AVAILABLE_EVIDENCE_SENTINEL",
+                "BLOAT_REVIEWS_SENTINEL",
+                "BLOAT_SUMMARY_MARKDOWN_SENTINEL",
+            ]) {
+                assert.equal(prompt.includes(sentinel), false, `${label} must not include ${sentinel}`);
+            }
+            const designPayload = object(data.design, `${label} design`);
+            assert.equal("pairedDocuments" in designPayload, false);
+            assert.equal("availableEvidence" in designPayload, false);
+            assert.equal("reviews" in designPayload, false);
+            const evidencePayload = object(designPayload.evidence, `${label} evidence`);
+            assert.equal("summaryMarkdown" in evidencePayload, false);
+            assert.deepEqual(evidencePayload.references, [{ id: "E1", path: "A.kt" }]);
+
+            if (label.startsWith("Factory:planner:")) {
+                return { ...plan(), items: [plan().items[0]!] };
+            }
+            if (label === "Factory:plan-review:0") {
+                return { pass: false, findings: ["Round-0 finding: specify exact Gradle flavor."] };
+            }
+            if (label === "Factory:plan-review:1") {
+                return { pass: false, findings: ["Round-1 finding: add missing unit test file path."] };
+            }
+            if (label === "Factory:plan-review:2") {
+                return { pass: true, findings: [] };
+            }
+            throw new Error(`Unexpected label: ${label}`);
+        };
+
+        const result = object(await finished(app, feature.id, execution, () => planRun(h.context, { provider })), "Plan result");
+        assert.equal(result.outcome, "plan_ready_for_review");
+
+        const planner0 = captured.find((entry) => entry.label === "Factory:planner:0")!;
+        const planner1 = captured.find((entry) => entry.label === "Factory:planner:1")!;
+        const planner2 = captured.find((entry) => entry.label === "Factory:planner:2")!;
+
+        assert.match(planner0.prompt, /read-only repository tools to verify/i);
+        assert.match(planner0.prompt, /Gradle flavors/i);
+        assert.equal("priorResolvedFindings" in planner0.data, false);
+
+        assert.match(planner1.prompt, /Surgically update priorPlan/i);
+        assert.match(planner1.prompt, /do not rewrite unaffected sections from scratch/i);
+        assert.deepEqual(planner1.data.findings, ["Round-0 finding: specify exact Gradle flavor."]);
+        assert.equal("priorResolvedFindings" in planner1.data, false);
+
+        assert.match(planner2.prompt, /Surgically update priorPlan/i);
+        assert.deepEqual(planner2.data.findings, ["Round-1 finding: add missing unit test file path."]);
+        assert.deepEqual(planner2.data.priorResolvedFindings, ["Round-0 finding: specify exact Gradle flavor."]);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("implementRun passes compacted design payloads to both local and remote coding/review workers", async () => {
+    const bloatedDesign: Record<string, Json> = {
+        recommendation: "GO to Planning",
+        design: { summary: "Compact coding design" },
+        pairedDocuments: { detailedMarkdown: "IMPL_BLOAT_PAIRED_DOCS" },
+        availableEvidence: ["IMPL_BLOAT_AVAILABLE_EVIDENCE"],
+        reviews: [{ round: 0, note: "IMPL_BLOAT_REVIEWS" }],
+        evidence: {
+            summaryMarkdown: "IMPL_BLOAT_SUMMARY_MARKDOWN",
+            references: [{ id: "E1", path: "A.kt" }],
+        },
+    };
+    const assertCompactedPrompt = (label: string, prompt: string) => {
+        for (const sentinel of [
+            "IMPL_BLOAT_PAIRED_DOCS",
+            "IMPL_BLOAT_AVAILABLE_EVIDENCE",
+            "IMPL_BLOAT_REVIEWS",
+            "IMPL_BLOAT_SUMMARY_MARKDOWN",
+        ]) {
+            assert.equal(prompt.includes(sentinel), false, `${label} must not include ${sentinel}`);
+        }
+        assert.match(prompt, /Compact coding design/);
+    };
+
+    for (const mode of ["local", "remote"] as const) {
+        const f = fixture();
+        const provider = new FakeProvider();
+        const app = new Application({ ...f.options, provider });
+        const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+        const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+        process.env.SOFTWARE_FACTORY_HOME = f.directory;
+        process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+        try {
+            if (mode === "local") initializeRepository(f.workspace);
+            app.lifecycle.configure({ ...config(), delivery: { mode, maxReviewRounds: 2 } }, actor);
+            const feature = app.execute({ kind: "create_feature", requestId: `impl-compact-${mode}`, input: requirements() }, actor);
+            app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+                { granted: true, revisionId: feature.current.id, actor });
+            const design = app.lifecycle.store.artifact(feature.id, "design", feature.current.id, bloatedDesign);
+            approve(app, feature.id, "design");
+            app.lifecycle.store.artifact(feature.id, "plan", feature.current.id, { summary: "Implement A.", items: [plan().items[0]!], blockingUnknowns: [] }, design.id);
+            approve(app, feature.id, "plan");
+            approve(app, feature.id, "backlog");
+            await app.lifecycle.backlog(feature.id);
+            approve(app, feature.id, "dispatch");
+            if (mode === "remote") await app.lifecycle.dispatch(feature.id);
+
+            const execution = app.lifecycle.begin(feature.id, "implement", actor, {}, {}, undefined, undefined, { mode, maxReviewRounds: 2 });
+            const h = harness(app, execution);
+            const seenLabels: string[] = [];
+            h.context.agent = async (prompt, options) => {
+                const label = options?.label || "";
+                seenLabels.push(label);
+                assertCompactedPrompt(label, prompt);
+                if (label === "Factory:coder:A:round-1") {
+                    return {
+                        summary: "Implemented A.",
+                        files: [{ path: "A.kt", action: "write", content: "class A\n" }],
+                        testsAddedOrUpdated: ["ATest.kt"],
+                        blockingUnknowns: [],
+                    };
+                }
+                if (label === "Factory:code-reviewer:A:round-1") {
+                    return {
+                        pass: true,
+                        summary: "Verified A.",
+                        criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "A.kt checked." }],
+                        findings: [],
+                    };
+                }
+                throw new Error(`Unexpected label: ${label}`);
+            };
+            if (mode === "local") useCodeFeatureFixtures(h);
+            const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, { provider })), `${mode} implement result`);
+            assert.equal(result.outcome, "implementation_reviewed");
+            assert.ok(seenLabels.includes("Factory:code-reviewer:A:round-1"), `${mode} must run code reviewer`);
+            if (mode === "local") assert.ok(seenLabels.includes("Factory:coder:A:round-1"), "local mode must run coder");
+        } finally {
+            if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+            if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+            app.close(); f.cleanup();
+        }
+    }
+});
+
+for (const scenario of ["direct-repair-success", "direct-repair-empty-failclosed"] as const) {
+test(`factoryObserver supports direct worktree repair and fails closed without stranding inflight state: ${scenario}`, async () => {
+    const f = fixture();
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }).trim();
+    const remote = path.join(f.directory, "origin.git");
+    const provider = Object.assign(new FakeProvider(), {
+        repairs: 0,
+        async prepareRepair(_repo: RepositoryTarget, input: RepairPublicationInput) {
+            return git(path.resolve(f.workspace, input.localPath), "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid",
+                "commit-tree", input.source.tree, "-p", input.expectedHead, "-m", input.summary);
+        },
+        async publishRepair(_cfg: Configuration, item: PlannedItem, _wi: WorkItem, marker: string, original: LocalPublicationBinding,
+            input: RepairPublicationInput, head: string, beforeSend: () => Promise<void>) {
+            await beforeSend();
+            const root = path.resolve(f.workspace, input.localPath);
+            git(root, "push", remote, `${head}:refs/heads/${original.branch}`);
+            this.repairs++;
+            provider.prs.get(item.id)!.head = head;
+            provider.prs.get(item.id)!.checks = "passing";
+            const result = { ...object(provider.dispatches.get(marker), "Original receipt"), headSha: head };
+            provider.dispatches.set(marker, result);
+            return result;
+        },
+    });
+    const app = new Application({ ...f.options, provider });
+    try {
+        initializeRepository(f.workspace);
+        writeFileSync(path.join(f.workspace, ".git", "info", "exclude"), ".software-factory-repairs/\n");
+        git(f.workspace, "init", "--bare", "--quiet", remote);
+        git(f.workspace, "remote", "add", "origin", remote);
+        git(f.workspace, "push", "--quiet", "origin", "HEAD:refs/heads/dev");
+        const { feature } = await approvedDispatchWave(app, "local", { ...plan(), items: [plan().items[0]!] });
+        const initialPrepare = provider.prepareLocalPublication.bind(provider);
+        provider.prepareLocalPublication = async (...args) => {
+            const result = await initialPrepare(...args);
+            return { ...result, headSha: git(f.workspace, "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid",
+                "commit-tree", result.source.tree, "-p", result.source.head, "-m", "Initial reviewed implementation") };
+        };
+        const initialPublish = provider.publishLocal.bind(provider);
+        provider.publishLocal = async (...args) => {
+            const receipt = await initialPublish(...args);
+            git(f.workspace, "push", "--quiet", "origin", `${receipt.headSha}:refs/heads/${receipt.branch}`);
+            provider.prs.get("A")!.checks = "failing";
+            return receipt;
+        };
+        const execution = app.lifecycle.begin(feature.id, "implement", actor);
+        const h = harness(app, execution);
+        const readerSession = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "fixture",
+                },
+            },
+        };
+        const writerTools = createReaderTools(() => app, () => readerSession);
+        const writeTool = writerTools.find((t) => t.name === "software_factory_write_file")!;
+        const editTool = writerTools.find((t) => t.name === "software_factory_edit_file")!;
+        const scopeIds = () => ({ featureId: feature.id, executionId: execution.id, writeToken: activeCoderScope(feature.id, execution.id)!.writeToken });
+        let repairCalls = 0;
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label === "Factory:coder:A:round-1") {
+                // Direct worktree editing via real worktree-scoped coder tools during implementRun (round 1).
+                await writeTool.handler({ ...scopeIds(), path: "A.kt", content: "class A {\n    fun call() = 1\n    fun other() = 1\n}\n" });
+                await writeTool.handler({ ...scopeIds(), path: "ATest.kt", content: "class ATest {}\n" });
+                return {
+                    summary: "Implemented A directly in worktree",
+                    testsAddedOrUpdated: ["ATest.kt"],
+                    blockingUnknowns: [],
+                };
+            }
+            if (label === "Factory:code-reviewer:A:round-1") {
+                return "VERDICT: REVISE\n\n## Findings\n- ATest.kt needs an assertion for call().\n";
+            }
+            if (label === "Factory:coder:A:round-2") {
+                // Round 2 edits ONLY ATest.kt via software_factory_edit_file — A.kt edit from round 1 stays accumulated naturally on disk.
+                await editTool.handler({
+                    ...scopeIds(), path: "ATest.kt",
+                    old_str: "class ATest {}",
+                    new_str: "class ATest { fun verifiesCall() { assert(A().call() == 1) } }",
+                });
+                return {
+                    summary: "Added call() assertion in ATest.kt directly in worktree",
+                    testsAddedOrUpdated: ["ATest.kt"],
+                    blockingUnknowns: [],
+                };
+            }
+            if (label === "Factory:code-reviewer:A:round-2") {
+                return "VERDICT: GO\n\nContract and tests verified in A.kt and ATest.kt.\n";
+            }
+            if (label.startsWith("Observe PR")) {
+                return {
+                    verdict: "repair", repairKind: "ci-failure", summary: "A.kt compile failure.",
+                    actionableFindings: ["Fix A.kt compile error."], evidence: ["CI compile failure in A.kt"],
+                };
+            }
+            if (label.startsWith("Tactical repair")) {
+                repairCalls++;
+                if (scenario === "direct-repair-success") {
+                    await editTool.handler({
+                        ...scopeIds(), path: "A.kt",
+                        old_str: "    fun call() = 1",
+                        new_str: "    fun call() = 2",
+                    });
+                    return "Updated `A.kt` directly in the repair worktree (`fun call() = 2`).";
+                }
+                // Empty/no-op repair must fail closed without stranding inflight.
+                return "Claimed repair without modifying any file.";
+            }
+            if (label.startsWith("Verify tactical repair")) {
+                return "VERDICT: GO\n\nVerified A.kt fix in repair worktree.";
+            }
+            throw new Error(`Unexpected label: ${label}`);
+        };
+        useCodeFeatureFixtures(h);
+        const dependencies = {
+            provider,
+            observerSnapshot: async (): Promise<Json> => {
+                const pr = provider.prs.get("A")!;
+                const publication = app.lifecycle.store.state(feature.id).operations.find((entry) => entry.kind === "dispatch")!;
+                return {
+                    number: pr.number, url: pr.url, state: "OPEN", title: pr.title, headRefOid: pr.head,
+                    body: provider.prBodies.get(pr.number) || "Human-authored PR description.",
+                    headRefName: publication.publicationBinding!.branch, baseRefName: "dev",
+                    mergeStateStatus: "CLEAN", reviewThreadsComplete: true, unresolvedReviewThreadCount: 0, inlineReviewComments: [],
+                    statusCheckRollup: [{ name: "compileKotlin", state: pr.checks === "passing" ? "SUCCESS" : "FAILURE" }],
+                    prBuilds: pr.checks === "failing" ? [{
+                        id: 1, status: "completed", result: "failed", sourceVersion: pr.head,
+                        failedTasks: [{ name: "compileKotlin", issues: ["A.kt:1 unresolved reference"], excerpt: ["e: A.kt:1 unresolved reference"] }],
+                    }] : [],
+                };
+            },
+        };
+        if (scenario === "direct-repair-success") {
+            const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, dependencies)), "Direct worktree repair result");
+            const repairOps = app.lifecycle.store.state(feature.id).operations.filter((entry) => entry.kind === "repair");
+            assert.ok(repairOps.length >= 1, "Repair operation must be recorded");
+            assert.equal(result.outcome, "implementation_reviewed");
+            assert.equal(repairCalls, 1);
+            assert.equal(provider.repairs, 1);
+            assert.equal(repairOps[0]!.status, "completed");
+            assert.match(String(object(repairOps[0]!.repair!.builder, "Persisted repair builder").summary), /Updated `A\.kt` directly/);
+            assert.equal(git(f.workspace, "show", `${provider.prs.get("A")!.head}:A.kt`), "class A {\n    fun call() = 2\n    fun other() = 1\n}");
+            assert.match(git(f.workspace, "show", `${provider.prs.get("A")!.head}:ATest.kt`), /verifiesCall/);
+        } else {
+            await assert.rejects(
+                () => finished(app, feature.id, execution, () => implementRun(h.context, dependencies)),
+                (error: unknown) => error instanceof FactoryError && error.code === "pr_observer_blocked",
+            );
+            const repairOps = app.lifecycle.store.state(feature.id).operations.filter((entry) => entry.kind === "repair");
+            assert.ok(repairOps.length >= 1, "Repair operation must be recorded");
+            assert.equal(provider.repairs, 0);
+            for (const op of repairOps) {
+                assert.equal(op.status, "failed", "Failed direct repair must transition to failed, never remain inflight");
+                assert.equal(op.repair?.phase, "failed");
+                assert.match(op.error || "", /repair-apply-failed:/);
+            }
+        }
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+}
+
+test("implementRun extracts embedded Gradle verification commands from prose item.tests and accounts unrun tests accurately", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        mkdirSync(path.join(f.workspace, "common-java-root"), { recursive: true });
+        writeFileSync(path.join(f.workspace, "gradlew.bat"), "@echo off\r\nexit /b 0\r\n");
+        writeFileSync(path.join(f.workspace, "gradlew"), "#!/bin/sh\nexit 0\n");
+        writeFileSync(path.join(f.workspace, "common-java-root", "settings.gradle"), "include(':common4j')\n");
+        writeFileSync(path.join(f.workspace, "common-java-root", "gradlew.bat"), "@echo off\r\nexit /b 0\r\n");
+        writeFileSync(path.join(f.workspace, "common-java-root", "gradlew"), "#!/bin/sh\nexit 0\n");
+        execFileSync("git", ["add", "gradlew.bat", "gradlew", "common-java-root"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "-m", "Add gradlew fixtures"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["update-ref", "refs/remotes/origin/dev", "HEAD"], { cwd: f.workspace, stdio: "pipe" });
+        writeFileSync(path.join(f.workspace, ".git", "info", "exclude"), "local.properties\ncommon-java-root/local.properties\n");
+        const prosePlan = {
+            summary: "Implement A with prose verification tests.",
+            items: [{
+                ...plan().items[0]!,
+                tests: [
+                    "Tier 1 (common4j): Verify contract via ./gradlew :common4j:test (from common-java-root/).",
+                    "Tier 1 (common): Verify Android unit tests via ./gradlew :common:testLocalDebugUnitTest.",
+                    "Manual rollout check: verify telemetry after deployment.",
+                ],
+            }],
+            blockingUnknowns: [],
+        };
+        const { feature } = await approvedDispatchWave(app, "local", prosePlan);
+        const execution = app.lifecycle.begin(feature.id, "implement", actor);
+        const h = harness(app, execution);
+        let capturedTaskVerificationCommands: string[] = [];
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label === "Factory:coder:A:round-1") {
+                const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!.split(/\n(?:READ-ONLY|WRITABLE WORKTREE) TOOL SCOPE/)[0]!);
+                capturedTaskVerificationCommands = data.task.targets[0].verificationCommands;
+                return {
+                    summary: "Implemented A.",
+                    files: [{ path: "A.kt", action: "write", content: "class A { fun ok() = true }\n" }],
+                    testsAddedOrUpdated: ["ATest.kt"],
+                    blockingUnknowns: [],
+                };
+            }
+            if (label === "Factory:code-reviewer:A:round-1") {
+                return {
+                    pass: true, summary: "Verified A.", findings: [],
+                    criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "A.kt checked." }],
+                };
+            }
+            throw new Error(`Unexpected label: ${label}`);
+        };
+        useCodeFeatureFixtures(h);
+        const result = object(await finished(app, feature.id, execution, () => implementRun(h.context, { provider })), "Prose tests implement result");
+        assert.equal(result.outcome, "implementation_reviewed");
+        assert.deepEqual(capturedTaskVerificationCommands, [
+            "./gradlew :common4j:test",
+            "./gradlew :common:testLocalDebugUnitTest",
+        ]);
+        const implArtifact = app.lifecycle.store.latest(feature.id, "implementation");
+        const items = (implArtifact?.content as Record<string, Json>)?.items as Array<Record<string, Json>>;
+        const verification = items[0]?.verification as Record<string, Json>;
+        assert.equal((verification?.local as Record<string, Json>)?.status, "passed");
+        assert.deepEqual(verification?.unrun, ["Manual rollout check: verify telemetry after deployment."]);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("implementRun journal replay restores both modified and newly created disk-edited files after reviewer error rollback", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        const baselineA = "class A { fun baseline() = 0 }\n";
+        writeFileSync(path.join(f.workspace, "A.kt"), baselineA);
+        execFileSync("git", ["add", "A.kt"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "-m", "Add baseline A.kt"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["update-ref", "refs/remotes/origin/dev", "HEAD"], { cwd: f.workspace, stdio: "pipe" });
+
+        const { feature } = await approvedDispatchWave(app, "local", { ...plan(), items: [plan().items[0]!] });
+        const execution = app.lifecycle.begin(feature.id, "implement", actor);
+
+        // Shared durable journal across the aborted run and the replay run.
+        const durableSteps = new Map<string, Json>();
+        let builderCalls = 0;
+        let reviewerCalls = 0;
+        const editedA = "class A { fun updated() = 42 }\n";
+        const createdNewFile = "class NewFeatureTest { fun passes() = assert(A().updated() == 42) }\n";
+
+        const makeContext = (runId?: string) => {
+            const h = harness(app, execution);
+            if (runId) (h.context as { runId: string }).runId = runId;
+            const readerSession = {
+                sessionId: execution.sessionId,
+                rpc: {
+                    tools: {
+                        initializeAndValidate: async () => ({ toolNames: [] }),
+                        getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                        execute: async () => "fixture",
+                    },
+                },
+            };
+            const writerTools = createReaderTools(() => app, () => readerSession);
+            const editTool = writerTools.find((t) => t.name === "software_factory_edit_file")!;
+            const writeTool = writerTools.find((t) => t.name === "software_factory_write_file")!;
+            const scopeIds = () => ({ featureId: feature.id, executionId: execution.id, writeToken: activeCoderScope(feature.id, execution.id)!.writeToken });
+
+            const baseStep = h.context.step;
+            h.context.step = async (key: string, producer: () => Json | Promise<Json>, options?: { volatile?: boolean }): Promise<Json> => {
+                if (options?.volatile) return baseStep(key, producer, options);
+                if (durableSteps.has(key)) return structuredClone(durableSteps.get(key))!;
+                const value = await baseStep(key, producer, options);
+                durableSteps.set(key, structuredClone(value));
+                return value;
+            };
+            h.context.agent = async (_prompt, options) => {
+                const label = options?.label || "";
+                if (label === "Factory:coder:A:round-1") {
+                    builderCalls++;
+                    await editTool.handler({
+                        ...scopeIds(), path: "A.kt",
+                        old_str: "fun baseline() = 0",
+                        new_str: "fun updated() = 42",
+                    });
+                    await writeTool.handler({
+                        ...scopeIds(), path: "NewFeatureTest.kt",
+                        content: createdNewFile,
+                    });
+                    return {
+                        summary: "Updated A.kt and created NewFeatureTest.kt directly in worktree",
+                        testsAddedOrUpdated: ["NewFeatureTest.kt"],
+                        blockingUnknowns: [],
+                    };
+                }
+                if (label === "Factory:code-reviewer:A:round-1") {
+                    reviewerCalls++;
+                    if (reviewerCalls === 1) {
+                        throw new Error("Simulated reviewer crash after build");
+                    }
+                    // Verify both restored files are actually present on disk during replay!
+                    assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), editedA);
+                    assert.equal(readFileSync(path.join(f.workspace, "NewFeatureTest.kt"), "utf8"), createdNewFile);
+                    return "VERDICT: GO\n\nBoth A.kt and NewFeatureTest.kt verified on disk after journal replay.\n";
+                }
+                throw new Error(`Unexpected label: ${label}`);
+            };
+            useCodeFeatureFixtures(h);
+            return h;
+        };
+
+        // Run 1: builder edits A.kt & creates NewFeatureTest.kt, then reviewer crashes and triggers restoreLocalFiles().
+        const run1 = makeContext();
+        await assert.rejects(
+            () => implementRun(run1.context, { provider }),
+            /Simulated reviewer crash after build/,
+        );
+        assert.equal(builderCalls, 1);
+        assert.equal(reviewerCalls, 1);
+        assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), baselineA, "Run 1 cleanup must revert A.kt to baseline");
+        assert.equal(existsSync(path.join(f.workspace, "NewFeatureTest.kt")), false, "Run 1 cleanup must delete newly created NewFeatureTest.kt");
+
+        // Run 2: replay from journal without re-running the builder — must restore both files from journaled content!
+        const run2 = makeContext(run1.context.runId);
+        const replayResult = object(await finished(app, feature.id, execution, () => implementRun(run2.context, { provider })), "Journal replay implement result");
+        assert.equal(replayResult.outcome, "implementation_reviewed");
+        assert.equal(builderCalls, 1, "Replay must NOT re-run the builder when build steps are cached in the journal");
+        assert.equal(reviewerCalls, 2);
+        const dispatchOp = app.lifecycle.store.state(feature.id).operations.find((entry) => entry.kind === "dispatch");
+        assert.ok(dispatchOp?.publicationBinding?.source.tree, "Replay must publish a verified Git tree");
+        const publishedA = execFileSync("git", ["show", `${dispatchOp.publicationBinding.source.tree}:A.kt`], { cwd: f.workspace, encoding: "utf8" });
+        const publishedNew = execFileSync("git", ["show", `${dispatchOp.publicationBinding.source.tree}:NewFeatureTest.kt`], { cwd: f.workspace, encoding: "utf8" });
+        assert.equal(publishedA, editedA);
+        assert.equal(publishedNew, createdNewFile);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("parsePlanOutput and parsePlanReviewOutput handle fenced code blocks, quoted JSON, bold verdicts, and prose/JSON reconciliation (#9, #10, #15, #16, #17)", () => {
+    // #15: Non-JSON fenced block (```kotlin) before trailing ```json block must not corrupt fence pairing.
+    const planMarkdownWithKotlin = [
+        "# Implementation Plan",
+        "",
+        "Example API signature:",
+        "```kotlin",
+        "class Foo { fun bar(): Int = 1 }",
+        "```",
+        "",
+        "```json",
+        JSON.stringify({
+            summary: "Implement Foo across common",
+            items: [{
+                id: "PBI-1",
+                title: "Add Foo",
+                repository: "common",
+                description: "Add Foo.bar() implementation.",
+                requirementIds: ["R1"],
+                acceptanceCriteria: ["Foo.bar() returns 1"],
+                dependsOn: [],
+                files: ["Foo.kt"],
+                tests: ["./gradlew :common:test"],
+            }],
+            blockingUnknowns: [],
+        }),
+        "```",
+    ].join("\n");
+    const parsedPlan = parsePlanOutput(planMarkdownWithKotlin, config(), ["R1"]);
+    assert.equal(parsedPlan.items.length, 1);
+    assert.equal(parsedPlan.items[0]!.id, "PBI-1");
+    assert.match(parsedPlan.planMarkdown || "", /class Foo/);
+
+    // #9: Both `pass` and `verdict` are evaluated; either non-passing value or unrecognized verdict fails closed.
+    const passTrueVerdictRevise = parsePlanReviewOutput({ pass: true, verdict: "REVISE", summary: "Needs split", findings: [] });
+    assert.equal(passTrueVerdictRevise.pass, false);
+    assert.equal(passTrueVerdictRevise.verdict, "REVISE");
+
+    const passFalseVerdictGo = parsePlanReviewOutput({ pass: false, verdict: "GO", summary: "Contradictory", findings: [] });
+    assert.equal(passFalseVerdictGo.pass, false);
+    assert.equal(passFalseVerdictGo.verdict, "REVISE");
+
+    const passTrueUnrecognizedVerdict = parsePlanReviewOutput({ pass: true, verdict: "MAYBE", summary: "Ambiguous", findings: [] });
+    assert.equal(passTrueUnrecognizedVerdict.pass, false);
+
+    // #10: Markdown prose verdict/findings reconcile with trailing JSON and embedded reviewMarkdown.
+    const proseReviseWithPassJson = parsePlanReviewOutput(
+        "VERDICT: REVISE\n\n## Blocking Findings\n- PBI-1 omits R2 migration test.\n\n```json\n{\"pass\":true,\"findings\":[]}\n```",
+    );
+    assert.equal(proseReviseWithPassJson.pass, false);
+    assert.ok(proseReviseWithPassJson.findings.some((f) => f.includes("R2 migration test")));
+
+    const embeddedReviewMarkdownBlocker = parsePlanReviewOutput({
+        pass: true,
+        findings: [],
+        reviewMarkdown: "VERDICT: REVISE\n\n## Blocking Findings\n- Missing dependency edge from B to A.",
+    });
+    assert.equal(embeddedReviewMarkdownBlocker.pass, false);
+    assert.ok(embeddedReviewMarkdownBlocker.findings.some((f) => f.includes("Missing dependency edge")));
+
+    // #16: Markdown review quoting an unrelated PBI JSON snippet (no review fields) falls through to Markdown verdict.
+    const quotedPbiGo = parsePlanReviewOutput([
+        "**Verdict:** GO",
+        "",
+        "Reviewed item payload:",
+        "```json",
+        JSON.stringify({ id: "PBI-1", repository: "common", files: ["Foo.kt"] }),
+        "```",
+        "",
+        "All requirements are covered.",
+    ].join("\n"));
+    assert.equal(quotedPbiGo.pass, true);
+    assert.equal(quotedPbiGo.verdict, "GO");
+
+    const quotedPbiRevise = parsePlanReviewOutput([
+        "**VERDICT:** REVISE",
+        "",
+        "Quoted snippet:",
+        "```json",
+        JSON.stringify({ id: "PBI-1", repository: "common" }),
+        "```",
+        "",
+        "## Blocking Findings",
+        "- Missing rollback handling.",
+    ].join("\n"));
+    assert.equal(quotedPbiRevise.pass, false);
+    assert.ok(quotedPbiRevise.findings.some((f) => f.includes("Missing rollback handling")));
+
+    // #17: Bold and heading Markdown verdict variants parse cleanly.
+    assert.equal(parsePlanReviewOutput("**Verdict:** GO\n\nLooks ready.").pass, true);
+    assert.equal(parsePlanReviewOutput("### **Verdict:** GO\n\nApproved.").pass, true);
+    assert.equal(parsePlanReviewOutput("**VERDICT:** REVISE\n\n- Needs fix.").pass, false);
+});
+
+test("sourcePins skips optional reference repos with corrupt git metadata while preserving worker read fail-closed bounds (#18)", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    try {
+        initializeRepository(f.workspace);
+        const brokenRef = path.join(f.workspace, "broken-optional-ref");
+        mkdirSync(brokenRef, { recursive: true });
+        // Corrupt `.git` file pointing to a non-existent gitdir makes `git rev-parse` fail.
+        writeFileSync(path.join(brokenRef, ".git"), "gitdir: /nonexistent/corrupt/gitdir\n");
+        writeFileSync(path.join(brokenRef, "Notes.md"), "unpinned ref content\n");
+
+        const cfg = parseConfiguration({
+            repositories: {
+                common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", account: "test", localPath: "." },
+            },
+            referenceRepositories: {
+                oneauth: { provider: "github", hostname: "github.com", slug: "example/oneauth", baseBranch: "main", account: "test", localPath: "broken-optional-ref" },
+            },
+            boards: config().boards,
+        });
+        app.lifecycle.configure(cfg, actor);
+
+        const pins = await sourcePins(app.lifecycle);
+        const workspaceRoot = repositorySourceRoot(f.workspace, ".");
+        const brokenRefRoot = repositorySourceRoot(f.workspace, "broken-optional-ref");
+        assert.ok(pins[workspaceRoot], "Primary workspace repository must still be pinned");
+        assert.equal(pins[brokenRefRoot], undefined, "Corrupt optional reference repo must be skipped rather than throwing");
+
+        // Workers reading inside the primary repo succeed, while reading inside the skipped broken optional ref fails closed.
+        const feature = app.execute({ kind: "create_feature", requestId: "src-18", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = app.lifecycle.begin(feature.id, "design", actor, pins);
+        await assert.doesNotReject(() => sourceReceipt(app.lifecycle, execution, path.join(f.workspace, "A.kt"), feature.id));
+        await assert.rejects(
+            () => sourceReceipt(app.lifecycle, execution, path.join(brokenRef, "Notes.md"), feature.id),
+            (err: unknown) => err instanceof FactoryError && err.code === "source_repository_unpinned" && err.status === 409,
+        );
+    } finally {
+        app.close();
+        f.cleanup();
+    }
+});
+
+test("unrunPlannedTests keeps mixed Gradle-and-manual verification entries in unrun while clearing pure Gradle commands (#19)", () => {
+    const pureGradle = "./gradlew :common:testLocalDebugUnitTest";
+    const proseGradle = "Tier 1 (common4j): Verify contract via ./gradlew :common4j:test (from common-java-root/).";
+    const chainedGradle = "Run ./gradlew :common:testLocalDebugUnitTest and ./gradlew :common:lintLocalDebug";
+    const mixedManual = "Run ./gradlew :common:testLocalDebugUnitTest and manually verify rollback on a device";
+    const mixedSecondAction = "Run ./gradlew :common:testLocalDebugUnitTest and verify telemetry logs";
+    const mixedSemicolon = "Run ./gradlew :common:testLocalDebugUnitTest; inspect dark mode UI";
+    const disallowedTaskSuffix = "./gradlew :common:test :tools:installDist";
+    const secondSentenceStaging = "Run ./gradlew :common:test. Verify rollback in staging.";
+    const manualOnly = "Verify dark mode layout manually";
+    const unrun = unrunPlannedTests([
+        pureGradle, proseGradle, chainedGradle, mixedManual, mixedSecondAction,
+        mixedSemicolon, disallowedTaskSuffix, secondSentenceStaging, manualOnly,
+    ]);
+    assert.deepEqual(unrun, [
+        mixedManual, mixedSecondAction, mixedSemicolon, disallowedTaskSuffix, secondSentenceStaging, manualOnly,
+    ]);
+});
+
+test("resolveCheckedFiles rejects in-repo symlink targeting outside file and supports valid zero-byte files", () => {
+    const f = fixture();
+    try {
+        const outsideSecret = path.join(f.directory, "outside-secret.txt");
+        writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE_DATA\n");
+        const symlinkPath = path.join(f.workspace, "Leak.kt");
+        let symlinkCreated = false;
+        try {
+            symlinkSync(outsideSecret, symlinkPath, "file");
+            symlinkCreated = true;
+        } catch {
+            // Fall back to directory junction if file symlinks require elevation on Windows.
+            const outsideDir = path.join(f.directory, "outside-dir");
+            mkdirSync(outsideDir, { recursive: true });
+            writeFileSync(path.join(outsideDir, "Leak.kt"), "TOP_SECRET_OUTSIDE_DATA\n");
+            symlinkSync(outsideDir, path.join(f.workspace, "linked-outside"), "junction");
+        }
+        const escapingRel = symlinkCreated ? "Leak.kt" : "linked-outside/Leak.kt";
+        assert.throws(
+            () => resolveCheckedFiles([{ path: escapingRel, action: "write" }], f.workspace),
+            (err: unknown) => err instanceof FactoryError && err.code === "invalid_implementation",
+            "contentless disk fallback must reject symlinks/junctions resolving outside effectiveRepoRoot",
+        );
+
+        // Non-regular directory entry must also be rejected.
+        mkdirSync(path.join(f.workspace, "dir-entry"), { recursive: true });
+        assert.throws(
+            () => resolveCheckedFiles([{ path: "dir-entry", action: "write" }], f.workspace),
+            (err: unknown) => err instanceof FactoryError && err.code === "invalid_implementation",
+        );
+
+        // Valid zero-byte file ("") must pass parseCodeImplementation & resolveCheckedFiles without disk fallback.
+        const zeroByteParsed = parseCodeImplementation({
+            summary: "Add empty marker file",
+            files: [{ path: "src/main/.keep", action: "write", content: "" }],
+            testsAddedOrUpdated: [],
+            blockingUnknowns: [],
+        });
+        assert.deepEqual(zeroByteParsed.files, [{ path: "src/main/.keep", action: "write", content: "" }]);
+
+        // Non-string / undefined content must still fail parseCodeImplementation.
+        assert.throws(
+            () => parseCodeImplementation({
+                summary: "Missing content",
+                files: [{ path: "src/main/Missing.kt", action: "write" }],
+                testsAddedOrUpdated: [],
+                blockingUnknowns: [],
+            }),
+            (err: unknown) => err instanceof FactoryError && err.code === "invalid_implementation",
+        );
+
+        // Existing non-empty file on disk should still be overwritten with explicit "" (zero-byte) without disk fallback.
+        const existingFile = path.join(f.workspace, "Marker.txt");
+        writeFileSync(existingFile, "non-empty-before\n");
+        const resolvedZero = resolveCheckedFiles([{ path: "Marker.txt", action: "write", content: "" }], f.workspace);
+        assert.deepEqual(resolvedZero, [{ path: "Marker.txt", action: "write", content: "" }]);
+
+        const backups = new Map<string, LocalBackup>();
+        applyLocalFiles(f.workspace, resolvedZero, backups);
+        assert.equal(readFileSync(existingFile, "utf8"), "");
+        restoreLocalFiles(f.workspace, backups);
+        assert.equal(readFileSync(existingFile, "utf8"), "non-empty-before\n");
+    } finally { f.cleanup(); }
+});
+
+test("factoryObserver recovers from builder crash/interruption before apply and supports unchanged modify/delete merge conflict resolutions (#20, #21)", async () => {
+    const f = fixture();
+    const remote = path.join(f.directory, "remote.git");
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const provider = Object.assign(new FakeProvider(), {
+        async prepareRepair(_repo: RepositoryTarget, input: RepairPublicationInput) {
+            return git(path.resolve(f.workspace, input.localPath), "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid",
+                "commit-tree", input.source.tree, "-p", input.expectedHead, ...(input.mergeParent ? ["-p", input.mergeParent] : []), "-m", input.summary);
+        },
+        async publishRepair(_cfg: Configuration, item: PlannedItem, _wi: WorkItem, marker: string, original: LocalPublicationBinding,
+            input: RepairPublicationInput, head: string, beforeSend: () => Promise<void>) {
+            await beforeSend();
+            const root = path.resolve(f.workspace, input.localPath);
+            git(root, "push", remote, `${head}:refs/heads/${original.branch}`);
+            provider.prs.get(item.id)!.head = head;
+            const result = { ...object(provider.dispatches.get(marker) || { branch: original.branch }, "Original receipt"), headSha: head };
+            provider.dispatches.set(marker, result);
+            return result;
+        },
+    });
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace, "class A { fun v() = 1 }\n");
+        writeFileSync(path.join(f.workspace, ".git", "info", "exclude"), ".software-factory-repairs/\n");
+        git(f.workspace, "init", "--bare", "--quiet", remote);
+        git(f.workspace, "remote", "add", "origin", remote);
+        git(f.workspace, "push", "--quiet", "origin", "HEAD:refs/heads/dev");
+
+        // Create a PR branch that modifies A.kt, while origin/dev deletes A.kt (a modify/delete merge conflict where keeping A.kt unchanged is valid!).
+        const defaultBranch = git(f.workspace, "rev-parse", "--abbrev-ref", "HEAD");
+        const prBranch = "factory/conflict-test";
+        git(f.workspace, "checkout", "--quiet", "-b", prBranch);
+        writeFileSync(path.join(f.workspace, "A.kt"), "class A { fun v() = 2 }\n");
+        git(f.workspace, "add", "A.kt");
+        git(f.workspace, "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "--quiet", "-m", "PR edit A.kt");
+        const prHead = git(f.workspace, "rev-parse", "HEAD");
+        git(f.workspace, "push", "--quiet", "origin", `${prHead}:refs/heads/${prBranch}`);
+
+        git(f.workspace, "checkout", "--quiet", defaultBranch);
+        git(f.workspace, "rm", "--quiet", "A.kt");
+        git(f.workspace, "-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "--quiet", "-m", "Base deletes A.kt");
+        git(f.workspace, "push", "--quiet", "origin", "HEAD:refs/heads/dev");
+
+        const { feature } = await approvedDispatchWave(app, "local", { ...plan(), items: [plan().items[0]!] });
+        const item = plan().items[0]!;
+        const delivery = { mode: "local" as const, maxReviewRounds: 3 };
+        const grant = app.lifecycle.requireDispatchDecision(feature.id, delivery);
+        const state = app.lifecycle.store.state(feature.id);
+        const planId = state.artifacts.findLast((a) => a.kind === "plan")!.id;
+        const configurationId = app.lifecycle.store.configuration()!.id;
+        const workItem: WorkItem = { key: item.id, adoId: 101, url: "https://dev.azure.com/example/Engineering/_workitems/edit/101", title: item.title, repository: "common", status: "Active" };
+        const pr: PullRequest = {
+            key: item.id, repository: "common", url: "https://github.com/example/common/pull/10",
+            number: 10, title: item.title, status: "open", baseBranch: "dev", head: prHead, checks: "passing", workItemIds: [101],
+        };
+        provider.prs.set(item.id, pr);
+        const prTree = git(f.workspace, "rev-parse", `${prHead}^{tree}`);
+        const pubKey = hash({ itemId: item.id, kind: "dispatch" });
+        const marker = `software-factory-${pubKey}`;
+        const pubReceipt = jsonValue({
+            provider: "github",
+            mode: "local",
+            marker,
+            branch: prBranch,
+            headSha: prHead,
+            prNumber: 10,
+            url: pr.url,
+        });
+        provider.dispatches.set(marker, pubReceipt);
+        const publication: Operation = {
+            key: pubKey,
+            kind: "dispatch",
+            dispatchMode: "local",
+            itemId: item.id,
+            planId,
+            configurationId,
+            approvalId: grant.decision.id,
+            claimId: randomUUID(),
+            status: "completed",
+            receipt: pubReceipt,
+            error: null,
+            updatedAt: new Date().toISOString(),
+            publicationBinding: {
+                branch: prBranch,
+                headSha: prHead,
+                source: { head: prHead, indexTree: prTree, tree: prTree, base: "dev" },
+                target: {
+                    provider: "github",
+                    hostname: "github.com",
+                    slug: "example/common",
+                    baseBranch: "dev",
+                    publisherId: "1",
+                    publisherAccount: "test-account",
+                },
+            },
+        };
+        app.lifecycle.store.change(feature.id, (s) => { s.operations.push(publication); });
+
+        const execution = app.lifecycle.begin(feature.id, "monitor", actor, {}, {}, undefined, undefined, delivery);
+        const h = harness(app, execution);
+        const readerSession = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "fixture",
+                },
+            },
+        };
+        const writerTools = createReaderTools(() => app, () => readerSession);
+        const writeTool = writerTools.find((t) => t.name === "software_factory_write_file")!;
+
+        let builderAttempt = 0;
+        h.context.agent = async (_prompt, options) => {
+            const label = options?.label || "";
+            if (label.startsWith("Tactical repair")) {
+                builderAttempt++;
+                const scope = activeCoderScope(feature.id, execution.id)!;
+                if (builderAttempt === 1) {
+                    // #20 part A: builder writes partial edits to disk, then throws in-process before apply().
+                    await writeTool.handler({ featureId: feature.id, executionId: execution.id, writeToken: scope.writeToken, path: "PartialCrash.kt", content: "broken\n" });
+                    throw new Error("Simulated mid-builder crash");
+                }
+                // #21: keep A.kt unchanged from the prepared merge tree (modify/delete conflict) and explicitly confirm it in resolvedConflicts.
+                return JSON.stringify({
+                    verdict: "pass",
+                    summary: "Resolved modify/delete conflict by keeping A.kt from the PR branch.",
+                    resolvedConflicts: ["A.kt"],
+                });
+            }
+            if (label.startsWith("Verify tactical repair")) {
+                return "**Verdict:** GO\n\nVerified modify/delete resolution keeps A.kt cleanly.";
+            }
+            return "VERDICT: GO";
+        };
+
+        const managed = await factoryObserver({
+            factory: app.lifecycle,
+            featureId: feature.id,
+            executionId: execution.id,
+            publication,
+            item,
+            workItem,
+            ctx: h.context,
+            agent: h.context.agent,
+            assertCurrent: async () => { h.context.signal?.throwIfAborted(); },
+        });
+
+        const conflictArgs = { iteration: 0, snapshot: { headRefOid: prHead }, observation: { repairKind: "merge-conflict" } };
+
+        // #20 part A: prepare -> builder crashes after partial write -> worktree is restored cleanly!
+        const repairRoot = await managed.repairHost.prepare(conflictArgs);
+        assert.ok(repairRoot);
+        await assert.rejects(
+            () => managed.agent("Fix conflict", { label: "Tactical repair 1", agent: "code-builder" }),
+            /Simulated mid-builder crash/,
+        );
+        assert.equal(existsSync(path.join(repairRoot, "PartialCrash.kt")), false, "In-process builder crash must clean partial edits");
+
+        // #20 part B: simulate hard process kill mid-builder (`builderInFlight: true` persisted with dirty file on disk),
+        // then verify prepare() on resume resets cleanly instead of failing with repair_source_changed!
+        writeFileSync(path.join(repairRoot, "OrphanCrashEdit.kt"), "leftover from SIGKILL\n");
+        app.lifecycle.store.change(feature.id, (s) => {
+            const repairOp = s.operations.find((o) => o.kind === "repair")!;
+            repairOp.repair!.builderInFlight = true;
+        });
+
+        const resumedRoot = await managed.repairHost.prepare(conflictArgs);
+        assert.equal(resumedRoot, repairRoot);
+        assert.equal(existsSync(path.join(repairRoot, "OrphanCrashEdit.kt")), false, "Resumed prepare() must clean interrupted builder edits");
+
+        // Genuine external tampering when builderInFlight is false MUST still throw repair_source_changed.
+        writeFileSync(path.join(repairRoot, "ExternalTamper.kt"), "tampered\n");
+        await assert.rejects(
+            () => managed.repairHost.prepare(conflictArgs),
+            (err: unknown) => err instanceof FactoryError && err.code === "repair_source_changed",
+        );
+        git(repairRoot, "clean", "-fd", "--quiet");
+
+        // #21: run builder (returns resolvedConflicts: ["A.kt"] with zero byte diff vs prepared merge tree) and verify apply() succeeds!
+        const builderOut = await managed.agent("Fix modify/delete conflict", { label: "Tactical repair 1", agent: "code-builder" });
+        const parsedBuilder = JSON.parse(String(builderOut));
+        await assert.doesNotReject(() => managed.repairHost.apply({
+            iteration: 0,
+            repairResult: parsedBuilder,
+        }));
+
+        // Also verify that WITHOUT acknowledging A.kt (empty resolvedConflicts and no file diff), apply() rejects with merge_conflicts_unresolved.
+        const secondOpRoot = await managed.repairHost.prepare({ iteration: 1, snapshot: { headRefOid: prHead }, observation: { repairKind: "merge-conflict" } });
+        assert.ok(secondOpRoot);
+        await assert.rejects(
+            () => managed.repairHost.apply({
+                iteration: 1,
+                repairResult: { verdict: "pass", summary: "Forgot to acknowledge conflict" },
+            }),
+            (err: unknown) => err instanceof FactoryError && err.code === "merge_conflicts_unresolved",
+        );
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;

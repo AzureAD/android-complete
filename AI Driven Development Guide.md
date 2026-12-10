@@ -100,8 +100,21 @@ Scope approval does not start paid work. A generated artifact, a chat message,
 or a native resume is not human approval. The agent should clearly state when
 work is running versus when a form needs your input.
 
-Publish a private draft deliberately to an existing ADO Feature before approval.
-Chat/dashboard confirmations are attributed to the authenticated ADO user and
+Publish a private draft deliberately before approval via `publish_feature` (exact
+keys: `kind`, `featureId`, `target`, optional `approve`, `startDesign`, `limits` —
+no `expectedRevision` or `requestId`) — either to an existing ADO Feature
+(`target: { workItemId, ... }`) or by creating a new ADO Feature
+(`target: { create: true }`, using configured boards defaults or overrides). When
+no Feature ID has been supplied, Factory asks one single-field `ask_user` string
+question (`oneOf: [{ const: "create_new", title: "Create a new ADO Feature
+(Recommended)" }]`, `default: "create_new"`) rather than splitting into multiple
+paginated properties, letting you either click to create a new Feature or type an
+existing numeric ADO Feature ID on that same screen. When publishing a
+design-ready draft, Factory defaults to `approve: true, startDesign: true`
+(unless you explicitly asked to only publish) and immediately presents one
+combined confirmation card (`"Publish, approve scope, and start design?"`)
+without asking a separate Yes/No question via `ask_user`. Chat/dashboard
+confirmations are attributed to the authenticated ADO user and
 require edit permission on that Feature; the session's user may approve their
 own AI-assisted work. SQLite is only a draft/cache/local execution store.
 Design and planning finish before human review. Backlog creation and dispatch

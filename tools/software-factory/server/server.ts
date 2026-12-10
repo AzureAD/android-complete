@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 import { execFileSync } from "node:child_process";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
@@ -18,6 +18,236 @@ import { StudioQaService, type QaResponder } from "./qa.ts";
 import { readExecutionTranscript } from "./transcripts.ts";
 
 export const DEFAULT_STUDIO_PORT = 49629;
+
+export interface StudioInstanceIdentity {
+    databasePath: string;
+    projectId: string;
+    workspace: string;
+}
+
+export interface StudioInstanceRecord {
+    pid: number;
+    port: number;
+    url: string;
+    projectId: string;
+    workspace: string;
+    workspaceHash: string;
+    databasePath: string;
+    databaseHash: string;
+    startedAt: string;
+}
+
+interface StudioStartupClaimFile {
+    pid: number;
+    token: string;
+    createdAt: string;
+}
+
+interface StudioStartupClaim {
+    claimPath: string;
+    token: string;
+    release: () => void;
+}
+
+function normalizedPathHash(targetPath: string): string {
+    const resolved = existsSync(targetPath) ? realpathSync(targetPath) : path.resolve(targetPath);
+    const normalized = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    return createHash("sha256").update(normalized).digest("hex");
+}
+
+export function databasePathHash(databasePath: string): string {
+    return normalizedPathHash(databasePath);
+}
+
+export function workspacePathHash(workspace: string): string {
+    return normalizedPathHash(workspace);
+}
+
+export function studioInstanceScopeHash(identity: StudioInstanceIdentity): string {
+    const dbHash = databasePathHash(identity.databasePath);
+    const wsHash = workspacePathHash(identity.workspace);
+    return createHash("sha256").update(`${dbHash}\0${identity.projectId}\0${wsHash}`).digest("hex").slice(0, 16);
+}
+
+export function studioInstanceLockPath(identity: StudioInstanceIdentity): string {
+    return path.join(path.dirname(identity.databasePath), `studio-instance-${studioInstanceScopeHash(identity)}.json`);
+}
+
+export function studioStartupClaimPath(identity: StudioInstanceIdentity): string {
+    return `${studioInstanceLockPath(identity)}.lock`;
+}
+
+function isProcessAlive(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (pid === process.pid) return true;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error: unknown) {
+        return (error as NodeJS.ErrnoException)?.code === "EPERM";
+    }
+}
+
+function readStudioStartupClaim(claimPath: string): StudioStartupClaimFile | null {
+    if (!existsSync(claimPath)) return null;
+    try {
+        const parsed = JSON.parse(readFileSync(claimPath, "utf8")) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
+        if (typeof parsed.token !== "string" || !parsed.token) return null;
+        if (typeof parsed.createdAt !== "string" || !parsed.createdAt) return null;
+        return { pid: parsed.pid, token: parsed.token, createdAt: parsed.createdAt };
+    } catch {
+        return null;
+    }
+}
+
+function releaseStudioStartupClaim(claimPath: string, token: string): void {
+    const current = readStudioStartupClaim(claimPath);
+    if (!current || current.token !== token) return;
+    try { unlinkSync(claimPath); } catch { /* ignore already removed */ }
+}
+
+function readStudioInstanceLock(lockPath: string): StudioInstanceRecord | null {
+    if (!existsSync(lockPath)) return null;
+    try {
+        const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        const pid = parsed.pid;
+        const port = parsed.port;
+        const url = parsed.url;
+        const projectId = parsed.projectId;
+        const workspace = parsed.workspace;
+        const databasePath = parsed.databasePath;
+        const startedAt = parsed.startedAt;
+        if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
+        if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+        if (typeof url !== "string" || url !== `http://127.0.0.1:${port}`) return null;
+        if (typeof projectId !== "string" || !projectId) return null;
+        if (typeof workspace !== "string" || typeof databasePath !== "string" || typeof startedAt !== "string") return null;
+        const databaseHash = typeof parsed.databaseHash === "string" && parsed.databaseHash
+            ? parsed.databaseHash
+            : databasePathHash(databasePath);
+        const wsHash = typeof parsed.workspaceHash === "string" && parsed.workspaceHash
+            ? parsed.workspaceHash
+            : workspacePathHash(workspace);
+        return { pid, port, url, projectId, workspace, workspaceHash: wsHash, databasePath, databaseHash, startedAt };
+    } catch {
+        return null;
+    }
+}
+
+function writeStudioInstanceLock(lockPath: string, record: StudioInstanceRecord): void {
+    mkdirSync(path.dirname(lockPath), { recursive: true });
+    const tmpPath = `${lockPath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+        writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+        renameSync(tmpPath, lockPath);
+    } catch (error) {
+        try { unlinkSync(tmpPath); } catch { /* ignore temp cleanup failure */ }
+        throw error;
+    }
+}
+
+function removeStudioInstanceLock(lockPath: string, pid: number, url: string, startedAt: string): void {
+    const current = readStudioInstanceLock(lockPath);
+    if (!current || current.pid !== pid || current.url !== url || current.startedAt !== startedAt) return;
+    try { unlinkSync(lockPath); } catch { /* ignore already removed */ }
+}
+
+export async function findRunningStudioInstance(identity: StudioInstanceIdentity, timeoutMs = 1500): Promise<StudioInstanceRecord | null> {
+    const expectedDbHash = databasePathHash(identity.databasePath);
+    const expectedWsHash = workspacePathHash(identity.workspace);
+    const record = readStudioInstanceLock(studioInstanceLockPath(identity));
+    if (!record || record.databaseHash !== expectedDbHash || record.projectId !== identity.projectId || record.workspaceHash !== expectedWsHash) {
+        return null;
+    }
+    try {
+        const response = await fetch(`${record.url}/api/health`, {
+            method: "GET",
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!response.ok) return null;
+        const payload = await response.json() as Record<string, unknown>;
+        if (
+            payload?.ok !== true ||
+            payload.databaseHash !== expectedDbHash ||
+            payload.projectId !== identity.projectId ||
+            payload.workspaceHash !== expectedWsHash
+        ) {
+            return null;
+        }
+        return record;
+    } catch {
+        return null;
+    }
+}
+
+async function acquireStudioStartupClaim(
+    identity: StudioInstanceIdentity,
+    options?: { timeoutMs?: number; pollMs?: number; staleClaimMs?: number },
+): Promise<{ status: "existing"; instance: StudioInstanceRecord } | { status: "acquired"; claim: StudioStartupClaim }> {
+    const claimPath = studioStartupClaimPath(identity);
+    const timeoutMs = Math.max(100, options?.timeoutMs ?? 15_000);
+    const pollMs = Math.max(10, options?.pollMs ?? 40);
+    const staleClaimMs = Math.max(1_000, options?.staleClaimMs ?? 30_000);
+    const deadline = Date.now() + timeoutMs;
+    mkdirSync(path.dirname(claimPath), { recursive: true });
+
+    while (true) {
+        const remaining = Math.max(150, deadline - Date.now());
+        const existing = await findRunningStudioInstance(identity, Math.min(1500, remaining));
+        if (existing) return { status: "existing", instance: existing };
+
+        const token = randomUUID();
+        const payload: StudioStartupClaimFile = { pid: process.pid, token, createdAt: new Date().toISOString() };
+        try {
+            writeFileSync(claimPath, `${JSON.stringify(payload)}\n`, { flag: "wx", mode: 0o600 });
+            const raced = await findRunningStudioInstance(identity, Math.min(1000, remaining));
+            if (raced) {
+                releaseStudioStartupClaim(claimPath, token);
+                return { status: "existing", instance: raced };
+            }
+            return {
+                status: "acquired",
+                claim: {
+                    claimPath,
+                    token,
+                    release: () => releaseStudioStartupClaim(claimPath, token),
+                },
+            };
+        } catch (error: unknown) {
+            const errCode = (error as NodeJS.ErrnoException)?.code;
+            if (errCode !== "EEXIST") throw error;
+        }
+
+        const currentClaim = readStudioStartupClaim(claimPath);
+        let stale = false;
+        if (currentClaim) {
+            const createdMs = Date.parse(currentClaim.createdAt);
+            const expired = !Number.isFinite(createdMs) || (Date.now() - createdMs > staleClaimMs);
+            if (!isProcessAlive(currentClaim.pid) || expired) stale = true;
+        } else {
+            try {
+                const stat = statSync(claimPath);
+                if (Date.now() - stat.mtimeMs > 2_000) stale = true;
+            } catch {
+                // Claim file was already removed by its owner; retry immediately.
+                continue;
+            }
+        }
+        if (stale) {
+            try { unlinkSync(claimPath); } catch { /* ignore concurrent removal */ }
+            continue;
+        }
+        if (Date.now() >= deadline) {
+            const lastCheck = await findRunningStudioInstance(identity, 1000);
+            if (lastCheck) return { status: "existing", instance: lastCheck };
+            throw new FactoryError("studio_startup_locked", "Another Software Factory Studio process is still starting for this workspace.", 409);
+        }
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+}
 
 function hydrateStudioFeature(feature: FactoryFeature): FactoryFeature {
     const targetExecs = feature.factory.executions.filter(
@@ -54,7 +284,8 @@ function hydrateStudioFeature(feature: FactoryFeature): FactoryFeature {
                 for (const rawJson of deduped) {
                     const parsed = JSON.parse(rawJson) as Record<string, Json>;
                     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-                    if (parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections) && Array.isArray(parsed.changes)) {
+                    if ((typeof parsed.markdown === "string" || typeof parsed.designMarkdown === "string") ||
+                        (parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections) && Array.isArray(parsed.changes))) {
                         designs.push(parsed);
                         syntheticDesignTurns.push({
                             id: `${exec.id}:journal:design-author:${dIdx}`,
@@ -67,7 +298,8 @@ function hydrateStudioFeature(feature: FactoryFeature): FactoryFeature {
                             outputPreview: rawJson.slice(0, 30_000),
                         });
                         dIdx++;
-                    } else if (typeof parsed.designDigest === "string" && Array.isArray(parsed.findings)) {
+                    } else if ((typeof parsed.verdict === "string" && Array.isArray(parsed.findings)) ||
+                        (typeof parsed.designDigest === "string" && Array.isArray(parsed.findings))) {
                         syntheticDesignTurns.push({
                             id: `${exec.id}:journal:design-review:${drIdx}`,
                             kind: "agent_turn",
@@ -405,7 +637,34 @@ export async function startServer(options: {
     fallbackOnBusy?: boolean;
     assets?: string;
     qaResponder?: QaResponder;
+    instanceLock?: boolean;
+    instanceLockTimeoutMs?: number;
+    drainTimeoutMs?: number;
 }) {
+    const identity: StudioInstanceIdentity = {
+        databasePath: options.application.registry.databasePath,
+        projectId: options.application.registry.project.id,
+        workspace: options.application.registry.project.workspace,
+    };
+    const dbHash = databasePathHash(identity.databasePath);
+    const wsHash = workspacePathHash(identity.workspace);
+    const lockPath = options.instanceLock ? studioInstanceLockPath(identity) : null;
+    let startupClaim: StudioStartupClaim | null = null;
+    if (options.instanceLock) {
+        const claimResult = await acquireStudioStartupClaim(identity, { timeoutMs: options.instanceLockTimeoutMs });
+        if (claimResult.status === "existing") {
+            return {
+                url: claimResult.instance.url,
+                port: claimResult.instance.port,
+                fallbackFrom: null as number | null,
+                reused: true,
+                close: async () => {},
+            };
+        }
+        startupClaim = claimResult.claim;
+    }
+
+    try {
     const assetDirectory = options.assets || fileURLToPath(new URL("../web/dist/", import.meta.url));
     if (!options.assets) ensureStudioBuild(assetDirectory);
     if (!existsSync(path.join(assetDirectory, "index.html"))) {
@@ -415,10 +674,18 @@ export async function startServer(options: {
     const qaService = new StudioQaService({ application: options.application, responder: options.qaResponder });
     const sessionToken = randomBytes(32).toString("hex");
     const csrf = randomBytes(32).toString("hex");
+    const startedAt = new Date().toISOString();
     let origin = "";
     let cookieName = "";
     let boundPort = 0;
     let closing = false;
+    let inFlightRequests = 0;
+    const drainResolvers = new Set<() => void>();
+    const notifyDrained = () => {
+        if (inFlightRequests > 0) return;
+        for (const resolve of drainResolvers) resolve();
+        drainResolvers.clear();
+    };
 
     const sseClients = new Set<ServerResponse>();
     const broadcastSse = (eventName: string, payload: unknown) => {
@@ -504,46 +771,69 @@ export async function startServer(options: {
         if (closing) {
             throw new FactoryError("server_closing", "The local Software Factory server is shutting down.", 503);
         }
-        response.setHeader("X-Content-Type-Options", "nosniff");
-        response.setHeader("Referrer-Policy", "no-referrer");
-        response.setHeader("Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-        if (request.headers.host !== new URL(origin).host ||
-            (request.headers.origin !== undefined && request.headers.origin !== origin) ||
-            request.headers["sec-fetch-site"] === "cross-site") {
-            throw new FactoryError("origin_forbidden", "Only the local Software Factory origin is allowed.", 403);
-        }
-        const url = new URL(request.url || "/", origin);
-        if (url.pathname === "/api/session" && request.method === "GET") {
-            response.setHeader("Set-Cookie", `${cookieName}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`);
-            json(response, 200, {
-                csrf,
-                project: options.application.registry.project,
-                worktree: options.application.registry.worktreeInfo,
-            });
-            return;
-        }
-        if (url.pathname.startsWith("/api/")) {
-            const cookie = request.headers.cookie?.split(";").map((value) => value.trim())
-                .find((value) => value.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
-            if (!matches(cookie, sessionToken)) throw new FactoryError("session_required", "Reload the local application to establish a session.", 401);
-            if (request.method === "GET" && url.pathname === "/api/events") {
-                request.setTimeout(0);
-                response.setTimeout(0);
-                request.socket?.setKeepAlive?.(true);
-                response.writeHead(200, {
-                    "Content-Type": "text/event-stream; charset=utf-8",
-                    "Cache-Control": "no-cache, no-store, must-revalidate",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
+        inFlightRequests += 1;
+        let trackedAsInFlight = true;
+        const releaseInFlight = () => {
+            if (!trackedAsInFlight) return;
+            trackedAsInFlight = false;
+            inFlightRequests = Math.max(0, inFlightRequests - 1);
+            notifyDrained();
+        };
+        try {
+            response.setHeader("X-Content-Type-Options", "nosniff");
+            response.setHeader("Referrer-Policy", "no-referrer");
+            response.setHeader("Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+            if (request.headers.host !== new URL(origin).host ||
+                (request.headers.origin !== undefined && request.headers.origin !== origin) ||
+                request.headers["sec-fetch-site"] === "cross-site") {
+                throw new FactoryError("origin_forbidden", "Only the local Software Factory origin is allowed.", 403);
+            }
+            const url = new URL(request.url || "/", origin);
+            if (url.pathname === "/api/health" && request.method === "GET") {
+                json(response, 200, {
+                    ok: true,
+                    status: "ok",
+                    pid: process.pid,
+                    port: boundPort,
+                    projectId: identity.projectId,
+                    workspaceHash: wsHash,
+                    databaseHash: dbHash,
+                    startedAt,
                 });
-                response.flushHeaders();
-                sseClients.add(response);
-                response.write(`event: connected\ndata: ${JSON.stringify({ timestamp: new Date().toISOString(), port: boundPort })}\n\n`);
-                const cleanup = () => { sseClients.delete(response); };
-                request.on("close", cleanup);
-                response.on("close", cleanup);
-            } else if (request.method === "GET" && url.pathname === "/api/features") {
+                return;
+            }
+            if (url.pathname === "/api/session" && request.method === "GET") {
+                response.setHeader("Set-Cookie", `${cookieName}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`);
+                json(response, 200, {
+                    csrf,
+                    project: options.application.registry.project,
+                    worktree: options.application.registry.worktreeInfo,
+                });
+                return;
+            }
+            if (url.pathname.startsWith("/api/")) {
+                const cookie = request.headers.cookie?.split(";").map((value) => value.trim())
+                    .find((value) => value.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
+                if (!matches(cookie, sessionToken)) throw new FactoryError("session_required", "Reload the local application to establish a session.", 401);
+                if (request.method === "GET" && url.pathname === "/api/events") {
+                    request.setTimeout(0);
+                    response.setTimeout(0);
+                    request.socket?.setKeepAlive?.(true);
+                    response.writeHead(200, {
+                        "Content-Type": "text/event-stream; charset=utf-8",
+                        "Cache-Control": "no-cache, no-store, must-revalidate",
+                        "Connection": "keep-alive",
+                        "X-Accel-Buffering": "no",
+                    });
+                    response.flushHeaders();
+                    sseClients.add(response);
+                    releaseInFlight();
+                    response.write(`event: connected\ndata: ${JSON.stringify({ timestamp: new Date().toISOString(), port: boundPort })}\n\n`);
+                    const cleanup = () => { sseClients.delete(response); };
+                    request.on("close", cleanup);
+                    response.on("close", cleanup);
+                } else if (request.method === "GET" && url.pathname === "/api/features") {
                 const rawFeatures = url.searchParams.get("cached") === "1"
                     ? options.application.cachedFeatures()
                     : await options.application.features();
@@ -647,6 +937,9 @@ export async function startServer(options: {
             "Cache-Control": "no-store",
         });
         response.end(readFileSync(resolved));
+        } finally {
+            releaseInFlight();
+        }
     }
 
     const server = http.createServer((request, response) => {
@@ -703,30 +996,71 @@ export async function startServer(options: {
     boundPort = address.port;
     origin = `http://127.0.0.1:${address.port}`;
     cookieName = `software_factory_${address.port}`;
+    if (lockPath) {
+        writeStudioInstanceLock(lockPath, {
+            pid: process.pid,
+            port: address.port,
+            url: origin,
+            projectId: identity.projectId,
+            workspace: identity.workspace,
+            workspaceHash: wsHash,
+            databasePath: identity.databasePath,
+            databaseHash: dbHash,
+            startedAt,
+        });
+    }
+    const drainTimeoutMs = Math.max(0, options.drainTimeoutMs ?? 5_000);
+    let closePromise: Promise<void> | null = null;
     return {
         url: origin,
         port: address.port,
         fallbackFrom,
-        close: async () => {
-            closing = true;
-            clearInterval(externalWatchTimer);
-            clearInterval(heartbeatTimer);
-            if (stateDebounceTimer) {
-                clearTimeout(stateDebounceTimer);
-                stateDebounceTimer = null;
-            }
-            offRegistry();
-            offLifecycle();
-            offQa();
-            for (const client of sseClients) {
-                try { client.end(); } catch { /* ignore */ }
-            }
-            sseClients.clear();
-            await new Promise<void>((resolve, reject) => {
-                server.close((error) => error ? reject(error) : resolve());
-                server.closeAllConnections();
-            });
-            await qaService.close();
+        reused: false,
+        close: () => {
+            if (closePromise) return closePromise;
+            closePromise = (async () => {
+                closing = true;
+                clearInterval(externalWatchTimer);
+                clearInterval(heartbeatTimer);
+                if (stateDebounceTimer) {
+                    clearTimeout(stateDebounceTimer);
+                    stateDebounceTimer = null;
+                }
+                offRegistry();
+                offLifecycle();
+                offQa();
+                for (const client of sseClients) {
+                    try { client.end(); } catch { /* ignore */ }
+                }
+                sseClients.clear();
+                if (inFlightRequests > 0 && drainTimeoutMs > 0) {
+                    await new Promise<void>((resolve) => {
+                        let settled = false;
+                        const done = () => {
+                            if (settled) return;
+                            settled = true;
+                            clearTimeout(timer);
+                            drainResolvers.delete(done);
+                            resolve();
+                        };
+                        const timer = setTimeout(done, drainTimeoutMs);
+                        timer.unref?.();
+                        drainResolvers.add(done);
+                        if (inFlightRequests === 0) done();
+                    });
+                }
+                await new Promise<void>((resolve, reject) => {
+                    if (!server.listening) { resolve(); return; }
+                    server.close((error) => error ? reject(error) : resolve());
+                    server.closeAllConnections();
+                });
+                await qaService.close();
+                if (lockPath) removeStudioInstanceLock(lockPath, process.pid, origin, startedAt);
+            })();
+            return closePromise;
         },
     };
+    } finally {
+        startupClaim?.release();
+    }
 }

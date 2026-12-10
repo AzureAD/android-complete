@@ -2,24 +2,25 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, symlinkSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import type { CopilotSession } from "@github/copilot-sdk";
 import {
-    createPinnedLookup, createReaderTools, FACTORY_CODER, FACTORY_CODE_REVIEWER, FACTORY_DESIGN_AUTHOR, FACTORY_DESIGN_REVIEWER,
+    coderToolNames, coderWriteToolNames, createPinnedLookup, createReaderTools, FACTORY_CODER, FACTORY_CODE_REVIEWER, FACTORY_DESIGN_AUTHOR, FACTORY_DESIGN_REVIEWER,
     FACTORY_PLANNER, FACTORY_RESEARCHER, formatDocumentationBody, isPrivateOrReservedIp,
-    readerAgent, readerAgents, readerToolNames, runReader,
+    readerAgent, readerAgents, readerToolNames, runReader, withCoderWorktreeScope,
 } from "../runtime/reader.ts";
+import { restoreLocalFiles, type LocalBackup } from "../workflows/lifecycle.ts";
 import { blankState } from "../core/lifecycle-store.ts";
 import { actor, fixture, requirements } from "./helpers.ts";
 import { workerGuidance, workerGuidanceFiles } from "../runtime/guidance.ts";
 import { Application } from "../core/application.ts";
 import { sessionConfiguration } from "../runtime/host.ts";
 import { FactoryError } from "../core/contracts.ts";
-import { sourcePin, sourcePins } from "../runtime/sources.ts";
+import { sourcePin, sourcePins, sourceReceipt } from "../runtime/sources.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
@@ -42,7 +43,8 @@ test("workers get only scoped native read tools; host denial is never replaced w
         } } } };
         const tools = createReaderTools(() => f.app, () => session);
         assert.deepEqual(readerAgent.tools, readerToolNames);
-        assert.ok(readerAgents.every((agent) => JSON.stringify(agent.tools) === JSON.stringify(readerToolNames)));
+        assert.ok(readerAgents.every((agent) =>
+            JSON.stringify(agent.tools) === JSON.stringify(agent.name === FACTORY_CODER ? coderToolNames : readerToolNames)));
         assert.ok(!readerAgent.tools?.some((name) => /shell|write|approve|command|task/.test(name)));
         const file = path.join(f.workspace, "A.kt");
         writeFileSync(file, "needle");
@@ -287,7 +289,7 @@ test("Factory design roles load specialist guidance without granting workers mut
     }
     for (const name of [FACTORY_RESEARCHER, FACTORY_DESIGN_AUTHOR, FACTORY_DESIGN_REVIEWER, FACTORY_CODER, FACTORY_CODE_REVIEWER]) {
         const worker = readerAgents.find((candidate) => candidate.name === name)!;
-        assert.deepEqual(worker.tools, readerToolNames);
+        assert.deepEqual(worker.tools, name === FACTORY_CODER ? coderToolNames : readerToolNames);
         assert.match(worker.prompt!, /scoped (?:native|Factory)/);
     }
     assert.match(readerAgents.find((candidate) => candidate.name === FACTORY_RESEARCHER)!.prompt!, /codebase-researcher\.agent\.md/);
@@ -913,5 +915,483 @@ test("software_factory_documentation pins validated DNS addresses across request
         await assert.rejects(() => docTool.handler({ ...scope, url: citedUrl }),
             (err: unknown) => err instanceof FactoryError && err.code === "worker_doc_ssrf_blocked" && err.status === 403);
         assert.equal(observedHops.length, 1);
+    } finally { f.cleanup(); }
+});
+
+test("createReaderTools structuredErrors mode returns actionable ToolResultObject failures instead of throwing", async () => {
+    const f = fixture();
+    try {
+        const feature = f.app.execute({ kind: "create_feature", requestId: "structured-reader-err", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        let throwGeneric = false;
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "ok",
+                },
+            },
+        };
+        const structuredTools = createReaderTools(() => f.app, () => {
+            if (throwGeneric) throw new Error("Session detached unexpectedly.");
+            return session;
+        }, { structuredErrors: true });
+        const defaultTools = createReaderTools(() => f.app, () => session);
+        const readStructured = structuredTools.find((t) => t.name === "software_factory_read")!;
+        const readDefault = defaultTools.find((t) => t.name === "software_factory_read")!;
+
+        const typoId = "11111111-2222-4333-8444-555555555555";
+        const typoResult = await readStructured.handler({
+            featureId: typoId,
+            executionId: execution.id,
+            path: f.workspace,
+        }) as { resultType: string; textResultForLlm: string };
+        assert.equal(typoResult.resultType, "failure");
+        assert.match(typoResult.textResultForLlm, /\[feature_not_found\]/);
+        assert.match(typoResult.textResultForLlm, new RegExp(typoId));
+
+        // Default mode preserves throwing behavior for direct callers/tests
+        await assert.rejects(
+            () => readDefault.handler({ featureId: typoId, executionId: execution.id, path: f.workspace }),
+            (err: unknown) => err instanceof FactoryError && err.code === "feature_not_found",
+        );
+
+        const missingResult = await readStructured.handler({
+            featureId: feature.id,
+            executionId: execution.id,
+            path: path.join(f.workspace, "does-not-exist.kt"),
+        }) as { resultType: string; textResultForLlm: string };
+        assert.equal(missingResult.resultType, "failure");
+        assert.match(missingResult.textResultForLlm, /\[worker_source_missing\]/);
+
+        throwGeneric = true;
+        const genericResult = await readStructured.handler({ path: f.workspace }) as { resultType: string; textResultForLlm: string };
+        assert.equal(genericResult.resultType, "failure");
+        assert.match(genericResult.textResultForLlm, /\[worker_tool_error\] Session detached unexpectedly\./);
+    } finally { f.cleanup(); }
+});
+
+test("reader tools default omitted featureId/executionId to unique active session execution and fail closed on ambiguity or mistyped IDs", async () => {
+    const f = fixture();
+    try {
+        const citedUrl = "https://developer.android.com/spec/default-scope";
+        const feature = f.app.execute({
+            kind: "create_feature",
+            requestId: "scope-default-1",
+            input: { ...requirements(), description: `Follow ${citedUrl}` },
+        }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const file = path.join(f.workspace, "ScopeSample.kt");
+        writeFileSync(file, "class ScopeSample\n");
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "class ScopeSample\n",
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session, {
+            resolveHostAddresses: async () => [{ address: "142.250.190.78", family: 4 }],
+            fetchDocumentation: async () => new Response("Spec ok", { status: 200, headers: { "content-type": "text/plain" } }),
+        });
+        const byName = (name: string) => tools.find((tool) => tool.name === name)!;
+
+        // Schema allows omitting featureId/executionId on all 6 tools
+        for (const tool of tools) {
+            const required = (tool.parameters as { required: string[] }).required;
+            assert.equal(required.includes("featureId"), false, `${tool.name} must not require featureId`);
+            assert.equal(required.includes("executionId"), false, `${tool.name} must not require executionId`);
+        }
+
+        // All 6 tools succeed with both featureId and executionId omitted
+        assert.match(String(await byName("software_factory_read").handler({ path: file })), /ScopeSample/);
+        assert.match(String(await byName("software_factory_find").handler({ path: f.workspace, pattern: "*.kt" })), /ScopeSample/);
+        assert.match(String(await byName("software_factory_search").handler({ path: f.workspace, pattern: "ScopeSample" })), /ScopeSample/);
+        assert.ok(JSON.parse(String(await byName("software_factory_sources").handler({}))));
+        const approval = JSON.parse(String(await byName("software_factory_approval_evidence").handler({})));
+        assert.equal(approval.verified, true);
+        assert.equal(approval.featureId, feature.id);
+        assert.equal(approval.executionId, execution.id);
+        assert.match(String(await byName("software_factory_documentation").handler({ url: citedUrl })), /Spec ok/);
+
+        // Partial omission (only featureId or only executionId) succeeds when matching the unique active execution
+        assert.match(String(await byName("software_factory_read").handler({ featureId: feature.id, path: file })), /ScopeSample/);
+        assert.match(String(await byName("software_factory_read").handler({ executionId: execution.id, path: file })), /ScopeSample/);
+
+        // Mistyped explicit featureId or executionId MUST fail closed (never silently coerced to the active execution)
+        const badFeatureId = "deadbeef-0000-0000-0000-000000000000";
+        await assert.rejects(
+            () => byName("software_factory_read").handler({ featureId: badFeatureId, executionId: execution.id, path: file }),
+            (err: unknown) => err instanceof FactoryError && err.code === "feature_not_found" && err.message.includes(badFeatureId),
+        );
+        await assert.rejects(
+            () => byName("software_factory_read").handler({ featureId: badFeatureId, path: file }),
+            (err: unknown) => err instanceof FactoryError && err.code === "feature_not_found" && err.message.includes(badFeatureId),
+        );
+        await assert.rejects(
+            () => byName("software_factory_read").handler({ executionId: "bad-exec-id", path: file }),
+            (err: unknown) => err instanceof FactoryError && err.code === "execution_not_found" && err.message.includes("bad-exec-id"),
+        );
+
+        // Two active executions for the same session -> omitting IDs fails closed as ambiguous, explicit IDs still work
+        const feature2 = f.app.execute({ kind: "create_feature", requestId: "scope-default-2", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature2.id, expectedRevision: feature2.current.id }, actor,
+            { granted: true, revisionId: feature2.current.id, actor });
+        const execution2 = f.app.lifecycle.begin(
+            feature2.id,
+            "design",
+            actor,
+            {},
+            {},
+            undefined,
+            { sessionId: execution.sessionId, kind: "chat", established: true },
+        );
+        await assert.rejects(
+            () => byName("software_factory_sources").handler({}),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_scope_ambiguous" && err.status === 409,
+        );
+        assert.ok(JSON.parse(String(await byName("software_factory_sources").handler({ featureId: feature2.id, executionId: execution2.id }))));
+
+        // Zero active executions for the session -> omitting IDs fails closed
+        f.app.lifecycle.store.updateExecution(feature.id, execution.id, { status: "completed" });
+        f.app.lifecycle.store.updateExecution(feature2.id, execution2.id, { status: "completed" });
+        await assert.rejects(
+            () => byName("software_factory_sources").handler({}),
+            (err: unknown) => err instanceof FactoryError && err.code === "worker_scope_unavailable" && err.status === 404,
+        );
+    } finally { f.cleanup(); }
+});
+
+test("worktree-scoped coder write tools fail closed outside scope, edit/write/delete with backups inside scope, and reject unsafe/protected paths", async () => {
+    const f = fixture();
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+    try {
+        git(f.workspace, "init", "--quiet");
+        git(f.workspace, "config", "user.name", "Fixture");
+        git(f.workspace, "config", "user.email", "fixture@example.invalid");
+        const trackedFile = path.join(f.workspace, "Sample.kt");
+        writeFileSync(trackedFile, "class Sample {\n    val x = 1\n}\n");
+        const deleteTarget = path.join(f.workspace, "Obsolete.kt");
+        writeFileSync(deleteTarget, "class Obsolete\n");
+        git(f.workspace, "add", "Sample.kt", "Obsolete.kt");
+        git(f.workspace, "commit", "--quiet", "-m", "Initial commit");
+
+        const feature = f.app.execute({ kind: "create_feature", requestId: "coder-write-scope", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const cleanPins = await sourcePins(f.app.lifecycle);
+        const execution = f.app.lifecycle.begin(feature.id, "check", actor, cleanPins);
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async (args: Parameters<CopilotSession["rpc"]["tools"]["execute"]>[0]) =>
+                        readFileSync(String((args.arguments as Record<string, unknown> | undefined)?.path), "utf8"),
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const byName = (name: string) => tools.find((t) => t.name === name)!;
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        // Session config keeps built-in write/edit/shell excluded while exposing custom coder write tools ONLY to FACTORY_CODER.
+        const cfg = sessionConfiguration(f.workspace, "Coder test");
+        const excluded = Array.isArray(cfg.excludedTools) ? cfg.excludedTools : [];
+        const available = Array.isArray(cfg.availableTools) ? cfg.availableTools : [];
+        assert.ok(excluded.includes("builtin:write"));
+        assert.ok(excluded.includes("builtin:edit"));
+        assert.ok(excluded.includes("builtin:shell"));
+        for (const name of coderWriteToolNames) {
+            assert.ok(available.includes(`custom:${name}`), `availableTools must include custom:${name}`);
+        }
+        for (const agent of readerAgents) {
+            if (agent.name === FACTORY_CODER) assert.deepEqual(agent.tools, coderToolNames);
+            else assert.deepEqual(agent.tools, readerToolNames);
+        }
+
+        // Outside withCoderWorktreeScope, all 3 write tools fail closed with 403 worker_write_denied.
+        for (const [toolName, args] of [
+            ["software_factory_edit_file", { ...scope, writeToken: "invalid", path: "Sample.kt", old_str: "val x = 1", new_str: "val x = 2" }],
+            ["software_factory_write_file", { ...scope, writeToken: "invalid", path: "NewFile.kt", content: "class NewFile\n" }],
+            ["software_factory_delete_file", { ...scope, writeToken: "invalid", path: "Obsolete.kt" }],
+        ] as const) {
+            await assert.rejects(
+                () => byName(toolName).handler(args),
+                (err: unknown) => err instanceof FactoryError && err.status === 403 && err.code === "worker_write_denied",
+                `${toolName} must fail closed outside active coder worktree scope`,
+            );
+        }
+
+        const outsideDir = path.join(f.directory, "outside-escape");
+        mkdirSync(outsideDir, { recursive: true });
+        writeFileSync(path.join(outsideDir, "Secret.txt"), "secret\n");
+        symlinkSync(outsideDir, path.join(f.workspace, "linked-outside"), process.platform === "win32" ? "junction" : "dir");
+
+        const backups = new Map<string, LocalBackup>();
+        await withCoderWorktreeScope(feature.id, execution.id, f.workspace, backups, async (coderScope) => {
+            const authorizedScope = { ...scope, writeToken: coderScope.writeToken };
+
+            // #11: Missing or mismatched writeToken fails closed even while a coder scope is active (blocks parent-session calls).
+            for (const badToken of ["", "wrong-token", coderScope.writeToken.slice(0, -1) + (coderScope.writeToken.endsWith("0") ? "1" : "0")]) {
+                await assert.rejects(
+                    () => byName("software_factory_write_file").handler({ ...scope, writeToken: badToken, path: "Spoofed.kt", content: "blocked\n" }),
+                    (err: unknown) => err instanceof FactoryError && err.status === 403 && err.code === "worker_write_denied",
+                    `Must reject write with invalid writeToken=${JSON.stringify(badToken)}`,
+                );
+            }
+
+            // Happy paths: edit, create in subdir, delete, and read inside active coder scope without spurious source_drift.
+            await byName("software_factory_edit_file").handler({
+                ...authorizedScope, path: "Sample.kt", old_str: "val x = 1", new_str: "val x = 2",
+            });
+            assert.equal(readFileSync(trackedFile, "utf8"), "class Sample {\n    val x = 2\n}\n");
+
+            const readAfterEdit = String(await byName("software_factory_read").handler({ ...scope, path: trackedFile }));
+            assert.match(readAfterEdit, /val x = 2/);
+
+            await byName("software_factory_write_file").handler({
+                ...authorizedScope, path: "sub/Created.kt", content: "class Created\n",
+            });
+            assert.equal(readFileSync(path.join(f.workspace, "sub", "Created.kt"), "utf8"), "class Created\n");
+
+            await byName("software_factory_delete_file").handler({ ...authorizedScope, path: "Obsolete.kt" });
+            assert.equal(existsSync(deleteTarget), false);
+
+            // Missing or ambiguous edit matches fail cleanly.
+            await assert.rejects(
+                () => byName("software_factory_edit_file").handler({ ...authorizedScope, path: "Sample.kt", old_str: "does not exist", new_str: "nope" }),
+                (err: unknown) => err instanceof FactoryError && err.code === "worker_edit_not_found",
+            );
+
+            // Reject traversal, absolute escapes, .git/, symlink escapes, local.properties, gradle.properties, and protected CI/quality paths.
+            for (const badPath of [
+                "../escape.kt",
+                path.join(outsideDir, "Secret.txt"),
+                ".git/config",
+                "linked-outside/Secret.txt",
+                "local.properties",
+                "sub/gradle.properties",
+                ".github/workflows/ci.yml",
+                ".pipelines/pr.yml",
+                "config/detekt/detekt.yml",
+            ]) {
+                await assert.rejects(
+                    () => byName("software_factory_write_file").handler({ ...authorizedScope, path: badPath, content: "blocked\n" }),
+                    (err: unknown) => err instanceof FactoryError && err.status === 403,
+                    `Must reject write to ${badPath}`,
+                );
+            }
+        });
+
+        // #12: Explicitly authorized pipeline work permits protected CI/pipeline paths while still blocking .git/ and local.properties.
+        const pipelineBackups = new Map<string, LocalBackup>();
+        await withCoderWorktreeScope(feature.id, execution.id, f.workspace, { backups: pipelineBackups, allowPipelineEdits: true }, async (coderScope) => {
+            const authorizedScope = { ...scope, writeToken: coderScope.writeToken };
+            await byName("software_factory_write_file").handler({
+                ...authorizedScope, path: ".github/workflows/ci.yml", content: "name: CI\n",
+            });
+            assert.equal(readFileSync(path.join(f.workspace, ".github", "workflows", "ci.yml"), "utf8"), "name: CI\n");
+            for (const stillBlocked of [".git/config", "local.properties", "../escape.kt"]) {
+                await assert.rejects(
+                    () => byName("software_factory_write_file").handler({ ...authorizedScope, path: stillBlocked, content: "blocked\n" }),
+                    (err: unknown) => err instanceof FactoryError && err.status === 403,
+                );
+            }
+        });
+        restoreLocalFiles(f.workspace, pipelineBackups);
+        assert.equal(existsSync(path.join(f.workspace, ".github", "workflows", "ci.yml")), false);
+
+        // #11: runReader injects writeToken ONLY for FACTORY_CODER, never for read-only roles.
+        const capturedPrompts: Record<string, string> = {};
+        const captureContext = {
+            agent: async (prompt: string, opts?: { agent?: string }) => {
+                capturedPrompts[opts?.agent || "unknown"] = prompt;
+                return "ok";
+            },
+        };
+        await withCoderWorktreeScope(feature.id, execution.id, f.workspace, new Map<string, LocalBackup>(), async (coderScope) => {
+            await runReader(captureContext, feature.id, execution.id, "edit files", { label: "coder-check", agent: FACTORY_CODER });
+            await runReader(captureContext, feature.id, execution.id, "review files", { label: "reviewer-check", agent: FACTORY_CODE_REVIEWER });
+            assert.ok(capturedPrompts[FACTORY_CODER]!.includes(coderScope.writeToken), "FACTORY_CODER must receive active writeToken");
+            assert.equal(capturedPrompts[FACTORY_CODE_REVIEWER]!.includes(coderScope.writeToken), false, "Read-only agents must NEVER receive writeToken");
+        });
+
+        // Scope clears immediately after withCoderWorktreeScope exits.
+        await assert.rejects(
+            () => byName("software_factory_write_file").handler({ ...scope, writeToken: "expired", path: "AfterScope.kt", content: "blocked\n" }),
+            (err: unknown) => err instanceof FactoryError && err.status === 403 && err.code === "worker_write_denied",
+        );
+
+        // Recorded backups restore the worktree cleanly to its exact pre-edit state.
+        assert.ok(backups.has("Sample.kt") && backups.has("sub/Created.kt") && backups.has("Obsolete.kt"));
+        restoreLocalFiles(f.workspace, backups);
+        assert.equal(readFileSync(trackedFile, "utf8"), "class Sample {\n    val x = 1\n}\n");
+        assert.equal(existsSync(path.join(f.workspace, "sub", "Created.kt")), false);
+        assert.equal(readFileSync(deleteTarget, "utf8"), "class Obsolete\n");
+    } finally { f.cleanup(); }
+});
+
+test("reader blocks direct reads and filters workspace-rooted glob/grep from non-Git and skipped optional reference repositories", async () => {
+    const f = fixture();
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    try {
+        git(f.workspace, "init", "--quiet", "-b", "dev");
+        git(f.workspace, "config", "user.name", "Fixture");
+        git(f.workspace, "config", "user.email", "fixture@example.invalid");
+        writeFileSync(path.join(f.workspace, ".gitignore"), "non-git-ref/\nskipped-ref/\n");
+        writeFileSync(path.join(f.workspace, "Allowed.kt"), "class Allowed { val secret = 1 }\n");
+        git(f.workspace, "add", ".");
+        git(f.workspace, "commit", "--quiet", "-m", "init");
+
+        // 1. Non-Git optional reference directory inside workspace (optionalRepositorySourceRoot returns null).
+        const nonGitRefDir = path.join(f.workspace, "non-git-ref");
+        mkdirSync(nonGitRefDir, { recursive: true });
+        const nonGitSecretFile = path.join(nonGitRefDir, "SecretSpec.md");
+        writeFileSync(nonGitSecretFile, "CONFIDENTIAL_NON_GIT_TOKEN\n");
+
+        // 2. Corrupt/skipped optional Git reference directory (corrupt .git pointer so sourcePins skips it).
+        const skippedRefDir = path.join(f.workspace, "skipped-ref");
+        mkdirSync(skippedRefDir, { recursive: true });
+        writeFileSync(path.join(skippedRefDir, ".git"), "gitdir: /nonexistent/corrupt/gitdir\n");
+        const skippedSecretFile = path.join(skippedRefDir, "CorruptSpec.md");
+        writeFileSync(skippedSecretFile, "CONFIDENTIAL_SKIPPED_TOKEN\n");
+
+        f.app.lifecycle.configure({
+            repositories: {
+                root: { provider: "github", hostname: "github.com", slug: "example/root", baseBranch: "dev", account: "u", localPath: "." },
+            },
+            referenceRepositories: {
+                nonGitRef: { provider: "github", hostname: "github.com", slug: "example/non-git-ref", baseBranch: "dev", account: "u", localPath: "non-git-ref" },
+                skippedRef: { provider: "github", hostname: "github.com", slug: "example/skipped-ref", baseBranch: "dev", account: "u", localPath: "skipped-ref" },
+            },
+            boards: { organization: "example", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+        }, actor);
+
+        const feature = f.app.execute({ kind: "create_feature", requestId: "block-optional-refs", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const pins = await sourcePins(f.app.lifecycle);
+        assert.equal(pins[realpathSync(nonGitRefDir)], undefined);
+        assert.equal(pins[realpathSync(skippedRefDir)], undefined);
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor, pins);
+
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async (call: Parameters<CopilotSession["rpc"]["tools"]["execute"]>[0]) => {
+                        if (call.name === "glob") {
+                            return [
+                                "Allowed.kt",
+                                "non-git-ref/SecretSpec.md",
+                                "skipped-ref/CorruptSpec.md",
+                            ].join("\n");
+                        }
+                        if (call.name === "grep") {
+                            return [
+                                "Allowed.kt:1:class Allowed { val secret = 1 }",
+                                "non-git-ref/SecretSpec.md:1:CONFIDENTIAL_NON_GIT_TOKEN",
+                                "skipped-ref/CorruptSpec.md:1:CONFIDENTIAL_SKIPPED_TOKEN",
+                            ].join("\n");
+                        }
+                        return "unused";
+                    },
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const readTool = tools.find((tool) => tool.name === "software_factory_read")!;
+        const findTool = tools.find((tool) => tool.name === "software_factory_find")!;
+        const searchTool = tools.find((tool) => tool.name === "software_factory_search")!;
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        // Direct view inside non-Git optional reference directory must fail closed with source_repository_unpinned (409).
+        await assert.rejects(
+            () => readTool.handler({ ...scope, path: nonGitSecretFile }),
+            (err: unknown) => err instanceof FactoryError && err.code === "source_repository_unpinned" && err.status === 409,
+        );
+        // Direct view inside skipped optional reference directory must also fail closed with source_repository_unpinned (409).
+        await assert.rejects(
+            () => readTool.handler({ ...scope, path: skippedSecretFile }),
+            (err: unknown) => err instanceof FactoryError && err.code === "source_repository_unpinned" && err.status === 409,
+        );
+
+        // Workspace-rooted glob must never leak paths from non-Git or skipped optional references.
+        const globOut = String(await findTool.handler({ ...scope, path: f.workspace, pattern: "**/*" }));
+        assert.match(globOut, /Allowed\.kt/);
+        assert.doesNotMatch(globOut, /SecretSpec\.md|non-git-ref/);
+        assert.doesNotMatch(globOut, /CorruptSpec\.md|skipped-ref/);
+        assert.match(globOut, /Omitted 2 paths/);
+
+        // Workspace-rooted grep must never leak content or paths from non-Git or skipped optional references.
+        const grepOut = String(await searchTool.handler({ ...scope, path: f.workspace, pattern: "TOKEN|Allowed" }));
+        assert.match(grepOut, /Allowed\.kt:1:class Allowed/);
+        assert.doesNotMatch(grepOut, /CONFIDENTIAL_NON_GIT_TOKEN|SecretSpec\.md|non-git-ref/);
+        assert.doesNotMatch(grepOut, /CONFIDENTIAL_SKIPPED_TOKEN|CorruptSpec\.md|skipped-ref/);
+        assert.match(grepOut, /Omitted 2 matches/);
+    } finally { f.cleanup(); }
+});
+
+test("sourcePins recomputes surviving optional pins against final skippedOptionalRoots so nested corrupt optional checkout causes zero source_drift", async () => {
+    const f = fixture();
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    try {
+        git(f.workspace, "init", "--quiet", "-b", "dev");
+        git(f.workspace, "config", "user.name", "Fixture");
+        git(f.workspace, "config", "user.email", "fixture@example.invalid");
+        writeFileSync(path.join(f.workspace, ".gitignore"), "opt-a/\n");
+        writeFileSync(path.join(f.workspace, "Root.kt"), "class Root\n");
+        git(f.workspace, "add", ".");
+        git(f.workspace, "commit", "--quiet", "-m", "root init");
+
+        // Optional checkout A is a valid Git repository containing a nested corrupt optional checkout B.
+        const optA = path.join(f.workspace, "opt-a");
+        mkdirSync(optA, { recursive: true });
+        git(optA, "init", "--quiet", "-b", "dev");
+        git(optA, "config", "user.name", "Fixture");
+        git(optA, "config", "user.email", "fixture@example.invalid");
+        const optAFile = path.join(optA, "A.kt");
+        writeFileSync(optAFile, "class A\n");
+        git(optA, "add", "A.kt");
+        git(optA, "commit", "--quiet", "-m", "init A");
+
+        const optB = path.join(optA, "nested-corrupt-b");
+        mkdirSync(path.join(optB, ".git"), { recursive: true });
+        writeFileSync(path.join(optB, "Broken.kt"), "class Broken\n");
+
+        f.app.lifecycle.configure({
+            repositories: {
+                root: { provider: "github", hostname: "github.com", slug: "example/root", baseBranch: "dev", account: "u", localPath: "." },
+            },
+            referenceRepositories: {
+                optA: { provider: "github", hostname: "github.com", slug: "example/opt-a", baseBranch: "dev", account: "u", localPath: "opt-a" },
+                optB: { provider: "github", hostname: "github.com", slug: "example/opt-b", baseBranch: "dev", account: "u", localPath: "opt-a/nested-corrupt-b" },
+            },
+            boards: { organization: "example", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+        }, actor);
+
+        const feature = f.app.execute({ kind: "create_feature", requestId: "nested-optional-pin", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+
+        const pins = await sourcePins(f.app.lifecycle);
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor, pins);
+
+        const receipt = await sourceReceipt(f.app.lifecycle, execution, optAFile);
+        assert.ok(receipt, "sourceReceipt on surviving optional checkout A must succeed without source_drift");
+        assert.equal(receipt.matchesAdmission, true);
     } finally { f.cleanup(); }
 });

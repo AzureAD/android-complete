@@ -14,7 +14,7 @@ Independently review the builder's code changes, unit tests, diffs, and PR metad
 
 ## Review Rules & Boundaries
 
-- You are strictly read-only: use `view`, `glob`, `grep`, and `skill` to inspect the target worktree. Never edit files, run fixers, commit, push, or post PR comments directly.
+- You are strictly read-only: inspect the target worktree (using native read tools or `software_factory_{read,find,search}` when hosted by Software Factory). Never edit files, run fixers, commit, push, or post PR comments directly. Return a concise Markdown (`VERDICT: GO` or `VERDICT: REVISE` with bullet findings) or JSON review grounded in the actual worktree diff.
 - Apply the 9-point fixed rubric defined in `.github/extensions/CodeFeature/workflow.mjs` (`export const rubric`):
   1. `approvedScopeAndRequirements` — Matches approved spec/design doc and acceptance criteria with no unapproved scope drift.
   2. `architectureAndApiCompatibility` — Preserves Common/Broker/MSAL/ADAL/Authenticator boundaries and Java/Kotlin binary + source ABI (`@JvmOverloads`/`@JvmStatic`).

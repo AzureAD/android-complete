@@ -12,6 +12,7 @@ import { runtimeFingerprint } from "./evidence.ts";
 import { parseProgress } from "./progress.ts";
 import { decisionMessage, describeDecision, type DecisionPresentation } from "./decisions.ts";
 import { publishTarget, sharedTarget } from "./shared-contracts.ts";
+import { ensureWorkspaceRepositories } from "../runtime/sources.ts";
 
 export interface PreparedCommand {
     command: Record<string, unknown>; scope: Json; consentKey: string | null; confirmation: string | null; decision: DecisionPresentation | null;
@@ -532,8 +533,11 @@ export async function dispatch(app: Application, input: unknown, actor: Actor, c
             });
             await app.runtime();
             return { feature: jsonValue(app.lifecycle.store.view(id())) };
-        case "preflight":
-            return { providers: await app.lifecycle.provider.preflight(app.lifecycle.configuration()) };
+        case "preflight": {
+            const provisioning = await ensureWorkspaceRepositories(app.lifecycle);
+            const providers = await app.lifecycle.provider.preflight(app.lifecycle.configuration());
+            return { providers, provisioning: jsonValue(provisioning) };
+        }
         case "preview_import": {
             const preview = legacyPreview(command.path);
             return { path: preview.location, hash: preview.hash, features: jsonValue(preview.features.map(({ legacyId, name }) => ({ legacyId, name, requiresExplicitRequirements: true }))) };
