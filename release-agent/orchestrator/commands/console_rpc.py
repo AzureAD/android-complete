@@ -764,24 +764,7 @@ def handle_rpc(
         if not action:
             return {"ok": False, "error": "Unsupported or invalid unblock action"}
         kind = action["type"]
-        notes = []
         if kind == "rerun_step":
-            plan_id = action.get("delete_ado_plan_id")
-            if plan_id:
-                from tools import pipelines as P, testplans as T
-                ok_get, pdata, _ = P._ado_rest_get(
-                    f"{T.ORG}/{T.PROJECT}/_apis/testplan/plans/{plan_id}?api-version=7.1", 30
-                )
-                pname = str((pdata or {}).get("name") or "") if ok_get and isinstance(pdata, dict) else ""
-                if "[TEST]" in pname:
-                    ok_del, _, del_detail = P._ado_rest_send(
-                        f"{T.ORG}/{T.PROJECT}/_apis/testplan/plans/{plan_id}?api-version=7.1",
-                        "DELETE", None, 30,
-                    )
-                    if ok_del:
-                        notes.append(f"Deleted partial [TEST] ADO plan {plan_id}.")
-                    else:
-                        notes.append(f"Could not delete [TEST] plan {plan_id}: {del_detail}")
             res = handle_rpc(
                 "rerun_step",
                 {
@@ -820,7 +803,7 @@ def handle_rpc(
             return {"ok": False, "error": f"Action {kind!r} is client-only and cannot be executed server-side"}
         st, orch = C.load_orch(runs_root, release, config_path)
         fresh_audit = HA.audit_release(st, orch=orch, runs_root=runs_root)
-        return {**res, "notes": notes, "audit": fresh_audit}
+        return {**res, "audit": fresh_audit}
 
     return {"ok": False, "error": f"Unknown console RPC method: {method!r}"}
 

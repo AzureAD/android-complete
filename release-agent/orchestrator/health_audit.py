@@ -79,9 +79,6 @@ def sanitize_unblock_action(action: Any) -> dict[str, Any] | None:
                 out["reason"] = str(action["reason"]).strip()[:300]
             if action.get("prior_writer_stopped"):
                 out["prior_writer_stopped"] = True
-            plan_id = action.get("delete_ado_plan_id")
-            if isinstance(plan_id, int) and plan_id > 0:
-                out["delete_ado_plan_id"] = plan_id
         return out
     if kind == "queue_auth_ui_tests":
         return {
@@ -148,30 +145,14 @@ def _check_stuck_running_steps(state: ReleaseState) -> list[dict[str, Any]]:
         note = _step_attr(step, "note") or "none"
         execution = _step_attr(step, "execution") or {}
         is_transactional = isinstance(execution, dict) and execution.get("effect_mode") == "transactional"
-        broker_res = (state.resources or {}).get("broker_test_plan") if key == "bug_bash.clone_plans_broker" else None
-        has_valid_broker_checkpoint = (
-            isinstance(broker_res, dict)
-            and broker_res.get("status") == "created"
-            and bool(broker_res.get("plan_id"))
-            and not any(
-                isinstance(r, dict) and r.get("category") == "Other UI Automation"
-                for r in (((broker_res.get("source") or {}).get("scenario_projection") or {}).get("triage") or [])
-            )
-        )
-        if is_transactional and (has_valid_broker_checkpoint or key != "bug_bash.clone_plans_broker"):
-            ops_n = len((broker_res or {}).get("operations") or {}) if isinstance(broker_res, dict) else 0
-            plan_info = (
-                f" (plan {broker_res.get('plan_id')}, {ops_n} checkpointed op(s))"
-                if isinstance(broker_res, dict) and broker_res.get("plan_id")
-                else ""
-            )
+        if is_transactional:
             findings.append(_finding(
                 f"resumable_running:{key}",
                 "warning",
                 f"Step {sid} paused mid-run with a resumable checkpoint",
                 (
-                    f"{key} was interrupted while running{plan_info}. Its checkpoint is intact — "
-                    "running Drain will resume from the last checkpointed operation without duplicating work."
+                    f"{key} is a transactional step interrupted mid-run. Running Drain will "
+                    "resume from its saved checkpoint without duplicating already-created resources."
                 ),
                 phase=phase,
                 step=sid,
@@ -180,7 +161,7 @@ def _check_stuck_running_steps(state: ReleaseState) -> list[dict[str, Any]]:
                     "label": f"Resume {sid} via Drain",
                     "description": (
                         f"Runs a drain pass so {key} resumes cleanly from its saved checkpoint "
-                        "without discarding already-created ADO resources."
+                        "without discarding already-created external resources."
                     ),
                 },
             ))
@@ -246,57 +227,6 @@ def _check_blocked_steps(state: ReleaseState) -> list[dict[str, Any]]:
             note or f"{key} is blocked and cannot advance until unblocked.",
             phase=phase,
             step=sid,
-            unblock_action=action,
-        ))
-    return findings
-
-
-def _check_stale_broker_plan(state: ReleaseState) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-    res = (state.resources or {}).get("broker_test_plan")
-    if not isinstance(res, dict):
-        return findings
-    plan_id = res.get("plan_id")
-    status = res.get("status")
-    source = res.get("source") if isinstance(res.get("source"), dict) else {}
-    sp = source.get("scenario_projection") if isinstance(source.get("scenario_projection"), dict) else {}
-    triage = sp.get("triage") if isinstance(sp.get("triage"), list) else []
-    other_ui = sum(1 for row in triage if isinstance(row, dict) and row.get("category") == "Other UI Automation")
-    if other_ui > 0:
-        plan_name = str(res.get("plan_name") or "")
-        action: dict[str, Any] = {
-            "type": "rerun_step",
-            "phase": "bug_bash",
-            "step": "clone_plans_broker",
-            "prior_writer_stopped": True,
-            "reason": (
-                f"Reset Broker plan checkpoint ({plan_id}): {other_ui} UI failure(s) were "
-                "misclassified as 'Other UI Automation'"
-            ),
-            "label": "Reset & Rerun clone_plans_broker",
-            "description": (
-                "Clears the stale broker_test_plan checkpoint so clone_plans_broker rebuilds with "
-                "the fixed UI Automation category and ADO configs (292/294/328)."
-            ),
-        }
-        if isinstance(plan_id, int) and plan_id > 0 and "[TEST]" in plan_name:
-            action["delete_ado_plan_id"] = plan_id
-            action["label"] = f"Delete [TEST] Plan {plan_id} & Reset Broker Clone"
-            action["description"] = (
-                f"Deletes the partial [TEST] ADO plan {plan_id} and resets clone_plans_broker so "
-                "Auto-Drain creates a clean plan with the fixed UI Automation configs."
-            )
-        findings.append(_finding(
-            "stale_broker_plan_other_ui",
-            "warning",
-            f"Broker plan {plan_id or '?'} has {other_ui} misrouted 'Other UI Automation' failure(s)",
-            (
-                f"resources.broker_test_plan (status={status}, plan_id={plan_id}) contains "
-                f"{other_ui} failure(s) bucketed under 'Other UI Automation'. Resetting "
-                "clone_plans_broker will re-classify them with the updated route_suite parser."
-            ),
-            phase="bug_bash",
-            step="clone_plans_broker",
             unblock_action=action,
         ))
     return findings
@@ -570,6 +500,39 @@ def _collect_phase_metrics(state: ReleaseState) -> dict[str, Any]:
     return {"phase2": phase2, "phase3": phase3}
 
 
+def _collect_active_step_knowledge(steps_summary: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Load canonical step KNOWLEDGE for running/blocked/in_flight steps so Copilot AI
+    reasons from repository knowledge rather than hardcoded audit special cases."""
+    import steps as _steps
+
+    out: dict[str, dict[str, Any]] = {}
+    for entry in steps_summary:
+        if entry.get("status") not in ("running", "blocked", "in_flight", "gate"):
+            continue
+        key = str(entry.get("step") or "")
+        if "." not in key:
+            continue
+        phase, sid = key.split(".", 1)
+        try:
+            mod = _steps.get_step(phase, sid)
+        except Exception:
+            mod = None
+        know = getattr(mod, "KNOWLEDGE", None) if mod else None
+        if not isinstance(know, dict):
+            continue
+        faqs = [
+            {"q": f.get("q"), "a": str(f.get("a") or "")[:320]}
+            for f in (know.get("faqs") or [])[:6]
+            if isinstance(f, dict) and f.get("q")
+        ]
+        out[key] = {
+            "summary": str(know.get("summary") or "")[:240],
+            "how": str(know.get("how") or "")[:600],
+            "faqs": faqs,
+        }
+    return out
+
+
 def build_audit_prompt(
     state: ReleaseState,
     deterministic_findings: list[dict[str, Any]],
@@ -618,6 +581,7 @@ def build_audit_prompt(
         "metrics": _collect_phase_metrics(state),
         "task_attempts": _collect_task_attempts_summary(state),
         "steps": active_or_done_steps,
+        "step_knowledge": _collect_active_step_knowledge(active_or_done_steps),
         "invalidated_pending_summary": invalidated_by_reason,
         "deterministic_findings": deterministic_findings,
         "recent_drains": recent_drains or [],
@@ -697,7 +661,6 @@ def audit_release(
     findings: list[dict[str, Any]] = []
     findings.extend(_check_stuck_running_steps(state))
     findings.extend(_check_blocked_steps(state))
-    findings.extend(_check_stale_broker_plan(state))
     findings.extend(_check_auth_apk_binding(state))
     findings.extend(_check_ui_assignment_errors(state))
     if orch is not None:

@@ -38,29 +38,8 @@ def test_audit_recommends_resume_via_drain_for_valid_transactional_broker_checkp
     f = out["findings"][0]
     assert f["id"] == "resumable_running:bug_bash.clone_plans_broker"
     assert f["unblock_action"]["type"] == "drain"
-
-
-def test_audit_flags_stale_broker_plan_other_ui_and_only_deletes_test_plans():
-    st = ReleaseState(release_id="2026-12-07", owner_email="owner@microsoft.com")
-    st.resources["broker_test_plan"] = {
-        "status": "created",
-        "plan_id": 3848439,
-        "plan_name": "[TEST] Android Monthly Release - Dec 2026",
-        "source": {
-            "scenario_projection": {
-                "triage": [{"category": "Other UI Automation"}, {"category": "Unit Tests"}],
-            }
-        },
-    }
-    out = HA.audit_release(st)
-    f = next(x for x in out["findings"] if x["id"] == "stale_broker_plan_other_ui")
-    assert f["unblock_action"]["delete_ado_plan_id"] == 3848439
-
-    # Production plan name must NOT attach delete_ado_plan_id
-    st.resources["broker_test_plan"]["plan_name"] = "Android Monthly Release - Dec 2026"
-    out_prod = HA.audit_release(st)
-    f_prod = next(x for x in out_prod["findings"] if x["id"] == "stale_broker_plan_other_ui")
-    assert "delete_ado_plan_id" not in f_prod["unblock_action"]
+    assert '"step_knowledge"' in out["ai_prompt"]
+    assert "do NOT Reset & Rerun" in out["ai_prompt"]
 
 
 def test_audit_flags_auth_apk_mismatch_and_assignment_errors():

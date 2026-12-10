@@ -971,9 +971,6 @@ export class ReleaseBridge extends EventEmitter {
       if (type === 'rerun_step') {
         if (action.reason) out.reason = String(action.reason).trim().slice(0, 300);
         if (action.prior_writer_stopped) out.prior_writer_stopped = true;
-        if (Number.isInteger(action.delete_ado_plan_id) && action.delete_ado_plan_id > 0) {
-          out.delete_ado_plan_id = action.delete_ado_plan_id;
-        }
       }
       return out;
     }

@@ -265,4 +265,11 @@ KNOWLEDGE = {'summary': "Build this release's Broker test plan: manual suites pl
                 'then resumes next. A bound plan cannot be silently switched because '
                 'downstream results/assignments may already refer to it. Duplicate-plan '
                 'deletion is a separate owner-approved action; never delete the shared case '
-                'work items.'}]}
+                'work items.'},
+          {'q': 'What if clone_plans_broker is interrupted mid-run or times out?',
+           'a': 'If resources.broker_test_plan already has a valid plan_id and checkpointed '
+                'operations, run Drain to resume from the last checkpoint — do NOT Reset & Rerun, '
+                'which discards the checkpoint and leaves the partial plan orphaned in ADO. Only '
+                'reset/rerun (after owner-approved cleanup of the partial plan in ADO) if the '
+                'frozen source itself is stale or misclassified (for example, UI failures bucketed '
+                'under Other UI Automation instead of UI Automation).'}]}
