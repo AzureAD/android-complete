@@ -10,6 +10,7 @@ import {
     type PlannedItem, type PullRequest, type SessionBinding, type Stage, type WorkflowAdmission, type WorkflowKind, type WorkItem,
 } from "./lifecycle-contracts.ts";
 import { hash, LifecycleStore, now } from "./lifecycle-store.ts";
+import { assertMechanical, deriveRetirementPlan, isEvidenceOnlyDesignAttempt, parseRetirementNote, RETIREMENT_AUTHORIZES, retirementExceptions, retirementReview } from "./retirement.ts";
 import type { Registry } from "./registry.ts";
 import { ExternalProvider } from "../providers/external.ts";
 import type { LocalImplementationInput, Provider } from "../providers/provider.ts";
@@ -69,12 +70,54 @@ export class Lifecycle {
     }
 
     plan(featureId: string): { artifact: Artifact; value: Plan } {
+        if (this.store.onRetirementRoute(featureId)) {
+            const artifact = this.store.latest(featureId, "retirement");
+            if (!artifact) throw new FactoryError("retirement_note_required", "The retirement note is missing or stale for the current requirements and configuration. Save a current note.", 409);
+            const config = this.configuration();
+            const note = parseRetirementNote(artifact.content, config);
+            assertMechanical(note);
+            return { artifact, value: deriveRetirementPlan(note, config, this.store.registry.get(featureId).current.requirements) };
+        }
         const artifact = this.store.latest(featureId, "plan");
         if (!artifact) throw new FactoryError("plan_required", "Generate and review a plan first.", 409);
         return {
             artifact,
             value: parsePlan(artifact.content, this.configuration(), this.store.registry.get(featureId).current.requirements.map((item) => item.id)),
         };
+    }
+
+    /**
+     * Records the short note that replaces design and planning for a mechanical flight removal.
+     * It never creates a design or plan, and cannot be combined with either.
+     */
+    saveRetirementNote(featureId: string, expectedRevision: string, input: unknown): Artifact {
+        const feature = this.store.registry.get(featureId);
+        if (feature.current.id !== expectedRevision) throw new FactoryError("stale_revision", "The feature changed. Read the current scope before saving a retirement note.", 409);
+        if (feature.status !== "ready_for_design") throw new FactoryError("requirements_approval_required", "Review and approve the success criteria before saving a retirement note.", 409);
+        const config = this.configuration();
+        const note = parseRetirementNote(input, config);
+        assertMechanical(note);
+        deriveRetirementPlan(note, config, feature.current.requirements);
+        return this.store.artifact(featureId, "retirement", feature.current.id, note, null, undefined, (state) => {
+            if (state.cancelled || state.completed?.revision === feature.current.id) throw new FactoryError("feature_terminal", "This feature is terminal; a retirement note cannot restart it.", 409);
+            const current = state.artifacts.filter((item) => item.requirementsRevision === feature.current.id && (item.kind === "design" || item.kind === "plan"));
+            const standardIds = new Set(current.map((item) => item.id));
+            if (current.some((item) => !isEvidenceOnlyDesignAttempt(item)) ||
+                state.decisions.some((item) => item.approved && (item.stage === "design" || item.stage === "plan") && standardIds.has(item.targetId))) {
+                throw new FactoryError("standard_route_active", "This feature already has a design or plan. Use the standard route, or create a successor for the retirement route.", 409);
+            }
+            const active = state.executions.find((item) => ["starting", "running", "paused"].includes(item.status));
+            if (active) throw new FactoryError("execution_exists", `Use or finish the existing ${active.status} execution ${active.id} before saving a retirement note.`, 409);
+            const noteIds = new Set(state.artifacts.filter((item) => item.kind === "retirement" && item.requirementsRevision === feature.current.id).map((item) => item.id));
+            if (state.operations.some((item) => noteIds.has(item.planId))) {
+                throw new FactoryError("retirement_note_locked", "Remote work was already created from an earlier note. Reconcile it instead of replacing the note.", 409);
+            }
+        });
+    }
+
+    /** True while the approval that authorizes the work set is current: the note on the retirement route, the reviewed plan otherwise. */
+    private basisApproved(featureId: string): boolean {
+        return this.gate(featureId, this.store.onRetirementRoute(featureId) ? "retirement" : "plan").approved;
     }
 
     private workItems(featureId: string, planId: string): WorkItem[] {
@@ -109,7 +152,7 @@ export class Lifecycle {
         const pr = await this.provider.inspectPr(repo, number, itemId);
         if (!pr.workItemIds.includes(workItem.adoId) || pr.baseBranch !== repo.baseBranch) throw new FactoryError("wrong_pr_link", "The PR does not link to this exact work item/base branch.", 409);
         this.store.change(featureId, (state) => {
-            if (this.store.latest(featureId, "plan")?.id !== artifact.id) throw new FactoryError("stale_scope", "The plan changed before PR association.", 409);
+            if (this.store.basis(featureId)?.id !== artifact.id) throw new FactoryError("stale_scope", "The approved work set changed before PR association.", 409);
             state.prBindings.push({ planId: artifact.id, itemId, number, actor });
             this.store.event(state, "canonical_pr_associated", `${itemId}:${number}`);
         });
@@ -258,7 +301,7 @@ export class Lifecycle {
 
     monitor(featureId: string): MonitorReport | null {
         const artifact = this.store.latest(featureId, "monitor");
-        const plan = this.store.latest(featureId, "plan");
+        const plan = this.store.basis(featureId);
         if (!artifact || artifact.parentId !== plan?.id) return null;
         return parseMonitor(artifact.content);
     }
@@ -278,7 +321,18 @@ export class Lifecycle {
             const packet = object(artifact.content, "Design packet");
             if (!isDesignReadyRecommendation(packet.recommendation)) blockers.push("The independent design gate has not reached Ready for human review.");
             scope = { requirementsRevision: feature.current.id, designId: artifact.id, packet: artifact.content };
+        } else if (stage === "retirement") {
+            const artifact = this.store.latest(featureId, "retirement");
+            if (!artifact) throw new FactoryError("retirement_note_required", "Save a current retirement note for this feature first.", 409);
+            if (!config) throw new FactoryError("configuration_required", "Configure external targets before approving operations.", 409);
+            targetId = artifact.id;
+            const note = parseRetirementNote(artifact.content, config.value);
+            blockers.push(...retirementExceptions(note).map((reason) => `Full design is required: ${reason}`));
+            const derived = deriveRetirementPlan(note, config.value, feature.current.requirements);
+            scope = { requirementsRevision: feature.current.id, noteId: artifact.id, noteHash: artifact.hash, configurationId: config.id,
+                note: retirementReview(note), items: jsonValue(derived.items), effect: RETIREMENT_AUTHORIZES };
         } else if (stage === "plan") {
+            if (this.store.onRetirementRoute(featureId)) throw new FactoryError("retirement_route_active", "This feature uses the flight-retirement route; it has no plan stage.", 409);
             const plan = this.plan(featureId);
             targetId = plan.artifact.id;
             const parent = this.gate(featureId, "design");
@@ -293,9 +347,10 @@ export class Lifecycle {
             if (plan.value.blockingUnknowns.length) blockers.push(...plan.value.blockingUnknowns);
             const items = this.workItems(featureId, targetId);
             if (stage === "backlog") {
-                const parent = this.gate(featureId, "plan");
-                if (!parent.approved) blockers.push("Approve the exact plan before creating remote work.");
-                const parentDecision = state.decisions.filter((entry) => entry.stage === "plan" && entry.scopeHash === parent.scopeHash).at(-1);
+                const retirementRoute = this.store.onRetirementRoute(featureId);
+                const parent = this.gate(featureId, retirementRoute ? "retirement" : "plan");
+                if (!parent.approved) blockers.push(retirementRoute ? "Approve the exact retirement note before creating remote work." : "Approve the exact plan before creating remote work.");
+                const parentDecision = state.decisions.filter((entry) => entry.stage === (retirementRoute ? "retirement" : "plan") && entry.scopeHash === parent.scopeHash).at(-1);
                 for (const field of ["organization", "project", "workItemType"] as const) {
                     if (!config.value.boards[field]) blockers.push(`Configure the ADO boards ${field} before creating remote work.`);
                 }
@@ -305,7 +360,7 @@ export class Lifecycle {
                         blockers.push("Existing work items belong to different board targets. Create an explicitly reviewed successor plan instead of duplicating them.");
                     }
                 }
-                scope = { requirementsRevision: feature.current.id, planId: targetId, planApprovalId: parentDecision?.id || null, configurationId: config.id,
+                scope = { requirementsRevision: feature.current.id, planId: targetId, ...(retirementRoute ? { retirementApprovalId: parentDecision?.id || null } : { planApprovalId: parentDecision?.id || null }), configurationId: config.id,
                     configuration: jsonValue(sharedConfiguration(config.value)), items: jsonValue(plan.value.items),
                     effect: "Create or reconcile these ADO work items and dependency/parent links. Existing items are preserved, not moved or recreated; new settings apply to new objects." };
                 context = { existingWorkItems: jsonValue(items) };
@@ -341,7 +396,7 @@ export class Lifecycle {
             } else {
                 const artifact = this.store.latest(featureId, "monitor");
                 const monitor = this.monitor(featureId);
-                if (!this.gate(featureId, "plan").approved) blockers.push("The current design and plan must remain approved.");
+                if (!this.basisApproved(featureId)) blockers.push(this.store.onRetirementRoute(featureId) ? "The current retirement note must remain approved." : "The current design and plan must remain approved.");
                 targetId = artifact?.id || targetId;
                 if (!monitor?.delivered) blockers.push("Every approved implementation must have a merged PR and completed work item, with passing checks.");
                 if (monitor?.errors.length) blockers.push(...monitor.errors);
@@ -408,6 +463,9 @@ export class Lifecycle {
         const feature = this.store.registry.get(featureId);
         if (kind !== "intake" && feature.status !== "ready_for_design") throw new FactoryError("requirements_approval_required", "Review and approve the success criteria before starting design or delivery.", 409);
         if (kind === "lifecycle") throw new FactoryError("workflow_retired", "The multi-stage lifecycle workflow is retired. Start plan, then explicitly create the approved backlog and dispatch approved work.", 409);
+        if ((kind === "design" || kind === "plan") && this.store.onRetirementRoute(featureId)) {
+            throw new FactoryError("retirement_route_active", "This feature uses the flight-retirement route, which has no design or plan phase. Use the standard route on a separate feature if full design is needed.", 409);
+        }
         if (kind === "plan" && !this.gate(featureId, "design").approved) throw new FactoryError("design_approval_required", "Explicit design approval is required before planning.", 409);
         if (kind === "monitor") this.plan(featureId);
         const resolvedDelivery = kind === "implement" || kind === "monitor"
@@ -515,8 +573,11 @@ export class Lifecycle {
     }
 
     requireDispatchDecision(featureId: string, effectiveDelivery?: DeliverySettings) {
-        if (!this.gate(featureId, "design").approved || !this.gate(featureId, "plan").approved) {
-            throw new FactoryError("upstream_approval_revoked", "Upstream design or plan approval was revoked.", 409);
+        const upstreamApproved = this.store.onRetirementRoute(featureId)
+            ? this.gate(featureId, "retirement").approved
+            : this.gate(featureId, "design").approved && this.gate(featureId, "plan").approved;
+        if (!upstreamApproved) {
+            throw new FactoryError("upstream_approval_revoked", "Upstream design, plan, or retirement-note approval was revoked.", 409);
         }
         const backlogDecision = this.requireGate(featureId, "backlog").decision;
         const { artifact } = this.plan(featureId);
@@ -659,11 +720,11 @@ export class Lifecycle {
                 await this.checkpoint?.(featureId);
                 if (executionId) this.assertActiveExecution(featureId, executionId);
                 if (this.store.registry.get(featureId).current.id !== artifact.requirementsRevision ||
-                    this.store.latest(featureId, "plan")?.id !== artifact.id || this.store.configuration()?.id !== config.id ||
+                    this.store.basis(featureId)?.id !== artifact.id || this.store.configuration()?.id !== config.id ||
                     hash(this.configuration()) !== hash(config.value) ||
                     this.store.state(featureId).cancelled) throw new FactoryError("stale_scope", "The operation scope changed before the provider send.", 409);
                 const decisions = this.store.state(featureId).decisions.filter((entry) => entry.stage === stage && entry.targetId === artifact.id);
-                if (decisions.at(-1)?.approved === false || !this.gate(featureId, "plan").approved) {
+                if (decisions.at(-1)?.approved === false || !this.basisApproved(featureId)) {
                     throw new FactoryError("approval_revoked", "An upstream or operation approval was revoked before send.", 409);
                 }
                 if (stage === "backlog" && this.gate(featureId, "backlog").scopeHash !== decision.scopeHash) {

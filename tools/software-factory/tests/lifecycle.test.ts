@@ -337,7 +337,7 @@ function useCodeFeatureFixtures(h: ReturnType<typeof harness>) {
     };
 }
 
-function approve(app: Application, featureId: string, stage: "design" | "plan" | "backlog" | "dispatch" | "complete") {
+function approve(app: Application, featureId: string, stage: "design" | "plan" | "retirement" | "backlog" | "dispatch" | "complete") {
     const preview = app.lifecycle.gate(featureId, stage);
     return app.lifecycle.decide(featureId, stage, preview.scopeHash, true, { ...actor, reference: randomUUID() });
 }
@@ -1298,6 +1298,97 @@ test("Stage 3 defaults to local coding mode and runs the multi-round builder <->
             assert.ok(declaredImplementPhases.includes(emitted), `undeclared implement phase emitted: ${emitted}`);
         }
         assert.deepEqual(h.phases, declaredImplementPhases);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("a flight-retirement note reaches independently reviewed local coding without any design, plan, or remote dispatch", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "retirement-route", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor, { granted: true, revisionId: feature.current.id, actor });
+        const noExceptions = { apiIpcContractChange: false, behaviorChangeBeyondSwitch: false, addsReplacementSwitch: false, removesIndependentFallback: false, unresolvedDecisions: [] };
+        app.lifecycle.saveRetirementNote(feature.id, feature.current.id, {
+            flights: ["compat_v1_enabled"], repository: "common",
+            permanentBehavior: "The compatible response shape returned while the flight is ON becomes the only behavior.",
+            deletionBoundaries: ["Flight definition compat_v1_enabled", "The OFF-only branch in A.call"],
+            retainedFallbacks: ["The error path for an unavailable provider"],
+            exposureUncertainty: "Production exposure has not been confirmed from this note.",
+            focusedTests: ["A compatibility test"], proposedReviewer: "Example Reviewer",
+            rollbackConfiguration: "Keep the remote configuration entry until older binaries age out.",
+            exceptions: noExceptions, files: ["A.kt"],
+        });
+        assert.equal(app.lifecycle.store.latest(feature.id, "design"), null);
+        assert.equal(app.lifecycle.store.latest(feature.id, "plan"), null);
+
+        // Nothing downstream is reachable before the exact note is approved.
+        assert.equal(app.lifecycle.gate(feature.id, "backlog").ready, false);
+        assert.throws(() => app.lifecycle.begin(feature.id, "implement", actor), FactoryError);
+        approve(app, feature.id, "retirement");
+        approve(app, feature.id, "backlog");
+        await app.lifecycle.backlog(feature.id);
+        assert.equal(provider.creations, 1, "exactly one work item is created for the one derived execution item");
+        assert.throws(() => app.lifecycle.begin(feature.id, "implement", actor), FactoryError, "dispatch needs its own approval");
+        approve(app, feature.id, "dispatch");
+        assert.equal(provider.sends, 0);
+
+        const implementExec = app.lifecycle.begin(feature.id, "implement", actor);
+        const h = harness(app, implementExec);
+        const criteria = app.lifecycle.plan(feature.id).value.items[0]!.acceptanceCriteria;
+        const baseAgent = h.context.agent;
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            h.labels.push(label);
+            if (label === "Factory:coder:FLIGHT-RETIREMENT:round-1") {
+                assert.match(prompt, /Flight definition compat_v1_enabled/, "the coder receives the approved deletion boundaries");
+                assert.match(prompt, /The error path for an unavailable provider/, "the coder receives the retained fallbacks");
+                return { summary: "Remove the retired flight.", files: [{ path: "A.kt", action: "write", content: "class A { fun call() = \"v1\" }\n" }],
+                    testsAddedOrUpdated: ["A compatibility test"], blockingUnknowns: [] };
+            }
+            if (label === "Factory:code-reviewer:FLIGHT-RETIREMENT:round-1") {
+                return { pass: true, summary: "Only the approved flight was removed.", findings: [],
+                    criteria: criteria.map((criterion) => ({ criterion, status: "addressed", evidence: "A.kt inspected against the approved note." })) };
+            }
+            return baseAgent(prompt, options);
+        };
+        useCodeFeatureFixtures(h);
+        const result = object(await finished(app, feature.id, implementExec, () => implementRun(h.context, { provider })), "Implement result");
+        assert.equal(result.outcome, "implementation_reviewed");
+        assert.equal(result.mode, "local");
+        assert.ok(h.labels.includes("Factory:code-reviewer:FLIGHT-RETIREMENT:round-1"), "the independent code reviewer still runs");
+        assert.equal(provider.localPublishes, 1);
+        assert.equal(provider.sends, 0, "local coding never uses remote coding-agent dispatch");
+        assert.equal((result.items as Record<string, unknown>[])[0]?.observerStatus, "ready-for-human-merge");
+        assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), "// baseline\n", "the source checkout is only changed by a reviewed publication");
+
+        // Delivery still needs monitor evidence and a separate human acceptance; there is still no design or plan.
+        assert.equal(app.lifecycle.gate(feature.id, "complete").ready, false);
+        provider.prs.get("FLIGHT-RETIREMENT")!.status = "merged";
+        const monitorExec = app.lifecycle.begin(feature.id, "monitor", actor);
+        const monitor = harness(app, monitorExec);
+        const agent = monitor.context.agent;
+        monitor.context.agent = async (prompt, options) => options?.label?.includes(":validate:FLIGHT-RETIREMENT:")
+            ? { criteria: criteria.map((criterion) => ({ criterion, status: "addressed", evidence: "A.kt and the compatibility test." })) }
+            : agent(prompt, options);
+        await finished(app, feature.id, monitorExec, () => monitorRun(monitor.context, { provider }));
+        const complete = app.lifecycle.gate(feature.id, "complete");
+        assert.equal(complete.ready, true, complete.blockers.join("; "));
+        assert.equal(complete.approved, false, "acceptance is a separate human decision");
+        approve(app, feature.id, "complete");
+        assert.equal(app.lifecycle.gate(feature.id, "complete").approved, true);
+        assert.equal(app.lifecycle.store.latest(feature.id, "design"), null);
+        assert.equal(app.lifecycle.store.latest(feature.id, "plan"), null);
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;

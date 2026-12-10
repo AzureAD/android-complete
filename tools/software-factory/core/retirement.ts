@@ -1,0 +1,176 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+
+import { exactKeys, FactoryError, object, text, type Requirement } from "./contracts.ts";
+import { isDesignReadyRecommendation, parsePlan, strings, type Artifact, type Configuration, type Json, type Plan } from "./lifecycle-contracts.ts";
+
+/**
+ * Flight-retirement route.
+ *
+ * A short, human-approved retirement note replaces the full design and plan phases for a mechanical
+ * flight removal: the currently enabled behavior becomes permanent and only the flag and its dead
+ * OFF-only code are deleted. Anything beyond that must use the standard design/plan route.
+ */
+export const RETIREMENT_ITEM_ID = "FLIGHT-RETIREMENT";
+
+export const RETIREMENT_AUTHORIZES = "Approving this note authorizes only its recorded scope as the implementation specification for a mechanical flight removal. " +
+    "Remote work items, coding, and PR creation need the separate backlog and dispatch approvals. " +
+    "It does not authorize merging, releasing, production configuration changes, approval of any other feature, or deleting a retained fallback.";
+
+const EXCEPTION_KEYS = ["apiIpcContractChange", "behaviorChangeBeyondSwitch", "addsReplacementSwitch", "removesIndependentFallback", "unresolvedDecisions"] as const;
+const NOTE_KEYS = ["flights", "repository", "permanentBehavior", "deletionBoundaries", "retainedFallbacks", "exposureUncertainty", "focusedTests",
+    "proposedReviewer", "rollbackConfiguration", "exceptions", "files", "historicalEnableEvidence", "authorshipContext"];
+
+export interface RetirementNote {
+    flights: string[];
+    repository: string;
+    permanentBehavior: string;
+    deletionBoundaries: string[];
+    retainedFallbacks: string[];
+    exposureUncertainty: string;
+    focusedTests: string[];
+    proposedReviewer: { name: string; assignment: "proposed" };
+    rollbackConfiguration: string;
+    exceptions: {
+        apiIpcContractChange: boolean; behaviorChangeBeyondSwitch: boolean; addsReplacementSwitch: boolean;
+        removesIndependentFallback: boolean; unresolvedDecisions: string[];
+    };
+    files: string[];
+    /** Recorded for the reviewer only. Never verified here and never a gate. */
+    historicalEnableEvidence: { status: "unverified"; detail: string } | { status: "not_provided" };
+    authorshipContext: { status: "unverified"; detail: string } | { status: "not_provided" };
+}
+
+function flag(value: unknown, name: string): boolean {
+    if (typeof value !== "boolean") throw new FactoryError("invalid_retirement_note", `${name} must be explicitly true or false.`);
+    return value;
+}
+
+function unverified(value: unknown, name: string): RetirementNote["historicalEnableEvidence"] {
+    if (value === undefined || value === null || value === "") return { status: "not_provided" };
+    // A saved note is parsed again from its stored form; never upgrade the recorded status.
+    if (typeof value === "object" && !Array.isArray(value)) {
+        const record = object(value, name);
+        exactKeys(record, ["status", "detail"], name);
+        if (record.status === "not_provided" && record.detail === undefined) return { status: "not_provided" };
+        if (record.status === "unverified") return { status: "unverified", detail: text(record.detail, name) };
+        throw new FactoryError("invalid_retirement_note", `${name} can only be recorded as unverified or not provided.`);
+    }
+    return { status: "unverified", detail: text(value, name) };
+}
+
+function reviewer(value: unknown): RetirementNote["proposedReviewer"] {
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+        const record = object(value, "Proposed reviewer");
+        exactKeys(record, ["name", "assignment"], "Proposed reviewer");
+        if (record.assignment !== "proposed") throw new FactoryError("invalid_retirement_note", "A reviewer can only be recorded as proposed, never as an accepted assignment.");
+        return { name: text(record.name, "Proposed reviewer"), assignment: "proposed" };
+    }
+    return { name: text(value, "Proposed reviewer"), assignment: "proposed" };
+}
+
+/** Reasons the removal is not mechanical. An empty list means the note may use the retirement route. */
+export function retirementExceptions(note: RetirementNote): string[] {
+    const reasons: string[] = [];
+    if (note.exceptions.apiIpcContractChange) reasons.push("It changes an API or IPC contract.");
+    if (note.exceptions.behaviorChangeBeyondSwitch) reasons.push("It changes behavior beyond removing the switch.");
+    if (note.exceptions.addsReplacementSwitch) reasons.push("It adds a replacement flight or kill switch.");
+    if (note.exceptions.removesIndependentFallback) reasons.push("It removes an independent capability, error, security, or lifecycle fallback.");
+    for (const decision of note.exceptions.unresolvedDecisions) reasons.push(`Unresolved material decision: ${decision}`);
+    return reasons;
+}
+
+export function assertMechanical(note: RetirementNote): void {
+    const reasons = retirementExceptions(note);
+    if (reasons.length) {
+        throw new FactoryError("full_design_required",
+            `This is not a mechanical flight removal; use the standard design and plan route.\n${reasons.join("\n")}`, 409);
+    }
+}
+
+/**
+ * A design run that stopped at an evidence gate authored no design and is not review-ready. It is retained
+ * history, not a design, so it does not keep a feature off the retirement route. Anything that authored a
+ * design (even a not-ready one) or is missing these exact markers is conservatively treated as a design.
+ */
+export function isEvidenceOnlyDesignAttempt(artifact: Pick<Artifact, "kind" | "content">): boolean {
+    if (artifact.kind !== "design" || artifact.content === null || typeof artifact.content !== "object" || Array.isArray(artifact.content)) return false;
+    const packet = artifact.content;
+    return packet.design === null && packet.reviewReady === false && packet.planningReady !== true && !isDesignReadyRecommendation(packet.recommendation);
+}
+
+export function parseRetirementNote(value: unknown, config: Configuration): RetirementNote {
+    const raw = object(value, "Retirement note");
+    exactKeys(raw, NOTE_KEYS, "Retirement note");
+    const repository = text(raw.repository, "Repository key");
+    if (!Object.hasOwn(config.repositories, repository)) throw new FactoryError("invalid_retirement_note", `Unknown repository: ${repository}.`);
+    const rawExceptions = object(raw.exceptions, "Retirement exceptions");
+    exactKeys(rawExceptions, [...EXCEPTION_KEYS], "Retirement exceptions");
+    const exceptions = {
+        apiIpcContractChange: flag(rawExceptions.apiIpcContractChange, "apiIpcContractChange"),
+        behaviorChangeBeyondSwitch: flag(rawExceptions.behaviorChangeBeyondSwitch, "behaviorChangeBeyondSwitch"),
+        addsReplacementSwitch: flag(rawExceptions.addsReplacementSwitch, "addsReplacementSwitch"),
+        removesIndependentFallback: flag(rawExceptions.removesIndependentFallback, "removesIndependentFallback"),
+        unresolvedDecisions: strings(rawExceptions.unresolvedDecisions, "unresolvedDecisions"),
+    };
+    const flights = strings(raw.flights, "Flights", true);
+    if (new Set(flights).size !== flights.length) throw new FactoryError("invalid_retirement_note", "Flights must be unique.");
+    return {
+        flights, repository,
+        permanentBehavior: text(raw.permanentBehavior, "Behavior becoming permanent"),
+        deletionBoundaries: strings(raw.deletionBoundaries, "Deletion boundaries", true),
+        retainedFallbacks: strings(raw.retainedFallbacks, "Retained fallbacks and contracts", true),
+        exposureUncertainty: text(raw.exposureUncertainty, "Known exposure uncertainty"),
+        focusedTests: strings(raw.focusedTests, "Focused tests", true),
+        proposedReviewer: reviewer(raw.proposedReviewer),
+        rollbackConfiguration: text(raw.rollbackConfiguration, "Rollback and older-binary configuration retention"),
+        exceptions,
+        files: raw.files === undefined ? [] : strings(raw.files, "Expected files"),
+        historicalEnableEvidence: unverified(raw.historicalEnableEvidence, "Historical enable evidence"),
+        authorshipContext: unverified(raw.authorshipContext, "Authorship context"),
+    };
+}
+
+/**
+ * Derives the single execution item from the approved note so the existing backlog, dispatch, coding,
+ * and independent-review machinery runs unchanged. The result is validated like any other plan.
+ */
+export function deriveRetirementPlan(note: RetirementNote, config: Configuration, requirements: Requirement[]): Plan {
+    const flights = note.flights.join(", ");
+    const list = (title: string, entries: string[]) => `${title}:\n${entries.map((entry) => `- ${entry}`).join("\n")}`;
+    const description = [
+        `Mechanical flight retirement of ${flights}. Remove only the flight definition(s), their checks, and the code that runs only when they are OFF. Do not change any other behavior.`,
+        `Behavior that becomes permanent: ${note.permanentBehavior}`,
+        list("Delete exactly", note.deletionBoundaries),
+        list("Retain unchanged", note.retainedFallbacks),
+        `Do not add a replacement flight, kill switch, or configuration toggle. Do not change any API or IPC contract.`,
+        `Rollback and older-binary configuration retention: ${note.rollbackConfiguration}`,
+        `Known exposure uncertainty: ${note.exposureUncertainty}`,
+    ].join("\n\n");
+    return parsePlan({
+        summary: `Mechanical retirement of ${flights} in ${note.repository}.`,
+        items: [{
+            id: RETIREMENT_ITEM_ID, title: `Retire flight${note.flights.length > 1 ? "s" : ""}: ${flights}`,
+            repository: note.repository, description,
+            requirementIds: requirements.map((entry) => entry.id),
+            acceptanceCriteria: [
+                ...requirements.map((entry) => entry.text),
+                `${flights} and the code reachable only when it is OFF are removed exactly within the approved deletion boundaries.`,
+                "Every retained fallback and contract listed in the approved retirement note is unchanged.",
+                "No replacement flight, kill switch, or API/IPC contract change is introduced.",
+            ],
+            dependsOn: [], files: note.files, tests: note.focusedTests,
+        }],
+        blockingUnknowns: [],
+    }, config, requirements.map((entry) => entry.id));
+}
+
+/** Facts the human approver sees. Unknowns stay visible and are never inferred safe. */
+export function retirementReview(note: RetirementNote): Json {
+    return {
+        flights: note.flights, repository: note.repository, permanentBehavior: note.permanentBehavior,
+        deletionBoundaries: note.deletionBoundaries, retainedFallbacks: note.retainedFallbacks,
+        exposureUncertainty: note.exposureUncertainty, focusedTests: note.focusedTests,
+        proposedReviewer: note.proposedReviewer, rollbackConfiguration: note.rollbackConfiguration,
+        historicalEnableEvidence: note.historicalEnableEvidence, authorshipContext: note.authorshipContext,
+    };
+}

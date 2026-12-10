@@ -13,11 +13,12 @@ import { parseProgress } from "./progress.ts";
 import { decisionMessage, describeDecision, type DecisionPresentation } from "./decisions.ts";
 import { publishTarget, sharedTarget } from "./shared-contracts.ts";
 import { ensureWorkspaceRepositories } from "../runtime/sources.ts";
+import { assertMechanical, parseRetirementNote } from "./retirement.ts";
 
 export interface PreparedCommand {
     command: Record<string, unknown>; scope: Json; consentKey: string | null; confirmation: string | null; decision: DecisionPresentation | null;
 }
-const stages = ["design", "plan", "backlog", "dispatch", "complete"];
+const stages = ["design", "plan", "retirement", "backlog", "dispatch", "complete"];
 function limits(value: unknown): ExecutionLimits {
     if (value === undefined) return {};
     const input = object(value, "Limits");
@@ -132,6 +133,19 @@ export function prepare(app: Application, input: unknown): PreparedCommand {
             parseProgress(command.progress);
             break;
         }
+        case "save_retirement_note": {
+            exactKeys(command, ["kind", "featureId", "expectedRevision", "note"], "Command");
+            const feature = app.registry.get(text(command.featureId, "Feature ID"));
+            if (feature.current.id !== text(command.expectedRevision, "Expected revision")) throw new FactoryError("stale_revision", "Read the current feature before saving a retirement note.", 409);
+            if (feature.status !== "ready_for_design") throw new FactoryError("requirements_approval_required", "Review and approve the success criteria before saving a retirement note.", 409);
+            // Mechanical eligibility is decided here so an exception is rejected before anything is stored.
+            assertMechanical(parseRetirementNote(command.note, app.lifecycle.configuration()));
+            scope = {
+                command: jsonValue(command),
+                effect: "Record this note as the current retirement scope. It authorizes nothing until a human approves it. Replaces any earlier note and invalidates its approval.",
+            };
+            break;
+        }
         case "approve_requirements": {
             const parsed = parseCommand(command);
             if (parsed.kind !== "approve_requirements") throw new Error("Approval command mismatch.");
@@ -161,6 +175,9 @@ export function prepare(app: Application, input: unknown): PreparedCommand {
         case "request_revision":
             exactKeys(command, ["kind", "featureId", "stage", "expectedArtifactId", "feedback"], "Command");
             if (!["design", "plan"].includes(String(command.stage))) throw new FactoryError("invalid_stage", "Only design or plan revisions can be requested.");
+            if (app.lifecycle.store.onRetirementRoute(text(command.featureId, "Feature ID"))) {
+                throw new FactoryError("retirement_route_active", "A retirement note has no revision workflow. Save a corrected note instead.", 409);
+            }
             text(command.feedback, "Feedback");
             scope = {
                 command: jsonValue(command),
@@ -223,6 +240,9 @@ export function prepare(app: Application, input: unknown): PreparedCommand {
             if (!["intake", "design", "plan", "implement", "monitor"].includes(String(command.workflow))) throw new FactoryError("invalid_workflow", "Choose intake, design, plan, implement, or monitor. Multi-stage lifecycle runs are retired.");
             const feature = app.registry.get(text(command.featureId, "Feature ID"));
             if (command.workflow !== "intake" && feature.status !== "ready_for_design") throw new FactoryError("approval_required", "Review and approve success criteria before starting design or delivery.", 409);
+            if ((command.workflow === "design" || command.workflow === "plan") && app.lifecycle.store.onRetirementRoute(feature.id)) {
+                throw new FactoryError("retirement_route_active", "This feature uses the flight-retirement route, which has no design or plan phase.", 409);
+            }
             const existingDesign = command.workflow === "design" ? app.lifecycle.store.latest(feature.id, "design") : null;
             if (existingDesign && isDesignReadyRecommendation(object(existingDesign.content, "Design packet").recommendation)) {
                 throw new FactoryError("revision_request_required", "A current design already exists. Request a reviewed revision rather than silently replacing it.", 409);
@@ -425,6 +445,10 @@ export async function dispatch(app: Application, input: unknown, actor: Actor, c
             return { progress: jsonValue(app.lifecycle.reportProgress(id(), text(command.expectedRevision, "Expected revision"),
                 text(command.requestId, "Progress request ID"), command.progress, actor)),
                 feature: jsonValue(app.cachedFeature(id())) };
+        case "save_retirement_note": {
+            const artifact = app.lifecycle.saveRetirementNote(id(), text(command.expectedRevision, "Expected revision"), command.note);
+            return { retirementNote: { id: artifact.id, hash: artifact.hash }, feature: jsonValue(app.lifecycle.store.view(id())) };
+        }
         case "approve_stage":
             if (command.approved === true && app.lifecycle.gate(id(), stage(command.stage)).approved) {
                 return { outcome: "already_approved", feature: jsonValue(app.lifecycle.store.view(id())) };
@@ -527,7 +551,7 @@ export async function dispatch(app: Application, input: unknown, actor: Actor, c
             app.lifecycle.store.change(id(), (state) => {
                 state.schedule = command.minutes === null ? null : {
                     minutes: Number(command.minutes), nextAt: new Date(Date.now() + Number(command.minutes) * 60_000).toISOString(), actor,
-                    scopeHash: hash({ requirementsRevision: app.registry.get(id()).current.id, planId: app.lifecycle.store.latest(id(), "plan")?.id || null,
+                    scopeHash: hash({ requirementsRevision: app.registry.get(id()).current.id, planId: app.lifecycle.store.basis(id())?.id || null,
                         configurationId: app.lifecycle.store.configuration()?.id || null, runtimeFingerprint: runtimeFingerprint() }),
                 };
             });

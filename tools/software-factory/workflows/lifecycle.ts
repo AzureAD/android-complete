@@ -833,9 +833,10 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
         const delivery = deliverySettings(factory.configuration(), execution.delivery);
         const { decision, scope } = factory.requireDispatchDecision(featureId, delivery);
         await factory.repairDispatchStatus(featureId, executionId);
-        const design = factory.store.latest(featureId, "design")!;
-        const compactDesign = compactDesignForDownstream(design.content);
         const { artifact: planArtifact, value: plan } = factory.plan(featureId);
+        // On the retirement route the approved note is the supporting context a design would otherwise provide.
+        const design = factory.store.onRetirementRoute(featureId) ? planArtifact : factory.store.latest(featureId, "design")!;
+        const compactDesign = compactDesignForDownstream(design.content);
         const config = factory.configuration();
         const requirements = factory.store.registry.get(featureId).current;
         const maxRounds = delivery.maxReviewRounds;

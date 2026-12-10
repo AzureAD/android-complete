@@ -7,7 +7,7 @@ import { runtimeReport } from "../core/doctor.ts";
 import type { SessionUiApi } from "@github/copilot-sdk";
 import { requestChanges, requestDecision } from "./confirmation.ts";
 import { hash } from "../core/lifecycle-store.ts";
-import { nextStep, type AvailableGate } from "../core/progress.ts";
+import { gateStages, nextStep, type AvailableGate } from "../core/progress.ts";
 import type { PreparedCommand } from "../core/commands.ts";
 import type { Json, ProgressInput } from "../core/lifecycle-contracts.ts";
 
@@ -216,7 +216,7 @@ export function createChatTools(
         if (!publishedId && (!["approve_requirements", "approve_stage"].includes(String(prepared.command.kind)) ||
             prepared.command.approved === false || typeof prepared.command.featureId !== "string")) return null;
         const id = publishedId || String(prepared.command.featureId);
-        const gates: AvailableGate[] = (["design", "plan", "backlog", "dispatch", "complete"] as const).map((stage) => {
+        const gates: AvailableGate[] = gateStages.map((stage) => {
             try { return { available: true, ...app.lifecycle.gate(id, stage) }; }
             catch (error) {
                 if (!(error instanceof FactoryError) || error.status >= 500) throw error;
@@ -522,7 +522,7 @@ export function createChatTools(
         },
         {
             name: "software_factory_command",
-            description: "Run a Software Factory command. Save private drafts; publish_feature accepts exact keys { kind: \"publish_feature\", featureId, target: { workItemId, ... } or { create: true }, approve?, startDesign?, limits? } (no expectedRevision or requestId). When publishing a design-ready local draft, default to approve: true, startDesign: true on publish_feature (unless the user explicitly asked to only publish without approving or starting design) to immediately present ONE combined confirmation card (\"Publish, approve scope, and start design?\") instead of back-to-back publish_feature -> approve_requirements -> start_workflow cards — never ask a separate \"Publish, approve scope, and start design in one step?\" Yes/No question via ask_user. When the user has not already supplied an ADO Feature ID, ask ONE single-field ask_user string question with oneOf: [{ const: \"create_new\", title: \"Create a new ADO Feature (Recommended)\" }] and default: \"create_new\" (never split into two properties, so the user can either click to create a new Feature or type an existing numeric ADO Feature ID in the custom-answer input on that same screen). Use list_shared_features or open_shared_feature for team continuation. Start intake/design/plan/implement/monitor as separate stage workflows that end before human review. Approve exact scopes, then separately create_backlog or dispatch_work (which defaults to local coding with an independent reviewer loop in this Copilot CLI/app session). Remote dispatch only submits coding tasks; start the implement workflow separately to review available PRs and possibly post feedback. Also revise (request_revision is only for human-directed design/plan feedback, never an unannounced retry after a NO-GO or validation failure—always explain the failure in chat first), recover/release inspected shared claims, control/reconcile runs and import/export. Genuine host confirmation is mandatory for approval, publication and paid work. Use preview and get_feature first.",
+            description: "Run a Software Factory command. Save private drafts; publish_feature accepts exact keys { kind: \"publish_feature\", featureId, target: { workItemId, ... } or { create: true }, approve?, startDesign?, limits? } (no expectedRevision or requestId). When publishing a design-ready local draft, default to approve: true, startDesign: true on publish_feature (unless the user explicitly asked to only publish without approving or starting design) to immediately present ONE combined confirmation card (\"Publish, approve scope, and start design?\") instead of back-to-back publish_feature -> approve_requirements -> start_workflow cards — never ask a separate \"Publish, approve scope, and start design in one step?\" Yes/No question via ask_user. When the user has not already supplied an ADO Feature ID, ask ONE single-field ask_user string question with oneOf: [{ const: \"create_new\", title: \"Create a new ADO Feature (Recommended)\" }] and default: \"create_new\" (never split into two properties, so the user can either click to create a new Feature or type an existing numeric ADO Feature ID in the custom-answer input on that same screen). Use list_shared_features or open_shared_feature for team continuation. Start intake/design/plan/implement/monitor as separate stage workflows that end before human review. For a mechanical flight removal use save_retirement_note and approve its retirement stage instead of design and plan. Approve exact scopes, then separately create_backlog or dispatch_work (which defaults to local coding with an independent reviewer loop in this Copilot CLI/app session). Remote dispatch only submits coding tasks; start the implement workflow separately to review available PRs and possibly post feedback. Also revise (request_revision is only for human-directed design/plan feedback, never an unannounced retry after a NO-GO or validation failure—always explain the failure in chat first), recover/release inspected shared claims, control/reconcile runs and import/export. Genuine host confirmation is mandatory for approval, publication and paid work. Use preview and get_feature first.",
             parameters: schema({ command: { type: "object" } }),
             handler: (args, invocation) => command(object(args, "Arguments").command, invocation),
         },
@@ -533,9 +533,9 @@ export function createChatTools(
             handler: async (args) => {
                 const id = text(object(args, "Arguments").featureId, "Feature ID");
                 const feature = await application().feature(id);
-                return ["design", "plan", "backlog", "dispatch", "complete"].map((stage) => {
+                return gateStages.map((stage) => {
                     if (feature.configurationMismatch) return { available: false, stage, reason: feature.configurationMismatch.message, code: feature.configurationMismatch.code };
-                    try { return { available: true, ...application().lifecycle.gate(id, stage as "design" | "plan" | "backlog" | "dispatch" | "complete") }; }
+                    try { return { available: true, ...application().lifecycle.gate(id, stage) }; }
                     catch (error) {
                         if (!(error instanceof FactoryError)) throw error;
                         return { available: false, stage, reason: error.message };

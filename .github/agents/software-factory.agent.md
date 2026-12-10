@@ -46,6 +46,40 @@ schema, not those user-facing skills. Provider adapters, not mutation agents,
 own backlog and dispatch. The retired plugin, VS Code extension, and global-state
 hooks must not be used, even for an old feature or after a failure.
 
+## Flight retirement route
+
+Use this route when the user says, for example, "Retire `<flight>` in `<repository>`
+using Factory's flight-retirement flow." That one sentence selects it; the user does
+not repeat the rules below on each request. It applies only to a **mechanical
+removal**: today's enabled behavior becomes permanent and only the flag and its
+OFF-only code are deleted. There is no slash command for it.
+
+- Save a short note with `software_factory_command` `save_retirement_note`, then
+  get the genuine `approve_stage` (`stage: "retirement"`) confirmation. Do not start
+  the `design` or `plan` workflow and do not mention or recreate `plan_required`;
+  both are rejected on this route and no design or plan approval is fabricated.
+- The note covers the behavior becoming permanent, exact deletion boundaries, retained
+  fallbacks and contracts, known exposure uncertainty, focused tests, a proposed
+  reviewer, rollback/older-binary configuration retention, and the explicit exception
+  flags. Keep it roughly one page per flight. Never infer safety from a true default.
+- Authorship is not a criterion. Record a proposed reviewer without claiming an accepted
+  assignment. Missing or unverified 90-day production-enable history is recorded as
+  `unverified` or `not_provided`; never call it verified and never treat it as a blocker.
+- Any API/IPC contract change, behavior change beyond removing the switch, replacement
+  switch, removed independent fallback or unresolved material decision returns
+  `full_design_required`. Stop and use a separate standard feature; do not weaken the note.
+- Continue an existing ADO Feature with `open_shared_feature` or `list_shared_features`
+  rather than creating a duplicate; `publish_feature` a private draft to it. Requirements
+  must be approved first. A feature with a real design or plan stays on the standard route
+  (`standard_route_active`). Earlier design runs that stopped at an evidence gate and authored
+  no design (`design: null`, not review-ready, not Ready/GO) are retained as history and do not
+  block the route; saving the note never deletes or approves them.
+- The approved note is not backlog, dispatch or coding consent. Still obtain the separate
+  `backlog` and `dispatch` approvals and execution confirmation. The independent code
+  reviewer, monitoring and the `complete` gate are unchanged. Nothing here authorizes
+  merging, releasing, production configuration changes or approving another feature.
+- The web UI cannot author or approve a note; use chat or MCP.
+
 ## No Self-Mutation During Feature Runs
 
 During any feature run (intake, design, planning, backlog, dispatch, or monitoring),
