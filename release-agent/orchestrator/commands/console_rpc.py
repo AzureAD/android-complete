@@ -567,18 +567,91 @@ def handle_rpc(
             return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
         return {"ok": False, "error": f"Step {phase}.{step} has no executable write command."}
 
+    if method == "queue_auth_ui_tests":
+        from tools import pipelines as P
+
+        with C.state_lock(runs_root, release):
+            st, orch = C.load_orch(runs_root, release, config_path)
+            rcs = (st.pipeline_runs or {}).get("rcs") or []
+            cur = rcs[-1] if rcs and isinstance(rcs[-1], dict) else {}
+            auth_build = ((cur.get("auth") or {}).get("build") or {}) if isinstance(cur.get("auth"), dict) else {}
+            apk_build_id = str(auth_build.get("run_id") or "").strip()
+            apk_build_number = str(auth_build.get("build_number") or "").strip()
+            auth_branch = str((st.versions or {}).get("authenticator") or "").strip()
+            ref = P._auth_build_ref(auth_branch)
+            if not ref or not apk_build_id or not apk_build_number:
+                return {
+                    "ok": False,
+                    "error": (
+                        "Missing Authenticator RC APK build metadata "
+                        f"(branch={ref or 'missing'}, apk_build_id={apk_build_id or 'missing'}, "
+                        f"build_number={apk_build_number or 'missing'}). Run auth_ecs first."
+                    ),
+                }
+            if not p.get("confirm", False):
+                return {
+                    "ok": True,
+                    "preview": {
+                        "pipeline_def": P.AUTH_TEST_DEF,
+                        "branch": ref,
+                        "apk_build_id": apk_build_id,
+                        "apk_build_number": apk_build_number,
+                    },
+                }
+            ok, info, detail = P.queue_auth_ui_tests(
+                auth_branch, apk_build_number, apk_build_id=apk_build_id
+            )
+            if not ok:
+                return {"ok": False, "error": f"Could not queue pipeline {P.AUTH_TEST_DEF}: {detail}"}
+            rec = st.get_step("build_verify", "auth_ecs_ui")
+            rec.status = "in_flight"
+            # Clear any stale manual execution parameters (e.g. a previously pinned wrong test_build_id
+            # in task_attempts) so subsequent reconciles/drains auto-discover the newly queued 444678 run.
+            rec.execution = None
+            rec.completed_at = None
+            ta = (st.task_attempts or {}).get("build_verify.auth_ecs_ui")
+            if isinstance(ta, dict):
+                ta["parameters"] = {}
+            rec.note = (
+                f"Queued Authenticator Post-Build UI Tests #{info['run_id']} on {info['branch']} "
+                f"for RC APK {info['apk_build_number']} (#{apk_build_id})."
+            )
+            rec.links = [
+                {"name": "Authenticator ECS build", "url": f"{P.AUTH_ORG.rstrip('/')}/{P.AUTH_PROJECT}/_build/results?buildId={apk_build_id}"},
+                {"name": f"Authenticator ECS UI tests #{info['run_id']}", "url": info["url"]},
+            ]
+            st.set_step("build_verify", "auth_ecs_ui", rec)
+            C.save_state(st, runs_root, release)
+        return {
+            "ok": True,
+            "result": info,
+            "snapshot": _load_snapshot(runs_root, config_path, release),
+        }
+
     if method == "rerun_step":
         phase = str(p.get("phase") or "").strip()
         step = str(p.get("step") or "").strip()
         reason = str(p.get("reason") or "Re-run requested from Release Console").strip()
+        explicit_params = {
+            k: v for k, v in (p.get("params") or {}).items()
+            if v is not None and str(v).strip() != ""
+        }
+        # When the owner clicks Rerun with no parameter overrides, clear any stale pinned
+        # parameters in task_attempts so a previously mistyped build ID doesn't stick forever.
+        if not explicit_params and phase and step:
+            with C.state_lock(runs_root, release):
+                st_cur, _ = C.load_orch(runs_root, release, config_path)
+                ta = (st_cur.task_attempts or {}).get(f"{phase}.{step}")
+                if isinstance(ta, dict) and ta.get("parameters"):
+                    ta["parameters"] = {}
+                    C.save_state(st_cur, runs_root, release)
         argv = [
             *base_flags, "rerun", "--release", release,
             "--phase", phase, "--step", step, "--reason", reason,
             "--prior-writer-stopped",
         ]
-        for k, v in (p.get("params") or {}).items():
-            if v is not None and str(v).strip() != "":
-                argv.extend(["--param", f"{k}={v}"])
+        for k, v in explicit_params.items():
+            argv.extend(["--param", f"{k}={v}"])
         code, out = _invoke_cli_json(argv)
         if code == 0 and p.get("auto_drain", True):
             _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)

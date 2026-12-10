@@ -21,6 +21,7 @@ const MUTATING_METHODS = new Set([
   'preview_write',
   'execute_write',
   'rerun_step',
+  'queue_auth_ui_tests',
   'skip_step',
   'complete_manually',
   'save_partner_note',
@@ -732,7 +733,7 @@ export class ReleaseBridge extends EventEmitter {
           out?.ok === false ? 'warn' : 'ok',
           'rpc',
           `Finished ${method}${targetTag} (${secs}s)`,
-          typeof summary === 'string' ? summary.slice(0, 260) : ''
+          typeof summary === 'string' ? summary.slice(0, 2000) : ''
         );
       }
       return out;

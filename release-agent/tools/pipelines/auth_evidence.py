@@ -64,8 +64,14 @@ def collect_auth_ui_evidence(test_build_id, apk_build_id, rc, timeout=120):
     bid, apk, rc = map(_positive_test_id, (test_build_id, apk_build_id, rc))
     if not all((bid, apk, rc)):
         return False, None, "Authenticator: invalid test/APK build or current RC"
-    if _positive_test_id(P._auth_test_source_build_id(bid, timeout)) != apk:
-        return False, None, "Authenticator: UI-test build does not prove the current APK source"
+    actual_apk = _positive_test_id(P._auth_test_source_build_id(bid, timeout))
+    if actual_apk != apk:
+        return (
+            False,
+            None,
+            f"Authenticator: UI-test build {bid} consumed APK {actual_apk or 'unknown'}, "
+            f"expected RC APK {apk} (UI-test build does not prove the current APK source)",
+        )
     ok, listed, detail = P._test_runs(P.AUTH_ORG, P.AUTH_PROJECT, bid, timeout)
     if not ok:
         return False, None, detail

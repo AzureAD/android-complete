@@ -104,3 +104,45 @@ AUTH_TEST_FIELDS = (
     "failed_stages", "yellow_stages", "never_ran", "error",
 )
 AUTH_SUITE_FIELDS = ("present", "total", "passed", "failed", "pct", "count_basis", "result_entries")
+
+
+def resolve_release_versions(
+    state_versions: Mapping | None,
+    pipeline_runs: Mapping | None,
+) -> dict[str, str | None]:
+    """Single canonical projection for release SDK & Authenticator versions/branch.
+
+    Resolves:
+      - `broker`, `msal`, `common`: `state.versions` (canonical) with `orchestrator.versions` fallback.
+      - `authenticator_version`: `final_auth.authenticator_version` -> RC `auth.build.build_number`
+        (actual APK build number, e.g. `6.2612.8206-rc195385195`) -> `auth.build.version` fallback.
+      - `authenticator_branch`: `state.versions["authenticator"]` -> RC `auth.build.branch`.
+    """
+    sv = state_versions if isinstance(state_versions, Mapping) else {}
+    pr = pipeline_runs if isinstance(pipeline_runs, Mapping) else {}
+    orch_run = pr.get("orchestrator") if isinstance(pr.get("orchestrator"), Mapping) else {}
+    orch_versions = orch_run.get("versions") if isinstance(orch_run.get("versions"), Mapping) else {}
+    final_auth = pr.get("final_auth") if isinstance(pr.get("final_auth"), Mapping) else {}
+    rcs = pr.get("rcs") if isinstance(pr.get("rcs"), list) else []
+    rc = rcs[-1] if rcs and isinstance(rcs[-1], Mapping) else {}
+    auth_lane = rc.get("auth") if isinstance(rc.get("auth"), Mapping) else {}
+    auth_build = auth_lane.get("build") if isinstance(auth_lane.get("build"), Mapping) else auth_lane
+
+    return {
+        "broker": str(sv.get("broker") or orch_versions.get("Broker") or "").strip() or None,
+        "msal": str(sv.get("msal") or orch_versions.get("Msal") or "").strip() or None,
+        "common": str(sv.get("common") or orch_versions.get("Common") or "").strip() or None,
+        "authenticator_version": (
+            str(
+                final_auth.get("authenticator_version")
+                or auth_build.get("build_number")
+                or auth_build.get("version")
+                or ""
+            ).strip()
+            or None
+        ),
+        "authenticator_branch": (
+            str(sv.get("authenticator") or auth_build.get("branch") or "").strip()
+            or None
+        ),
+    }

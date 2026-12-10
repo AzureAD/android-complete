@@ -14,6 +14,14 @@ def build(context):
     return NeedsHuman(NAME)
 
 
+def evict_evidence(state) -> None:
+    """Clear stale RC AI triage when upstream Phase-2 steps invalidate `rc_report_gate`."""
+    rec = state.get_step("build_verify", ID)
+    if isinstance(rec.data, dict) and "ai_diagnosis" in rec.data:
+        rec.data.pop("ai_diagnosis", None)
+        state.set_step("build_verify", ID, rec)
+
+
 def _skipped_legs(state) -> set[str]:
     bv = (getattr(state, "steps", None) or {}).get("build_verify") or {}
     skipped: set[str] = set()

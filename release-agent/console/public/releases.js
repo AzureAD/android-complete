@@ -12,16 +12,38 @@ const ALL_CO_PROCESSOR_SKILLS = [
   { skill: 'pbi-creator', short: '/pbi-creator' },
 ];
 
-export function showToast(message, tone = 'ok', durationMs = 3600) {
+export function showToast(message, tone = 'ok', durationMs = null) {
   const container = document.getElementById('toastContainer');
   if (!container) return;
+  const isDanger = tone === 'danger' || tone === 'error';
+  const isWarn = tone === 'warn' || tone === 'warning';
+  const effectiveMs =
+    typeof durationMs === 'number' && durationMs > 0
+      ? Math.max(durationMs, isDanger || isWarn ? 10000 : durationMs)
+      : isDanger || isWarn
+        ? 12000
+        : 5000;
   const div = document.createElement('div');
-  div.className = `toast-item ${tone === 'danger' ? 'danger' : tone === 'warn' ? 'warn' : ''}`.trim();
+  div.className = `toast-item ${isDanger ? 'danger' : isWarn ? 'warn' : ''}`.trim();
+  div.style.cursor = 'pointer';
+  div.title = 'Click to dismiss (hover to pause)';
   div.textContent = message;
   container.appendChild(div);
-  setTimeout(() => {
+
+  let timer = null;
+  const scheduleRemove = (ms) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => div.remove(), ms);
+  };
+  div.addEventListener('mouseenter', () => {
+    if (timer) clearTimeout(timer);
+  });
+  div.addEventListener('mouseleave', () => scheduleRemove(4000));
+  div.addEventListener('click', () => {
+    if (timer) clearTimeout(timer);
     div.remove();
-  }, durationMs);
+  });
+  scheduleRemove(effectiveMs);
 }
 
 function statusIconHtml(status) {
@@ -2816,6 +2838,16 @@ export class ReleasesController {
           </div>
         </div>
       `;
+    } else if (phase.id === 'build_verify' && step.id === 'auth_ecs_ui') {
+      specificControlsHtml = `
+        <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle)">
+          <div class="field-label">Queue Fresh Authenticator UI Tests (Pipeline 444678)</div>
+          <div class="toolbar-hint" style="margin-bottom:8px">
+            Need to run 444678 with a YAML or test fix on the working-release branch? This queues 444678 with <code>Resources → authenticatorBuild</code> automatically pinned to your exact RC APK (avoiding ADO's default <code>working</code> APK trap).
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" data-queue-auth-ui="1">🚀 Queue Auth UI Tests (444678) for RC APK</button>
+        </div>
+      `;
     } else if (step.is_human) {
       specificControlsHtml = `
         <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle)">
@@ -3111,9 +3143,21 @@ export class ReleasesController {
         <div style="margin-bottom:8px">
           <div class="field-label" style="color:#7dd3fc">Recommended Recovery Action</div>
           <div class="toolbar-hint" style="margin-bottom:8px">${escapeHtml(hint)}</div>
-          ${renderBtn(primaryOpt, true)}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            ${renderBtn(primaryOpt, true)}
+            ${
+              primaryOpt.step === 'auth_ecs_ui'
+                ? `<button type="button" class="btn btn-sm" data-queue-auth-ui="1" title="Queues pipeline 444678 on the RC working branch with Resources -> authenticatorBuild automatically pinned to your RC APK">🚀 Queue Auth UI Tests (444678) for RC APK</button>`
+                : ''
+            }
+          </div>
           <div class="toolbar-hint" style="margin-top:6px">
             <strong>What this does:</strong> ${escapeHtml(primaryOpt.effect)}
+            ${
+              primaryOpt.step === 'auth_ecs_ui'
+                ? ' Need to run a new 444678 build with a YAML/test fix on the working-release branch? Click <strong>🚀 Queue Auth UI Tests (444678)</strong> so ADO automatically pins your exact RC APK.'
+                : ''
+            }
           </div>
         </div>
       `
@@ -3454,7 +3498,7 @@ export class ReleasesController {
     if (existing) existing.remove();
 
     const actionSelector =
-      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-rerun], button[data-rc-recover-step], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
+      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-rerun], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
     for (const btn of container.querySelectorAll(actionSelector)) {
       btn.disabled = Boolean(busy);
     }
@@ -4563,6 +4607,35 @@ export class ReleasesController {
       if (e.target.closest('[data-step-deny-gate]')) {
         const comment = document.getElementById('gateCommentInput')?.value?.trim() || 'Denied in Release Console';
         await this.runAction('deny_gate', { phase: phase.id, step: step.id, comment }, `Denied gate ${stepKey}`);
+        return;
+      }
+
+      // Queue Auth UI Tests (444678) with RC working branch + exact RC APK pinned
+      const queueAuthUiBtn = e.target.closest('[data-queue-auth-ui]');
+      if (queueAuthUiBtn) {
+        const prev = await this.fetchJson(`/api/releases/${encodeURIComponent(this.activeReleaseId)}/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ method: 'queue_auth_ui_tests', confirm: false }),
+        }).catch((err) => ({ ok: false, error: err?.message || String(err) }));
+        if (!prev?.ok || !prev?.preview) {
+          showToast(prev?.error || 'Could not prepare pipeline 444678 queue parameters', 'danger', 5000);
+          return;
+        }
+        const { pipeline_def, branch, apk_build_id, apk_build_number } = prev.preview;
+        const confirmed = window.confirm(
+          `Queue Authenticator Post-Build UI Tests (pipeline ${pipeline_def})?\n\n` +
+            `Branch: ${branch}\n` +
+            `Pinned RC APK: ${apk_build_number} (build #${apk_build_id})\n\n` +
+            `This ensures ADO tests your exact RC APK instead of defaulting to the working branch APK.`
+        );
+        if (!confirmed) return;
+        await this.runAction(
+          'queue_auth_ui_tests',
+          { confirm: true },
+          `Queued Authenticator UI Tests (444678) for RC APK ${apk_build_number}`,
+          { triggerBtn: queueAuthUiBtn, busyLabel: 'Queueing pipeline 444678…' }
+        );
         return;
       }
 

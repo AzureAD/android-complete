@@ -521,6 +521,49 @@ def _auth_test_source_build_id(build_id, timeout=60):
     return ((res.get("pipeline") or {}).get("id"))
 
 
+def queue_auth_ui_tests(auth_branch, apk_build_number, *, apk_build_id=None, timeout=60):
+    """Queue `msazure/One` def 444678 (Authenticator Post-Build UI Tests) on the RC working
+    branch with `resources.pipelines.authenticatorBuild` explicitly pinned to `apk_build_number`.
+
+    Prevents the ADO manual-run trap where changing the YAML branch silently leaves
+    `authenticatorBuild` pointing at the latest `refs/heads/working` dev build.
+    Returns `(ok, info, detail)` where `info` is `{run_id, url, branch, apk_build_id, apk_build_number}`.
+    """
+    ref = _auth_build_ref(auth_branch)
+    if not ref:
+        return (False, None, "no authenticator working branch known (run orchestrator_health first)")
+    ver = str(apk_build_number or "").strip()
+    if not ver:
+        return (False, None, "no Authenticator RC APK build_number known (run auth_ecs first)")
+    url = f"{AUTH_ORG.rstrip('/')}/{AUTH_PROJECT}/_apis/pipelines/{AUTH_TEST_DEF}/runs?api-version=7.1"
+    body = {
+        "resources": {
+            "repositories": {
+                "self": {"refName": ref},
+            },
+            "pipelines": {
+                "authenticatorBuild": {"version": ver},
+            },
+        },
+    }
+    ok, data, detail = _pp._ado_rest_send(url, "POST", body, timeout)
+    if not ok or not isinstance(data, dict) or not _positive_build_id(data.get("id")):
+        return (False, None, detail or "failed to queue Authenticator Post-Build UI Tests (444678)")
+    run_id = int(data["id"])
+    web_url = f"{AUTH_ORG.rstrip('/')}/{AUTH_PROJECT}/_build/results?buildId={run_id}&view=results"
+    return (
+        True,
+        {
+            "run_id": run_id,
+            "url": web_url,
+            "branch": ref,
+            "apk_build_id": str(apk_build_id) if apk_build_id else None,
+            "apk_build_number": ver,
+        },
+        "",
+    )
+
+
 def find_auth_ui_test_build(auth_build_id, timeout=90, scan=25):
     """Find the post-build UI-test run (def 444678) that tested `auth_build_id`, via the
     deterministic build->test resource link. Returns (ok, test_build_id|None, detail).
@@ -1088,4 +1131,4 @@ def create_lightweight_tag(org, project, repo, tag_name, commit, timeout=60):
     why = entry.get("customMessage") or d or "tag ref create rejected"
     return (False, None, why)
 
-__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_ui_suite_rates', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'parse_ecs_flights', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']
+__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_ui_suite_rates', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'parse_ecs_flights', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']

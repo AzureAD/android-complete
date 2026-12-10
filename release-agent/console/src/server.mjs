@@ -47,6 +47,7 @@ const ALLOWED_RELEASE_ACTIONS = new Set([
   'preview_write',
   'execute_write',
   'rerun_step',
+  'queue_auth_ui_tests',
   'skip_step',
   'complete_manually',
   'save_partner_note',

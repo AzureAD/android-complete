@@ -655,6 +655,23 @@ def rc_next_action(model, diag=None):
     return " ".join(parts)
 
 
+def _fresh_rc_diagnosis(context) -> dict | None:
+    """Return `rc_report_gate.data['ai_diagnosis']` only if it was recorded after the latest
+    invalidation of `rc_report_gate` (prevents stale diagnoses from prior builds leaking into
+    newly generated RC reports)."""
+    gate_step = context.evidence.step("build_verify", "rc_report_gate")
+    if not gate_step:
+        return None
+    stored = (gate_step.data or {}).get("ai_diagnosis")
+    if not isinstance(stored, dict) or not stored.get("headline"):
+        return None
+    inv_at = getattr(gate_step, "invalidated_at", None)
+    diag_at = stored.get("diagnosed_at")
+    if inv_at and diag_at and str(diag_at) < str(inv_at):
+        return None
+    return stored
+
+
 def rc_email(context):
     """Compose the RC verification email (subject, html, plain) for this release from
     verified snapshots. Returns (subject, html, plain, model); refuses incomplete evidence."""
@@ -665,9 +682,8 @@ def rc_email(context):
     enrich_failure_owners(model)
     ctx = release_ctx(context)
     gate, auth = rc_ui_gate(model), auth_report_gate(model)
-    gate_step = context.evidence.step("build_verify", "rc_report_gate")
-    stored_diag = (gate_step.data or {}).get("ai_diagnosis") if gate_step else None
-    next_action = rc_next_action(model, diag=stored_diag if isinstance(stored_diag, dict) else None)
+    stored_diag = _fresh_rc_diagnosis(context)
+    next_action = rc_next_action(model, diag=stored_diag)
     return (R.rc_email_subject(model, gate, auth),
             R.rc_email_html(model, ctx, gate, auth, next_action),
             R.rc_email_plain(model, ctx, gate, auth, next_action), model)
@@ -760,8 +776,7 @@ def compose_full_rc_report(context) -> dict:
     from orchestrator import diagnosis as DIAG
 
     diag_html = ""
-    gate_step = context.evidence.step("build_verify", "rc_report_gate")
-    stored_diag = (gate_step.data or {}).get("ai_diagnosis") if gate_step else None
+    stored_diag = _fresh_rc_diagnosis(context)
     failures = ((model.get("ui_evidence") or {}).get("failures")) or []
     auth_leg = R.auth_leg_summary(model, auth)
 

@@ -453,7 +453,8 @@ def test_format_rc_triage_html_three_sections_and_no_silent_deterministic_fallba
         pipeline_links=[{"name": "MRWP ECS run", "url": "https://example.test/ecs"}],
         doc_links=list(DIAG.RC_TRIAGE_DOC_LINKS),
     )
-    assert "Copilot AI Failure Triage" in html
+    assert "RC Test Failure Triage" in html
+    assert "Copilot AI" in html
     assert "1. MRWP Local" in html
     assert "2. MRWP ECS" in html
     assert "3. Authenticator ECS" in html
@@ -467,6 +468,71 @@ def test_format_rc_triage_html_three_sections_and_no_silent_deterministic_fallba
     assert "1. MRWP Local" in pending_html
     assert "2. MRWP ECS" in pending_html
     assert "3. Authenticator ECS" in pending_html
+
+
+def test_ssot_eviction_and_readonly_rerun_prevent_state_drift():
+    """Verify SSOT invariants:
+    1. rc_report_gate.evict_evidence clears stale ai_diagnosis on upstream invalidation.
+    2. telemetry_verify.evict_evidence clears stale APK telemetry on upstream invalidation.
+    3. resolve_release_versions returns canonical APK build_number over Broker SDK tag.
+    4. Read-only discovery steps do not silently inherit stale task_attempts parameters on rerun.
+    """
+    from orchestrator.engine import Orchestrator
+    from orchestrator.pipeline_schema import resolve_release_versions
+    from orchestrator.state import ReleaseState, StepState
+    from steps.build_verify import rc_report_gate, telemetry_verify
+    import os
+
+    st = ReleaseState(
+        release_id="2026-12-07",
+        ccd="2026-12-07",
+        owner_email="owner@microsoft.com",
+        versions={"broker": "0.045.3325", "msal": "0.045.3325", "common": "0.045.3325", "authenticator": "release/2026/12/08"},
+        pipeline_runs={
+            "rcs": [
+                {
+                    "rc": 2,
+                    "auth": {
+                        "build": {
+                            "run_id": "195385195",
+                            "version": "0.045.3325-rc2-ecs",
+                            "build_number": "6.2612.8206-rc195385195",
+                        }
+                    },
+                }
+            ]
+        },
+    )
+    vers = resolve_release_versions(st.versions, st.pipeline_runs)
+    assert vers["authenticator_version"] == "6.2612.8206-rc195385195"
+    assert vers["authenticator_branch"] == "release/2026/12/08"
+
+    st.set_step("build_verify", "rc_report_gate", StepState(status="pending", data={"ai_diagnosis": {"headline": "Old OOM"}}))
+    st.set_step("build_verify", "telemetry_verify", StepState(status="done", data={"version": "6.2612.8206", "rows": 391}))
+    rc_report_gate.evict_evidence(st)
+    telemetry_verify.evict_evidence(st)
+    assert "ai_diagnosis" not in st.get_step("build_verify", "rc_report_gate").data
+    assert "version" not in st.get_step("build_verify", "telemetry_verify").data
+    assert "rows" not in st.get_step("build_verify", "telemetry_verify").data
+
+    # Read-only discovery step rerun without parameters clears stale prior pinned test_build_id
+    cfg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "phases.yaml")
+    st.set_step("build_verify", "auth_ecs_ui", StepState(status="blocked", note="wrong build"))
+    orch = Orchestrator(cfg, st)
+    r1 = orch.rerun_task(
+        "build_verify", "auth_ecs_ui",
+        reason="Pin wrong id", confirmed_by="owner@microsoft.com",
+        parameters={"test_build_id": "195635881"},
+    )
+    assert r1.changed
+    assert st.task_attempts["build_verify.auth_ecs_ui"]["parameters"]["build"]["test_build_id"] == "195635881"
+    r2 = orch.rerun_task(
+        "build_verify", "auth_ecs_ui",
+        reason="Retry with auto-discovery", confirmed_by="owner@microsoft.com",
+    )
+    assert r2.changed
+    assert st.task_attempts["build_verify.auth_ecs_ui"]["parameters"]["build"]["test_build_id"] is None
+
 
 
 

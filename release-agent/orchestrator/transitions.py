@@ -1045,10 +1045,21 @@ class TransitionKernel:
                                completed_at=generation, note=reason.strip(), by="human",
                                links=deepcopy(links))
         self.state.set_step(phase_id, step_id, record)
+        # Only inherit prior parameters on rerun for transactional/idempotent writers (e.g.
+        # preserving a custom test-plan name across retries). Read-only discovery steps must NOT
+        # silently carry forward stale pinned build IDs when rerun without explicit --param.
+        inherit_prior_params = bool(
+            definition.effect_mode and definition.effect_mode.writes_external_state
+        )
+        eff_params = (
+            parameters
+            if parameters is not None
+            else (prior.get("parameters", {}) if inherit_prior_params else {})
+        )
         self.state.task_attempts[key] = {
             "id": uuid.uuid4().hex, "at": self.now(), "by": self.state.owner_email,
             "reason": reason.strip(), "mode": mode, "generation": generation,
-            "parameters": deepcopy(parameters if parameters is not None else prior.get("parameters", {})),
+            "parameters": deepcopy(eff_params),
             "history": history,
             "result": (None if mode == "rerun" else {
                 "verification": "owner_attested" if mode == "manual" else "waived",

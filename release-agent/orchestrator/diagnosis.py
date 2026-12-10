@@ -2166,7 +2166,7 @@ def format_rc_triage_html(
     if is_ai:
         conf = escape(str(diag.get("confidence") or "medium").upper())
         header = (
-            f"<div><b>✨ Copilot AI Failure Triage</b> "
+            f"<div><b>✨ RC Test Failure Triage &mdash; Copilot AI</b> "
             f"<span style='color:#475467;font-size:12px;'>({conf} confidence)</span>: "
             f"<b>{escape(str(diag['headline']))}</b></div>"
             f"<div style='margin-top:4px;font-size:13px;color:#344054;'>{escape(str(diag.get('root_cause') or ''))}</div>"
@@ -2174,7 +2174,7 @@ def format_rc_triage_html(
         bg, border = "#F8FAFC", "#1570EF"
     elif is_unavailable:
         header = (
-            f"<div style='color:#7A271A;'><b>⚠️ Copilot AI Failure Triage Unavailable:</b> "
+            f"<div style='color:#7A271A;'><b>⚠️ RC Test Failure Triage &mdash; Copilot AI Unavailable:</b> "
             f"{escape(str(diag.get('root_cause') or diag.get('headline') or 'AI service unavailable'))}</div>"
             f"<div style='margin-top:4px;font-size:12.5px;color:#7A271A;'>"
             f"Click <b>✨ Run AI Failure Triage</b> in the Release Console RC Report tab once Copilot/Agency is reachable.</div>"
@@ -2182,7 +2182,7 @@ def format_rc_triage_html(
         bg, border = "#FEF3F2", "#D92D20"
     else:
         header = (
-            f"<div><b>✨ Copilot AI Failure Triage</b> "
+            f"<div><b>✨ RC Test Failure Triage &mdash; Copilot AI</b> "
             f"<span style='color:#475467;font-size:12px;'>(awaiting AI analysis)</span></div>"
             f"<div style='margin-top:4px;font-size:12.5px;color:#475467;'>"
             f"Click <b>✨ Run AI Failure Triage</b> in the Release Console RC Report tab to run Copilot root-cause analysis across Local, ECS, and Authenticator.</div>"

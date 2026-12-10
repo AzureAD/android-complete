@@ -55,8 +55,15 @@ TABLE = "loadaccountsoperations"
 VERSION_COLUMN = "AppInfo_Version"
 
 def _adx_target(context):
-    """(cluster_uri, database) for the ADX release cluster — read from the `adx_access` readiness
-    item so the cluster coordinates have one home. Returns (None, None) if it can't be read."""
+    """(cluster_uri, database) for the ADX release cluster — single source of truth from
+    `config/coordinates.yaml` (`monitoring.adx_cluster` / `monitoring.adx_database`), with
+    `config/readiness.yaml` fallback for custom test fixtures."""
+    from tools.coordinates import coords
+
+    cluster = coords.monitoring("adx_cluster")
+    database = coords.monitoring("adx_database")
+    if cluster and database:
+        return (cluster, database)
     path = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))),
                          "config", "readiness.yaml")
     try:
@@ -81,6 +88,15 @@ def _adx_target(context):
         return None
 
     return _walk(data) or (None, None)
+
+
+def evict_evidence(state) -> None:
+    """Clear cached Kusto telemetry counts when upstream `auth_ecs` invalidates `telemetry_verify`."""
+    rec = state.get_step("build_verify", ID)
+    if isinstance(rec.data, dict):
+        for field in ("version", "rows", "source", "query", "checked_at"):
+            rec.data.pop(field, None)
+        state.set_step("build_verify", ID, rec)
 
 def _query(version: str) -> str:
     return (f"{TABLE}\n"

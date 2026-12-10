@@ -44,26 +44,14 @@ def build(context: StepContext):
     rc_num = composed["rc"]
     rc_label = f"RC{rc_num}" if rc_num is not None else "RC"
 
-    # Reuse report file from rc_report_generate if present, otherwise persist a local copy too
+    # Read report link from canonical owner `rc_report_generate` (never duplicate report_path/url)
     gen_step = context.evidence.step("build_verify", "rc_report_generate")
     gen_data = (gen_step.data or {}) if gen_step else {}
-    report_path = gen_data.get("report_path") if gen_data.get("rc") == rc_num else None
     report_url = gen_data.get("report_url") if gen_data.get("rc") == rc_num else None
-    if not report_path:
-        try:
-            report_path, report_url = R.write_rc_report_file(
-                context.release.release_id, rc_num, composed["standalone_html"]
-            )
-        except OSError:
-            report_path, report_url = None, None
     if report_url:
         links = [{"name": f"View {rc_label} Verification Report", "url": report_url}, *links]
 
     step_data = {"report_lineage": lineage, "gate_preconditions": matches, "rc": rc_num}
-    if report_path:
-        step_data["report_path"] = report_path
-    if report_url:
-        step_data["report_url"] = report_url
 
     completion = {
         "kind": "step",

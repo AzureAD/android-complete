@@ -826,6 +826,7 @@ body {
   height: 210px;
   max-height: 36vh;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 8px 14px 10px;
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -836,14 +837,16 @@ body {
 
 .output-log-line {
   display: flex;
+  align-items: flex-start;
   gap: 8px;
-  padding: 2px 0;
+  padding: 3px 0;
   border-bottom: 1px solid rgba(38, 51, 77, 0.35);
 }
 
 .output-log-time {
   color: var(--text-muted);
   white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .output-log-src {
@@ -851,10 +854,15 @@ body {
   text-transform: uppercase;
   font-size: 10.5px;
   min-width: 38px;
+  flex: 0 0 auto;
 }
 
 .output-log-msg {
   color: var(--text-primary);
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 

@@ -113,25 +113,14 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     auth_build_obj = auth_lane.get("build") if isinstance(auth_lane.get("build"), dict) else auth_lane
     auth_test = auth_lane.get("test") if isinstance(auth_lane.get("test"), dict) else {}
 
-    orch_versions = orch_run.get("versions") if isinstance(orch_run.get("versions"), dict) else {}
-    state_versions = st.versions if isinstance(st.versions, dict) else {}
+    from orchestrator.pipeline_schema import resolve_release_versions
 
-    broker_ver = str(state_versions.get("broker") or orch_versions.get("Broker") or "").strip() or None
-    msal_ver = str(state_versions.get("msal") or orch_versions.get("Msal") or "").strip() or None
-    common_ver = str(state_versions.get("common") or orch_versions.get("Common") or "").strip() or None
-    auth_ver = (
-        str(
-            final_auth.get("authenticator_version")
-            or auth_build_obj.get("build_number")
-            or auth_build_obj.get("version")
-            or ""
-        ).strip()
-        or None
-    )
-    auth_branch = (
-        str(state_versions.get("authenticator") or auth_build_obj.get("branch") or "").strip()
-        or None
-    )
+    resolved_vers = resolve_release_versions(st.versions, pipeline_summary)
+    broker_ver = resolved_vers["broker"]
+    msal_ver = resolved_vers["msal"]
+    common_ver = resolved_vers["common"]
+    auth_ver = resolved_vers["authenticator_version"]
+    auth_branch = resolved_vers["authenticator_branch"]
 
     # 1. Release Orchestrator Pipeline
     orch_id = str(final_run.get("orchestrator_run_id") or orch_run.get("run_id") or "").strip() or None
@@ -1151,24 +1140,24 @@ def _collect_rc_reports(st: ReleaseState) -> list[dict[str, Any]]:
     from urllib.parse import quote
 
     by_rc: dict[Any, dict[str, Any]] = {}
-    for sid in ("rc_report_generate", "rc_report_notify"):
-        rec = st.get_step("build_verify", sid)
-        data = rec.data if isinstance(rec.data, dict) else {}
-        for item in (data.get("rc_reports") or []):
-            if isinstance(item, dict) and item.get("url"):
-                rc_k = item.get("rc")
-                if rc_k not in by_rc:
-                    by_rc[rc_k] = dict(item)
-        if data.get("report_url") and data.get("rc") not in by_rc:
-            rc_k = data.get("rc")
-            by_rc[rc_k] = {
-                "rc": rc_k,
-                "label": f"RC{rc_k} Verification Report" if rc_k is not None else "RC Verification Report",
-                "subject": data.get("subject") or "",
-                "path": data.get("report_path") or "",
-                "url": data["report_url"],
-                "generated_at": data.get("generated_at") or rec.completed_at or "",
-            }
+    # Canonical owner of RC report metadata is `build_verify.rc_report_generate`.
+    rec = st.get_step("build_verify", "rc_report_generate")
+    data = rec.data if isinstance(rec.data, dict) else {}
+    for item in (data.get("rc_reports") or []):
+        if isinstance(item, dict) and item.get("url"):
+            rc_k = item.get("rc")
+            if rc_k not in by_rc:
+                by_rc[rc_k] = dict(item)
+    if data.get("report_url") and data.get("rc") not in by_rc:
+        rc_k = data.get("rc")
+        by_rc[rc_k] = {
+            "rc": rc_k,
+            "label": f"RC{rc_k} Verification Report" if rc_k is not None else "RC Verification Report",
+            "subject": data.get("subject") or "",
+            "path": data.get("report_path") or "",
+            "url": data["report_url"],
+            "generated_at": data.get("generated_at") or rec.completed_at or "",
+        }
 
     # Also discover any persisted report files on disk (e.g. RC1 + RC2 history)
     safe_rid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(st.release_id or "")).strip("_")

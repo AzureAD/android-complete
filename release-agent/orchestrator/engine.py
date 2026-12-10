@@ -832,8 +832,16 @@ class Orchestrator(StatusViewMixin):
         """Prepare a fresh owner-requested attempt; execution remains a separate boundary."""
         handler = self.handler(phase_id, step_id)
         role = handler.task_parameter_role
+        step_def = self.workflow.step(phase_id, step_id)
+        inherit_prior = bool(
+            step_def and step_def.effect_mode and step_def.effect_mode.writes_external_state
+        )
         previous = self.state.task_attempts.get(f"{phase_id}.{step_id}") or {}
-        previous_values = (previous.get("parameters") or {}).get(role.value)
+        previous_values = (
+            (previous.get("parameters") or {}).get(role.value)
+            if inherit_prior
+            else None
+        )
         parsed = handler.parse_parameters(role, parameters, cli=cli, base=previous_values)
         values = {item.name: thaw(getattr(parsed, item.name)) for item in fields(parsed)}
         from .authority import WriteOperation
