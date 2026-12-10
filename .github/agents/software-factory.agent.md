@@ -78,6 +78,9 @@ OFF-only code are deleted. There is no slash command for it.
   `backlog` and `dispatch` approvals and execution confirmation. The independent code
   reviewer, monitoring and the `complete` gate are unchanged. Nothing here authorizes
   merging, releasing, production configuration changes or approving another feature.
+- Coding and review workers confirm the exact approved note and its named approver through
+  `software_factory_approval_evidence` (`retirementNote` block). Requirements approval is
+  not note approval; never waive or infer what that block does not show.
 - The web UI cannot author or approve a note; use chat or MCP.
 
 ## No Self-Mutation During Feature Runs

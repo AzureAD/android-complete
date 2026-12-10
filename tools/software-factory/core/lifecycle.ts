@@ -635,6 +635,32 @@ export class Lifecycle {
         return { gate, decision };
     }
 
+    /**
+     * The recorded human approval of the exact retirement note that authorizes this feature's coding, or null
+     * off the retirement route. Requirements approval is never accepted in its place, and nothing is inferred:
+     * a missing, rejected, stale or mismatched approval is refused, and an approver without an ADO identity is reported as unnamed.
+     */
+    retirementApproval(featureId: string) {
+        if (!this.store.onRetirementRoute(featureId)) return null;
+        const { gate, decision } = this.requireGate(featureId, "retirement");
+        const feature = this.store.registry.get(featureId);
+        const config = this.store.configuration();
+        const artifact = this.store.latest(featureId, "retirement");
+        const scope = object(decision.scope, "Retirement approval scope");
+        if (!artifact || !config || decision.approved !== true || decision.targetId !== artifact.id || hash(decision.scope) !== decision.scopeHash ||
+            scope.noteId !== artifact.id || scope.noteHash !== artifact.hash ||
+            scope.requirementsRevision !== feature.current.id || scope.configurationId !== config.id) {
+            throw new FactoryError("approval_lineage_changed", "The recorded retirement approval does not match the current note, requirements revision, or configuration.", 409);
+        }
+        const actor = validateActor(decision.actor);
+        return {
+            decisionId: decision.id, approvedAt: decision.createdAt, actor,
+            approvedBy: actor.ado ? { id: actor.ado.id, displayName: actor.ado.displayName } : null,
+            noteId: artifact.id, noteHash: artifact.hash, scopeHash: gate.scopeHash,
+            configurationId: config.id, requirementsRevision: feature.current.id, note: jsonValue(scope.note),
+        };
+    }
+
     private operationKey(featureId: string, kind: Operation["kind"], item: PlannedItem, planId: string, config: Configuration): string {
         const target = kind === "dispatch" ? sharedConfiguration(config).repositories[item.repository] : {
             organization: config.boards.organization, project: config.boards.project,

@@ -692,6 +692,14 @@ or work already created from an earlier note still blocks (`execution_exists`,
    adapters; no design or plan is created or approved under another name.
 4. Approve `dispatch`, then `dispatch_work` (local coding with the independent
    reviewer loop by default). Execution consent is separate from note approval.
+   The coding and review workers verify the exact approved note and its named
+   approver with `software_factory_approval_evidence`: on this route the result adds
+   a `retirementNote` block (decision id, `approvedBy`, note id/hash, scope hash,
+   configuration, requirements revision and the note). Requirements approval is
+   not note approval. A missing, rejected, stale or mismatched note approval is
+   refused (`approval_required` / `approval_lineage_changed`) before workers start,
+   and an approver without an ADO identity is reported as `approvedBy: null`, never
+   invented. The standard route's payload is unchanged.
 5. `monitor` and the `complete` gate work as before. Independent code review
    evidence and monitoring are still required to complete.
 

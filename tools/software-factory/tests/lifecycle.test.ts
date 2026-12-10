@@ -1239,6 +1239,7 @@ test("Stage 3 defaults to local coding mode and runs the multi-round builder <->
             const label = options?.label || "";
             h.labels.push(label);
             if (label === "Factory:coder:A:round-1") {
+                assert.doesNotMatch(prompt, /retirementNoteApproval/, "the standard route's coding handoff is unchanged");
                 return {
                     summary: "Initial implementation of A.",
                     files: [{ path: "A.kt", action: "write", content: "class A { fun call() = \"v1\" }\n" }],
@@ -1335,7 +1336,9 @@ test("a flight-retirement note reaches independently reviewed local coding witho
         // Nothing downstream is reachable before the exact note is approved.
         assert.equal(app.lifecycle.gate(feature.id, "backlog").ready, false);
         assert.throws(() => app.lifecycle.begin(feature.id, "implement", actor), FactoryError);
-        approve(app, feature.id, "retirement");
+        const approver = { id: "ado-approver-1", displayName: "Example Approver" };
+        const noteDecision = app.lifecycle.decide(feature.id, "retirement", app.lifecycle.gate(feature.id, "retirement").scopeHash, true,
+            { ...actor, reference: randomUUID(), ado: approver });
         approve(app, feature.id, "backlog");
         await app.lifecycle.backlog(feature.id);
         assert.equal(provider.creations, 1, "exactly one work item is created for the one derived execution item");
@@ -1353,6 +1356,12 @@ test("a flight-retirement note reaches independently reviewed local coding witho
             if (label === "Factory:coder:FLIGHT-RETIREMENT:round-1") {
                 assert.match(prompt, /Flight definition compat_v1_enabled/, "the coder receives the approved deletion boundaries");
                 assert.match(prompt, /The error path for an unavailable provider/, "the coder receives the retained fallbacks");
+                // The workers must be able to see which exact note was approved by whom, apart from the requirements approval.
+                assert.match(prompt, /retirementNoteApproval/);
+                for (const evidence of [noteDecision.id, noteDecision.targetId, noteDecision.scopeHash, approver.id, approver.displayName]) {
+                    assert.ok(prompt.includes(evidence), `the coder receives the recorded retirement approval (${evidence})`);
+                }
+                assert.match(prompt, /software_factory_approval_evidence/);
                 return { summary: "Remove the retired flight.", files: [{ path: "A.kt", action: "write", content: "class A { fun call() = \"v1\" }\n" }],
                     testsAddedOrUpdated: ["A compatibility test"], blockingUnknowns: [] };
             }

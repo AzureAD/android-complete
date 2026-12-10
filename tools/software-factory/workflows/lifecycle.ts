@@ -837,6 +837,8 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
         // On the retirement route the approved note is the supporting context a design would otherwise provide.
         const design = factory.store.onRetirementRoute(featureId) ? planArtifact : factory.store.latest(featureId, "design")!;
         const compactDesign = compactDesignForDownstream(design.content);
+        // Refuses before any worker is started when the exact note approval is missing, rejected, or stale.
+        const retirementApproval = factory.retirementApproval(featureId);
         const config = factory.configuration();
         const requirements = factory.store.registry.get(featureId).current;
         const maxRounds = delivery.maxReviewRounds;
@@ -951,6 +953,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                         repoRoot,
                         item, repository: repo, workItemId: adoId, revision: execution.requirementsRevision,
                         approvalReference: decision.id, requirements: requirements.requirements, design: compactDesign,
+                        retirementApproval: retirementApproval ? jsonValue(retirementApproval) : undefined,
                         dependencyContext: jsonValue(approvedDependencyContext), maxRounds,
                         assertCurrent: async () => {
                             ctx.signal?.throwIfAborted();
