@@ -2734,31 +2734,7 @@ export class ReleasesController {
           </div>
           ${
             phase.id === 'build_verify' && step.id === 'rc_report_gate'
-              ? `
-                <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">
-                  <div class="field-label">Phase-2 Recovery Actions (Flaky Retry vs. Code Patch / New RC)</div>
-                  <div class="toolbar-hint" style="margin-bottom:8px">
-                    Legs &ge;90% UI are safe to proceed. For a blocking leg, choose whether you retried a flaky stage on the same RC or landed a code patch requiring upstream reopen:
-                  </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap">
-                    <button type="button" class="btn btn-sm" data-rc-recover-step="auth_ecs_ui" data-rc-recover-reason="Retried flaky/OOM Authenticator Firebase UI stage on same APK" title="Reopens auth_ecs_ui -> rc_report_generate -> rc_report_gate (keeps MRWP &amp; APK build untouched)">
-                      🔁 Re-verify Auth UI (auth_ecs_ui)
-                    </button>
-                    <button type="button" class="btn btn-sm" data-rc-recover-step="mrwp_ecs" data-rc-recover-reason="Retried flaky MRWP ECS stage on same RC" title="Reopens mrwp_ecs -> rc_report_generate -> rc_report_gate">
-                      🔁 Re-verify MRWP ECS
-                    </button>
-                    <button type="button" class="btn btn-sm" data-rc-recover-step="mrwp_local" data-rc-recover-reason="Retried flaky MRWP Local stage on same RC" title="Reopens mrwp_local -> rc_report_generate -> rc_report_gate">
-                      🔁 Re-verify MRWP Local
-                    </button>
-                    <button type="button" class="btn btn-sm" data-rc-recover-step="auth_ecs" data-rc-recover-reason="Authenticator code patch cherry-picked; reopening from auth_ecs for new APK + UI tests" title="Reopens auth_ecs -> telemetry_verify + auth_ecs_ui -> RC report (keeps MRWP intact)">
-                      🩹 Auth Patch — Reopen from auth_ecs
-                    </button>
-                    <button type="button" class="btn btn-sm" data-rc-recover-step="orchestrator_health" data-rc-recover-reason="Broker/SDK code patch cherry-picked; reopening from orchestrator_health for RC(N+1)" title="Reopens full Phase 2 from orchestrator_health for a fresh RC(N+1) with ECS/Local parity">
-                      🚀 New RC — Reopen from orchestrator_health
-                    </button>
-                  </div>
-                </div>
-              `
+              ? this._renderRcGateRecoveryHtml(step)
               : ''
           }
         </div>
@@ -3008,6 +2984,117 @@ export class ReleasesController {
             <button type="button" class="btn" data-step-skip="1">⏭ Skip Step</button>
           </div>
         </div>
+      </div>
+    `;
+  }
+
+  _renderRcGateRecoveryHtml(step) {
+    const belowRaw = Array.isArray(step?.gate_view?.below_threshold_legs) ? step.gate_view.below_threshold_legs : [];
+    const belowText = belowRaw
+      .map((l) => (typeof l === 'string' ? l : l?.leg || l?.name || ''))
+      .join(' | ')
+      .toLowerCase();
+    const authBlocked = belowText.includes('authenticator') || belowText.includes('auth');
+    const ecsBlocked = belowText.includes('mrwp ecs');
+    const localBlocked = belowText.includes('mrwp local');
+    const anyBlocked = Boolean(step?.gate_view?.threshold_blocked || belowRaw.length > 0);
+    const nature = String(step?.diagnosis?.failure_nature || '').toLowerCase();
+    const authMissing = belowText.includes('no result') || belowText.includes('missing');
+    const authUiRun = this.snapshot?.top_cards?.auth_ui_testing?.primary || '';
+
+    const allOptions = [
+      {
+        step: 'auth_ecs_ui',
+        label: '🔁 Re-verify Auth UI (auth_ecs_ui)',
+        reason: 'Retried flaky/OOM Authenticator Firebase UI stage on same APK',
+        title: 'Reopens auth_ecs_ui -> rc_report_generate -> rc_report_gate (keeps MRWP & APK build untouched)',
+      },
+      {
+        step: 'mrwp_ecs',
+        label: '🔁 Re-verify MRWP ECS',
+        reason: 'Retried flaky MRWP ECS stage on same RC',
+        title: 'Reopens mrwp_ecs -> rc_report_generate -> rc_report_gate',
+      },
+      {
+        step: 'mrwp_local',
+        label: '🔁 Re-verify MRWP Local',
+        reason: 'Retried flaky MRWP Local stage on same RC',
+        title: 'Reopens mrwp_local -> rc_report_generate -> rc_report_gate',
+      },
+      {
+        step: 'auth_ecs',
+        label: '🩹 Auth Patch — Reopen from auth_ecs',
+        reason: 'Authenticator code patch cherry-picked; reopening from auth_ecs for new APK + UI tests',
+        title: 'Reopens auth_ecs -> telemetry_verify + auth_ecs_ui -> RC report (keeps MRWP intact)',
+      },
+      {
+        step: 'orchestrator_health',
+        label: '🚀 New RC — Reopen from orchestrator_health',
+        reason: 'Broker/SDK code patch cherry-picked; reopening from orchestrator_health for RC(N+1)',
+        title: 'Reopens full Phase 2 from orchestrator_health for a fresh RC(N+1) with ECS/Local parity',
+      },
+    ];
+
+    let primaryStep = null;
+    let hint = '';
+    if (anyBlocked) {
+      if (authBlocked && !ecsBlocked && !localBlocked) {
+        if (nature === 'deterministic_blocker' && !authMissing) {
+          primaryStep = 'auth_ecs';
+          hint = 'MRWP ECS & Local are ≥90% (safe to proceed). After cherry-picking the Authenticator fix, reopen from auth_ecs to pick up the new APK + UI tests.';
+        } else {
+          primaryStep = 'auth_ecs_ui';
+          hint = `MRWP ECS & Local are ≥90% (safe to proceed). Retry the failed stage on Authenticator UI ${authUiRun || '444678'} in Azure DevOps, then click below to re-verify (no build ID needed).`;
+        }
+      } else if (ecsBlocked || localBlocked) {
+        if (nature === 'deterministic_blocker') {
+          primaryStep = 'orchestrator_health';
+          hint = 'After cherry-picking the Broker/SDK fix and triggering RC(N+1) on Release Orchestrator, reopen from orchestrator_health for full ECS/Local parity.';
+        } else {
+          primaryStep = ecsBlocked ? 'mrwp_ecs' : 'mrwp_local';
+          hint = `Retry the failed stage on ${ecsBlocked ? 'MRWP ECS' : 'MRWP Local'} in Azure DevOps, then click below to re-verify on the same RC (no build ID needed).`;
+        }
+      }
+    }
+
+    const renderBtn = (opt, isPrimary = false) => `
+      <button
+        type="button"
+        class="btn ${isPrimary ? 'btn-primary' : ''} btn-sm"
+        data-rc-recover-step="${escapeHtml(opt.step)}"
+        data-rc-recover-reason="${escapeHtml(opt.reason)}"
+        title="${escapeHtml(opt.title)}"
+      >${escapeHtml(opt.label)}</button>
+    `;
+
+    const primaryOpt = primaryStep ? allOptions.find((o) => o.step === primaryStep) : null;
+    const secondaryOpts = allOptions.filter((o) => o.step !== primaryStep);
+
+    const primaryBlock = primaryOpt
+      ? `
+        <div style="margin-bottom:8px">
+          <div class="field-label" style="color:#7dd3fc">Recommended Recovery Action</div>
+          <div class="toolbar-hint" style="margin-bottom:8px">${escapeHtml(hint)}</div>
+          ${renderBtn(primaryOpt, true)}
+        </div>
+      `
+      : '';
+
+    const summaryLabel = primaryOpt
+      ? 'Other recovery options (code patch / other legs)'
+      : 'Need to re-verify a leg or reopen Phase 2 for a code patch?';
+
+    return `
+      <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">
+        ${primaryBlock}
+        <details style="margin-top:6px">
+          <summary style="cursor:pointer;font-size:12px;color:var(--text-secondary);user-select:none">
+            ${escapeHtml(summaryLabel)}
+          </summary>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            ${secondaryOpts.map((o) => renderBtn(o, false)).join('')}
+          </div>
+        </details>
       </div>
     `;
   }
