@@ -117,14 +117,21 @@ def gather(context):
 def plan_links(context):
     """Header destinations from the current release targets and recorded RC run IDs."""
     rc = latest_rc(context)
+    auth_node = rc.get("auth") or {}
+    auth_apk_id = (auth_node.get("build") or {}).get("run_id")
     runs = [
         ("MRWP · ECS run", (rc.get("ecs") or {}).get("run_id"), build_url),
         ("MRWP · Local run", (rc.get("local") or {}).get("run_id"), build_url),
-        ("Auth pipeline", ((rc.get("auth") or {}).get("test") or {}).get("run_id"), auth_build_url),
+        ("Auth UI test run", (auth_node.get("test") or {}).get("run_id"), auth_build_url),
     ]
     for name, run_id, _ in runs:
         if not valid_id(run_id):
             raise ValueError(f"Missing/invalid current RC run ID for {name}; refresh the owning verification step")
+    extra_runs = (
+        [("Auth ECS APK build", auth_apk_id, auth_build_url)]
+        if valid_id(auth_apk_id)
+        else []
+    )
     from tools import auth_partition as A
     auth_data = thaw(context.evidence.step("bug_bash", "clone_plans_auth").data)
     if A.is_partition(auth_data):
@@ -136,7 +143,7 @@ def plan_links(context):
     return [
         {"name": "Broker test plan", "url": T.plan_web_url(_broker_plan(context))},
         {"name": "Authenticator suite", "url": T.plan_web_url(T.AUTH_PLAN, _auth_suite(context))},
-    ] + [{"name": name, "url": url_for(run_id)} for name, run_id, url_for in runs] + [
+    ] + [{"name": name, "url": url_for(run_id)} for name, run_id, url_for in (*extra_runs, *runs)] + [
         {"name": "Get test accounts", "url": coords.link("test_accounts")},
     ] + monthly_links
 

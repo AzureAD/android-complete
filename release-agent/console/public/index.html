@@ -179,40 +179,45 @@
               <span id="acpContextBadge" class="acp-context-pill" title="Live release &amp; step context automatically attached to your prompts">No step selected</span>
             </div>
             <div class="acp-drawer-status-group">
-              <div class="acp-mcp-wrap">
-                <button
-                  id="acpMcpPillBtn"
-                  type="button"
-                  class="acp-mcp-pill"
-                  aria-haspopup="true"
-                  aria-expanded="false"
-                  title="Smart MCP tool routing (click to inspect or override active MCP servers)"
-                >🔌 Auto: ado</button>
-                <div id="acpMcpPopover" class="acp-mcp-popover hidden" role="dialog" aria-label="MCP Server Selection"></div>
-              </div>
-              <select id="acpModelSelect" class="control-select control-select-xs" title="Agency Copilot model">
-                <option value="auto">Model: Auto</option>
-              </select>
-              <select id="acpHistorySelect" class="control-select control-select-xs hidden" title="Revisit a saved AI Assistance session for this release"></select>
-              <span id="acpActiveSkill" class="acp-active-skill">Idle</span>
-              <button id="acpClearLogBtn" type="button" class="btn-ghost btn-xs" title="Start a fresh conversation for this release">New Chat</button>
+              <span id="acpActiveSkill" class="acp-active-skill hidden" aria-live="polite">Idle</span>
+              <select id="acpHistorySelect" class="control-select control-select-xs hidden" title="Switch saved conversation"></select>
+              <button id="acpClearLogBtn" type="button" class="btn-ghost btn-xs" title="Start a fresh conversation">+ New</button>
               <button id="acpWideToggleBtn" type="button" class="btn-ghost btn-xs" title="Toggle wide reading mode">⤢</button>
               <button id="acpCloseBtn" type="button" class="btn-ghost btn-xs" title="Close AI Assistance (Esc)">✕</button>
             </div>
           </div>
           <div id="acpQuickBar" class="acp-quick-bar"></div>
-          <div id="acpLog" class="acp-log md-body">
-            Click the quick action above or ask anything about this release or selected step (read-only by default).
-          </div>
-          <form id="acpDrawerForm" class="form-row acp-drawer-form">
-            <input
+          <div id="acpLog" class="acp-log md-body"></div>
+          <form id="acpDrawerForm" class="acp-composer-card">
+            <textarea
               id="acpDrawerInput"
-              class="input"
-              placeholder="Ask AI Assistance about this release or selected step..."
+              class="acp-composer-textarea"
+              rows="1"
+              placeholder="Ask anything about this release or step… (Enter to send, Shift+Enter for newline)"
               autocomplete="off"
-            />
-            <button id="acpDrawerSendBtn" type="submit" class="btn btn-ai">Send</button>
-            <button id="acpDrawerStopBtn" type="button" class="btn btn-danger hidden" title="Stop current AI Assistance request">⏹ Stop</button>
+            ></textarea>
+            <div class="acp-composer-toolbar">
+              <div class="acp-composer-meta">
+                <select id="acpModelSelect" class="acp-composer-select" title="Copilot model">
+                  <option value="auto">Auto</option>
+                </select>
+                <div class="acp-mcp-wrap">
+                  <button
+                    id="acpMcpPillBtn"
+                    type="button"
+                    class="acp-mcp-pill"
+                    aria-haspopup="true"
+                    aria-expanded="false"
+                    title="Smart MCP tool routing (click to inspect or override active MCP servers)"
+                  >🔌 Auto · ado</button>
+                  <div id="acpMcpPopover" class="acp-mcp-popover hidden" role="dialog" aria-label="MCP Server Selection"></div>
+                </div>
+              </div>
+              <div class="acp-composer-actions">
+                <button id="acpDrawerSendBtn" type="submit" class="btn btn-ai btn-sm acp-send-btn">Send ↑</button>
+                <button id="acpDrawerStopBtn" type="button" class="btn btn-danger btn-sm hidden" title="Stop current AI Assistance request">⏹ Stop</button>
+              </div>
+            </div>
           </form>
         </aside>
 

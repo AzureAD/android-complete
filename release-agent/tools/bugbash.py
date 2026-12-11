@@ -100,10 +100,17 @@ def _points_of_suite(plan_id, suite_id, timeout=90):
             tester = D.point_tester(pt.get("tester"))
         except ValueError as exc:
             return False, None, str(exc)
+        raw_disp = (pt.get("tester") or {}).get("displayName") if isinstance(pt.get("tester"), dict) else None
+        tester_name = (
+            raw_disp.strip()
+            if isinstance(raw_disp, str) and raw_disp.strip() and "@" not in raw_disp
+            else None
+        )
         out.append({"point_id": str(pt.get("id")), "case_id": str(tc.get("id")),
                     "config_id": str((pt.get("configuration") or {}).get("id")), "name": tc.get("name"),
                     "outcome": res.get("outcome") or pt.get("outcome") or "unspecified",
-                    "tester_upn": tester["upn"], "tester_id": tester["id"]})
+                    "tester_upn": tester["upn"], "tester_id": tester["id"],
+                    "tester_name": tester_name})
     return (True, out, "")
 
 
@@ -320,7 +327,10 @@ def gather_progress(broker_plan_id, broker_suite_name, auth_plan_id, auth_suite_
                 return False, None, "Release-point Tester observation missing; no case-owner fallback"
             upn = D._identity(pt["tester_upn"]) or None
             owned = owner_cases.setdefault((upn, cid), {
-                "name": pt.get("name"), "outcomes": [], "products": set(), "auto_products": set()})
+                "name": pt.get("name"), "tester_name": pt.get("tester_name"),
+                "outcomes": [], "products": set(), "auto_products": set()})
+            if not owned.get("tester_name") and pt.get("tester_name"):
+                owned["tester_name"] = pt.get("tester_name")
             owned["outcomes"].append(pt.get("outcome"))
             owned["products"].add(product)
             if cid in failure_ids:
@@ -350,8 +360,10 @@ def gather_progress(broker_plan_id, broker_suite_name, auth_plan_id, auth_suite_
         if not upn:
             unassigned += 1
             continue
-        o = owners.setdefault(upn, {"name": upn, "total": 0, "done": 0, "remaining": 0,
+        o = owners.setdefault(upn, {"name": c.get("tester_name") or upn, "total": 0, "done": 0, "remaining": 0,
                                     "tests": []})
+        if o["name"] == upn and c.get("tester_name"):
+            o["name"] = c["tester_name"]
         o["total"] += 1
         o["done"] += 1 if is_done else 0
         o["remaining"] += 0 if is_done else 1
@@ -531,12 +543,12 @@ def resolve_mention_people(chat_id, owners, timeout=90, *, member_observation=No
 def render_update(progress, month_year, plan_links, people=None, *, mention_pending=True):
     """(html, mentions) for the Teams chat update.
 
-    Returns canonical Graph mentions bound to matching <at> IDs/display names.
-    Pending owners require verified people[upn] = {id: AAD GUID, name: display name}.
-    Show every case (including resolved work), with its product and live status.
-    Completed owners retain their full case list without being tagged.
-    A private/manual preview can explicitly omit mentions; outbound callers keep
-    the default verified-identity requirement.
+    Splits work into two dedicated sections (`🧪 Manual Test Pass` and
+    `🔬 Automation Failure Triage`) so `(Automation triage)` is never repeated
+    on individual test rows, and deduplicates `@mention` tags so each engineer
+    with pending items across both sections is mentioned at most once.
+    Uses pure semantic `<div>` / `<ul>` blocks (zero `<table>` elements) so
+    Teams renders clean selectable text and clickable links.
     """
     people = people or {}
 
@@ -544,78 +556,192 @@ def render_update(progress, month_year, plan_links, people=None, *, mention_pend
         return (people.get(upn) or {}).get("name") or fallback
 
     total, done = progress.get("total", 0), progress.get("done", 0)
+    remaining_total = progress.get("remaining", max(0, total - done))
     pct = round(done * 100.0 / total) if total else 0
     owners = progress.get("owners") or {}
     mentions = []
+    mentioned_upns: set[str] = set()
+    _ORDER = {"failed": 0, "blocked": 1, "notrun": 2, "passed": 3, "na": 4}
 
-    rows = []
-    # remaining-first, most-remaining at the top
-    for upn in sorted(owners, key=lambda u: (-owners[u]["remaining"], disp(u, u).lower(), u.casefold())):
-        o = owners[upn]
-        who = disp(upn, o["name"])
-        if o["remaining"] == 0:
-            heading = (f'<b>{escape(who)}</b> — {o["done"]}/{o["total"]} done, <b>0 remaining</b> '
-                       f'<span style="color:#107c10;">(all {o["total"]} tests completed ✅)</span>')
-        elif not mention_pending:
-            heading = (f'<b>{escape(who)}</b> — '
-                       f'{o["done"]}/{o["total"]} done, <b>{o["remaining"]} remaining</b>')
-        else:
-            mi = len(mentions)
-            person = people.get(upn) or {}
-            try:
-                identity = str(UUID(person["id"]))
-            except (ValueError, KeyError, TypeError, AttributeError):
-                raise ValueError(f"Missing verified Teams user ID for {upn}; no progress message prepared") from None
-            if not isinstance(person.get("name"), str) or not person["name"].strip() or "@" in person["name"]:
-                raise ValueError(f"Missing Teams display name for {upn}; no progress message prepared")
-            mentions.append({"id": mi, "mentionText": who,
-                            "mentioned": {"user": {"id": identity, "displayName": who,
-                                                    "userIdentityType": "aadUser"}}})
-            heading = (f'<b><at id="{mi}">{escape(who)}</at></b> — '
-                       f'{o["done"]}/{o["total"]} done, <b>{o["remaining"]} remaining</b>')
-        _ORDER = {"failed": 0, "blocked": 1, "notrun": 2, "passed": 3, "na": 4}
-        tests = sorted(o["tests"], key=lambda t: (
-            t["state"] in ("passed", "na"), 0 if t.get("auto_failed") else 1,
-            _ORDER.get(t["state"], 2), t["id"]))
+    def _owner_tag(upn: str, fallback_name: str, has_remaining: bool) -> str:
+        who = disp(upn, fallback_name)
+        if not has_remaining or not mention_pending or upn.casefold() in mentioned_upns:
+            return f"<b>{escape(who)}</b>"
+        mi = len(mentions)
+        person = people.get(upn) or {}
+        try:
+            identity = str(UUID(person["id"]))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ValueError(f"Missing verified Teams user ID for {upn}; no progress message prepared") from None
+        if not isinstance(person.get("name"), str) or not person["name"].strip() or "@" in person["name"]:
+            raise ValueError(f"Missing Teams display name for {upn}; no progress message prepared")
+        mentioned_upns.add(upn.casefold())
+        mentions.append({
+            "id": mi,
+            "mentionText": who,
+            "mentioned": {"user": {"id": identity, "displayName": who, "userIdentityType": "aadUser"}},
+        })
+        return f'<b><at id="{mi}">{escape(who)}</at></b>'
 
-        def _row(t):
-            products = t.get("products")
-            if (not isinstance(products, list) or not products
-                    or any(p not in ("Broker", "Authenticator") for p in products)):
-                raise ValueError(f"Missing/invalid source product for test {t['id']}; gather fresh progress")
-            badge = " / ".join(dict.fromkeys(products))
-            resolved = t["state"] in ("passed", "na")
-            icon = _STATE_ICON.get(t["state"], "⬜")
-            color = "#107c10" if resolved else "#a4262c"
-            triage = (f' <span style="color:{color};">(Automation triage)</span>'
-                      if t.get("auto_failed") else "")
-            return (f'<li>{icon} <b>[{escape(badge)}]</b> '
-                    f'<a href="{escape(t["url"], quote=True)}">{escape(str(t["id"]))}</a> — '
-                    f'{escape(t["name"])}{triage}</li>')
-        items = "".join(_row(t) for t in tests)
-        rows.append(
-            f'<div style="margin:10px 0;">{heading}:'
-            f'<ul style="margin:4px 0 0;padding-left:20px;">{items}</ul></div>')
+    def _render_test_row(t: dict) -> str:
+        products = t.get("products")
+        if (
+            not isinstance(products, list)
+            or not products
+            or any(p not in ("Broker", "Authenticator") for p in products)
+        ):
+            raise ValueError(f"Missing/invalid source product for test {t['id']}; gather fresh progress")
+        badge = " / ".join(dict.fromkeys(products))
+        icon = _STATE_ICON.get(t["state"], "⬜")
+        return (
+            f'<li>{icon} <b>[{escape(badge)}]</b> '
+            f'<a href="{escape(t["url"], quote=True)}">'
+            f'{escape(str(t["id"]))}</a> — {escape(t["name"])}</li>'
+        )
+
+    def _collect_section_entries(*, triage: bool) -> tuple[list[dict], int, int]:
+        entries = []
+        sec_total = sec_done = 0
+        for upn, o in owners.items():
+            subset = [t for t in (o.get("tests") or []) if bool(t.get("auto_failed")) is triage]
+            if not subset:
+                continue
+            s_tot = len(subset)
+            s_done = sum(1 for t in subset if t.get("state") in ("passed", "na"))
+            s_rem = s_tot - s_done
+            sec_total += s_tot
+            sec_done += s_done
+            sorted_tests = sorted(
+                subset,
+                key=lambda t: (t.get("state") in ("passed", "na"), _ORDER.get(t.get("state"), 2), str(t.get("id"))),
+            )
+            entries.append({
+                "upn": upn,
+                "fallback_name": o.get("name") or upn,
+                "total": s_tot,
+                "done": s_done,
+                "remaining": s_rem,
+                "tests": sorted_tests,
+            })
+        entries.sort(
+            key=lambda e: (
+                e["remaining"] == 0,
+                -e["remaining"],
+                disp(e["upn"], e["fallback_name"]).lower(),
+                e["upn"].casefold(),
+            )
+        )
+        return entries, sec_done, sec_total
+
+    def _render_owner_blocks(entries: list[dict], *, verb_done: str = "done") -> str:
+        blocks = []
+        for e in entries:
+            tag_html = _owner_tag(e["upn"], e["fallback_name"], e["remaining"] > 0)
+            if e["remaining"] == 0:
+                noun = "test" if e["total"] == 1 else "tests"
+                heading = (
+                    f'{tag_html} — {e["done"]}/{e["total"]} {verb_done}, <b>0 remaining</b> '
+                    f'<span style="color:#107c10;">(all {e["total"]} {noun} completed ✅)</span>'
+                )
+            else:
+                heading = f'{tag_html} — {e["done"]}/{e["total"]} {verb_done}, <b>{e["remaining"]} remaining</b>'
+            items = "".join(_render_test_row(t) for t in e["tests"])
+            blocks.append(
+                f'<div style="margin:8px 0 10px;">{heading}'
+                f'<ul style="margin:4px 0 0;padding-left:20px;">{items}</ul></div>'
+            )
+        return "".join(blocks)
+
+    manual_entries, m_done, m_total = _collect_section_entries(triage=False)
+    triage_entries, t_done, t_total = _collect_section_entries(triage=True)
+    m_rem = m_total - m_done
+    t_rem = t_total - t_done
+
+    # Render Manual section first, then Automation Failure Triage section (preserving single-@mention order)
+    sections_html = []
+    if manual_entries:
+        manual_blocks = _render_owner_blocks(manual_entries, verb_done="done")
+        sections_html.append(
+            f'<div style="border-left:4px solid #0f6cbd;padding:2px 0 2px 14px;margin:14px 0 18px;">'
+            f'<div style="font-size:15px;font-weight:700;color:#0f6cbd;margin:0 0 2px;">'
+            f'🧪 Manual Test Pass &nbsp;·&nbsp; {m_done}/{m_total} done ({m_rem} remaining)</div>'
+            f'<div style="font-size:12.5px;color:#605e5c;margin:0 0 8px;">'
+            f'Execute assigned cases on test devices and mark <b>Passed / Failed / Blocked</b> in the ADO Execute tab.</div>'
+            f'{manual_blocks}'
+            f'</div>'
+        )
+
+    if triage_entries:
+        by_product = progress.get("auto_failed_remaining_by_product") or {}
+        prod_bits = [
+            f"{escape(prod)}: {cnt} remaining"
+            for prod, cnt in by_product.items()
+            if cnt
+        ]
+        prod_suffix = f" ({' · '.join(prod_bits)})" if prod_bits else ""
+        triage_border = "#107c10" if t_rem == 0 else "#a4262c"
+        triage_blocks = _render_owner_blocks(triage_entries, verb_done="resolved")
+        sections_html.append(
+            f'<div style="border-left:4px solid {triage_border};padding:2px 0 2px 14px;margin:14px 0 10px;">'
+            f'<div style="font-size:15px;font-weight:700;color:{triage_border};margin:0 0 2px;">'
+            f'🔬 Automation Failure Triage &nbsp;·&nbsp; {t_done}/{t_total} resolved ({t_rem} remaining){prod_suffix}</div>'
+            f'<div style="font-size:12.5px;color:#605e5c;margin:0 0 8px;">'
+            f'Investigate RC pipeline failure logs — mark <b>Passed / N/A</b> in ADO if transient or environmental, '
+            f'or file &amp; link a bug if product regression <i>(not a manual device re-run)</i>.</div>'
+            f'{triage_blocks}'
+            f'</div>'
+        )
 
     links = " &nbsp;·&nbsp; ".join(
-        f'<a href="{escape(l["url"], quote=True)}">{escape(l["name"])}</a>' for l in (plan_links or []))
-    auto_n = progress.get("auto_failed_remaining", 0)
-    by_product = progress.get("auto_failed_remaining_by_product", {"Authenticator": auto_n})
-    auto_note = "".join(
-        f'<p style="font-size:13px;color:#a4262c;">\U0001f52c {count} failed '
-        f'automated {escape(product)} case(s) need investigation (see current assignees) '
-        f'(investigate — not manual re-runs).</p>'
-        for product, count in by_product.items() if count)
-    legend = " · ".join(f"{_STATE_ICON[state]} {_STATE_WORD[state]}"
-                        for state in ("passed", "na", "failed", "blocked", "notrun"))
+        f'<a href="{escape(l["url"], quote=True)}" style="color:#0f6cbd;font-weight:600;text-decoration:underline;">'
+        f'{escape(l["name"])}</a>'
+        for l in (plan_links or [])
+    )
+    legend = " &nbsp;·&nbsp; ".join(
+        f"{_STATE_ICON[state]} {_STATE_WORD[state]}"
+        for state in ("passed", "na", "failed", "blocked", "notrun")
+    )
+
+    split_pills = []
+    if m_total:
+        split_pills.append(f"🧪 Manual: <b>{m_done}/{m_total}</b>")
+    if t_total:
+        split_pills.append(f"🔬 Automation Triage: <b>{t_done}/{t_total}</b>")
+    split_line = (
+        f'<div style="font-size:12.5px;color:#323130;margin-top:4px;">'
+        f'{" &nbsp;&middot;&nbsp; ".join(split_pills)}</div>'
+        if len(split_pills) > 1
+        else ""
+    )
+
+    bar_color = "#107c10" if remaining_total == 0 and total > 0 else "#0f6cbd"
+    progress_bar = (
+        f'<div style="background-color:#e1dfdd;border-radius:999px;height:7px;width:100%;max-width:420px;'
+        f'overflow:hidden;margin:7px 0 5px;">'
+        f'<div style="background-color:{bar_color};height:7px;width:{max(pct, 2 if done else 0)}%;"></div>'
+        f'</div>'
+    )
+
+    links_row = (
+        f'<div style="font-size:12.5px;color:#605e5c;margin:8px 0 4px;">{links}</div>'
+        if links
+        else ""
+    )
+
     html = (
-        f'<div style="font-family:\'Segoe UI\',Arial,sans-serif;font-size:14px;">'
-        f'<p><b>🐞 {escape(month_year)} Bug Bash — progress update</b><br>'
-        f'<b>{done}/{total} tests done ({pct}%)</b> · {progress.get("remaining",0)} remaining. '
-        f'Mark pass/fail in the ADO test plan; report bugs/logs here.</p>'
-        f'<p style="font-size:13px;color:#605e5c;">{links}</p>'
-        f'<p style="font-size:12px;color:#605e5c;">{legend}</p>'
-        f'{auto_note}'
-        f'{"".join(rows)}'
-        f'</div>')
+        f'<div style="font-family:\'Segoe UI\',Arial,sans-serif;font-size:14px;color:#201f1e;line-height:1.5;">'
+        f'<div style="background-color:#f3f9ff;border:1px solid #cfe4fa;border-radius:6px;padding:12px 16px;margin:0 0 12px;">'
+        f'<div style="font-size:16px;font-weight:700;color:#0f548c;">🐞 {escape(month_year)} Bug Bash — Progress Update</div>'
+        f'<div style="font-size:13.5px;margin-top:3px;">'
+        f'<b>{done}/{total} tests done ({pct}%)</b> &nbsp;·&nbsp; <b>{remaining_total} remaining</b></div>'
+        f'{progress_bar}'
+        f'{split_line}'
+        f'<div style="font-size:12px;color:#605e5c;margin-top:4px;">'
+        f'Mark outcomes in ADO and surface failures or logs in this Teams thread.</div>'
+        f'{links_row}'
+        f'<div style="font-size:12px;color:#605e5c;margin-top:4px;">{legend}</div>'
+        f'</div>'
+        f'{"".join(sections_html)}'
+        f'</div>'
+    )
     return html, mentions

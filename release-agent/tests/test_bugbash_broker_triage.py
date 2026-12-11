@@ -58,8 +58,9 @@ def test_owner_has_seventeen_cases_from_both_plans_not_ten(monkeypatch):
     assert {t["id"] for t in owner["tests"]} == {str(i) for i in range(1, 11)} | {str(i) for i in range(101, 108)}
     content, mentions = B.render_update(progress, "October 2026", [], {
         OWNER: {"name": "Owner", "id": "11111111-1111-1111-1111-111111111111"}})
-    assert "6/17 done" in content and "7 failed automated Broker case(s)" in content
-    assert "(Automation triage)" in content and "[Broker]" in content and len(mentions) == 1
+    assert "6/17 tests done" in content and "Broker: 7 remaining" in content
+    assert "Manual Test Pass" in content and "Automation Failure Triage" in content
+    assert "(Automation triage)" not in content and "[Broker]" in content and len(mentions) == 1
     assert "Case 999" not in content
 
 
@@ -152,4 +153,6 @@ def test_initial_and_periodic_producers_both_include_live_broker_triage(monkeypa
         initial = _invoke(U.build, st)
         assert initial.kind == "needs_skill"
         assert "1/2 tests done" in initial.payload["content"]
-        assert "(Automation triage)" in initial.payload["content"] and "[Broker]" in initial.payload["content"]
+        assert "Automation Failure Triage" in initial.payload["content"]
+        assert "(Automation triage)" not in initial.payload["content"]
+        assert "[Broker]" in initial.payload["content"]

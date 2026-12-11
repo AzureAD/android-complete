@@ -1268,9 +1268,10 @@ def test_bugbash_updates_done_when_all_complete():
 
 
 def test_bugbash_render_marks_auto_failed_auth_as_triage():
-    """Automation triage keeps its context without repeating the icon's outcome text."""
+    """Automation triage renders in its own dedicated section without per-row `(Automation triage)` clutter."""
     from tools import bugbash as BB
     prog = {"total": 3, "done": 0, "remaining": 3, "auto_failed_remaining": 1,
+            "auto_failed_remaining_by_product": {"Authenticator": 1},
             "unassigned": 0, "owners": {
         "o@x": {"name": "Owner", "total": 3, "done": 0, "remaining": 3, "tests": [
             {"id": "2916347", "name": "Passkey reg", "url": "uA", "state": "failed", "auto_failed": True,
@@ -1281,12 +1282,14 @@ def test_bugbash_render_marks_auto_failed_auth_as_triage():
              "products": ["Broker"]}]}}}
     html, mentions = BB.render_update(prog, "August 2026", [{"name": "Broker", "url": "b"}],
                                      {"o@x": {"id": "11111111-1111-1111-1111-111111111111", "name": "Owner"}})
-    assert "\U0001f52c 1 failed automated Authenticator case(s) need investigation" in html
-    assert "(Automation triage)" in html                              # the auto-failed row
+    assert "Manual Test Pass" in html and "Automation Failure Triage" in html
+    assert "Authenticator: 1 remaining" in html
+    assert "(Automation triage)" not in html                          # no repeated suffix per row
     assert "2916347" in html and "50" in html and "51" in html         # all three listed
     assert "⬜ Not run" in html and "❌ Failed" in html                  # legend remains explicit
-    # the auto-failed case is listed FIRST within the owner's pending block
-    assert html.index("2916347") < html.index("Manual T")
+    assert "<table" not in html.lower()                               # zero table boxes in Teams
+    # Manual section comes first (failed manual before notrun), followed by dedicated Automation Failure Triage
+    assert html.index("Manual F") < html.index("50</a> — Manual T") < html.index("2916347")
     assert len(mentions) == 1 and mentions[0]["mentionText"] == "Owner"
     assert mentions[0]["mentioned"]["user"]["id"] == "11111111-1111-1111-1111-111111111111"
 
