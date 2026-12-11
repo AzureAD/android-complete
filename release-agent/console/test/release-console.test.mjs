@@ -969,6 +969,7 @@ test('ReleaseBridge auditRelease runs Copilot AI audit, emits operation logs, an
   });
   bridge.aiAuditor = async () => ({
     summary: '1 retry loop detected',
+    recommended_action: { type: 'drain', reload_worker_first: true, label: 'Reload & Drain' },
     findings: [
       {
         id: 'ai_loop',
@@ -988,12 +989,25 @@ test('ReleaseBridge auditRelease runs Copilot AI audit, emits operation logs, an
   assert.equal(res.audit.ai_used, true);
   assert.equal(res.audit.findings.length, 1);
   assert.equal(res.audit.findings[0].unblock_action.type, 'drain');
+  // Duplicate recommended_action is suppressed and upgrades reload_worker_first on the existing finding!
+  assert.equal(res.audit.ai_action, null);
+  assert.equal(res.audit.findings[0].unblock_action.reload_worker_first, true);
+
+  // Distinct recommended_action is preserved on audit.ai_action
+  bridge.aiAuditor = async () => ({
+    summary: 'Stale worker modules suspected',
+    recommended_action: { type: 'restart_worker', label: 'Reload Python Worker' },
+    findings: [],
+  });
+  const resDistinct = await bridge.auditRelease('2026-12-07', { trigger: 'manual' });
+  assert.equal(resDistinct.audit.ai_action?.type, 'restart_worker');
   assert.ok(logs.some((l) => l.source === 'audit' && /Running Copilot AI Health Audit/.test(l.message)));
-  assert.ok(logs.some((l) => l.source === 'audit' && /Health Audit \(Copilot AI/.test(l.message)));
+  assert.ok(logs.some((l) => l.source === 'audit' && /Copilot AI Audit \(/.test(l.message)));
 
   const unblockedDrain = await bridge.executeUnblock('2026-12-07', { type: 'drain', label: 'Run Drain' });
   assert.equal(unblockedDrain.ok, true);
-  assert.equal(unblockedDrain.audit.summary, 'Release state looks healthy');
+  assert.equal(unblockedDrain.audit, null);
+  assert.equal(bridge.getCachedAudit('2026-12-07'), null);
 
   const unblockedRerun = await bridge.executeUnblock('2026-12-07', {
     type: 'rerun_step',
@@ -1002,7 +1016,7 @@ test('ReleaseBridge auditRelease runs Copilot AI audit, emits operation logs, an
     label: 'Rerun ui_test_status',
   });
   assert.equal(unblockedRerun.ok, true);
-  assert.equal(unblockedRerun.audit.summary, 'Clean after unblock');
+  assert.equal(unblockedRerun.audit, null);
 
   const rejected = await bridge.executeUnblock('2026-12-07', { type: 'shell', cmd: 'bad' });
   assert.equal(rejected.ok, false);

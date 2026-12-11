@@ -104,6 +104,9 @@ test('buildAcpPromptText and buildScopedSkillRunPrompt preserve native slash com
   assert.ok(scoped.startsWith('/release-monitoring-report '));
   assert.match(scoped, /Operate READ-ONLY by default/);
   assert.match(scoped, /Do NOT print full release status tables/);
+  assert.match(scoped, /console-action/);
+  assert.match(scoped, /NEVER instruct the user to run `python -m orchestrator\.cli/);
+  assert.match(scoped, /\/api\/releases\/2026-12\/unblock/);
   assert.match(scoped, /step=monitor\.prod_25_play_store/);
   assert.match(scoped, /Release: 2026-12 \| CCD: 2026-12-09/);
 });

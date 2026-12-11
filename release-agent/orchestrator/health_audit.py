@@ -1,9 +1,10 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
-"""Periodic & on-demand Release Health Auditor (deterministic invariants + Copilot AI prompt).
+"""Copilot AI Release Health Auditor (context assembler + allowlisted action validator).
 
-Inspects a release's live state, recent events, and frozen checkpoints to flag erroneous or
-stuck states and propose allowlisted, kernel-safe 1-click unblock actions for the Release
-Console. Read-only by design: this module never mutates state or external ADO/GitHub systems.
+Collects ground-truth release state, step knowledge, Phase-2/Phase-3 metrics, task attempts,
+recent drains, and recent events into a structured prompt for Copilot AI, and validates
+any AI-proposed unblock actions against the strict kernel allowlist. Contains zero hardcoded
+deterministic heuristic guesses.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ ALLOWED_UNBLOCK_ACTIONS = frozenset({
     "retry_step",
     "queue_auth_ui_tests",
     "drain",
+    "restart_worker",
     "open_url",
 })
 
@@ -58,6 +60,7 @@ def sanitize_unblock_action(action: Any) -> dict[str, Any] | None:
         return None
     label = str(action.get("label") or "").strip()
     description = str(action.get("description") or "").strip()
+    reload_first = bool(action.get("reload_worker_first"))
     if kind in ("rerun_step", "retry_step"):
         phase = str(action.get("phase") or "").strip()
         step = str(action.get("step") or "").strip()
@@ -67,13 +70,15 @@ def sanitize_unblock_action(action: Any) -> dict[str, Any] | None:
             "type": kind,
             "phase": phase,
             "step": step,
-            "label": label or (f"Rerun {step}" if kind == "rerun_step" else f"Retry {step}"),
+            "label": label or (f"Rerun {step}" if kind == "rerun_step" else f"Retry {step} (Keep Checkpoint)"),
             "description": description or (
                 f"Reset and re-run {phase}.{step} through the orchestrator kernel."
                 if kind == "rerun_step"
-                else f"Retry {phase}.{step} without discarding prior checkpoints."
+                else f"Retry {phase}.{step} in place without discarding saved checkpoints."
             ),
         }
+        if reload_first:
+            out["reload_worker_first"] = True
         if kind == "rerun_step":
             if action.get("reason"):
                 out["reason"] = str(action["reason"]).strip()[:300]
@@ -81,19 +86,33 @@ def sanitize_unblock_action(action: Any) -> dict[str, Any] | None:
                 out["prior_writer_stopped"] = True
         return out
     if kind == "queue_auth_ui_tests":
-        return {
+        out = {
             "type": "queue_auth_ui_tests",
             "label": label or "Queue Auth UI Tests (444678) for RC APK",
             "description": description or (
                 "Queue pipeline 444678 pinned to the RC working branch and exact RC APK."
             ),
         }
+        if reload_first:
+            out["reload_worker_first"] = True
+        return out
     if kind == "drain":
-        return {
+        out = {
             "type": "drain",
             "label": label or "Run Drain Now",
             "description": description or (
                 "Run an orchestrator drain pass to advance ready automatic steps."
+            ),
+        }
+        if reload_first:
+            out["reload_worker_first"] = True
+        return out
+    if kind == "restart_worker":
+        return {
+            "type": "restart_worker",
+            "label": label or "Reload Python Worker",
+            "description": description or (
+                "Restarts the warm Python console-rpc worker so updated code/modules take effect immediately."
             ),
         }
     if kind == "open_url":
@@ -134,211 +153,6 @@ def _step_attr(step: Any, name: str, default: Any = None) -> Any:
     if isinstance(step, dict):
         return step.get(name, default)
     return getattr(step, name, default)
-
-
-def _check_stuck_running_steps(state: ReleaseState) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-    for key, step in sorted((state.steps or {}).items()):
-        if _step_attr(step, "status") != "running" or "." not in key:
-            continue
-        phase, sid = key.split(".", 1)
-        note = _step_attr(step, "note") or "none"
-        execution = _step_attr(step, "execution") or {}
-        is_transactional = isinstance(execution, dict) and execution.get("effect_mode") == "transactional"
-        if is_transactional:
-            findings.append(_finding(
-                f"resumable_running:{key}",
-                "warning",
-                f"Step {sid} paused mid-run with a resumable checkpoint",
-                (
-                    f"{key} is a transactional step interrupted mid-run. Running Drain will "
-                    "resume from its saved checkpoint without duplicating already-created resources."
-                ),
-                phase=phase,
-                step=sid,
-                unblock_action={
-                    "type": "drain",
-                    "label": f"Resume {sid} via Drain",
-                    "description": (
-                        f"Runs a drain pass so {key} resumes cleanly from its saved checkpoint "
-                        "without discarding already-created external resources."
-                    ),
-                },
-            ))
-            continue
-        findings.append(_finding(
-            f"stuck_running:{key}",
-            "critical",
-            f"Step {sid} is stuck in running state",
-            (
-                f"{key} is marked running (likely interrupted mid-execution or after a restart). "
-                f"Note: {note}. Resetting and rerunning will start a clean attempt."
-            ),
-            phase=phase,
-            step=sid,
-            unblock_action={
-                "type": "rerun_step",
-                "phase": phase,
-                "step": sid,
-                "prior_writer_stopped": True,
-                "reason": f"Unblock stuck running step {key} flagged by Health Auditor",
-                "label": f"Reset & Rerun {sid}",
-                "description": (
-                    f"Marks the interrupted runner stopped and resets {key} to pending so it "
-                    "re-runs cleanly from current evidence."
-                ),
-            },
-        ))
-    return findings
-
-
-def _check_blocked_steps(state: ReleaseState) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-    for key, step in sorted((state.steps or {}).items()):
-        if _step_attr(step, "status") != "blocked" or "." not in key:
-            continue
-        phase, sid = key.split(".", 1)
-        note = str(_step_attr(step, "note") or "").strip()
-        execution = _step_attr(step, "execution") or {}
-        is_transactional = isinstance(execution, dict) and execution.get("effect_mode") == "transactional"
-        low = note.lower()
-        if sid == "auth_ecs_ui" and ("apk" in low or "mismatch" in low or "444678" in low):
-            action: dict[str, Any] = {
-                "type": "queue_auth_ui_tests",
-                "label": "Queue Auth UI Tests (444678) for RC APK",
-                "description": (
-                    "Queues pipeline 444678 pinned to the release working branch and exact RC APK, "
-                    "clearing any stale build pin."
-                ),
-            }
-        elif is_transactional:
-            action = {
-                "type": "retry_step",
-                "phase": phase,
-                "step": sid,
-                "label": f"Retry {sid} (Keep Checkpoint)",
-                "description": (
-                    f"Retries {key} in place using its saved transactional checkpoint without "
-                    "discarding or duplicating already-created external resources."
-                ),
-            }
-        else:
-            action = {
-                "type": "rerun_step",
-                "phase": phase,
-                "step": sid,
-                "reason": f"Unblock {key} after resolving blocker",
-                "label": f"Rerun {sid}",
-                "description": (
-                    f"Resets {key} to pending and re-runs it cleanly through the orchestrator kernel."
-                ),
-            }
-        findings.append(_finding(
-            f"blocked_step:{key}",
-            "critical",
-            f"Step {sid} is blocked",
-            note or f"{key} is blocked and cannot advance until unblocked.",
-            phase=phase,
-            step=sid,
-            unblock_action=action,
-        ))
-    return findings
-
-
-def _check_auth_apk_binding(state: ReleaseState) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-    rcs = (state.pipeline_runs or {}).get("rcs") or []
-    if not rcs or not isinstance(rcs[-1], dict):
-        return findings
-    rc = rcs[-1]
-    auth = rc.get("auth") if isinstance(rc.get("auth"), dict) else {}
-    build = auth.get("build") if isinstance(auth.get("build"), dict) else {}
-    test = auth.get("test") if isinstance(auth.get("test"), dict) else {}
-    apk_id = build.get("run_id")
-    tested_apk = test.get("apk_build_id") or test.get("consumed_apk_build_id")
-    if apk_id and tested_apk and str(apk_id) != str(tested_apk):
-        findings.append(_finding(
-            "auth_apk_mismatch",
-            "critical",
-            f"Authenticator UI tests ran on APK {tested_apk} instead of RC APK {apk_id}",
-            (
-                f"The captured Authenticator UI test run ({test.get('run_id')}) tested APK "
-                f"{tested_apk}, which does not match RC build APK {apk_id}."
-            ),
-            phase="build_verify",
-            step="auth_ecs_ui",
-            unblock_action={
-                "type": "queue_auth_ui_tests",
-                "label": "Queue Auth UI Tests (444678) for RC APK",
-                "description": (
-                    f"Queues pipeline 444678 pinned to the RC working branch and RC APK {apk_id}."
-                ),
-            },
-        ))
-    return findings
-
-
-def _check_ui_assignment_errors(state: ReleaseState) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-    step = state.get_step("bug_bash", "ui_test_status")
-    data = step.data if isinstance(step.data, dict) else {}
-    if not data:
-        return findings
-    broker_errs = ((data.get("broker") or {}).get("assignment_errors")) or []
-    auth_errs = ((data.get("auth") or {}).get("assignment_errors")) or []
-    monthly_errs = data.get("monthly_assignment_errors") or []
-    total_errs = len(broker_errs) + len(auth_errs) + len(monthly_errs)
-    if total_errs > 0:
-        findings.append(_finding(
-            "ui_assignment_errors",
-            "warning",
-            f"{total_errs} failed UI test(s) could not be assigned a Current Tester",
-            (
-                f"ui_test_status recorded {len(broker_errs)} Broker, {len(auth_errs)} Auth, and "
-                f"{len(monthly_errs)} Monthly tester assignment error(s). Rerunning ui_test_status "
-                "retries Current Tester assignment without overwriting passed/manual outcomes."
-            ),
-            phase="bug_bash",
-            step="ui_test_status",
-            unblock_action={
-                "type": "rerun_step",
-                "phase": "bug_bash",
-                "step": "ui_test_status",
-                "reason": f"Retry {total_errs} incomplete failed-point Current Tester assignment(s)",
-                "label": "Rerun ui_test_status",
-                "description": (
-                    "Re-runs ui_test_status to retry Current Tester assignments on failed points "
-                    "while preserving already-applied outcomes."
-                ),
-            },
-        ))
-    return findings
-
-
-def _check_idle_ready_steps(orch) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-    if getattr(orch.state, "halted", False):
-        return findings
-    try:
-        ready = orch.ready_auto_steps() if hasattr(orch, "ready_auto_steps") else []
-    except Exception:
-        ready = []
-    if ready:
-        labels = ", ".join(f"{p}.{s}" for p, s in ready[:5])
-        findings.append(_finding(
-            "idle_ready_steps",
-            "info",
-            f"{len(ready)} automatic step(s) ready to run",
-            f"Ready automatic steps waiting for next drain: {labels}.",
-            phase=ready[0][0],
-            step=ready[0][1],
-            unblock_action={
-                "type": "drain",
-                "label": "Run Drain Now",
-                "description": "Triggers an orchestrator drain pass to execute ready automatic steps.",
-            },
-        ))
-    return findings
 
 
 def _read_recent_drains(runs_root: Path | None, release_id: str, limit: int = 8) -> list[dict[str, Any]]:
@@ -548,9 +362,9 @@ def _collect_active_step_knowledge(steps_summary: list[dict[str, Any]]) -> dict[
 
 def build_audit_prompt(
     state: ReleaseState,
-    deterministic_findings: list[dict[str, Any]],
     recent_events: list[dict[str, Any]],
     recent_drains: list[dict[str, Any]] | None = None,
+    ready_auto_steps: list[str] | None = None,
 ) -> str:
     """Build a compact, high-signal structured prompt for the Copilot AI Health Auditor."""
     active_or_done_steps = []
@@ -562,9 +376,12 @@ def build_audit_prompt(
             if st_note.startswith("Invalidated:"):
                 invalidated_by_reason[st_note[:160]] = invalidated_by_reason.get(st_note[:160], 0) + 1
             continue
+        execution = _step_attr(step, "execution") or {}
+        eff_mode = execution.get("effect_mode") if isinstance(execution, dict) else None
         active_or_done_steps.append({
             "step": key,
             "status": st_status,
+            **({"effect_mode": eff_mode} if eff_mode else {}),
             "note": st_note[:220],
         })
     rcs = (state.pipeline_runs or {}).get("rcs") or []
@@ -593,39 +410,80 @@ def build_audit_prompt(
         "latest_rc": rc_compact,
         "metrics": _collect_phase_metrics(state),
         "task_attempts": _collect_task_attempts_summary(state),
+        "ready_auto_steps": ready_auto_steps or [],
         "steps": active_or_done_steps,
         "step_knowledge": _collect_active_step_knowledge(active_or_done_steps),
         "invalidated_pending_summary": invalidated_by_reason,
-        "deterministic_findings": deterministic_findings,
         "recent_drains": recent_drains or [],
         "recent_events": compact_events,
     }
     return (
         "You are the Release Health Auditor for the Android Auth Release Orchestrator.\n"
-        "Inspect the release state, step_knowledge, metrics, recent_drains, recent_events, and "
-        "deterministic_findings below.\n"
+        "Inspect the release state, step_knowledge, metrics, task_attempts, ready_auto_steps, "
+        "recent_drains, and recent_events below.\n"
         "1. In `summary`, write a clear, actionable 2-3 sentence diagnosis for the release engineer: "
-        "state overall health AND, if any step is blocked/warning, explain the exact root cause and "
-        "whether they should Retry (reconcile saved checkpoint), Drain, Rerun, or fix something externally.\n"
-        "2. In `findings`, include ONLY additional genuine anomalies NOT already in `deterministic_findings` "
-        "(or `[]` if `deterministic_findings` already covers all active issues).\n\n"
-        "For any finding that can be unblocked in Release Console, attach an `unblock_action` using "
-        "ONLY one of these allowlisted types:\n"
-        '- `{"type": "retry_step", "phase": "<phase>", "step": "<step>", "label": "<button text>", "description": "<what this does>"}` '
-        "(prefer `retry_step` for transactional steps that already have a saved checkpoint/plan!)\n"
+        "state overall health AND, if any step is blocked, stuck running, or mismatched, explain the "
+        "exact root cause and safest recovery. NEVER tell the user to run raw CLI commands.\n"
+        "2. In `findings`, list ONLY genuine, actionable anomalies or blockers (empty `[]` if healthy). "
+        "For each finding that can be safely unblocked from Release Console, attach an `unblock_action`.\n"
+        "3. In `recommended_action`, optionally attach ONE primary Console action if not already attached "
+        "to a finding.\n\n"
+        "CRITICAL RECOVERY RULES:\n"
+        "- For steps with `effect_mode == 'transactional'` (e.g. `clone_plans_broker`, `clone_plans_auth`) "
+        "that already have a saved checkpoint/plan: prefer `retry_step` (or `drain` if `status == 'running'`) "
+        "so existing ADO plans/suites are preserved! NEVER suggest `rerun_step` unless the saved source "
+        "itself is corrupted and the external resource has been cleaned up.\n"
+        "- Only attach a button when you are confident that button will actually resolve the issue; if an "
+        "external fix is needed first (e.g. an ADO permission or code fix), explain what is needed and "
+        "set `unblock_action` to `null` (or `open_url`).\n"
+        "- Set `\"reload_worker_first\": true` when stale in-memory Python worker modules may be involved.\n\n"
+        "Allowlisted action types (for `recommended_action` and `findings[*].unblock_action`):\n"
+        '- `{"type": "retry_step", "phase": "<phase>", "step": "<step>", "reload_worker_first": false, "label": "<button text>", "description": "<what this does>"}`\n'
         '- `{"type": "rerun_step", "phase": "<phase>", "step": "<step>", "reason": "<short reason>", '
-        '"prior_writer_stopped": false, "label": "<button text>", "description": "<what this does>"}`\n'
+        '"prior_writer_stopped": false, "reload_worker_first": false, "label": "<button text>", "description": "<what this does>"}`\n'
         '- `{"type": "queue_auth_ui_tests", "label": "Queue Auth UI Tests (444678) for RC APK", "description": "<what this does>"}`\n'
-        '- `{"type": "drain", "label": "Run Drain Now", "description": "<what this does>"}`\n'
+        '- `{"type": "drain", "reload_worker_first": false, "label": "Run Drain Now", "description": "<what this does>"}`\n'
+        '- `{"type": "restart_worker", "label": "Reload Python Worker", "description": "<what this does>"}`\n'
         '- `{"type": "open_url", "url": "https://...", "label": "<button text>", "description": "<what this does>"}`\n\n'
         "Return STRICT JSON ONLY (no markdown fences) with schema:\n"
-        '{"summary": "<2-3 sentence actionable AI diagnosis>", "findings": ['
+        '{"summary": "<2-3 sentence actionable AI diagnosis>", "recommended_action": <object or null>, "findings": ['
         '{"id": "ai_<slug>", "severity": "critical|warning|info", "phase": "<phase or null>", '
         '"step": "<step or null>", "title": "<short title>", "detail": "<concise explanation>", '
         '"unblock_action": <object or null>}]}\n\n'
         "RELEASE STATE JSON:\n"
         + json.dumps(payload, indent=2, default=str)
     )
+
+
+def action_dedupe_key(action: dict[str, Any] | None) -> str | None:
+    """Canonical identity key so identical Console buttons are never rendered twice."""
+    clean = sanitize_unblock_action(action)
+    if not clean:
+        return None
+    return f"{clean['type']}:{clean.get('phase') or ''}:{clean.get('step') or ''}:{clean.get('url') or ''}"
+
+
+def deduplicate_ai_action(
+    ai_action: Any,
+    findings: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return sanitized `ai_action` only when no finding card already renders the same button.
+
+    If an existing finding renders the same `(type, phase, step, url)` and `ai_action` adds
+    `reload_worker_first=True`, upgrades the existing finding's action in place instead of
+    duplicating the button.
+    """
+    clean = sanitize_unblock_action(ai_action)
+    if not clean:
+        return None
+    target_key = action_dedupe_key(clean)
+    for f in findings:
+        existing = f.get("unblock_action")
+        if existing and action_dedupe_key(existing) == target_key:
+            if clean.get("reload_worker_first") and not existing.get("reload_worker_first"):
+                existing["reload_worker_first"] = True
+            return None
+    return clean
 
 
 def merge_ai_findings(
@@ -673,39 +531,24 @@ def audit_release(
     orch=None,
     runs_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Run deterministic health checks and build the Copilot AI audit payload."""
-    findings: list[dict[str, Any]] = []
-    findings.extend(_check_stuck_running_steps(state))
-    findings.extend(_check_blocked_steps(state))
-    findings.extend(_check_auth_apk_binding(state))
-    findings.extend(_check_ui_assignment_errors(state))
-    if orch is not None:
-        findings.extend(_check_idle_ready_steps(orch))
-    findings.sort(key=lambda f: (_SEVERITY_RANK.get(f["severity"], 9), f["id"]))
-
+    """Assemble the ground-truth context payload for Copilot AI Health Audit (no blind rules)."""
     recent_events = _read_recent_events(runs_root, state.release_id)
     recent_drains = _read_recent_drains(runs_root, state.release_id)
-    critical_n = sum(1 for f in findings if f["severity"] == "critical")
-    warning_n = sum(1 for f in findings if f["severity"] == "warning")
-    if critical_n:
-        summary = f"{critical_n} critical issue(s) need attention" + (f" ({warning_n} warning)" if warning_n else "")
-    elif warning_n:
-        summary = f"{warning_n} warning(s) detected"
-    elif findings:
-        summary = f"{len(findings)} informational note(s)"
-    else:
-        summary = "Release state looks healthy — no anomalies detected."
+    ready_steps: list[str] = []
+    if orch is not None and not getattr(state, "halted", False):
+        try:
+            raw_ready = orch.ready_auto_steps() if hasattr(orch, "ready_auto_steps") else []
+            ready_steps = [f"{p}.{s}" for p, s in raw_ready[:10]]
+        except Exception:
+            ready_steps = []
 
     return {
         "release_id": state.release_id,
         "audited_at": datetime.now(timezone.utc).isoformat(),
-        "healthy": critical_n == 0 and warning_n == 0,
-        "counts": {
-            "critical": critical_n,
-            "warning": warning_n,
-            "info": sum(1 for f in findings if f["severity"] == "info"),
-        },
-        "summary": summary,
-        "findings": findings,
-        "ai_prompt": build_audit_prompt(state, findings, recent_events, recent_drains),
+        "ai_prompt": build_audit_prompt(
+            state,
+            recent_events,
+            recent_drains,
+            ready_auto_steps=ready_steps,
+        ),
     }

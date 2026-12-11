@@ -997,10 +997,18 @@ export class ReleaseBridge extends EventEmitter {
   _sanitizeUnblockAction(action) {
     if (!action || typeof action !== 'object') return null;
     const type = String(action.type || '').trim();
-    const allowed = new Set(['rerun_step', 'retry_step', 'queue_auth_ui_tests', 'drain', 'open_url']);
+    const allowed = new Set([
+      'rerun_step',
+      'retry_step',
+      'queue_auth_ui_tests',
+      'drain',
+      'restart_worker',
+      'open_url',
+    ]);
     if (!allowed.has(type)) return null;
     const label = String(action.label || '').trim();
     const description = String(action.description || '').trim();
+    const reloadFirst = Boolean(action.reload_worker_first);
     if (type === 'rerun_step' || type === 'retry_step') {
       const phase = String(action.phase || '').trim();
       const step = String(action.step || '').trim();
@@ -1009,9 +1017,10 @@ export class ReleaseBridge extends EventEmitter {
         type,
         phase,
         step,
-        label: label || (type === 'rerun_step' ? `Rerun ${step}` : `Retry ${step}`),
+        label: label || (type === 'rerun_step' ? `Rerun ${step}` : `Retry ${step} (Keep Checkpoint)`),
         description: description || `Execute ${type} on ${phase}.${step}.`,
       };
+      if (reloadFirst) out.reload_worker_first = true;
       if (type === 'rerun_step') {
         if (action.reason) out.reason = String(action.reason).trim().slice(0, 300);
         if (action.prior_writer_stopped) out.prior_writer_stopped = true;
@@ -1019,17 +1028,30 @@ export class ReleaseBridge extends EventEmitter {
       return out;
     }
     if (type === 'queue_auth_ui_tests') {
-      return {
+      const out = {
         type,
         label: label || 'Queue Auth UI Tests (444678) for RC APK',
         description: description || 'Queue pipeline 444678 pinned to the RC working branch and exact RC APK.',
       };
+      if (reloadFirst) out.reload_worker_first = true;
+      return out;
     }
     if (type === 'drain') {
-      return {
+      const out = {
         type,
         label: label || 'Run Drain Now',
         description: description || 'Run an orchestrator drain pass to advance ready automatic steps.',
+      };
+      if (reloadFirst) out.reload_worker_first = true;
+      return out;
+    }
+    if (type === 'restart_worker') {
+      return {
+        type,
+        label: label || 'Reload Python Worker',
+        description:
+          description ||
+          'Restarts the warm Python console-rpc worker so updated code/modules take effect immediately.',
       };
     }
     if (type === 'open_url') {
@@ -1038,6 +1060,12 @@ export class ReleaseBridge extends EventEmitter {
       return { type, url, label: label || 'Open Link', description };
     }
     return null;
+  }
+
+  _actionDedupeKey(action) {
+    const clean = this._sanitizeUnblockAction(action);
+    if (!clean) return null;
+    return `${clean.type}:${clean.phase || ''}:${clean.step || ''}:${clean.url || ''}`;
   }
 
   _parseAiAuditJson(rawText) {
@@ -1103,99 +1131,124 @@ export class ReleaseBridge extends EventEmitter {
   }
 
   /**
-   * Run deterministic invariant checks + optional Copilot AI semantic audit for a release.
+   * Run Copilot AI semantic Health Audit for a release (no hardcoded deterministic checks).
    * Caches and broadcasts `audit_update` over SSE so Release Console stays updated.
    */
-  async auditRelease(release, { includeAi = true, trigger = 'manual' } = {}) {
+  async auditRelease(release, { trigger = 'manual' } = {}) {
+    if (!(this.acpBridge || this.aiAuditor)) {
+      return { ok: false, error: 'Copilot AI bridge is not available' };
+    }
     if (trigger === 'manual') this.activeUserActions += 1;
     const startedMs = Date.now();
     this.emitLog(
       'info',
       'audit',
-      `${includeAi ? 'Running Copilot AI Health Audit' : 'Running deterministic health checks'} (${trigger})…`,
+      `Running Copilot AI Health Audit (${trigger})…`,
       `release=${release}`
     );
     try {
       const res = await this.call('audit_release', { release }, { emitUpdates: false });
-      if (!res?.ok || !res?.audit) {
-        return { ok: false, error: res?.error || 'Health audit failed' };
+      if (!res?.ok || !res?.audit?.ai_prompt) {
+        return { ok: false, error: res?.error || 'Could not collect release audit context' };
       }
-      const audit = { ...res.audit };
-      const promptText = audit.ai_prompt || '';
-      delete audit.ai_prompt;
-      audit.ai_used = false;
-      audit.ai_error = null;
-      audit.trigger = trigger;
+      const promptText = res.audit.ai_prompt;
+      const audit = {
+        release_id: release,
+        audited_at: res.audit.audited_at || new Date().toISOString(),
+        healthy: true,
+        counts: { critical: 0, warning: 0, info: 0 },
+        summary: '',
+        ai_summary: '',
+        ai_action: null,
+        findings: [],
+        ai_used: false,
+        ai_error: null,
+        trigger,
+      };
 
-      if (includeAi && promptText && (this.acpBridge || this.aiAuditor)) {
-        try {
-          const aiPayload = await this._runAiAuditPrompt(promptText, release);
-          if (aiPayload && typeof aiPayload === 'object') {
-            audit.ai_used = true;
-            if (typeof aiPayload.summary === 'string' && aiPayload.summary.trim()) {
-              audit.ai_summary = aiPayload.summary.trim();
-            }
-            const existing = Array.isArray(audit.findings) ? [...audit.findings] : [];
-            const seenIds = new Set(existing.map((f) => f.id));
-            const seenKeys = new Set(
-              existing.map((f) => `${f.phase || ''}:${f.step || ''}:${String(f.title || '').toLowerCase()}`)
-            );
-            for (const raw of Array.isArray(aiPayload.findings) ? aiPayload.findings : []) {
-              if (!raw || typeof raw !== 'object') continue;
-              const title = String(raw.title || '').trim();
-              const detail = String(raw.detail || '').trim();
-              if (!title || !detail) continue;
-              const phase = raw.phase ? String(raw.phase).trim() : null;
-              const step = raw.step ? String(raw.step).trim() : null;
-              const id = String(raw.id || `ai_${existing.length + 1}`).trim();
-              const key = `${phase || ''}:${step || ''}:${title.toLowerCase()}`;
-              if (seenIds.has(id) || seenKeys.has(key)) continue;
-              seenIds.add(id);
-              seenKeys.add(key);
-              const sev = ['critical', 'warning', 'info'].includes(String(raw.severity || '').toLowerCase())
-                ? String(raw.severity).toLowerCase()
-                : 'warning';
-              existing.push({
-                id,
-                severity: sev,
-                phase,
-                step,
-                title,
-                detail,
-                source: 'copilot',
-                unblock_action: this._sanitizeUnblockAction(raw.unblock_action),
-              });
-            }
-            const rank = { critical: 0, warning: 1, info: 2 };
-            existing.sort((a, b) => (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9));
-            audit.findings = existing;
-            const crit = existing.filter((f) => f.severity === 'critical').length;
-            const warn = existing.filter((f) => f.severity === 'warning').length;
-            const info = existing.filter((f) => f.severity === 'info').length;
-            audit.counts = { critical: crit, warning: warn, info };
-            audit.healthy = crit === 0 && warn === 0;
-            if (crit) {
-              audit.summary = `${crit} critical issue(s) need attention` + (warn ? ` (${warn} warning)` : '');
-            } else if (warn) {
-              audit.summary = `${warn} warning(s) detected`;
-            } else if (audit.ai_summary) {
-              audit.summary = audit.ai_summary;
+      try {
+        const aiPayload = await this._runAiAuditPrompt(promptText, release);
+        if (aiPayload && typeof aiPayload === 'object') {
+          audit.ai_used = true;
+          if (typeof aiPayload.summary === 'string' && aiPayload.summary.trim()) {
+            audit.ai_summary = aiPayload.summary.trim();
+          }
+          const findings = [];
+          const seenIds = new Set();
+          const seenKeys = new Set();
+          for (const raw of Array.isArray(aiPayload.findings) ? aiPayload.findings : []) {
+            if (!raw || typeof raw !== 'object') continue;
+            const title = String(raw.title || '').trim();
+            const detail = String(raw.detail || '').trim();
+            if (!title || !detail) continue;
+            const phase = raw.phase ? String(raw.phase).trim() : null;
+            const step = raw.step ? String(raw.step).trim() : null;
+            const id = String(raw.id || `ai_${findings.length + 1}`).trim();
+            const key = `${phase || ''}:${step || ''}:${title.toLowerCase()}`;
+            if (seenIds.has(id) || seenKeys.has(key)) continue;
+            seenIds.add(id);
+            seenKeys.add(key);
+            const sev = ['critical', 'warning', 'info'].includes(String(raw.severity || '').toLowerCase())
+              ? String(raw.severity).toLowerCase()
+              : 'warning';
+            findings.push({
+              id,
+              severity: sev,
+              phase,
+              step,
+              title,
+              detail,
+              source: 'copilot',
+              unblock_action: this._sanitizeUnblockAction(raw.unblock_action),
+            });
+          }
+          const rank = { critical: 0, warning: 1, info: 2 };
+          findings.sort((a, b) => (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9));
+
+          // Deduplicate top-level AI recommended_action against finding buttons.
+          let aiAction = this._sanitizeUnblockAction(aiPayload.recommended_action);
+          if (aiAction) {
+            const targetKey = this._actionDedupeKey(aiAction);
+            for (const f of findings) {
+              if (f.unblock_action && this._actionDedupeKey(f.unblock_action) === targetKey) {
+                if (aiAction.reload_worker_first && !f.unblock_action.reload_worker_first) {
+                  f.unblock_action.reload_worker_first = true;
+                }
+                aiAction = null;
+                break;
+              }
             }
           }
-        } catch (err) {
-          audit.ai_error = String(err?.message || err);
+          audit.ai_action = aiAction;
+          audit.findings = findings;
+          const crit = findings.filter((f) => f.severity === 'critical').length;
+          const warn = findings.filter((f) => f.severity === 'warning').length;
+          const info = findings.filter((f) => f.severity === 'info').length;
+          audit.counts = { critical: crit, warning: warn, info };
+          audit.healthy = crit === 0 && warn === 0;
+          if (crit) {
+            audit.summary = `${crit} critical issue(s) flagged by Copilot AI` + (warn ? ` (${warn} warning)` : '');
+          } else if (warn) {
+            audit.summary = `${warn} warning(s) flagged by Copilot AI`;
+          } else {
+            audit.summary = audit.ai_summary || 'Copilot AI Audit: Release looks healthy.';
+          }
+        } else {
+          audit.ai_error = 'Copilot AI did not return a valid JSON audit response';
         }
+      } catch (err) {
+        audit.ai_error = String(err?.message || err);
       }
 
       this.auditCache.set(release, audit);
       this.emit('audit_update', { releaseId: release, trigger, audit });
       this.emitLog(
-        audit.healthy ? 'ok' : audit.counts?.critical ? 'error' : 'warn',
+        audit.ai_error ? 'warn' : audit.healthy ? 'ok' : audit.counts?.critical ? 'error' : 'warn',
         'audit',
-        `Health Audit (${audit.ai_used ? 'Copilot AI' : 'Checks'}, ${((Date.now() - startedMs) / 1000).toFixed(1)}s): ${audit.summary}`,
+        `Copilot AI Audit (${((Date.now() - startedMs) / 1000).toFixed(1)}s): ${audit.ai_error || audit.summary}`,
         `release=${release}`
       );
-      return { ok: true, audit };
+      return { ok: !audit.ai_error, ...(audit.ai_error ? { error: audit.ai_error } : {}), audit };
     } finally {
       if (trigger === 'manual') {
         this.activeUserActions = Math.max(0, this.activeUserActions - 1);
@@ -1204,32 +1257,47 @@ export class ReleaseBridge extends EventEmitter {
   }
 
   /**
-   * Execute an allowlisted unblock action surfaced by the Health Auditor and re-audit.
+   * Execute an allowlisted unblock action and clear any resolved/stale cached audit.
    */
   async executeUnblock(release, action) {
     const clean = this._sanitizeUnblockAction(action);
     if (!clean) {
       return { ok: false, error: 'Unsupported or invalid unblock action' };
     }
+    const notes = [];
+    if (clean.type === 'restart_worker' || clean.reload_worker_first) {
+      this.emitLog('info', 'rpc', 'Reloading warm Python console-rpc worker…');
+      await this.restart();
+      notes.push('Reloaded Python worker.');
+      if (clean.type === 'restart_worker') {
+        this.auditCache.delete(release);
+        this.emit('audit_update', { releaseId: release, trigger: 'post_unblock', audit: null });
+        const snapRes = await this.call('snapshot', { release }, { emitUpdates: true });
+        return {
+          ok: true,
+          notes,
+          snapshot: snapRes?.snapshot || null,
+          audit: null,
+        };
+      }
+    }
     if (clean.type === 'drain') {
       const drainRes = await this.call('drain', { release, deliver: true });
-      const auditRes = await this.auditRelease(release, { includeAi: false, trigger: 'post_unblock' });
+      this.auditCache.delete(release);
+      this.emit('audit_update', { releaseId: release, trigger: 'post_unblock', audit: null });
       return {
         ...drainRes,
-        audit: auditRes?.audit || null,
+        notes: [...notes, ...(drainRes?.notes || [])],
+        audit: null,
       };
     }
     const res = await this.call('execute_unblock', { release, action: clean });
-    if (res?.audit) {
-      const fresh = { ...res.audit };
-      delete fresh.ai_prompt;
-      fresh.ai_used = false;
-      fresh.trigger = 'post_unblock';
-      this.auditCache.set(release, fresh);
-      this.emit('audit_update', { releaseId: release, trigger: 'post_unblock', audit: fresh });
-      res.audit = fresh;
+    if (notes.length) {
+      res.notes = [...notes, ...(res?.notes || [])];
     }
-    return res;
+    this.auditCache.delete(release);
+    this.emit('audit_update', { releaseId: release, trigger: 'post_unblock', audit: null });
+    return { ...res, audit: null };
   }
 
   /**
@@ -1727,14 +1795,13 @@ export class ReleaseBridge extends EventEmitter {
           release_id: rel.release_id,
           ok: Boolean(drainRes?.ok),
         });
-        // Run periodic Health Audit (deterministic + Copilot AI when available) after each drain.
-        try {
-          await this.auditRelease(rel.release_id, {
-            includeAi: Boolean(this.acpBridge || this.aiAuditor),
-            trigger: 'scheduled',
-          });
-        } catch {
-          // Best-effort periodic audit; never fail the scheduled tick.
+        // Run periodic Copilot AI Health Audit after each scheduled drain when AI is available.
+        if (this.acpBridge || this.aiAuditor) {
+          try {
+            await this.auditRelease(rel.release_id, { trigger: 'scheduled' });
+          } catch {
+            // Best-effort periodic audit; never fail the scheduled tick.
+          }
         }
       }
 

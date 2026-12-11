@@ -1,65 +1,30 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
-"""Unit tests for the Copilot Release Health Auditor and allowlisted unblock actions."""
+"""Unit tests for the pure Copilot AI Release Health Auditor and allowlisted unblock actions."""
 from __future__ import annotations
 
 from orchestrator import health_audit as HA
 from orchestrator.state import ReleaseState, StepState
 
 
-def test_audit_flags_stuck_running_step_with_rerun_unblock():
+def test_audit_release_emits_no_deterministic_guesses_and_grounds_prompt_in_knowledge():
     st = ReleaseState(release_id="2026-12-07", owner_email="owner@microsoft.com")
-    st.set_step("bug_bash", "clone_plans_broker", StepState(status="running", note="interrupted"))
-    out = HA.audit_release(st)
-    assert out["healthy"] is False
-    assert out["counts"]["critical"] == 1
-    finding = out["findings"][0]
-    assert finding["id"] == "stuck_running:bug_bash.clone_plans_broker"
-    act = finding["unblock_action"]
-    assert act["type"] == "rerun_step"
-    assert act["phase"] == "bug_bash" and act["step"] == "clone_plans_broker"
-    assert act["prior_writer_stopped"] is True
-
-
-def test_audit_recommends_resume_via_drain_for_valid_transactional_broker_checkpoint():
-    st = ReleaseState(release_id="2026-12-07", owner_email="owner@microsoft.com")
-    st.set_step("bug_bash", "clone_plans_broker", StepState(
-        status="running",
-        execution={"effect_mode": "transactional", "id": "exec-1"},
-    ))
-    st.resources["broker_test_plan"] = {
-        "status": "created",
-        "plan_id": 3848674,
-        "operations": {"plan": {"status": "created"}, "suite:broker": {"status": "created"}},
-        "source": {"scenario_projection": {"triage": [{"category": "UI Automation"}]}},
-    }
-    out = HA.audit_release(st)
-    assert out["counts"]["critical"] == 0
-    assert out["counts"]["warning"] == 1
-    f = out["findings"][0]
-    assert f["id"] == "resumable_running:bug_bash.clone_plans_broker"
-    assert f["unblock_action"]["type"] == "drain"
-    assert '"step_knowledge"' in out["ai_prompt"]
-    assert "do NOT Reset & Rerun" in out["ai_prompt"]
-
-
-def test_audit_flags_auth_apk_mismatch_and_assignment_errors():
-    st = ReleaseState(release_id="2026-12-07", owner_email="owner@microsoft.com")
-    st.set_step("build_verify", "auth_ecs_ui", StepState(
-        status="blocked", note="444678 tested APK 195577319 instead of RC APK 195385195"
-    ))
     st.set_step("bug_bash", "clone_plans_broker", StepState(
         status="blocked",
         note="Owned case provenance/title changed",
         execution={"effect_mode": "transactional", "id": "exec-1"},
     ))
-    st.set_step("bug_bash", "ui_test_status", StepState(
-        status="done", data={"broker": {"assignment_errors": [{"case_id": 831126, "detail": "403"}]}}
-    ))
+    st.resources["broker_test_plan"] = {
+        "status": "created",
+        "plan_id": 3848674,
+        "operations": {"plan": {"status": "created"}},
+        "source": {"scenario_projection": {"triage": [{"category": "UI Automation"}]}},
+    }
     out = HA.audit_release(st)
-    by_id = {f["id"]: f for f in out["findings"]}
-    assert by_id["blocked_step:build_verify.auth_ecs_ui"]["unblock_action"]["type"] == "queue_auth_ui_tests"
-    assert by_id["blocked_step:bug_bash.clone_plans_broker"]["unblock_action"]["type"] == "retry_step"
-    assert by_id["ui_assignment_errors"]["unblock_action"]["type"] == "rerun_step"
+    # Zero hardcoded deterministic findings or blind buttons!
+    assert "findings" not in out
+    assert '"effect_mode": "transactional"' in out["ai_prompt"]
+    assert '"step_knowledge"' in out["ai_prompt"]
+    assert "do NOT Reset & Rerun" in out["ai_prompt"]
 
 
 def test_sanitize_unblock_action_enforces_strict_allowlist():
@@ -68,6 +33,13 @@ def test_sanitize_unblock_action_enforces_strict_allowlist():
     assert HA.sanitize_unblock_action({"type": "rerun_step", "phase": "bug_bash"}) is None
     valid = HA.sanitize_unblock_action({"type": "open_url", "url": "https://dev.azure.com/org/proj"})
     assert valid is not None and valid["type"] == "open_url"
+    retry = HA.sanitize_unblock_action({
+        "type": "retry_step",
+        "phase": "bug_bash",
+        "step": "clone_plans_broker",
+        "reload_worker_first": True,
+    })
+    assert retry is not None and retry["reload_worker_first"] is True
 
 
 def test_merge_ai_findings_deduplicates_and_sanitizes():
@@ -120,4 +92,44 @@ def test_audit_prompt_includes_drains_attempts_metrics_and_collapses_invalidatio
     assert '"failure_owners_count": 1' in prompt
     assert '"Invalidated: Owner rerun for clone_plans_broker": 3' in prompt
     assert '"bug_bash.activate_chat"' not in prompt
+
+
+def test_deduplicate_ai_action_suppresses_duplicates_and_upgrades_reload_flag():
+    findings = [
+        HA._finding(
+            "blocked_step:bug_bash.clone_plans_broker",
+            "critical",
+            "Blocked",
+            "Detail",
+            phase="bug_bash",
+            step="clone_plans_broker",
+            unblock_action={
+                "type": "retry_step",
+                "phase": "bug_bash",
+                "step": "clone_plans_broker",
+                "label": "Retry clone_plans_broker",
+            },
+        )
+    ]
+    # 1) Same (type, phase, step) + reload_worker_first=True -> suppressed as separate button, upgrades finding in-place
+    dup = HA.deduplicate_ai_action(
+        {
+            "type": "retry_step",
+            "phase": "bug_bash",
+            "step": "clone_plans_broker",
+            "reload_worker_first": True,
+            "label": "Reload & Retry",
+        },
+        findings,
+    )
+    assert dup is None
+    assert findings[0]["unblock_action"]["reload_worker_first"] is True
+
+    # 2) Distinct action -> preserved so AI Assessment box renders its own 1-click button
+    distinct = HA.deduplicate_ai_action(
+        {"type": "restart_worker", "label": "Reload Python Worker"},
+        findings,
+    )
+    assert distinct is not None and distinct["type"] == "restart_worker"
+
 

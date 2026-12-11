@@ -493,13 +493,13 @@ export class ReleasesController {
     es.addEventListener('audit_update', (e) => {
       try {
         const payload = JSON.parse(e.data);
-        if (payload?.releaseId === this.activeReleaseId && payload?.audit) {
-          this.healthAudit = payload.audit;
+        if (payload?.releaseId === this.activeReleaseId && 'audit' in payload) {
+          this.healthAudit = payload.audit || null;
           this.renderBoard();
-          const crit = payload.audit.counts?.critical || 0;
+          const crit = payload.audit?.counts?.critical || 0;
           if (payload.trigger === 'scheduled' && crit > 0) {
             showToast(
-              `🩺 Health Audit flagged ${crit} critical issue(s) on ${payload.releaseId} — click Unblock on the board.`,
+              `🩺 Copilot AI Audit flagged ${crit} critical issue(s) on ${payload.releaseId}.`,
               'danger',
               10000
             );
@@ -1240,25 +1240,25 @@ export class ReleasesController {
     try {
       const url = `/api/releases/${encodeURIComponent(releaseId)}/audit`;
       const data = includeAi
-        ? await this.fetchJson(url, { method: 'POST', body: JSON.stringify({ include_ai: true }) })
+        ? await this.fetchJson(url, { method: 'POST', body: JSON.stringify({}) })
         : await this.fetchJson(url);
-      if (data?.ok && data?.audit && this.activeReleaseId === releaseId) {
-        this.healthAudit = data.audit;
-        if (includeAi) {
+      if (this.activeReleaseId === releaseId) {
+        this.healthAudit = data?.audit || null;
+        if (includeAi && data?.audit) {
           const crit = data.audit.counts?.critical || 0;
           const warn = data.audit.counts?.warning || 0;
           if (crit > 0) {
-            showToast(`🩺 AI Audit found ${crit} critical issue(s)`, 'danger', 8000);
+            showToast(`🩺 Copilot AI Audit flagged ${crit} critical issue(s)`, 'danger', 8000);
           } else if (warn > 0) {
-            showToast(`🩺 AI Audit found ${warn} warning(s)`, 'warn', 8000);
+            showToast(`🩺 Copilot AI Audit flagged ${warn} warning(s)`, 'warn', 8000);
           } else {
-            showToast('🩺 AI Health Audit: Release looks healthy', 'ok', 4500);
+            showToast('🩺 Copilot AI Audit: Release looks healthy', 'ok', 4500);
           }
         }
       }
     } catch (err) {
       if (includeAi) {
-        showToast(`Health Audit failed: ${err.message}`, 'danger', 10000);
+        showToast(`Copilot AI Audit failed: ${err.message}`, 'danger', 10000);
       }
     } finally {
       this.healthAuditLoading = false;
@@ -1266,18 +1266,43 @@ export class ReleasesController {
     }
   }
 
-  async _executeAuditUnblock(findingId) {
+  _extractConsoleActions(rawText = '') {
+    const allowed = new Set([
+      'rerun_step',
+      'retry_step',
+      'queue_auth_ui_tests',
+      'drain',
+      'restart_worker',
+      'open_url',
+    ]);
+    const actions = [];
+    const cleanText = String(rawText || '').replace(
+      /```console-action\s*([\s\S]*?)```/gi,
+      (_full, inner) => {
+        try {
+          const parsed = JSON.parse(String(inner || '').trim());
+          if (parsed && typeof parsed === 'object' && allowed.has(String(parsed.type || '').trim())) {
+            actions.push(parsed);
+            return '';
+          }
+        } catch {}
+        return _full;
+      }
+    );
+    return { cleanText: cleanText.trim(), actions };
+  }
+
+  async _runUnblockAction(action, { busyKey = null } = {}) {
     const rid = this.activeReleaseId;
-    const finding = (this.healthAudit?.findings || []).find((f) => f.id === findingId);
-    const action = finding?.unblock_action;
     if (!rid || !action) return;
     if (action.type === 'open_url' && action.url) {
       window.open(action.url, '_blank', 'noopener,noreferrer');
       return;
     }
     this.setOutputConsoleOpen(true);
-    this.unblockBusyId = findingId;
+    this.unblockBusyId = busyKey;
     this.renderBoard();
+    this._renderCopilotThread();
     try {
       const res = await this.fetchJson(`/api/releases/${encodeURIComponent(rid)}/unblock`, {
         method: 'POST',
@@ -1287,22 +1312,22 @@ export class ReleasesController {
         const errMsg = res.error || res?.result?.summary || 'Remediation step reported an error';
         showToast(`❌ Action failed: ${errMsg}`, 'danger', 12000);
       } else {
-        const postCrit = res?.audit?.counts?.critical || 0;
-        const firstCrit = (res?.audit?.findings || []).find((f) => f.severity === 'critical');
-        if (postCrit > 0 && firstCrit) {
+        const blockedSteps = (res?.snapshot?.phases || [])
+          .flatMap((p) => (p.steps || []).map((s) => ({ phase: p.id, ...s })))
+          .filter((s) => s.status === 'blocked');
+        if (blockedSteps.length > 0) {
+          const first = blockedSteps[0];
           showToast(
-            `⚠️ ${action.label} finished, but ${firstCrit.phase ? `${firstCrit.phase}.${firstCrit.step}` : firstCrit.title} blocked: ${String(firstCrit.detail || '').slice(0, 140)}`,
+            `⚠️ ${action.label || action.type} finished, but ${first.phase}.${first.id} is blocked: ${String(first.note || '').slice(0, 140)}`,
             'danger',
             12000
           );
         } else {
           const extra = Array.isArray(res?.notes) && res.notes.length ? ` (${res.notes.join(' ')})` : '';
-          showToast(`✅ Completed: ${action.label}${extra}`, 'ok', 6000);
+          showToast(`✅ Completed: ${action.label || action.type}${extra}`, 'ok', 6000);
         }
       }
-      if (res?.audit) {
-        this.healthAudit = res.audit;
-      }
+      this.healthAudit = res?.audit || null;
       if (res?.snapshot) {
         this._applySnapshot(res.snapshot, { preserveSelection: true });
       } else {
@@ -1313,7 +1338,20 @@ export class ReleasesController {
     } finally {
       this.unblockBusyId = null;
       this.renderBoard();
+      this._renderCopilotThread();
     }
+  }
+
+  async _executeAuditUnblock(findingId) {
+    if (findingId === '__ai_action__') {
+      const aiAct = this.healthAudit?.ai_action;
+      if (aiAct) await this._runUnblockAction(aiAct, { busyKey: '__ai_action__' });
+      return;
+    }
+    const finding = (this.healthAudit?.findings || []).find((f) => f.id === findingId);
+    const action = finding?.unblock_action;
+    if (!action) return;
+    await this._runUnblockAction(action, { busyKey: findingId });
   }
 
   _renderHealthAuditHtml() {
@@ -1322,17 +1360,21 @@ export class ReleasesController {
     const findings = Array.isArray(audit?.findings) ? audit.findings : [];
     const crit = audit?.counts?.critical || 0;
     const warn = audit?.counts?.warning || 0;
-    const toneClass = crit > 0 ? 'audit-critical' : warn > 0 ? 'audit-warn' : 'audit-healthy';
+    const toneClass = !audit
+      ? ''
+      : crit > 0
+      ? 'audit-critical'
+      : warn > 0
+      ? 'audit-warn'
+      : 'audit-healthy';
     const statusLabel = busy
       ? 'Running Copilot AI Health Audit…'
       : !audit
-      ? 'Health Auditor ready'
-      : audit.summary || (audit.healthy ? 'Release looks healthy' : `${crit + warn} issue(s) detected`);
-    const metaParts = [];
-    if (audit?.audited_at) metaParts.push(`Checked ${formatDateTime(audit.audited_at)}`);
-    if (audit?.ai_used) metaParts.push('Copilot AI');
-    else if (audit) metaParts.push('Deterministic checks');
-    const metaText = metaParts.join(' · ');
+      ? 'Copilot AI Health Auditor'
+      : audit.summary || (audit.healthy ? 'Release looks healthy' : `${crit + warn} issue(s) flagged`);
+    const metaText = audit?.audited_at
+      ? `Checked ${formatDateTime(audit.audited_at)} · Copilot AI`
+      : 'Click Run AI Audit (or runs automatically after scheduled Auto-Drain)';
 
     const findingsHtml = findings
       .map((f) => {
@@ -1340,14 +1382,13 @@ export class ReleasesController {
         const isUnblocking = this.unblockBusyId === f.id;
         const sevClass =
           f.severity === 'critical' ? 'sev-critical' : f.severity === 'warning' ? 'sev-warn' : 'sev-info';
-        const srcBadge = f.source === 'copilot' ? '✨ Copilot AI' : 'Check';
         const stepTag = f.phase && f.step ? `<span class="audit-step-tag">${escapeHtml(f.phase)}.${escapeHtml(f.step)}</span>` : '';
         const actionHtml = act
           ? `<div class="audit-action-row">
                ${act.description ? `<div class="audit-what"><strong>What this does:</strong> ${escapeHtml(act.description)}</div>` : ''}
                <button type="button" class="btn btn-sm ${f.severity === 'critical' ? 'btn-primary' : 'btn-secondary'} audit-unblock-btn"
                        data-audit-unblock="${escapeHtml(f.id)}" ${isUnblocking ? 'disabled' : ''}>
-                 ${isUnblocking ? '<span class="btn-spinner"></span> Unblocking…' : `⚡ ${escapeHtml(act.label || 'Unblock')}`}
+                 ${isUnblocking ? '<span class="btn-spinner"></span> Running…' : `⚡ ${escapeHtml(act.label || 'Apply Fix')}`}
                </button>
              </div>`
           : '';
@@ -1355,7 +1396,7 @@ export class ReleasesController {
           <div class="audit-finding ${sevClass}">
             <div class="audit-finding-head">
               <span class="audit-sev-pill ${sevClass}">${escapeHtml(String(f.severity || 'info').toUpperCase())}</span>
-              <span class="audit-src-pill">${srcBadge}</span>
+              <span class="audit-src-pill">✨ Copilot AI</span>
               ${stepTag}
               <strong class="audit-finding-title">${escapeHtml(f.title)}</strong>
             </div>
@@ -1382,6 +1423,17 @@ export class ReleasesController {
              ${audit.audited_at ? `<span class="health-audit-meta">${escapeHtml(formatDateTime(audit.audited_at))}</span>` : ''}
            </div>
            <div class="audit-ai-text">${escapeHtml(audit.ai_summary)}</div>
+           ${
+             audit.ai_action
+               ? `<div class="audit-action-row">
+                    ${audit.ai_action.description ? `<div class="audit-what"><strong>What this does:</strong> ${escapeHtml(audit.ai_action.description)}</div>` : ''}
+                    <button type="button" class="btn btn-sm btn-primary audit-unblock-btn"
+                            data-audit-unblock="__ai_action__" ${this.unblockBusyId === '__ai_action__' ? 'disabled' : ''}>
+                      ${this.unblockBusyId === '__ai_action__' ? '<span class="btn-spinner"></span> Running…' : `⚡ ${escapeHtml(audit.ai_action.label || 'Apply Fix')}`}
+                    </button>
+                  </div>`
+               : ''
+           }
          </div>`
       : '';
 
@@ -2336,11 +2388,32 @@ export class ReleasesController {
                 })
                 .join('')}</div>`
             : '';
-        const bodyHtml = msg.text
-          ? renderMarkdown(msg.text)
+        const extracted = !msg.streaming && msg.text
+          ? this._extractConsoleActions(msg.text)
+          : { cleanText: msg.text || '', actions: [] };
+        const bodyHtml = extracted.cleanText
+          ? renderMarkdown(extracted.cleanText)
           : msg.streaming
             ? '<span class="toolbar-hint">Thinking…</span>'
             : '';
+        const chatActionsHtml = extracted.actions.length
+          ? `<div class="acp-action-cards">${extracted.actions
+              .map((act, idx) => {
+                const key = `chat-act-${idx}-${act.type}-${act.step || ''}`;
+                const isBusy = this.unblockBusyId === key;
+                const encoded = escapeHtml(JSON.stringify(act));
+                return `
+                  <div class="acp-action-card">
+                    ${act.description ? `<div class="audit-what"><strong>What this does:</strong> ${escapeHtml(act.description)}</div>` : ''}
+                    <button type="button" class="btn btn-sm btn-primary audit-unblock-btn"
+                            data-chat-unblock="${encoded}" data-chat-unblock-key="${escapeHtml(key)}" ${isBusy ? 'disabled' : ''}>
+                      ${isBusy ? '<span class="btn-spinner"></span> Running…' : `⚡ ${escapeHtml(act.label || 'Run Action')}`}
+                    </button>
+                  </div>
+                `;
+              })
+              .join('')}</div>`
+          : '';
         return `
           <div class="acp-turn acp-turn-assistant">
             <div class="acp-turn-meta">
@@ -2349,6 +2422,7 @@ export class ReleasesController {
             </div>
             ${toolsHtml}
             <div>${bodyHtml}</div>
+            ${chatActionsHtml}
           </div>
         `;
       })
@@ -3239,14 +3313,19 @@ export class ReleasesController {
 
         ${specificControlsHtml}
 
-        <!-- Universal Rerun with Dynamic Parameter Fields -->
+        <!-- Universal Retry / Rerun with Dynamic Parameter Fields -->
         <div>
           <div class="field-label">
-            ↻ Rerun Step${paramFields.length ? ' (with optional parameter overrides)' : ''}:
+            ↻ Retry / Rerun Step${paramFields.length ? ' (with optional parameter overrides)' : ''}:
           </div>
           ${rerunParamsHtml}
           <div class="form-row">
-            <button type="button" class="btn btn-primary" data-step-rerun="1">↻ Rerun Step</button>
+            ${
+              step.status === 'blocked' || step.status === 'running'
+                ? `<button type="button" class="btn btn-primary" data-step-retry="1" title="Retries in place while keeping saved checkpoints/resources">⚡ Retry Step (Keep Checkpoint)</button>`
+                : ''
+            }
+            <button type="button" class="btn ${step.status === 'blocked' || step.status === 'running' ? 'btn-secondary' : 'btn-primary'}" data-step-rerun="1">↻ Rerun Step</button>
           </div>
         </div>
 
@@ -3710,7 +3789,7 @@ export class ReleasesController {
     if (existing) existing.remove();
 
     const actionSelector =
-      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-rerun], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
+      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-retry], button[data-step-rerun], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
     for (const btn of container.querySelectorAll(actionSelector)) {
       btn.disabled = Boolean(busy);
     }
@@ -4941,6 +5020,18 @@ export class ReleasesController {
         return;
       }
 
+      // Non-destructive Retry Step (preserves saved checkpoints/resources)
+      const retryBtn = e.target.closest('[data-step-retry]');
+      if (retryBtn) {
+        await this.runAction(
+          'retry_step',
+          { phase: phase.id, step: step.id },
+          `Retried ${stepKey} (kept checkpoint) and drained ready work`,
+          { triggerBtn: retryBtn, busyLabel: `Retrying ${step.id} (keeping checkpoint)…` }
+        );
+        return;
+      }
+
       // Universal Rerun Step with dynamic parameter_fields
       const rerunBtn = e.target.closest('[data-step-rerun]');
       if (rerunBtn) {
@@ -5048,6 +5139,19 @@ export class ReleasesController {
           step: skillBtn.dataset.skillStep,
           prompt: skillBtn.dataset.skillPrompt,
         });
+      });
+    }
+
+    if (this.els.acpLog) {
+      this.els.acpLog.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-chat-unblock]');
+        if (!btn) return;
+        e.preventDefault();
+        try {
+          const action = JSON.parse(btn.dataset.chatUnblock || 'null');
+          const key = btn.dataset.chatUnblockKey || 'chat-unblock';
+          if (action) this._runUnblockAction(action, { busyKey: key });
+        } catch {}
       });
     }
 

@@ -37,6 +37,7 @@ export function buildScopedSkillRunPrompt({
   phase = '',
   step = '',
   contextSummary = '',
+  consoleOrigin = 'http://127.0.0.1:4317',
 }) {
   const cleanSkill = String(skill || '').replace(/^\/+/, '').trim();
   const basePrompt = String(prompt || '').trim();
@@ -45,8 +46,16 @@ export function buildScopedSkillRunPrompt({
     .join(' · ');
   const extraCtx = String(contextSummary || '').trim();
   const contextBlock = [scopeTag ? `[Context: ${scopeTag}]` : '', extraCtx].filter(Boolean).join('\n');
-  const guardrail =
-    'IMPORTANT: Operate READ-ONLY by default — do NOT execute, drain, deliver, send emails/Teams messages, trigger pipelines, or mutate release state unless the user explicitly instructs you to execute an action. Do NOT print full release status tables; return a concise actionable diagnosis/summary and any generated HTML report path.';
+  const unblockEndpoint = releaseId
+    ? `${consoleOrigin}/api/releases/${encodeURIComponent(releaseId)}/unblock`
+    : `${consoleOrigin}/api/releases/<releaseId>/unblock`;
+  const guardrail = [
+    'IMPORTANT: Operate READ-ONLY by default — do NOT execute, drain, deliver, send emails/Teams messages, trigger pipelines, or mutate release state unless the user explicitly instructs you to execute an action. Do NOT print full release status tables; return a concise actionable diagnosis/summary and any generated HTML report path.',
+    'CONSOLE ACTION BUTTONS (NO RAW CLI COMMANDS): NEVER instruct the user to run `python -m orchestrator.cli ...` in a terminal. Instead, when recommending a Console action while staying read-only, append a fenced `console-action` JSON block at the end of your reply so Release Console renders an interactive 1-click button directly in chat. Allowlisted schemas:',
+    '```console-action\n{"type":"retry_step","phase":"<phase>","step":"<step>","reload_worker_first":true,"label":"Retry <step> (Keep Checkpoint)","description":"<what this does>"}\n```',
+    '(Other allowlisted `type` values: `"rerun_step"` with `"phase","step","reason","prior_writer_stopped"`, `"drain"`, `"queue_auth_ui_tests"`, `"restart_worker"`, or `"open_url"` with `"url"`.)',
+    `DIRECT EXECUTION WHEN EXPLICITLY ASKED: When the user explicitly asks you to execute/apply/run the fix (e.g., "do it", "fix it", "go ahead and retry"), execute it through the Release Console HTTP API via POST ${unblockEndpoint} with JSON body {"action": <allowlisted action object>} instead of invoking raw CLI subprocesses — this coordinates state locks, reloads the warm Python worker when "reload_worker_first": true, and updates the live UI automatically.`,
+  ].join('\n');
   const body = [basePrompt, contextBlock, guardrail].filter(Boolean).join('\n\n');
   if (cleanSkill) {
     return `/${cleanSkill} ${body}`.trim();

@@ -3005,6 +3005,25 @@ code {
   color: #e2e8f0;
 }
 
+.acp-action-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.acp-action-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(14, 116, 144, 0.14);
+}
+
 .audit-finding {
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);

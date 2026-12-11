@@ -364,19 +364,15 @@ export function createAppServer({
       return sendJson(res, data?.ok === false ? 400 : 200, data);
     }
 
-    // GET/POST /api/releases/:id/audit (Deterministic + Copilot AI Health Audit)
+    // GET/POST /api/releases/:id/audit (Copilot AI Health Audit — no deterministic heuristics)
     const auditMatch = pathname.match(/^\/api\/releases\/([^/]+)\/audit$/);
     if (auditMatch && (req.method === 'GET' || req.method === 'POST')) {
       const releaseId = decodeURIComponent(auditMatch[1]);
       if (req.method === 'GET') {
         const cached = releases.getCachedAudit(releaseId);
-        if (cached) return sendJson(res, 200, { ok: true, audit: cached, cached: true });
-        const data = await releases.auditRelease(releaseId, { includeAi: false, trigger: 'initial' });
-        return sendJson(res, data?.ok === false ? 400 : 200, data);
+        return sendJson(res, 200, { ok: true, audit: cached || null, cached: true });
       }
-      const body = await readJsonBody(req);
-      const includeAi = body?.include_ai !== false;
-      const data = await releases.auditRelease(releaseId, { includeAi, trigger: 'manual' });
+      const data = await releases.auditRelease(releaseId, { trigger: 'manual' });
       return sendJson(res, data?.ok === false ? 400 : 200, data);
     }
 
@@ -413,6 +409,7 @@ export function createAppServer({
         phase,
         step,
         contextSummary,
+        consoleOrigin: `http://${HOST}:${PORT}`,
       });
 
       res.writeHead(200, {

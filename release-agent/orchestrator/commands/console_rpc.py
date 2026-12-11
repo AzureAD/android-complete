@@ -813,9 +813,7 @@ def handle_rpc(
             )
         else:
             return {"ok": False, "error": f"Action {kind!r} is client-only and cannot be executed server-side"}
-        st, orch = C.load_orch(runs_root, release, config_path)
-        fresh_audit = HA.audit_release(st, orch=orch, runs_root=runs_root)
-        return {**res, "audit": fresh_audit}
+        return res
 
     return {"ok": False, "error": f"Unknown console RPC method: {method!r}"}
 
