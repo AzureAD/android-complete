@@ -79,6 +79,66 @@ def _run_drain_with_finalize(
     return code, out
 
 
+def _extract_notification_summary(out: dict) -> dict | None:
+    """Extract a clean, generic human-readable summary from any `step-action` notification payload."""
+    if not isinstance(out, dict):
+        return None
+    payload = out.get("payload") if isinstance(out.get("payload"), dict) else {}
+    delivery_obj = out.get("delivery") if isinstance(out.get("delivery"), dict) else {}
+    desc = delivery_obj.get("descriptor") if isinstance(delivery_obj.get("descriptor"), dict) else {}
+    eff_payload = desc.get("payload") if isinstance(desc.get("payload"), dict) else payload
+    if not eff_payload and not out.get("summary"):
+        return None
+    raw_recips = (
+        eff_payload.get("attendees")
+        or eff_payload.get("to")
+        or ([eff_payload["chatId"]] if eff_payload.get("chatId") else [])
+    )
+    recips = [str(r) for r in raw_recips] if isinstance(raw_recips, list) else ([str(raw_recips)] if raw_recips else [])
+    body = str(eff_payload.get("body") or eff_payload.get("content") or "")
+    is_html = "<div" in body or "<p" in body or "<table" in body or "<br" in body or "<ul" in body
+    return {
+        "tool": str(desc.get("tool") or out.get("tool") or ""),
+        "subject": str(eff_payload.get("subject") or eff_payload.get("title") or out.get("summary") or ""),
+        "recipients": recips,
+        "start": str(eff_payload.get("start") or ""),
+        "end": str(eff_payload.get("end") or ""),
+        "timezone": str(eff_payload.get("time_zone") or eff_payload.get("timeZone") or ""),
+        "html_body": body if is_html else "",
+        "text_body": "" if is_html else body,
+        "summary": str(out.get("summary") or out.get("note") or ""),
+    }
+
+
+def _extract_write_summary(out: dict) -> dict | None:
+    """Extract a clean, generic human-readable summary from any `WritePlan` preview envelope."""
+    plan = out.get("plan") if isinstance(out, dict) and isinstance(out.get("plan"), dict) else None
+    if not plan:
+        return None
+    ops_out = []
+    for op in (plan.get("operations") or []):
+        if not isinstance(op, dict):
+            continue
+        target = op.get("target") if isinstance(op.get("target"), dict) else {}
+        content = op.get("content") if isinstance(op.get("content"), dict) else {}
+        label_parts = []
+        for k in ("stage_name", "stage", "repo", "repository", "path", "plan_id", "build_id", "run_id"):
+            val = content.get(k) if content.get(k) is not None else target.get(k)
+            if val is not None and str(val).strip():
+                label_parts.append(f"{k}={val}")
+        ops_out.append({
+            "kind": str(op.get("kind") or "operation"),
+            "detail": " · ".join(label_parts) if label_parts else ", ".join(f"{k}={v}" for k, v in list(target.items())[:4]),
+        })
+    params = plan.get("parameters") if isinstance(plan.get("parameters"), dict) else {}
+    return {
+        "command": str(plan.get("command") or ""),
+        "operations_count": len(ops_out),
+        "operations": ops_out,
+        "parameters": {k: v for k, v in params.items() if v not in (None, "", [], {}) and k != "roster_file"},
+    }
+
+
 def _gate_is_signed(runs_root: str, config_path: str, release: str) -> bool:
     try:
         _, orch = C.load_orch(runs_root, release, config_path)
@@ -460,9 +520,10 @@ def handle_rpc(
         comment = str(p.get("comment") or "Approved in Release Console")
         # Check whether this gate uses `approve-orchestrator-gate`
         with C.state_lock(runs_root, release):
-            _, orch = C.load_orch(runs_root, release, config_path)
+            st_cur, orch = C.load_orch(runs_root, release, config_path)
             s_def = orch.workflow.step(phase, step) if (phase and step) else None
             approval_cmd = s_def.approval_command if s_def else None
+            owner_email = str(st_cur.owner_email or "").strip()
 
         if approval_cmd == "approve-orchestrator-gate":
             if p.get("preview"):
@@ -480,13 +541,22 @@ def handle_rpc(
                 if code_p != 0 or not prev.get("review_hash"):
                     return {"ok": False, "error": prev.get("error") or "Could not preview orchestrator gate", "preview": prev}
                 r_hash = str(prev["review_hash"])
-            code, out = _invoke_cli_json([
+            gate_argv = [
                 *base_flags, "approve-orchestrator-gate", "--release", release,
                 "--phase", phase, "--step", step, "--comment", comment, "--review-hash", r_hash,
-            ])
+            ]
+            if owner_email:
+                gate_argv.extend(["--approved-by", owner_email])
+            code, out = _invoke_cli_json(gate_argv)
             if code == 0 and p.get("auto_drain", True):
                 _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
-            return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+            err_msg = out.get("error") if isinstance(out, dict) and code != 0 else None
+            return {
+                "ok": code == 0,
+                **({"error": err_msg} if err_msg else {}),
+                "result": out,
+                "snapshot": _load_snapshot(runs_root, config_path, release),
+            }
 
         argv = [*base_flags, "approve", "--release", release, "--comment", comment, "--json"]
         if p.get("override_threshold"):
@@ -515,6 +585,50 @@ def handle_rpc(
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    if method == "bind_meeting_chat":
+        from tools.progress_log import emit_progress
+
+        with C.state_lock(runs_root, release):
+            st_cur, _ = C.load_orch(runs_root, release, config_path)
+            owner_email = str(st_cur.owner_email or "").strip()
+        chat_link = str(p.get("chat_link") or "").strip()
+        reason = str(p.get("reason") or "Confirmed Bug Bash meeting chat link in Release Console").strip()
+
+        if chat_link:
+            emit_progress("Validating pasted Teams meeting chat link…")
+            code_p, prev = _invoke_cli_json([
+                *base_flags, "record-bugbash-chat", "--release", release,
+                "--chat-link", chat_link,
+            ])
+            if code_p != 0 or not isinstance(prev, dict) or not prev.get("review_hash"):
+                err_msg = (prev.get("error") or prev.get("raw")) if isinstance(prev, dict) else "Invalid Teams meeting chat link"
+                return {"ok": False, "error": err_msg, "snapshot": _load_snapshot(runs_root, config_path, release)}
+            code, out = _invoke_cli_json([
+                *base_flags, "record-bugbash-chat", "--release", release,
+                "--chat-link", chat_link,
+                "--confirm-activated",
+                "--review-hash", str(prev["review_hash"]),
+                "--approved-by", owner_email,
+                "--reason", reason,
+            ])
+        else:
+            emit_progress("Resolving Bug Bash meeting chat via WorkIQ & Teams MCP…")
+            code, out = _invoke_cli_json([
+                *base_flags, "record-bugbash-chat", "--release", release, "--auto",
+            ])
+
+        if code == 0 and p.get("auto_drain", True):
+            _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
+        err_msg = None
+        if code != 0 and isinstance(out, dict):
+            err_msg = out.get("error") or out.get("next") or out.get("raw")
+        return {
+            "ok": code == 0,
+            **({"error": err_msg} if err_msg else {}),
+            "result": out,
+            "snapshot": _load_snapshot(runs_root, config_path, release),
+        }
+
     if method == "preview_write":
         phase = str(p.get("phase") or "").strip()
         step = str(p.get("step") or "").strip()
@@ -531,9 +645,18 @@ def handle_rpc(
                 if v is not None and str(v).strip() != "":
                     argv.extend(["--param", f"{k}={v}"])
             code, out = _invoke_cli_json(argv)
-            return {"ok": code == 0, "preview": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+            if code == 0 and isinstance(out, dict):
+                notif_sum = _extract_notification_summary(out)
+                if notif_sum is not None:
+                    out["notification_summary"] = notif_sum
+            err_msg = (out.get("error") or out.get("reason")) if isinstance(out, dict) and (code != 0 or out.get("kind") == "blocked") else None
+            return {
+                "ok": code == 0 and (not isinstance(out, dict) or out.get("kind") != "blocked"),
+                **({"error": err_msg} if err_msg else {}),
+                "preview": out,
+                "snapshot": _load_snapshot(runs_root, config_path, release),
+            }
         if write_cmd:
-            argv = [*base_flags, write_cmd, "--release", release, "--preview"]
             if write_cmd == "distribute-tests":
                 from orchestrator.commands import distribute as dist_cmd
                 from tools.progress_log import emit_progress
@@ -570,17 +693,23 @@ def handle_rpc(
                     human = dist_cmd.build_human_preview_summary(out)
                     if human is not None:
                         out["human_summary"] = human
-                err_msg = out.get("error") if isinstance(out, dict) and code != 0 else None
-                return {
-                    "ok": code == 0,
-                    **({"error": err_msg} if err_msg else {}),
-                    "preview": out,
-                    "snapshot": _load_snapshot(runs_root, config_path, release),
-                }
-            elif p.get("manager_approved_by"):
-                argv.extend(["--manager-approved-by", str(p["manager_approved_by"])])
-            code, out = _invoke_cli_json(argv)
-            return {"ok": code == 0, "preview": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+            else:
+                # Every EXTERNAL_WRITE_COMMANDS verb previews cleanly when `--execute` is omitted.
+                argv = [*base_flags, write_cmd, "--release", release]
+                if p.get("manager_approved_by"):
+                    argv.extend(["--manager-approved-by", str(p["manager_approved_by"]).strip()])
+                code, out = _invoke_cli_json(argv)
+                if code == 0 and isinstance(out, dict):
+                    w_sum = _extract_write_summary(out)
+                    if w_sum is not None:
+                        out["write_summary"] = w_sum
+            err_msg = out.get("error") if isinstance(out, dict) and code != 0 else None
+            return {
+                "ok": code == 0,
+                **({"error": err_msg} if err_msg else {}),
+                "preview": out,
+                "snapshot": _load_snapshot(runs_root, config_path, release),
+            }
         return {"ok": False, "error": f"Step {phase}.{step} has no previewable write command."}
 
     if method == "execute_write":
@@ -591,20 +720,28 @@ def handle_rpc(
             s_def = orch.workflow.step(phase, step)
             handler = orch.handlers.get(phase, step)
             write_cmd = s_def.write_command if s_def else None
+            req_approval = bool(s_def.requires_approval) if s_def else True
             is_notif = bool(handler.notification)
             owner_email = str(st_cur.owner_email or "").strip()
         if is_notif:
-            argv = [*base_flags, "deliver-step", "--release", release, "--phase", phase, "--step", step, "--approved", "--json"]
+            argv = [*base_flags, "deliver-step", "--release", release, "--phase", phase, "--step", step, "--json"]
+            if req_approval:
+                argv.append("--approved")
             for k, v in (p.get("params") or {}).items():
                 if v is not None and str(v).strip() != "":
                     argv.extend(["--param", f"{k}={v}"])
             code, out = _invoke_cli_json(argv)
             if code == 0 and p.get("auto_drain", True):
                 _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
-            return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+            err_msg = out.get("error") if isinstance(out, dict) and code != 0 else None
+            return {
+                "ok": code == 0,
+                **({"error": err_msg} if err_msg else {}),
+                "result": out,
+                "snapshot": _load_snapshot(runs_root, config_path, release),
+            }
         if write_cmd:
             r_hash = str(p.get("review_hash") or "").strip()
-            argv = [*base_flags, write_cmd, "--release", release]
             if write_cmd == "distribute-tests":
                 from orchestrator.commands import distribute as dist_cmd
                 from tools.progress_log import emit_progress
@@ -629,7 +766,7 @@ def handle_rpc(
                     *base_flags, "distribute-tests", "--release", release,
                     "--roster-file", r_path,
                     "--oce", oce_upn,
-                    "--apply",
+                    "--execute",
                     "--approved-by", owner_email,
                     "--json",
                 ]
@@ -641,10 +778,16 @@ def handle_rpc(
                 if r_hash:
                     argv.extend(["--review-hash", r_hash])
             else:
-                if r_hash:
-                    argv.extend(["--review-hash", r_hash])
+                argv = [*base_flags, write_cmd, "--release", release, "--execute"]
+                if req_approval:
+                    if r_hash:
+                        argv.extend(["--review-hash", r_hash])
+                    if owner_email:
+                        argv.extend(["--approved-by", owner_email])
+                else:
+                    argv.extend(["--auto-approve", "--executor", "release-console"])
                 if p.get("manager_approved_by"):
-                    argv.extend(["--manager-approved-by", str(p["manager_approved_by"])])
+                    argv.extend(["--manager-approved-by", str(p["manager_approved_by"]).strip()])
             code, out = _invoke_cli_json(argv)
             if code == 0 and p.get("auto_drain", True):
                 _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)

@@ -47,12 +47,17 @@ def state_lock(runs_root: str, release):
     if not release:
         yield
         return
+    abs_state = os.path.abspath(state_path(runs_root, release))
+    current = _LOCKED_STATE.get()
+    if current is not None and current[0] == abs_state:
+        yield
+        return
     lock_dir = os.path.join(runs_root, release)
     os.makedirs(lock_dir, exist_ok=True)
     lock_path = os.path.join(lock_dir, ".state.lock")
     try:
         with file_lock(lock_path, _LOCK_TIMEOUT):
-            token = _LOCKED_STATE.set((os.path.abspath(state_path(runs_root, release)), object()))
+            token = _LOCKED_STATE.set((abs_state, object()))
             try:
                 yield
             finally:

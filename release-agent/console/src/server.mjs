@@ -47,6 +47,7 @@ const ALLOWED_RELEASE_ACTIONS = new Set([
   'preview_write',
   'execute_write',
   'discover_distribution_participants',
+  'bind_meeting_chat',
   'rerun_step',
   'retry_step',
   'queue_auth_ui_tests',
@@ -129,8 +130,13 @@ export function createAppServer({
   releases.on('release_updated', (payload) => {
     broadcastReleaseSse('release_updated', {
       ...payload,
+      active_action: releases.getActiveAction?.(payload?.release_id) || null,
       scheduler: releases.getSchedulerState(),
     });
+  });
+
+  releases.on('action_state', (payload) => {
+    broadcastReleaseSse('action_state', payload);
   });
   releases.on('owner_alert', (payload) => {
     broadcastReleaseSse('owner_alert', payload);
@@ -242,18 +248,37 @@ export function createAppServer({
 
       const requestedRelease = url.searchParams.get('release');
       if (requestedRelease) {
-        releases
-          .call('snapshot', { release: requestedRelease }, { emitUpdates: false })
-          .then((snapRes) => {
-            if (snapRes?.ok && snapRes.snapshot) {
-              writeEvent('snapshot', {
-                release_id: requestedRelease,
-                snapshot: snapRes.snapshot,
-                scheduler: releases.getSchedulerState(),
-              });
-            }
-          })
-          .catch(() => {});
+        const activeAction = releases.getActiveAction?.(requestedRelease) || null;
+        if (activeAction) {
+          writeEvent('action_state', {
+            release_id: requestedRelease,
+            active_action: activeAction,
+          });
+        }
+        const cachedDuringBusy =
+          releases.activeUserActions > 0 ? releases.getCachedSnapshot?.(requestedRelease) : null;
+        if (cachedDuringBusy) {
+          writeEvent('snapshot', {
+            release_id: requestedRelease,
+            snapshot: cachedDuringBusy,
+            active_action: activeAction,
+            scheduler: releases.getSchedulerState(),
+          });
+        } else {
+          releases
+            .call('snapshot', { release: requestedRelease }, { emitUpdates: false })
+            .then((snapRes) => {
+              if (snapRes?.ok && snapRes.snapshot) {
+                writeEvent('snapshot', {
+                  release_id: requestedRelease,
+                  snapshot: snapRes.snapshot,
+                  active_action: releases.getActiveAction?.(requestedRelease) || null,
+                  scheduler: releases.getSchedulerState(),
+                });
+              }
+            })
+            .catch(() => {});
+        }
       }
 
       const heartbeat = setInterval(() => {
@@ -317,6 +342,7 @@ export function createAppServer({
     const releaseGetMatch = pathname.match(/^\/api\/releases\/([^/]+)$/);
     if (req.method === 'GET' && releaseGetMatch) {
       const releaseId = decodeURIComponent(releaseGetMatch[1]);
+      const activeAction = releases.getActiveAction?.(releaseId) || null;
       if (releases.activeUserActions > 0) {
         const cached = releases.getCachedSnapshot?.(releaseId);
         if (cached) {
@@ -324,6 +350,7 @@ export function createAppServer({
             ok: true,
             snapshot: cached,
             busy: true,
+            active_action: activeAction,
             scheduler: releases.getSchedulerState(),
           });
         }
@@ -334,6 +361,7 @@ export function createAppServer({
       }
       return sendJson(res, 200, {
         ...data,
+        active_action: releases.getActiveAction?.(releaseId) || null,
         scheduler: releases.getSchedulerState(),
       });
     }
@@ -351,7 +379,7 @@ export function createAppServer({
         });
       }
       const data = await releases.call(method, { ...params, release: releaseId });
-      return sendJson(res, 200, data);
+      return sendJson(res, data?.already_running ? 409 : 200, data);
     }
 
     // POST /api/releases/:id/triage-rc-report (Run 3-section Copilot AI Failure Triage + regenerate report)

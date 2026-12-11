@@ -184,6 +184,9 @@ export class ReleasesController {
     this.alertsEnabled = localStorage.getItem('releaseConsoleAlertsEnabled') !== 'false';
     this.eventSource = null;
     this.actionBusy = false;
+    this.actionBusyLabel = '';
+    this.serverActiveActionByRelease = new Map(); // releaseId -> { method, phase, step, mutating, startedAt }
+    this._pendingAssetReloadFile = null;
     this.skillStreaming = false;
 
     this.els = {
@@ -357,9 +360,60 @@ export class ReleasesController {
     return err.name === 'TypeError' || /failed to fetch|networkerror|load failed/i.test(String(err.message || ''));
   }
 
+  isReleaseBusy(releaseId = this.activeReleaseId) {
+    if (this.actionBusy || this.unblockBusyId) return true;
+    if (!releaseId) return false;
+    return Boolean(this.serverActiveActionByRelease.get(releaseId));
+  }
+
+  _effectiveBusyLabel(releaseId = this.activeReleaseId) {
+    if (this.actionBusyLabel) return this.actionBusyLabel;
+    const srv = releaseId ? this.serverActiveActionByRelease.get(releaseId) : null;
+    if (srv?.method) {
+      const stepText = srv.phase && srv.step ? ` on ${srv.phase}.${srv.step}` : '';
+      return `Running ${String(srv.method).replace(/_/g, ' ')}${stepText} in console…`;
+    }
+    return 'Running action…';
+  }
+
+  _effectiveRunningStepKey(releaseId = this.activeReleaseId) {
+    if (this.runningStepKey) return this.runningStepKey;
+    const srv = releaseId ? this.serverActiveActionByRelease.get(releaseId) : null;
+    if (srv?.phase && srv?.step) return `${srv.phase}.${srv.step}`;
+    return null;
+  }
+
+  _syncServerActiveAction(releaseId, activeAction) {
+    if (!releaseId) return;
+    const prev = this.serverActiveActionByRelease.get(releaseId) || null;
+    if (activeAction && typeof activeAction === 'object') {
+      this.serverActiveActionByRelease.set(releaseId, activeAction);
+      if (releaseId === this.activeReleaseId && activeAction.mutating) {
+        this.setOutputConsoleOpen(true);
+      }
+    } else {
+      this.serverActiveActionByRelease.delete(releaseId);
+    }
+    const changed = JSON.stringify(prev) !== JSON.stringify(activeAction || null);
+    if (changed && releaseId === this.activeReleaseId) {
+      this.renderHeader();
+      this.renderBoard();
+      this.renderInspector();
+    }
+    if (!this.isReleaseBusy() && this._pendingAssetReloadFile && !this._reloadScheduled) {
+      const file = this._pendingAssetReloadFile;
+      this._pendingAssetReloadFile = null;
+      this._reloadScheduled = true;
+      showToast(`Console UI updated${file ? ` (${file})` : ''} — reloading…`, 'ok', 1500);
+      setTimeout(() => {
+        window.location.reload();
+      }, 300);
+    }
+  }
+
   _wireLiveRefresh() {
     const refreshIfStale = () => {
-      if (this.actionBusy || this.initInProgress || this.setCcdInProgress || this._refreshInFlight) return;
+      if (this.isReleaseBusy() || this.initInProgress || this.setCcdInProgress || this._refreshInFlight) return;
       const now = Date.now();
       if (now - this._lastFocusRefreshAt < 3000) return;
       this._lastFocusRefreshAt = now;
@@ -388,7 +442,7 @@ export class ReleasesController {
     let sseOpenedOnce = false;
     es.onopen = () => {
       this.els.releasesOfflineBanner.classList.add('hidden');
-      if (sseOpenedOnce && !this.actionBusy && !this.initInProgress && !this._refreshInFlight) {
+      if (sseOpenedOnce && !this.isReleaseBusy() && !this.initInProgress && !this._refreshInFlight) {
         this.refreshIndex().catch(() => {});
       }
       sseOpenedOnce = true;
@@ -396,15 +450,28 @@ export class ReleasesController {
 
     es.addEventListener('assets_updated', (e) => {
       if (this._reloadScheduled) return;
-      this._reloadScheduled = true;
       let file = '';
       try {
         file = JSON.parse(e.data)?.file || '';
       } catch {}
+      if (this.isReleaseBusy()) {
+        this._pendingAssetReloadFile = file || 'assets';
+        return;
+      }
+      this._reloadScheduled = true;
       showToast(`Console UI updated${file ? ` (${file})` : ''} — reloading…`, 'ok', 1500);
       setTimeout(() => {
         window.location.reload();
       }, 300);
+    });
+
+    es.addEventListener('action_state', (e) => {
+      try {
+        const payload = JSON.parse(e.data);
+        if (payload?.release_id) {
+          this._syncServerActiveAction(payload.release_id, payload.active_action || null);
+        }
+      } catch {}
     });
 
     es.addEventListener('snapshot', (e) => {
@@ -412,8 +479,14 @@ export class ReleasesController {
         this.els.releasesOfflineBanner.classList.add('hidden');
         const payload = JSON.parse(e.data);
         if (payload.scheduler) this.scheduler = payload.scheduler;
+        if (payload.release_id && 'active_action' in payload) {
+          this._syncServerActiveAction(payload.release_id, payload.active_action || null);
+        }
         if (payload.snapshot && payload.snapshot.release_id === this.activeReleaseId) {
-          this._applySnapshot(payload.snapshot, { preserveSelection: true });
+          // Do not overwrite freshly mutating local state with a stale pre-action snapshot while runAction awaits completion
+          if (!this.actionBusy) {
+            this._applySnapshot(payload.snapshot, { preserveSelection: true });
+          }
         }
       } catch {}
     });
@@ -449,13 +522,16 @@ export class ReleasesController {
           this.scheduler = payload.scheduler;
           this.renderHeader();
         }
+        if (payload.release_id && 'active_action' in payload) {
+          this._syncServerActiveAction(payload.release_id, payload.active_action || null);
+        }
         if (payload.snapshot) {
           this._upsertSidebarSummaryFromSnapshot(payload.snapshot);
           saveCachedSnapshot(payload.snapshot).catch(() => {});
           if (payload.release_id === this.activeReleaseId) {
             this._applySnapshot(payload.snapshot, { preserveSelection: true });
           }
-        } else {
+        } else if (!this.isReleaseBusy()) {
           this.refreshIndex().catch(() => {});
         }
       } catch {}
@@ -567,7 +643,10 @@ export class ReleasesController {
       const res = await this.fetchJson(`/api/releases/${encodeURIComponent(releaseId)}`);
       this.els.releasesOfflineBanner.classList.add('hidden');
       if (res.scheduler) this.scheduler = res.scheduler;
-      if (res.snapshot) {
+      if ('active_action' in res) {
+        this._syncServerActiveAction(releaseId, res.active_action || null);
+      }
+      if (res.snapshot && (!this.actionBusy || switchedRelease)) {
         await saveCachedSnapshot(res.snapshot);
         this._applySnapshot(res.snapshot, {
           preserveSelection: !switchedRelease,
@@ -865,14 +944,15 @@ export class ReleasesController {
       this.els.openAiDrawerBtn.classList.toggle('hidden', !snap || !isBoardTab);
       if (!isBoardTab && this.aiDrawerOpen) this.closeAiDrawer();
     }
+    const releaseBusy = this.isReleaseBusy();
     if (this.els.commsFocusComposerBtn) {
       this.els.commsFocusComposerBtn.classList.toggle('hidden', !snap || !isCommsTab);
-      this.els.commsFocusComposerBtn.disabled = !snap || this.actionBusy;
+      this.els.commsFocusComposerBtn.disabled = !snap || releaseBusy;
     }
 
     this.els.drainReadyBtn.classList.toggle('hidden', !snap || isCommsTab || isRcReportTab);
     this.els.drainReadyBtn.textContent = isActivityTab ? '▶ Run Drain Now' : '▶ Drain Ready Steps';
-    this.els.drainReadyBtn.disabled = !snap || this.actionBusy || snap.halted;
+    this.els.drainReadyBtn.disabled = !snap || releaseBusy || snap.halted;
     if (this.els.forceReverifyBtn) {
       const showForceReverify = Boolean(
         snap &&
@@ -883,9 +963,9 @@ export class ReleasesController {
           snap.lifecycle_status !== 'cancelled'
       );
       this.els.forceReverifyBtn.classList.toggle('hidden', !showForceReverify);
-      this.els.forceReverifyBtn.disabled = !showForceReverify || this.actionBusy || Boolean(snap?.halted);
+      this.els.forceReverifyBtn.disabled = !showForceReverify || releaseBusy || Boolean(snap?.halted);
     }
-    this.els.haltResumeBtn.disabled = !snap || this.actionBusy;
+    this.els.haltResumeBtn.disabled = !snap || releaseBusy;
     if (this.els.changeCcdBtn) {
       const now = new Date();
       const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
@@ -901,7 +981,7 @@ export class ReleasesController {
           (!snap.ccd || todayIso <= snap.ccd || snap.ccd_conflict || (ccdItem && !ccdItem.satisfied))
       );
       this.els.changeCcdBtn.classList.toggle('hidden', !canEditCcd);
-      this.els.changeCcdBtn.disabled = !canEditCcd || this.actionBusy;
+      this.els.changeCcdBtn.disabled = !canEditCcd || releaseBusy;
     }
     if (snap?.halted) {
       this.els.haltResumeBtn.className = 'btn btn-success';
@@ -1186,9 +1266,9 @@ export class ReleasesController {
                                 String(latestRcRep.rc ?? '')
                               )} Report</button>`
                             : '';
-                        const isRunningNow = this.runningStepKey === key;
+                        const isRunningNow = this._effectiveRunningStepKey() === key;
                         const rowIcon = isRunningNow
-                          ? '<span class="btn-spinner" aria-label="Re-running step"></span>'
+                          ? '<span class="btn-spinner" aria-label="Running step"></span>'
                           : statusIconHtml(st.status);
                         return `
                           <div class="step-row ${selected}" data-select-step="${escapeHtml(key)}">
@@ -1911,6 +1991,9 @@ export class ReleasesController {
     } else {
       this._renderStepInspector(sel.phase, sel.step);
     }
+    if (this.isReleaseBusy()) {
+      this._setInspectorBusy(true, this._effectiveBusyLabel());
+    }
     this._updateCopilotContextBadge(sel);
     this._renderCopilotQuickBar(sel);
     if (this._renderedCopilotReleaseId !== this.activeReleaseId) {
@@ -2616,11 +2699,11 @@ export class ReleasesController {
 
       <div class="card">
         <div class="card-title"><span>Readiness Actions</span></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           ${
             item && item.verify === 'auto'
               ? `<button type="button" class="btn btn-primary" data-gate-rerun="${escapeHtml(item.id)}">
-                  ↻ Re-run "${escapeHtml(item.name)}"
+                  ↻ Re-verify "${escapeHtml(item.name)}"
                 </button>`
               : ''
           }
@@ -2631,48 +2714,63 @@ export class ReleasesController {
                 </button>`
               : ''
           }
-          ${
-            item && item.verify === 'attest'
-              ? `<button type="button" class="btn btn-success" data-gate-attest="${escapeHtml(item.id)}">
-                  ${item.satisfied ? '↻ Re-attest' : '⬡ Attest'} "${escapeHtml(item.name)}"
-                </button>`
-              : ''
-          }
         </div>
+
+        ${
+          item && item.verify === 'attest'
+            ? `
+              <div style="margin-top:10px">
+                <label class="field-label" for="readinessNoteInput">Verification / Attestation Note:</label>
+                <div class="form-row" style="margin-top:4px">
+                  <input
+                    id="readinessNoteInput"
+                    class="input"
+                    placeholder="Verification note for ${escapeHtml(item.id)}..."
+                  />
+                  <button type="button" class="btn btn-success" data-gate-attest="${escapeHtml(item.id)}">
+                    ${item.satisfied ? '↻ Re-attest' : '⬡ Attest'} "${escapeHtml(item.name)}"
+                  </button>
+                </div>
+              </div>
+            `
+            : ''
+        }
 
         <ul class="action-help-list">
           ${
             item && item.verify === 'attest'
               ? `<li><strong>${item.satisfied ? 'Re-attest' : 'Attest'} "${escapeHtml(item.name)}":</strong> Confirms this individual check after you have personally verified the steps in the Task Guide above.</li>`
               : item && item.verify === 'auto'
-                ? `<li><strong>Re-run "${escapeHtml(item.name)}":</strong> Re-verifies only this check right now without re-running the other ${autoTotal - 1} automated checks.</li>`
-                : `<li>Select a readiness check on the left to inspect or re-run it.</li>`
+                ? `<li><strong>Re-verify "${escapeHtml(item.name)}":</strong> Re-checks only this item right now without re-running the other ${autoTotal - 1} automated checks.</li>`
+                : `<li>Select a readiness check on the left to inspect or re-verify it.</li>`
           }
         </ul>
 
         ${
-          item && !item.satisfied
+          item && !item.satisfied && item.verify === 'auto'
             ? `
-              <div style="margin-top:12px">
-                <label class="field-label" for="readinessNoteInput">Attestation / Waiver / Manual Verification Note:</label>
-                <div class="form-row" style="margin-top:4px">
+              <details style="margin-top:12px;padding-top:8px;border-top:1px solid var(--border-subtle)">
+                <summary style="cursor:pointer;font-size:11.5px;color:var(--text-muted);user-select:none">
+                  Advanced: Waive or Override Check Manually
+                </summary>
+                <div class="form-row" style="margin-top:8px">
                   <input
                     id="readinessNoteInput"
                     class="input"
-                    placeholder="Reason or verification note for ${escapeHtml(item.id)}..."
+                    placeholder="Audit reason for ${escapeHtml(item.id)}..."
                   />
                   ${
                     item.opt_out || item.status === 'blocked'
-                      ? `<button type="button" class="btn" data-gate-resolve="${escapeHtml(
+                      ? `<button type="button" class="btn btn-sm" data-gate-resolve="${escapeHtml(
                           item.id
                         )}" data-resolve-mode="waived">Waive Item</button>`
                       : ''
                   }
-                  <button type="button" class="btn" data-gate-resolve="${escapeHtml(
+                  <button type="button" class="btn btn-sm" data-gate-resolve="${escapeHtml(
                     item.id
                   )}" data-resolve-mode="manual">✓ Complete Manually</button>
                 </div>
-              </div>
+              </details>
             `
             : ''
         }
@@ -2936,169 +3034,172 @@ export class ReleasesController {
         `
         : '';
 
-    // Context-sensitive primary deterministic controls
+    // Unified 4-Archetype Step Controls (approval_gate | checked_write | human_action | automated)
     const thresholdBlocked = Boolean(
       step.gate_view?.threshold_blocked ||
         (Array.isArray(step.gate_view?.below_threshold_legs) && step.gate_view.below_threshold_legs.length > 0)
     );
-    const isOrchestratorGate = step.approval_command === 'approve-orchestrator-gate';
-    const isCheckedWrite = Boolean(
-      !step.auto_drainable && (step.write_command || (step.is_notification && step.requires_approval))
-    );
+    const isCheckedWrite = step.step_type === 'checked_write';
     const isDistributeTests = step.write_command === 'distribute-tests';
     const isFinished = step.status === 'done' || step.status === 'skipped';
+    const reqTools = Array.isArray(step.required_tools) ? step.required_tools : [];
+    const isMeetingChatBinding = Boolean(
+      step.is_human && !step.is_notification && reqTools.includes('microsoft_teams') && reqTools.includes('workiq')
+    );
     const supportsManagerOverride =
-      Boolean(step.write_command) && !isDistributeTests && step.write_command.includes('play-store');
+      Boolean(step.write_command) &&
+      Array.isArray(step.parameter_fields) &&
+      step.parameter_fields.some((f) => f.name === 'manager_approved_by');
+    const isFridayLocal = new Date().getDay() === 5;
+    const previewNeedsFridayApproval = /friday|manager/i.test(String(cachedPreview?.error || step.note || ''));
+    const showFridayInput = supportsManagerOverride && (isFridayLocal || previewNeedsFridayApproval);
+
+    const blockedAiCtaHtml =
+      step.status === 'blocked'
+        ? `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 11px;margin-bottom:10px;border-radius:var(--radius-sm);border:1px solid rgba(129,140,248,0.42);background:rgba(49,46,129,0.24)">
+            <div style="font-size:12px;color:#e0e7ff">
+              <strong>Step is blocked.</strong> Let Copilot inspect live evidence, checkpoints, and ADO state to propose the exact fix.
+            </div>
+            <button
+              type="button"
+              class="btn btn-ai btn-sm"
+              data-run-skill="release-orchestrator"
+              data-skill-phase="${escapeHtml(phase.id)}"
+              data-skill-step="${escapeHtml(step.id)}"
+              data-skill-prompt="${escapeHtml(
+                `Diagnose why release ${this.activeReleaseId} step ${stepKey} (${step.name}) is blocked and provide the exact recovery action — read-only, do not mutate state.`
+              )}"
+            >🩺 Diagnose &amp; Fix with AI Assistance</button>
+          </div>
+        `
+        : '';
 
     let specificControlsHtml = '';
 
-    if (step.is_gate) {
-      const legsWarn = Array.isArray(step.gate_view?.below_threshold_legs)
-        ? `<div class="inline-error" style="margin-bottom:8px">
-            Threshold warning (&lt;90%): ${escapeHtml(
-              step.gate_view.below_threshold_legs
-                .map((l) => (typeof l === 'string' ? l : l.leg || l.name || JSON.stringify(l)))
-                .join(', ')
-            )}
-          </div>`
-        : thresholdBlocked
-          ? `<div class="inline-error" style="margin-bottom:8px">Gate threshold blocked — explicit override + comment required.</div>`
-          : '';
+    if (!isFinished) {
+      if (step.is_gate) {
+        const legsWarn = Array.isArray(step.gate_view?.below_threshold_legs)
+          ? `<div class="inline-error" style="margin-bottom:8px">
+              Threshold warning (&lt;90%): ${escapeHtml(
+                step.gate_view.below_threshold_legs
+                  .map((l) => (typeof l === 'string' ? l : l.leg || l.name || JSON.stringify(l)))
+                  .join(', ')
+              )}
+            </div>`
+          : thresholdBlocked
+            ? `<div class="inline-error" style="margin-bottom:8px">Gate threshold blocked — explicit override + comment required.</div>`
+            : '';
 
-      specificControlsHtml = `
-        <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle)">
-          <div class="field-label">Approval Gate Decision</div>
-          ${legsWarn}
-          ${
-            cachedPreview
-              ? `<div class="preview-box" style="margin-bottom:8px">${escapeHtml(
-                  JSON.stringify(cachedPreview, null, 2)
-                )}</div>`
-              : ''
-          }
-          <input id="gateCommentInput" class="input" placeholder="Approval / denial audit comment..." value="Approved in Release Console" />
-          ${
-            thresholdBlocked
-              ? `<label class="toggle-pill" style="margin-top:8px">
-                  <input id="gateOverrideThresholdInput" type="checkbox" />
-                  <span>Override &lt;90% suite threshold (<code>override_threshold</code>)</span>
-                </label>`
-              : ''
-          }
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+        specificControlsHtml = `
+          <div>
+            <div class="field-label">Approval Gate Decision</div>
+            ${legsWarn}
+            <input id="gateCommentInput" class="input" placeholder="Approval / denial audit comment..." value="Approved in Release Console" />
             ${
-              isOrchestratorGate
-                ? `<button type="button" class="btn" data-step-preview-gate="1">👁 Preview Exact Gate</button>`
+              thresholdBlocked
+                ? `<label class="toggle-pill" style="margin-top:8px">
+                    <input id="gateOverrideThresholdInput" type="checkbox" />
+                    <span>Override &lt;90% suite threshold (<code>override_threshold</code>)</span>
+                  </label>`
                 : ''
             }
-            <button type="button" class="btn btn-success" data-step-approve-gate="1" data-review-hash="${escapeHtml(
-              reviewHash
-            )}">
-              ✓ Approve Gate${reviewHash ? ` (${escapeHtml(reviewHash.slice(0, 8))})` : ''}
-            </button>
-            <button type="button" class="btn btn-danger" data-step-deny-gate="1">✖ Deny Gate</button>
-          </div>
-          ${
-            phase.id === 'build_verify' && step.id === 'rc_report_gate'
-              ? this._renderRcGateRecoveryHtml(step)
-              : ''
-          }
-        </div>
-      `;
-    } else if (isDistributeTests && !isFinished) {
-      specificControlsHtml = this._renderDistributeTestsControlsHtml({
-        phase,
-        step,
-        stepKey,
-        cacheKey,
-        cachedPreview,
-        reviewHash,
-      });
-    } else if (isCheckedWrite) {
-      const previewText = cachedPreview
-        ? typeof cachedPreview === 'string'
-          ? cachedPreview
-          : cachedPreview.summary && !cachedPreview.assignments && !cachedPreview.payload
-            ? `${cachedPreview.summary}\n\n${JSON.stringify(cachedPreview, null, 2)}`
-            : JSON.stringify(cachedPreview, null, 2)
-        : 'Click "👁 Preview Exact Write" to inspect the exact payload and compute its review_hash before executing.';
-
-      specificControlsHtml = `
-        <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle)">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-            <span class="field-label" style="margin:0">Checked Write / Notification Approval</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+              <button type="button" class="btn btn-success" data-step-approve-gate="1" data-review-hash="${escapeHtml(
+                reviewHash
+              )}">
+                ✓ Approve Gate
+              </button>
+              <button type="button" class="btn btn-danger" data-step-deny-gate="1">✖ Deny Gate</button>
+            </div>
             ${
-              reviewHash
-                ? `<span class="mini-chip ok">review_hash: ${escapeHtml(reviewHash.slice(0, 10))}</span>`
-                : `<span class="mini-chip">Not yet previewed</span>`
+              phase.id === 'build_verify' && step.id === 'rc_report_gate'
+                ? this._renderRcGateRecoveryHtml(step)
+                : ''
             }
           </div>
-          <div class="preview-box">${escapeHtml(previewText)}</div>
-          ${
-            supportsManagerOverride
-              ? `<div style="margin-top:8px">
-                  <label class="field-label" for="writeManagerApprovedInput">Optional Friday Guardrail Manager Approval (<code>manager_approved_by</code>):</label>
-                  <input id="writeManagerApprovedInput" class="input" placeholder="Only needed on Fridays (e.g. manager@microsoft.com)" />
-                </div>`
-              : ''
-          }
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
-            <button type="button" class="btn" data-step-preview-write="1">👁 Preview Exact Write</button>
-            <button type="button" class="btn btn-success" data-step-execute-write="1" data-review-hash="${escapeHtml(
-              reviewHash
-            )}" ${reviewHash ? '' : 'disabled title="Preview the write first to compute its review_hash"'}>
-              🚀 Confirm &amp; Execute${reviewHash ? ` (${escapeHtml(reviewHash.slice(0, 8))})` : ''}
-            </button>
-          </div>
-        </div>
-      `;
-    } else if (phase.id === 'build_verify' && step.id === 'auth_ecs_ui') {
-      specificControlsHtml = `
-        <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle)">
-          <div class="field-label">Queue Fresh Authenticator UI Tests (Pipeline 444678)</div>
-          <div class="toolbar-hint" style="margin-bottom:8px">
-            Need to run 444678 with a YAML or test fix on the working-release branch? This queues 444678 with <code>Resources → authenticatorBuild</code> automatically pinned to your exact RC APK (avoiding ADO's default <code>working</code> APK trap).
-          </div>
-          <button type="button" class="btn btn-primary btn-sm" data-queue-auth-ui="1">🚀 Queue Auth UI Tests (444678) for RC APK</button>
-        </div>
-      `;
-    } else if (step.is_human) {
-      specificControlsHtml = `
-        <div style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border-subtle)">
-          <label class="field-label" for="humanCompleteNoteInput">Human Action / Attestation Completion Note:</label>
-          <div class="form-row" style="margin-top:4px">
-            <input id="humanCompleteNoteInput" class="input" placeholder="Record verification note or sign-off detail..." />
-            <button type="button" class="btn btn-success" data-step-record-human="1">✓ Record Completed</button>
-          </div>
-        </div>
-      `;
-    }
+        `;
+      } else if (isDistributeTests) {
+        specificControlsHtml = this._renderDistributeTestsControlsHtml({
+          phase,
+          step,
+          stepKey,
+          cacheKey,
+          cachedPreview,
+          reviewHash,
+        });
+      } else if (isCheckedWrite) {
+        const canExecuteWrite = step.is_notification
+          ? Boolean(cachedPreview && cachedPreview.kind !== 'blocked' && !cachedPreview.error)
+          : Boolean(reviewHash);
+        const previewBodyHtml = this._renderCheckedWritePreviewHtml(step, cachedPreview, reviewHash);
 
-    // Dynamic Rerun Parameter Inputs (`step.parameter_fields`)
-    const paramFields = Array.isArray(step.parameter_fields) ? step.parameter_fields : [];
-    const rerunParamsHtml = paramFields.length
-      ? `<div class="form-grid-2" style="margin-top:6px">
-          ${paramFields
-            .map(
-              (f) => `
-                <div>
-                  <label class="field-label" for="rerunParam_${escapeHtml(f.name)}">
-                    <code>${escapeHtml(f.name)}</code>${f.required ? ' *' : ''} ${
-                      f.description ? `— ${escapeHtml(f.description)}` : ''
-                    }
-                  </label>
-                  <input
-                    id="rerunParam_${escapeHtml(f.name)}"
-                    class="input"
-                    data-rerun-param="${escapeHtml(f.name)}"
-                    placeholder="${escapeHtml(f.cli_name || f.name)}"
-                  />
-                </div>
-              `
-            )
-            .join('')}
-        </div>`
-      : '';
+        specificControlsHtml = `
+          <div>
+            ${previewBodyHtml}
+            ${
+              showFridayInput
+                ? `<div style="margin-top:8px">
+                    <label class="field-label" for="writeManagerApprovedInput">Friday Deployment Guardrail — Approving Manager Email (<code>manager_approved_by</code>):</label>
+                    <input id="writeManagerApprovedInput" class="input" placeholder="e.g. manager@microsoft.com" />
+                  </div>`
+                : ''
+            }
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+              <button type="button" class="btn ${canExecuteWrite ? '' : 'btn-primary'}" data-step-preview-write="1">
+                ${step.is_notification ? '👁 Preview Message / Invite' : '👁 Preview Action Plan'}
+              </button>
+              <button type="button" class="btn btn-success" data-step-execute-write="1" data-review-hash="${escapeHtml(
+                reviewHash
+              )}" ${canExecuteWrite ? '' : 'disabled title="Preview first to review and unlock approval"'}>
+                🚀 ${step.is_notification ? 'Approve &amp; Send' : 'Approve &amp; Execute'}
+              </button>
+            </div>
+          </div>
+        `;
+      } else if (isMeetingChatBinding) {
+        specificControlsHtml = `
+          <div>
+            <div class="field-label">Bind Bug Bash Meeting Chat</div>
+            <div class="toolbar-hint" style="margin-bottom:8px">
+              Automatically resolves the online meeting thread from the sent Bug Bash calendar invite via WorkIQ &amp; Teams MCP and binds its <code>19:meeting_…@thread.v2</code> ID for progress updates.
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-primary" data-bind-chat-auto="1">🔗 Bind Meeting Chat via MCP</button>
+            </div>
+            <details style="margin-top:10px">
+              <summary style="cursor:pointer;font-size:11.5px;color:var(--text-muted);user-select:none">
+                Fallback: Paste Teams Meeting Chat Link Manually
+              </summary>
+              <div class="form-row" style="margin-top:6px">
+                <input id="manualChatLinkInput" class="input" placeholder="https://teams.microsoft.com/l/message/19:meeting_..." />
+                <button type="button" class="btn btn-sm btn-success" data-bind-chat-link="1">✓ Bind Pasted Link</button>
+              </div>
+            </details>
+          </div>
+        `;
+      } else if (step.is_human) {
+        specificControlsHtml = `
+          <div>
+            <label class="field-label" for="humanCompleteNoteInput">Confirmation / Sign-off Note:</label>
+            <div class="form-row" style="margin-top:4px">
+              <input id="humanCompleteNoteInput" class="input" placeholder="Record verification note or sign-off detail..." />
+              <button type="button" class="btn btn-success" data-step-record-human="1">✓ Confirm Completed</button>
+            </div>
+          </div>
+        `;
+      } else if (phase.id === 'build_verify' && step.id === 'auth_ecs_ui' && step.status === 'blocked') {
+        specificControlsHtml = `
+          <div>
+            <div class="field-label">Queue Fresh Authenticator UI Tests (Pipeline 444678)</div>
+            <div class="toolbar-hint" style="margin-bottom:8px">
+              Queues 444678 on the working-release branch with <code>Resources → authenticatorBuild</code> automatically pinned to your exact RC APK.
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" data-queue-auth-ui="1">🚀 Queue Auth UI Tests (444678) for RC APK</button>
+          </div>
+        `;
+      }
+    }
 
     // Upfront Task Guide & Instructions (`step.knowledge`)
     const knowledgeHtml = this._renderTaskGuideCard(step.knowledge, {
@@ -3233,17 +3334,31 @@ export class ReleasesController {
       ${evidenceCardHtml}
       ${knowledgeHtml}
 
-      <div class="card">
-        <div class="card-title">
-          <span>Step Actions</span>
-        </div>
+      ${
+        isFinished
+          ? ''
+          : `
+            <div class="card">
+              <div class="card-title">
+                <span>Step Actions</span>
+              </div>
 
-        ${specificControlsHtml}
+              ${blockedAiCtaHtml}
+              ${specificControlsHtml}
 
-        ${
-          isDistributeTests && !isFinished
-            ? `
-              <details style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border-subtle)">
+              ${
+                !specificControlsHtml && !blockedAiCtaHtml
+                  ? `<div class="toolbar-hint" style="margin-bottom:6px">
+                      This automated step runs hands-free via Auto-Drain (or <strong>▶ Drain Ready Steps</strong> once its prerequisites complete).
+                    </div>`
+                  : ''
+              }
+
+              <details style="${
+                specificControlsHtml || blockedAiCtaHtml
+                  ? 'margin-top:10px;padding-top:8px;border-top:1px solid var(--border-subtle)'
+                  : 'margin-top:4px'
+              }">
                 <summary style="cursor:pointer;font-size:11.5px;color:var(--text-muted);user-select:none">
                   Advanced: Manual Override / Skip Step
                 </summary>
@@ -3253,37 +3368,100 @@ export class ReleasesController {
                   <button type="button" class="btn btn-sm" data-step-skip="1">⏭ Skip Step</button>
                 </div>
               </details>
-            `
-            : `
-              <!-- Universal Retry / Rerun with Dynamic Parameter Fields -->
-              <div>
-                <div class="field-label">
-                  ↻ Retry / Rerun Step${paramFields.length ? ' (with optional parameter overrides)' : ''}:
-                </div>
-                ${rerunParamsHtml}
-                <div class="form-row">
-                  ${
-                    step.status === 'blocked' || step.status === 'running'
-                      ? `<button type="button" class="btn btn-primary" data-step-retry="1" title="Retries in place while keeping saved checkpoints/resources">⚡ Retry Step (Keep Checkpoint)</button>`
-                      : ''
-                  }
-                  <button type="button" class="btn ${step.status === 'blocked' || step.status === 'running' ? 'btn-secondary' : 'btn-primary'}" data-step-rerun="1">↻ Rerun Step</button>
-                </div>
-              </div>
-
-              <!-- Universal Owner Escape Hatches -->
-              <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle)">
-                <div class="field-label">Owner Manual Override / Skip:</div>
-                <div class="form-row">
-                  <input id="ownerOverrideNoteInput" class="input" placeholder="Audit note / skip reason..." />
-                  <button type="button" class="btn" data-step-complete-manual="1">✓ Mark Completed Manually</button>
-                  <button type="button" class="btn" data-step-skip="1">⏭ Skip Step</button>
-                </div>
-              </div>
-            `
-        }
-      </div>
+            </div>
+          `
+      }
     `;
+  }
+
+  _renderCheckedWritePreviewHtml(step, cachedPreview, reviewHash) {
+    if (!cachedPreview) {
+      return `
+        <div class="toolbar-hint">
+          Click <strong>${step.is_notification ? '👁 Preview Message / Invite' : '👁 Preview Action Plan'}</strong> to inspect the exact details before approving.
+        </div>
+      `;
+    }
+    if (cachedPreview.error || cachedPreview.kind === 'blocked') {
+      return `<div class="inline-error">${escapeHtml(cachedPreview.error || cachedPreview.reason || 'Preview reported a blocker.')}</div>`;
+    }
+
+    const ns = cachedPreview.notification_summary;
+    if (ns && typeof ns === 'object') {
+      const recipHtml = Array.isArray(ns.recipients) && ns.recipients.length
+        ? ns.recipients.map((r) => `<span class="mini-chip">${escapeHtml(r)}</span>`).join(' ')
+        : '<span style="color:var(--text-muted)">Configured target</span>';
+      const whenText = ns.start
+        ? `${ns.start}${ns.end ? ` → ${ns.end}` : ''}${ns.timezone ? ` (${ns.timezone})` : ''}`
+        : '';
+      const bodyFrame = ns.html_body
+        ? `<div class="email-preview-frame" style="margin-top:8px">${ns.html_body}</div>`
+        : ns.text_body
+          ? `<div class="preview-box" style="margin-top:8px">${escapeHtml(ns.text_body)}</div>`
+          : '';
+      return `
+        <div class="dist-preview-card">
+          <div class="kv-grid">
+            ${ns.subject ? `<div class="kv-key">Subject</div><div class="kv-val"><strong>${escapeHtml(ns.subject)}</strong></div>` : ''}
+            ${whenText ? `<div class="kv-key">Scheduled Window</div><div class="kv-val">${escapeHtml(whenText)}</div>` : ''}
+            <div class="kv-key">Recipients</div>
+            <div class="kv-val">${recipHtml}</div>
+          </div>
+          ${bodyFrame}
+        </div>
+      `;
+    }
+
+    const ws = cachedPreview.write_summary;
+    if (ws && typeof ws === 'object') {
+      const opsHtml = (ws.operations || [])
+        .map(
+          (op) => `
+            <tr>
+              <td class="mono-cell">${escapeHtml(op.kind)}</td>
+              <td>${escapeHtml(op.detail || '—')}</td>
+            </tr>
+          `
+        )
+        .join('');
+      const paramEntries = Object.entries(ws.parameters || {});
+      const paramHtml = paramEntries.length
+        ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px">${paramEntries
+            .map(([k, v]) => `<span class="mini-chip">${escapeHtml(k)}: ${escapeHtml(typeof v === 'object' ? JSON.stringify(v) : String(v))}</span>`)
+            .join('')}</div>`
+        : '';
+      return `
+        <div class="dist-preview-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <span class="field-label" style="margin:0;color:var(--accent)">Reviewed Action Plan (<code>${escapeHtml(ws.command)}</code>)</span>
+            ${reviewHash ? `<span class="mini-chip ok">Hash verified</span>` : ''}
+          </div>
+          ${paramHtml}
+          ${
+            opsHtml
+              ? `<table class="journal-table" style="margin-top:4px">
+                  <thead><tr><th>Operation</th><th>Target / Stage</th></tr></thead>
+                  <tbody>${opsHtml}</tbody>
+                </table>`
+              : '<div class="toolbar-hint">No external updates required.</div>'
+          }
+          ${
+            reviewHash
+              ? `<details style="margin-top:8px">
+                  <summary style="cursor:pointer;font-size:11px;color:var(--text-muted);user-select:none">
+                    Technical audit digest (<code>${escapeHtml(reviewHash.slice(0, 18))}…</code>)
+                  </summary>
+                  <div class="preview-box" style="margin-top:6px">${escapeHtml(JSON.stringify(cachedPreview.plan || cachedPreview, null, 2))}</div>
+                </details>`
+              : ''
+          }
+        </div>
+      `;
+    }
+
+    return `<div class="preview-box">${escapeHtml(
+      typeof cachedPreview === 'string' ? cachedPreview : JSON.stringify(cachedPreview, null, 2)
+    )}</div>`;
   }
 
   async _loadDistributionParticipants(releaseId, { refresh = false } = {}) {
@@ -3345,7 +3523,7 @@ export class ReleasesController {
     const loading = Boolean(rid && this.distLoadingByRelease.has(rid));
     const state = rid ? this.distParticipantsByRelease.get(rid) : null;
 
-    if (rid && !state && !loading) {
+    if (rid && !state && !loading && !this.isReleaseBusy(rid)) {
       setTimeout(() => this._loadDistributionParticipants(rid, { refresh: false }), 0);
     }
 
@@ -4001,9 +4179,9 @@ export class ReleasesController {
     if (existing) existing.remove();
 
     const actionSelector =
-      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-retry], button[data-step-rerun], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-dist-refresh], button[data-dist-select-all], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
-    for (const btn of container.querySelectorAll(actionSelector)) {
-      btn.disabled = Boolean(busy);
+      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-dist-refresh], button[data-dist-select-all], button[data-bind-chat-auto], button[data-bind-chat-link], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip], input[data-dist-toggle-upn], .inspector-scroll input.input, .inspector-scroll select.input, .inspector-scroll textarea.input';
+    for (const el of container.querySelectorAll(actionSelector)) {
+      el.disabled = Boolean(busy);
     }
 
     if (busy) {
@@ -4089,25 +4267,50 @@ export class ReleasesController {
   }
 
   async runAction(method, params = {}, successToast = null, { triggerBtn = null, busyLabel = null } = {}) {
-    if (!this.activeReleaseId || this.actionBusy) return null;
+    if (!this.activeReleaseId) return null;
+    if (this.isReleaseBusy()) {
+      showToast(
+        `${this._effectiveBusyLabel()} — please wait for the active console task to finish.`,
+        'warn',
+        3500
+      );
+      this.setOutputConsoleOpen(true);
+      return null;
+    }
+    const targetReleaseId = this.activeReleaseId;
     const label = busyLabel || `Running ${method.replace(/_/g, ' ')}…`;
-    if (['rerun_step', 'drain', 'verify_readiness', 'execute_write', 'approve_gate'].includes(method)) {
+    if (
+      [
+        'rerun_step',
+        'retry_step',
+        'drain',
+        'verify_readiness',
+        'preview_write',
+        'execute_write',
+        'approve_gate',
+        'bind_meeting_chat',
+      ].includes(method)
+    ) {
       this.setOutputConsoleOpen(true);
     }
     this.actionBusy = true;
-    this.runningStepKey =
-      method === 'rerun_step' && params?.phase && params?.step ? `${params.phase}.${params.step}` : null;
+    this.actionBusyLabel = label;
+    this.runningStepKey = params?.phase && params?.step ? `${params.phase}.${params.step}` : null;
     this.renderHeader();
     if (this.runningStepKey) this.renderBoard();
     this._setInspectorBusy(true, label, triggerBtn);
     try {
-      const res = await this.fetchJson(`/api/releases/${encodeURIComponent(this.activeReleaseId)}/action`, {
+      const res = await this.fetchJson(`/api/releases/${encodeURIComponent(targetReleaseId)}/action`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ method, ...params }),
       });
 
-      if (res.snapshot) {
+      if (method === 'execute_write' && res?.ok && params?.phase && params?.step) {
+        this.previewByStepKey.delete(`${targetReleaseId}:${params.phase}.${params.step}`);
+      }
+
+      if (res.snapshot && targetReleaseId === this.activeReleaseId) {
         await saveCachedSnapshot(res.snapshot);
         this._applySnapshot(res.snapshot, { preserveSelection: true });
       }
@@ -4120,15 +4323,24 @@ export class ReleasesController {
       }
       return res;
     } catch (err) {
-      showToast(`${method} failed: ${err.message}`, 'danger', 5000);
+      if (err?.status === 409) {
+        showToast(err.message || 'Another action is already running in the console — please wait.', 'warn', 4500);
+      } else {
+        showToast(`${method} failed: ${err.message}`, 'danger', 5000);
+      }
       return null;
     } finally {
       const hadRunningStep = Boolean(this.runningStepKey);
       this.actionBusy = false;
+      this.actionBusyLabel = '';
       this.runningStepKey = null;
-      this._setInspectorBusy(false, '', triggerBtn);
+      if (this.isReleaseBusy()) {
+        this._setInspectorBusy(true, this._effectiveBusyLabel());
+      } else {
+        this._setInspectorBusy(false, '', triggerBtn);
+      }
       this.renderHeader();
-      if (hadRunningStep) this.renderBoard();
+      if (hadRunningStep || this._effectiveRunningStepKey()) this.renderBoard();
     }
   }
 
@@ -4958,6 +5170,11 @@ export class ReleasesController {
     this.els.inspectorContent.addEventListener('change', (e) => {
       const toggle = e.target.closest('input[data-dist-toggle-upn]');
       if (!toggle || !this.activeReleaseId) return;
+      if (this.isReleaseBusy()) {
+        e.preventDefault();
+        this.renderInspector();
+        return;
+      }
       const upn = toggle.dataset.distToggleUpn;
       const dState = this.distParticipantsByRelease.get(this.activeReleaseId);
       if (!dState?.ok || !upn) return;
@@ -5269,48 +5486,51 @@ export class ReleasesController {
         return;
       }
 
+      // Bind Bug Bash Meeting Chat (auto via MCP or pasted Teams link)
+      const bindChatAutoBtn = e.target.closest('[data-bind-chat-auto]');
+      if (bindChatAutoBtn) {
+        this.setOutputConsoleOpen(true);
+        await this.runAction(
+          'bind_meeting_chat',
+          {},
+          'Bound Bug Bash meeting chat via MCP & drained ready steps',
+          { triggerBtn: bindChatAutoBtn, busyLabel: 'Resolving meeting chat via WorkIQ & Teams MCP…' }
+        );
+        return;
+      }
+
+      const bindChatLinkBtn = e.target.closest('[data-bind-chat-link]');
+      if (bindChatLinkBtn) {
+        const chatLink = document.getElementById('manualChatLinkInput')?.value?.trim() || '';
+        if (!chatLink) {
+          showToast('Paste the Teams meeting chat link first.', 'warn');
+          return;
+        }
+        this.setOutputConsoleOpen(true);
+        await this.runAction(
+          'bind_meeting_chat',
+          { chat_link: chatLink, reason: 'Confirmed Bug Bash meeting chat link in Release Console' },
+          'Bound pasted Bug Bash meeting chat link & drained ready steps',
+          { triggerBtn: bindChatLinkBtn, busyLabel: 'Validating & binding meeting chat link…' }
+        );
+        return;
+      }
+
       // Record Human Action Completed
-      if (e.target.closest('[data-step-record-human]')) {
+      const recordHumanBtn = e.target.closest('[data-step-record-human]');
+      if (recordHumanBtn) {
         const note =
           document.getElementById('humanCompleteNoteInput')?.value?.trim() || 'Completed in Release Console';
-        await this.runAction('complete_manually', { phase: phase.id, step: step.id, note }, `Recorded ${stepKey} done`);
-        return;
-      }
-
-      // Non-destructive Retry Step (preserves saved checkpoints/resources)
-      const retryBtn = e.target.closest('[data-step-retry]');
-      if (retryBtn) {
         await this.runAction(
-          'retry_step',
-          { phase: phase.id, step: step.id },
-          `Retried ${stepKey} (kept checkpoint) and drained ready work`,
-          { triggerBtn: retryBtn, busyLabel: `Retrying ${step.id} (keeping checkpoint)…` }
+          'complete_manually',
+          { phase: phase.id, step: step.id, note },
+          `Recorded ${stepKey} done`,
+          { triggerBtn: recordHumanBtn, busyLabel: 'Recording completion…' }
         );
         return;
       }
 
-      // Universal Rerun Step with dynamic parameter_fields
-      const rerunBtn = e.target.closest('[data-step-rerun]');
-      if (rerunBtn) {
-        const params = {};
-        for (const inp of this.els.inspectorContent.querySelectorAll('[data-rerun-param]')) {
-          const val = inp.value.trim();
-          if (val) params[inp.dataset.rerunParam] = val;
-        }
-        const busyLabel =
-          phase.id === 'build_verify' && step.id === 'rc_report_generate'
-            ? `Re-running ${step.id} & Copilot AI Failure Triage…`
-            : `Re-running ${step.id}…`;
-        await this.runAction(
-          'rerun_step',
-          { phase: phase.id, step: step.id, reason: 'Re-run requested from Release Console', params },
-          `Re-ran ${stepKey} and drained ready work`,
-          { triggerBtn: rerunBtn, busyLabel }
-        );
-        return;
-      }
-
-      // Universal Mark Completed Manually
+      // Universal Mark Completed Manually (Advanced Escape Hatch)
       if (e.target.closest('[data-step-complete-manual]')) {
         const typed = document.getElementById('ownerOverrideNoteInput')?.value?.trim();
         const note =

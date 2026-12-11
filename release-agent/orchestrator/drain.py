@@ -1185,106 +1185,74 @@ def _should_recheck_step(step, rec) -> bool:
     )
 
 
-def _auto_launch_localization_if_ready(
+def _drain_auto_external_writes(
     runs_root: str,
     release: str,
     config_path: str,
     st,
     orch,
+    *,
+    attempted_keys: set[str],
 ) -> bool:
-    """Automatically queue `ccd.localization` during live drain without requiring owner approval."""
+    """Contract-driven execution for ready `requires_approval == False` external `write_command` steps.
+
+    Dispatches each ready step in `AUTO_APPROVED_WRITE_COMMANDS` through its fenced
+    `--execute --auto-approve` CLI contract at most once per drain loop, with zero
+    step-specific special cases.
+    """
+    import contextlib
+    import io
+    from orchestrator import cli as cli_mod
+    from orchestrator.step_runner import AUTO_APPROVED_WRITE_COMMANDS
+    from tools.progress_log import emit_progress
+
     selection = orch.scheduling()
-    if not selection.frontier or selection.frontier.id != "ccd" or not selection.phase("ccd").due:
-        return False
-    loc_ready = next((s for s in selection.steps if s.definition.key == "ccd.localization"), None)
-    if loc_ready is None or loc_ready.complete or not loc_ready.prerequisites_met or not loc_ready.time_ready:
-        return False
-    rec = st.get_step("ccd", "localization")
-    if rec.status != "pending":
+    if not selection.frontier or not selection.phase(selection.frontier.id).due:
         return False
 
-    from copy import deepcopy
-    from types import SimpleNamespace
-    import steps as steps_pkg
-    from orchestrator import write_review as W
-    from orchestrator.outcomes import Blocked, Done
-    from tools import localization as loc_provider
+    progressed = False
+    for s_ready in selection.steps:
+        step = s_ready.definition
+        if (
+            step.phase_id != selection.frontier.id
+            or s_ready.complete
+            or not s_ready.prerequisites_met
+            or not s_ready.time_ready
+            or not step.write_command
+            or step.requires_approval
+            or step.write_command not in AUTO_APPROVED_WRITE_COMMANDS
+            or step.key in attempted_keys
+        ):
+            continue
+        rec = st.get_step(step.phase_id, step.id)
+        if rec.status != "pending":
+            continue
 
-    loc_mod = steps_pkg.get_step("ccd", "localization")
-    if loc_mod is None:
-        return False
-    cfg = deepcopy(getattr(loc_mod, "CONFIG", {}))
+        attempted_keys.add(step.key)
+        emit_progress(f"Auto-executing {step.key} ({step.write_command})…")
+        argv = [
+            "--runs-root", str(runs_root),
+            "--config", str(config_path),
+            step.write_command,
+            "--release", str(release),
+            "--execute",
+            "--auto-approve",
+            "--executor", "release-drainer",
+        ]
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                cli_mod.main(argv)
+            except SystemExit:
+                pass
+        progressed = True
+        st, orch = C.load_orch(runs_root, release, config_path)
+        selection = orch.scheduling()
+        if not selection.frontier or not selection.phase(selection.frontier.id).due:
+            break
 
-    def _make_plan(command, summary, ops, binding):
-        return W.WritePlan(
-            command,
-            summary,
-            tuple(W.WriteOperation(name, target, content) for name, target, content in ops),
-            binding,
-        )
-
-    args = SimpleNamespace(
-        runs_root=runs_root,
-        release=release,
-        config=config_path,
-        as_of=None,
-        dry_run=False,
-        execute=True,
-        auto_approve=True,
-        approved_by=None,
-        review_hash=None,
-        execution_id=None,
-        executor="release-drainer",
-        branch=None,
-        source_version=None,
-        variable=[],
-    )
-    try:
-        authorization = W.authorize(
-            args,
-            orch,
-            "ccd",
-            "localization",
-            lambda: loc_provider.plan_launch(orch, cfg, plan_factory=_make_plan),
-            auto_approved_by="localization-automation",
-        )
-    except ValueError:
-        return False
-
-    try:
-        authorization.validate()
-        build = loc_provider.trigger(authorization.plan.operations[0])
-        authorization.validate()
-        plan = loc_provider.receipt_plan(orch, cfg, build, plan_factory=_make_plan)
-        if plan.as_dict() != authorization.plan.as_dict():
-            raise ValueError("Localization build receipt differs from the authorized launch")
-        step = orch.state.get_step("ccd", "localization")
-        started_at = loc_provider.receipt_time(build, step)
-        target = plan.operations[0].target
-        build_id = str(build["id"])
-        run_url = f"{target['org']}/{target['project']}/_build?buildId={build_id}"
-        data = deepcopy(step.data)
-        data.update(build_id=build_id, started_at=started_at, run_url=run_url)
-        orch.settle_execution(
-            "ccd",
-            "localization",
-            authorization.execution_id,
-            Done(
-                f"Queued localization build #{build_id}.",
-                by="external",
-                links=[{"name": f"Localization build #{build_id}", "url": run_url}],
-            ),
-            data=data,
-        )
-        C.save_state(orch.state, runs_root, release)
-    except Exception as exc:  # noqa: BLE001
-        note = (
-            f"Localization launch uncertain: {exc}. Do not trigger again. Inspect ADO and use "
-            "record-localization-run for a matching receipt, or explicit owner resolution."
-        )
-        orch.settle_execution("ccd", "localization", authorization.execution_id, Blocked(note))
-        C.save_state(orch.state, runs_root, release)
-    return True
+    return progressed
 
 
 def _drain_python_loop(
@@ -1310,6 +1278,7 @@ def _drain_python_loop(
         return st, orch
 
     reconciled_once: set[str] = set()
+    attempted_auto_writes: set[str] = set()
     for _ in range(16):
         before = _status_map(orch)
         actions = orch.run_until_gate(pending_only=True)
@@ -1331,7 +1300,9 @@ def _drain_python_loop(
                 st, orch = C.load_orch(runs_root, release, config_path, now or as_of)
 
         if deliver and now is None and as_of is None:
-            if _auto_launch_localization_if_ready(runs_root, release, config_path, st, orch):
+            if _drain_auto_external_writes(
+                runs_root, release, config_path, st, orch, attempted_keys=attempted_auto_writes
+            ):
                 st, orch = C.load_orch(runs_root, release, config_path, now or as_of)
 
         # Reconcile any eligible `in_flight` or declaratively `RECHECK_WHEN_BLOCKED` step at most once.

@@ -448,7 +448,7 @@ def _recommended_skills(phase_id: str, step_id: str, top_cards: dict[str, Any], 
 
 
 def _classify_step_type(s_def, handler) -> dict[str, Any]:
-    """Generic step-type classification derived strictly from workflow/handler contracts."""
+    """Pure contract-driven step classification (4 archetypes, zero step-key exceptions)."""
     if s_def.is_gate:
         return {
             "step_type": "approval_gate",
@@ -463,9 +463,7 @@ def _classify_step_type(s_def, handler) -> dict[str, Any]:
             "step_type_short": "Manual",
             "auto_drainable": False,
         }
-    if (s_def.write_command and (s_def.requires_approval or s_def.key != "ccd.localization")) or (
-        handler.notification and s_def.requires_approval
-    ):
+    if s_def.requires_approval and (s_def.write_command or handler.notification):
         return {
             "step_type": "checked_write",
             "step_type_label": "Checked Write (Approval Required)",
@@ -481,7 +479,7 @@ def _classify_step_type(s_def, handler) -> dict[str, Any]:
         }
     return {
         "step_type": "automated",
-        "step_type_label": "Automated Check (Auto-Drain)",
+        "step_type_label": "Automated Step (Auto-Drain)",
         "step_type_short": "Auto",
         "auto_drainable": True,
     }
@@ -1134,6 +1132,7 @@ def build_board_snapshot(
                 "is_gate": bool(s_def.is_gate),
                 "is_human": bool(s_def.is_human_action or s_def.kind == StepKind.ATTESTATION),
                 "is_notification": bool(handler.notification),
+                "required_tools": list(s_def.required_tools or ()),
                 "write_command": s_def.write_command,
                 "approval_command": s_def.approval_command,
                 "depends_on": list(s_def.depends_on),

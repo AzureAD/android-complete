@@ -10,6 +10,7 @@ from orchestrator.outcomes import Blocked, Done
 from orchestrator.step_context import thaw
 from steps.bug_bash import distribute_tests as S
 from tools import distribution as D, testplans as T
+from tools.progress_log import emit_progress
 
 
 class DistributionReviewError(ValueError):
@@ -238,10 +239,16 @@ def _apply(authorization):
                 review["fill"]["binding"]["release"], review["ccd"], thaw(review["fill"]["binding"]),
                 org=review["provider"]["org"], project=review["provider"]["project"],
                 expected_names=thaw(review.get("destination_names")))
-    for operation in authorization.plan.operations:
+    total_ops = len(authorization.plan.operations)
+    for idx, operation in enumerate(authorization.plan.operations, start=1):
         validate()
         target, content, before = (operation.target, operation.content, operation.preconditions)
         if operation.kind == "align_point_testers":
+            pts_count = len(before.get("points") or {})
+            emit_progress(
+                f"Updating ADO Current Testers for suite {target['suite_id']} in plan {target['plan_id']} "
+                f"({idx}/{total_ops}, {pts_count} test point{'s' if pts_count != 1 else ''})…"
+            )
             progress = getattr(authorization, "progress", None)
             if progress is not None:
                 expected = {
@@ -314,6 +321,7 @@ def cmd_distribute_tests(args):
         orch.state.checkpoint()
         _apply(authorization)
         progress.finish()
+        emit_progress("Verifying final ADO Current Tester assignments across all Bug Bash suites…")
         authorization.validate()
         _validate_roster(authorization.plan)
         outcome, report = _inspect(args, orch, parameters=thaw(authorization.plan.parameters))

@@ -842,6 +842,110 @@ def test_discover_participants_and_human_preview_summary():
     assert summary["oof_confirmed"] == [{"name": "Bob Vacation", "upn": "bob@microsoft.com"}]
 
 
+def test_four_archetype_step_classification_and_contract_write_rpc(monkeypatch):
+    st = _signed_state("2026-12-07", "2026-12-07")
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 10))
+    snap = board_view.build_board_snapshot(orch)
+
+    checked_write_keys = {
+        s["key"]
+        for p in snap["phases"]
+        for s in p["steps"]
+        if s["step_type"] == "checked_write"
+    }
+    # Strictly the 7 requires_approval=True outbound writes; all requires_approval=False writes are automated.
+    assert checked_write_keys == {
+        "bug_bash.distribute_tests",
+        "bug_bash.send_invite",
+        "rollout_start.beta_play_store",
+        "monitor.prod_5_play_store",
+        "monitor.prod_25_play_store",
+        "monitor.prod_50_play_store",
+        "monitor.prod_100_play_store",
+    }
+
+    auto_write_keys = {
+        "ccd.localization",
+        "finalize.integ_prs",
+        "finalize.oneauth_common_pr",
+        "rollout_start.wiki_payload",
+        "rollout_start.signoff_start",
+        "rollout_start.upload_alpha",
+        "rollout_start.upload_whats_new",
+    }
+    by_key = {s["key"]: s for p in snap["phases"] for s in p["steps"]}
+    for k in auto_write_keys:
+        assert by_key[k]["step_type"] == "automated", k
+        assert by_key[k]["auto_drainable"] is True, k
+
+    # Contract-driven preview_write & execute_write for Play Store / external write commands
+    calls: list[list[str]] = []
+
+    def _fake_invoke(argv):
+        calls.append(list(argv))
+        if "--execute" not in argv and "record-bugbash-chat" not in argv:
+            return 0, {
+                "plan": {
+                    "command": "start-beta-play-store",
+                    "parameters": {"manager_approved_by": "mgr@microsoft.com"},
+                    "operations": [{"kind": "start_stage", "target": {"build_id": 999}, "content": {"stage_name": "100% Beta"}}],
+                },
+                "review_hash": "sha256:" + ("a" * 64),
+            }
+        return 0, {"ok": True}
+
+    monkeypatch.setattr(console_rpc, "_invoke_cli_json", _fake_invoke)
+    monkeypatch.setattr(console_rpc, "_load_snapshot", lambda *_a, **_kw: {"release_id": "2026-12-07"})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "2026-12-07"), exist_ok=True)
+        C.save_state(st, tmp, "2026-12-07")
+
+        prev = console_rpc.handle_rpc(
+            "preview_write",
+            {
+                "release": "2026-12-07",
+                "phase": "rollout_start",
+                "step": "beta_play_store",
+                "manager_approved_by": "mgr@microsoft.com",
+            },
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert prev["ok"] is True
+        assert "--preview" not in calls[0]
+        assert prev["preview"]["write_summary"]["operations_count"] == 1
+        assert "100% Beta" in prev["preview"]["write_summary"]["operations"][0]["detail"]
+
+        r_hash = "sha256:" + ("a" * 64)
+        exe = console_rpc.handle_rpc(
+            "execute_write",
+            {
+                "release": "2026-12-07",
+                "phase": "rollout_start",
+                "step": "beta_play_store",
+                "review_hash": r_hash,
+                "manager_approved_by": "mgr@microsoft.com",
+                "auto_drain": False,
+            },
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert exe["ok"] is True
+        assert "--execute" in calls[1]
+        assert "--review-hash" in calls[1] and r_hash in calls[1]
+        assert "--approved-by" in calls[1] and "pedroro@microsoft.com" in calls[1]
+
+        bind_res = console_rpc.handle_rpc(
+            "bind_meeting_chat",
+            {"release": "2026-12-07", "auto_drain": False},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert bind_res["ok"] is True
+        assert "record-bugbash-chat" in calls[2] and "--auto" in calls[2]
+
+
 
 
 

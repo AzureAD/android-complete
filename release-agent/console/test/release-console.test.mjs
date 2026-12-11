@@ -538,6 +538,13 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
     }).then((r) => r.json());
     assert.equal(retryRes.ok, true);
 
+    const bindChatRes = await fetch(`${baseUrl}/api/releases/2026-12/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'bind_meeting_chat' }),
+    }).then((r) => r.json());
+    assert.equal(bindChatRes.ok, true);
+
     const badActionRes = await fetch(`${baseUrl}/api/releases/2026-12/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -602,6 +609,95 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await Promise.allSettled([acpBridge.shutdown(), releaseBridge.shutdown()]);
+  }
+});
+
+test('Server rejects duplicate concurrent mutating actions with HTTP 409 and surfaces active_action while running', async () => {
+  const runsRoot = await resetScratchDir('concurrent-action-guard');
+  let resolveWrite = null;
+  let writeInvocations = 0;
+
+  const releaseBridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => path.resolve(__dirname, '..', '..'),
+    getRunsRoot: () => runsRoot,
+    rpcHandler: async (method, params) => {
+      if (method === 'snapshot') {
+        return { ok: true, snapshot: makeSnapshot(params.release || '2026-12') };
+      }
+      if (method === 'execute_write') {
+        writeInvocations += 1;
+        await new Promise((r) => {
+          resolveWrite = r;
+        });
+        return { ok: true, snapshot: makeSnapshot(params.release || '2026-12', 'in_flight') };
+      }
+      return { ok: true };
+    },
+  });
+  await releaseBridge.start({ enableWatcher: false, enableScheduler: false });
+  await releaseBridge.call('snapshot', { release: '2026-12' });
+
+  const acpBridge = {
+    getStatus: () => ({ status: 'ready' }),
+    ensureStarted: async () => {},
+    listSessions: () => [],
+    shutdown: async () => {},
+  };
+  const { server } = createAppServer({ acpBridge, releaseBridge });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const firstReq = fetch(`${baseUrl}/api/releases/2026-12/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        method: 'execute_write',
+        phase: 'bug_bash',
+        step: 'distribute_tests',
+        review_hash: 'abc123',
+      }),
+    });
+
+    while (!resolveWrite) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // While execute_write is running, GET /api/releases/:id exposes active_action without blocking
+    const midGet = await fetch(`${baseUrl}/api/releases/2026-12`).then((r) => r.json());
+    assert.equal(midGet.ok, true);
+    assert.equal(midGet.busy, true);
+    assert.equal(midGet.active_action?.method, 'execute_write');
+    assert.equal(midGet.active_action?.phase, 'bug_bash');
+    assert.equal(midGet.active_action?.step, 'distribute_tests');
+
+    // A second approval click is rejected immediately with 409 Conflict instead of queueing
+    const dupResp = await fetch(`${baseUrl}/api/releases/2026-12/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        method: 'execute_write',
+        phase: 'bug_bash',
+        step: 'distribute_tests',
+        review_hash: 'abc123',
+      }),
+    });
+    assert.equal(dupResp.status, 409);
+    const dupJson = await dupResp.json();
+    assert.equal(dupJson.ok, false);
+    assert.equal(dupJson.already_running, true);
+    assert.equal(writeInvocations, 1);
+
+    resolveWrite();
+    const firstResp = await firstReq.then((r) => r.json());
+    assert.equal(firstResp.ok, true);
+
+    const afterGet = await fetch(`${baseUrl}/api/releases/2026-12`).then((r) => r.json());
+    assert.equal(afterGet.active_action, null);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await releaseBridge.shutdown();
   }
 });
 

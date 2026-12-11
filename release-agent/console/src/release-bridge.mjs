@@ -20,6 +20,7 @@ const MUTATING_METHODS = new Set([
   'deny_gate',
   'preview_write',
   'execute_write',
+  'bind_meeting_chat',
   'rerun_step',
   'retry_step',
   'queue_auth_ui_tests',
@@ -403,6 +404,7 @@ const LONG_RUNNING_RPC_METHODS = new Set([
   'finalize_drain',
   'diagnose_step',
   'discover_distribution_participants',
+  'bind_meeting_chat',
   'execute_unblock',
   'verify_readiness',
   'attest_readiness',
@@ -440,6 +442,7 @@ export class ReleaseBridge extends EventEmitter {
     this.aiDiagnoser = aiDiagnoser;
     this.aiDiagnosisTimeoutMs = aiDiagnosisTimeoutMs;
     this.activeUserActions = 0;
+    this.activeActionsByRelease = new Map();
     this.operationLogs = [];
     this._logSeq = 1;
     this.spawnImpl = spawnImpl;
@@ -1125,12 +1128,56 @@ export class ReleaseBridge extends EventEmitter {
       this.inFlightDrains.set(params.release, p);
       return p;
     }
+    if (
+      MUTATING_METHODS.has(method) &&
+      params?.trigger !== 'scheduled' &&
+      params?.release &&
+      method !== 'drain'
+    ) {
+      const active = this.activeActionsByRelease.get(params.release);
+      if (active?.mutating) {
+        const targetText =
+          active.phase && active.step ? ` on ${active.phase}.${active.step}` : '';
+        return {
+          ok: false,
+          already_running: true,
+          active_action: active,
+          error: `Action '${active.method}'${targetText} is already running in the console — wait for it to finish before submitting another change.`,
+        };
+      }
+    }
     return this._callImpl(method, params, { emitUpdates });
+  }
+
+  getActiveAction(releaseId) {
+    if (!releaseId) return null;
+    return this.activeActionsByRelease.get(releaseId) || null;
   }
 
   async _callImpl(method, params = {}, { emitUpdates = true } = {}) {
     const trackUserAction = MUTATING_METHODS.has(method) && params?.trigger !== 'scheduled';
+    const trackReleaseBusy =
+      Boolean(params?.release) &&
+      params?.trigger !== 'scheduled' &&
+      (MUTATING_METHODS.has(method) ||
+        method === 'preview_write' ||
+        method === 'discover_distribution_participants');
+    let activeEntry = null;
     if (trackUserAction) this.activeUserActions += 1;
+    if (trackReleaseBusy) {
+      activeEntry = {
+        method,
+        phase: params?.phase || null,
+        step: params?.step || null,
+        mutating: MUTATING_METHODS.has(method),
+        startedAt: new Date().toISOString(),
+      };
+      this.activeActionsByRelease.set(params.release, activeEntry);
+      this.emit('action_state', {
+        release_id: params.release,
+        active_action: activeEntry,
+      });
+    }
     try {
     const hasAi = Boolean(this.acpBridge || this.aiDiagnoser);
     const useAiDrain =
@@ -1228,6 +1275,13 @@ export class ReleaseBridge extends EventEmitter {
     return res;
     } finally {
       if (trackUserAction) this.activeUserActions = Math.max(0, this.activeUserActions - 1);
+      if (activeEntry && params?.release && this.activeActionsByRelease.get(params.release) === activeEntry) {
+        this.activeActionsByRelease.delete(params.release);
+        this.emit('action_state', {
+          release_id: params.release,
+          active_action: null,
+        });
+      }
     }
   }
 
@@ -1337,6 +1391,11 @@ export class ReleaseBridge extends EventEmitter {
     if (this.workflowWatchTimer) clearTimeout(this.workflowWatchTimer);
     this.workflowWatchTimer = setTimeout(async () => {
       this.workflowWatchTimer = null;
+      if (this.activeUserActions > 0 || (this.pending && this.pending.size > 0)) {
+        // Defer hot-restart while an RPC action is actively executing so in-flight work is never severed.
+        this._onWorkflowFileChange(subdir, relPath);
+        return;
+      }
       const needsRestart = this.workflowWatchNeedsRestart;
       const changedFile = this.workflowWatchLastFile || subdir;
       this.workflowWatchNeedsRestart = false;
