@@ -290,18 +290,93 @@ def build(context: StepContext):
         ok, flags, _d = context.services.pipelines.local_flights()
         if not ok:
             flags = None
-    flags_html = I.format_flags_html(flags) if flags else "&lt;TBD — see variable group 40&gt;"
+    if flags:
+        flags_summary, flags_html = I.summarize_flags(flags)
+    else:
+        flags_summary = "Overrides pending"
+        flags_html = "&lt;TBD — see variable group 40&gt;"
+
+    rc_num = int(rc["rc"])
+    versions_map = getattr(context.release, "versions", None) or {}
+    lib_versions = [
+        (lib_name, str(versions_map.get(lib_name) or "").strip())
+        for lib_name in ("broker", "msal", "common")
+        if str(versions_map.get(lib_name) or "").strip()
+    ]
+    rc_badge = f"RC{rc_num}"
+
+    def _pill(text, bg, fg):
+        return (
+            f"<code style=\"display:inline-block;background:{bg};color:{fg};"
+            f"padding:1px 6px;border-radius:4px;font-size:11.5px;margin:2px 4px 0 0;\">"
+            f"{escape(text)}</code>"
+        )
+
+    if lib_versions:
+        broker_header_pills = "".join(
+            f"&nbsp;<span style=\"display:inline-block;background-color:#e8f3fc;color:#0f548c;"
+            f"font-size:11.5px;font-weight:600;padding:2px 7px;border-radius:10px;vertical-align:middle;\">"
+            f"{escape(f'{name} v{ver}')}</span>"
+            for name, ver in lib_versions
+        )
+        ecs_ver_label = (
+            "<div style=\"margin-top:3px;\">"
+            + "".join(_pill(f"{name}: {ver}-rc{rc_num}-ecs", "#eef6fc", "#0f548c") for name, ver in lib_versions)
+            + "</div>"
+        )
+        local_ver_label = (
+            "<div style=\"margin-top:3px;\">"
+            + "".join(_pill(f"{name}: {ver}-rc{rc_num}-local", "#fdf6e7", "#8a5100") for name, ver in lib_versions)
+            + "</div>"
+        )
+    else:
+        broker_header_pills = (
+            f"&nbsp;<span style=\"display:inline-block;background-color:#e8f3fc;color:#0f548c;"
+            f"font-size:12px;font-weight:600;padding:2px 8px;border-radius:10px;vertical-align:middle;\">{rc_badge}</span>"
+        )
+        ecs_ver_label = ""
+        local_ver_label = ""
+
+    auth_bnum = str(auth_build.get("build_number") or "").strip()
+    auth_bver = str(auth_build.get("version") or "").strip()
+    auth_pills = []
+    if auth_bnum:
+        auth_pills.append(_pill(f"apk: {auth_bnum}", "#ebf7ed", "#0e6027"))
+    if lib_versions:
+        for name, ver in lib_versions:
+            resolved_ecs = auth_bver if (name == "broker" and auth_bver) else f"{ver}-rc{rc_num}-ecs"
+            auth_pills.append(_pill(f"{name}: {resolved_ecs}", "#ebf7ed", "#0e6027"))
+    elif auth_bver:
+        auth_pills.append(_pill(f"broker: {auth_bver}", "#ebf7ed", "#0e6027"))
+    auth_ver_label = f"<div style=\"margin-top:3px;\">{''.join(auth_pills)}</div>" if auth_pills else ""
+
+    ecs_build_href = I.build_url(ecs) or "#"
+    local_build_href = I.build_url(local) or "#"
+    auth_raw_href = auth_build_url(auth_build["run_id"])
+    auth_build_href = escape(auth_raw_href, quote=True)
 
     tokens = {
         "MONTH_YEAR": month_year,
+        "RC_BADGE": f"&nbsp;<span style=\"display:inline-block;background-color:#0b5394;color:#ffffff;font-size:12px;font-weight:700;padding:2px 9px;border-radius:12px;vertical-align:middle;\">{rc_badge}</span>",
+        "BROKER_VERSION_BADGE": broker_header_pills,
         "WHEN": when_note,
         "BROKER_PLAN_URL": I.testplan_url(broker_plan),
-        "ECS_URL": I.build_url(ecs) or "#",
-        "LOCAL_URL": I.build_url(local) or "#",
+        "ECS_URL": ecs_build_href,
+        "ECS_ARTIFACTS_URL": escape(I.artifacts_url(ecs_build_href), quote=True),
+        "ECS_VERSION_LABEL": ecs_ver_label,
+        "LOCAL_URL": local_build_href,
+        "LOCAL_ARTIFACTS_URL": escape(I.artifacts_url(local_build_href), quote=True),
+        "LOCAL_VERSION_LABEL": local_ver_label,
+        "LOCAL_FLAGS_SUMMARY": escape(flags_summary),
         "LOCAL_FLAGS_HTML": flags_html,
         "FLAGS_GROUP_URL": I.FLAGS_GROUP_URL,
         "AUTH_PLAN_URL": I.testplan_url(T.AUTH_PLAN, auth_suite),
-        "AUTH_PIPELINE_URL": escape(auth_build_url(auth_build["run_id"]), quote=True),
+        "AUTH_PIPELINE_URL": auth_build_href,
+        "AUTH_ARTIFACTS_URL": escape(I.artifacts_url(auth_raw_href), quote=True),
+        "AUTH_VERSION_LABEL": auth_ver_label,
+        "BROKER_ICON_URL": I.BROKER_SDK_ICON_URL,
+        "AUTH_LOGO_URL": I.AUTHENTICATOR_LOGO_URL,
+        "BUG_BASH_WIKI_URL": I.BUG_BASH_WIKI_URL,
     }
     body = I.render_invite(tokens, context.services.assets.invite_template())
     for link in monthly_links:

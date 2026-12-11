@@ -33,6 +33,18 @@ FLAGS_GROUP_ID = 40       # ADO variable group "release" holding `local-flights`
 
 FLAGS_GROUP_URL = (f"{ORG}/{PROJECT}/_library?view=VariableGroupView"
                    f"&variableGroupId={FLAGS_GROUP_ID}&path=release")
+BUG_BASH_WIKI_URL = (
+    "https://dev.azure.com/IdentityDivision/IdentityWiki/_wiki/wikis/"
+    "IdentityWiki.wiki/83945/Bug-bash-logistics"
+)
+BROKER_SDK_ICON_URL = (
+    "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/"
+    "assets/Package/3D/package_3d.png"
+)
+AUTHENTICATOR_LOGO_URL = (
+    "https://play-lh.googleusercontent.com/7Qf6PPkO5HPtxkkGdI56KAXonEzgzyUv"
+    "QARaDWP3dUsmwweJEHAI1oiZf6tSZn1wkSKKj7SO-eemScUh9a5k=s64"
+)
 
 
 def _next_business_day(d):
@@ -85,17 +97,70 @@ def local_flights(group_id=FLAGS_GROUP_ID, timeout=60):
     return (True, val, "")
 
 
+def _parse_local_flag_entries(flags_str):
+    """Extract deduplicated `Key:value` entries from the brace-wrapped `local-flights` string."""
+    if not flags_str:
+        return []
+    raw = str(flags_str).strip()
+    if raw.startswith("{") and raw.endswith("}"):
+        raw = raw[1:-1]
+    seen = set()
+    items = []
+    for part in raw.split(","):
+        entry = part.strip()
+        if not entry:
+            continue
+        if entry not in seen:
+            seen.add(entry)
+            items.append(entry)
+    return items
+
+
+def summarize_flags(flags_str):
+    """Return `(summary_label, formatted_html)` for `local-flights`."""
+    if not flags_str:
+        return ("Overrides unavailable", "&lt;not available&gt;")
+    entries = _parse_local_flag_entries(flags_str)
+    if not entries:
+        if str(flags_str).strip() == "{}":
+            return ("0 local flight overrides", "{ }")
+        return ("Local flight overrides", format_flags_html(flags_str))
+    n = len(entries)
+    noun = "override" if n == 1 else "overrides"
+    formatted = "{ " + ", ".join(escape(item) for item in entries) + " }"
+    return (f"{n} local flight {noun} baked in", formatted)
+
+
 def format_flags_html(flags_str):
-    """The local-flights value → readable HTML (comma-separated, space after each comma).
-    Kept simple; the raw braces are preserved."""
+    """The local-flights value → readable deduplicated HTML (comma-separated, space after each comma).
+    Preserves outer braces for clean monospace rendering."""
     if not flags_str:
         return "&lt;not available&gt;"
+    entries = _parse_local_flag_entries(flags_str)
+    if entries:
+        return "{ " + ", ".join(escape(item) for item in entries) + " }"
     return (escape(str(flags_str)).replace("{", "{ ").replace("}", " }")
             .replace(",", ", ").replace("  ", " "))
 
 
 def build_url(build_id):
     return f"{ORG}/{PROJECT}/_build/results?buildId={build_id}" if build_id else ""
+
+
+def artifacts_url(build_or_url):
+    """Return the direct Published Artifacts tab URL for an ADO build ID or build results URL."""
+    if not build_or_url:
+        return "#"
+    val = str(build_or_url).strip()
+    if val in ("#", ""):
+        return "#"
+    raw = val.replace("&amp;", "&")
+    if raw.startswith("http://") or raw.startswith("https://"):
+        base = raw.split("&view=", 1)[0]
+        sep = "&" if "?" in base else "?"
+        out = f"{base}{sep}view=artifacts&type=publishedArtifacts"
+        return escape(out, quote=True) if "&amp;" in val else out
+    return f"{ORG}/{PROJECT}/_build/results?buildId={val}&view=artifacts&type=publishedArtifacts"
 
 
 def testplan_url(plan_id, suite_id=None):
@@ -113,7 +178,25 @@ def load_template(name="bug-bash-invite.html"):
 def render_invite(tokens, template):
     """Fill the HTML template by replacing {{TOKEN}} markers. Manual replace (NOT
     str.format) so the braces in the flags JSON are never treated as fields."""
+    ecs_url = tokens.get("ECS_URL") or "#"
+    local_url = tokens.get("LOCAL_URL") or "#"
+    auth_url = tokens.get("AUTH_PIPELINE_URL") or "#"
+    defaults = {
+        "BROKER_ICON_URL": BROKER_SDK_ICON_URL,
+        "AUTH_LOGO_URL": AUTHENTICATOR_LOGO_URL,
+        "BUG_BASH_WIKI_URL": BUG_BASH_WIKI_URL,
+        "RC_BADGE": "",
+        "BROKER_VERSION_BADGE": "",
+        "ECS_VERSION_LABEL": "",
+        "LOCAL_VERSION_LABEL": "",
+        "AUTH_VERSION_LABEL": "",
+        "ECS_ARTIFACTS_URL": artifacts_url(ecs_url),
+        "LOCAL_ARTIFACTS_URL": artifacts_url(local_url),
+        "AUTH_ARTIFACTS_URL": artifacts_url(auth_url),
+        "LOCAL_FLAGS_SUMMARY": "Local flight overrides",
+    }
+    merged = {**defaults, **(tokens or {})}
     html = template
-    for k, v in tokens.items():
+    for k, v in merged.items():
         html = html.replace("{{" + k + "}}", str(v if v is not None else ""))
     return html

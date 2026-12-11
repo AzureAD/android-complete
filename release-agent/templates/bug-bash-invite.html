@@ -1,62 +1,159 @@
 <meta charset="utf-8">
-<!-- Bug Bash invite template. Filled by tools/invite.render_invite (manual {{TOKEN}}
+<!-- Bug Bash invite template. Filled by tools/invite.render_invite (manual token
      replacement so the braces in the flags JSON are safe). Edit freely — the step always
-     renders from this file. Tokens: MONTH_YEAR, WHEN, BROKER_PLAN_URL, ECS_URL, LOCAL_URL,
-     LOCAL_FLAGS_HTML, FLAGS_GROUP_URL, AUTH_PLAN_URL, AUTH_PIPELINE_URL.
-     UTF-8 is declared for standalone browser previews.
-     NOTE: table-based + solid bgcolor (Outlook/Teams ignore CSS gradients & many
-     background rules); width:100% so it fills the pane instead of squeezing left. -->
+     renders from this file.
+     NOTE: table-based + solid bgcolor + explicit PNG dimensions so Outlook Desktop (Word
+     HTML engine), Outlook Web, Microsoft Teams calendar panes, and the Release Console
+     preview all render identically without stripping SVGs or data: URIs. -->
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;font-family:'Segoe UI',Arial,sans-serif;color:#201f1e;">
   <tr>
     <td bgcolor="#0f6cbd" style="background-color:#0f6cbd;padding:18px 24px;">
-      <div style="font-size:22px;font-weight:700;color:#ffffff;">&#128030; {{MONTH_YEAR}} Release Bug Bash</div>
-      <div style="font-size:13px;color:#dceafc;margin-top:5px;">{{WHEN}} &nbsp;&middot;&nbsp; ~2 hours (may extend if failures need investigation)</div>
+      <div style="font-size:21px;font-weight:700;color:#ffffff;line-height:1.3;">{{MONTH_YEAR}} Release Bug Bash{{RC_BADGE}}</div>
+      <div style="font-size:13px;color:#dceafc;margin-top:5px;">{{WHEN}} &nbsp;&middot;&nbsp; ~2 hours reserved (asynchronous test pass &mdash; extend if failures need triage)</div>
     </td>
   </tr>
   <tr>
     <td style="padding:20px 24px;font-size:14px;line-height:1.55;">
 
-      <p style="margin:0 0 16px;">Blocking time for running tests for the <b>{{MONTH_YEAR}}</b> Bug Bash. Please execute the test cases assigned under your name and let me know if you have any questions.</p>
+      <p style="margin:0 0 14px;">Focus block for running manual validation for the <b>{{MONTH_YEAR}}</b> Android Broker SDK &amp; Microsoft Authenticator release. Please run the test points assigned under your name in ADO and post any questions, logs, or failures in <b>this meeting's Teams chat</b>.</p>
 
-      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;margin:0 0 22px;">
-        <tr><td bgcolor="#f3f9ff" style="background-color:#f3f9ff;border:1px solid #cfe4fa;border-radius:6px;padding:10px 14px;font-size:13px;">
-          &#9989; Mark <b>pass/fail in the ADO test plan</b> &nbsp;&middot;&nbsp; &#128030; Report bugs &amp; logs in <b>this Teams thread</b> &nbsp;&middot;&nbsp; &#128270; Surface failures here so we can triage during the bash
-        </td></tr>
-      </table>
-
-      <!-- Broker -->
+      <!-- First-Time / Onboarding Quick-Start Callout -->
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;margin:0 0 22px;">
         <tr>
-          <td width="4" bgcolor="#0f6cbd" style="background-color:#0f6cbd;width:4px;font-size:0;line-height:0;">&nbsp;</td>
-          <td style="padding:0 0 0 14px;">
-            <div style="font-size:16px;font-weight:700;color:#0f6cbd;margin-bottom:8px;">&#128274; Broker Test Pass</div>
-            <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-size:14px;">
-              <tr><td style="padding:3px 14px 3px 0;color:#605e5c;">Test Plan</td><td style="padding:3px 0;"><a href="{{BROKER_PLAN_URL}}" style="color:#0f6cbd;">Broker test plan &mdash; {{MONTH_YEAR}}</a></td></tr>
-              <tr><td style="padding:3px 14px 3px 0;color:#605e5c;">ECS Flights</td><td style="padding:3px 0;"><a href="{{ECS_URL}}" style="color:#0f6cbd;">MRWP &middot; ECS run</a></td></tr>
-              <tr><td style="padding:3px 14px 3px 0;color:#605e5c;">Local Flights</td><td style="padding:3px 0;"><a href="{{LOCAL_URL}}" style="color:#0f6cbd;">MRWP &middot; Local run</a></td></tr>
+          <td bgcolor="#f3f9ff" style="background-color:#f3f9ff;border:1px solid #cfe4fa;border-radius:6px;padding:12px 16px;font-size:13px;line-height:1.5;">
+            <div style="font-weight:700;color:#0f548c;margin-bottom:6px;">&#129517; First Bug Bash? 4-Step Quick-Start Guide (<a href="{{BUG_BASH_WIKI_URL}}" style="color:#0f6cbd;text-decoration:underline;">Full Bug Bash Logistics Wiki &#8599;</a>)</div>
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;font-size:12.5px;color:#323130;">
+              <tr><td valign="top" style="padding:2px 8px 2px 0;font-weight:700;color:#0f6cbd;white-space:nowrap;">1. Async session:</td><td style="padding:2px 0;">There is <b>no live call to join</b>. Run your assigned tests on your own schedule during this window and coordinate in <b>this meeting's Teams thread</b>.</td></tr>
+              <tr><td valign="top" style="padding:2px 8px 2px 0;font-weight:700;color:#0f6cbd;white-space:nowrap;">2. Find your cases:</td><td style="padding:2px 0;">Open the Test Plan &rarr; <b>Execute</b> tab &rarr; filter by <b>Tester = your name</b>. Double-click a test to view steps <i>(close steps using the pane's inner <b>&#10005;</b>, not the browser tab)</i>, then mark <b>Passed / Failed / Blocked</b>.</td></tr>
+              <tr><td valign="top" style="padding:2px 8px 2px 0;font-weight:700;color:#0f6cbd;white-space:nowrap;">3. ECS vs. Local:</td><td style="padding:2px 0;">Check the <b>Configuration</b> column on each Broker test point &mdash; use <b>ECS Flights</b> for <code>RC MSAL - RC Broker</code>, and <b>Local Flights</b> only when labeled <code>(LocalFlights)</code>.</td></tr>
+              <tr><td valign="top" style="padding:2px 8px 2px 0;font-weight:700;color:#0f6cbd;white-space:nowrap;">4. Clean <code>adb</code> prep:</td><td style="padding:2px 0;">Uninstall existing Play Store / prior-pass broker apps before switching builds (<code>adb uninstall com.azure.authenticator</code> / <code>com.microsoft.windowsintune.companyportal</code>) to avoid signature conflicts, and keep <b>only one broker installed</b> unless testing multi-broker election.</td></tr>
             </table>
-            <div style="margin-top:10px;color:#605e5c;font-size:13px;">Local flags used (<a href="{{FLAGS_GROUP_URL}}" style="color:#0f6cbd;">variable group 40 &middot; local-flights</a>):</div>
-            <div style="white-space:pre-wrap;word-break:break-word;background-color:#faf9f8;border:1px solid #edebe9;border-radius:4px;padding:10px;font-family:Consolas,'Courier New',monospace;font-size:12px;color:#3b3a39;margin:6px 0 0;">{{LOCAL_FLAGS_HTML}}</div>
           </td>
         </tr>
       </table>
 
-      <!-- Auth App -->
+      <!-- Broker / SDK Libraries Test Pass -->
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;margin:0 0 24px;">
+        <tr>
+          <td width="4" bgcolor="#0f6cbd" style="background-color:#0f6cbd;width:4px;font-size:0;line-height:0;">&nbsp;</td>
+          <td style="padding:2px 0 2px 14px;">
+            <!-- Header with SDK / Library Icon -->
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;margin-bottom:10px;">
+              <tr>
+                <td width="30" height="30" align="center" valign="middle" bgcolor="#e8f3fc" style="background-color:#e8f3fc;border:1px solid #cfe4fa;border-radius:6px;width:30px;height:30px;">
+                  <img src="{{BROKER_ICON_URL}}" alt="SDK" width="22" height="22" border="0" style="display:block;width:22px;height:22px;border:0;" />
+                </td>
+                <td valign="middle" style="padding-left:10px;font-size:16px;font-weight:700;color:#0f6cbd;">
+                  Broker &amp; SDK Libraries Test Pass{{BROKER_VERSION_BADGE}}
+                </td>
+              </tr>
+            </table>
+
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;font-size:13.5px;">
+              <tr>
+                <td valign="top" width="130" style="padding:5px 12px 5px 0;color:#605e5c;font-weight:600;white-space:nowrap;">ADO Test Plan</td>
+                <td valign="top" style="padding:5px 0;">
+                  <a href="{{BROKER_PLAN_URL}}" style="color:#0f6cbd;font-weight:600;">Broker test plan &mdash; {{MONTH_YEAR}}</a>
+                  <div style="font-size:12px;color:#605e5c;margin-top:1px;">Suites: <code>Manual Tests (Android Broker)</code> &amp; <code>Manual Tests (Native Auth)</code></div>
+                </td>
+              </tr>
+              <tr>
+                <td valign="top" width="130" style="padding:6px 12px 6px 0;color:#605e5c;font-weight:600;white-space:nowrap;">ECS Flights</td>
+                <td valign="top" style="padding:6px 0;">
+                  <a href="{{ECS_URL}}" style="color:#0f6cbd;font-weight:600;">MRWP &middot; ECS run</a>
+                  &nbsp;&middot;&nbsp;
+                  <a href="{{ECS_ARTIFACTS_URL}}" style="color:#0f6cbd;font-weight:600;">&#128230; Published Artifacts</a>{{ECS_VERSION_LABEL}}
+                  <div style="font-size:12px;color:#605e5c;margin-top:2px;">
+                    <b>Configuration:</b> <code>RC MSAL - RC Broker</code> &mdash; Production-like RC build (<code>flightProvider=ECS</code>); fetches live feature flags from ECS at runtime. Use for all standard Broker test points.
+                  </div>
+                </td>
+              </tr>
+              <tr>
+                <td valign="top" width="130" style="padding:6px 12px 6px 0;color:#605e5c;font-weight:600;white-space:nowrap;">Local Flights</td>
+                <td valign="top" style="padding:6px 0;">
+                  <a href="{{LOCAL_URL}}" style="color:#0f6cbd;font-weight:600;">MRWP &middot; Local run</a>
+                  &nbsp;&middot;&nbsp;
+                  <a href="{{LOCAL_ARTIFACTS_URL}}" style="color:#0f6cbd;font-weight:600;">&#128230; Published Artifacts</a>{{LOCAL_VERSION_LABEL}}
+                  <div style="font-size:12px;color:#605e5c;margin-top:2px;">
+                    <b>Configuration:</b> <code>RC MSAL - RC Broker (LocalFlights)</code> &mdash; Local-override RC build (<code>flightProvider=Local</code>, <code>-PtrustDebugBrokerFlag</code>) with Variable Group 40 flags baked in so pre-rollout features are deterministically ON.
+                  </div>
+                </td>
+              </tr>
+            </table>
+
+            <!-- Broker APK Artifact Reference -->
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;margin-top:10px;">
+              <tr>
+                <td bgcolor="#f8fafc" style="background-color:#f8fafc;border:1px solid #e1dfdd;border-radius:5px;padding:9px 12px;font-size:12.5px;color:#323130;">
+                  <div style="font-weight:700;color:#201f1e;margin-bottom:4px;">&#128230; APKs inside Published Artifacts (same structure in both ECS &amp; Local runs):</div>
+                  <div>&bull; <code>brokerapks</code> &rarr; <code>RC/</code> (<b>Authenticator</b> <code>com.azure.authenticator</code>, <b>Company Portal</b> <code>com.microsoft.windowsintune.companyportal</code>, <b>Link to Windows</b> <code>com.microsoft.appmanager</code>); <code>PROD/</code> &amp; <code>OldAPKs/</code> for upgrade / broker-election cases</div>
+                  <div>&bull; <code>BrokerHost-Dist-RC-release</code> (<code>brokerHost-dist-release.apk</code>) &amp; <code>BrokerHost-Local-RC-debug</code> (<code>brokerHost-local-debug.apk</code> for flight-toggle / debug UI)</div>
+                  <div>&bull; <b>Client test apps:</b> <code>msalTestApp</code> (<code>msalTestApp-dist-debug.apk</code>), <code>oneauthtestapp</code>, <code>AzureSample-RC</code>, <code>adalTestApp</code>, <code>firstpartyapks</code> (1P apps)</div>
+                </td>
+              </tr>
+            </table>
+
+            <div style="margin-top:10px;color:#605e5c;font-size:12.5px;">
+              <b>Local flight overrides</b> ({{LOCAL_FLAGS_SUMMARY}} &mdash; <a href="{{FLAGS_GROUP_URL}}" style="color:#0f6cbd;">variable group 40 &middot; local-flights</a>):
+            </div>
+            <div style="white-space:pre-wrap;word-break:break-word;background-color:#faf9f8;border:1px solid #edebe9;border-radius:4px;padding:8px 10px;font-family:Consolas,'Courier New',monospace;font-size:11.5px;line-height:1.45;color:#3b3a39;margin:5px 0 0;">{{LOCAL_FLAGS_HTML}}</div>
+          </td>
+        </tr>
+      </table>
+
+      <!-- Microsoft Authenticator App Test Pass -->
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;margin:0 0 8px;">
         <tr>
           <td width="4" bgcolor="#107c10" style="background-color:#107c10;width:4px;font-size:0;line-height:0;">&nbsp;</td>
-          <td style="padding:0 0 0 14px;">
-            <div style="font-size:16px;font-weight:700;color:#107c10;margin-bottom:8px;">&#128241; Auth App Test Pass</div>
-            <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-size:14px;">
-              <tr><td style="padding:3px 14px 3px 0;color:#605e5c;">Test Plan</td><td style="padding:3px 0;"><a href="{{AUTH_PLAN_URL}}" style="color:#107c10;">Authenticator bug-bash suite &mdash; {{MONTH_YEAR}}</a></td></tr>
-              <tr><td style="padding:3px 14px 3px 0;color:#605e5c;">Auth pipeline</td><td style="padding:3px 0;"><a href="{{AUTH_PIPELINE_URL}}" style="color:#107c10;">Authenticator &middot; ECS build</a></td></tr>
+          <td style="padding:2px 0 2px 14px;">
+            <!-- Header with Official Microsoft Authenticator Logo -->
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;margin-bottom:10px;">
+              <tr>
+                <td width="30" height="30" align="center" valign="middle" bgcolor="#ffffff" style="background-color:#ffffff;border:1px solid #d2d0ce;border-radius:6px;width:30px;height:30px;">
+                  <img src="{{AUTH_LOGO_URL}}" alt="Microsoft Authenticator" width="22" height="22" border="0" style="display:block;width:22px;height:22px;border:0;border-radius:4px;" />
+                </td>
+                <td valign="middle" style="padding-left:10px;font-size:16px;font-weight:700;color:#107c10;">
+                  Microsoft Authenticator App Test Pass
+                </td>
+              </tr>
+            </table>
+
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;font-size:13.5px;">
+              <tr>
+                <td valign="top" width="130" style="padding:5px 12px 5px 0;color:#605e5c;font-weight:600;white-space:nowrap;">ADO Test Plan</td>
+                <td valign="top" style="padding:5px 0;">
+                  <a href="{{AUTH_PLAN_URL}}" style="color:#107c10;font-weight:600;">Authenticator bug-bash suite &mdash; {{MONTH_YEAR}}</a>
+                </td>
+              </tr>
+              <tr>
+                <td valign="top" width="130" style="padding:6px 12px 6px 0;color:#605e5c;font-weight:600;white-space:nowrap;">Auth ECS Build</td>
+                <td valign="top" style="padding:6px 0;">
+                  <a href="{{AUTH_PIPELINE_URL}}" style="color:#107c10;font-weight:600;">Authenticator &middot; ECS build</a>
+                  &nbsp;&middot;&nbsp;
+                  <a href="{{AUTH_ARTIFACTS_URL}}" style="color:#107c10;font-weight:600;">&#128230; Published Artifacts</a>{{AUTH_VERSION_LABEL}}
+                  <div style="font-size:12px;color:#605e5c;margin-top:2px;">
+                    Release Candidate Authenticator build compiled against RC Broker/MSAL/Common with live ECS flighting.
+                  </div>
+                </td>
+              </tr>
+            </table>
+
+            <!-- Authenticator APK Artifact Reference -->
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;margin-top:8px;">
+              <tr>
+                <td bgcolor="#f4fbf5" style="background-color:#f4fbf5;border:1px solid #cce8d0;border-radius:5px;padding:9px 12px;font-size:12.5px;color:#323130;">
+                  <div style="font-weight:700;color:#0e6027;margin-bottom:4px;">&#128230; APK inside Published Artifacts:</div>
+                  <div>&bull; <code>MicrosoftAuthenticatorAndroid</code> &mdash; Signed GMS Release Candidate APK (default for all standard Authenticator test cases)</div>
+                  <div>&bull; <code>MicrosoftAuthenticatorAndroid-nGMS</code> &mdash; Non-GMS variant <i>(only if your assigned test case explicitly targets AOSP / non-GMS)</i></div>
+                </td>
+              </tr>
             </table>
           </td>
         </tr>
       </table>
 
       <div style="border-top:1px solid #edebe9;margin:18px 0 12px;"></div>
-      <div style="color:#605e5c;font-size:13px;">Questions? Reply in this thread. Thanks for helping ship a solid release! &#128640;</div>
+      <div style="color:#605e5c;font-size:13px;">Questions or stuck on a setup step? Reply in <b>this meeting's Teams thread</b> &mdash; thanks for helping ship a solid release! &#128640;</div>
 
     </td>
   </tr>

@@ -743,10 +743,58 @@ def test_send_invite_composes_create_event():
         assert frag in b, frag
     assert 'href="https://msazure.visualstudio.com/One/_build/results?buildId=301&amp;view=results"' in b
     assert "Authenticator &middot; ECS build</a>" in b and "buildId=302" not in b
-    assert "&lt;TBD&gt;" not in b and "{{AUTH_PIPELINE" not in b
+    assert "&lt;TBD&gt;" not in b and "{{" not in b
     assert "release-engineer-schedule" not in b     # Native Auth row removed
+    # Icons, Published Artifacts deep-links, APK guidance, and new-member onboarding
+    from tools import invite as I_mod
+    assert I_mod.BROKER_SDK_ICON_URL in b
+    assert I_mod.AUTHENTICATOR_LOGO_URL in b
+    assert "view=artifacts&amp;type=publishedArtifacts" in b
+    assert "RC MSAL - RC Broker (LocalFlights)" in b
+    assert "brokerapks" in b and "MicrosoftAuthenticatorAndroid" in b
+    assert "2 local flight overrides baked in" in b
+    assert "First Bug Bash? 4-Step Quick-Start Guide" in b
     assert out["outbound"] is True
     assert out["notification"]["expires_at"] == "2026-08-24T09:00:00-07:00"
+
+
+def test_summarize_flags_deduplicates_duplicate_entries():
+    from tools import invite as I_mod
+    summary, html = I_mod.summarize_flags("{FlagA:true,FlagB:1,FlagA:true}")
+    assert summary == "2 local flight overrides baked in"
+    assert html == "{ FlagA:true, FlagB:1 }"
+
+
+def test_send_invite_tags_distinct_broker_msal_and_common_versions():
+    """When broker, msal, and common have independent versions, all three are tagged explicitly."""
+    import steps as _steps
+    from tests import _fixtures as mockctx
+    from orchestrator.outcomes import as_dict
+    st = _invite_state()
+    st.versions = {
+        "common": "23.2.0",
+        "msal": "6.1.0",
+        "broker": "16.4.0",
+        "authenticator": "release/2026/08/19",
+    }
+    st.pipeline_runs["rcs"][-1]["auth"]["build"]["build_number"] = "6.2608.5500-rc301"
+    st.pipeline_runs["rcs"][-1]["auth"]["build"]["version"] = "16.4.0-rc1-ecs"
+    with mockctx.active({"now": "2026-08-21T18:00:00", "flags": "{}"}):
+        out = as_dict(_invoke(_steps.get_step("bug_bash", "send_invite").build, st))
+    body = out["payload"]["body"]
+    for expected in (
+        "broker v16.4.0",
+        "msal v6.1.0",
+        "common v23.2.0",
+        "broker: 16.4.0-rc1-ecs",
+        "msal: 6.1.0-rc1-ecs",
+        "common: 23.2.0-rc1-ecs",
+        "broker: 16.4.0-rc1-local",
+        "msal: 6.1.0-rc1-local",
+        "common: 23.2.0-rc1-local",
+        "apk: 6.2608.5500-rc301",
+    ):
+        assert expected in body, expected
 
 
 def test_send_invite_uses_los_angeles_timezone_and_blocks_missing_zone(monkeypatch):
