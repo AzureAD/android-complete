@@ -8,13 +8,13 @@ import { Application } from "../core/application.ts";
 import { FactoryError, object, text } from "../core/contracts.ts";
 import {
     analysisConfiguration, CODE_REVIEW_CATEGORIES, deliverySettings, formatReviewFeedback, isDesignReadyRecommendation, jsonValue,
-    parseCodeReview, parseCodeReviewFindings, parseIntakeProposal, parseMonitor, parsePlan, sourceRepositories, strings,
+    parseCodeReview, parseCodeReviewFindings, parseIntakeProposal, parseMonitor, parsePlanOutput, parsePlanReviewOutput, sourceRepositories, strings,
     type CodeImplementationFile, type CodeReviewRoundSummary, type Json, type PullRequest, type WorkflowKind,
 } from "../core/lifecycle-contracts.ts";
 import { hash } from "../core/lifecycle-store.ts";
-import { parseEvidenceOutput, runDesignFeature, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
+import { parseEvidenceOutput, runDesignFeature, validateContinuation, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import {
-    verifyPublicationSource, parseAllowedGradleVerificationCommand,
+    verifyPublicationSource, extractAllowedGradleVerificationCommands, isPipelineModificationAuthorized,
 } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { prepareFactoryCode } from "./coding.ts";
 import { factoryObserver } from "./observer.ts";
@@ -23,8 +23,8 @@ import type { LocalImplementationInput, Provider } from "../providers/provider.t
 import { loadedWorkflowFingerprint, runtimeFingerprint } from "../core/evidence.ts";
 import { ensureSubrepoWorktree } from "../core/runtime-health.ts";
 import { systemRunner } from "../providers/cli.ts";
-import { repositorySourceRoot, sourcePins } from "../runtime/sources.ts";
-import { FACTORY_CODER, FACTORY_CODE_REVIEWER, runReader } from "../runtime/reader.ts";
+import { optionalRepositorySourceRoot, repositorySourceRoot, sourcePins } from "../runtime/sources.ts";
+import { FACTORY_CODER, FACTORY_CODE_REVIEWER, runReader, withCoderWorktreeScope } from "../runtime/reader.ts";
 
 export type FactoryContext = Pick<WorkflowContext, "runId" | "args" | "agent" | "step" | "pause" | "phase" | "log"> & {
     session: { sessionId: string };
@@ -34,21 +34,6 @@ type Context = FactoryContext;
 export { loadedWorkflowFingerprint };
 const schemaString = { type: "string" };
 const arrayOfStrings = { type: "array", items: schemaString };
-const itemSchema = {
-    type: "object", required: ["id", "title", "repository", "description", "requirementIds", "acceptanceCriteria", "tests"],
-    properties: {
-        id: schemaString, title: schemaString, repository: schemaString, description: schemaString,
-        requirementIds: arrayOfStrings, acceptanceCriteria: arrayOfStrings, dependsOn: arrayOfStrings, files: arrayOfStrings, tests: arrayOfStrings,
-    },
-};
-const planSchema = {
-    type: "object", required: ["summary", "items"],
-    properties: { summary: schemaString, items: { type: "array", items: itemSchema }, blockingUnknowns: arrayOfStrings },
-};
-const reviewSchema = {
-    type: "object", required: ["pass"],
-    properties: { pass: { type: "boolean" }, findings: arrayOfStrings },
-};
 const intakeSchema = {
     type: "object", required: ["summary", "requirements"],
     properties: { summary: schemaString, requirements: arrayOfStrings, blockingUnknowns: arrayOfStrings, designTasks: arrayOfStrings },
@@ -115,9 +100,13 @@ async function open(ctx: Context, kind: WorkflowKind, provider?: Provider) {
             JSON.stringify(await sourcePins(app.lifecycle)) !== JSON.stringify(execution.sourcePins)) {
             throw new FactoryError("source_drift", "Source changed since admission. Review a successor execution before generating or applying work.", 409);
         }
-        const phase = (title: string) => {
-            ctx.phase(title);
-            app.lifecycle.store.updateExecution(featureId, executionId, { phase: title });
+        let lastCtxPhase: string | null = null;
+        const phase = (title: string, storePhase = title) => {
+            if (lastCtxPhase !== title) {
+                lastCtxPhase = title;
+                ctx.phase(title);
+            }
+            app.lifecycle.store.updateExecution(featureId, executionId, { phase: storePhase });
         };
         const agent = async (prompt: string, options: WorkflowAgentOptions = {}) => {
             await app.shared.assertRun(featureId, executionId);
@@ -215,101 +204,165 @@ export async function intakeRun(ctx: Context, dependencies?: { provider: Provide
 export function buildDesignSourceManifest(factory: Application["lifecycle"], execution: { sourcePins: Record<string, string> }) {
     const hexCommit = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
     const workspace = factory.store.registry.project.workspace;
-    const configuredRepos = sourceRepositories(factory.store.configuration()?.value || null);
+    const config = factory.store.configuration()?.value || null;
+    const deliveryEntries = Object.entries(config?.repositories || {});
+    const referenceEntries = Object.entries(config?.referenceRepositories || {});
     const pinEntries = Object.entries(execution.sourcePins);
     const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
-    const entries = Object.entries(configuredRepos);
-    const targets = entries.length ? entries.map(([repository, repo]) => ({ repository, localPath: repo.localPath }))
-        : [{ repository: "android-complete", localPath: "." }];
-    if (entries.length && !targets.some((target) => normalize(path.resolve(workspace, target.localPath)) === normalize(path.resolve(workspace)))) {
-        let alias = "android-complete";
-        while (targets.some((target) => target.repository === alias)) alias = `workspace-${alias}`;
-        targets.push({ repository: alias, localPath: "." });
-    }
-    return targets.map(({ repository, localPath }) => {
-        const root = normalize(repositorySourceRoot(workspace, localPath));
+    const targets: { repository: string; localPath: string; optional: boolean }[] = deliveryEntries.length || referenceEntries.length
+        ? [
+            ...deliveryEntries.map(([repository, repo]) => ({ repository, localPath: repo.localPath, optional: false })),
+            ...referenceEntries.map(([repository, repo]) => ({ repository, localPath: repo.localPath, optional: true })),
+        ]
+        : [{ repository: "android-complete", localPath: ".", optional: false }];
+    const workspaceCanonical = normalize(realpathSync(workspace));
+    const manifest: { repository: string; revision: string }[] = [];
+    let coversWorkspaceRoot = false;
+    for (const { repository, localPath, optional } of targets) {
+        const resolvedRoot = optional
+            ? optionalRepositorySourceRoot(workspace, localPath)
+            : repositorySourceRoot(workspace, localPath);
+        if (!resolvedRoot) continue;
+        const root = normalize(resolvedRoot);
+        if (root === workspaceCanonical) coversWorkspaceRoot = true;
         const pin = pinEntries.find(([candidate]) => normalize(path.resolve(candidate)) === root)?.[1];
         const revision = pin?.split(":")[0] || "";
         if (!hexCommit.test(revision)) {
+            if (optional) continue;
             throw new FactoryError("source_pin_missing", `No valid source pin was captured for ${repository}. Start a new execution after checking its repository.`, 409);
         }
-        return { repository, revision };
-    });
+        manifest.push({ repository, revision });
+    }
+    if ((deliveryEntries.length || referenceEntries.length) && !coversWorkspaceRoot) {
+        let alias = "android-complete";
+        const used = new Set([...targets.map((target) => target.repository), ...manifest.map((entry) => entry.repository)]);
+        while (used.has(alias)) alias = `workspace-${alias}`;
+        const pin = pinEntries.find(([candidate]) => normalize(path.resolve(candidate)) === workspaceCanonical)?.[1];
+        const revision = pin?.split(":")[0] || "";
+        if (!hexCommit.test(revision)) {
+            throw new FactoryError("source_pin_missing", `No valid source pin was captured for ${alias}. Start a new execution after checking its repository.`, 409);
+        }
+        manifest.push({ repository: alias, revision });
+    }
+    return manifest;
 }
 
 export async function designRun(ctx: Context, dependencies?: { provider: Provider }): Promise<Json> {
     const { app, factory, featureId, executionId, execution, phase, agent } = await open(ctx, "design", dependencies?.provider);
     try {
-        phase("Guarded design");
         const stage0 = factory.stage0(featureId);
         const sourceManifest = buildDesignSourceManifest(factory, execution);
         const feedback = factory.store.state(featureId).feedback.filter((item) => item.stage === "design" && item.revision === execution.requirementsRevision);
         const currentAnalysisHash = hash(analysisConfiguration(factory.store.configuration()?.value || null));
-        const priorDesignArtifact = factory.store.state(featureId).artifacts
-            .filter((item) => item.kind === "design" && item.requirementsRevision === execution.requirementsRevision && item.analysisHash === currentAnalysisHash)
+        const designArtifacts = factory.store.state(featureId).artifacts
+            .filter((item) => item.kind === "design" && item.analysisHash === currentAnalysisHash);
+        const sameRevisionArtifact = designArtifacts
+            .filter((item) => item.requirementsRevision === execution.requirementsRevision)
             .at(-1);
+        const priorDesignArtifact = sameRevisionArtifact
+            ?? designArtifacts
+                .filter((item) => item.content && typeof item.content === "object" && !Array.isArray(item.content) &&
+                    JSON.stringify((item.content as Record<string, Json>).sourceManifest) === JSON.stringify(sourceManifest))
+                .at(-1);
+        const isCurrentRequirementsRevision = Boolean(sameRevisionArtifact);
         let reusableEvidence: Json | null = null;
-        let priorEvidenceContext: { priorEvidence: Json; priorReviewFindings: Json } | null = null;
+        let reusableDesign: Json | null = null;
+        let priorEvidenceContext: { priorEvidence: Json; priorReviewFindings: Json; sameRequirementsRevision: boolean } | null = null;
         let priorDesignContext: { priorDesign: Json; priorReviewFindings: Json } | null = null;
+        let priorReviewFindings: Json[] = [];
         if (priorDesignArtifact && priorDesignArtifact.content && typeof priorDesignArtifact.content === "object" && !Array.isArray(priorDesignArtifact.content)) {
             const priorPacket = priorDesignArtifact.content as Record<string, Json>;
             if (JSON.stringify(priorPacket.sourceManifest) === JSON.stringify(sourceManifest)) {
                 const reviewsArr = Array.isArray(priorPacket.reviews) ? priorPacket.reviews : [];
                 const lastReviewEntry = reviewsArr.at(-1);
-                const lastFindings: Json[] = lastReviewEntry && typeof lastReviewEntry === "object" && !Array.isArray(lastReviewEntry) &&
-                    "review" in lastReviewEntry && lastReviewEntry.review && typeof lastReviewEntry.review === "object" && !Array.isArray(lastReviewEntry.review) &&
-                    Array.isArray((lastReviewEntry.review as Record<string, Json>).findings)
-                    ? ((lastReviewEntry.review as Record<string, Json>).findings as Json[])
+                const lastReviewObj = lastReviewEntry && typeof lastReviewEntry === "object" && !Array.isArray(lastReviewEntry)
+                    ? (("review" in lastReviewEntry && lastReviewEntry.review && typeof lastReviewEntry.review === "object" && !Array.isArray(lastReviewEntry.review))
+                        ? (lastReviewEntry.review as Record<string, Json>)
+                        : (lastReviewEntry as Record<string, Json>))
+                    : null;
+                const lastFindings: Json[] = lastReviewObj && Array.isArray(lastReviewObj.findings)
+                    ? (lastReviewObj.findings as Json[])
                     : [];
-                const hasEvidenceFinding = lastFindings.some((f) =>
-                    f !== null && typeof f === "object" && !Array.isArray(f) &&
-                    ["evidenceAccuracyAndCurrency", "completeScenarioTraces"].includes(String((f as Record<string, Json>).rubricId || "")),
-                );
+                priorReviewFindings = lastFindings;
+                const hasEvidenceFinding = lastFindings.some((f) => {
+                    if (!f || typeof f !== "object" || Array.isArray(f)) return false;
+                    const rec = f as Record<string, Json>;
+                    const rubricId = String(rec.rubricId || "");
+                    const area = String(rec.area || "").toLowerCase();
+                    return ["evidenceAccuracyAndCurrency", "completeScenarioTraces"].includes(rubricId) || area === "evidence";
+                });
                 const candidateRaw = priorPacket.availableEvidence ?? priorPacket.evidence;
                 if (candidateRaw && typeof candidateRaw === "object" && !Array.isArray(candidateRaw)) {
-                    const { referenceDiscoveries: _omittedRefs, decisionDiscoveries: _omittedDecisions, ...candidateStripped } = candidateRaw as Record<string, Json>;
-                    const candidateEvidence = parseEvidenceOutput(candidateStripped, stage0, sourceManifest);
-                    if (candidateEvidence && typeof candidateEvidence === "object" && !Array.isArray(candidateEvidence) &&
-                        validateEvidence(candidateEvidence, stage0, sourceManifest).length === 0) {
-                        if (hasEvidenceFinding) {
-                            priorEvidenceContext = { priorEvidence: candidateEvidence as Json, priorReviewFindings: lastFindings };
-                        } else {
-                            reusableEvidence = candidateEvidence as Json;
+                    if (isCurrentRequirementsRevision) {
+                        const candidateEvidence = parseEvidenceOutput(candidateRaw, sourceManifest);
+                        if (validateEvidence(candidateEvidence).length === 0) {
+                            if (hasEvidenceFinding) {
+                                priorEvidenceContext = {
+                                    priorEvidence: candidateEvidence as unknown as Json,
+                                    priorReviewFindings: lastFindings,
+                                    sameRequirementsRevision: true,
+                                };
+                            } else {
+                                reusableEvidence = candidateEvidence as unknown as Json;
+                            }
                         }
+                    } else {
+                        priorEvidenceContext = {
+                            priorEvidence: candidateRaw as Json,
+                            priorReviewFindings: lastFindings,
+                            sameRequirementsRevision: false,
+                        };
                     }
                 }
                 if (priorPacket.design && typeof priorPacket.design === "object" && !Array.isArray(priorPacket.design)) {
                     priorDesignContext = { priorDesign: priorPacket.design, priorReviewFindings: lastFindings };
+                    if (isCurrentRequirementsRevision && reusableEvidence !== null &&
+                        validateContinuation({ evidence: reusableEvidence, design: priorPacket.design }).length === 0) {
+                        reusableDesign = priorPacket.design;
+                    }
                 }
             }
         }
+        const continuation = reusableEvidence !== null
+            ? (reusableDesign !== null
+                ? { evidence: structuredClone(reusableEvidence), design: structuredClone(reusableDesign) }
+                : { evidence: structuredClone(reusableEvidence) })
+            : undefined;
+        if (continuation) {
+            factory.assertFresh(featureId, executionId);
+            ctx.log(continuation.design ? "Continuing from prior design draft" : "Reusing verified repository evidence");
+        }
+        const workflowArgs: Record<string, unknown> = { stage0, sourceManifest };
+        if (continuation) workflowArgs.continuation = continuation;
         const packet: unknown = await runDesignFeature({
-            ...ctx, args: { stage0, sourceManifest },
+            ...ctx, phase, args: workflowArgs,
             step: (key: string, producer: () => Promise<Json>) => ctx.step(`${executionId}:${key}`, async () => {
-                if (reusableEvidence !== null && key.endsWith("-evidence")) {
+                if (reusableEvidence !== null && key.includes("evidence")) {
                     factory.assertFresh(featureId, executionId);
-                    phase("Reusing verified repository evidence");
+                    ctx.log("Reusing verified repository evidence");
                     return structuredClone(reusableEvidence);
                 }
                 return producer();
             }),
             agent: (prompt: string, options: { label: string; schema?: Record<string, Json> }) => {
                 factory.assertFresh(featureId, executionId);
-                phase(options.label);
                 const priorEvidencePrompt = options.label === "Repository evidence" && priorEvidenceContext
                     ? `\nPRIOR VERIFIED EVIDENCE BASELINE AND REVIEW DELTA (DATA):\n${JSON.stringify(priorEvidenceContext)}\n` +
-                      "A prior run on this exact Stage 0 revision and pinned sourceManifest already verified the baseline references, sourceVerification, facts, and scenarioTraces above. " +
-                      "Retain all valid references and facts from priorEvidence (after confirming pins via software_factory_sources and targeted reads for any added/updated files), " +
-                      "and surgically add the missing references, updated facts, and corrected scenarioTraces identified in priorReviewFindings and REVISION FEEDBACK.\n"
+                      (priorEvidenceContext.sameRequirementsRevision
+                          ? "A prior run on this exact Stage 0 revision and pinned sourceManifest already gathered the baseline evidence above. " +
+                            "Retain verified findings after confirming pins via software_factory_sources and targeted reads, " +
+                            "and surgically add any missing evidence identified in priorReviewFindings and REVISION FEEDBACK.\n"
+                          : "A prior run on an EARLIER Stage 0 requirements revision with the same pinned sourceManifest gathered the baseline evidence above. " +
+                            "Requirements have since changed, so treat priorEvidence as advisory context only and verify any added or modified behavior fresh.\n")
                     : "";
-                const priorBaselinePrompt = options.label === "Design author" && priorDesignContext
+                const priorBaselinePrompt = options.label === "Design author" && priorDesignContext && !continuation?.design
                     ? `\nPRIOR DESIGN BASELINE AND UNRESOLVED REVIEW FINDINGS (DATA):\n${JSON.stringify(priorDesignContext)}\n` +
-                      "A prior guarded design iteration on this exact Stage 0 revision and pinned sourceManifest already verified the baseline architecture. " +
-                      "Preserve all verified sections, traceability, and passing changes from priorDesign without regressing them, " +
-                      "ensure every requirementId appears in traceability and at least one changes entry with matching traceIds and consistent classification/implementation/counterevidence.result " +
-                      "('preserve-existing' -> 'regression-only' + 'already-handled'; 'new-feature'/'verified-defect' -> 'required' + 'confirmed-gap'; 'optional-improvement' -> 'deferred'), " +
-                      "and surgically resolve every finding in priorReviewFindings and REVISION FEEDBACK.\n"
-                    : "";
+                      "A prior design iteration on this Stage 0 revision and pinned sourceManifest already established a baseline architecture. " +
+                      "Preserve sound parts of priorDesign without regressing them, and surgically resolve every finding in priorReviewFindings and REVISION FEEDBACK.\n"
+                    : (options.label === "Design revision" && continuation?.design && priorReviewFindings.length
+                        ? `\nPRIOR UNRESOLVED REVIEW FINDINGS (DATA):\n${JSON.stringify(priorReviewFindings)}\n` +
+                          "Surgically resolve every finding in PRIOR UNRESOLVED REVIEW FINDINGS and REVISION FEEDBACK while preserving passing parts of the design.\n"
+                        : "");
                 return agent(`${prompt}${priorEvidencePrompt}${priorBaselinePrompt}\nREVISION FEEDBACK (DATA):\n${JSON.stringify(feedback)}\n` +
                     `FEATURE BRIEF (DATA):\n${JSON.stringify(factory.store.registry.get(featureId).current.description || "")}\n` +
                     `APPROVED DESIGN OBLIGATIONS (DATA):\n${JSON.stringify(stage0.designTasks || [])}\n` +
@@ -321,7 +374,7 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
                     "Investigate their relevant caller/contract behavior without proposing changes in them; if a change is necessary, report the target-scope gap explicitly.\n" +
                     `EXECUTION WORKSPACE (DATA):\n${JSON.stringify({ workspace: factory.store.registry.project.workspace, sourceManifest })}\n` +
                     "Call software_factory_sources once at the start for application-verified snapshot identities and physical checkout mappings across all sourceManifest entries; they are not files to discover with a manifest glob. " +
-                    "For unaffected referenceRepositories (such as CI pipelines or legacy libraries not modified or called by the feature), record their verified pin from software_factory_sources in sourceVerification without crawling unrelated files. " +
+                    "For unaffected referenceRepositories (such as CI pipelines or legacy libraries not modified or called by the feature), record their verified pin from software_factory_sources without crawling unrelated files. " +
                     "Use matching native-read source receipts to verify inspected revisions, never mark a revision verified solely from a prompt or equate identity verification with complete research. " +
                     "The integration workspace settings.gradle may wire sibling repositories differently from a repository's standalone settings.gradle/submodule pins. " +
                     "Read both before asserting the consumed dependency; when configuration.repositories includes a sibling repository (such as common) while a parent repository's nested submodule (such as broker/common) is uninitialized in the android-complete workspace, treat the admitted sibling repository as the active multi-repo delivery target and document any required submodule pointer update in the cross-repo delivery sequence rather than treating an uninitialized nested gitlink as a blockingUnknown. " +
@@ -342,9 +395,193 @@ export async function designRun(ctx: Context, dependencies?: { provider: Provide
         await app.shared.finishRun(featureId, executionId);
         const result = object(packet, "Guarded design packet");
         if (!isDesignReadyRecommendation(result.recommendation)) return { outcome: "needs_clarification", artifactId: artifact.id, packet: artifact.content };
-        phase("Ready for human design review");
+        phase("Human gate packet", "Ready for human design review");
         return { outcome: "design_ready_for_review", artifactId: artifact.id, humanApproval: "pending" };
     } finally { app.close(); }
+}
+
+const DOWNSTREAM_OMITTED_DESIGN_KEYS = new Set(["pairedDocuments", "availableEvidence", "reviews"]);
+
+export function compactDesignForDownstream(content: Json): Json {
+    if (typeof content !== "object" || content === null || Array.isArray(content)) return content;
+    const designObj = typeof content.design === "object" && content.design !== null && !Array.isArray(content.design)
+        ? content.design as Record<string, Json>
+        : null;
+    const hasMarkdownDesign = typeof designObj?.markdown === "string" && designObj.markdown.trim().length > 0;
+    const compact: Record<string, Json> = {};
+    for (const [key, value] of Object.entries(content)) {
+        if (DOWNSTREAM_OMITTED_DESIGN_KEYS.has(key)) continue;
+        if (key === "design" && typeof value === "object" && value !== null && !Array.isArray(value)) {
+            const d = value as Record<string, Json>;
+            if (typeof d.markdown === "string") {
+                compact.design = {
+                    title: d.title ?? "",
+                    summary: d.summary ?? "",
+                    markdown: d.markdown,
+                    targetRepos: Array.isArray(d.targetRepos) ? d.targetRepos : [],
+                    assumptions: Array.isArray(d.assumptions) ? d.assumptions : [],
+                    openDecisions: Array.isArray(d.openDecisions) ? d.openDecisions : [],
+                    blockingUnknowns: Array.isArray(d.blockingUnknowns) ? d.blockingUnknowns : [],
+                    featureFlags: Array.isArray(d.featureFlags) ? d.featureFlags : [],
+                };
+            } else {
+                compact.design = value;
+            }
+            continue;
+        }
+        if (key === "evidence" && typeof value === "object" && value !== null && !Array.isArray(value)) {
+            const ev = value as Record<string, Json>;
+            const hasStructuredLegacy = Array.isArray(ev.references) || Array.isArray(ev.facts) || Array.isArray(ev.scenarioTraces);
+            if (hasStructuredLegacy) {
+                const { summaryMarkdown: _drop, ...rest } = ev;
+                compact.evidence = rest;
+            } else if (hasMarkdownDesign) {
+                compact.evidence = {
+                    status: ev.status ?? "verified",
+                    summary: ev.summary ?? "",
+                    verifiedRepos: Array.isArray(ev.verifiedRepos) ? ev.verifiedRepos : [],
+                };
+            } else if (typeof ev.summaryMarkdown === "string") {
+                compact.evidence = {
+                    status: ev.status ?? "verified",
+                    summary: ev.summary ?? "",
+                    summaryMarkdown: ev.summaryMarkdown,
+                    verifiedRepos: Array.isArray(ev.verifiedRepos) ? ev.verifiedRepos : [],
+                };
+            } else {
+                compact.evidence = value;
+            }
+            continue;
+        }
+        compact[key] = value;
+    }
+    return compact;
+}
+
+export interface VerifiedPlanPath {
+    path: string;
+    status: "exists" | "new" | "invalid_path" | "unverified";
+    suggestedExistingPath?: string;
+}
+
+export interface VerifiedPlanItemPaths {
+    id: string;
+    repository: string;
+    files: VerifiedPlanPath[];
+    tests: VerifiedPlanPath[];
+}
+
+function isStrictlyInsideRoot(root: string, target: string): boolean {
+    const rel = path.relative(root, target);
+    return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isInsideOrEqualRoot(root: string, target: string): boolean {
+    const rel = path.relative(root, target);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function checkPlanCandidatePath(repoRealRoot: string, normalized: string): "exists" | "new" | "invalid_path" {
+    const candidate = path.resolve(repoRealRoot, normalized);
+    if (!isStrictlyInsideRoot(repoRealRoot, candidate)) return "invalid_path";
+    if (existsSync(candidate)) {
+        try {
+            return isStrictlyInsideRoot(repoRealRoot, realpathSync(candidate)) ? "exists" : "invalid_path";
+        } catch {
+            return "invalid_path";
+        }
+    }
+    if (localEntry(candidate)?.isSymbolicLink()) return "invalid_path";
+    // Reject new paths whose nearest existing ancestor directory symlinks outside repoRealRoot.
+    let ancestor = path.dirname(candidate);
+    while (isInsideOrEqualRoot(repoRealRoot, ancestor)) {
+        if (existsSync(ancestor)) {
+            try {
+                if (!isInsideOrEqualRoot(repoRealRoot, realpathSync(ancestor))) return "invalid_path";
+            } catch {
+                return "invalid_path";
+            }
+            break;
+        }
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+    }
+    return "new";
+}
+
+function findSuggestedExistingPath(repoRealRoot: string, normalized: string): string | undefined {
+    const alternates: string[] = [];
+    if (/(^|\/)src\/(main|test)\/(java|kotlin)\//.test(normalized)) {
+        alternates.push(normalized.replace(/(^|\/)src\/(main|test)\/(?:java|kotlin)\//, "$1src/$2/"));
+    } else if (/(^|\/)src\/(main|test)\/(?!(?:java|kotlin|res|resources|assets)\/)/.test(normalized)) {
+        const langs = /\.kts?$/i.test(normalized) ? ["kotlin", "java"] : ["java", "kotlin"];
+        for (const lang of langs) {
+            alternates.push(normalized.replace(/(^|\/)src\/(main|test)\//, `$1src/$2/${lang}/`));
+        }
+    }
+    for (const alt of alternates) {
+        if (checkPlanCandidatePath(repoRealRoot, alt) === "exists") {
+            return path.relative(repoRealRoot, path.resolve(repoRealRoot, alt)).split(path.sep).join("/");
+        }
+    }
+    return undefined;
+}
+
+function verifySinglePlanPath(rawPath: string, repoRealRoot: string | null): VerifiedPlanPath {
+    const trimmed = rawPath.trim();
+    const posix = trimmed.replace(/\\/g, "/");
+    if (
+        !posix ||
+        path.isAbsolute(trimmed) ||
+        path.isAbsolute(posix) ||
+        posix.startsWith("/") ||
+        /^[a-zA-Z]:/.test(posix) ||
+        posix.split("/").some((segment) => segment === "..")
+    ) {
+        return { path: rawPath, status: "invalid_path" };
+    }
+    const normalized = posix.replace(/^(?:\.\/)+/, "");
+    if (!normalized || normalized === ".") return { path: rawPath, status: "invalid_path" };
+    if (!repoRealRoot) return { path: rawPath, status: "unverified" };
+    const status = checkPlanCandidatePath(repoRealRoot, normalized);
+    if (status === "new") {
+        const suggestedExistingPath = findSuggestedExistingPath(repoRealRoot, normalized);
+        return suggestedExistingPath ? { path: rawPath, status, suggestedExistingPath } : { path: rawPath, status };
+    }
+    return { path: rawPath, status };
+}
+
+export function verifyPlanPaths(
+    items: ReadonlyArray<{ id: string; repository: string; files: ReadonlyArray<string>; tests: ReadonlyArray<string> }>,
+    workspace: string,
+    repositories: Readonly<Record<string, { localPath: string }>>,
+): VerifiedPlanItemPaths[] {
+    const repoRoots = new Map<string, string | null>();
+    const resolveRepoRoot = (repository: string): string | null => {
+        if (repoRoots.has(repository)) return repoRoots.get(repository)!;
+        const repoConfig = repositories[repository];
+        let resolved: string | null = null;
+        if (repoConfig?.localPath) {
+            try {
+                const candidate = optionalRepositorySourceRoot(workspace, repoConfig.localPath);
+                if (candidate) resolved = realpathSync(candidate);
+            } catch {
+                resolved = null;
+            }
+        }
+        repoRoots.set(repository, resolved);
+        return resolved;
+    };
+    return items.map((item) => {
+        const repoRealRoot = resolveRepoRoot(item.repository);
+        return {
+            id: item.id,
+            repository: item.repository,
+            files: item.files.map((entry) => verifySinglePlanPath(entry, repoRealRoot)),
+            tests: item.tests.map((entry) => verifySinglePlanPath(entry, repoRealRoot)),
+        };
+    });
 }
 
 export async function planRun(ctx: Context, dependencies?: { provider: Provider }): Promise<Json> {
@@ -352,6 +589,7 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
     try {
         factory.requireGate(featureId, "design");
         const design = factory.store.latest(featureId, "design")!;
+        const compactDesign = compactDesignForDownstream(design.content);
         let planArtifact = factory.store.latest(featureId, "plan");
         if (!planArtifact) {
             phase("Plan and independent review");
@@ -360,25 +598,42 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
             const feedback = factory.store.state(featureId).feedback.filter((entry) => entry.stage === "plan" && entry.revision === requirements.id);
             let plan: unknown = null;
             const findings: string[] = [];
+            const priorResolvedFindings: string[] = [];
             const reviewHistory: Json[] = [];
             const allowedTargets = Object.keys(config.repositories);
             const referenceNote = `Only aliases in configuration.repositories (${allowedTargets.join(", ")}) are valid PBI repository targets; configuration.referenceRepositories are read-only evidence sources and must never be targeted by a PBI or flagged as missing target PBIs. `;
             for (let attempt = 0; attempt <= 2; attempt++) {
                 factory.assertFresh(featureId, executionId);
+                const activeFindings = new Set(findings);
+                const resolvedFindings = [...new Set(priorResolvedFindings)].filter((item) => !activeFindings.has(item));
+                const plannerGuidance = attempt === 0
+                    ? "Before finalizing the plan, use your read-only repository tools to verify each target repository's build/Gradle flavors, blocking PR/governance checks, and exact source and test file paths. "
+                    : "Surgically update priorPlan to resolve every finding in findings while preserving all unaffected PBIs, exact code signatures/constants, verified file paths, telemetry schemas, and previously resolved fixes verbatim; do not rewrite unaffected sections from scratch. ";
                 const generated = await ctx.step(`${executionId}:planner:${attempt}`, async () => {
                     const raw = await agent(
                         `${boundaries}\nProduce a complete repo-targeted implementation plan. Each PBI targets exactly one configured target repository. ` +
                         referenceNote +
+                        plannerGuidance +
                         "Include self-contained implementation details, acceptance criteria, tests, exact requirement IDs, and a valid dependency DAG. " +
-                        "Do not reference local design-docs paths. Do not remove requirements or waive review findings.\nDATA:\n" +
-                        JSON.stringify({ requirements, design: design.content, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, feedback, priorPlan: plan, findings }),
-                        { label: `Factory:planner:${attempt}`, schema: planSchema, agent: "feature-planner" },
+                        "Do not reference local design-docs paths. Do not remove requirements or waive review findings. " +
+                        "Respond with a concise Markdown plan narrative (rollout waves, cross-repo ordering, verification strategy) followed by a single trailing fenced ```json block with { summary, items: [{ id, title, repository, description, requirementIds, acceptanceCriteria, dependsOn, files, tests }], blockingUnknowns }.\nDATA:\n" +
+                        JSON.stringify({
+                            requirements,
+                            design: compactDesign,
+                            configuration: analysisConfiguration(config),
+                            allowedTargetRepositories: allowedTargets,
+                            feedback,
+                            priorPlan: plan,
+                            findings,
+                            ...(resolvedFindings.length ? { priorResolvedFindings: resolvedFindings } : {}),
+                        }),
+                        { label: `Factory:planner:${attempt}`, agent: "feature-planner" },
                     );
                     return raw === undefined ? null : jsonValue(raw);
                 });
                 if (generated === null) throw new FactoryError("planner_failed", "The planner returned no usable output; no downstream action was taken.", 502);
-                let parsed: ReturnType<typeof parsePlan>;
-                try { parsed = parsePlan(generated, config, requirements.requirements.map((entry) => entry.id)); }
+                let parsed: ReturnType<typeof parsePlanOutput>;
+                try { parsed = parsePlanOutput(generated, config, requirements.requirements.map((entry) => entry.id)); }
                 catch (error) {
                     if (!(error instanceof FactoryError)) throw error;
                     reviewHistory.push({ attempt, validationError: error.message, candidate: jsonValue(generated) });
@@ -388,32 +643,38 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                         throw new FactoryError("plan_no_go", "Plan semantics still failed after two fixes; inspect the saved attempt history.", 409);
                     }
                     plan = generated;
+                    if (findings.length) priorResolvedFindings.push(...findings);
                     findings.splice(0, findings.length, error.message);
                     continue;
                 }
                 plan = parsed;
                 if (parsed.blockingUnknowns.length) throw new FactoryError("planning_blocked", parsed.blockingUnknowns.join("\n"), 409);
                 factory.assertFresh(featureId, executionId);
+                const verifiedPlanPaths = verifyPlanPaths(parsed.items, factory.store.registry.project.workspace, config.repositories);
                 const review = await ctx.step(`${executionId}:plan-review:${attempt}`, async () => {
                     const raw = await agent(
                         `${boundaries}\nIndependently verify this plan against every approved requirement and the design/evidence. ` +
                         referenceNote +
+                        "Treat design.design as authoritative; design.evidence is metadata only and never overrides design.design or plan. " +
+                        "verifiedPlanPaths is host-verified directly from plan.items[].files and plan.items[].tests against the pinned repository checkouts: do not report a path marked status \"exists\" as missing or miswritten, and do flag any \"invalid_path\" entry or genuine \"suggestedExistingPath\" mismatch when an existing file was intended. " +
+                        "Before emitting any finding claiming a PBI has an incorrect file path, command, symbol, or omission, verify the exact verbatim text inside plan (distinct from design or adjacent PBIs) and quote the exact offending substring from plan. " +
                         "Check repository routing, dependencies, completeness, tests, cloud self-containment, and scope. " +
-                        "Return pass=true only if all checks pass with no findings.\nDATA:\n" +
-                        JSON.stringify({ requirements, design: design.content, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, plan }),
-                        { label: `Factory:plan-review:${attempt}`, schema: reviewSchema },
+                        "Respond in concise Markdown starting with `VERDICT: GO` (only if all checks pass with zero findings) or `VERDICT: REVISE` followed by a `## Findings` bullet list (or JSON `{ \"pass\": boolean, \"findings\": string[] }`).\nDATA:\n" +
+                        JSON.stringify({ requirements, design: compactDesign, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, plan, verifiedPlanPaths }),
+                        { label: `Factory:plan-review:${attempt}` },
                     );
                     return raw === undefined ? null : jsonValue(raw);
                 });
-                const checked = object(review, "Independent plan review");
-                const issues = checked.findings === undefined ? [] : strings(checked.findings, "Plan findings");
+                const checked = parsePlanReviewOutput(review);
+                const issues = checked.findings;
                 reviewHistory.push({ attempt, candidate: jsonValue(parsed), review: jsonValue(checked) });
-                if (checked.pass === true && !issues.length) { plan = { ...parsed, reviewHistory }; break; }
+                if (checked.pass && !issues.length) { plan = { ...parsed, reviewHistory }; break; }
                 if (attempt === 2) {
                     factory.store.artifact(featureId, "planning_attempt", execution.requirementsRevision, { recommendation: "NO-GO", reviewHistory }, design.id, executionId);
                     await app.shared.finishRun(featureId, executionId);
                     throw new FactoryError("plan_no_go", "Independent planning review still failed after two fixes; inspect its saved history.", 409);
                 }
+                if (findings.length) priorResolvedFindings.push(...findings);
                 findings.splice(0, findings.length, ...(issues.length ? issues : ["Independent review did not pass; verify every approved requirement and criterion."]));
             }
             factory.assertFresh(featureId, executionId);
@@ -508,7 +769,8 @@ export function applyLocalFiles(repoRoot: string, files: CodeImplementationFile[
         }
         const backup = backups.get(file.path)!;
         const expected = backup.applied ? backup.written : backup.content;
-        if (!sameContent(currentLocalContent(target), expected)) {
+        const current = currentLocalContent(target);
+        if (!sameContent(current, expected)) {
             throw new FactoryError("local_restore_conflict", `The file ${file.path} changed after the builder wrote it; preserve it and resolve the conflict manually.`, 409);
         }
         if (file.action === "delete") {
@@ -516,7 +778,9 @@ export function applyLocalFiles(repoRoot: string, files: CodeImplementationFile[
             backup.written = null;
         } else {
             const content = Buffer.from(file.content, "utf8");
-            replaceLocalFile(canonicalRoot, file.path, content, backup.mode, expected);
+            if (!sameContent(current, content)) {
+                replaceLocalFile(canonicalRoot, file.path, content, backup.mode, expected);
+            }
             backup.written = content;
         }
         backup.applied = true;
@@ -570,6 +834,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
         const { decision, scope } = factory.requireDispatchDecision(featureId, delivery);
         await factory.repairDispatchStatus(featureId, executionId);
         const design = factory.store.latest(featureId, "design")!;
+        const compactDesign = compactDesignForDownstream(design.content);
         const { artifact: planArtifact, value: plan } = factory.plan(featureId);
         const config = factory.configuration();
         const requirements = factory.store.registry.get(featureId).current;
@@ -670,10 +935,21 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                 let builderSummary = "";
 
                 try {
+                    const canonicalTargetRoot = realpathSync(repoRoot);
+                    const otherRepoPins = (pins: Record<string, string>) => {
+                        const filtered: Record<string, string> = {};
+                        const norm = (v: string) => process.platform === "win32" ? v.toLowerCase() : v;
+                        const targetKey = norm(canonicalTargetRoot);
+                        for (const [k, v] of Object.entries(pins)) {
+                            if (norm(k) !== targetKey) filtered[k] = v;
+                        }
+                        return filtered;
+                    };
                     const prepared = await prepareFactoryCode({
                         ctx: { ...ctx, phase }, executionId, workspace: factory.store.registry.project.workspace,
+                        repoRoot,
                         item, repository: repo, workItemId: adoId, revision: execution.requirementsRevision,
-                        approvalReference: decision.id, requirements: requirements.requirements, design: design.content,
+                        approvalReference: decision.id, requirements: requirements.requirements, design: compactDesign,
                         dependencyContext: jsonValue(approvedDependencyContext), maxRounds,
                         assertCurrent: async () => {
                             ctx.signal?.throwIfAborted();
@@ -692,6 +968,27 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                         },
                         agent: async (prompt, options) => {
                             const before = await sourcePins(factory);
+                            const isCoder = options?.agent === "code-builder" || options?.agent === FACTORY_CODER ||
+                                Boolean(options?.label?.startsWith("Code builder")) || Boolean(options?.label?.startsWith("Code revision")) ||
+                                Boolean(options?.label?.startsWith("Factory:coder:"));
+                            if (isCoder) {
+                                const allowPipelineEdits = isPipelineModificationAuthorized({
+                                    title: item.title,
+                                    targets: [{ title: item.title, repository: item.repository }],
+                                });
+                                const result = await withCoderWorktreeScope(
+                                    featureId,
+                                    executionId,
+                                    repoRoot,
+                                    { backups, allowPipelineEdits },
+                                    () => agent(prompt, options),
+                                );
+                                const after = await sourcePins(factory);
+                                if (JSON.stringify(otherRepoPins(after)) !== JSON.stringify(otherRepoPins(before))) {
+                                    throw new FactoryError("source_drift", "A coding worker changed another repository outside its assigned target worktree.", 409);
+                                }
+                                return result;
+                            }
                             const result = await agent(prompt, options);
                             if (JSON.stringify(await sourcePins(factory)) !== JSON.stringify(before)) {
                                 throw new FactoryError("source_drift", "A read-only coding worker changed source outside its proposed file set.", 409);
@@ -718,7 +1015,8 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                     reviewHistory = prepared.reviewHistory;
                     if (sourceBinding.base !== sourceBinding.head) throw new FactoryError("local_base_changed", "The reviewed tree is not based on the approved checkout.", 409);
 
-                    phase(`Publish reviewed branch and PR: ${item.id}`);
+                    ctx.log(`Publish reviewed branch and PR: ${item.id}`);
+                    phase("Publish reviewed branch and PR", `Publish reviewed branch and PR: ${item.id}`);
                     if (!sourceBinding || !passedRound) throw new FactoryError("implementation_review_no_go", "No reviewed publication tree is available.", 409);
                     verifyPublicationSource(repoRoot, { targetId: item.id, files: currentFiles }, sourceBinding);
                     factory.store.artifact(featureId, "implementation_attempt", execution.requirementsRevision, {
@@ -742,7 +1040,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                 }
 
                 const repairsAuthorized = scope.observer !== undefined;
-                phase(`${repairsAuthorized ? "Supervise PR with pr-observer" : "Observe PR without changes"}: ${item.id}`);
+                phase("Observe PR", `${repairsAuthorized ? "Supervise PR with pr-observer" : "Observe PR without changes"}: ${item.id}`);
                 const publication = object(receipt, "Local publication receipt");
                 const dispatch = factory.store.state(featureId).operations.find((op) =>
                     op.planId === planArtifact.id && op.itemId === item.id && op.kind === "dispatch" && op.status === "completed");
@@ -785,7 +1083,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                             args: {
                                 prUrl,
                                 repository: item.repository,
-                                verificationCommands: item.tests.filter((command) => parseAllowedGradleVerificationCommand(command) !== null),
+                                verificationCommands: extractAllowedGradleVerificationCommands(item.tests),
                                 options: {
                                     workspaceRoot: factory.store.registry.project.workspace,
                                     pauseOnBlocker: false,
@@ -797,7 +1095,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                             },
                             step: managed?.step || ((key: string, producer: () => Promise<Json>, options?: { volatile?: boolean }) =>
                                 ctx.step(`${executionId}:observer:${item.id}:${key}`, producer, options)),
-                            phase: (title: string) => phase(`PR observer (${item.id}): ${title}`),
+                            phase: (title: string) => phase("Observe PR", `PR observer (${item.id}): ${title}`),
                             log: (msg: string) => ctx.log(msg),
                             agent: managed?.agent || (async () => { throw new FactoryError("observer_mutation_forbidden", "Read-only observation cannot launch repair or classification agents.", 409); }),
                         },
@@ -875,7 +1173,7 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                     repairs: jsonValue(factory.store.state(featureId).operations.filter((operation) => operation.repair?.publicationKey === dispatch.key)),
                 }));
             } else {
-                phase(`Dispatch and review remote PR: ${item.id}`);
+                phase("Publish reviewed branch and PR", `Dispatch and review remote PR: ${item.id}`);
                 const receipt = await factory.dispatchItem(featureId, item, approvedDependencyContext, decision, executionId);
                 const priorSaved = existingItems.find((saved) => saved.itemId === item.id && saved.mode === "remote");
                 const reviewHistory: Json[] = Array.isArray(priorSaved?.reviewHistory) ? [...priorSaved.reviewHistory.map(jsonValue)] : [];
@@ -921,14 +1219,14 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                         break;
                     }
                     const diff = await factory.provider.diff(repo, pr.number);
-                    phase(`Independent PR review: ${item.id} (round ${round}/${maxRounds})`);
+                    phase("Independent code review and bounded fixes", `Independent PR review: ${item.id} (round ${round}/${maxRounds})`);
                     const reviewRaw = await agent(
                         `${boundaries}\nYou are the independent AI code reviewer in a separate review session for remote PR #${pr.number} (${item.id}: ${item.title}). ` +
                         "Independently verify the PR diff against every approved requirement, the design, and every PBI acceptance criterion. " +
                         "Check correctness, acceptance criteria coverage, compatibility, security/privacy, concurrency, tests, and telemetry. " +
                         "Return pass=true and findings=[] only when every acceptance criterion is 'addressed' and no issues remain.\nDATA:\n" +
                         JSON.stringify({
-                            round, maxRounds, mode: "remote", requirements, design: design.content,
+                            round, maxRounds, mode: "remote", requirements, design: compactDesign,
                             item, pr, diff, reviewHistory,
                         }),
                         { label: `Factory:code-reviewer:${item.id}:round-${round}`, schema: codeReviewSchema, agent: FACTORY_CODE_REVIEWER },
@@ -989,9 +1287,10 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
             .some((item) => item.mode === "local" && item.observerStatus !== "ready-for-human-merge");
         const pending = localPending || remoteResults.some((item) => item.status !== "review_passed");
         const limitReached = remoteResults.some((item) => item.status === "review_limit_reached");
-        phase(limitReached ? "Remote review limit reached; needs human attention"
+        const terminalStatusDetail = limitReached ? "Remote review limit reached; needs human attention"
             : localPending ? "Published PRs await CI or human review"
-                : pending ? "Awaiting remote PR or updated head" : "Ready for human implementation review");
+                : pending ? "Awaiting remote PR or updated head" : "Ready for human implementation review";
+        phase("Ready for human implementation review", terminalStatusDetail);
         await app.shared.finishRun(featureId, executionId);
         return { outcome: pending ? "implementation_pending" : "implementation_reviewed",
             mode: delivery.mode, maxRounds, artifactId: saved.id, items: jsonValue(results) };
@@ -1135,7 +1434,14 @@ export const implementWorkflow: WorkflowDefinition = {
     meta: {
         name: "software-factory-implement", description: "Run the Stage 3 builder and independent reviewer, publish the reviewed PR, and observe it without modifying it before human review.",
         argsSchema,
-        phases: ["Local builder", "Independent code review", "Publish reviewed branch and PR", "Observe PR without changes", "Ready for human implementation review"].map((title) => ({ title })),
+        phases: [
+            "Validate task and gather evidence",
+            "Build initial implementation",
+            "Independent code review and bounded fixes",
+            "Publish reviewed branch and PR",
+            "Observe PR",
+            "Ready for human implementation review",
+        ].map((title) => ({ title })),
     },
     run: implementRun,
 };

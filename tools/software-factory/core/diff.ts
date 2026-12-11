@@ -150,6 +150,8 @@ export interface DesignSnapshotDiff {
     assumptions: ListSetDiff;
     openDecisions: ListSetDiff;
     blockingUnknowns: ListSetDiff;
+    targetRepos?: ListSetDiff;
+    featureFlags?: ListSetDiff;
     reviewDelta: DesignReviewDelta | null;
     summaryCounts: {
         sectionsModified: number;
@@ -186,6 +188,7 @@ export interface PlanPbiDiff {
 export interface PlanSnapshotDiff {
     changed: boolean;
     summaryDiff: TextDiffResult;
+    markdownDiff?: TextDiffResult;
     items: PlanPbiDiff[];
     blockingUnknowns: ListSetDiff;
     summaryCounts: {
@@ -777,6 +780,16 @@ function snapshotFieldEntries(record: Record<string, Json>, snapshot: DesignChan
 
 function extractSectionsMap(designObj: Record<string, Json>): Map<string, { title: string; content: string }> {
     const map = new Map<string, { title: string; content: string }>();
+    const hasMarkdownFirst = typeof designObj.markdown === "string" || typeof designObj.briefMarkdown === "string";
+    if (hasMarkdownFirst && !designObj.sections) {
+        if (typeof designObj.briefMarkdown === "string" && designObj.briefMarkdown.trim()) {
+            map.set("briefMarkdown", { title: "Human Review Brief", content: designObj.briefMarkdown });
+        }
+        if (typeof designObj.markdown === "string" && designObj.markdown.trim()) {
+            map.set("designMarkdown", { title: "Detailed Engineering Design", content: designObj.markdown });
+        }
+        return map;
+    }
     const raw = designObj.sections;
     if (Array.isArray(raw)) {
         for (const item of raw) {
@@ -1024,6 +1037,26 @@ export function diffDesignSnapshots(
         asArray(beforeDesign.assumptions).map(String),
         asArray(afterDesign.assumptions).map(String),
     );
+    const targetRepos = diffStringSets(
+        asArray(beforeDesign.targetRepos).map(String).filter(Boolean),
+        asArray(afterDesign.targetRepos).map(String).filter(Boolean),
+    );
+    const formatFlagSummary = (entry: Json): string => {
+        if (typeof entry === "string") return entry.trim();
+        if (!isRecord(entry)) return "";
+        const name = String(entry.name || entry.key || entry.id || "").trim();
+        if (!name) return "";
+        const repo = String(entry.repo || entry.repository || "").trim();
+        const state = entry.defaultState !== undefined
+            ? String(entry.defaultState).trim()
+            : (entry.defaultValue !== undefined ? String(entry.defaultValue).trim() : "");
+        const purpose = String(entry.purpose || "").trim();
+        return `${name}${repo ? ` [${repo}]` : ""}${state ? ` (default: ${state})` : ""}${purpose ? ` — ${purpose}` : ""}`;
+    };
+    const featureFlags = diffStringSets(
+        asArray(beforeDesign.featureFlags).map(formatFlagSummary).filter(Boolean),
+        asArray(afterDesign.featureFlags).map(formatFlagSummary).filter(Boolean),
+    );
     const extractDecisionSets = (d: Record<string, Json>) => {
         const legacyOpen = asArray(d.openDecisions).map(String).filter(Boolean);
         const legacyBlocking = asArray(d.blockingUnknowns).map(String).filter(Boolean);
@@ -1060,19 +1093,23 @@ export function diffDesignSnapshots(
     const bRev = isRecord(beforeReviewRaw) ? beforeReviewRaw : null;
     const aRev = isRecord(afterReviewRaw) ? afterReviewRaw : null;
     if (bRev || aRev) {
-        const mapFinding = (f: Record<string, Json>) => ({
-            id: String(f.id || ""),
-            severity: String(f.severity || "major"),
-            location: String(f.location || ""),
-            summary: String(f.requiredChange || f.evidence || f.summary || ""),
+        const mapFinding = (f: Record<string, Json>, idx: number) => ({
+            id: String(f.id || `F-${idx + 1}`),
+            severity: String(f.severity || "blocking"),
+            location: String(f.location || f.area || ""),
+            summary: String(f.requiredChange || f.issue || f.evidence || f.summary || ""),
+            key: f.id
+                ? `${String(f.id)}:${String(f.location || f.area || "")}`
+                : `${String(f.area || f.location || "")}:${String(f.issue || f.requiredChange || f.evidence || f.summary || "")}`,
         });
         const bFindings = asArray(bRev?.findings).filter(isRecord).map(mapFinding);
         const aFindings = asArray(aRev?.findings).filter(isRecord).map(mapFinding);
-        const aIds = new Set(aFindings.map((f) => `${f.id}:${f.location}`));
-        const bIds = new Set(bFindings.map((f) => `${f.id}:${f.location}`));
+        const aKeys = new Set(aFindings.map((f) => f.key));
+        const bKeys = new Set(bFindings.map((f) => f.key));
 
-        const findingsResolved = bFindings.filter((f) => !aIds.has(`${f.id}:${f.location}`));
-        const findingsAdded = aFindings.filter((f) => !bIds.has(`${f.id}:${f.location}`));
+        const stripKey = ({ key: _k, ...rest }: ReturnType<typeof mapFinding>) => rest;
+        const findingsResolved = bFindings.filter((f) => !aKeys.has(f.key)).map(stripKey);
+        const findingsAdded = aFindings.filter((f) => !bKeys.has(f.key)).map(stripKey);
 
         const rubricFlips: Array<{ key: string; from: boolean; to: boolean }> = [];
         const bRubric = isRecord(bRev?.rubric) ? bRev.rubric : {};
@@ -1092,7 +1129,7 @@ export function diffDesignSnapshots(
         reviewDelta = {
             findingsResolved,
             findingsAdded,
-            findingsRemaining: aFindings,
+            findingsRemaining: aFindings.map(stripKey),
             rubricFlips,
             changeChecks,
         };
@@ -1116,6 +1153,10 @@ export function diffDesignSnapshots(
         changesAdded > 0 ||
         changesRemoved > 0 ||
         traceabilityChanged > 0 ||
+        targetRepos.added.length > 0 ||
+        targetRepos.removed.length > 0 ||
+        featureFlags.added.length > 0 ||
+        featureFlags.removed.length > 0 ||
         assumptions.added.length > 0 ||
         assumptions.removed.length > 0 ||
         openDecisions.added.length > 0 ||
@@ -1131,6 +1172,8 @@ export function diffDesignSnapshots(
         assumptions,
         openDecisions,
         blockingUnknowns,
+        targetRepos,
+        featureFlags,
         reviewDelta,
         summaryCounts: {
             sectionsModified,
@@ -1155,6 +1198,9 @@ export function diffPlanSnapshots(beforePlanRaw: unknown, afterPlanRaw: unknown)
         typeof beforePlan.summary === "string" ? beforePlan.summary : "",
         typeof afterPlan.summary === "string" ? afterPlan.summary : "",
     );
+    const beforeMarkdown = typeof beforePlan.planMarkdown === "string" ? beforePlan.planMarkdown : "";
+    const afterMarkdown = typeof afterPlan.planMarkdown === "string" ? afterPlan.planMarkdown : "";
+    const markdownDiff = (beforeMarkdown || afterMarkdown) ? diffText(beforeMarkdown, afterMarkdown) : undefined;
 
     const beforeItems = new Map<string, Record<string, Json>>();
     for (const item of asArray(beforePlan.items).filter(isRecord)) {
@@ -1268,6 +1314,7 @@ export function diffPlanSnapshots(beforePlanRaw: unknown, afterPlanRaw: unknown)
     const unchangedPbis = items.filter((i) => i.status === "unchanged").length;
 
     const changed = summaryDiff.changed ||
+        Boolean(markdownDiff?.changed) ||
         addedPbis > 0 ||
         removedPbis > 0 ||
         modifiedPbis > 0 ||
@@ -1277,6 +1324,7 @@ export function diffPlanSnapshots(beforePlanRaw: unknown, afterPlanRaw: unknown)
     return {
         changed,
         summaryDiff,
+        ...(markdownDiff ? { markdownDiff } : {}),
         items,
         blockingUnknowns,
         summaryCounts: {

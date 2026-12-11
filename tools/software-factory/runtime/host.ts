@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { defaultWorkspace } from "../core/application.ts";
 import { projectSdkModule, requireRuntime } from "../core/runtime-health.ts";
 import { resolveExtensionInterpreter, type ExtensionInterpreter } from "./interpreter.ts";
-import { readerToolNames } from "./reader.ts";
+import { coderWriteToolNames, readerToolNames } from "./reader.ts";
 
 requireRuntime();
 const { CopilotClient, RuntimeConnection }: typeof import("@github/copilot-sdk") = await import(projectSdkModule("."));
@@ -68,7 +68,7 @@ export function sessionConfiguration(workspace: string, name: string, extraRoots
         enableExperimentalMode: true, enableConfigDiscovery: true, requestExtensions: true,
         extensionSdkPath: path.dirname(fileURLToPath(projectSdkModule("./extension"))),
         enableFileHooks: false,
-        availableTools: ["builtin:view", "builtin:read", "builtin:glob", "builtin:grep", "builtin:rg", "builtin:skill", "custom:software_factory_get_feature", "custom:software_factory_workflow_registration", ...readerToolNames.map((name) => `custom:${name}`)],
+        availableTools: ["builtin:view", "builtin:read", "builtin:glob", "builtin:grep", "builtin:rg", "builtin:skill", "custom:software_factory_get_feature", "custom:software_factory_workflow_registration", ...readerToolNames.map((name) => `custom:${name}`), ...coderWriteToolNames.map((name) => `custom:${name}`)],
         excludedTools: ["mcp:*", "builtin:shell", "builtin:powershell", "builtin:write", "builtin:edit", "builtin:apply_patch"],
         additionalDirectories: extraRoots,
         onPermissionRequest: (request) => {

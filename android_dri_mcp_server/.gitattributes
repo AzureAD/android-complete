@@ -1,0 +1,5 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+# Preserve deployed source bytes, including line endings, during this import.
+*.py -text
+requirements.txt -text

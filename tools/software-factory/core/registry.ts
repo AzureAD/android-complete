@@ -62,11 +62,54 @@ function sleepSync(ms: number): void {
     if (ms > 0) Atomics.wait(sleepBuf, 0, 0, ms);
 }
 
+function sqliteRetryDelay(baseDelayMs: number, attempt: number): number {
+    const exp = Math.min(500, baseDelayMs * (1 << (attempt - 1)));
+    const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(exp * 0.35)));
+    return Math.min(500, exp + jitter);
+}
+
+export function runWithSqliteRetry<T>(
+    action: () => T,
+    options: { maxAttempts?: number; baseDelayMs?: number } = {},
+): T {
+    const maxAttempts = Math.max(1, options.maxAttempts ?? 6);
+    const baseDelayMs = Math.max(1, options.baseDelayMs ?? 25);
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return action();
+        } catch (error) {
+            if (!isSqliteBusyError(error) || attempt >= maxAttempts) throw error;
+            sleepSync(sqliteRetryDelay(baseDelayMs, attempt));
+        }
+    }
+}
+
+const activeTransactionDepth = new WeakMap<object, number>();
+
 export function runImmediateTransaction<T>(
     db: Pick<DatabaseSync, "exec">,
     action: () => T,
     options: { maxAttempts?: number; baseDelayMs?: number } = {},
 ): T {
+    const depth = activeTransactionDepth.get(db) ?? 0;
+    if (depth > 0) {
+        const savepoint = `sf_nested_${depth}`;
+        db.exec(`SAVEPOINT ${savepoint}`);
+        activeTransactionDepth.set(db, depth + 1);
+        try {
+            const result = action();
+            db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+            return result;
+        } catch (error) {
+            try {
+                db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+                db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+            } catch { /* ignore if SQLite already rolled back */ }
+            throw error;
+        } finally {
+            activeTransactionDepth.set(db, depth);
+        }
+    }
     const maxAttempts = Math.max(1, options.maxAttempts ?? 6);
     const baseDelayMs = Math.max(1, options.baseDelayMs ?? 25);
     for (let attempt = 1; ; attempt++) {
@@ -75,9 +118,10 @@ export function runImmediateTransaction<T>(
             break;
         } catch (error) {
             if (!isSqliteBusyError(error) || attempt >= maxAttempts) throw error;
-            sleepSync(Math.min(500, baseDelayMs * (1 << (attempt - 1))));
+            sleepSync(sqliteRetryDelay(baseDelayMs, attempt));
         }
     }
+    activeTransactionDepth.set(db, 1);
     try {
         const result = action();
         db.exec("COMMIT");
@@ -85,6 +129,8 @@ export function runImmediateTransaction<T>(
     } catch (error) {
         try { db.exec("ROLLBACK"); } catch { /* ignore if SQLite already rolled back */ }
         throw error;
+    } finally {
+        activeTransactionDepth.delete(db);
     }
 }
 
@@ -116,7 +162,7 @@ export class Registry {
         this.databasePath = path.join(directory, path.basename(databasePath));
         this.db = new DatabaseSync(this.databasePath);
         try {
-            this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000; PRAGMA journal_mode = WAL;");
+            this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000; PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 1000;");
             const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
             if (version !== 0 && version !== 1 && version !== 2) {
                 throw new FactoryError("storage_version", "This registry was created by an unsupported schema version. Do not overwrite it.", 500);
@@ -170,8 +216,10 @@ export class Registry {
                     }
                 }
             });
-            this.db.prepare("INSERT INTO projects (id, identity, workspace) VALUES (?, ?, ?) ON CONFLICT(identity) DO NOTHING")
-                .run(randomUUID(), identity, repoRoot);
+            runWithSqliteRetry(() => {
+                this.db.prepare("INSERT INTO projects (id, identity, workspace) VALUES (?, ?, ?) ON CONFLICT(identity) DO NOTHING")
+                    .run(randomUUID(), identity, repoRoot);
+            });
             const row = this.db.prepare("SELECT id, workspace FROM projects WHERE identity = ?").get(identity);
             if (!row) throw new FactoryError("storage_corrupt", "Project registration failed.", 500);
             const primaryId = column(row, "id");
@@ -334,7 +382,7 @@ export class Registry {
     }
 
     recordCodingProvenance(featureId: string, clear = false): void {
-        this.upsertProvenance(featureId, clear ? "clear_coding" : "coding");
+        this.transaction(() => this.upsertProvenance(featureId, clear ? "clear_coding" : "coding"));
     }
 
     provenance(featureId: string): FeatureProvenance | null {

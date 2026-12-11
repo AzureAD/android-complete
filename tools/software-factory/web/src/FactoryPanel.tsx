@@ -59,8 +59,10 @@ export function ArtifactDocument({
         return <p className="muted">Structured artifact recorded ({artifact.kind}).</p>;
     }
     if (artifact.kind === "design" && body.design && typeof body.design === "object" && !Array.isArray(body.design)) {
-        const sections = body.design.sections;
-        if (sections && typeof sections === "object" && !Array.isArray(sections)) {
+        const d = body.design as Record<string, Json>;
+        const hasMarkdown = typeof d.markdown === "string" || typeof d.briefMarkdown === "string";
+        const hasSections = d.sections && typeof d.sections === "object" && !Array.isArray(d.sections);
+        if (hasMarkdown || hasSections) {
             return (
                 <DesignStudioExplorer
                     artifact={artifact}

@@ -14,7 +14,7 @@ import {
     BUILDER_AGENT, EVIDENCE_AGENT, REVIEWER_AGENT, rubric,
 } from "./workflow.mjs";
 import {
-    ciEvidenceFromSnapshot, ciWaitingSummary, deduplicateStatusCheckRollup, fetchPullRequestSnapshot, isSnapshotReadyForHumanMerge, isSnapshotWaitingForCiOnly, parsePullRequestUrl, publishObserverStatus, refreshStaleAdoBuildPolicies, runPrObserver,
+    ciEvidenceFromSnapshot, ciWaitingSummary, deduplicateStatusCheckRollup, fetchPullRequestSnapshot, isSnapshotReadyForHumanMerge, isSnapshotWaitingForCiOnly, normalizeRepairBuilderResult, normalizeRepairReviewResult, parsePullRequestUrl, publishObserverStatus, refreshStaleAdoBuildPolicies, runPrObserver,
 } from "./observer.mjs";
 import { ciVerificationSummary, deliveryOutcome, localVerificationSummary, pendingVerification, verificationFromGate, verificationSummary } from "./verification.mjs";
 import { fitAdoDescription, parseMarkerBlock, renderCurrentStatusBlock, renderVerificationBlock, deliveryDecisionMarkers, verificationMarkers, statusMarkers } from "./status.mjs";
@@ -1866,4 +1866,308 @@ test("formatPrBody space-delimits every AB# token and observer deduplicates supe
     ]);
     assert.equal(sameRunRetry.length, 1);
     assert.equal(sameRunRetry[0].conclusion, "SUCCESS");
+});
+
+test("runLocalVerificationGate routes pure-JVM common and broker tasks to common-java-root and broker-java-root", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "java-root-routing-"));
+    try {
+        const commonRepo = path.join(root, "common");
+        const commonJavaRoot = path.join(commonRepo, "common-java-root");
+        mkdirSync(commonJavaRoot, { recursive: true });
+        writeFileSync(path.join(commonRepo, "gradlew.bat"), "");
+        writeFileSync(path.join(commonRepo, "gradlew"), "");
+        writeFileSync(path.join(commonJavaRoot, "settings.gradle"), "include(':common4j', ':keyvault')\n");
+        writeFileSync(path.join(commonJavaRoot, "gradlew.bat"), "");
+        writeFileSync(path.join(commonJavaRoot, "gradlew"), "");
+
+        const commonCalls = [];
+        const commonGate = runLocalVerificationGate({
+            repoRoot: commonRepo,
+            target: {
+                id: "common-pbi",
+                repository: "common",
+                verificationCommands: [
+                    "./gradlew :common4j:test",
+                    "./gradlew :common:testLocalDebugUnitTest",
+                ],
+            },
+            exec: (_cmd, args, opts) => {
+                commonCalls.push({ cwd: opts.cwd, args });
+                return "";
+            },
+        });
+        assert.deepEqual(commonGate.errors, []);
+        assert.equal(commonCalls.length, 2);
+        assert.equal(commonCalls[0].cwd, commonJavaRoot);
+        assert.deepEqual(commonCalls[0].args, [":common4j:test"]);
+        assert.equal(commonCalls[1].cwd, commonRepo);
+        assert.deepEqual(commonCalls[1].args, [":common:testLocalDebugUnitTest"]);
+
+        const brokerRepo = path.join(root, "broker");
+        const brokerJavaRoot = path.join(brokerRepo, "broker-java-root");
+        mkdirSync(brokerJavaRoot, { recursive: true });
+        writeFileSync(path.join(brokerRepo, "gradlew.bat"), "");
+        writeFileSync(path.join(brokerRepo, "gradlew"), "");
+        writeFileSync(path.join(brokerJavaRoot, "settings.gradle"), "include(':broker4j', ':common4j')\n");
+        writeFileSync(path.join(brokerJavaRoot, "gradlew.bat"), "");
+        writeFileSync(path.join(brokerJavaRoot, "gradlew"), "");
+
+        const brokerCalls = [];
+        const brokerGate = runLocalVerificationGate({
+            repoRoot: brokerRepo,
+            target: {
+                id: "broker-pbi",
+                repository: "broker",
+                verificationCommands: [
+                    "./gradlew :broker4j:test",
+                    "./gradlew :AADAuthenticator:testLocalDebugUnitTest",
+                ],
+            },
+            exec: (_cmd, args, opts) => {
+                brokerCalls.push({ cwd: opts.cwd, args });
+                return "";
+            },
+        });
+        assert.deepEqual(brokerGate.errors, []);
+        assert.equal(brokerCalls.length, 2);
+        assert.equal(brokerCalls[0].cwd, brokerJavaRoot);
+        assert.deepEqual(brokerCalls[0].args, [":broker4j:test"]);
+        assert.equal(brokerCalls[1].cwd, brokerRepo);
+        assert.deepEqual(brokerCalls[1].args, [":AADAuthenticator:testLocalDebugUnitTest"]);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("runPrObserver accepts direct worktree repairs with Markdown summaries and Markdown GO reviews without rigid schemas", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "observer-direct-repair-"));
+    try {
+        mkdirSync(path.join(root, "common", ".git"), { recursive: true });
+        const initialHead = "a".repeat(40);
+        const pushedHead = "b".repeat(40);
+        const context = ctx([
+            "Updated `Foo.kt` directly in the repair worktree to add the missing import.",
+            "VERDICT: GO\n\nVerified Foo.kt import fix resolves the compile error.",
+        ], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
+        let appliedSummary = "";
+        let pushed = false;
+        let currentHead = initialHead;
+        const repairHost = {
+            firstIteration: 0,
+            expectedHead: () => currentHead,
+            acceptedHead: (sha) => sha === currentHead,
+            prepare: async () => path.join(root, "common"),
+            apply: async ({ repairResult }) => { appliedSummary = repairResult.summary; },
+            reviewContext: async () => ({ sourceBinding: { head: initialHead } }),
+            verifyReview: async () => {},
+            push: async () => { pushed = true; currentHead = pushedHead; return { pushed: true, pushedSha: pushedHead }; },
+            finishAttempt: async () => { throw new Error("finishAttempt must not be called on passing repair"); },
+        };
+        let reads = 0;
+        const result = await runPrObserver(context, {
+            repairHost,
+            trustedRepository: {
+                provider: "github",
+                hostname: "github.com",
+                slug: "AzureAD/microsoft-authentication-library-common-for-android",
+                baseBranch: "dev",
+                repository: "common",
+                headSha: initialHead,
+                headBranch: "feature",
+            },
+            exec: mockedObserverGit,
+            fetchPrSnapshot: () => ++reads === 1
+                ? snapshot({ number: 42, reviewThreadsComplete: true, headRefOid: initialHead, prBuilds: [{ id: 77, status: "completed", result: "failed", failedTasks: [{ name: "Compile", excerpt: ["Foo.kt:12 Unresolved reference"] }] }] })
+                : snapshot({ number: 42, reviewThreadsComplete: true, headRefOid: pushedHead }),
+        });
+        assert.equal(result.status, "ready-for-human-merge");
+        assert.match(appliedSummary, /Updated `Foo\.kt` directly/);
+        assert.equal(pushed, true);
+        assert.equal("schema" in context.calls[0].opts, false, "hosted repair builder omits rigid JSON schema");
+        assert.equal("schema" in context.calls[1].opts, false, "hosted repair reviewer omits rigid JSON schema");
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("runPrObserver fails closed and calls repairHost.finishAttempt when repairHost.apply rejects without patch-fix retries", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "observer-repair-failclosed-"));
+    try {
+        mkdirSync(path.join(root, "common", ".git"), { recursive: true });
+        const context = ctx([
+            { verdict: "pass", summary: "No files edited.", evidence: [] },
+        ], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
+        let applyAttempts = 0;
+        const finishedAttempts = [];
+        const head = "a".repeat(40);
+        const repairHost = {
+            firstIteration: 0,
+            expectedHead: () => head,
+            acceptedHead: (sha) => sha === head,
+            prepare: async () => path.join(root, "common"),
+            apply: async () => {
+                applyAttempts++;
+                const err = new Error("Code implementation must modify at least one file.");
+                err.code = "invalid_implementation";
+                throw err;
+            },
+            reviewContext: async () => { throw new Error("reviewContext must not be called when apply fails"); },
+            verifyReview: async () => { throw new Error("verifyReview must not be called when apply fails"); },
+            push: async () => { throw new Error("push must not be called when apply fails"); },
+            finishAttempt: async (iteration, reason) => { finishedAttempts.push({ iteration, reason }); },
+        };
+        const result = await runPrObserver(context, {
+            repairHost,
+            trustedRepository: {
+                provider: "github",
+                hostname: "github.com",
+                slug: "AzureAD/microsoft-authentication-library-common-for-android",
+                baseBranch: "dev",
+                repository: "common",
+                headSha: head,
+                headBranch: "feature",
+            },
+            exec: mockedObserverGit,
+            fetchPrSnapshot: () => snapshot({
+                number: 42,
+                reviewThreadsComplete: true,
+                headRefOid: head,
+                prBuilds: [{ id: 77, status: "completed", result: "failed", failedTasks: [{ name: "Compile", excerpt: ["Foo.kt:12 Unresolved reference"] }] }],
+            }),
+        });
+        assert.equal(applyAttempts, 1, "No patch-fix retry loop should run");
+        assert.equal(finishedAttempts.length, 1);
+        assert.equal(finishedAttempts[0].iteration, 0);
+        assert.match(finishedAttempts[0].reason, /^repair-apply-failed:/);
+        assert.equal(result.status, "max-iterations-reached");
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("normalizeRepairReviewResult fails closed on non-array, single-object, unknown-key, and malformed findings", () => {
+    const stringFinding = normalizeRepairReviewResult({ verdict: "pass", findings: "The repair still fails compilation" });
+    assert.equal(stringFinding?.verdict, "repair");
+    assert.deepEqual(stringFinding?.findings, ["The repair still fails compilation"]);
+
+    const trivialString = normalizeRepairReviewResult({ verdict: "pass", findings: "None" });
+    assert.equal(trivialString?.verdict, "pass");
+    assert.deepEqual(trivialString?.findings, []);
+
+    const singleObject = normalizeRepairReviewResult({ verdict: "pass", findings: { issue: "Missing null check in Foo.kt" } });
+    assert.equal(singleObject?.verdict, "repair");
+    assert.deepEqual(singleObject?.findings, ["Missing null check in Foo.kt"]);
+
+    const unknownKeyObject = normalizeRepairReviewResult({ verdict: "pass", findings: { reason: "Still fails lint" } });
+    assert.equal(unknownKeyObject?.verdict, "repair");
+    assert.equal(unknownKeyObject?.findings.length, 1);
+    assert.match(unknownKeyObject.findings[0], /Still fails lint/);
+
+    const unknownKeyInArray = normalizeRepairReviewResult({ verdict: "pass", findings: [{ detail: "Broken import" }] });
+    assert.equal(unknownKeyInArray?.verdict, "repair");
+    assert.equal(unknownKeyInArray?.findings.length, 1);
+    assert.match(unknownKeyInArray.findings[0], /Broken import/);
+
+    const primitiveInArray = normalizeRepairReviewResult({ verdict: "pass", findings: [42] });
+    assert.equal(primitiveInArray?.verdict, "repair");
+    assert.deepEqual(primitiveInArray?.findings, ["42"]);
+
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: [null] }), null);
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: true }), null);
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: 123 }), null);
+    // #6: Empty finding objects must fail closed instead of being silently discarded to [].
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: {} }), null);
+    assert.equal(normalizeRepairReviewResult({ verdict: "pass", findings: [{}] }), null);
+});
+
+test("repair builder and reviewer parse Markdown-formatted verdicts, reconcile prose with JSON, and default empty summaries (#5, #7, #8, #13, #14)", async () => {
+    // #5: Markdown-formatted verdicts (headings, bold with colon inside/outside).
+    assert.equal(normalizeRepairBuilderResult("## VERDICT: BLOCKED\n\nNeeds secret key.")?.verdict, "blocked");
+    assert.equal(normalizeRepairBuilderResult("**VERDICT:** BLOCKED\n\nNeeds owner decision.")?.verdict, "blocked");
+    assert.equal(normalizeRepairReviewResult("**Verdict:** pass\n\nLooks clean.")?.verdict, "pass");
+    assert.equal(normalizeRepairReviewResult("### **Verdict:** REVISE\n\n- Missing null check.")?.verdict, "repair");
+
+    // #7: Reconcile Markdown prose verdict and findings with trailing JSON (trailing JSON cannot override prose).
+    const proseReviseTrailingPass = normalizeRepairReviewResult(
+        "VERDICT: REVISE\n\n## Findings\n- Foo.kt still drops the timeout guard.\n\n```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```",
+    );
+    assert.equal(proseReviseTrailingPass?.verdict, "repair");
+    assert.ok(proseReviseTrailingPass?.findings.some((f) => f.includes("timeout guard")));
+
+    const jsonWithMarkdownBlockers = normalizeRepairReviewResult({
+        verdict: "pass",
+        findings: [],
+        reviewMarkdown: "## Blocking Findings\n- Unhandled exception in Bar.kt",
+    });
+    assert.equal(jsonWithMarkdownBlockers?.verdict, "repair");
+    assert.ok(jsonWithMarkdownBlockers?.findings.some((f) => f.includes("Unhandled exception in Bar.kt")));
+
+    // #8: Blocking headings or labelled blocker bullets fail closed even if verdict says GO/pass.
+    const goWithBlockingSection = normalizeRepairReviewResult(
+        "VERDICT: GO\n\n## Blocking Findings\n- Missing regression test for null input.\n",
+    );
+    assert.equal(goWithBlockingSection?.verdict, "repair");
+    assert.deepEqual(goWithBlockingSection?.findings, ["Missing regression test for null input."]);
+
+    const goWithLabelledBlocker = normalizeRepairReviewResult(
+        "**Verdict:** pass\n\n- [blocking] Race condition when resetting cache.\n",
+    );
+    assert.equal(goWithLabelledBlocker?.verdict, "repair");
+    assert.ok(goWithLabelledBlocker?.findings.some((f) => f.includes("Race condition")));
+
+    // #13: JSON builder output with blank/omitted summary receives a non-empty default summary.
+    const blankSummary = normalizeRepairBuilderResult({ verdict: "pass", summary: "   " });
+    assert.equal(blankSummary?.verdict, "pass");
+    assert.ok((blankSummary?.summary || "").length > 0);
+    const omittedSummary = normalizeRepairBuilderResult({ verdict: "pass" });
+    assert.ok((omittedSummary?.summary || "").length > 0);
+
+    // #14: merge_conflicts_unresolved from repairHost.apply is recoverable (finishes attempt instead of throwing fatally).
+    const root = mkdtempSync(path.join(os.tmpdir(), "observer-merge-conflict-code-"));
+    try {
+        mkdirSync(path.join(root, "common", ".git"), { recursive: true });
+        const context = ctx([
+            { verdict: "pass", summary: "Resolved conflicts." },
+        ], { workspaceRoot: root, maxIterations: 1, pushRepairs: true });
+        const finishedAttempts = [];
+        const head = "a".repeat(40);
+        const result = await runPrObserver(context, {
+            repairHost: {
+                firstIteration: 0,
+                expectedHead: () => head,
+                acceptedHead: (sha) => sha === head,
+                prepare: async () => path.join(root, "common"),
+                apply: async () => {
+                    const err = new Error("Merge conflict markers remain.");
+                    err.code = "merge_conflicts_unresolved";
+                    throw err;
+                },
+                reviewContext: async () => { throw new Error("unreachable"); },
+                verifyReview: async () => { throw new Error("unreachable"); },
+                push: async () => { throw new Error("unreachable"); },
+                finishAttempt: async (iteration, reason) => { finishedAttempts.push({ iteration, reason }); },
+            },
+            trustedRepository: {
+                provider: "github",
+                hostname: "github.com",
+                slug: "AzureAD/microsoft-authentication-library-common-for-android",
+                baseBranch: "dev",
+                repository: "common",
+                headSha: head,
+                headBranch: "feature",
+            },
+            exec: mockedObserverGit,
+            fetchPrSnapshot: () => snapshot({
+                number: 42,
+                reviewThreadsComplete: true,
+                headRefOid: head,
+                prBuilds: [{ id: 77, status: "completed", result: "failed", failedTasks: [{ name: "Compile", excerpt: ["Conflict"] }] }],
+            }),
+        });
+        assert.equal(finishedAttempts.length, 1);
+        assert.match(finishedAttempts[0].reason, /^repair-apply-failed:/);
+        assert.equal(result.status, "max-iterations-reached");
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
 });

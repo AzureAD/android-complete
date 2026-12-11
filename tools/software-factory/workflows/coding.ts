@@ -1,12 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import path from "node:path";
 import type { WorkflowAgentOptions } from "@github/copilot-sdk";
 import { FactoryError, object, text } from "../core/contracts.ts";
 import {
     jsonValue, parseCodeImplementation, type CodeImplementationFile, type CodeReviewResult,
     type Json, type PlannedItem, type PublicationSource, type RepositoryTarget,
 } from "../core/lifecycle-contracts.ts";
-import { MAX_FIX_ITERATIONS, parseAllowedGradleVerificationCommand, prepareCodeFeature, runLocalVerificationGate, validateReview } from "../../../.github/extensions/CodeFeature/workflow.mjs";
+import { MAX_FIX_ITERATIONS, extractAllowedGradleVerificationCommands, prepareCodeFeature, runLocalVerificationGate, validateReview } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import type { FactoryContext } from "./lifecycle.ts";
 import { workerGuidance } from "../runtime/guidance.ts";
 
@@ -21,10 +23,135 @@ export interface CodingPreparation {
     packet: Json;
 }
 
+const DISALLOWED_VERIFICATION_PHRASE_RE = /\b(?:manual|manually|physical\s+device|on\s+(?:a\s+)?device|emulator|adb|espresso|uiautomator|flank|smoke\s+test|e2e|end-to-end|exploratory|rollout|staging|post-deploy|kusto|telemetry|logs|inspect)\b/i;
+const UNCONSUMED_GRADLE_TOKEN_RE = /(?:^|\s)(?::[A-Za-z0-9_:-]+|--[A-Za-z0-9_-]+|-[PD][A-Za-z0-9_.-]+)/;
+const EXTRA_SENTENCE_OR_CLAUSE_RE = /[.;]\s*\S/;
+const PREFIX_CONJUNCTION_RE = /\b(?:and|then|plus|also)\b|;/i;
+const ALLOWED_PREFIX_LABEL_RE = /^(?:[A-Za-z0-9][A-Za-z0-9 _./-]{0,40}(?:\s*\([^()]{1,40}\))?:\s*)?$/;
+const ALLOWED_PREFIX_INTRO_RE = /^(?:(?:run|execute|running|executing)(?:\s+(?:the\s+)?(?:(?:gradle|unit|jvm|robolectric|local)\s+){0,2}(?:tests?(?:\s+(?:via|with|using))?|commands?:?))?|(?:verify|validate|check)\s+[A-Za-z0-9_./-]{1,40}(?:\s+[A-Za-z0-9_./-]{1,30}){0,3}\s+(?:via|with|using)|(?:gradle|unit\s+tests?)(?:\s*:)?|via|with|using)?$/i;
+const ALLOWED_SUFFIX_RE = /^(?:(?:\s*\((?:from\s+[^()]{1,80}|in\s+[^()]{1,80}|(?:unit|jvm|robolectric|local)\s+tests?(?:\s+only)?)\)|\s+(?:from|in)\s+[A-Za-z0-9_./-]{1,80}|\s+for\s+(?:unit|jvm|robolectric|local)\s+tests?){0,2})\s*\.?$/i;
+
+function escapeRegex(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function commandTokenPattern(token: string): string {
+    const eqIdx = token.indexOf("=");
+    if (eqIdx > 0) {
+        const key = escapeRegex(token.slice(0, eqIdx));
+        const val = escapeRegex(token.slice(eqIdx + 1));
+        return `(?:\`|["'])?${key}=(?:\`|["'])?${val}(?:\`|["'])?`;
+    }
+    return `(?:\`|["'])?${escapeRegex(token)}(?:\`|["'])?`;
+}
+
+export function unrunPlannedTests(tests: string[]): string[] {
+    return tests.filter((entry) => {
+        const commands = extractAllowedGradleVerificationCommands([entry]);
+        if (!commands.length) return true;
+        let remainder = entry;
+        const longestFirst = [...commands].sort((a, b) => b.length - a.length);
+        for (const command of longestFirst) {
+            const tokens = command.trim().split(/\s+/).filter(Boolean);
+            if (!tokens.length) continue;
+            const pattern = tokens.map(commandTokenPattern).join("\\s+");
+            remainder = remainder.replace(new RegExp(`(?:\`|["'])?${pattern}(?:\`|["'])?`, "g"), " <CMD> ");
+        }
+        // Collapse consecutive extracted Gradle commands so "Run ./gradlew :a:test and ./gradlew :b:test" counts as covered.
+        let collapsed = remainder;
+        let prev: string;
+        do {
+            prev = collapsed;
+            collapsed = collapsed.replace(/<CMD>\s*(?:,|;|&&|&|\+|and|then|plus)\s*(?:run\s+|execute\s+)?<CMD>/gi, "<CMD>");
+        } while (collapsed !== prev);
+        const parts = collapsed.split("<CMD>");
+        if (parts.length !== 2) return true;
+        const prefix = parts[0]!.trim();
+        const suffix = parts[1]!.trim();
+        for (const segment of [prefix, suffix]) {
+            if (!segment) continue;
+            if (segment.includes("`")) return true;
+            if (UNCONSUMED_GRADLE_TOKEN_RE.test(segment)) return true;
+            if (EXTRA_SENTENCE_OR_CLAUSE_RE.test(segment)) return true;
+            if (DISALLOWED_VERIFICATION_PHRASE_RE.test(segment)) return true;
+        }
+        if (prefix) {
+            if (PREFIX_CONJUNCTION_RE.test(prefix)) return true;
+            const colonIdx = prefix.indexOf(":");
+            if (colonIdx >= 0) {
+                const labelPart = prefix.slice(0, colonIdx + 1);
+                const introPart = prefix.slice(colonIdx + 1).trim();
+                if (!ALLOWED_PREFIX_LABEL_RE.test(labelPart) || !ALLOWED_PREFIX_INTRO_RE.test(introPart)) return true;
+            } else if (!ALLOWED_PREFIX_INTRO_RE.test(prefix)) {
+                return true;
+            }
+        }
+        if (suffix && !ALLOWED_SUFFIX_RE.test(suffix)) return true;
+        return false;
+    });
+}
+
+export function resolveCheckedFiles(files: unknown, effectiveRepoRoot: string): CodeImplementationFile[] {
+    if (!Array.isArray(files)) throw new FactoryError("invalid_implementation", "CodeFeature returned no file set.", 502);
+    const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+    const isStrictlyInside = (root: string, candidate: string) => {
+        const normRoot = normalize(root);
+        const normCandidate = normalize(candidate);
+        return normCandidate !== normRoot && normCandidate.startsWith(normRoot + path.sep);
+    };
+    let cachedCanonicalRoot: string | null = null;
+    const canonicalRoot = () => {
+        if (cachedCanonicalRoot !== null) return cachedCanonicalRoot;
+        cachedCanonicalRoot = realpathSync(effectiveRepoRoot);
+        return cachedCanonicalRoot;
+    };
+    return parseCodeImplementation({
+        summary: "CodeFeature proposed source", files: files.map((entry) => {
+            const file = object(entry, "CodeFeature file");
+            const relPath = typeof file.path === "string" ? file.path.trim().replace(/\\/g, "/") : file.path;
+            const action = file.action === "delete" ? "delete" : "write";
+            let content = file.content;
+            if (action === "write" && typeof content !== "string" && typeof relPath === "string" && relPath) {
+                const safeRel = !relPath.startsWith("/") && !/^[A-Za-z]:/.test(relPath) &&
+                    relPath.split("/").every((segment) => segment && segment !== "." && segment !== ".." && segment.toLowerCase() !== ".git");
+                if (safeRel) {
+                    const root = canonicalRoot();
+                    const diskTarget = path.resolve(root, ...relPath.split("/"));
+                    if (!isStrictlyInside(root, diskTarget)) {
+                        throw new FactoryError("invalid_implementation", `File path escapes target repository: ${relPath}.`);
+                    }
+                    let stat;
+                    try {
+                        stat = lstatSync(diskTarget);
+                    } catch (err) {
+                        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+                            stat = null;
+                        } else {
+                            throw err;
+                        }
+                    }
+                    if (stat) {
+                        if (stat.isSymbolicLink() || !stat.isFile()) {
+                            throw new FactoryError("invalid_implementation", `Refusing to read non-regular or symlink file from disk: ${relPath}.`);
+                        }
+                        const canonicalTarget = realpathSync(diskTarget);
+                        if (!isStrictlyInside(root, canonicalTarget)) {
+                            throw new FactoryError("invalid_implementation", `File path resolves outside target repository: ${relPath}.`);
+                        }
+                        content = readFileSync(canonicalTarget, "utf8");
+                    }
+                }
+            }
+            return { path: relPath, action, content };
+        }), testsAddedOrUpdated: [], blockingUnknowns: [],
+    }).files;
+}
+
 export async function prepareFactoryCode(input: {
     ctx: FactoryContext;
     executionId: string;
     workspace: string;
+    repoRoot?: string;
     item: PlannedItem;
     repository: RepositoryTarget;
     workItemId: number;
@@ -47,6 +174,7 @@ export async function prepareFactoryCode(input: {
     if (requirements.length !== input.item.requirementIds.length) {
         throw new FactoryError("invalid_scope", "The PBI refers to missing approved requirements.", 409);
     }
+    const effectiveRepoRoot = input.repoRoot || path.resolve(input.workspace, input.repository.localPath);
     const task = {
         title: input.item.title, revision: input.revision, workItemId: input.workItemId,
         approval: { approvedRevision: input.revision, approvedBy: "Factory confirmed dispatch", reference: input.approvalReference },
@@ -59,7 +187,7 @@ export async function prepareFactoryCode(input: {
             id: input.item.id, repository: input.item.repository, title: input.item.title,
             description: input.item.description, workItemId: input.workItemId,
             acceptanceCriteria: input.item.acceptanceCriteria,
-            verificationCommands: input.item.tests.filter((test) => parseAllowedGradleVerificationCommand(test) !== null),
+            verificationCommands: extractAllowedGradleVerificationCommands(input.item.tests),
             ...input.repository,
         }],
     };
@@ -69,17 +197,8 @@ export async function prepareFactoryCode(input: {
         slimSchemas: false, pauseOnBlocker: false, verifyPrerequisites: false,
         iterativeIntake: false, requireBriefApproval: false, challengeBrief: false,
     };
-    const checkedFiles = (files: unknown) => {
-        if (!Array.isArray(files)) throw new FactoryError("invalid_implementation", "CodeFeature returned no file set.", 502);
-        return parseCodeImplementation({
-            summary: "CodeFeature proposed source", files: files.map((entry) => {
-                const file = object(entry, "CodeFeature file");
-                return { path: file.path, action: file.action === "delete" ? "delete" : "write", content: file.content };
-            }), testsAddedOrUpdated: [], blockingUnknowns: [],
-        }).files;
-    };
-    let previousFiles: CodeImplementationFile[] = [];
-    // Replay the engine's journaled agent results, but reapply structured files after a restored/cancelled attempt.
+    const checkedFiles = (files: unknown) => resolveCheckedFiles(files, effectiveRepoRoot);
+    // Replay the engine's journaled agent results; edits accumulate naturally in the worktree across rounds.
     const packet = object(await prepareCodeFeature({
             ...input.ctx, args: { task, options },
             step: (key: string, producer: () => Promise<Json>, stepOptions?: { volatile?: boolean }) =>
@@ -99,11 +218,7 @@ export async function prepareFactoryCode(input: {
                 prepareTarget: async () => input.assertCurrent(),
                 applyFiles: (_target: unknown, files: unknown) => {
                     const parsed = checkedFiles(files);
-                    if (previousFiles.some((file) => !parsed.some((next) => next.path === file.path))) {
-                        throw new FactoryError("invalid_implementation", "Each revision must include every previously changed file.", 409);
-                    }
                     input.apply(parsed);
-                    previousFiles = parsed;
                 },
                 restoreFiles: () => input.restore(),
             },
@@ -170,7 +285,7 @@ export async function prepareFactoryCode(input: {
     const summary = text(target.summary, "Implementation summary");
     const verification = jsonValue({
         ...object(target.verification, "CodeFeature verification"),
-        unrun: input.item.tests.filter((test) => parseAllowedGradleVerificationCommand(test) === null),
+        unrun: unrunPlannedTests(input.item.tests),
     });
     const finalReview = mapReview(review);
     const roundsCompleted = Number(last!.round);

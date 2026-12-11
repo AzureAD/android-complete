@@ -19,8 +19,9 @@ parse a chat Markdown plan as canonical state, or ask for a separate local spec.
 Report missing capabilities or prerequisites without a second execution path.
 
 Workers use [planning standards](references/planning-standards.md) and the
-[PBI description template](references/pbi-template.md) to return schema-bound
-plans. The shared core persists artifacts and validates requirement coverage.
+[PBI description template](references/pbi-template.md) to return a Markdown
+rollout narrative paired with a minimal structured PBI routing list. The shared
+core persists artifacts and validates requirement coverage.
 
 ## Mandatory Planning Contracts
 

@@ -57,7 +57,11 @@ async function main(): Promise<void> {
                 if (port > 65535) throw new FactoryError("usage", "Port must be between 0 and 65535.");
                 explicitPort = true;
             }
-            const server = await startServer({ application: app, port, fallbackOnBusy: !explicitPort });
+            const server = await startServer({ application: app, port, fallbackOnBusy: !explicitPort, instanceLock: !explicitPort });
+            if (server.reused) {
+                console.log(`Software Factory is already running at ${server.url}`);
+                return;
+            }
             if (app.registry.list().some((feature) => app.lifecycle.store.state(feature.id).schedule)) await app.runtime();
             serving = true;
             if (server.fallbackFrom) {

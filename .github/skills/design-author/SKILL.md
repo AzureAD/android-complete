@@ -13,10 +13,29 @@ feature lifecycle; this skill is an entry point, not a phase coordinator.
 1. Read the actual host capabilities and resolve the stable feature ID, or save
    the new brief with `software_factory_create_feature`.
 2. Review requirements and engineering design tasks. Save chosen criteria and
-   explicitly publish to an existing ADO Feature, then obtain genuine approval
-   of the exact shared scope with the requirements approval tool.
-3. Preview `start_workflow` with `workflow: "design"` and obtain the separate
-   execution confirmation. Continue only through the owning native run.
+   explicitly publish via `publish_feature` (exact keys: `kind`, `featureId`,
+   `target`, optional `approve`, `startDesign`, `limits` — no `expectedRevision`
+   or `requestId`). If the user has not already supplied an ADO Feature ID, ask
+   **one single-field `ask_user` string question** (never split into two
+   properties such as a radio selector plus a separate `existing_feature_id`
+   field, because `ask_user` paginates each property onto its own screen) with
+   `oneOf: [{ const: "create_new", title: "Create a new ADO Feature (Recommended)" }]`
+   and `default: "create_new"`, so the user can either click to create a new ADO
+   Feature (`target: { create: true }`) or enter an existing numeric ADO Feature
+   ID (`target: { workItemId, ... }`) in `ask_user`'s custom-answer input on that
+   same screen. When publishing a design-ready draft, **default to `approve: true,
+   startDesign: true`** on `publish_feature` (unless the user explicitly asked to
+   only publish without approving or starting design) so Factory immediately
+   presents ONE combined confirmation card (`"Publish, approve scope, and start
+   design?"`) instead of back-to-back `publish_feature` -> `approve_requirements`
+   -> `start_workflow` cards; **never ask a separate `"Publish, approve scope, and
+   start design in one step?"` Yes/No question via `ask_user`** (the combined
+   confirmation card itself lets the user confirm, request changes, or decline).
+   Only if the user explicitly asked for publish-only should you publish first and
+   separately request approval with the requirements approval tool.
+3. If design was not started via combined `publish_feature`, preview
+   `start_workflow` with `workflow: "design"` and obtain the separate execution
+   confirmation. Continue only through the owning native run.
 4. The design run ends before approval. Present its saved ADO-backed artifact and
    genuine design approval gate. Approval allows a separate planning run, not resume.
 
@@ -41,40 +60,25 @@ contracts alongside `references/design-standards.md`:
 
 ### Human design approval surface
 
-For the Android-complete Dev Design Dynamic Workflow, generate and publish a
-separate plain-English **Human Design Review Brief** alongside the authoritative
-detailed design for the same revision. Use the
-[paired-document contract](../../extensions/DevDesignDoc/README.md#primary-human-design-review-brief-and-paired-publication):
-decisions needed first as crisp **Decision → Proposal → Tradeoff** blocks,
-customer outcome with a plain-language **Situation | Behavior** table
-(`behaviorSummary`) and compact scannable changes table linked to `#change-<id>`,
-plain-language architecture/flow, evidence versus assumptions, canonical
-decision/status summary, and consequential risks/safeguards with accountable
-owners. Keep raw class/file paths, SHA hashes, and exhaustive registers in
-`detailed-design.md` via deduplicated reference links. The brief is the primary
-human approval surface; reviewers drill into linked detail rather than reading
-the entire spec. Preserve the full specification and existing gates.
+For the Android-complete Dev Design Dynamic Workflow, generate a clean Markdown
+engineering design (`designMarkdown`) paired with a concise executive
+**Human Design Review Brief** (`briefMarkdown`, ~1–2 pages) and lightweight
+metadata (`title`, `summary`, `targetRepos`, `assumptions`, `openDecisions`,
+`blockingUnknowns`, optional `featureFlags`) as documented in
+[DevDesignDoc/README.md](../../extensions/DevDesignDoc/README.md).
 
-Use the workflow's [authoritative decision/status register](../../extensions/DevDesignDoc/README.md#one-authoritative-decisionstatus-register)
-instead of independent status lists or brief decision flags. Give every record a
-stable ID, category, owner, state, requirement/support links and resolution provenance.
-Missing requirements and unresolved baseline facts block drafting; pending design
-acceptance blocks planning, not drafting/review; later runtime/release checks block
-their later gate. Both document summaries must derive from these same records.
-Never resolve human acceptance or release checks through an AI recommendation.
-Successful independent review means **Ready for human review**, with human approval
-pending and planning not yet authorized; only a genuine separately recorded
-exact-revision human approval can establish approval for planning. No UI is involved.
+Lead the brief with the proposal, tradeoffs, repositories touched, rollout/flag
+posture, and open questions so reviewers can evaluate the design quickly and
+drill into `designMarkdown` for component-level contracts and evidence. Keep
+no hard word-count or character-count ceilings; independent review evaluates
+engineering quality, correctness, compatibility, safety, and consistency across
+up to 2 bounded revision rounds.
 
-Independently check consistency/completeness; target ten minutes within the complete
-rendered 1,800-word/16,000-character budget without silently omitting critical
-information. Render detailed registers as readable tables rather than duplicate
-machine JSON dumps. Publish both Markdown artifacts and all hash-bound design/evidence
-appendices together in their original relative layout; preserve their exact bytes
-and bind human approval to the complete paired revision. Regenerate/re-review after edits and highlight
-changes since the verified prior human review; never reuse stale approval.
-Design approval is not rollout permission. This human brief is distinct from the
-design-time pre-mortem authoring brief and the later post-implementation pre-mortem.
+Successful independent review (`verdict: "GO"`) ends at **Ready for human review**,
+with human approval pending and planning not yet authorized; only a genuine
+separately recorded exact-revision human approval authorizes planning.
+Design approval is not rollout permission. This human brief is distinct from
+the later post-implementation pre-mortem.
 
 ### Required default-off feature flags
 

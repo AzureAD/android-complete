@@ -10,9 +10,11 @@ user-invokable: false
 
 Read `.github/skills/feature-planner/references/planning-standards.md` and
 `.github/skills/feature-planner/references/pbi-template.md`.
-Use the supplied approved requirements, design/evidence packet, repository
-configuration, and schema. Cover every requirement with self-contained,
-single-repository PBIs, concrete tests, and an acyclic dependency graph.
+Use the supplied approved requirements, design/evidence packet, and repository
+configuration. Return a concise Markdown plan narrative followed by a trailing
+fenced JSON block for the repo-targeted PBI list (or direct JSON when requested).
+Cover every requirement with self-contained, single-repository PBIs, concrete
+tests, and an acyclic dependency graph.
 
 ## Mandatory Planning Contracts
 
