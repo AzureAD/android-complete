@@ -2906,8 +2906,8 @@ test("structured Repository evidence uses native Markdown + metadata fence while
     const packet = await runCodeFeature(ctx, { verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }) });
 
     assert.equal("schema" in ctx.calls[0].options, false, "Repository evidence omits JSON schema in structured mode");
-    assert.ok(ctx.calls[1].options.schema, "Code builder keeps compact JSON schema");
-    assert.ok(ctx.calls[2].options.schema, "Independent code reviewer keeps compact JSON schema");
+    assert.equal("schema" in ctx.calls[1].options, false, "Code builder omits legacy rigid JSON schema when slimSchemas is off");
+    assert.equal("schema" in ctx.calls[2].options, false, "Independent code reviewer omits legacy rigid JSON schema when slimSchemas is off");
     assert.equal(packet.recommendation, "GO to PR Review");
     assert.equal(packet.implementation.taskRevision, "plan-v2");
     assert.equal(packet.evidence.approvalVerification.verified, true);
@@ -3474,6 +3474,68 @@ test("valid zero-byte files pass validateImplementation, write to disk, and repl
         applyTargetFiles(repoDir, zeroByteImpl.targets[0].files, replayBackups);
         assert.equal(existsSync(keepPath), true);
         assert.equal(readFileSync(keepPath, "utf8"), "");
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("standalone non-slim prepareCodeFeature omits rigid schemas and accepts forgiving Markdown builder and review outputs", async () => {
+    const { prepareCodeFeature } = await import("./workflow.mjs");
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-standalone-md-"));
+    try {
+        const repoDir = path.join(tmp, "common");
+        mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "test"), { recursive: true });
+        writeFileSync(path.join(repoDir, "src", "main", "Feature.kt"), "class Feature\n", "utf8");
+        writeFileSync(path.join(repoDir, "src", "test", "FeatureTest.kt"), "class FeatureTest\n", "utf8");
+
+        const t = task();
+        t.targets = [{ ...t.targets[0], localPath: "common" }];
+        const fakeGitExec = (_cmd, args) => {
+            if (args.includes("--porcelain")) return "?? src/main/Feature.kt\n?? src/test/FeatureTest.kt\n";
+            if (args.includes("rev-parse")) return "a".repeat(40);
+            return "";
+        };
+        const builderMarkdown = [
+            "Implemented Feature.kt and FeatureTest.kt directly in the target worktree.",
+            "",
+            "```json",
+            JSON.stringify({
+                verdict: "pass",
+                testsAddedOrUpdated: ["src/test/FeatureTest.kt"],
+                pr: {
+                    title: "Add Feature",
+                    summary: "Adds Feature behind default-off flight.",
+                    testPlan: "JVM unit tests authored in FeatureTest.kt; CI executes full suite.",
+                    breakingChanges: "None",
+                    rolloutAndFlag: "Guarded behind default-off flight.",
+                },
+            }),
+            "```",
+        ].join("\n");
+        const reviewMarkdown = "VERDICT: GO\n\nAll requirements and unit tests are verified.\n\n## Findings\n- None\n";
+
+        const ctx = context([evidence(t), builderMarkdown, reviewMarkdown], t, {
+            workspaceRoot: tmp,
+            slimSchemas: false,
+            verifyPrerequisites: false,
+            applyToWorkspace: false,
+            manageWorkspace: false,
+        });
+        const result = await prepareCodeFeature(ctx, {
+            exec: fakeGitExec,
+            verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }),
+        });
+
+        assert.equal(result.recommendation, "publication-ready");
+        assert.equal("schema" in ctx.calls[1].options, false, "Standalone builder omits rigid JSON schema");
+        assert.equal("schema" in ctx.calls[2].options, false, "Standalone reviewer omits rigid JSON schema");
+        assert.deepEqual(
+            result.implementation.targets[0].files.map((f) => f.path).sort(),
+            ["src/main/Feature.kt", "src/test/FeatureTest.kt"],
+        );
+        assert.deepEqual(result.implementation.targets[0].testsAddedOrUpdated, ["src/test/FeatureTest.kt"]);
     } finally {
         rmSync(tmp, { recursive: true, force: true });
     }
