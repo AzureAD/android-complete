@@ -149,14 +149,22 @@ def test_board_snapshot_top_cards_octagon_gate_and_phase_colors():
         ),
     )
     st.set_step("bug_bash", "ui_test_status", StepState(status="done"))
+    st.set_step(
+        "bug_bash",
+        "activate_chat",
+        StepState(status="done", data={"chat_id": "19:meeting_TESTCHAT@thread.v2"}),
+    )
     snap_bb = board_view.build_board_snapshot(Orchestrator(CONFIG, st, as_of=date(2026, 12, 10)))
     tc_bb = snap_bb["top_cards"]
     assert tc_bb["orchestrator_pipeline"]["chip"]["text"] == "Parked"
+    assert tc_bb["bug_bash_suites"]["title"] == "Bug Bash"
     assert tc_bb["bug_bash_suites"]["chip"]["text"] == "Results Filled"
     assert tc_bb["bug_bash_suites"]["broker"]["label"] == "Broker #3848674 ↗"
     assert "planId=3848674" in tc_bb["bug_bash_suites"]["broker"]["url"]
     assert tc_bb["bug_bash_suites"]["auth"]["label"] == "Auth #3848787 ↗"
     assert "suiteId=3848787" in tc_bb["bug_bash_suites"]["auth"]["url"]
+    assert tc_bb["bug_bash_suites"]["chat"]["label"] == "💬 Teams Chat ↗"
+    assert "https://teams.microsoft.com/l/chat/19%3Ameeting_TESTCHAT%40thread.v2/0" in tc_bb["bug_bash_suites"]["chat"]["url"]
     assert "sub_links" not in tc_bb["bug_bash_suites"]
 
     p2 = next(p for p in snap["phases"] if p["id"] == "build_verify")

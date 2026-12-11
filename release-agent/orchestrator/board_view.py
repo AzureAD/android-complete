@@ -235,7 +235,9 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         "sub": " · ".join(suite_parts) if suite_parts else (ui_rec.note[:48] if ui_rec.note else "Depends on Auth ECS"),
     }
 
-    # 5. Bug Bash Test Suites (Broker Test Plan + Authenticator Release/Manual/Automated Suites)
+    # 5. Bug Bash (Broker Test Plan, Authenticator Suite & Bound Teams Meeting Chat)
+    from urllib.parse import parse_qs, quote, unquote, urlparse
+
     broker_rec = st.get_step("bug_bash", "clone_plans_broker")
     broker_data = broker_rec.data if isinstance(broker_rec.data, dict) else {}
     broker_plan_id = broker_data.get("plan_id")
@@ -296,13 +298,47 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     else:
         bb_chip = {"text": "Pending", "tone": "muted"}
 
+    chat_rec = st.get_step("bug_bash", "activate_chat")
+    chat_data = chat_rec.data if isinstance(chat_rec.data, dict) else {}
+    bound_chat_id = str(chat_data.get("chat_id") or "").strip()
+    meeting_meta = chat_data.get("meeting") if isinstance(chat_data.get("meeting"), dict) else {}
+    invite_rec = st.get_step("bug_bash", "send_invite")
+    if bound_chat_id and chat_rec.status == "done":
+        explicit_link = str(meeting_meta.get("chat_link") or "").strip()
+        if explicit_link.startswith("https://"):
+            bb_chat_url = explicit_link
+        else:
+            tid = "72f988bf-86f1-41af-91ab-2d7cd011db47"
+            join_u = str(meeting_meta.get("join_url") or (chat_data.get("invite") or {}).get("join_url") or "")
+            if join_u:
+                try:
+                    ctx_raw = (parse_qs(urlparse(join_u).query).get("context") or [""])[0]
+                    if ctx_raw:
+                        import json as _json
+                        tid = str(_json.loads(unquote(ctx_raw)).get("Tid") or tid)
+                except Exception:  # noqa: BLE001
+                    pass
+            bb_chat_url = f"https://teams.microsoft.com/l/chat/{quote(bound_chat_id, safe='')}/0?tenantId={quote(tid, safe='')}"
+        bb_chat_chip = {
+            "label": "💬 Teams Chat ↗",
+            "tone": "ok",
+            "url": bb_chat_url,
+        }
+    elif chat_rec.status == "blocked":
+        bb_chat_chip = {"label": "Chat: Blocked", "tone": "danger", "url": None}
+    elif invite_rec.status == "done":
+        bb_chat_chip = {"label": "Chat: Activate", "tone": "active", "url": None}
+    else:
+        bb_chat_chip = {"label": "Chat: Pending", "tone": "muted", "url": None}
+
     card_bug_bash = {
         "id": "bug_bash_suites",
-        "title": "Bug Bash Test Suites",
+        "title": "Bug Bash",
         "chip": bb_chip,
         "broker": bb_broker_chip,
         "auth": bb_auth_chip,
-        "sub": "Awaiting Phase 3" if not (broker_plan_id or auth_suite_id) else "",
+        "chat": bb_chat_chip,
+        "sub": "Awaiting Phase 3" if not (broker_plan_id or auth_suite_id or bound_chat_id) else "",
     }
 
     # 6. SDK & App Versions (Broker, MSAL, Common, Auth App)
