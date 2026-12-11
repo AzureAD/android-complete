@@ -138,20 +138,32 @@ def _compile_handler(step: StepDefinition, module: object | None) -> StepHandler
     if hasattr(module, "REQUIRES_APPROVAL"):
         raise WorkflowConfigError(
             f"Step {step.key} defines obsolete boolean REQUIRES_APPROVAL; "
-            "use KIND = 'checked_write' for reviewed writes or KIND = 'gate' for approval gates."
+            "use KIND = 'approval_write' for reviewed writes or KIND = 'approval_gate' for gates."
         )
-    expected_kind = {
-        StepKind.AUTO: "agent",
-        StepKind.EXTERNAL: "checked_write" if step.is_checked_write else "external",
-        StepKind.HUMAN_ACTION: "human",
-        StepKind.ATTESTATION: "attest",
-        StepKind.APPROVAL_GATE: "gate",
+    allowed_kinds = {
+        StepKind.AUTO: ("auto_step", "agent"),
+        StepKind.EXTERNAL: (
+            ("approval_write", "checked_write")
+            if step.is_checked_write
+            else ("auto_write", "auto_notify", "external")
+        ),
+        StepKind.HUMAN_ACTION: ("human_action", "human"),
+        StepKind.ATTESTATION: ("human_attest", "attest"),
+        StepKind.APPROVAL_GATE: ("approval_gate", "gate"),
     }[step.kind]
     actual_kind = getattr(module, "KIND", None)
-    if actual_kind != expected_kind:
+    if actual_kind not in allowed_kinds:
         raise WorkflowConfigError(
             f"Step {step.key} kind {step.kind.value!r} requires module KIND "
-            f"{expected_kind!r}, got {actual_kind!r}."
+            f"{allowed_kinds[0]!r}, got {actual_kind!r}."
+        )
+    if actual_kind == "auto_write" and not step.write_command:
+        raise WorkflowConfigError(
+            f"Step {step.key} KIND='auto_write' requires an AUTO_WRITE_COMMANDS write_command."
+        )
+    if actual_kind == "auto_notify" and step.write_command:
+        raise WorkflowConfigError(
+            f"Step {step.key} KIND='auto_notify' cannot declare write_command {step.write_command!r}."
         )
     schemas = _compile_parameters(step, module)
     build = _bound_callable(module, step, HookRole.BUILD, schemas)
@@ -172,9 +184,15 @@ def _compile_handler(step: StepDefinition, module: object | None) -> StepHandler
             )
     evidence, writes = _compile_authority(step, module)
 
-    notification = getattr(module, "NOTIFICATION", False)
-    if not isinstance(notification, bool):
-        raise WorkflowConfigError(f"Step {step.key} NOTIFICATION must be a boolean.")
+    if hasattr(module, "NOTIFICATION"):
+        raw_notif = getattr(module, "NOTIFICATION")
+        if type(raw_notif) is not bool:
+            raise WorkflowConfigError(f"Step {step.key} NOTIFICATION must be a boolean.")
+        if actual_kind == "auto_notify" and raw_notif is False:
+            raise WorkflowConfigError(f"Step {step.key} KIND='auto_notify' cannot set NOTIFICATION=False.")
+        notification = raw_notif
+    else:
+        notification = actual_kind == "auto_notify"
     if notification and step.requires_approval:
         raise WorkflowConfigError(
             f"Step {step.key} NOTIFICATION=True cannot be combined with approval-gated kinds."

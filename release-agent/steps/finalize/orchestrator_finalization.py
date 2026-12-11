@@ -11,7 +11,7 @@ from orchestrator.step_context import MISSING
 from tools import pipelines as P
 
 ID = "orchestrator_finalization"
-KIND = "agent"
+KIND = "auto_step"
 NAME = "Monitor Release Orchestrator to 'Publish GitHub Release Notes'"
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"

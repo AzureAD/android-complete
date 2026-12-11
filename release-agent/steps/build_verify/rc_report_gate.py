@@ -7,7 +7,7 @@ from steps.build_verify.rc_report import evaluate_rc_three_leg_state
 
 ID = "rc_report_gate"
 NAME = "Decide RC quality gate after reviewing report"
-KIND = "gate"
+KIND = "approval_gate"
 
 
 def build(context):

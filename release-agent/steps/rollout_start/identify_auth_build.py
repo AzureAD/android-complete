@@ -11,7 +11,7 @@ from orchestrator.step_context import MISSING
 from tools.pipelines import auth_build_url
 
 ID = "identify_auth_build"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Identify final Authenticator build'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"

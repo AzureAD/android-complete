@@ -15,7 +15,7 @@ from tools.pipelines import ENGINEERING_ORG, ENGINEERING_PROJECT
 from tools.coordinates import coords
 
 ID = "cron"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify Calendar Checker scheduled'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"

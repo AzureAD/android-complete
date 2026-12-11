@@ -23,7 +23,7 @@ from orchestrator.step_context import MISSING
 
 EVIDENCE = (OwnStepData(),)
 ID = "localization_pr"
-KIND = "agent"
+KIND = "auto_step"
 NAME = "Verify localization PR & merge status"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"

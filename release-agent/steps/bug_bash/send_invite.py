@@ -47,11 +47,10 @@ from tools import testplans as T
 from tools.pipelines.auth_app import auth_build_url
 
 ID = "send_invite"
-KIND = "external"
+KIND = "auto_notify"
 NAME = 'Schedule Bug Bash + send Teams invite'
 REQUIRED_TOOLS = ('workiq',)
 MANUAL_RESULT = True
-NOTIFICATION = True
 
 # The real invite recipients (the Azure Identity Android SDK / Android Identity team DL +
 # the Dublin CIAM alias). Redirect for a test with the `send_to` knob.

@@ -25,7 +25,7 @@ from tools.pipelines import AUTH_ORG, AUTH_PROJECT, AUTH_UI_PASS_THRESHOLD, AUTH
 
 EVIDENCE = (PipelineScope(PipelineSlot.AUTH),)
 ID = "auth_ecs"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify Authenticator ECS APK build'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"

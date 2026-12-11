@@ -6,7 +6,7 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "signoff_start"
-KIND = "external"
+KIND = "auto_write"
 NAME = 'Start Release Sign Off'
 REQUIRED_TOOLS = ('az',)
 WRITE_COMMAND = "start-release-signoff"

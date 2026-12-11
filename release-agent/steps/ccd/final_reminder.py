@@ -21,10 +21,9 @@ from steps.lib import templating as T
 from steps.lib.context import release_ctx, resolve_recipients
 
 ID = "final_reminder"
-KIND = "external"
+KIND = "auto_notify"
 NAME = 'CCD final code-complete reminder (email)'
 REQUIRED_TOOLS = ('workiq',)
-NOTIFICATION = True
 
 @dataclass(frozen=True)
 class BuildParameters:

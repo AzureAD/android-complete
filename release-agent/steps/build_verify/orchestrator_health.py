@@ -36,7 +36,7 @@ from orchestrator.authority import PipelineScope, PipelineSlot, VersionEvidence
 
 EVIDENCE = (PipelineScope(PipelineSlot.ORCHESTRATOR), VersionEvidence())
 ID = "orchestrator_health"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify Release Orchestrator health (parked at Remove RC Tags)'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"

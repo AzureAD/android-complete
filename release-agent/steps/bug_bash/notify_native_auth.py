@@ -38,10 +38,9 @@ from steps.bug_bash.send_invite import sent_notification, source_matches, gate_p
 from orchestrator.step_context import MISSING
 
 ID = "notify_native_auth"
-KIND = "external"
+KIND = "auto_notify"
 NAME = 'Notify the Native Auth release engineer'
 REQUIRED_TOOLS = ('microsoft_teams', 'workiq')
-NOTIFICATION = True
 
 @dataclass(frozen=True)
 class BuildParameters:

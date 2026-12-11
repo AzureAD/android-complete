@@ -30,7 +30,7 @@ from orchestrator.authority import WriteOperation
 
 WRITES = (WriteOperation.ONEAUTH_WRITE_ACCESS,)
 ID = "oneauth_access"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify OneAuth write access (create a probe branch)'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "idempotent"

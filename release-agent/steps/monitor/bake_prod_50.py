@@ -9,7 +9,7 @@ from tools import pipelines as P
 from tools.coordinates import coords
 
 ID = "bake_prod_50"
-KIND = "agent"
+KIND = "auto_step"
 NAME = "Monitor 50% Production bake (2 biz days + >=15% adoption)"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"

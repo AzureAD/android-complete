@@ -14,7 +14,7 @@ from orchestrator import schedule
 from orchestrator.step_context import MISSING
 
 ID = "breaking"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Detect BREAKING-OneAuth + draft comms'
 REQUIRED_TOOLS = ('gh',)
 EFFECT_MODE = "read_only"

@@ -22,10 +22,9 @@ from steps.lib.context import release_ctx, resolve_chat_target, SELF_CHAT_ID
 from tools.coordinates import coords
 
 ID = "pr_reminder"
-KIND = "external"
+KIND = "auto_notify"
 NAME = 'Remind Code Reviews chat of the CCD PR-merge deadline'
 REQUIRED_TOOLS = ('workiq',)
-NOTIFICATION = True
 
 # Step config (co-located). Posts to the real "Code reviews" chat (redirect for
 # tests via send_to). Eligible as soon as Phase 1 opens on Code Complete Day.

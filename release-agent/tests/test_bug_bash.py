@@ -926,7 +926,7 @@ def test_activate_chat_composes_needs_skill():
     assert "Chat with participants" in prompt and "Copy link" in prompt
     assert "--chat-link" in prompt and "--confirm-activated" in prompt
     assert "record-bugbash-chat --release 2026-08" in prompt
-    assert _steps.get_step("bug_bash", "activate_chat").KIND == "human"
+    assert _steps.get_step("bug_bash", "activate_chat").KIND == "human_action"
 
 
 
@@ -999,7 +999,7 @@ def test_notify_native_auth_composes_needs_skill():
     assert "confirmation" in out["payload"]["content"].lower()
     assert "deliver-step --release 2026-08" in out["payload"]["_gather"]["instructions"]
     assert "release-engineer-schedule" in out["payload"]["_gather"]["schedule_doc"]
-    assert _steps.get_step("bug_bash", "notify_native_auth").KIND == "external"
+    assert _steps.get_step("bug_bash", "notify_native_auth").KIND == "auto_notify"
 
 
 
@@ -1038,7 +1038,7 @@ def test_native_auth_signoff_is_owner_attestation():
     from orchestrator.outcomes import as_dict
     from orchestrator.state import StepState
     mod = _steps.get_step("bug_bash", "native_auth_signoff")
-    assert mod.KIND == "attest"
+    assert mod.KIND == "human_attest"
     # Missing release-specific notification evidence cannot support sign-off.
     st = _na_state()
     out = as_dict(_invoke(mod.build, st))
@@ -1147,7 +1147,7 @@ def test_bugbash_updates_composes_needs_skill():
     assert out["notification"]["completion"]["data"]["posts_sent"] == 1
     assert "August 2026 Bug Bash" in out["payload"]["content"]
     assert out["record_as"] == "bugbash_updates" and out["outbound"] is True
-    assert _steps.get_step("bug_bash", "bugbash_updates").KIND == "external"
+    assert _steps.get_step("bug_bash", "bugbash_updates").KIND == "auto_notify"
     assert _steps.get_step("bug_bash", "bugbash_updates").POLLABLE is True
 
 

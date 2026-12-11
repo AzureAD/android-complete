@@ -39,7 +39,7 @@ from orchestrator.authority import OwnStepData, BrokerPlanEvidence, WriteOperati
 EVIDENCE = (OwnStepData(), BrokerPlanEvidence())
 WRITES = (WriteOperation.ENSURE_BROKER_PLAN,)
 ID = "clone_plans_broker"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Build Broker test plan (manual suites + failure triage by flight/category)'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "transactional"

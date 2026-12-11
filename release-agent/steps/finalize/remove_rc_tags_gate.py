@@ -19,7 +19,7 @@ from tools.pipelines import ORCH_PARK_STAGE_ID
 
 WRITES = (WriteOperation.SUBMIT_PIPELINE_APPROVAL,)
 ID = "remove_rc_tags_gate"
-KIND = "gate"
+KIND = "approval_gate"
 NAME = "Approve 'Remove RC Tags' gate"
 REQUIRED_TOOLS = ('az',)
 STAGE_ID = ORCH_PARK_STAGE_ID

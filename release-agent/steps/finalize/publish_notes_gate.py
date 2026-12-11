@@ -19,7 +19,7 @@ from tools.pipelines import ORCH_NOTES_STAGE_ID
 
 WRITES = (WriteOperation.SUBMIT_PIPELINE_APPROVAL,)
 ID = "publish_notes_gate"
-KIND = "gate"
+KIND = "approval_gate"
 NAME = "Approve 'Publish GitHub Release Notes' gate"
 REQUIRED_TOOLS = ('az',)
 APPROVAL_COMMAND = "approve-orchestrator-gate"

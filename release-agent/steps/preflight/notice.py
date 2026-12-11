@@ -14,10 +14,9 @@ from steps.lib import templating as T
 from steps.lib.context import release_ctx, resolve_recipients
 
 ID = "notice"
-KIND = "external"
+KIND = "auto_notify"
 NAME = 'Send early release notice'
 REQUIRED_TOOLS = ('workiq',)
-NOTIFICATION = True
 
 @dataclass(frozen=True)
 class BuildParameters:

@@ -24,7 +24,7 @@ from orchestrator.step_context import MISSING
 from tools import prs as PR
 
 ID = "integ_prs_merged"
-KIND = "agent"
+KIND = "auto_step"
 NAME = "Verify freeze & release-integration PRs merged"
 REQUIRED_TOOLS = ("gh", "az")
 EFFECT_MODE = "read_only"

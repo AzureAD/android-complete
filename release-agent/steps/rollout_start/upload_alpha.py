@@ -5,7 +5,7 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "upload_alpha"
-KIND = "external"
+KIND = "auto_write"
 NAME = 'Start Upload Alpha - Google Play'
 REQUIRED_TOOLS = ('az',)
 WRITE_COMMAND = "start-upload-alpha"

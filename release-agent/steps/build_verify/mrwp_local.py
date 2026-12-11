@@ -18,7 +18,7 @@ from orchestrator.authority import PipelineScope, PipelineSlot
 
 EVIDENCE = (PipelineScope(PipelineSlot.LOCAL),)
 ID = "mrwp_local"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify MRWP (Local) ran to completion + tests'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"

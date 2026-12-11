@@ -34,7 +34,7 @@ from orchestrator.step_context import MISSING
 from tools.coordinates import coords
 
 ID = "wiki_payload"
-KIND = "external"
+KIND = "auto_write"
 NAME = 'Create/update the release payload wiki page'
 REQUIRED_TOOLS = ('az',)
 WRITE_COMMAND = "create-payload-wiki"

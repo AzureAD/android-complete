@@ -38,7 +38,7 @@ from orchestrator.authority import WriteOperation
 
 WRITES = (WriteOperation.CREATE_LIGHTWEIGHT_TAG,)
 ID = "tag_authenticator"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Tag the Authenticator release commit'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "idempotent"

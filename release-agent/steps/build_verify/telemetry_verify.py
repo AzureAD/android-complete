@@ -26,7 +26,7 @@ from orchestrator.outcomes import Blocked, Done
 from orchestrator.step_context import MISSING
 
 ID = "telemetry_verify"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify bug-bash telemetry in Kusto'
 REQUIRED_TOOLS = ('kusto',)
 EFFECT_MODE = "read_only"

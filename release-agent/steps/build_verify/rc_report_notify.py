@@ -12,10 +12,9 @@ from orchestrator.step_context import StepContext
 from steps.build_verify import rc_report as R, _rc_report_rendering as H
 
 ID = "rc_report_notify"
-KIND = "external"
+KIND = "auto_notify"
 NAME = 'Send RC verification report to release owner'
 REQUIRED_TOOLS = ('workiq',)
-NOTIFICATION = True
 
 
 def _auth_summary(model: dict, auth: dict) -> str:

@@ -5,7 +5,7 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "upload_whats_new"
-KIND = "external"
+KIND = "auto_write"
 NAME = "Start Upload What's New"
 REQUIRED_TOOLS = ('az',)
 WRITE_COMMAND = "start-upload-whats-new"

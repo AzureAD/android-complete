@@ -21,7 +21,7 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "verify_alpha_uploaded"
-KIND = "agent"
+KIND = "auto_step"
 NAME = "Verify Alpha APK upload succeeded"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"

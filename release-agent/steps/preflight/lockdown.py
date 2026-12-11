@@ -22,7 +22,7 @@ from orchestrator.outcomes import Done, Blocked
 from tools import ccoa as CCOA
 
 ID = "lockdown"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Detect lockdown/holiday overlap'
 EFFECT_MODE = "read_only"
 REQUIRED_TOOLS = ('az',)

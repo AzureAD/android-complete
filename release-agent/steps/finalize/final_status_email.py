@@ -16,10 +16,9 @@ from orchestrator.step_context import MISSING
 
 STATUS_EMAIL = True
 ID = "final_status_email"
-KIND = "external"
+KIND = "auto_notify"
 NAME = 'Send the closing partner status email'
 REQUIRED_TOOLS = ('workiq',)
-NOTIFICATION = True
 
 def _sdk_changelogs(context) -> dict[str, list[dict]]:
     from orchestrator import status_email as SE

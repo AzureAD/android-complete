@@ -14,7 +14,7 @@ from steps.bug_bash.send_invite import delivered_invite, gate_preconditions
 from tools.bugbash_meeting import meeting_chat_id, manual_matches, native_matches
 
 ID = "activate_chat"
-KIND = "human"
+KIND = "human_action"
 NAME = 'Activate the Bug Bash meeting chat + store its id'
 REQUIRED_TOOLS = ('workiq', 'microsoft_teams')
 

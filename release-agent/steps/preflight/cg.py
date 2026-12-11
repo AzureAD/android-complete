@@ -14,7 +14,7 @@ from tools.coordinates import coords
 from orchestrator.step_context import MISSING
 
 ID = "cg"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Report critical CG alerts'
 REQUIRED_TOOLS = ('gh',)
 EFFECT_MODE = "read_only"

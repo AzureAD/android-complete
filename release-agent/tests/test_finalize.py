@@ -933,7 +933,7 @@ def test_tag_authenticator_creates_tag():
     assert seen["build_id"] == "177976153"
     # tags the built commit with the bare version (NO 'v' prefix) in the auth repo
     assert seen["create"] == ("AD-MFA-phonefactor-phoneApp-android", "6.2608.5658", _TA_COMMIT)
-    assert TA.KIND == "agent"
+    assert TA.KIND == "auto_step"
 
 
 

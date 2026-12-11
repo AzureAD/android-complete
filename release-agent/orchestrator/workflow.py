@@ -24,7 +24,26 @@ class WorkflowConfigError(ValueError):
     """The workflow configuration cannot form a deterministic state machine."""
 
 
+CANONICAL_STEP_KINDS = frozenset({
+    "auto_step",
+    "auto_write",
+    "auto_notify",
+    "human_action",
+    "human_attest",
+    "approval_write",
+    "approval_gate",
+})
+
 _MODULE_KIND_TO_STEP_KIND = {
+    # Canonical kinship-prefixed kinds used by all production step modules (`steps/<phase>/<step>.py`)
+    "auto_step": "auto",
+    "auto_write": "external",
+    "auto_notify": "external",
+    "human_action": "human_action",
+    "human_attest": "attestation",
+    "approval_write": "external",
+    "approval_gate": "approval_gate",
+    # Legacy short aliases accepted only for synthetic SimpleNamespace mocks in unit tests
     "agent": "auto",
     "external": "external",
     "checked_write": "external",
@@ -176,6 +195,14 @@ class StepDefinition:
     @property
     def is_human_action(self) -> bool:
         return self.kind in (StepKind.HUMAN_ACTION, StepKind.ATTESTATION)
+
+    @property
+    def family(self) -> str:
+        if self.requires_approval:
+            return "approval"
+        if self.is_human_action:
+            return "human"
+        return "auto"
 
 
 @dataclass(frozen=True)

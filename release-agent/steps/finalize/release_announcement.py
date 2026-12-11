@@ -35,10 +35,9 @@ from orchestrator.step_context import MISSING
 from tools.coordinates import coords
 
 ID = "release_announcement"
-KIND = "external"
+KIND = "auto_notify"
 NAME = "Announce the release in the 'General' Teams channel"
 REQUIRED_TOOLS = ('microsoft_teams',)
-NOTIFICATION = True
 
 # The "General" channel used to sync release plans between Android DevX and partner teams.
 _ANNOUNCE = coords.team("general_announce")

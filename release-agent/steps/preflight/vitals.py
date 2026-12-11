@@ -13,7 +13,7 @@ from orchestrator.step_context import StepContext
 from orchestrator.outcomes import NeedsHuman
 
 ID = "vitals"
-KIND = "attest"
+KIND = "human_attest"
 NAME = 'Confirm Play Console vitals & policy status reviewed'
 REQUIRED_TOOLS = ()
 

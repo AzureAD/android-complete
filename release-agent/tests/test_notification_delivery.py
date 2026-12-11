@@ -711,7 +711,7 @@ def test_outbound_notification_steps_declare_contract():
                    and node.value in D.TRANSPORTS for node in ast.walk(tree)):
             continue
         module = steps.get_step(path.parent.name, path.stem)
-        assert module and module.NOTIFICATION, str(path)
+        assert module and module.KIND == "auto_notify", str(path)
         found.append(path.stem)
     assert len(found) >= 10
 

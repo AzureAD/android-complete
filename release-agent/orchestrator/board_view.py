@@ -448,9 +448,11 @@ def _recommended_skills(phase_id: str, step_id: str, top_cards: dict[str, Any], 
 
 
 def _classify_step_type(s_def, handler) -> dict[str, Any]:
-    """Pure contract-driven step classification (4 archetypes, zero step-key exceptions)."""
+    """Pure contract-driven step classification (3 kinship families: auto_*, human_*, approval_*)."""
     if s_def.is_gate:
         return {
+            "step_family": "approval",
+            "step_kind": "approval_gate",
             "step_type": "approval_gate",
             "step_type_label": "Approval Gate (Owner Decision)",
             "step_type_short": "Gate",
@@ -458,26 +460,34 @@ def _classify_step_type(s_def, handler) -> dict[str, Any]:
         }
     if s_def.is_human_action or s_def.kind == StepKind.ATTESTATION:
         return {
+            "step_family": "human",
+            "step_kind": "human_attest" if s_def.kind == StepKind.ATTESTATION else "human_action",
             "step_type": "human_action",
             "step_type_label": "Owner Action / Attestation",
             "step_type_short": "Manual",
             "auto_drainable": False,
         }
-    if s_def.requires_approval and (s_def.write_command or handler.notification):
+    if s_def.is_checked_write:
         return {
+            "step_family": "approval",
+            "step_kind": "approval_write",
             "step_type": "checked_write",
-            "step_type_label": "Checked Write (Approval Required)",
+            "step_type_label": "Approval Write (Preview & Sign-Off)",
             "step_type_short": "Write",
             "auto_drainable": False,
         }
     if handler.notification:
         return {
+            "step_family": "auto",
+            "step_kind": "auto_notify",
             "step_type": "auto_notification",
             "step_type_label": "Auto Notification (Auto-Drain)",
             "step_type_short": "Notify",
             "auto_drainable": True,
         }
     return {
+        "step_family": "auto",
+        "step_kind": "auto_write" if s_def.write_command else "auto_step",
         "step_type": "automated",
         "step_type_label": "Automated Step (Auto-Drain)",
         "step_type_short": "Auto",
@@ -1122,6 +1132,8 @@ def build_board_snapshot(
                 "id": sid,
                 "name": s_def.name,
                 "kind": s_def.kind.value,
+                "step_family": type_meta["step_family"],
+                "step_kind": type_meta["step_kind"],
                 "step_type": type_meta["step_type"],
                 "step_type_label": type_meta["step_type_label"],
                 "step_type_short": type_meta["step_type_short"],

@@ -188,7 +188,7 @@ def test_external_steps_forbid_obsolete_requires_approval_flag_and_bound_error_m
     import steps as steps_pkg
     from orchestrator import render
     from orchestrator.command_catalog import AUTO_WRITE_COMMANDS, CHECKED_WRITE_COMMANDS
-    from orchestrator.workflow import normalize_workflow_config
+    from orchestrator.workflow import CANONICAL_STEP_KINDS, normalize_workflow_config
 
     raw = normalize_workflow_config(yaml.safe_load(open(CONFIG, encoding="utf-8")))
     for phase in raw["phases"]:
@@ -201,11 +201,17 @@ def test_external_steps_forbid_obsolete_requires_approval_flag_and_bound_error_m
                 assert not hasattr(mod, "REQUIRES_APPROVAL"), (
                     f"{phase['id']}.{step['id']} module still defines obsolete REQUIRES_APPROVAL"
                 )
+                assert not hasattr(mod, "NOTIFICATION"), (
+                    f"{phase['id']}.{step['id']} module still defines obsolete NOTIFICATION boolean (use KIND='auto_notify')"
+                )
+                assert getattr(mod, "KIND", None) in CANONICAL_STEP_KINDS, (
+                    f"{phase['id']}.{step['id']} must use a canonical kinship KIND in {sorted(CANONICAL_STEP_KINDS)}, got {getattr(mod, 'KIND', None)!r}"
+                )
                 wc = getattr(mod, "WRITE_COMMAND", None)
                 if wc in CHECKED_WRITE_COMMANDS:
-                    assert getattr(mod, "KIND", None) == "checked_write"
+                    assert getattr(mod, "KIND", None) == "approval_write"
                 elif wc in AUTO_WRITE_COMMANDS:
-                    assert getattr(mod, "KIND", None) == "external"
+                    assert getattr(mod, "KIND", None) == "auto_write"
 
     st = ReleaseState(
         release_id="2026-11", ccd="2026-11-20", ccd_source="manual",

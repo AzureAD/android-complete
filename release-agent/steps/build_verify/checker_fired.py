@@ -23,7 +23,7 @@ from orchestrator.authority import PipelineScope, PipelineSlot
 
 EVIDENCE = (PipelineScope(PipelineSlot.CHECKER),)
 ID = "checker_fired"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify Code Complete Checker fired the release'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"

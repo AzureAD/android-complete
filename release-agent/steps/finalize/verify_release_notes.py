@@ -30,7 +30,7 @@ from orchestrator.step_context import MISSING
 from steps.finalize import integ_prs as IP
 
 ID = "verify_release_notes"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify GitHub release notes (Broker + MSAL + Common)'
 REQUIRED_TOOLS = ('gh',)
 EFFECT_MODE = "read_only"

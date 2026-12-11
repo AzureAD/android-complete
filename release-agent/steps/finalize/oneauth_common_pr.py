@@ -33,7 +33,7 @@ from orchestrator.step_context import MISSING
 from tools import oneauth as OA
 
 ID = "oneauth_common_pr"
-KIND = "external"
+KIND = "auto_write"
 NAME = 'Ingest published Common into OneAuth (PR to dev)'
 REQUIRED_TOOLS = ('az',)
 WRITE_COMMAND = "create-oneauth-common-pr"

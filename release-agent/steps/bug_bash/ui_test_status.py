@@ -55,7 +55,7 @@ EVIDENCE = (OwnStepData(), UIFailureContribution("bug_bash.ui_failures"))
 WRITES = (WriteOperation.FILL_AUTH_UI_RESULTS, WriteOperation.FILL_UI_AUTOMATION_RESULTS,
           WriteOperation.SET_POINT_TESTERS, WriteOperation.FILL_AUTH_MONTHLY)
 ID = "ui_test_status"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Fill current-RC automation results and failure triage'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "idempotent"

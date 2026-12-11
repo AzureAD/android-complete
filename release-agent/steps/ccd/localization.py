@@ -48,7 +48,7 @@ from orchestrator import schedule
 from tools.coordinates import coords
 
 ID = "localization"
-KIND = "external"
+KIND = "auto_write"
 NAME = 'Trigger localization pipeline (OneLoc)'
 REQUIRED_TOOLS = ('az',)
 REPEATABLE = True

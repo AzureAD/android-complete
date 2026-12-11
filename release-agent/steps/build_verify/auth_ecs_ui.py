@@ -28,7 +28,7 @@ from tools.pipelines import AUTH_ORG, AUTH_PROJECT
 
 EVIDENCE = (PipelineScope(PipelineSlot.AUTH_UI),)
 ID = "auth_ecs_ui"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify Authenticator ECS UI tests'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"

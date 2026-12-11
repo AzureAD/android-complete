@@ -74,13 +74,12 @@ from steps.bug_bash.activate_chat import stored_chat_id, chat_state_matches
 from steps.bug_bash.ui_results import completed_result
 
 ID = "bugbash_updates"
-KIND = "external"
+KIND = "auto_notify"
 NAME = 'Post bug-bash progress updates (active until marked complete)'
 REQUIRED_TOOLS = ('az', 'workiq')
 REPEATABLE = True
 POLLABLE = True
 LONG_RUNNING_IN_FLIGHT = True
-NOTIFICATION = True
 
 BROKER_SUITE_NAME = "Manual Tests (Android Broker)"
 

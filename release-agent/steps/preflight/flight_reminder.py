@@ -21,10 +21,9 @@ from steps.lib.context import release_ctx, resolve_chat_target, SELF_CHAT_ID
 from tools.coordinates import coords
 
 ID = "flight_reminder"
-KIND = "external"
+KIND = "auto_notify"
 NAME = 'Send feature-owner reminders (flights · strings · flag-freeze)'
 REQUIRED_TOOLS = ('workiq',)
-NOTIFICATION = True
 
 # Step config (co-located). Target resolved via `config/environment.yaml` active profile.
 _CHAT = coords.team("android_core")

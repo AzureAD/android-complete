@@ -76,7 +76,7 @@ def _record(orch, args, step, status, summary, *, url=None):
 
 
 def _is_checked_write(step) -> bool:
-    return getattr(step, "KIND", None) == "checked_write"
+    return getattr(step, "KIND", None) in ("approval_write", "checked_write")
 
 
 def _plan_stage_start(

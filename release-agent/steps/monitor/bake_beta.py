@@ -8,7 +8,7 @@ from steps.monitor._ring_bake import build_ring_bake
 from tools import pipelines as P
 
 ID = "bake_beta"
-KIND = "agent"
+KIND = "auto_step"
 NAME = "Monitor 100% Beta bake (2 biz days)"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"

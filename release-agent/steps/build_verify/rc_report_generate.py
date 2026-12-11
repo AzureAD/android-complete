@@ -17,7 +17,7 @@ from steps.build_verify import rc_report as R
 
 EVIDENCE = (OwnStepData(),)
 ID = "rc_report_generate"
-KIND = "agent"
+KIND = "auto_step"
 NAME = "Generate RC verification report"
 REQUIRED_TOOLS = ()
 EFFECT_MODE = "read_only"

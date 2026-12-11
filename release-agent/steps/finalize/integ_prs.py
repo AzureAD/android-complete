@@ -37,7 +37,7 @@ from tools import pipelines as PL
 from tools.coordinates import coords
 
 ID = "integ_prs"
-KIND = "external"
+KIND = "auto_write"
 NAME = 'Auto-create integration PRs'
 REQUIRED_TOOLS = ('gh', 'az')
 POLLABLE = True

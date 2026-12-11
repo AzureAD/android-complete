@@ -27,7 +27,7 @@ from orchestrator.step_context import MISSING
 from tools import maven as M
 
 ID = "verify_pub"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Verify Maven Central publication (Common4j + Common + MSAL)'
 REQUIRED_TOOLS = ()
 EFFECT_MODE = "read_only"

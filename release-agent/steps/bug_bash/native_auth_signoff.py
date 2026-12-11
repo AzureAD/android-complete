@@ -21,7 +21,7 @@ from steps.bug_bash.notify_native_auth import notified_engineer
 
 
 ID = "native_auth_signoff"
-KIND = "attest"
+KIND = "human_attest"
 NAME = 'Native Auth team sign-off (attest)'
 REQUIRED_TOOLS = ()
 EVIDENCE = (OwnStepData(),)

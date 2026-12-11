@@ -29,7 +29,7 @@ EVIDENCE = (OwnStepData(),)
 WRITES = (WriteOperation.CREATE_AUTH_QUERY_SUITE, WriteOperation.CREATE_AUTH_SUITE,
           WriteOperation.ENSURE_AUTH_MONTHLY)
 ID = "clone_plans_auth"
-KIND = "agent"
+KIND = "auto_step"
 NAME = 'Create Authenticator bug-bash test suite'
 REQUIRED_TOOLS = ('az',)
 EFFECT_RETRY = True

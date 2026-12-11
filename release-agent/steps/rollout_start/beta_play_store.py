@@ -9,7 +9,7 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "beta_play_store"
-KIND = "checked_write"
+KIND = "approval_write"
 NAME = 'Start 100% Beta - Play Store (release-owner approval)'
 REQUIRED_TOOLS = ('az',)
 WRITE_COMMAND = "start-beta-play-store"
