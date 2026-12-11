@@ -777,7 +777,17 @@ def test_discover_participants_and_human_preview_summary():
                 "structuredContent": {
                     "data": {
                         "value": [
-                            {"scheduleId": "alice@microsoft.com", "availabilityView": "00200000"},
+                            {
+                                "scheduleId": "alice@microsoft.com",
+                                "availabilityView": "22222222",
+                                "scheduleItems": [
+                                    {
+                                        "start": {"dateTime": "2020-01-01T00:00:00.0000000", "timeZone": "UTC"},
+                                        "end": {"dateTime": "2035-01-01T00:00:00.0000000", "timeZone": "UTC"},
+                                        "status": "busy",
+                                    }
+                                ],
+                            },
                             {"scheduleId": "bob@microsoft.com", "availabilityView": "33333333"},
                         ]
                     }
@@ -788,6 +798,7 @@ def test_discover_participants_and_human_preview_summary():
         assert [c["upn"] for c in disc["candidates"]] == ["alice@microsoft.com", "bob@microsoft.com"]
         by_upn = {c["upn"]: c for c in disc["candidates"]}
         assert by_upn["alice@microsoft.com"]["selected"] is True
+        assert by_upn["alice@microsoft.com"]["all_day_busy"] is True
         assert by_upn["bob@microsoft.com"]["calendar_oof"] is True
         assert by_upn["bob@microsoft.com"]["selected"] is False
         excluded_upns = {e["upn"] for e in disc["excluded_auto"]}

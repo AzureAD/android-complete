@@ -469,9 +469,43 @@ def ensure_cached_roster_and_oce(
     return r_path, members, oce_upn, oce_meta
 
 
-def _probe_calendar_oof(candidate_upns: list[str], *, ccd: str | None = None, schedule_caller=None) -> tuple[set[str], dict, bool]:
+def _parse_graph_utc(dt_obj: dict | None):
+    """Parse a Graph `{dateTime, timeZone}` dict into an aware UTC datetime (or None)."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    if not isinstance(dt_obj, dict):
+        return None
+    raw = str(dt_obj.get("dateTime") or "").strip()
+    if not raw:
+        return None
+    # Trim fractional seconds beyond 6 digits (Graph emits 7 digits: .0000000)
+    if "." in raw:
+        head, tail = raw.split(".", 1)
+        frac = "".join(ch for ch in tail if ch.isdigit())[:6]
+        raw = f"{head}.{frac}" if frac else head
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        tz_name = str(dt_obj.get("timeZone") or "UTC").strip()
+        if tz_name.upper() == "UTC":
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            try:
+                dt = dt.replace(tzinfo=ZoneInfo(tz_name)).astimezone(timezone.utc)
+            except Exception:
+                dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _probe_calendar_oof(
+    candidate_upns: list[str], *, ccd: str | None = None, schedule_caller=None
+) -> tuple[set[str], set[str], dict, bool]:
     """Best-effort read-only WorkIQ `/me/calendar/getSchedule` probe to highlight engineers
-    with Out-of-Office blocks on the Bug Bash business day. Never mutates state or forces OOF."""
+    with Out-of-Office blocks (`oof_upns`) or single-event full-workday Busy blocks
+    (`all_day_busy_upns`) on the Bug Bash business day. Never mutates state or forces OOF."""
     from datetime import datetime, timezone
     from zoneinfo import ZoneInfo
     from tools import invite as I
@@ -481,6 +515,8 @@ def _probe_calendar_oof(candidate_upns: list[str], *, ccd: str | None = None, sc
     now_pt = datetime.now(timezone.utc).astimezone(tz).replace(tzinfo=None)
     bb_start, _bb_end, _note = I.schedule_bugbash(now_pt)
     day_str = bb_start.strftime("%Y-%m-%d")
+    workday_start_utc = datetime(bb_start.year, bb_start.month, bb_start.day, 9, 0, tzinfo=tz).astimezone(timezone.utc)
+    workday_end_utc = datetime(bb_start.year, bb_start.month, bb_start.day, 17, 0, tzinfo=tz).astimezone(timezone.utc)
     window_info = {
         "date": day_str,
         "start": f"{day_str}T09:00:00",
@@ -488,7 +524,7 @@ def _probe_calendar_oof(candidate_upns: list[str], *, ccd: str | None = None, sc
         "timezone": "Pacific Standard Time",
     }
     if not candidate_upns:
-        return set(), window_info, True
+        return set(), set(), window_info, True
 
     try:
         emit_progress(f"Checking Outlook calendar OOF hints for {len(candidate_upns)} candidates ({day_str}) via WorkIQ MCP…")
@@ -510,16 +546,28 @@ def _probe_calendar_oof(candidate_upns: list[str], *, ccd: str | None = None, sc
         data = (sc.get("data") if isinstance(sc, dict) else None) or (raw.get("data") if isinstance(raw, dict) else None)
         entries = data.get("value") if isinstance(data, dict) and isinstance(data.get("value"), list) else []
         oof_upns: set[str] = set()
+        all_day_busy_upns: set[str] = set()
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
             sid = D._identity(entry.get("scheduleId"))
+            if not sid:
+                continue
             av = str(entry.get("availabilityView") or "")
-            if sid and "3" in av:
+            if "3" in av:
                 oof_upns.add(sid)
-        return oof_upns, window_info, True
+                continue
+            for si in (entry.get("scheduleItems") or []):
+                if not isinstance(si, dict) or str(si.get("status") or "").lower() != "busy":
+                    continue
+                s_utc = _parse_graph_utc(si.get("start"))
+                e_utc = _parse_graph_utc(si.get("end"))
+                if s_utc and e_utc and s_utc <= workday_start_utc and e_utc >= workday_end_utc:
+                    all_day_busy_upns.add(sid)
+                    break
+        return oof_upns, all_day_busy_upns, window_info, True
     except Exception:
-        return set(), window_info, False
+        return set(), set(), window_info, False
 
 
 def discover_participants_for_console(
@@ -580,7 +628,7 @@ def discover_participants_for_console(
             "reason": f"Primary On-Call ({oce_meta.get('team_name') or 'IcM'})",
         })
 
-    cal_oof_set, window_info, cal_checked = _probe_calendar_oof(
+    cal_oof_set, all_day_busy_set, window_info, cal_checked = _probe_calendar_oof(
         [c["upn"] for c in candidates_raw],
         ccd=st.ccd,
         schedule_caller=schedule_caller,
@@ -595,11 +643,13 @@ def discover_participants_for_console(
     for c in candidates_raw:
         upn = c["upn"]
         is_cal_oof = upn in cal_oof_set
+        is_all_day_busy = upn in all_day_busy_set
         selected = (upn not in saved_oof_set) if has_saved_oof else (not is_cal_oof)
         candidates.append({
             "name": c["name"],
             "upn": upn,
             "calendar_oof": is_cal_oof,
+            "all_day_busy": is_all_day_busy,
             "selected": selected,
         })
 

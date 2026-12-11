@@ -3387,6 +3387,10 @@ export class ReleasesController {
           badgeHtml = '<span class="mini-chip warn" title="Out of Office block detected on Outlook calendar">🏖 Calendar OOF</span>';
         } else if (c.calendar_oof && isChecked) {
           badgeHtml = '<span class="mini-chip active" title="Has Calendar OOF block, included by you">Included (Cal OOF)</span>';
+        } else if (c.all_day_busy && isChecked) {
+          badgeHtml = '<span class="mini-chip warn" title="Single Busy block covers full 9am–5pm PT workday on Outlook calendar (possible PTO saved as Busy)">📅 All-Day Busy</span>';
+        } else if (c.all_day_busy && !isChecked) {
+          badgeHtml = '<span class="mini-chip warn" title="Marked OOF (full-day Busy block on Outlook calendar)">📅 Marked OOF (All-Day Busy)</span>';
         } else if (!isChecked) {
           badgeHtml = '<span class="mini-chip">Marked OOF</span>';
         } else {
