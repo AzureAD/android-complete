@@ -46,13 +46,14 @@ to discover a newly added skill; an older session may retain its previous instru
 
 ## Goal
 
-Software Factory reuses the exported `prepareCodeFeature` engine for evidence,
-structured implementation, local verification and independent review. Its
-application adapter owns isolated target admission, safe source application and
-restoration, and publication under the exact Factory approval. The adapter is
-supplied by trusted application code, never selected by workflow tool arguments.
-Standalone `runCodeFeature` retains its existing authoring/publication/observer
-path. Sharing preparation does not enable Factory's post-publication repairs.
+`code-feature` is a standalone coding and PR workflow (`prepareCodeFeature` /
+`runCodeFeature`) with its own intake, prerequisite, builder/reviewer,
+publication, and observer orchestration. Software Factory runs its own lean
+coding loop in `tools/software-factory/workflows/coding.ts` and reuses only
+shared deterministic Git, Gradle verification, diff, UI test coverage, and
+review-validation helpers exported from this extension. Sharing those helpers
+does not couple Factory's coding loop to standalone intake or PR-creation
+branching.
 
 Given an approved coding task or PBI specification:
 

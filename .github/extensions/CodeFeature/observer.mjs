@@ -35,7 +35,7 @@ const {
     assertNoStagedLocalSdkConfiguration,
     discoverChangedFilesFromGit,
     ensureIsolatedTargetWorktree,
-    extractTrailingJsonMetadata,
+    extractTrailingJsonAndProse,
     isDefinitiveCodeOrTestFailure,
     pauseForHelp,
     resolveGitHubAccount,
@@ -85,68 +85,6 @@ export function parseMarkdownVerdictToken(textValue) {
     return "repair";
 }
 
-function extractFencedJsonFromText(rawText) {
-    if (typeof rawText !== "string") return { prose: "", data: null };
-    const trimmed = rawText.trim();
-    if (!trimmed) return { prose: "", data: null };
-    try {
-        const direct = JSON.parse(trimmed);
-        if (record(direct)) return { prose: "", data: direct };
-    } catch {
-        // Not pure JSON.
-    }
-    const matches = [];
-    const lines = rawText.split(/\r?\n/);
-    let offset = 0;
-    let openFence = null;
-    for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i];
-        const lineStart = offset;
-        const newlineMatch = rawText.slice(lineStart + line.length).match(/^\r?\n/);
-        const lineEnd = lineStart + line.length + (newlineMatch ? newlineMatch[0].length : 0);
-        if (!openFence) {
-            const openMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/);
-            if (openMatch && !(openMatch[1][0] === "`" && openMatch[2].includes("`"))) {
-                openFence = {
-                    char: openMatch[1][0],
-                    length: openMatch[1].length,
-                    start: lineStart,
-                    bodyStart: lineEnd,
-                };
-            }
-        } else {
-            const closeMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
-            if (closeMatch && closeMatch[1][0] === openFence.char && closeMatch[1].length >= openFence.length) {
-                const body = rawText.slice(openFence.bodyStart, lineStart).trim();
-                try {
-                    const parsed = JSON.parse(body);
-                    if (record(parsed)) {
-                        matches.push({ start: openFence.start, end: lineEnd, data: parsed });
-                    }
-                } catch {
-                    // Non-JSON fenced block.
-                }
-                openFence = null;
-            }
-        }
-        offset = lineEnd;
-    }
-    if (matches.length > 0) {
-        const chosen = matches[matches.length - 1];
-        const before = rawText.slice(0, chosen.start).trim();
-        const after = rawText.slice(chosen.end).trim();
-        return {
-            prose: [before, after].filter(Boolean).join("\n\n").trim(),
-            data: chosen.data,
-        };
-    }
-    const fallback = extractTrailingJsonMetadata(trimmed);
-    if (record(fallback)) {
-        return { prose: trimmed, data: fallback };
-    }
-    return { prose: trimmed, data: null };
-}
-
 export function normalizeRepairBuilderResult(raw) {
     if (record(raw)) {
         const verdict = typeof raw.verdict === "string"
@@ -165,7 +103,7 @@ export function normalizeRepairBuilderResult(raw) {
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const { prose, data: extracted } = extractFencedJsonFromText(trimmed);
+    const { prose, data: extracted } = extractTrailingJsonAndProse(trimmed);
     if (record(extracted)) {
         const proseVerdict = parseMarkdownVerdictToken(prose);
         const summary = nonempty(extracted.summary)
@@ -360,7 +298,7 @@ export function normalizeRepairReviewResult(raw) {
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const { prose, data: extracted } = extractFencedJsonFromText(trimmed);
+    const { prose, data: extracted } = extractTrailingJsonAndProse(trimmed);
     if (record(extracted) && isRepairReviewJsonRecord(extracted)) {
         return reconcileRepairReview(extracted, prose);
     }
@@ -376,7 +314,6 @@ export function normalizeRepairReviewResult(raw) {
 }
 export const DEFAULT_CI_POLL_INTERVAL_MS = 60_000;
 export const DEFAULT_MAX_CI_POLL_ATTEMPTS = 60;
-export const MAX_JS_POLLS_BEFORE_HEARTBEAT = 7;
 
 const text = { type: "string" };
 const texts = { type: "array", items: text };

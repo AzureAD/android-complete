@@ -162,38 +162,11 @@ const fileChangeSchema = object({
     summary: text,
 });
 
-const hostFileChangeSchema = object({
-    path: text,
-    action: { type: "string", enum: ["create", "modify", "delete"] },
-    content: text,
-    edits: list(object({
-        oldText: text,
-        newText: text,
-    })),
-    summary: text,
-});
-
 const targetImplementationSchema = object({
     targetId: text,
     repository: text,
     summary: text,
     files: list(fileChangeSchema),
-    testsAddedOrUpdated: texts,
-    verificationCommandsRun: texts,
-    pr: object({
-        title: text,
-        summary: text,
-        testPlan: text,
-        breakingChanges: text,
-        rolloutAndFlag: text,
-    }),
-});
-
-const hostTargetImplementationSchema = object({
-    targetId: text,
-    repository: text,
-    summary: text,
-    files: list(hostFileChangeSchema),
     testsAddedOrUpdated: texts,
     verificationCommandsRun: texts,
     pr: object({
@@ -211,25 +184,6 @@ const implementationSchema = {
     properties: {
         taskRevision: text,
         targets: list(targetImplementationSchema),
-        traceability: list(object({
-            requirementId: text,
-            targetIds: texts,
-            filePaths: texts,
-            testLocations: texts,
-            verification: text,
-        })),
-        assumptions: texts,
-        openDecisions: texts,
-        blockingUnknowns: texts,
-    },
-};
-
-const hostImplementationSchema = {
-    type: "object",
-    required: ["targets", "traceability"],
-    properties: {
-        taskRevision: text,
-        targets: list(hostTargetImplementationSchema),
         traceability: list(object({
             requirementId: text,
             targetIds: texts,
@@ -3273,27 +3227,66 @@ export function discoverChangedFilesFromGit(
     }
 }
 
-export function extractTrailingJsonMetadata(rawText) {
-    if (typeof rawText !== "string") return null;
+export function extractTrailingJsonAndProse(rawText) {
+    if (typeof rawText !== "string") return { prose: "", data: null };
     const trimmed = rawText.trim();
-    if (!trimmed) return null;
-    const fenceRegex = /```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/gi;
-    const matches = [...trimmed.matchAll(fenceRegex)];
-    for (let idx = matches.length - 1; idx >= 0; idx -= 1) {
-        try {
-            const parsed = JSON.parse(matches[idx][1].trim());
-            if (record(parsed)) return parsed;
-        } catch {
-            // Try earlier fenced block.
-        }
-    }
+    if (!trimmed) return { prose: "", data: null };
     try {
         const direct = JSON.parse(trimmed);
-        if (record(direct)) return direct;
+        if (record(direct)) return { prose: "", data: direct };
     } catch {
-        // Not raw JSON.
+        // Not pure JSON.
     }
-    return null;
+    const matches = [];
+    const lines = rawText.split(/\r?\n/);
+    let offset = 0;
+    let openFence = null;
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const lineStart = offset;
+        const newlineMatch = rawText.slice(lineStart + line.length).match(/^\r?\n/);
+        const lineEnd = lineStart + line.length + (newlineMatch ? newlineMatch[0].length : 0);
+        if (!openFence) {
+            const openMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+            if (openMatch && !(openMatch[1][0] === "`" && openMatch[2].includes("`"))) {
+                openFence = {
+                    char: openMatch[1][0],
+                    length: openMatch[1].length,
+                    start: lineStart,
+                    bodyStart: lineEnd,
+                };
+            }
+        } else {
+            const closeMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+            if (closeMatch && closeMatch[1][0] === openFence.char && closeMatch[1].length >= openFence.length) {
+                const body = rawText.slice(openFence.bodyStart, lineStart).trim();
+                try {
+                    const parsed = JSON.parse(body);
+                    if (record(parsed)) {
+                        matches.push({ start: openFence.start, end: lineEnd, data: parsed });
+                    }
+                } catch {
+                    // Non-JSON fenced block.
+                }
+                openFence = null;
+            }
+        }
+        offset = lineEnd;
+    }
+    if (matches.length > 0) {
+        const chosen = matches[matches.length - 1];
+        const before = rawText.slice(0, chosen.start).trim();
+        const after = rawText.slice(chosen.end).trim();
+        return {
+            prose: [before, after].filter(Boolean).join("\n\n").trim(),
+            data: chosen.data,
+        };
+    }
+    return { prose: trimmed, data: null };
+}
+
+export function extractTrailingJsonMetadata(rawText) {
+    return extractTrailingJsonAndProse(rawText).data;
 }
 
 export function normalizeEvidenceResponse(rawEvidence, task) {
@@ -3499,11 +3492,10 @@ function parseFlexibleBuilderOutput(raw) {
     if (typeof raw !== "string") return raw;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const extracted = extractTrailingJsonMetadata(trimmed);
+    const { prose, data: extracted } = extractTrailingJsonAndProse(trimmed);
     if (record(extracted)) {
-        if (!nonempty(extracted.summary)) {
-            const prose = trimmed.replace(/```(?:json)?\s*[\s\S]*?```\s*$/i, "").trim();
-            if (prose) extracted.summary = prose;
+        if (!nonempty(extracted.summary) && prose) {
+            extracted.summary = prose;
         }
         return extracted;
     }
@@ -3615,7 +3607,6 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
                 for (const file of actual.files) {
                     if (!record(file) || typeof file.path !== "string") continue;
                     file.path = file.path.trim().replace(/\\/g, "/");
-                    if ("edits" in file) delete file.edits;
                 }
             }
             const discovered = nonempty(repoRoot)
@@ -3680,7 +3671,7 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
             : "";
         const discovered = discoverChangedFilesFromGit(repoRoot, exec, { allowPipelineEdits, baseBranch: expectedTarget.baseBranch });
         const legacyMockFiles = reportedFiles
-            .filter((f) => isSafeRelativeFilePath(f.path) && (allowPipelineEdits || !isProtectedPipelineOrQualityPath(f.path)))
+            .filter((f) => isSafeRelativeFilePath(f.path))
             .map((f) => ({
                 path: f.path.trim().replace(/\\/g, "/"),
                 action: f.action === "write" ? "modify" : (["create", "modify", "delete"].includes(f.action) ? f.action : "modify"),
@@ -3939,10 +3930,6 @@ export function validateImplementation(implementation, task, { workspaceRoot = "
                     }
                     if (isLocalSdkConfiguration(file.path) && file.action !== "delete") {
                         errors.push(`Target ${expectedTarget.id} cannot publish local SDK configuration (${file.path}); only removal of a tracked file is allowed.`);
-                        continue;
-                    }
-                    if (nonempty(file._editError)) {
-                        errors.push(`Target ${expectedTarget.id} file ${file.path}: ${file._editError}`);
                         continue;
                     }
                     const existsOnDisk = nonempty(repoRoot) && existsSync(path.resolve(repoRoot, file.path));
@@ -4897,11 +4884,6 @@ export function renderPublicationDiff(repoRoot, binding, exec = defaultExec) {
 }
 
 export async function prepareCodeFeature(ctx, dependencies = {}) {
-    // Application adapters may own file writes/restoration, but never bypass the coding or review gates.
-    const implementationHost = dependencies.implementationHost;
-    if (implementationHost && !["prepareTarget", "applyFiles", "restoreFiles"].every((key) => typeof implementationHost[key] === "function")) {
-        throw new Error("An implementation host must own target preparation, file application, and restoration.");
-    }
     const rawOptions = record(ctx.args?.options) ? ctx.args.options : {};
     const maxFixes = Number.isSafeInteger(rawOptions.maxFixIterations) && rawOptions.maxFixIterations >= 0
         ? Math.min(rawOptions.maxFixIterations, MAX_FIX_ITERATIONS)
@@ -4910,12 +4892,12 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
     const createPullRequests = rawOptions.createPullRequests !== undefined
         ? rawOptions.createPullRequests === true
         : isInteractiveSession;
-    const effectiveCreatePrs = implementationHost ? false : isInteractiveSession && rawOptions.allowLocalOnly !== true
+    const effectiveCreatePrs = isInteractiveSession && rawOptions.allowLocalOnly !== true
         ? true
         : createPullRequests;
     const draftPullRequest = rawOptions.draftPullRequest === true;
-    const applyToWorkspace = Boolean(implementationHost) || rawOptions.applyToWorkspace === true || effectiveCreatePrs;
-    const bindPublication = Boolean(implementationHost) || effectiveCreatePrs;
+    const applyToWorkspace = rawOptions.applyToWorkspace === true || effectiveCreatePrs;
+    const bindPublication = effectiveCreatePrs;
     const workspaceRoot = nonempty(rawOptions.workspaceRoot) ? rawOptions.workspaceRoot : process.cwd();
     const exec = dependencies.exec || defaultExec;
     const workflowEnv = { ...(dependencies.environment || process.env) };
@@ -4938,7 +4920,7 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
         exec,
         fetchWorkItem: dependencies.fetchWorkItem,
         fetchDesignDoc: dependencies.fetchDesignDoc,
-        linkSubrepos: manageWorkspace && !implementationHost,
+        linkSubrepos: manageWorkspace,
     });
     if (
         nonempty(resolvedArgs?.resolutionError) &&
@@ -4977,7 +4959,7 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
                     exec,
                     fetchWorkItem: dependencies.fetchWorkItem,
                     fetchDesignDoc: dependencies.fetchDesignDoc,
-                    linkSubrepos: manageWorkspace && !implementationHost,
+                    linkSubrepos: manageWorkspace,
                 });
             }
         }
@@ -5046,9 +5028,7 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
         const startedAt = Date.now();
         ctx.log?.(`${new Date().toISOString()} Starting ${label}.`);
         const roleBoundaries = agentName === BUILDER_AGENT
-            ? implementationHost
-                ? `You are the Software Factory coding builder. Edit files directly in the active target worktree using software_factory_edit_file, software_factory_write_file, and software_factory_delete_file, then return a concise Markdown or JSON summary. The application owns verification and publication. ${commonBoundaries}`
-                : builderBoundaries
+            ? builderBoundaries
             : agentName === REVIEWER_AGENT
                 ? reviewerBoundaries
                 : readerBoundaries;
@@ -5079,10 +5059,6 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
 
     if (manageWorkspace) {
         for (const target of task.targets) {
-            if (implementationHost) {
-                await implementationHost.prepareTarget(target);
-                continue;
-            }
             try {
                 ensureIsolatedTargetWorktree(workspaceRoot, target, exec);
             } catch {
@@ -5157,7 +5133,7 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
 
     phase("Validate task and gather evidence");
     const needsSpecExtraction = task.needsExtraction === true;
-    const evidenceGuides = implementationHost?.guides?.evidence || resolveRoleSkillGuides("evidence", task.targets);
+    const evidenceGuides = resolveRoleSkillGuides("evidence", task.targets);
     const maxIntakeRounds = positiveInt(rawOptions.maxIntakeRounds)
         ? Math.min(rawOptions.maxIntakeRounds, MAX_INTAKE_ROUNDS)
         : MAX_INTAKE_ROUNDS;
@@ -5165,9 +5141,9 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
         ? rawOptions.iterativeIntake === true
         : Boolean(ctx?.session?.ui?.elicitation);
     const requireBriefApproval = rawOptions.requireBriefApproval === true || typeof dependencies.askBriefApproval === "function";
-    const useSlimSchemas = !implementationHost && (rawOptions.slimSchemas !== undefined
+    const useSlimSchemas = rawOptions.slimSchemas !== undefined
         ? rawOptions.slimSchemas === true
-        : (Boolean(ctx?.session) && task.inputMode !== "structured"));
+        : (Boolean(ctx?.session) && task.inputMode !== "structured");
 
     const captureTargetSnapshots = () => {
         const map = new Map();
@@ -5253,96 +5229,18 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
     }
     const challengeBrief = rawOptions.challengeBrief === true;
 
-    const extractHostedPlannedFiles = () => {
-        if (!implementationHost || useSlimSchemas || !nonempty(task.designSummary)) return [];
-        try {
-            const parsed = JSON.parse(task.designSummary);
-            return Array.isArray(parsed?.item?.files)
-                ? parsed.item.files.filter(nonempty).map((p) => p.trim().replace(/\\/g, "/"))
-                : [];
-        } catch {
-            return [];
-        }
-    };
-    const hostedPlannedFiles = extractHostedPlannedFiles();
-
-    const buildDeterministicHostedEvidence = () => {
-        if (!implementationHost || useSlimSchemas || needsSpecExtraction || hostedPlannedFiles.length <= 6 || !nonempty(workspaceRoot)) {
-            return null;
-        }
-        const primaryTarget = task.targets[0];
-        if (!record(primaryTarget)) return null;
-        const defaultLocalPath = REPOSITORY_DEFAULTS[normalizeRepositoryKey(primaryTarget.repository)]?.localPath || ".";
-        const repoRoot = path.resolve(workspaceRoot, primaryTarget.localPath || defaultLocalPath);
-        if (!existsSync(repoRoot)) return null;
-        let headRev = "HEAD";
-        try {
-            headRev = exec("git", ["rev-parse", "HEAD"], { cwd: repoRoot }).trim() || "HEAD";
-        } catch {
-            // Fallback revision marker if git rev-parse is mocked.
-        }
-        const references = [];
-        const facts = [];
-        for (const relPath of hostedPlannedFiles) {
-            if (!isSafeRelativeFilePath(relPath)) continue;
-            const diskPath = path.resolve(repoRoot, relPath);
-            const relCheck = path.relative(repoRoot, diskPath);
-            if (relCheck.startsWith("..") || path.isAbsolute(relCheck) || !existsSync(diskPath)) continue;
-            try {
-                if (!lstatSync(diskPath).isFile()) continue;
-                const lineCount = Math.max(1, readFileSync(diskPath, "utf8").split(/\r?\n/).length);
-                const refId = `REF-${references.length + 1}`;
-                references.push({
-                    id: refId,
-                    repository: primaryTarget.repository,
-                    revision: headRev,
-                    path: relPath,
-                    locator: `${relPath}:L1-L${lineCount}`,
-                });
-                facts.push({
-                    statement: `Verified baseline target file ${relPath} (${lineCount} lines) at ${headRev}.`,
-                    referenceIds: [refId],
-                });
-            } catch {
-                // Skip unreadable file.
-            }
-        }
-        if (references.length === 0) return null;
-        return {
-            approvalVerification: {
-                verified: true,
-                revision: task.revision,
-                reference: task.approval.reference,
-                rationale: "Deterministically verified approved Software Factory PBI dispatch scope and baseline target files.",
-            },
-            references,
-            facts,
-            conflicts: [],
-            assumptions: [],
-            unknowns: [],
-            blockingUnknowns: [],
-        };
-    };
-
     for (let intakeRound = 0; intakeRound < maxIntakeRounds; intakeRound++) {
         const evidenceStepKey = intakeRound === 0 ? "evidence" : `evidence-round-${intakeRound}`;
         const evidenceLabel = intakeRound === 0 ? "Repository evidence" : `Repository evidence (round ${intakeRound + 1})`;
         const beforeEvidenceSnaps = captureTargetSnapshots();
-        const deterministicEvidence = intakeRound === 0 ? buildDeterministicHostedEvidence() : null;
-        const hostedEvidenceFastPath = implementationHost && hostedPlannedFiles.length > 0
-            ? `Your domain skill guides are ALREADY preloaded verbatim—do NOT call software_factory_read on .github guide files.
-DATA.plannedFiles lists the exact approved PBI files (${hostedPlannedFiles.length} files). Call software_factory_sources once, then inspect ONLY the existing on-disk files in DATA.plannedFiles (plus any directly referenced base class/test helper if needed) in parallel batches of 6-10 software_factory_read calls per turn—do NOT run broad repository-wide directory/glob crawls.`
-            : `Before inspecting source files, read and apply these repository skill guides: ${evidenceGuides.join(", ")}.`;
         const useMarkdownEvidence = !useSlimSchemas && !(needsSpecExtraction || intakeRound > 0);
         const markdownEvidenceFormat = useMarkdownEvidence
             ? `\nOUTPUT FORMAT:\nWrite a concise Markdown evidence summary of the inspected files and integration seams, followed at the end by a single fenced \`\`\`json metadata block:\n\`\`\`json\n{\n  "references": [{ "id": "E1", "repository": "${task.targets[0]?.repository || "common"}", "path": "<repo-relative-path>", "locator": "<repo-relative-path>:L<start>-L<end> — <what to add/change>" }],\n  "facts": [{ "statement": "<verified fact>", "referenceIds": ["E1"] }],\n  "conflicts": [],\n  "assumptions": [],\n  "unknowns": [],\n  "blockingUnknowns": []\n}\n\`\`\`\nOmit approvalVerification and commit hashes unless reporting an explicit mismatch; the workflow host stamps them deterministically.`
             : "";
-        const rawEvidence = await step(evidenceStepKey, () => deterministicEvidence
-            ? Promise.resolve(deterministicEvidence)
-            : ask(
+        const rawEvidence = await step(evidenceStepKey, () => ask(
             evidenceLabel,
             EVIDENCE_AGENT,
-            `${hostedEvidenceFastPath}
+            `Before inspecting source files, read and apply these repository skill guides: ${evidenceGuides.join(", ")}.
 Inspect the supplied input (${task.inputMode}: design doc, PBI, or prompt) and the target Android repositories (${
                 task.targets.length > 0
                     ? task.targets.map((t) => `${t.repository} -> ${t.slug}`).join(", ")
@@ -5367,7 +5265,6 @@ Infer technical details from the design doc, PBI, clarifications, and existing c
                 createPullRequests,
                 intakeRound: intakeRound + 1,
                 skillGuides: evidenceGuides,
-                ...(hostedPlannedFiles.length > 0 ? { plannedFiles: hostedPlannedFiles } : {}),
             },
             rawOptions.evidenceModel,
         ));
@@ -5540,10 +5437,6 @@ Treat routine assumptions as advisory findings; return verdict "pass" with advis
 
     if (manageWorkspace) {
         for (const target of task.targets) {
-            if (implementationHost) {
-                await implementationHost.prepareTarget(target);
-                continue;
-            }
             try {
                 ensureIsolatedTargetWorktree(workspaceRoot, target, exec);
             } catch {
@@ -5565,7 +5458,7 @@ Treat routine assumptions as advisory findings; return verdict "pass" with advis
     });
 
     const backupsByTarget = new Map();
-    if (applyToWorkspace && manageWorkspace && !implementationHost) {
+    if (applyToWorkspace && manageWorkspace) {
         for (const target of task.targets) {
             const repoRoot = path.resolve(workspaceRoot, target.localPath || ".");
             const targetBackups = new Map();
@@ -5576,8 +5469,8 @@ Treat routine assumptions as advisory findings; return verdict "pass" with advis
 
     const isLocalBuildEnvBlocker = isLocalBuildEnvError;
 
-    const builderGuides = implementationHost?.guides?.builder || resolveRoleSkillGuides("builder", task.targets);
-    const reviewerGuides = implementationHost?.guides?.reviewer || resolveRoleSkillGuides("reviewer", task.targets);
+    const builderGuides = resolveRoleSkillGuides("builder", task.targets);
+    const reviewerGuides = resolveRoleSkillGuides("reviewer", task.targets);
     const executionEnvironments = manageWorkspace
         ? task.targets.map((target) => runTargetEnvironmentPreflight(workspaceRoot, target, workflowEnv))
         : [];
@@ -5586,29 +5479,8 @@ Treat routine assumptions as advisory findings; return verdict "pass" with advis
     const pbiScopeInstruction = Array.isArray(task.sourceInputs?.pbis) && task.sourceInputs.pbis.length > 0
         ? `\nSCOPE BOUNDARY: This run is scoped strictly to PBI(s) ${task.sourceInputs.pbis.map((p) => `AB#${p.workItemId || p.id}: ${p.title}`).join("; ")}. Any accompanying design document is provided strictly as supporting reference context—implement and test ONLY the specified PBI scope, and do NOT implement or require work explicitly deferred to other PBIs.`
         : "";
-    const builderSchema = implementationHost ? undefined : (useSlimSchemas ? slimResultSchema : implementationSchema);
-    const builderTask = implementationHost
-        ? `You are the Software Factory coding builder. Inspect existing code and tests with your scoped read/find/search tools, then edit files directly inside the active target repository worktree using:
-- software_factory_edit_file (exact replacement on existing files)
-- software_factory_write_file (create or overwrite a file)
-- software_factory_delete_file (delete a file)
-Do NOT emit SEARCH/REPLACE blocks or full-file JSON content dumps. Edit all production and unit-test files directly on disk; Git tracks the exact diff automatically across rounds.
-On fix revisions (round > 1), your earlier edits remain on disk in the worktree—just apply the incremental edits needed to resolve the findings.
-After completing your edits, return a concise Markdown summary (or compact JSON object) with:
-- summary: what changed and why
-- testsAddedOrUpdated: list of unit/UI test file paths added or updated
-- blockingUnknowns: empty array unless a genuine product/requirement ambiguity blocks completion
-- pr: optional { title, summary, testPlan, breakingChanges, rolloutAndFlag }
-The application runs verification and publication. Do not invoke a shell, publish, launch agents, or change approvals.
-Follow the supplied coding standards and approved task exactly.${pbiScopeInstruction}
-Tiered UI & Automation Test Standard:
-- Tier 1 (always required): author JVM/Robolectric unit tests covering business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
-- Tier 2 (required whenever adding or modifying Android UI screens, composables, Activities, Fragments, Dialogs, Views, XML layouts, or navigation): author hermetic in-process androidTest Compose/Espresso UI tests using local fakes/mocks (zero Lab API or live tenant dependency) covering key user flows, flight-on vs. flight-off UI states, and accessibility/interaction semantics; compile-verify via compile*AndroidTestKotlin / assemble*AndroidTest (never boot local AVDs/emulators) and run in CI.
-- Tier 3 (best-effort with structured gap reporting): author live Lab-API E2E UI automation (msalautomationapp / brokerautomationapp / Authenticator E2E) when existing Lab API fixtures support the scenario; when ephemeral tenants unsupported by Lab API, external/non-rotatable IdP credentials, or missing fixtures prevent automated E2E, do NOT silently skip or fabricate broken tests—record a structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).
-Use DATA.inspectedFiles and executionEnvironments; do not repeat broad discovery.
-Distinguish authored tests from executed verification. Preserve existing behavior, compatibility, flight-off isolation, and privacy.
-Report material ambiguity in blockingUnknowns; never invent missing approval or waive a finding.`
-        : `Read and follow these repository instructions and skill guides: ${builderGuides.join(", ")}.
+    const builderSchema = useSlimSchemas ? slimResultSchema : implementationSchema;
+    const builderTask = `Read and follow these repository instructions and skill guides: ${builderGuides.join(", ")}.
 Implement the approved Android Auth changes and comprehensive unit tests for every target in task.targets.
 Preserve all approved requirements and acceptance criteria verbatim.${pbiScopeInstruction}
 DATA.inspectedFiles already pre-loads the exact repo-relative file paths and numbered source excerpts identified by Stage 1 (code-evidence). Do NOT re-run broad glob/grep discovery across the repository for files and symbols already provided in DATA.inspectedFiles—view only additional lines if needed, apply your surgical edits, and run ONE combined Gradle verification command.
@@ -5641,10 +5513,6 @@ Report only genuine product/requirement ambiguity in blockingUnknowns rather tha
     const restoreAll = () => {
         if (!applyToWorkspace) return;
         for (const target of task.targets) {
-            if (implementationHost) {
-                implementationHost.restoreFiles(target);
-                continue;
-            }
             const backups = backupsByTarget.get(target.id);
             if (backups) {
                 const repoRoot = path.resolve(workspaceRoot, target.localPath || ".");
@@ -5788,8 +5656,7 @@ Return verdict "pass" when the manual repair is in scope and ready for review, "
                             (applyToWorkspace || rawOptions.runLocalVerification === true || hasOnDiskEdits);
                         if (applyToWorkspace) {
                             try {
-                                if (implementationHost) implementationHost.applyFiles(target, targetImpl.files);
-                                else applyTargetFiles(repoRoot, targetImpl.files, backups);
+                                applyTargetFiles(repoRoot, targetImpl.files, backups);
                             } catch (error) {
                                 validationErrors.push(
                                     `Target ${target.id} workspace verification failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -5896,7 +5763,7 @@ Evaluate unitTestsAndVerification by inspecting DATA.uiTestCoverage, the authore
 Connected Android device/emulator tests (androidTest when adb devices has no attached device), live multi-device/service E2E ceremonies (including documented ephemeral-tenant or non-rotatable-IdP Lab-API constraints), and local Gradle runs that were short-circuited, timed out, or deferred to remote CI are verified by the remote CI pipeline + pr-observer or manual/staging verification. Never raise a finding or fail unitTestsAndVerification / approvedScopeAndRequirements / prReadinessAndTraceability over incomplete, timed-out, or short-circuited local Gradle execution, unrun connected*AndroidTest on a headless local machine, or documented Lab-API/ephemeral-tenant/IdP E2E automation gaps when the authored unit/UI tests and production code are sound and the CI handoff / E2E gap is documented in pr.testPlan.
 If priorReviews are present, verify that every previous finding was genuinely resolved without introducing regressions; if the builder's summary/evidence provides a concrete technical justification for why a prior finding would violate flight-off preservation, the approved design doc, or headless local environment limits, accept that justification and do not re-raise the finding. Never require new tap-admission, debounce, or state-ownership guards on the flight=false (disabled) branch—when a feature flight is false, pass-through/no-op admission is required to preserve zero off-path side effects.
 Do not edit code or waive code-level defects. Return VERDICT: GO (with Findings: - None) or a passing JSON review with findings=[] only when the code and unit tests are ready for human review.`,
-                        implementationHost ? undefined : (useSlimSchemas ? slimReviewSchema : reviewSchema),
+                        useSlimSchemas ? slimReviewSchema : reviewSchema,
                         useSlimSchemas
                             ? {
                                 round: round + 1,

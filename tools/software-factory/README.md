@@ -20,12 +20,13 @@ hooks are retired. Feature skills and `feature-*` commands all enter this core.
 | Local web UI | React Studio uses the same application core and shows saved artifacts, agent-turn previews and next actions. | Full dashboard-owned-session discovery and continuation in the app. |
 | VS Code Copilot Chat | Standard stdio MCP adapter exposes the same Factory chat tools, core and genuine form confirmations. New runs use the owned SDK runtime; existing native owners remain unchanged. | Real VS Code host acceptance; MCP protocol/stdio/confirmation tests do not prove desktop UI behavior. |
 | Design | Calls the existing `runDesignFeature` algorithm with Factory authority and bounds. | Human-graded model-quality and live acceptance. |
-| Local coding | Factory delegates to `prepareCodeFeature`, the same evidence/builder/verification/reviewer engine used by standalone `runCodeFeature`. Factory retains scoped read-only workers, file application/restoration and guarded publication. | Live model/provider acceptance. |
+| Local coding | Software Factory runs its own lean coding loop in `tools/software-factory/workflows/coding.ts` (hosted evidence fast-path, direct worktree editing, bounded build/verify/review loop) while reusing shared deterministic Git, Gradle verification, diff, and review validation helpers from `CodeFeature`. Factory retains scoped workers, file application/restoration, and guarded publication. | Live model/provider acceptance. |
 | PR observation | Reuses `runPrObserver` for classification, tactical repair, independent review, verification, CI recovery, stale build-policy refresh, thread handling and PR-status publishing. Factory supplies scoped file application and durable provider-operation adapters. | Live GitHub/GHE/ADO permissions and model-quality acceptance. |
 
-The separate local builder/reviewer engine has been removed. CodeFeature owns the
-preparation loop and returns source-bound results; Factory adapts those results
-to its durable review and publication contracts. Local delivery supports one to
+Software Factory owns its native local coding loop in `workflows/coding.ts` and
+reuses only shared deterministic Git/Gradle/review helpers from `CodeFeature`,
+returning source-bound results adapted to Factory's durable review and
+publication contracts. Local delivery supports one to
 three rounds (zero to two corrections); larger historical approvals require
 reviewed settings rather than silently granting or clamping extra rounds.
 New local dispatch approvals include up to two autonomous repairs per PR, using
@@ -77,7 +78,7 @@ separately tracked coding enhancements are not implicitly implemented by this in
 | `software-factory-intake` | Turns a saved plain-language brief into draft success criteria and open questions for human review; never edits or approves requirements. |
 | `software-factory-design` | Reuses the existing evidence/traceability/independent-review design algorithm; saves its artifact and finishes before human design approval. |
 | `software-factory-plan` | Generates and independently reviews a PBI plan, saves its artifact and finishes before human plan approval. |
-| `software-factory-implement` | In local mode, reuses CodeFeature preparation, publishes once, then reuses pr-observer with the approved repair allowance. In remote mode, dispatches if needed, reviews available PRs and may post feedback. Initial implementation review defaults to 3 rounds; observer repairs have a separate cumulative two-repair bound. |
+| `software-factory-implement` | In local mode, runs Factory's lean coding loop in `workflows/coding.ts` (reusing shared deterministic Git/Gradle/review helpers from `CodeFeature`), publishes once, then reuses `pr-observer` with the approved repair allowance. In remote mode, dispatches if needed, reviews available PRs and may post feedback. Initial implementation review defaults to 3 rounds; observer repairs have a separate cumulative two-repair bound. |
 | `software-factory-monitor` | One bounded GitHub/GHE/ADO refresh, acceptance-criteria validation and independent code-review round check; no automatic merging. |
 | `software-factory-check` | Native registration, journaling, checkpoint, and cold-resume diagnostics with zero agents. |
 | `software-factory-evaluate-design` | Explicitly invoked synthetic evaluation trial with a tool-less agent; returns ungraded output, never feature authority. |

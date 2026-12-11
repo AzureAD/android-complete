@@ -17,7 +17,7 @@ import { applyLocalFiles, buildDesignSourceManifest, compactDesignForDownstream,
 import { ensureWorkspaceRepositories, repositorySourceRoot, sourcePins } from "../runtime/controller.ts";
 import { activeCoderScope, createReaderTools } from "../runtime/reader.ts";
 import { sourceInventory, sourceReceipt } from "../runtime/sources.ts";
-import { resolveCheckedFiles, unrunPlannedTests } from "../workflows/coding.ts";
+import { prepareFactoryCode, resolveCheckedFiles, unrunPlannedTests } from "../workflows/coding.ts";
 import { digest, workflowDefinition as standaloneDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import { rubric as codingRubric } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { renderObserverDescription, runPrObserver } from "../../../.github/extensions/CodeFeature/observer.mjs";
@@ -3878,5 +3878,355 @@ test("factoryObserver recovers from builder crash/interruption before apply and 
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
         app.close(); f.cleanup();
+    }
+});
+
+test("prepareFactoryCode runs direct worktree editing with hosted evidence fast-path and forgiving Markdown outputs across rounds", async () => {
+    const f = fixture();
+    try {
+        const repoDir = path.join(f.workspace, "common");
+        mkdirSync(path.join(repoDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "test"), { recursive: true });
+        writeFileSync(path.join(repoDir, "src", "main", "Existing.kt"), "class Existing {\n    val v = 1\n}\n", "utf8");
+        execFileSync("git", ["init", "--quiet", repoDir]);
+        execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"]);
+        execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+        execFileSync("git", ["-C", repoDir, "add", "."]);
+        execFileSync("git", ["-C", repoDir, "commit", "--quiet", "-m", "init"]);
+        execFileSync("git", ["-C", repoDir, "update-ref", "refs/remotes/origin/dev", "HEAD"]);
+
+        const backups = new Map<string, LocalBackup>();
+        const writeDirect = (relPath: string, content: string) =>
+            applyLocalFiles(repoDir, [{ path: relPath, action: "write", content }], backups);
+        const labels: string[] = [];
+        const phases: string[] = [];
+        let inspectedCount = 0;
+        let builderRound = 0;
+        let reviewRound = 0;
+        const repo: RepositoryTarget = {
+            provider: "github", hostname: "github.com", slug: "example/common",
+            baseBranch: "dev", account: "test-account", localPath: "common",
+        };
+        const item: PlannedItem = {
+            id: "PBI-DIRECT",
+            title: "Update Existing",
+            repository: "common",
+            description: "Update Existing.kt and add ExistingTest.kt.",
+            requirementIds: ["R1"],
+            acceptanceCriteria: ["Existing.kt returns updated value and has unit tests."],
+            dependsOn: [],
+            files: ["src/main/Existing.kt", "src/test/ExistingTest.kt"],
+            tests: [],
+        };
+
+        const prepared = await prepareFactoryCode({
+            ctx: {
+                runId: "direct-coding-test",
+                session: { sessionId: "direct-coding-session" },
+                args: {},
+                step: async (_key, fn) => fn(),
+                phase: (title) => { phases.push(title); },
+                log: () => {},
+                pause: async () => { throw new Error("unexpected pause"); },
+                agent: async () => null,
+            },
+            executionId: "exec-direct",
+            workspace: f.workspace,
+            repoRoot: repoDir,
+            item,
+            repository: repo,
+            workItemId: 3848989,
+            revision: "rev-1",
+            approvalReference: "approval-1",
+            requirements: [{ id: "R1", text: "Update Existing.kt safely." }],
+            design: { summary: "Minimal change." },
+            dependencyContext: {},
+            maxRounds: 2,
+            assertCurrent: async () => {},
+            apply: (files) => applyLocalFiles(repoDir, files, backups),
+            restore: () => restoreLocalFiles(repoDir, backups),
+            verify: async (run) => run(),
+            agent: async (prompt, opts) => {
+                labels.push(opts.label || "");
+                assert.equal("schema" in opts, false, "Factory native coding loop omits rigid JSON schemas");
+                assert.doesNotMatch(prompt, /\/SKILL\.md/, "prompts must reference domain guides, not phase launchers");
+                const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!);
+                if (opts.label?.startsWith("Code builder") || opts.label?.startsWith("Code revision")) {
+                    builderRound++;
+                    if (builderRound === 1) {
+                        inspectedCount = Array.isArray(data.inspectedFiles) ? data.inspectedFiles.length : 0;
+                        writeDirect("src/main/Existing.kt", "class Existing {\n    val v = 2\n}\n");
+                        writeDirect("src/test/ExistingTest.kt", "class ExistingTest {}\n");
+                        return "Updated `Existing.kt` directly.\n\n```json\n" +
+                            JSON.stringify({ summary: "Updated Existing.kt and added ExistingTest.kt.", testsAddedOrUpdated: ["src/test/ExistingTest.kt"], blockingUnknowns: [] }) +
+                            "\n```";
+                    }
+                    writeDirect("src/test/ExistingTest.kt", "class ExistingTest { fun verifiesEdgeCase() {} }\n");
+                    return JSON.stringify({
+                        summary: "Added edge-case assertion to ExistingTest.kt.",
+                        testsAddedOrUpdated: ["src/test/ExistingTest.kt"],
+                        blockingUnknowns: [],
+                    });
+                }
+                reviewRound++;
+                if (reviewRound === 1) {
+                    return "VERDICT: REVISE\n\n## Findings\n- Missing edge-case assertion in ExistingTest.kt.\n";
+                }
+                return "VERDICT: GO\n\nAll criteria verified.\n";
+            },
+        });
+
+        assert.equal("blocked" in prepared, false);
+        if ("blocked" in prepared) throw new Error("Expected passing preparation");
+        assert.deepEqual(phases, [
+            "Validate task and gather evidence",
+            "Build initial implementation",
+            "Independent code review and bounded fixes",
+        ]);
+        assert.deepEqual(labels, [
+            "Code builder (round 1)",
+            "Independent code reviewer (round 1)",
+            "Code revision (fix 1)",
+            "Independent code reviewer (round 2)",
+        ], "hosted evidence fast-path skips Repository evidence when planned files exist on disk");
+        assert.equal(inspectedCount, 1, "hosted fast-path preloads existing planned file excerpts");
+        assert.equal(prepared.roundsCompleted, 2);
+        assert.deepEqual(prepared.files.map((file) => file.path).sort(), ["src/main/Existing.kt", "src/test/ExistingTest.kt"]);
+        assert.match(prepared.sourceBinding.tree, /^[0-9a-f]{40}$/i);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("prepareFactoryCode falls back to Repository evidence worker and forwards Tier 2 UI test coverage to reviewer", async () => {
+    const f = fixture();
+    try {
+        const repoDir = path.join(f.workspace, "authenticator");
+        mkdirSync(path.join(repoDir, "src", "main", "java", "com", "example", "ui"), { recursive: true });
+        writeFileSync(path.join(repoDir, "README.md"), "# baseline\n", "utf8");
+        execFileSync("git", ["init", "--quiet", repoDir]);
+        execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"]);
+        execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+        execFileSync("git", ["-C", repoDir, "add", "."]);
+        execFileSync("git", ["-C", repoDir, "commit", "--quiet", "-m", "init"]);
+        execFileSync("git", ["-C", repoDir, "update-ref", "refs/remotes/origin/working", "HEAD"]);
+
+        const backups = new Map<string, LocalBackup>();
+        const labels: string[] = [];
+        let capturedUiCoverage: Record<string, unknown>[] = [];
+        const repo: RepositoryTarget = {
+            provider: "ado", hostname: "dev.azure.com", slug: "org/proj/authenticator",
+            baseBranch: "working", account: "", localPath: "authenticator",
+        };
+        const item: PlannedItem = {
+            id: "PBI-UI",
+            title: "Add SignInScreen",
+            repository: "authenticator",
+            description: "Add new Compose SignInScreen and tests.",
+            requirementIds: ["R1"],
+            acceptanceCriteria: ["SignInScreen renders cleanly."],
+            dependsOn: [],
+            files: ["src/main/java/com/example/ui/SignInScreen.kt"], // new file: does not exist on disk yet
+            tests: [],
+        };
+
+        const prepared = await prepareFactoryCode({
+            ctx: {
+                runId: "ui-coverage-test",
+                session: { sessionId: "ui-coverage-session" },
+                args: {},
+                step: async (_key, fn) => fn(),
+                phase: () => {},
+                log: () => {},
+                pause: async () => { throw new Error("unexpected pause"); },
+                agent: async () => null,
+            },
+            executionId: "exec-ui",
+            workspace: f.workspace,
+            repoRoot: repoDir,
+            item,
+            repository: repo,
+            workItemId: 3848989,
+            revision: "rev-ui",
+            approvalReference: "approval-ui",
+            requirements: [{ id: "R1", text: "Render SignInScreen." }],
+            design: {},
+            dependencyContext: {},
+            maxRounds: 1,
+            assertCurrent: async () => {},
+            apply: (files) => applyLocalFiles(repoDir, files, backups),
+            restore: () => restoreLocalFiles(repoDir, backups),
+            verify: async (run) => run(),
+            agent: async (prompt, opts) => {
+                labels.push(opts.label || "");
+                const data = JSON.parse(prompt.split("\nDATA:\n").at(-1)!);
+                if (opts.label === "Repository evidence") {
+                    assert.ok(Array.isArray(data.skillGuides) && data.skillGuides.length > 0);
+                    return "## Evidence\nBaseline checked.\n\n```json\n" + JSON.stringify({
+                        references: [{ id: "E1", repository: "authenticator", path: "README.md", locator: "README.md:L1-L1" }],
+                        facts: [{ statement: "Baseline exists.", referenceIds: ["E1"] }],
+                        conflicts: [], assumptions: [], unknowns: [], blockingUnknowns: [],
+                    }) + "\n```";
+                }
+                if (opts.label?.startsWith("Code builder")) {
+                    writeFileSync(path.join(repoDir, "src", "main", "java", "com", "example", "ui", "SignInScreen.kt"), "fun SignInScreen() {}\n", "utf8");
+                    mkdirSync(path.join(repoDir, "src", "test", "java", "com", "example", "ui"), { recursive: true });
+                    writeFileSync(path.join(repoDir, "src", "test", "java", "com", "example", "ui", "SignInScreenUnitTest.kt"), "class SignInScreenUnitTest {}\n", "utf8");
+                    return JSON.stringify({
+                        summary: "Added SignInScreen and unit test.",
+                        testsAddedOrUpdated: ["src/test/java/com/example/ui/SignInScreenUnitTest.kt"],
+                        blockingUnknowns: [],
+                    });
+                }
+                capturedUiCoverage = data.uiTestCoverage;
+                return "VERDICT: GO\n\nChecked UI coverage.\n";
+            },
+        });
+
+        assert.equal("blocked" in prepared, false);
+        assert.deepEqual(labels, [
+            "Repository evidence",
+            "Code builder (round 1)",
+            "Independent code reviewer (round 1)",
+        ]);
+        assert.equal(capturedUiCoverage.length, 1);
+        assert.equal(capturedUiCoverage[0]?.hasUiChanges, true);
+        assert.equal(capturedUiCoverage[0]?.missingHermeticUiTests, true);
+        assert.equal(capturedUiCoverage[0]?.needsReviewerAttention, true);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("prepareFactoryCode restores worktree on abort/NO-GO and rejects unauthorized protected pipeline paths", async () => {
+    const f = fixture();
+    try {
+        const repoDir = path.join(f.workspace, "common");
+        mkdirSync(path.join(repoDir, "src"), { recursive: true });
+        writeFileSync(path.join(repoDir, "src", "Baseline.kt"), "val x = 1\n", "utf8");
+        execFileSync("git", ["init", "--quiet", repoDir]);
+        execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"]);
+        execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+        execFileSync("git", ["-C", repoDir, "add", "."]);
+        execFileSync("git", ["-C", repoDir, "commit", "--quiet", "-m", "init"]);
+        execFileSync("git", ["-C", repoDir, "update-ref", "refs/remotes/origin/dev", "HEAD"]);
+
+        const repo: RepositoryTarget = {
+            provider: "github", hostname: "github.com", slug: "example/common",
+            baseBranch: "dev", account: "test-account", localPath: "common",
+        };
+        const item: PlannedItem = {
+            id: "PBI-GUARD",
+            title: "Update Baseline",
+            repository: "common",
+            description: "Update Baseline.kt only.",
+            requirementIds: ["R1"],
+            acceptanceCriteria: ["Baseline.kt updated."],
+            dependsOn: [],
+            files: ["src/Baseline.kt"],
+            tests: [],
+        };
+
+        // Case 1: Unauthorized protected CI workflow file is rejected and triggers restore on exhausted round.
+        let restoreCalls = 0;
+        let applyCalls = 0;
+        const backups1 = new Map<string, LocalBackup>();
+        const protectedBlocked = await prepareFactoryCode({
+            ctx: {
+                runId: "protected-test",
+                session: { sessionId: "protected-session" },
+                args: {},
+                step: async (_key, fn) => fn(),
+                phase: () => {},
+                log: () => {},
+                pause: async () => { throw new Error("unexpected pause"); },
+                agent: async () => null,
+            },
+            executionId: "exec-protected",
+            workspace: f.workspace,
+            repoRoot: repoDir,
+            item,
+            repository: repo,
+            workItemId: 3848989,
+            revision: "rev-1",
+            approvalReference: "approval-1",
+            requirements: [{ id: "R1", text: "Update Baseline.kt." }],
+            design: {},
+            dependencyContext: {},
+            maxRounds: 1,
+            assertCurrent: async () => {},
+            apply: (files) => { applyCalls++; applyLocalFiles(repoDir, files, backups1); },
+            restore: () => { restoreCalls++; restoreLocalFiles(repoDir, backups1); },
+            verify: async (run) => run(),
+            agent: async () => ({
+                summary: "Attempted to edit CI workflow.",
+                files: [
+                    { path: ".github/workflows/ci.yml", action: "modify", content: "name: hacked\n" },
+                    { path: "src/BaselineTest.kt", action: "create", content: "class BaselineTest {}\n" },
+                ],
+                testsAddedOrUpdated: ["src/BaselineTest.kt"],
+                blockingUnknowns: [],
+            }),
+        });
+        assert.equal("blocked" in protectedBlocked, true);
+        assert.equal(applyCalls, 0, "unauthorized protected pipeline file must never be applied");
+        assert.equal(restoreCalls, 1, "exhausted blocked run must invoke restore");
+        assert.equal(existsSync(path.join(repoDir, ".github", "workflows", "ci.yml")), false);
+
+        // Case 2: Abort/error during review restores worktree edits before rethrowing.
+        let abortRestoreCalls = 0;
+        const backups2 = new Map<string, LocalBackup>();
+        const abortError = new Error("Run aborted");
+        abortError.name = "AbortError";
+        await assert.rejects(
+            () => prepareFactoryCode({
+                ctx: {
+                    runId: "abort-test",
+                    session: { sessionId: "abort-session" },
+                    args: {},
+                    step: async (_key, fn) => fn(),
+                    phase: () => {},
+                    log: () => {},
+                    pause: async () => { throw new Error("unexpected pause"); },
+                    agent: async () => null,
+                },
+                executionId: "exec-abort",
+                workspace: f.workspace,
+                repoRoot: repoDir,
+                item,
+                repository: repo,
+                workItemId: 3848989,
+                revision: "rev-1",
+                approvalReference: "approval-1",
+                requirements: [{ id: "R1", text: "Update Baseline.kt." }],
+                design: {},
+                dependencyContext: {},
+                maxRounds: 2,
+                assertCurrent: async () => {},
+                apply: (files) => applyLocalFiles(repoDir, files, backups2),
+                restore: () => { abortRestoreCalls++; restoreLocalFiles(repoDir, backups2); },
+                verify: async (run) => run(),
+                agent: async (_prompt, opts) => {
+                    if (opts.label?.startsWith("Code builder")) {
+                        return {
+                            summary: "Updated Baseline.kt",
+                            files: [
+                                { path: "src/Baseline.kt", action: "modify", content: "val x = 99\n" },
+                                { path: "src/BaselineTest.kt", action: "create", content: "class BaselineTest {}\n" },
+                            ],
+                            testsAddedOrUpdated: ["src/BaselineTest.kt"],
+                            blockingUnknowns: [],
+                        };
+                    }
+                    throw abortError;
+                },
+            }),
+            (err: unknown) => err instanceof Error && err.name === "AbortError",
+        );
+        assert.equal(abortRestoreCalls, 1, "thrown AbortError must invoke restore before rethrowing");
+        assert.equal(readFileSync(path.join(repoDir, "src", "Baseline.kt"), "utf8"), "val x = 1\n");
+        assert.equal(existsSync(path.join(repoDir, "src", "BaselineTest.kt")), false);
+    } finally {
+        f.cleanup();
     }
 });
