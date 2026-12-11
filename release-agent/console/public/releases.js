@@ -1041,10 +1041,11 @@ export class ReleasesController {
       if (!lane) return '';
       const cls = `mini-chip ${chipToneClass(lane.tone)}`.trim();
       const label = escapeHtml(lane.label || '');
+      const titleAttr = lane.title ? ` title="${escapeHtml(lane.title)}"` : '';
       if (lane.url) {
-        return `<a class="${cls}" href="${escapeHtml(lane.url)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        return `<a class="${cls}" href="${escapeHtml(lane.url)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${label}</a>`;
       }
-      return `<span class="${cls}">${label}</span>`;
+      return `<span class="${cls}"${titleAttr}>${label}</span>`;
     };
 
     this.els.topCardsStrip.innerHTML = `
@@ -3350,6 +3351,21 @@ export class ReleasesController {
             </div>
           </div>
         `;
+      } else if (step.is_notification && step.pollable && step.prerequisites_met) {
+        const sentCount = Number(step.data?.posts_sent || 0);
+        const sentText =
+          sentCount > 0
+            ? `${sentCount} update${sentCount === 1 ? '' : 's'} posted so far`
+            : 'Initial update ready to post';
+        specificControlsHtml = `
+          <div>
+            <div class="field-label">On-Demand Progress Update</div>
+            <div class="toolbar-hint" style="margin-bottom:8px">
+              ${escapeHtml(sentText)} · Auto-polls every 3 hours during working hours, or click below to read live ADO test outcomes and post a fresh update to the Bug Bash Teams chat immediately.
+            </div>
+            <button type="button" class="btn btn-primary" data-step-send-update-now="1">📤 Send Progress Update Now</button>
+          </div>
+        `;
       } else if (phase.id === 'build_verify' && step.id === 'auth_ecs_ui' && step.status === 'blocked') {
         specificControlsHtml = `
           <div>
@@ -4341,7 +4357,7 @@ export class ReleasesController {
     if (existing) existing.remove();
 
     const actionSelector =
-      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-dist-refresh], button[data-dist-select-all], button[data-bind-chat-auto], button[data-bind-chat-link], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip], input[data-dist-toggle-upn], .inspector-scroll input.input, .inspector-scroll select.input, .inspector-scroll textarea.input';
+      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-dist-refresh], button[data-dist-select-all], button[data-bind-chat-auto], button[data-bind-chat-link], button[data-step-send-update-now], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip], input[data-dist-toggle-upn], .inspector-scroll input.input, .inspector-scroll select.input, .inspector-scroll textarea.input';
     for (const el of container.querySelectorAll(actionSelector)) {
       el.disabled = Boolean(busy);
     }
@@ -5750,6 +5766,18 @@ export class ReleasesController {
           { phase: phase.id, step: step.id, note },
           `Recorded ${stepKey} done`,
           { triggerBtn: recordHumanBtn, busyLabel: 'Recording completion…' }
+        );
+        return;
+      }
+
+      const sendUpdateNowBtn = e.target.closest('[data-step-send-update-now]');
+      if (sendUpdateNowBtn) {
+        this.setOutputConsoleOpen(true);
+        await this.runAction(
+          'execute_write',
+          { phase: phase.id, step: step.id, params: { force: 'true' }, auto_drain: false },
+          'Posted live Bug Bash progress update to Teams chat',
+          { triggerBtn: sendUpdateNowBtn, busyLabel: 'Reading live ADO test outcomes & posting update…' }
         );
         return;
       }

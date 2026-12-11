@@ -289,14 +289,18 @@ def deliver_one_step(
         }
 
     items = out.get("notifications") or []
-    if not items and not param:
+    has_gather_param = any(
+        not str(entry).strip().lower().startswith("force=")
+        for entry in (param or [])
+    )
+    if not items and not has_gather_param:
         auto_params, tmp_cleanup = _auto_resolve_gather_params(
             st, orch, phase, step, mcp_caller=mcp_caller
         )
         if auto_params:
             try:
                 st, orch = C.load_orch(runs_root, release, config)
-                prep_args.param = auto_params
+                prep_args.param = [*(param or []), *auto_params]
                 out = prepare_step(prep_args, st, orch)
                 if out.get("state_changed"):
                     C.save_state(st, runs_root, release)

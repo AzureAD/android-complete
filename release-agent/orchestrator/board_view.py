@@ -246,16 +246,17 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         broker_url = next((l.get("url") for l in broker_rec.links if isinstance(l, dict) and l.get("url")), None)
     if broker_plan_id:
         bb_broker_chip = {
-            "label": f"Broker #{broker_plan_id} ↗",
+            "label": "Broker Test Plan ↗",
             "tone": "danger" if broker_rec.status == "blocked" else "ok",
             "url": broker_url,
+            "title": f"Broker Test Plan #{broker_plan_id}",
         }
     elif broker_rec.status == "blocked":
-        bb_broker_chip = {"label": "Broker: Blocked", "tone": "danger", "url": None}
+        bb_broker_chip = {"label": "Broker Test Plan: Blocked", "tone": "danger", "url": None}
     elif broker_rec.status in ("running", "in_flight"):
-        bb_broker_chip = {"label": "Broker: Cloning…", "tone": "active", "url": None}
+        bb_broker_chip = {"label": "Broker Test Plan: Cloning…", "tone": "active", "url": None}
     else:
-        bb_broker_chip = {"label": "Broker: Pending", "tone": "muted", "url": None}
+        bb_broker_chip = {"label": "Broker Test Plan: Pending", "tone": "muted", "url": None}
 
     auth_rec = st.get_step("bug_bash", "clone_plans_auth")
     auth_data = auth_rec.data if isinstance(auth_rec.data, dict) else {}
@@ -266,16 +267,17 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         auth_suite_url = next((l.get("url") for l in auth_rec.links if isinstance(l, dict) and l.get("url")), None)
     if auth_suite_id:
         bb_auth_chip = {
-            "label": f"Auth #{auth_suite_id} ↗",
+            "label": "Auth Test Plan ↗",
             "tone": "danger" if auth_rec.status == "blocked" else "ok",
             "url": auth_suite_url,
+            "title": f"Authenticator Suite #{auth_suite_id}",
         }
     elif auth_rec.status == "blocked":
-        bb_auth_chip = {"label": "Auth: Blocked", "tone": "danger", "url": None}
+        bb_auth_chip = {"label": "Auth Test Plan: Blocked", "tone": "danger", "url": None}
     elif auth_rec.status in ("running", "in_flight"):
-        bb_auth_chip = {"label": "Auth: Creating…", "tone": "active", "url": None}
+        bb_auth_chip = {"label": "Auth Test Plan: Creating…", "tone": "active", "url": None}
     else:
-        bb_auth_chip = {"label": "Auth: Pending", "tone": "muted", "url": None}
+        bb_auth_chip = {"label": "Auth Test Plan: Pending", "tone": "muted", "url": None}
 
     bb_phase_def = orch.workflow.phase("bug_bash")
     bb_statuses = [st.get_step("bug_bash", s.id).status for s in (bb_phase_def.steps if bb_phase_def else [])]
@@ -1180,6 +1182,7 @@ def build_board_snapshot(
                 "is_gate": bool(s_def.is_gate),
                 "is_human": bool(s_def.is_human_action or s_def.kind == StepKind.ATTESTATION),
                 "is_notification": bool(handler.notification),
+                "pollable": bool(s_def.pollable),
                 "required_tools": list(s_def.required_tools or ()),
                 "write_command": s_def.write_command,
                 "approval_command": s_def.approval_command,

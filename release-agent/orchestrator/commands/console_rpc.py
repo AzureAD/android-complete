@@ -724,6 +724,8 @@ def handle_rpc(
             is_notif = bool(handler.notification)
             owner_email = str(st_cur.owner_email or "").strip()
         if is_notif:
+            from tools.progress_log import emit_progress
+            emit_progress(f"Reading live test outcomes & delivering {phase}.{step} notification via Agency MCP…")
             argv = [*base_flags, "deliver-step", "--release", release, "--phase", phase, "--step", step, "--json"]
             if req_approval:
                 argv.append("--approved")
@@ -733,7 +735,7 @@ def handle_rpc(
             code, out = _invoke_cli_json(argv)
             if code == 0 and p.get("auto_drain", True):
                 _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
-            err_msg = out.get("error") if isinstance(out, dict) and code != 0 else None
+            err_msg = (out.get("error") or out.get("summary")) if isinstance(out, dict) and code != 0 else None
             return {
                 "ok": code == 0,
                 **({"error": err_msg} if err_msg else {}),

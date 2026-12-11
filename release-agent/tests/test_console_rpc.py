@@ -122,8 +122,8 @@ def test_board_snapshot_top_cards_octagon_gate_and_phase_colors():
     assert tc["auth_ui_testing"]["primary"] == "#1085019"
     assert tc["auth_ui_testing"]["chip"]["tone"] == "danger"
     assert tc["bug_bash_suites"]["chip"]["text"] == "Pending"
-    assert tc["bug_bash_suites"]["broker"]["label"] == "Broker: Pending"
-    assert tc["bug_bash_suites"]["auth"]["label"] == "Auth: Pending"
+    assert tc["bug_bash_suites"]["broker"]["label"] == "Broker Test Plan: Pending"
+    assert tc["bug_bash_suites"]["auth"]["label"] == "Auth Test Plan: Pending"
     vers = {i["name"]: i["version"] for i in tc["sdk_versions"]["items"]}
     assert vers == {
         "Broker": "14.2.0",
@@ -159,9 +159,9 @@ def test_board_snapshot_top_cards_octagon_gate_and_phase_colors():
     assert tc_bb["orchestrator_pipeline"]["chip"]["text"] == "Parked"
     assert tc_bb["bug_bash_suites"]["title"] == "Bug Bash"
     assert tc_bb["bug_bash_suites"]["chip"]["text"] == "Results Filled"
-    assert tc_bb["bug_bash_suites"]["broker"]["label"] == "Broker #3848674 ↗"
+    assert tc_bb["bug_bash_suites"]["broker"]["label"] == "Broker Test Plan ↗"
     assert "planId=3848674" in tc_bb["bug_bash_suites"]["broker"]["url"]
-    assert tc_bb["bug_bash_suites"]["auth"]["label"] == "Auth #3848787 ↗"
+    assert tc_bb["bug_bash_suites"]["auth"]["label"] == "Auth Test Plan ↗"
     assert "suiteId=3848787" in tc_bb["bug_bash_suites"]["auth"]["url"]
     assert tc_bb["bug_bash_suites"]["chat"]["label"] == "💬 Teams Chat ↗"
     assert "https://teams.microsoft.com/l/chat/19%3Ameeting_TESTCHAT%40thread.v2/0" in tc_bb["bug_bash_suites"]["chat"]["url"]
