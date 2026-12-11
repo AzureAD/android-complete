@@ -2171,3 +2171,42 @@ test("repair builder and reviewer parse Markdown-formatted verdicts, reconcile p
         rmSync(root, { recursive: true, force: true });
     }
 });
+
+test("observer reuses shared trailing-JSON extraction across multiple fences, trailing prose, tilde fences, and malformed JSON", () => {
+    const multiFenceWithTrailingProse = [
+        "Applied tactical fix for compile error.",
+        "",
+        "```kotlin",
+        "val x = 1",
+        "```",
+        "",
+        "~~~json",
+        "{\"verdict\":\"pass\",\"evidence\":[\"FooTest.kt\"]}",
+        "~~~",
+        "",
+        "Follow-up note after JSON fence.",
+    ].join("\n");
+    const parsedBuilder = normalizeRepairBuilderResult(multiFenceWithTrailingProse);
+    assert.equal(parsedBuilder?.verdict, "pass");
+    assert.deepEqual(parsedBuilder?.evidence, ["FooTest.kt"]);
+    assert.match(parsedBuilder?.summary || "", /Applied tactical fix/);
+    assert.match(parsedBuilder?.summary || "", /Follow-up note after JSON fence/);
+
+    const malformedAfterValid = [
+        "VERDICT: REVISE",
+        "",
+        "```json",
+        "{\"verdict\":\"repair\",\"findings\":[\"Still missing null check\"]}",
+        "```",
+        "",
+        "```json",
+        "{not valid json",
+        "```",
+    ].join("\n");
+    const parsedReview = normalizeRepairReviewResult(malformedAfterValid);
+    assert.equal(parsedReview?.verdict, "repair");
+    assert.deepEqual(parsedReview?.findings, ["Still missing null check"]);
+
+    const onlyMalformedJson = "VERDICT: GO\n\n```json\n{broken\n```\n\nLooks clean.";
+    assert.equal(normalizeRepairReviewResult(onlyMalformedJson)?.verdict, "pass");
+});
