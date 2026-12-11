@@ -923,7 +923,7 @@ def test_activate_chat_composes_needs_skill():
     assert out["kind"] == "needs_human"
     prompt = out["prompt"]
     assert "August 2026 Release Bug Bash" in prompt
-    assert "Chat with participants" in prompt
+    assert "top-right corner" in prompt and "'Chat'" in prompt
     assert "--chat-link" in prompt and "--confirm-activated" in prompt
     assert "record-bugbash-chat --release 2026-08" in prompt
     assert _steps.get_step("bug_bash", "activate_chat").KIND == "human_action"

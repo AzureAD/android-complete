@@ -105,9 +105,9 @@ def build(context: StepContext):
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         return Blocked(f"activate_chat: {exc}")
     instructions = (
-        "1. Open the Bug Bash meeting invite in Teams Calendar and click 'Chat with participants' "
-        "(send a quick 'Bug Bash chat ready' message if needed so Teams unhides the thread and "
-        "hydrates invited DLs/participants).\n"
+        "1. Open the Bug Bash event in Teams Calendar and click the 'Chat' button in the "
+        "top-right corner (next to 'Join'; send a quick hello if needed so Teams unhides the "
+        "thread and hydrates invited DLs/participants).\n"
         f"2. Run `record-bugbash-chat --release {context.release.release_id} --auto` (or click "
         "'Verify Live Chat & Bind via MCP' in Release Console) to verify `/me/chats/{thread}` has "
         "`viewpoint.isHidden == false` and bind the exact `19:meeting_...@thread.v2` `chat_id`.\n"
@@ -121,24 +121,26 @@ def build(context: StepContext):
     )
 
 KNOWLEDGE = {
-    'summary': 'Click "Chat with participants" in Teams Calendar, then verify & bind the live meeting chat.',
+    'summary': 'Open the event in Teams Calendar, click the top-right "Chat" button (next to "Join"), then verify & bind.',
     'what': 'When `send_invite` creates the calendar event, Teams creates the `19:meeting_...@thread.v2` '
             'thread in a dormant `isHiddenForAllMembers` state (`viewpoint: null`, absent from your '
-            'Teams Chat list, and Graph `unhide` is forbidden). Clicking **Chat with participants** '
-            'in Teams Calendar hydrates the participant roster and makes the chat live (`viewpoint.isHidden == false`).\n',
-    'who': 'Release Owner — click **Chat with participants** once in Teams Calendar, then click '
-           '**Verify Live Chat & Bind via MCP** in Release Console.\n',
-    'how': '1. Open the Bug Bash invite in **Teams Calendar** and click **Chat with participants** '
-           '(send a quick welcome note if needed so Teams unhides the thread).\n'
+            'Teams Chat list, and Graph `unhide` is forbidden). Clicking the **💬 Chat** button in '
+            'the top-right corner of the event in Teams Calendar hydrates the participant roster '
+            'and makes the chat live (`viewpoint.isHidden == false`).\n',
+    'who': 'Release Owner — click **💬 Chat** (top-right corner, next to **Join**) in Teams Calendar, '
+           'then click **Verify Live Chat & Bind via MCP** in Release Console.\n',
+    'how': '1. Open the Bug Bash event in **Teams Calendar** and click the **💬 Chat** button in the '
+           'top-right corner (right next to **📹 Join**; send a quick welcome note if needed so Teams '
+           'unhides the thread).\n'
            '2. Click **🔗 Verify Live Chat & Bind via MCP** in the Release Console — it verifies '
            '`viewpoint.isHidden == false` on Graph before binding `chat_id` and draining `bugbash_updates`.\n',
     'faqs': [
         {
-            'q': 'Why did sending a message via Graph before clicking "Chat with participants" not make the chat appear?',
+            'q': 'Why did sending a message via Graph before clicking "Chat" not make the chat appear?',
             'a': 'Teams keeps newly created meeting threads hidden for all members (`viewpoint: null`) '
-                 'until a client clicks "Chat with participants", and Graph rejects API `unhide` calls. '
-                 '`Verify Live Chat & Bind via MCP` checks `viewpoint.isHidden == false` so a dormant '
-                 'hidden stub is never accepted as live.',
+                 'until you click the top-right "Chat" button on the calendar event, and Graph rejects '
+                 'API `unhide` calls. `Verify Live Chat & Bind via MCP` checks `viewpoint.isHidden == false` '
+                 'so a dormant hidden stub is never accepted as live.',
         },
     ],
 }

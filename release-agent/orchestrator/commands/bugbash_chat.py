@@ -53,8 +53,9 @@ def _auto_fetch_chat_observations(invite: dict) -> tuple[dict, dict, dict]:
     if not isinstance(viewpoint, dict) or viewpoint.get("isHidden") is not False:
         raise ValueError(
             f"Meeting chat '{invite['subject']}' ({thread}) is still hidden/dormant in Microsoft Teams "
-            "(viewpoint is null). Open the Bug Bash invite in Teams Calendar, click 'Chat with participants' "
-            "once to activate the thread, then click 'Verify Live Chat & Bind via MCP' again."
+            "(viewpoint is null). Open the Bug Bash event in Teams Calendar, click the 'Chat' button "
+            "in the top-right corner (next to 'Join') to activate the thread, then click "
+            "'Verify Live Chat & Bind via MCP' again."
         )
     chat_data = A.call_mcp_tool("teams", "GetChat", {"chatId": thread}, timeout=45.0)
     chat_obs = {

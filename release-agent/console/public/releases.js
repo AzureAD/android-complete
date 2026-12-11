@@ -3162,7 +3162,7 @@ export class ReleasesController {
           <div>
             <div class="field-label">Activate &amp; Bind Bug Bash Meeting Chat</div>
             <div class="toolbar-hint" style="margin-bottom:8px">
-              <strong>Step 1:</strong> Open the sent Bug Bash invite in <strong>Teams Calendar</strong> and click <strong>Chat with participants</strong> (send a quick hello so Teams unhides the thread).<br/>
+              <strong>Step 1:</strong> Open the Bug Bash event in <strong>Teams Calendar</strong> and click the <strong>💬 Chat</strong> button in the <strong>top-right corner</strong> (next to <strong>📹 Join</strong>; send a quick hello if needed so Teams unhides the thread).<br/>
               <strong>Step 2:</strong> Click below — MCP verifies the chat is live (<code>viewpoint.isHidden == false</code>) and binds its ID for progress updates.
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
