@@ -103,6 +103,10 @@ def test_test_vs_prod_profiles_route_all_communications_and_artifact_names(monke
     assert out_na.payload["userIdOrUpn"] == "pedroro@microsoft.com"
     assert out_na.notification["completion"]["data"]["redirected_to"] == "pedroro@microsoft.com"
 
+    # Bug Bash updates -> bound [TEST] meeting chat directly (not redirected to 48:notes)
+    from orchestrator import environment as env
+    assert env.resolve_bugbash_chat("19:meeting_TEST123@thread.v2") == ("19:meeting_TEST123@thread.v2", False)
+
     # Artifact prefixes -> [TEST]
     assert T.broker_plan_name("2026-11") == "[TEST] Android Monthly Release - Nov 2026"
     assert T.auth_suite_name("2026-11-20") == "[TEST] Android release/11/20/2026"

@@ -317,6 +317,26 @@ def test_test_profile_wire_guard_redirects_all_channels(monkeypatch):
     assert calls[-1][2]["attendeeEmails"] == ["pedroro@microsoft.com"]
     assert calls[-1][2]["subject"].startswith("[TEST] ")
 
+    # Bound [TEST] Bug Bash meeting chat posts directly via SendMessageToChat (not redirected to self-chat),
+    # whereas production static chats (e.g. Code reviews / Android Core) remain redirected to SendMessageToSelf.
+    agency_mcp.send_notification(
+        "workiq_send_chat_message",
+        {"chatId": "19:meeting_TEST_BUGBASH@thread.v2", "content": "<p>Bug Bash Update #1</p>", "contentType": "html"},
+        owner_email="pedroro@microsoft.com",
+        mcp_caller=caller,
+    )
+    assert calls[-1][0:2] == ("teams", "SendMessageToChat")
+    assert calls[-1][2]["chatId"] == "19:meeting_TEST_BUGBASH@thread.v2"
+    assert "[TEST → me" not in calls[-1][2]["content"]
+
+    agency_mcp.send_notification(
+        "workiq_send_chat_message",
+        {"chatId": "19:meeting_Y2Y3OGRjZGMtZGVkYi00MTkzLThhZjktNDAxYWVkMjZlMmE3@thread.v2", "content": "<p>PR reminder</p>", "contentType": "html"},
+        owner_email="pedroro@microsoft.com",
+        mcp_caller=caller,
+    )
+    assert calls[-1][0:2] == ("teams", "SendMessageToSelf")
+
 
 def test_agency_kusto_and_icm_direct_python_helpers():
     """Verify `query_kusto` and `inspect_icm_oncall` normalize real Agency MCP JSON payloads."""

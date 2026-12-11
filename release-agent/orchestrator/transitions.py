@@ -2181,7 +2181,7 @@ class TransitionKernel:
         for step in steps:
             record = self.state.get_step(step.phase_id, step.id)
             active = (
-                record.status in ("running", "in_flight")
+                record.status == "running"
                 or bool(record.execution)
             )
             record.completed_at = None
@@ -2200,6 +2200,10 @@ class TransitionKernel:
                 record.by = None
                 self._close_write_review(record.data, record.execution)
                 record.execution = None
+                handler = self._get_handler(step.phase_id, step.id)
+                if handler is not None and getattr(handler, "notification", False) and isinstance(record.data, dict):
+                    record.data.pop("notification_id", None)
+                    record.data.pop("notification_execution_id", None)
             self.state.set_step(step.phase_id, step.id, record)
         for decision in self.state.gate_decisions:
             if decision.get("step") in affected_keys and not decision.get("invalidated_at"):

@@ -751,7 +751,23 @@ def send_notification(
             raise ValueError("workiq_send_chat_message requires chatId")
         raw_content = str(payload.get("content") or "")
         raw_mentions = payload.get("mentions")
-        if redirect_teams and not _is_self_target(chat_id, owner_email) and chat_id != redirect_teams:
+        prod_static_chats = {
+            str((env.prod_teams_entry(k) or {}).get("chat") or "").strip()
+            for k in ("android_core", "code_reviews")
+        }
+        bb_mode = str((prof.get("teams") or {}).get("bug_bash_updates") or "bound_meeting").strip().lower()
+        is_bound_test_meeting_chat = (
+            bb_mode in ("bound_meeting", "meeting")
+            and chat_id.startswith("19:meeting_")
+            and chat_id.endswith("@thread.v2")
+            and chat_id not in prod_static_chats
+        )
+        if (
+            redirect_teams
+            and not _is_self_target(chat_id, owner_email)
+            and chat_id != redirect_teams
+            and not is_bound_test_meeting_chat
+        ):
             orig_chat = chat_id
             chat_id = redirect_teams
             if _is_self_target(chat_id, owner_email):

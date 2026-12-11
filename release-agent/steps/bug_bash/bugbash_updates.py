@@ -170,9 +170,11 @@ def prepare_update(context, progress, members_file=None):
         override=(None if send_to_raw is MISSING else send_to_raw),
     )
     people = context.input("people", MISSING) if members_file is None else MISSING
-    if people is MISSING and redirected_self and members_file is None:
-        # Active profile ('test' -> 'self') routes updates to personal self-chat ('48:notes'):
-        # render full owner names without @-mentions so self-chat delivery works without pinging testers.
+    cc_mode = env.announcement_cc_mode()
+    if people is MISSING and members_file is None and (redirected_self or cc_mode == "off"):
+        # When redirected to self-chat OR when announcement_cc_mode is 'off' (test profile,
+        # where the bound [TEST] meeting chat only invited @owner), render full owner names
+        # without @-mentions so updates post cleanly into the [TEST] meeting chat with zero external pings.
         try:
             content, _ = BB.render_update(
                 progress,
@@ -183,9 +185,10 @@ def prepare_update(context, progress, members_file=None):
             )
         except ValueError as exc:
             return False, None, str(exc)
+        banner = "<p><b>[TEST · intended: Bug Bash meeting chat]</b></p>" if redirected_self else ""
         return True, {
             "chatId": target_chat,
-            "content": "<p><b>[TEST · intended: Bug Bash meeting chat]</b></p>" + content,
+            "content": banner + content,
             "contentType": "html",
             "mentions": [],
             "_resolved_people": {},
@@ -389,6 +392,27 @@ def build(context: StepContext[BuildParameters]):
             },
         },
     )
+
+def evict_evidence(state) -> None:
+    """Clear stale progress-post state when an upstream step invalidates `bugbash_updates`."""
+    rec = state.get_step("bug_bash", ID)
+    if rec.status == "pending" and isinstance(rec.data, dict):
+        for field in (
+            "cached_people",
+            "posts_sent",
+            "last_posted_at",
+            "in_flight_since",
+            "poll_in_min",
+            "done",
+            "total",
+            "remaining",
+            "poll_complete",
+            "notification_id",
+            "notification_execution_id",
+        ):
+            rec.data.pop(field, None)
+        state.set_step("bug_bash", ID, rec)
+
 
 def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, str | None]:
     """Auto-resolve Bug Bash meeting chat members via Teams MCP + WorkIQ directory lookup."""

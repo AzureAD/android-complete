@@ -31,9 +31,9 @@ profiles:
       android_core: "self"
       code_reviews: "self"
       general_announce: "self"
-      bug_bash_updates: "self"
+      bug_bash_updates: "bound_meeting"   # posts directly into the [TEST] Bug Bash invite's meeting chat
       native_auth_dm: "self"
-      announcement_cc_mode: "off"     # renders full partner CC table as plain text (zero @-pings)
+      announcement_cc_mode: "off"     # renders full partner/tester names as plain text (zero @-pings)
     artifacts:
       broker_plan_prefix: "[TEST] "
       auth_suite_prefix: "[TEST] "

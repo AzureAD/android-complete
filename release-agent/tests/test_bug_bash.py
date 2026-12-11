@@ -1332,3 +1332,66 @@ def test_clone_plans_name_override_knob():
     st2, out2 = _bb_build("clone_plans_auth",
                           {"name": "TEST Android/release/08/2026", "existing": None, "create_id": "2"})
     assert "TEST Android/release/08/2026" in out2["note"]
+
+
+def test_rerunning_activate_chat_resets_passive_in_flight_bugbash_updates_without_false_block():
+    """Passive `in_flight` pollers (`execution=None`) reset cleanly to `pending` (not `blocked`
+    with `execution None`) and evict stale delivery metadata when `activate_chat` is rerun, while
+    genuinely owned executions (`execution != None`) remain quarantined."""
+    from orchestrator.state import StepState
+    from tests._meeting import seed_invite
+
+    st = _active_phase(
+        ReleaseState(release_id="2026-08", ccd="2026-08-13", owner_email="owner@microsoft.com"),
+        "bug_bash",
+    )
+    for sid in ("clone_plans_broker", "clone_plans_auth", "ui_test_status", "distribute_tests"):
+        st.set_step("bug_bash", sid, StepState(status="done", data={"plan_id": 900, "suite_id": 901}))
+    seed_invite(st, chat_id="19:meeting_FIRST@thread.v2")
+    st.set_step(
+        "bug_bash",
+        "bugbash_updates",
+        StepState(
+            status="in_flight",
+            execution=None,
+            data={"posts_sent": 1, "last_posted_at": "2026-08-13T17:00:00Z", "notification_id": "old-post"},
+        ),
+    )
+    st.set_step(
+        "bug_bash",
+        "notify_native_auth",
+        StepState(
+            status="done",
+            data={"engineer": "mmizrak@microsoft.com", "engineer_source": "doc", "notification_id": "old-dm"},
+        ),
+    )
+
+    orch = Orchestrator(CONFIG, st, step_defaults={})
+    res = orch.rerun_task("bug_bash", "activate_chat", reason="Rebind live meeting chat", confirmed_by="owner@microsoft.com", cli=True)
+    assert res.changed
+
+    upd = st.get_step("bug_bash", "bugbash_updates")
+    assert upd.status == "pending"
+    assert "execution None" not in (upd.note or "")
+    assert "posts_sent" not in upd.data and "notification_id" not in upd.data
+
+    na = st.get_step("bug_bash", "notify_native_auth")
+    assert na.status == "pending"
+    assert "engineer" not in na.data and "notification_id" not in na.data
+
+    # Safety check: a step with an active owned execution (`execution != None`) STILL blocks on invalidation
+    seed_invite(st, chat_id="19:meeting_SECOND@thread.v2")
+    st.set_step(
+        "bug_bash",
+        "bugbash_updates",
+        StepState(
+            status="running",
+            execution={"id": "live-exec-99", "owner": "worker", "started_at": "2026-08-13T18:00:00+00:00"},
+        ),
+    )
+    orch2 = Orchestrator(CONFIG, st, step_defaults={})
+    res2 = orch2.rerun_task("bug_bash", "activate_chat", reason="Active writer check", confirmed_by="owner@microsoft.com", cli=True)
+    assert res2.changed
+    quarantined = st.get_step("bug_bash", "bugbash_updates")
+    assert quarantined.status == "blocked"
+    assert "live-exec-99" in (quarantined.note or "")
