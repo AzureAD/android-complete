@@ -1240,6 +1240,12 @@ export class ExternalProvider implements Provider {
         return receipt;
     }
 
+    async ensurePublicationLabels(config: Configuration, item: PlannedItem, prNumber: number): Promise<void> {
+        const repo = config.repositories[item.repository];
+        if (!repo || !Number.isSafeInteger(prNumber) || prNumber <= 0) return;
+        await this.applyPublicationLabels(repo, prNumber, item);
+    }
+
     private async applyPublicationLabels(repo: RepositoryTarget, prNumber: number, item: PlannedItem, existingPrLabels?: unknown): Promise<void> {
         if (repo.provider === "github") {
             await this.applyGitHubPublicationLabels(repo, prNumber, item, existingPrLabels);

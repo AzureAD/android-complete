@@ -4,8 +4,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { adoObserverFixture, fixture } from "./helpers.ts";
+import { actor, adoObserverFixture, fixture, requirements } from "./helpers.ts";
 import test from "node:test";
+import { Lifecycle } from "../core/lifecycle.ts";
+import { now } from "../core/lifecycle-store.ts";
 import { ExternalProvider, SOFTWARE_FACTORY_PR_LABEL } from "../providers/external.ts";
 import { sourcePins } from "../runtime/sources.ts";
 import { systemRunner, type CommandRunner } from "../providers/cli.ts";
@@ -1676,5 +1678,268 @@ test("ensureLocalRepository stages clones outside canonicalWorkspace so concurre
         assert.equal(readdirSync(path.dirname(realpathSync(workspace))).some((entry) => entry.startsWith(".sf-clone-")), false, "staging parent must be cleaned up");
     } finally {
         f.cleanup();
+    }
+});
+
+test("Lifecycle.reconcile applies software-factory and default labels after lost publishLocal responses across GitHub, GHE, and ADO", async () => {
+    const opKey = "a".repeat(64);
+    const seedUncertainLocalDispatch = (
+        lifecycle: Lifecycle,
+        localConfig: Configuration,
+        binding: Awaited<ReturnType<ExternalProvider["prepareLocalPublication"]>>,
+    ) => {
+        const feature = lifecycle.store.registry.create(`req-${Date.now()}-${Math.random()}`, requirements(), actor);
+        const savedConfig = lifecycle.configure(localConfig, actor);
+        const design = lifecycle.store.artifact(feature.id, "design", feature.current.id, { summary: "Fixture design" }, null);
+        const plan = lifecycle.store.artifact(feature.id, "plan", feature.current.id, { summary: "Fixture plan", items: [item] }, design.id);
+        const timestamp = now();
+        lifecycle.store.change(feature.id, (state) => {
+            state.operations.push(
+                {
+                    key: "wi-op",
+                    kind: "work_item",
+                    itemId: item.id,
+                    planId: plan.id,
+                    configurationId: savedConfig.id,
+                    claimId: "claim-wi",
+                    status: "completed",
+                    approvalId: "approval-wi",
+                    receipt: wi as unknown as Json,
+                    error: null,
+                    updatedAt: timestamp,
+                },
+                {
+                    key: opKey,
+                    kind: "dispatch",
+                    itemId: item.id,
+                    planId: plan.id,
+                    configurationId: savedConfig.id,
+                    claimId: "claim-dispatch",
+                    dispatchMode: "local",
+                    publicationBinding: binding,
+                    status: "reconciliation_required",
+                    approvalId: "approval-dispatch",
+                    receipt: null,
+                    error: "Connection lost after PR creation.",
+                    updatedAt: timestamp,
+                },
+            );
+        });
+        return feature.id;
+    };
+
+    const githubTargets: RepositoryTarget[] = [
+        { provider: "github", hostname: "github.com", slug: "example/common", baseBranch: "dev", account: "fixture-user", localPath: "broker" },
+        { provider: "github", hostname: "msft.ghe.com", slug: "example/broker", baseBranch: "dev", account: "fixture-user", localPath: "broker" },
+    ];
+    for (const repo of githubTargets) {
+        for (const mode of ["apply", "permission-denied", "provider-throws"] as const) {
+            const base = publicationFixture(repo);
+            try {
+                const repoLabels = [{ name: "changelog:minor" }, { name: "changelog:patch" }];
+                let prLabels: { name: string }[] = [];
+                const postedLabels: string[][] = [];
+                let prCreatePosts = 0;
+                let createdPr: {
+                    number: number; state: string; merged_at: null; title: string; body: string; labels: { name: string }[];
+                    html_url: string; user: { id: number; login: string };
+                    head: { ref: string; sha: string; repo: { full_name: string } };
+                    base: { ref: string; repo: { full_name: string } };
+                } | null = null;
+
+                const provider = new ExternalProvider({
+                    run: async (command, args, options = {}) => {
+                        if (command === "git") {
+                            if (args[0]?.startsWith("--git-dir=") && args[1] === "push") {
+                                const remoteIndex = args.indexOf(base.origin);
+                                assert.ok(remoteIndex >= 0);
+                                const rewritten = [...args];
+                                rewritten[remoteIndex] = base.bare;
+                                return systemRunner.run(command, rewritten, options);
+                            }
+                            return systemRunner.run(command, args, options);
+                        }
+                        if (args[0] === "auth") return "fixture-token";
+                        const method = args[4]!;
+                        const endpoint = args[5]!;
+                        if (endpoint === "user") return JSON.stringify({ id: 7, login: "fixture-user" });
+                        if (endpoint === `repos/${repo.slug}`) return JSON.stringify({ full_name: repo.slug });
+                        if (endpoint === `repos/${repo.slug}/branches/dev`) {
+                            return JSON.stringify({ commit: { sha: base.implementation.sourceBinding.base } });
+                        }
+                        if (endpoint === `repos/${repo.slug}/pulls` && method === "POST") {
+                            prCreatePosts++;
+                            const payload = JSON.parse(options.input || "{}") as { title: string; head: string; base: string; body: string };
+                            createdPr = {
+                                number: 77,
+                                state: "open",
+                                merged_at: null,
+                                title: payload.title,
+                                body: payload.body,
+                                labels: prLabels,
+                                html_url: `https://${repo.hostname}/${repo.slug}/pull/77`,
+                                user: { id: 7, login: "fixture-user" },
+                                head: { ref: payload.head, sha: git(base.repoDir, `--git-dir=${base.bare}`, "rev-parse", `refs/heads/${payload.head}`), repo: { full_name: repo.slug } },
+                                base: { ref: payload.base, repo: { full_name: repo.slug } },
+                            };
+                            throw new Error("Connection lost after PR creation.");
+                        }
+                        if (endpoint.startsWith(`repos/${repo.slug}/pulls?`)) {
+                            return JSON.stringify(createdPr ? [{ number: 77 }] : []);
+                        }
+                        if (endpoint === `repos/${repo.slug}/pulls/77`) return JSON.stringify(createdPr);
+                        if (endpoint === `repos/${repo.slug}/labels?per_page=100` && method === "GET") return JSON.stringify(repoLabels);
+                        if (endpoint === `repos/${repo.slug}/issues/77/labels?per_page=100` && method === "GET") return JSON.stringify(prLabels);
+                        if (endpoint === `repos/${repo.slug}/issues/77/labels` && method === "POST") {
+                            if (mode === "permission-denied") {
+                                throw new FactoryError("provider_command_failed", "HTTP 403: Resource not accessible by integration", 502);
+                            }
+                            const body = JSON.parse(options.input || "{}") as { labels: string[] };
+                            postedLabels.push(body.labels);
+                            prLabels = [...prLabels, ...body.labels.map((name) => ({ name }))];
+                            return JSON.stringify(prLabels);
+                        }
+                        throw new Error(`Unexpected GitHub endpoint: ${method} ${endpoint}`);
+                    },
+                });
+
+                const binding = await provider.prepareLocalPublication(base.localConfig, item, wi, base.marker, base.implementation);
+                await assert.rejects(() => provider.publishLocal(base.localConfig, item, wi, base.marker, base.implementation, binding), /Connection lost/);
+                assert.equal(prCreatePosts, 1);
+                assert.deepEqual(postedLabels, [], "lost response occurs before publishLocal can apply labels");
+
+                // findLocalPublication itself must remain strictly read-only.
+                const directLookup = await provider.findLocalPublication(base.localConfig, item, wi, base.marker, binding);
+                assert.equal(object(directLookup, "Direct lookup").prNumber, 77);
+                assert.deepEqual(postedLabels, [], "findLocalPublication must not mutate PR labels");
+
+                let throwingHookCalled = 0;
+                if (mode === "provider-throws") {
+                    provider.ensurePublicationLabels = async () => {
+                        throwingHookCalled++;
+                        throw new Error("Unexpected labeling failure");
+                    };
+                }
+
+                const lifecycle = new Lifecycle(base.f.registry, provider);
+                const featureId = seedUncertainLocalDispatch(lifecycle, base.localConfig, binding);
+                const reconciled = await lifecycle.reconcile(featureId, opKey);
+
+                assert.equal(prCreatePosts, 1, `${repo.hostname}:${mode}: reconcile must never retry PR creation`);
+                assert.equal(object(reconciled, "Reconciled receipt").prNumber, 77, `${repo.hostname}:${mode}`);
+                assert.equal(lifecycle.store.state(featureId).operations.find((entry) => entry.key === opKey)?.status, "completed");
+                if (mode === "apply") {
+                    assert.deepEqual(postedLabels, [[SOFTWARE_FACTORY_PR_LABEL], ["changelog:minor"]], repo.hostname);
+                } else if (mode === "permission-denied") {
+                    assert.deepEqual(postedLabels, [], `${repo.hostname}:${mode}`);
+                } else {
+                    assert.equal(throwingHookCalled, 1, `${repo.hostname}:${mode}`);
+                }
+            } finally {
+                base.cleanup();
+            }
+        }
+    }
+
+    for (const mode of ["apply", "permission-denied"] as const) {
+        const repo: RepositoryTarget = {
+            provider: "ado", hostname: "dev.azure.com", slug: "boards-org/Engineering/broker",
+            baseBranch: "dev", account: "", localPath: "broker",
+        };
+        const base = publicationFixture(repo);
+        try {
+            const publisher = "11111111-1111-1111-1111-111111111111";
+            let prLabels: { id?: string; name: string; active?: boolean }[] = [];
+            const postedLabels: unknown[] = [];
+            let prCreatePosts = 0;
+            let pr: {
+                pullRequestId: number; status: string; repository: { id: string };
+                createdBy: { id: string }; sourceRefName: string; targetRefName: string;
+                lastMergeSourceCommit: { commitId: string }; description: string;
+            } | null = null;
+
+            const runner: CommandRunner = {
+                run: async (command, args, options = {}) => {
+                    if (command === "az") return "fixture-ado-token";
+                    if (command === "git" && args[0]?.startsWith("--git-dir=") && args[1] === "push") {
+                        const remoteIndex = args.indexOf(base.origin);
+                        assert.ok(remoteIndex >= 0);
+                        const rewritten = [...args];
+                        rewritten[remoteIndex] = base.bare;
+                        return systemRunner.run(command, rewritten, options);
+                    }
+                    return systemRunner.run(command, args, options);
+                },
+            };
+
+            const fetcher: typeof fetch = async (input, init) => {
+                const url = new URL(String(input));
+                const method = init?.method || "GET";
+                const prefix = "/boards-org/Engineering/_apis/git/repositories/broker";
+                if (url.pathname === "/boards-org/_apis/connectionData") {
+                    return Response.json({ authenticatedUser: { id: publisher }, authorizedUser: { id: publisher } });
+                }
+                if (url.pathname === prefix && method === "GET") {
+                    return Response.json({ id: "repository-id", name: "broker", project: { name: "Engineering" } });
+                }
+                if (url.pathname === `${prefix}/refs`) {
+                    return Response.json({ value: [{ name: "refs/heads/dev", objectId: base.implementation.sourceBinding.base }] });
+                }
+                if (url.pathname === `${prefix}/pullrequests` && method === "POST") {
+                    prCreatePosts++;
+                    const submitted = JSON.parse(String(init?.body)) as Record<string, unknown>;
+                    const sha = git(base.repoDir, `--git-dir=${base.bare}`, "rev-parse", String(submitted.sourceRefName));
+                    pr = {
+                        pullRequestId: 77, status: "active", repository: { id: "repository-id" },
+                        createdBy: { id: publisher }, sourceRefName: String(submitted.sourceRefName),
+                        targetRefName: String(submitted.targetRefName), lastMergeSourceCommit: { commitId: sha },
+                        description: String(submitted.description),
+                    };
+                    throw new Error("Connection lost after ADO PR creation.");
+                }
+                if (url.pathname === `${prefix}/pullrequests` && method === "GET") {
+                    return Response.json({ value: pr ? [{ pullRequestId: pr.pullRequestId }] : [] });
+                }
+                if (url.pathname === `${prefix}/pullrequests/77` && method === "GET") return Response.json(pr);
+                if (url.pathname === `${prefix}/pullrequests/77/workitems` && method === "GET") return Response.json({ value: [{ id: 42 }] });
+                if (url.pathname === `${prefix}/pullrequests/77/labels` && method === "GET") {
+                    return Response.json({ count: prLabels.length, value: prLabels });
+                }
+                if (url.pathname === `${prefix}/pullrequests/77/labels` && method === "POST") {
+                    if (mode === "permission-denied") return new Response("Forbidden", { status: 403 });
+                    const payload = JSON.parse(String(init?.body)) as { name: string };
+                    postedLabels.push(payload);
+                    prLabels = [{ id: "1", name: payload.name, active: true }];
+                    return Response.json({ id: "1", name: payload.name, active: true });
+                }
+                throw new Error(`Unexpected ADO endpoint: ${method} ${url.pathname}`);
+            };
+
+            const provider = new ExternalProvider(runner, fetcher);
+            const binding = await provider.prepareLocalPublication(base.localConfig, item, wi, base.marker, base.implementation);
+            await assert.rejects(() => provider.publishLocal(base.localConfig, item, wi, base.marker, base.implementation, binding), /Connection lost/);
+            assert.equal(prCreatePosts, 1);
+            assert.deepEqual(postedLabels, []);
+
+            // findLocalPublication itself must remain strictly read-only.
+            const directLookup = await provider.findLocalPublication(base.localConfig, item, wi, base.marker, binding);
+            assert.equal(object(directLookup, "Direct ADO lookup").prNumber, 77);
+            assert.deepEqual(postedLabels, []);
+
+            const lifecycle = new Lifecycle(base.f.registry, provider);
+            const featureId = seedUncertainLocalDispatch(lifecycle, base.localConfig, binding);
+            const reconciled = await lifecycle.reconcile(featureId, opKey);
+
+            assert.equal(prCreatePosts, 1, `ado:${mode}: reconcile must never retry PR creation`);
+            assert.equal(object(reconciled, "Reconciled ADO receipt").prNumber, 77, `ado:${mode}`);
+            assert.equal(lifecycle.store.state(featureId).operations.find((entry) => entry.key === opKey)?.status, "completed");
+            if (mode === "apply") {
+                assert.deepEqual(postedLabels, [{ name: SOFTWARE_FACTORY_PR_LABEL }]);
+            } else {
+                assert.deepEqual(postedLabels, []);
+            }
+        } finally {
+            base.cleanup();
+        }
     }
 });
