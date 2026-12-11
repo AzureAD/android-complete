@@ -9,16 +9,18 @@ import { FactoryError, object, text } from "../core/contracts.ts";
 import {
     analysisConfiguration, CODE_REVIEW_CATEGORIES, deliverySettings, formatReviewFeedback, isDesignReadyRecommendation, jsonValue,
     parseCodeReview, parseCodeReviewFindings, parseIntakeProposal, parseMonitor, parsePlanOutput, parsePlanReviewOutput, sourceRepositories, strings,
-    type CodeImplementationFile, type CodeReviewRoundSummary, type Json, type PullRequest, type WorkflowKind,
+    type CodeImplementationFile, type CodeReviewRoundSummary, type FactoryState, type Json, type MonitorReport,
+    type PlannedItem, type PublicationSource, type PullRequest, type RepositoryTarget, type WorkflowKind,
 } from "../core/lifecycle-contracts.ts";
 import { hash } from "../core/lifecycle-store.ts";
+import { currentPublicationBinding } from "../core/repairs.ts";
 import { parseEvidenceOutput, runDesignFeature, validateContinuation, validateEvidence, workflowDefinition as guardedDesign } from "../../../.github/extensions/DevDesignDoc/workflow.mjs";
 import {
     verifyPublicationSource, extractAllowedGradleVerificationCommands, isPipelineModificationAuthorized,
 } from "../../../.github/extensions/CodeFeature/workflow.mjs";
 import { prepareFactoryCode } from "./coding.ts";
 import { factoryObserver } from "./observer.ts";
-import { runPrObserver } from "../../../.github/extensions/CodeFeature/observer.mjs";
+import { normalizeRepairReviewResult, runPrObserver } from "../../../.github/extensions/CodeFeature/observer.mjs";
 import type { LocalImplementationInput, Provider } from "../providers/provider.ts";
 import { loadedWorkflowFingerprint, runtimeFingerprint } from "../core/evidence.ts";
 import { ensureSubrepoWorktree } from "../core/runtime-health.ts";
@@ -1297,6 +1299,184 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
     } finally { app.close(); }
 }
 
+function sourceBindingMatches(rawSource: unknown, expected: PublicationSource): boolean {
+    if (!rawSource || typeof rawSource !== "object" || Array.isArray(rawSource)) return false;
+    const source = rawSource as Record<string, unknown>;
+    return (["head", "indexTree", "base", "tree"] as const).every(
+        (key) => typeof source[key] === "string" && source[key] === expected[key],
+    );
+}
+
+function reusableStage5Validation(input: {
+    state: FactoryState;
+    planId: string;
+    requirementsRevision: string;
+    configurationId: string | null;
+    item: PlannedItem;
+    repo: RepositoryTarget;
+    pr: PullRequest;
+    report: MonitorReport;
+    maxRounds: number;
+}): { validation: MonitorReport["validation"]; review: CodeReviewRoundSummary } | null {
+    const { state, planId, requirementsRevision, configurationId, item, repo, pr, report, maxRounds } = input;
+    if (!configurationId) return null;
+    if ((pr.status !== "open" && pr.status !== "merged") ||
+        pr.key !== item.id ||
+        pr.repository.toLowerCase() !== repo.slug.toLowerCase() ||
+        pr.baseBranch !== repo.baseBranch ||
+        !Number.isSafeInteger(pr.number) || pr.number <= 0 ||
+        !pr.url.trim() || !pr.head.trim()) {
+        return null;
+    }
+    const workItem = report.items.find((entry) => entry.key === item.id);
+    if (!workItem || !pr.workItemIds.includes(workItem.adoId)) return null;
+
+    for (let index = state.artifacts.length - 1; index >= 0; index--) {
+        const entry = state.artifacts[index]!;
+        if (entry.kind !== "implementation" ||
+            entry.parentId !== planId ||
+            entry.requirementsRevision !== requirementsRevision ||
+            entry.configurationId !== configurationId) {
+            continue;
+        }
+        try {
+            const content = object(entry.content, "Stage 5 implementation artifact");
+            if (!Array.isArray(content.items)) return null;
+            const rawSavedItem = content.items.findLast((candidate) =>
+                candidate !== null && typeof candidate === "object" && !Array.isArray(candidate) &&
+                (candidate as Record<string, unknown>).itemId === item.id,
+            );
+            if (!rawSavedItem) continue;
+            const savedItem = object(rawSavedItem, "Stage 5 implementation item");
+
+            if (savedItem.mode === "local") {
+                if (savedItem.status !== "published") return null;
+                const receipt = object(savedItem.receipt, "Stage 5 local publication receipt");
+                if (receipt.mode !== "local" ||
+                    Number(receipt.prNumber) !== pr.number ||
+                    typeof receipt.url !== "string" || receipt.url !== pr.url ||
+                    typeof receipt.headSha !== "string" || receipt.headSha !== pr.head) {
+                    return null;
+                }
+                const dispatch = state.operations.findLast((op) =>
+                    op.kind === "dispatch" &&
+                    op.planId === planId &&
+                    op.configurationId === configurationId &&
+                    op.itemId === item.id &&
+                    op.status === "completed" &&
+                    op.dispatchMode === "local" &&
+                    op.publicationBinding !== undefined &&
+                    op.publicationBinding.target.slug.toLowerCase() === repo.slug.toLowerCase() &&
+                    op.publicationBinding.target.baseBranch === repo.baseBranch,
+                );
+                if (!dispatch?.publicationBinding) return null;
+
+                if (!Array.isArray(savedItem.reviewHistory) || savedItem.reviewHistory.length === 0) return null;
+                const roundsCompleted = savedItem.roundsCompleted;
+                if (typeof roundsCompleted !== "number" || !Number.isSafeInteger(roundsCompleted) ||
+                    roundsCompleted < 1 || roundsCompleted > maxRounds) {
+                    return null;
+                }
+                const lastRound = object(savedItem.reviewHistory.at(-1), "Stage 5 final review round");
+                if (lastRound.round !== roundsCompleted) return null;
+                const reviewed = parseCodeReview(lastRound.review, item.acceptanceCriteria);
+                if (!reviewed.pass || reviewed.findings.length > 0 ||
+                    reviewed.criteria.some((criterion) => criterion.status !== "addressed")) {
+                    return null;
+                }
+                if (!sourceBindingMatches(lastRound.sourceBinding, dispatch.publicationBinding.source)) {
+                    return null;
+                }
+
+                const currentBinding = currentPublicationBinding(state, dispatch);
+                if (currentBinding.headSha !== pr.head) return null;
+
+                if (pr.head !== dispatch.publicationBinding.headSha) {
+                    const repairOp = state.operations.findLast((op) =>
+                        op.kind === "repair" &&
+                        op.planId === planId &&
+                        op.configurationId === configurationId &&
+                        op.itemId === item.id &&
+                        op.status === "completed" &&
+                        op.repair?.publicationKey === dispatch.key &&
+                        op.repair.phase === "pushed" &&
+                        op.repair.headSha === pr.head,
+                    );
+                    if (!repairOp) return null;
+                    const repairReceipt = object(repairOp.receipt, "Stage 5 repair receipt");
+                    if (Number(repairReceipt.prNumber) !== pr.number ||
+                        typeof repairReceipt.url !== "string" || repairReceipt.url !== pr.url ||
+                        typeof repairReceipt.headSha !== "string" || repairReceipt.headSha !== pr.head) {
+                        return null;
+                    }
+                    const repairReview = normalizeRepairReviewResult(repairOp.repair?.review);
+                    if (!repairReview || repairReview.verdict !== "pass" || repairReview.findings.length > 0) {
+                        return null;
+                    }
+                }
+
+                return {
+                    validation: reviewed.criteria.map(({ criterion, status, evidence }) => ({
+                        itemId: item.id, criterion, status, evidence,
+                    })),
+                    review: {
+                        itemId: item.id,
+                        head: pr.head,
+                        round: roundsCompleted,
+                        maxRounds,
+                        pass: true,
+                        status: "approved",
+                        findings: [],
+                        suggestedFeedback: null,
+                    },
+                };
+            }
+
+            if (savedItem.mode === "remote") {
+                if (savedItem.status !== "review_passed") return null;
+                if (!Array.isArray(savedItem.reviewHistory) || savedItem.reviewHistory.length === 0) return null;
+                if (savedItem.prNumber !== undefined && Number(savedItem.prNumber) !== pr.number) return null;
+                if (savedItem.head !== undefined && savedItem.head !== pr.head) return null;
+                const lastEntry = object(savedItem.reviewHistory.at(-1), "Stage 5 remote review entry");
+                if (lastEntry.mode !== "remote" ||
+                    Number(lastEntry.prNumber) !== pr.number ||
+                    typeof lastEntry.head !== "string" || lastEntry.head !== pr.head) {
+                    return null;
+                }
+                const round = Number(lastEntry.round ?? savedItem.roundsCompleted ?? savedItem.reviewHistory.length);
+                if (!Number.isSafeInteger(round) || round < 1 || round > maxRounds) return null;
+                if (savedItem.roundsCompleted !== undefined && savedItem.roundsCompleted !== round) return null;
+                const reviewed = parseCodeReview(lastEntry.review, item.acceptanceCriteria);
+                if (!reviewed.pass || reviewed.findings.length > 0 ||
+                    reviewed.criteria.some((criterion) => criterion.status !== "addressed")) {
+                    return null;
+                }
+
+                return {
+                    validation: reviewed.criteria.map(({ criterion, status, evidence }) => ({
+                        itemId: item.id, criterion, status, evidence,
+                    })),
+                    review: {
+                        itemId: item.id,
+                        head: pr.head,
+                        round,
+                        maxRounds,
+                        pass: true,
+                        status: "approved",
+                        findings: [],
+                        suggestedFeedback: null,
+                    },
+                };
+            }
+
+            return null;
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
 export async function monitorRun(ctx: Context, dependencies?: { provider: Provider }): Promise<Json> {
     const { app, factory, featureId, executionId, execution, phase, agent } = await open(ctx, "monitor", dependencies?.provider);
     try {
@@ -1305,8 +1485,10 @@ export async function monitorRun(ctx: Context, dependencies?: { provider: Provid
         const previous = factory.monitor(featureId);
         const { artifact, value: plan } = factory.plan(featureId);
         const config = factory.configuration();
+        const currentConfigId = factory.store.configuration()?.id ?? null;
+        const state = factory.store.state(featureId);
         const maxRounds = deliverySettings(config, execution.delivery).maxReviewRounds;
-        const priorMonitors = factory.store.state(featureId).artifacts
+        const priorMonitors = state.artifacts
             .filter((entry) => entry.kind === "monitor" && entry.parentId === artifact.id)
             .map((entry) => object(entry.content, "Prior monitor report"));
         const reviews: CodeReviewRoundSummary[] = [];
@@ -1329,6 +1511,23 @@ export async function monitorRun(ctx: Context, dependencies?: { provider: Provid
                 continue;
             }
             const repo = config.repositories[item.repository]!;
+            const stage5Reused = reusableStage5Validation({
+                state,
+                planId: artifact.id,
+                requirementsRevision: execution.requirementsRevision,
+                configurationId: currentConfigId,
+                item,
+                repo,
+                pr,
+                report,
+                maxRounds,
+            });
+            if (stage5Reused) {
+                report.validation.push(...stage5Reused.validation);
+                reviews.push(stage5Reused.review);
+                ctx.log(`Reusing verified Stage 5 review receipt for ${item.id} (${pr.head.slice(0, 12)})`);
+                continue;
+            }
             const diff = await factory.provider.diff(repo, pr.number);
             const seenHeads: string[] = [];
             for (const prior of priorMonitors) {
