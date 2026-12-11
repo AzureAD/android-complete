@@ -15,6 +15,7 @@ Scheduling rule (America/Los_Angeles, independent of the owner/runner timezone):
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timedelta
 from html import escape
 
@@ -196,7 +197,7 @@ def render_invite(tokens, template):
         "LOCAL_FLAGS_SUMMARY": "Local flight overrides",
     }
     merged = {**defaults, **(tokens or {})}
-    html = template
+    html = re.sub(r"<!--.*?-->\s*", "", template, flags=re.DOTALL)
     for k, v in merged.items():
         html = html.replace("{{" + k + "}}", str(v if v is not None else ""))
     return html

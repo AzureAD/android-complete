@@ -137,7 +137,7 @@ def test_invitation_freezes_sources_for_claim_and_does_not_claim_availability():
     assert ["pipeline_runs", "rcs", -1, "rc"] in paths and ["target_month"] in paths
     assert result.notification["completion"]["data"]["gate_preconditions"]
     assert "not availability or OOF evidence" in result.summary
-    assert "recipient consent" in result.summary
+    assert "activate_chat" in result.summary
     assert set(result.payload) == {
         "subject", "attendees", "body", "bodyContentType", "start", "end",
         "timeZone", "isOnlineMeeting",

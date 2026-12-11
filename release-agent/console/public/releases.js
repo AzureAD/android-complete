@@ -3160,12 +3160,13 @@ export class ReleasesController {
       } else if (isMeetingChatBinding) {
         specificControlsHtml = `
           <div>
-            <div class="field-label">Bind Bug Bash Meeting Chat</div>
+            <div class="field-label">Activate &amp; Bind Bug Bash Meeting Chat</div>
             <div class="toolbar-hint" style="margin-bottom:8px">
-              Automatically resolves the online meeting thread from the sent Bug Bash calendar invite via WorkIQ &amp; Teams MCP and binds its <code>19:meeting_…@thread.v2</code> ID for progress updates.
+              <strong>Step 1:</strong> Open the sent Bug Bash invite in <strong>Teams Calendar</strong> and click <strong>Chat with participants</strong> (send a quick hello so Teams unhides the thread).<br/>
+              <strong>Step 2:</strong> Click below — MCP verifies the chat is live (<code>viewpoint.isHidden == false</code>) and binds its ID for progress updates.
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button type="button" class="btn btn-primary" data-bind-chat-auto="1">🔗 Bind Meeting Chat via MCP</button>
+              <button type="button" class="btn btn-primary" data-bind-chat-auto="1">🔗 Verify Live Chat &amp; Bind via MCP</button>
             </div>
             <details style="margin-top:10px">
               <summary style="cursor:pointer;font-size:11.5px;color:var(--text-muted);user-select:none">

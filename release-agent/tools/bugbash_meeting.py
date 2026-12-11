@@ -255,7 +255,11 @@ def adopt_invitation(value, owner, release, ccd):
 def _native_binding(invite, profile, event, chat):
     _verify_profile(invite, profile)
     thread = _verify_event(invite, event)
-    if chat.get("id") != thread or chat.get("chatType") != "meeting" or chat.get("topic") != invite["subject"]:
+    if (
+        chat.get("id") != thread
+        or str(chat.get("chatType") or "").casefold() != "meeting"
+        or chat.get("topic") != invite["subject"]
+    ):
         raise ValueError("Resolved thread is not the release meeting chat")
     profile = {key: profile[key] for key in ("id", "mail", "email", "userPrincipalName")
                if key in profile}
@@ -269,7 +273,7 @@ def _native_binding(invite, profile, event, chat):
             {"type": attendee["type"], "emailAddress": {"address": attendee["emailAddress"]["address"]}}
             for attendee in event["attendees"]],
     }
-    chat = {key: chat[key] for key in ("id", "topic", "chatType")}
+    chat = {"id": chat["id"], "topic": chat["topic"], "chatType": "meeting"}
     return {"verification": "native_connectors", "chat_id": thread, "event_id": invite["event_id"],
             "join_url": event["onlineMeeting"]["joinUrl"], "subject": invite["subject"],
             "invite_hash": _fingerprint(invite),

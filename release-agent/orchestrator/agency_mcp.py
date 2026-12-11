@@ -858,6 +858,17 @@ def send_notification(
         resp = mcp_caller("calendar", "CreateEvent", args)
         if isinstance(resp, dict):
             resp = dict(resp)
+            msg_text = resp.get("message")
+            if isinstance(msg_text, str) and "{" in msg_text:
+                try:
+                    embedded, _ = json.JSONDecoder().raw_decode(msg_text[msg_text.index("{"):])
+                    if isinstance(embedded, dict):
+                        if not resp.get("id") and isinstance(embedded.get("id"), str) and embedded["id"].strip():
+                            resp["id"] = embedded["id"].strip()
+                        if not isinstance(resp.get("onlineMeeting"), dict) and isinstance(embedded.get("onlineMeeting"), dict):
+                            resp["onlineMeeting"] = embedded["onlineMeeting"]
+                except (ValueError, TypeError):
+                    pass
             if not resp.get("id"):
                 nested_evt = resp.get("event") if isinstance(resp.get("event"), dict) else {}
                 eid = resp.get("eventId") or nested_evt.get("id")

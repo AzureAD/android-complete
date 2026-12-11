@@ -754,6 +754,7 @@ def test_send_invite_composes_create_event():
     assert "brokerapks" in b and "MicrosoftAuthenticatorAndroid" in b
     assert "2 local flight overrides baked in" in b
     assert "First Bug Bash? 4-Step Quick-Start Guide" in b
+    assert "<table" not in b.lower() and "<td" not in b.lower()
     assert out["outbound"] is True
     assert out["notification"]["expires_at"] == "2026-08-24T09:00:00-07:00"
 
@@ -912,7 +913,7 @@ def test_send_invite_blocks_without_plans():
 # ---- Phase 3: activate_chat + record-bugbash-chat ----
 
 def test_activate_chat_composes_needs_skill():
-    """Chat activation offers exact-event resolution and explicit owner link recovery."""
+    """Chat activation is a human_action step with live MCP verification + --chat-link fallback."""
     import steps as _steps
     from orchestrator.outcomes import as_dict
     st = ReleaseState(release_id="2026-08", ccd="2026-08-13")
@@ -922,8 +923,7 @@ def test_activate_chat_composes_needs_skill():
     assert out["kind"] == "needs_human"
     prompt = out["prompt"]
     assert "August 2026 Release Bug Bash" in prompt
-    assert "ask the owner" in prompt
-    assert "Chat with participants" in prompt and "Copy link" in prompt
+    assert "Chat with participants" in prompt
     assert "--chat-link" in prompt and "--confirm-activated" in prompt
     assert "record-bugbash-chat --release 2026-08" in prompt
     assert _steps.get_step("bug_bash", "activate_chat").KIND == "human_action"

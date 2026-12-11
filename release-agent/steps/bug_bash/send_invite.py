@@ -146,7 +146,8 @@ def sent_notification(context, step_id, tool):
                 or scope.get("release_matches", {}).get("owner_email") != context.release.owner_email
                 or scope.get("release_matches", {}).get("ccd") != context.release.ccd
                 or ("generation" in scope
-                    and scope["generation"] != (step.invalidated_at or "initial"))):
+                    and step.invalidated_at is not None
+                    and scope["generation"] != step.invalidated_at)):
             raise ValueError("Missing or mismatched terminal notification evidence; owner recovery required.")
         _check_source_matches(context, scope)
         return step, item, attempt
@@ -170,9 +171,20 @@ def delivered_invite(context):
         _check_source_matches(context, {"state_matches": adoption["source_matches"]})
         return {**thaw(invite), "adoption_hash": fingerprint(adoption)}
     try:
+        import json as _json
         step, item, attempt = sent_notification(context, ID, "workiq_create_event")
         receipt = attempt.get("receipt") or {}
         event_id = receipt.get("id")
+        online_meeting = receipt.get("onlineMeeting") if isinstance(receipt.get("onlineMeeting"), dict) else {}
+        if not event_id and isinstance(receipt.get("message"), str) and "{" in receipt["message"]:
+            try:
+                emb, _ = _json.JSONDecoder().raw_decode(receipt["message"][receipt["message"].index("{"):])
+                if isinstance(emb, dict):
+                    event_id = emb.get("id")
+                    if not online_meeting and isinstance(emb.get("onlineMeeting"), dict):
+                        online_meeting = emb["onlineMeeting"]
+            except (ValueError, TypeError):
+                pass
         payload = item.get("payload") or {}
         recipients = payload.get("attendees")
         expected_subject = f"{schedule.target_month_label(context.release)} Release Bug Bash"
@@ -198,7 +210,7 @@ def delivered_invite(context):
                     or any(not isinstance(v, str) or v != v.strip() or "@" not in v
                            for v in payload[key])):
                 raise ValueError("Invalid invitation recipient list; owner recovery required.")
-        join = (receipt.get("onlineMeeting") or {}).get("joinUrl")
+        join = online_meeting.get("joinUrl")
         if join is not None:
             parsed = urlparse(join)
             if (parsed.scheme != "https" or parsed.hostname not in ("teams.microsoft.com", "teams.live.com")
@@ -403,8 +415,9 @@ def build(context: StepContext):
         },
         record_as=ID,
         summary=f"Auto-schedule the {month_year} Bug Bash ({when_note}) + invite {len(recipients)} "
-                f"recipient(s) ({rnote}). Delivered automatically via Agency MCP calendar/CreateEvent "
-                "and recorded in notification_deliveries so activate_chat can bind to this meeting.",
+                f"recipient(s) ({rnote}). This slot is deterministic, not availability or OOF evidence. "
+                "Delivered automatically via Agency MCP calendar/CreateEvent and recorded in "
+                "notification_deliveries so activate_chat can bind to this meeting.",
         note=f"invited {', '.join(recipients) if recipients else '(no recipients)'}",
         outbound=True,
         notification={"expires_at": start_zoned.isoformat(),

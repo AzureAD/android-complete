@@ -43,6 +43,19 @@ def _auto_fetch_chat_observations(invite: dict) -> tuple[dict, dict, dict]:
         "result": event_data,
     }
     thread = bugbash_meeting._verify_event(invite, event_data)
+    # Verify the meeting chat is genuinely LIVE (unhidden in Teams — `viewpoint.isHidden == False`),
+    # not still in Teams' dormant post-CreateEvent `isHiddenForAllMembers` (`viewpoint: null`) state.
+    graph_chat = A.fetch_workiq_entity(
+        f"/me/chats/{quote(thread, safe='')}?$select=id,topic,chatType,viewpoint",
+        owner,
+    )
+    viewpoint = graph_chat.get("viewpoint") if isinstance(graph_chat, dict) else None
+    if not isinstance(viewpoint, dict) or viewpoint.get("isHidden") is not False:
+        raise ValueError(
+            f"Meeting chat '{invite['subject']}' ({thread}) is still hidden/dormant in Microsoft Teams "
+            "(viewpoint is null). Open the Bug Bash invite in Teams Calendar, click 'Chat with participants' "
+            "once to activate the thread, then click 'Verify Live Chat & Bind via MCP' again."
+        )
     chat_data = A.call_mcp_tool("teams", "GetChat", {"chatId": thread}, timeout=45.0)
     chat_obs = {
         "version": 1,
@@ -56,6 +69,11 @@ def _auto_fetch_chat_observations(invite: dict) -> tuple[dict, dict, dict]:
 
 
 def cmd_record_bugbash_chat(args):
+    with C.state_lock(args.runs_root, args.release):
+        return _cmd_record_bugbash_chat_locked(args)
+
+
+def _cmd_record_bugbash_chat_locked(args):
     st, orch = C.load_orch(args.runs_root, args.release, args.config)
     chat_id = (args.chat_id or "").strip()
     chat_link = args.chat_link
@@ -114,7 +132,8 @@ def cmd_record_bugbash_chat(args):
             prof_obs = getattr(args, "profile_observation", None)
             evt_obs = getattr(args, "event_observation", None)
             ch_obs = getattr(args, "chat_observation", None)
-            if getattr(args, "auto", False) and prof_obs is None and evt_obs is None and ch_obs is None:
+            use_auto = bool(getattr(args, "auto", False) or getattr(args, "auto_approve", False))
+            if use_auto and prof_obs is None and evt_obs is None and ch_obs is None:
                 prof_obs, evt_obs, ch_obs = _auto_fetch_chat_observations(invite)
             meeting = bugbash_meeting.resolve(
                 invite, profile_observation=prof_obs,
@@ -239,10 +258,16 @@ def register(sub):
     adopt.set_defaults(func=cmd_adopt_bugbash_invite)
 
     p = sub.add_parser("record-bugbash-chat",
-                       help="Store the resolved Bug Bash meeting chat id (Phase-3 activate_chat)")
+                       help="Verify & bind the Bug Bash meeting chat id (Phase-3 activate_chat)")
     p.add_argument("--release", required=True)
     p.add_argument("--auto", action="store_true",
                    help="Fetch profile, invitation event, and Teams meeting chat directly in Python via Agency MCP")
+    p.add_argument("--execute", action="store_true",
+                   help="Execute automated binding via the standard AUTO_WRITE_COMMANDS contract")
+    p.add_argument("--auto-approve", dest="auto_approve", action="store_true",
+                   help="Authorize automated MCP chat verification during release drain")
+    p.add_argument("--executor", default=None,
+                   help="Automation executor identifier when invoked by release-drainer")
     p.add_argument("--chat-id", default=None, dest="chat_id",
                    help="Optional assertion; must equal the thread resolved from the sent invitation")
     p.add_argument("--chat-link", help="Preview owner-attested recovery using the exact meeting's Teams link")

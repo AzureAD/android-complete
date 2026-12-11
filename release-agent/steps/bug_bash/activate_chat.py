@@ -9,13 +9,13 @@ from urllib.parse import urlparse
 from orchestrator.step_context import StepContext
 
 from orchestrator import delivery
-from orchestrator.outcomes import NeedsHuman, Blocked
+from orchestrator.outcomes import Blocked, NeedsHuman
 from steps.bug_bash.send_invite import delivered_invite, gate_preconditions
 from tools.bugbash_meeting import meeting_chat_id, manual_matches, native_matches
 
 ID = "activate_chat"
 KIND = "human_action"
-NAME = 'Activate the Bug Bash meeting chat + store its id'
+NAME = 'Activate the Bug Bash meeting chat + bind its id'
 REQUIRED_TOOLS = ('workiq', 'microsoft_teams')
 
 
@@ -105,51 +105,40 @@ def build(context: StepContext):
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         return Blocked(f"activate_chat: {exc}")
     instructions = (
-        f"Run `record-bugbash-chat --release {context.release.release_id} --auto` first so Python "
-        f"reads event {invite['event_id']} and its Teams meeting thread directly via Copilot Agency MCP "
-        "(`agency mcp workiq` + `agency mcp teams`). "
-        "If Teams has not materialized the meeting thread yet (or returns an opaque join URL / 403 / 404), "
-        "DO NOT spend multiple turns retrying or fighting Playwright on Teams Web: on the FIRST missing-thread "
-        "or access failure, stop retrying and immediately ask the owner to activate the chat "
-        "manually and share the link:\n"
-        "  1. Open the Bug Bash meeting invite in Outlook or Teams Calendar and click 'Chat with participants' "
-        "(send a quick 'Bug Bash chat ready' message if needed so Teams materializes the thread).\n"
-        "  2. Click '...' (More options) -> 'Copy link' on a message or the meeting chat header.\n"
-        "  3. Paste that `https://teams.microsoft.com/...` link here.\n"
-        "Then preview "
-        f"`record-bugbash-chat --release {context.release.release_id} --chat-link <link>`, "
-        "show the exact invitation/link and owner-attestation limitations, ask for explicit "
-        "confirmation that they activated this invitation's chat, and record that approved "
-        "review_hash with `--confirm-activated --review-hash <hash> --approved-by <owner_email> "
-        "--reason \"<owner confirmation>\"`. This extracts and stores the exact `19:meeting_...@thread.v2` "
-        "`chat_id` required by `bugbash_updates` without needing Graph or Playwright. "
-        "For an already-approved manual-posting path, use "
-        f"`bugbash-progress --release {context.release.release_id}` without reopening chat "
-        "or replaying notifications."
+        "1. Open the Bug Bash meeting invite in Teams Calendar and click 'Chat with participants' "
+        "(send a quick 'Bug Bash chat ready' message if needed so Teams unhides the thread and "
+        "hydrates invited DLs/participants).\n"
+        f"2. Run `record-bugbash-chat --release {context.release.release_id} --auto` (or click "
+        "'Verify Live Chat & Bind via MCP' in Release Console) to verify `/me/chats/{thread}` has "
+        "`viewpoint.isHidden == false` and bind the exact `19:meeting_...@thread.v2` `chat_id`.\n"
+        "Fallback if Graph read is unavailable: copy the link from the meeting's Chat pane, preview "
+        f"`record-bugbash-chat --release {context.release.release_id} --chat-link <link>`, and confirm "
+        "with `--confirm-activated --review-hash <hash> --approved-by <owner_email> --reason \"...\"`."
     )
     return NeedsHuman(
         f"Activate and bind the Bug Bash meeting chat for '{invite['subject']}' "
         f"(event {invite['event_id']}).\n{instructions}",
     )
 
-KNOWLEDGE = {'summary': 'Activate and link the Bug Bash Teams meeting chat so progress updates can be posted there.',
- 'what': 'Teams does not initialize a meeting chat thread until the organizer opens the meeting\'s '
-         'Chat tab once. Linking the exact chat from this release\'s Bug Bash invite ensures '
-         'periodic progress updates post to the right thread (never a previous month\'s chat).\n',
- 'who': 'Release Owner — open the Bug Bash meeting in Microsoft Teams, click the Chat tab to '
-        'initialize it, and confirm completion here.\n',
- 'how': 'Open the newly sent "<Month Year> Release Bug Bash" calendar invite in Microsoft Teams, '
-        'click the **Chat** tab (send a quick "Bug Bash chat active" note if needed so Teams '
-        'creates the thread), then click **Mark Completed Manually** (or paste the chat link if '
-        'prompted) to unlock automated Bug Bash progress updates.\n',
- 'faqs': [{'q': "Why can't it just post to the meeting chat directly?",
-           'a': 'A topic is not unique and can identify an older release. Use native '
-                'verification of the exact sent event/thread, or explicit owner confirmation '
-                "of the link copied from that event's Chat pane. Link confirmation is "
-                'owner-attested, not provider-verified.'},
-          {'q': "What if Playwright can't open the chat?",
-           'a': "Ask the owner to activate the exact invitation's Chat pane and copy its Teams "
-                'link. Preview that link and obtain explicit owner confirmation before '
-                'recording the reviewed hash. Graph permission failure does not prevent this '
-                'recovery. Manual posting remains available if automated sending is '
-                'unavailable.'}]}
+KNOWLEDGE = {
+    'summary': 'Click "Chat with participants" in Teams Calendar, then verify & bind the live meeting chat.',
+    'what': 'When `send_invite` creates the calendar event, Teams creates the `19:meeting_...@thread.v2` '
+            'thread in a dormant `isHiddenForAllMembers` state (`viewpoint: null`, absent from your '
+            'Teams Chat list, and Graph `unhide` is forbidden). Clicking **Chat with participants** '
+            'in Teams Calendar hydrates the participant roster and makes the chat live (`viewpoint.isHidden == false`).\n',
+    'who': 'Release Owner — click **Chat with participants** once in Teams Calendar, then click '
+           '**Verify Live Chat & Bind via MCP** in Release Console.\n',
+    'how': '1. Open the Bug Bash invite in **Teams Calendar** and click **Chat with participants** '
+           '(send a quick welcome note if needed so Teams unhides the thread).\n'
+           '2. Click **🔗 Verify Live Chat & Bind via MCP** in the Release Console — it verifies '
+           '`viewpoint.isHidden == false` on Graph before binding `chat_id` and draining `bugbash_updates`.\n',
+    'faqs': [
+        {
+            'q': 'Why did sending a message via Graph before clicking "Chat with participants" not make the chat appear?',
+            'a': 'Teams keeps newly created meeting threads hidden for all members (`viewpoint: null`) '
+                 'until a client clicks "Chat with participants", and Graph rejects API `unhide` calls. '
+                 '`Verify Live Chat & Bind via MCP` checks `viewpoint.isHidden == false` so a dormant '
+                 'hidden stub is never accepted as live.',
+        },
+    ],
+}

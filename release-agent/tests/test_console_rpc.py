@@ -400,6 +400,7 @@ def test_board_snapshot_classifies_step_types_and_scheduled_transitions():
     p3 = next(p for p in snap["phases"] if p["id"] == "bug_bash")
     by_p3 = {s["id"]: s for s in p3["steps"]}
     assert by_p3["activate_chat"]["step_type"] == "human_action"
+    assert by_p3["activate_chat"]["step_kind"] == "human_action"
     assert by_p3["activate_chat"]["auto_drainable"] is False
     assert by_p0["vitals"]["auto_drainable"] is False
     assert by_p0["vitals"]["status"] == "gate"
