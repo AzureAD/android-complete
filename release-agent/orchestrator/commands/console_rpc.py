@@ -501,15 +501,30 @@ def handle_rpc(
         code, out = _invoke_cli_json([*base_flags, "deny", "--release", release, "--comment", comment, "--json"])
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
+    if method == "discover_distribution_participants":
+        from orchestrator.commands import distribute as dist_cmd
+
+        try:
+            res = dist_cmd.discover_participants_for_console(
+                runs_root,
+                release,
+                config_path,
+                refresh=bool(p.get("refresh")),
+            )
+            return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     if method == "preview_write":
         phase = str(p.get("phase") or "").strip()
         step = str(p.get("step") or "").strip()
         with C.state_lock(runs_root, release):
-            _, orch = C.load_orch(runs_root, release, config_path)
+            st_cur, orch = C.load_orch(runs_root, release, config_path)
             s_def = orch.workflow.step(phase, step)
             handler = orch.handlers.get(phase, step)
             write_cmd = s_def.write_command if s_def else None
             is_notif = bool(handler.notification)
+            owner_email = str(st_cur.owner_email or "").strip()
         if is_notif:
             argv = [*base_flags, "step-action", "--release", release, "--phase", phase, "--step", step]
             for k, v in (p.get("params") or {}).items():
@@ -520,9 +535,48 @@ def handle_rpc(
         if write_cmd:
             argv = [*base_flags, write_cmd, "--release", release, "--preview"]
             if write_cmd == "distribute-tests":
-                argv = [*base_flags, "distribute-tests", "--release", release, "--auto-roster", "--auto-oce", "--json"]
-                if p.get("oof"):
-                    argv.extend(["--oof", str(p["oof"])])
+                from orchestrator.commands import distribute as dist_cmd
+                from tools.progress_log import emit_progress
+
+                try:
+                    r_path, _members, oce_upn, _oce_meta = dist_cmd.ensure_cached_roster_and_oce(
+                        runs_root, release, owner_email, explicit_oce=p.get("oce")
+                    )
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc), "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+                raw_oof = p.get("oof_upns")
+                if isinstance(raw_oof, list):
+                    oof_list = [str(u).strip() for u in raw_oof if str(u).strip()]
+                elif p.get("oof"):
+                    oof_list = [u.strip() for u in str(p["oof"]).split(",") if u.strip()]
+                else:
+                    oof_list = []
+
+                emit_progress("Reading live ADO manual & failure-triage test points to preview distribution…")
+                argv = [
+                    *base_flags, "distribute-tests", "--release", release,
+                    "--roster-file", r_path,
+                    "--oce", oce_upn,
+                    "--json",
+                ]
+                if oof_list:
+                    for u in oof_list:
+                        argv.extend(["--oof", u])
+                else:
+                    argv.append("--no-oof")
+                code, out = _invoke_cli_json(argv)
+                if code == 0 and isinstance(out, dict):
+                    human = dist_cmd.build_human_preview_summary(out)
+                    if human is not None:
+                        out["human_summary"] = human
+                err_msg = out.get("error") if isinstance(out, dict) and code != 0 else None
+                return {
+                    "ok": code == 0,
+                    **({"error": err_msg} if err_msg else {}),
+                    "preview": out,
+                    "snapshot": _load_snapshot(runs_root, config_path, release),
+                }
             elif p.get("manager_approved_by"):
                 argv.extend(["--manager-approved-by", str(p["manager_approved_by"])])
             code, out = _invoke_cli_json(argv)
@@ -533,11 +587,12 @@ def handle_rpc(
         phase = str(p.get("phase") or "").strip()
         step = str(p.get("step") or "").strip()
         with C.state_lock(runs_root, release):
-            _, orch = C.load_orch(runs_root, release, config_path)
+            st_cur, orch = C.load_orch(runs_root, release, config_path)
             s_def = orch.workflow.step(phase, step)
             handler = orch.handlers.get(phase, step)
             write_cmd = s_def.write_command if s_def else None
             is_notif = bool(handler.notification)
+            owner_email = str(st_cur.owner_email or "").strip()
         if is_notif:
             argv = [*base_flags, "deliver-step", "--release", release, "--phase", phase, "--step", step, "--approved", "--json"]
             for k, v in (p.get("params") or {}).items():
@@ -551,9 +606,38 @@ def handle_rpc(
             r_hash = str(p.get("review_hash") or "").strip()
             argv = [*base_flags, write_cmd, "--release", release]
             if write_cmd == "distribute-tests":
-                argv.extend(["--auto-roster", "--auto-oce", "--apply", "--json"])
-                if p.get("oof"):
-                    argv.extend(["--oof", str(p["oof"])])
+                from orchestrator.commands import distribute as dist_cmd
+                from tools.progress_log import emit_progress
+
+                try:
+                    r_path, _members, oce_upn, _oce_meta = dist_cmd.ensure_cached_roster_and_oce(
+                        runs_root, release, owner_email, explicit_oce=p.get("oce")
+                    )
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc), "snapshot": _load_snapshot(runs_root, config_path, release)}
+
+                raw_oof = p.get("oof_upns")
+                if isinstance(raw_oof, list):
+                    oof_list = [str(u).strip() for u in raw_oof if str(u).strip()]
+                elif p.get("oof"):
+                    oof_list = [u.strip() for u in str(p["oof"]).split(",") if u.strip()]
+                else:
+                    oof_list = []
+
+                emit_progress("Applying approved Current Tester assignments across Broker & Authenticator suites…")
+                argv = [
+                    *base_flags, "distribute-tests", "--release", release,
+                    "--roster-file", r_path,
+                    "--oce", oce_upn,
+                    "--apply",
+                    "--approved-by", owner_email,
+                    "--json",
+                ]
+                if oof_list:
+                    for u in oof_list:
+                        argv.extend(["--oof", u])
+                else:
+                    argv.append("--no-oof")
                 if r_hash:
                     argv.extend(["--review-hash", r_hash])
             else:
@@ -564,7 +648,13 @@ def handle_rpc(
             code, out = _invoke_cli_json(argv)
             if code == 0 and p.get("auto_drain", True):
                 _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
-            return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+            err_msg = out.get("error") if isinstance(out, dict) and code != 0 else None
+            return {
+                "ok": code == 0,
+                **({"error": err_msg} if err_msg else {}),
+                "result": out,
+                "snapshot": _load_snapshot(runs_root, config_path, release),
+            }
         return {"ok": False, "error": f"Step {phase}.{step} has no executable write command."}
 
     if method == "queue_auth_ui_tests":

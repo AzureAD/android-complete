@@ -402,6 +402,7 @@ const LONG_RUNNING_RPC_METHODS = new Set([
   'drain',
   'finalize_drain',
   'diagnose_step',
+  'discover_distribution_participants',
   'execute_unblock',
   'verify_readiness',
   'attest_readiness',

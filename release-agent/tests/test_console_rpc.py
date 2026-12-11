@@ -724,6 +724,113 @@ def test_play_console_api_vpn_hint_and_knowledge():
         )
 
 
+def test_discover_participants_and_human_preview_summary():
+    from datetime import datetime, timezone
+    from orchestrator.commands import distribute as dist_cmd
+    from tools import distribution as D
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    group_mail = D.load_config()["roster_group"]
+    gid = "11111111-1111-1111-1111-111111111111"
+
+    fake_bundle = {
+        "observations": [
+            {
+                "version": 1,
+                "tool": "workiq.fetch",
+                "arguments": {"entityUrls": [D.roster_lookup_path(group_mail)]},
+                "account": "pedroro@microsoft.com",
+                "observed_at": now_iso,
+                "result": {"value": [{"id": gid, "displayName": "Android Identity", "mail": group_mail}]},
+            },
+            {
+                "version": 1,
+                "tool": "workiq.fetch",
+                "arguments": {"entityUrls": [f"/groups/{gid}/members?$select=id,displayName,userPrincipalName,mail&$top=100"]},
+                "account": "pedroro@microsoft.com",
+                "observed_at": now_iso,
+                "result": {
+                    "value": [
+                        {"@odata.type": "#microsoft.graph.user", "id": "22222222-2222-2222-2222-222222222221", "displayName": "Pedro Romero", "userPrincipalName": "pedroro@microsoft.com", "mail": "pedroro@microsoft.com"},
+                        {"@odata.type": "#microsoft.graph.user", "id": "22222222-2222-2222-2222-222222222222", "displayName": "Melissa Ahn", "userPrincipalName": "melissaahn@microsoft.com", "mail": "melissaahn@microsoft.com"},
+                        {"@odata.type": "#microsoft.graph.user", "id": "22222222-2222-2222-2222-222222222223", "displayName": "Moumita Ghosh", "userPrincipalName": "moghosh@microsoft.com", "mail": "moghosh@microsoft.com"},
+                        {"@odata.type": "#microsoft.graph.user", "id": "22222222-2222-2222-2222-222222222224", "displayName": "Alice Dev", "userPrincipalName": "alice@microsoft.com", "mail": "alice@microsoft.com"},
+                        {"@odata.type": "#microsoft.graph.user", "id": "22222222-2222-2222-2222-222222222225", "displayName": "Bob Vacation", "userPrincipalName": "bob@microsoft.com", "mail": "bob@microsoft.com"},
+                    ]
+                },
+            },
+        ]
+    }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        st = _signed_state("2026-12-07", "2026-12-07")
+        os.makedirs(os.path.join(tmp, "2026-12-07"), exist_ok=True)
+        C.save_state(st, tmp, "2026-12-07")
+
+        disc = dist_cmd.discover_participants_for_console(
+            tmp,
+            "2026-12-07",
+            CONFIG,
+            roster_fetcher=lambda *_a, **_kw: fake_bundle,
+            oce_fetcher=lambda *_a, **_kw: {"primary_upn": "melissaahn@microsoft.com", "primary_alias": "melissaahn"},
+            schedule_caller=lambda *_a, **_kw: {
+                "structuredContent": {
+                    "data": {
+                        "value": [
+                            {"scheduleId": "alice@microsoft.com", "availabilityView": "00200000"},
+                            {"scheduleId": "bob@microsoft.com", "availabilityView": "33333333"},
+                        ]
+                    }
+                }
+            },
+        )
+        assert disc["ok"] is True
+        assert [c["upn"] for c in disc["candidates"]] == ["alice@microsoft.com", "bob@microsoft.com"]
+        by_upn = {c["upn"]: c for c in disc["candidates"]}
+        assert by_upn["alice@microsoft.com"]["selected"] is True
+        assert by_upn["bob@microsoft.com"]["calendar_oof"] is True
+        assert by_upn["bob@microsoft.com"]["selected"] is False
+        excluded_upns = {e["upn"] for e in disc["excluded_auto"]}
+        assert {"pedroro@microsoft.com", "melissaahn@microsoft.com", "moghosh@microsoft.com"} <= excluded_upns
+
+    # Human summary cleanly separates balanced manual cases from triage cases
+    summary = dist_cmd.build_human_preview_summary({
+        "plan": {
+            "operations": [{"content": {"updates": [{"tester_id": "id1", "point_ids": [101, 102]}]}}],
+            "preconditions": {
+                "auth_suite": 3848787,
+                "inputs": {
+                    "roster": ["alice@microsoft.com", "bob@microsoft.com", "pedroro@microsoft.com"],
+                    "always_excluded": [],
+                    "owner": "pedroro@microsoft.com",
+                    "oce": "melissaahn@microsoft.com",
+                    "oof": {"upns": ["bob@microsoft.com"]},
+                    "roster_source": {
+                        "members": [
+                            {"name": "Alice Dev", "upn": "alice@microsoft.com"},
+                            {"name": "Bob Vacation", "upn": "bob@microsoft.com"},
+                        ]
+                    },
+                },
+                "current": {"B:1": {"assignee": "bob@microsoft.com"}, "A:2": {"assignee": "alice@microsoft.com"}, "B:99": {"assignee": "alice@microsoft.com"}},
+                "targets": {"B:1": "alice@microsoft.com", "A:2": "alice@microsoft.com", "B:99": "alice@microsoft.com"},
+                "points": [
+                    {"prefix": "B", "suite_id": 10, "points": [{"id": 101, "case_id": "1"}]},
+                    {"prefix": "A", "suite_id": 20, "points": [{"id": 102, "case_id": "2"}]},
+                    {"prefix": "B", "suite_id": 30, "workload": "triage", "points": [{"id": 103, "case_id": "99"}]},
+                ],
+            },
+        }
+    })
+    assert summary is not None
+    assert summary["broker_manual_total"] == 1
+    assert summary["auth_manual_total"] == 1
+    assert summary["triage_total"] == 1
+    assert summary["point_updates_count"] == 2
+    assert summary["participants"] == [{"name": "Alice Dev", "upn": "alice@microsoft.com", "broker": 1, "auth": 1, "total": 2, "changed": 1}]
+    assert summary["oof_confirmed"] == [{"name": "Bob Vacation", "upn": "bob@microsoft.com"}]
+
+
 
 
 

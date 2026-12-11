@@ -524,6 +524,20 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
     assert.equal(rerunRes.ok, true);
     assert.equal(rerunRes.result.params.test_build_id, '1085140');
 
+    const discoverRes = await fetch(`${baseUrl}/api/releases/2026-12/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'discover_distribution_participants', refresh: false }),
+    }).then((r) => r.json());
+    assert.equal(discoverRes.ok, true);
+
+    const retryRes = await fetch(`${baseUrl}/api/releases/2026-12/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'retry_step', phase: 'bug_bash', step: 'clone_plans_broker' }),
+    }).then((r) => r.json());
+    assert.equal(retryRes.ok, true);
+
     const badActionRes = await fetch(`${baseUrl}/api/releases/2026-12/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

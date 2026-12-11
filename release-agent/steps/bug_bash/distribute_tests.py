@@ -513,15 +513,16 @@ KNOWLEDGE = {'summary': 'Validate live Current Tester distribution and apply onl
          'Broker points and failed investigation points remain independent even when they '
          'reference the same shared case. Monthly investigations are never balanced as manual '
          'work, including after their points are resolved.\n',
- 'who': 'Release Owner confirms who is OOF (if anyone), previews the proposed test assignments, '
-        'and clicks **Approve & Execute** in Release Console. The release owner, primary on-call '
-        'engineer (OCE), Jia Le He, Moumita Ghosh, and Veena Soman are excluded automatically.\n',
- 'how': 'Enter any OOF aliases (or leave blank if everyone is available), click **Preview** to '
-        'review the proposed Current Tester assignments across Broker and Authenticator manual '
-        'suites (including independent `B:<id>:triage` failure-triage points), then click '
-        '**Approve & Execute** to apply only the needed tester updates in Azure DevOps. If blocked '
-        'by permissions, assign Current Testers directly in the ADO Test Plans and mark this step '
-        'completed manually.\n',
+ 'who': 'Release Owner reviews the MCP-discovered team participant checklist (with live '
+        'IcM on-call exclusion and Outlook Calendar OOF suggestions), previews the proposed '
+        'workload table, and clicks **Approve List & Distribute Tests** in Release Console.\n',
+ 'how': '1. Review the **Team Participants & Availability** checklist discovered automatically '
+        'via WorkIQ MCP (`androididentity@microsoft.com`), IcM MCP (primary OCE excluded), and '
+        'Outlook Calendar OOF hints — check/uncheck anyone to confirm the final participant list.\n'
+        '2. Click **📋 Preview Assignment Plan** to inspect the exact per-engineer Broker & '
+        'Authenticator manual test counts and ADO point updates.\n'
+        '3. Click **🚀 Approve List & Distribute Tests** to apply only the reviewed Current Tester '
+        'updates in Azure DevOps.\n',
  'links': [{'name': 'Broker test-plans doc',
             'url': 'https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/internal-release-checklist/test-plans'},
            {'name': 'How to make a test suite for bug bash (IDWiki 33580)',

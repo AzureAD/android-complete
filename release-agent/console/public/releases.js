@@ -274,6 +274,8 @@ export class ReleasesController {
     this._lastFocusRefreshAt = 0;
     this._reloadScheduled = false;
     this.unblockBusyId = null;
+    this.distParticipantsByRelease = new Map();
+    this.distLoadingByRelease = new Set();
     this.copilotByRelease = new Map();
     this._renderedCopilotReleaseId = null;
     this.aiDrawerOpen = false;
@@ -2944,6 +2946,7 @@ export class ReleasesController {
       !step.auto_drainable && (step.write_command || (step.is_notification && step.requires_approval))
     );
     const isDistributeTests = step.write_command === 'distribute-tests';
+    const isFinished = step.status === 'done' || step.status === 'skipped';
     const supportsManagerOverride =
       Boolean(step.write_command) && !isDistributeTests && step.write_command.includes('play-store');
 
@@ -3002,6 +3005,15 @@ export class ReleasesController {
           }
         </div>
       `;
+    } else if (isDistributeTests && !isFinished) {
+      specificControlsHtml = this._renderDistributeTestsControlsHtml({
+        phase,
+        step,
+        stepKey,
+        cacheKey,
+        cachedPreview,
+        reviewHash,
+      });
     } else if (isCheckedWrite) {
       const previewText = cachedPreview
         ? typeof cachedPreview === 'string'
@@ -3023,14 +3035,6 @@ export class ReleasesController {
           </div>
           <div class="preview-box">${escapeHtml(previewText)}</div>
           ${
-            isDistributeTests
-              ? `<div style="margin-top:8px">
-                  <label class="field-label" for="writeOofInput">Optional OOF Engineer Aliases (comma-separated):</label>
-                  <input id="writeOofInput" class="input" placeholder="e.g. sarahm,chenw" />
-                </div>`
-              : ''
-          }
-          ${
             supportsManagerOverride
               ? `<div style="margin-top:8px">
                   <label class="field-label" for="writeManagerApprovedInput">Optional Friday Guardrail Manager Approval (<code>manager_approved_by</code>):</label>
@@ -3042,7 +3046,7 @@ export class ReleasesController {
             <button type="button" class="btn" data-step-preview-write="1">👁 Preview Exact Write</button>
             <button type="button" class="btn btn-success" data-step-execute-write="1" data-review-hash="${escapeHtml(
               reviewHash
-            )}">
+            )}" ${reviewHash ? '' : 'disabled title="Preview the write first to compute its review_hash"'}>
               🚀 Confirm &amp; Execute${reviewHash ? ` (${escapeHtml(reviewHash.slice(0, 8))})` : ''}
             </button>
           </div>
@@ -3109,7 +3113,6 @@ export class ReleasesController {
     const additionalSkills = ALL_CO_PROCESSOR_SKILLS.filter((s) => !recNames.has(s.skill));
     const savedReports = Array.isArray(step.data?.skill_reports) ? step.data.skill_reports : [];
 
-    const isFinished = step.status === 'done' || step.status === 'skipped';
     const hasLiveDetails = Boolean(step.note || linksHtml || step.completed_at);
     const formatActor = (byVal) => formatStepActor(byVal, '');
     const formatTimestamp = (iso) => {
@@ -3237,30 +3240,311 @@ export class ReleasesController {
 
         ${specificControlsHtml}
 
-        <!-- Universal Retry / Rerun with Dynamic Parameter Fields -->
-        <div>
-          <div class="field-label">
-            ↻ Retry / Rerun Step${paramFields.length ? ' (with optional parameter overrides)' : ''}:
+        ${
+          isDistributeTests && !isFinished
+            ? `
+              <details style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border-subtle)">
+                <summary style="cursor:pointer;font-size:11.5px;color:var(--text-muted);user-select:none">
+                  Advanced: Manual Override / Skip Step
+                </summary>
+                <div class="form-row" style="margin-top:8px">
+                  <input id="ownerOverrideNoteInput" class="input" placeholder="Audit note / skip reason..." />
+                  <button type="button" class="btn btn-sm" data-step-complete-manual="1">✓ Mark Completed Manually</button>
+                  <button type="button" class="btn btn-sm" data-step-skip="1">⏭ Skip Step</button>
+                </div>
+              </details>
+            `
+            : `
+              <!-- Universal Retry / Rerun with Dynamic Parameter Fields -->
+              <div>
+                <div class="field-label">
+                  ↻ Retry / Rerun Step${paramFields.length ? ' (with optional parameter overrides)' : ''}:
+                </div>
+                ${rerunParamsHtml}
+                <div class="form-row">
+                  ${
+                    step.status === 'blocked' || step.status === 'running'
+                      ? `<button type="button" class="btn btn-primary" data-step-retry="1" title="Retries in place while keeping saved checkpoints/resources">⚡ Retry Step (Keep Checkpoint)</button>`
+                      : ''
+                  }
+                  <button type="button" class="btn ${step.status === 'blocked' || step.status === 'running' ? 'btn-secondary' : 'btn-primary'}" data-step-rerun="1">↻ Rerun Step</button>
+                </div>
+              </div>
+
+              <!-- Universal Owner Escape Hatches -->
+              <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle)">
+                <div class="field-label">Owner Manual Override / Skip:</div>
+                <div class="form-row">
+                  <input id="ownerOverrideNoteInput" class="input" placeholder="Audit note / skip reason..." />
+                  <button type="button" class="btn" data-step-complete-manual="1">✓ Mark Completed Manually</button>
+                  <button type="button" class="btn" data-step-skip="1">⏭ Skip Step</button>
+                </div>
+              </div>
+            `
+        }
+      </div>
+    `;
+  }
+
+  async _loadDistributionParticipants(releaseId, { refresh = false } = {}) {
+    if (!releaseId || this.distLoadingByRelease.has(releaseId)) return;
+    this.distLoadingByRelease.add(releaseId);
+    if (refresh) this.setOutputConsoleOpen(true);
+    this.renderInspector();
+    try {
+      const res = await this.fetchJson(`/api/releases/${encodeURIComponent(releaseId)}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ method: 'discover_distribution_participants', refresh }),
+      });
+      if (res?.ok && Array.isArray(res.candidates)) {
+        const selectedUpns = new Set(res.candidates.filter((c) => c.selected).map((c) => c.upn));
+        this.distParticipantsByRelease.set(releaseId, {
+          ...res,
+          selectedUpns,
+          error: null,
+        });
+        if (refresh) {
+          this.previewByStepKey.delete(`${releaseId}:bug_bash.distribute_tests`);
+          showToast(`Refreshed ${res.candidates.length} candidates via WorkIQ & IcM MCP`);
+        }
+      } else {
+        this.distParticipantsByRelease.set(releaseId, {
+          ok: false,
+          error: res?.error || 'Could not discover Bug Bash participants via MCP.',
+          candidates: [],
+          excluded_auto: [],
+          selectedUpns: new Set(),
+        });
+      }
+    } catch (err) {
+      this.distParticipantsByRelease.set(releaseId, {
+        ok: false,
+        error: err?.message || String(err),
+        candidates: [],
+        excluded_auto: [],
+        selectedUpns: new Set(),
+      });
+    } finally {
+      this.distLoadingByRelease.delete(releaseId);
+      if (this.activeReleaseId === releaseId) {
+        this.renderInspector();
+      }
+    }
+  }
+
+  _currentDistributeOofUpns(releaseId) {
+    const state = this.distParticipantsByRelease.get(releaseId);
+    if (!state?.ok || !Array.isArray(state.candidates)) return null;
+    const selected = state.selectedUpns || new Set();
+    return state.candidates.filter((c) => !selected.has(c.upn)).map((c) => c.upn);
+  }
+
+  _renderDistributeTestsControlsHtml({ cacheKey, cachedPreview, reviewHash }) {
+    const rid = this.activeReleaseId;
+    const loading = Boolean(rid && this.distLoadingByRelease.has(rid));
+    const state = rid ? this.distParticipantsByRelease.get(rid) : null;
+
+    if (rid && !state && !loading) {
+      setTimeout(() => this._loadDistributionParticipants(rid, { refresh: false }), 0);
+    }
+
+    if (loading && !state) {
+      return `
+        <div class="dist-panel">
+          <div class="action-busy-bar" style="margin:0">
+            <span class="btn-spinner" aria-hidden="true"></span>
+            <span>Discovering team roster (WorkIQ MCP), primary on-call (IcM MCP), and calendar OOF hints…</span>
           </div>
-          ${rerunParamsHtml}
-          <div class="form-row">
-            ${
-              step.status === 'blocked' || step.status === 'running'
-                ? `<button type="button" class="btn btn-primary" data-step-retry="1" title="Retries in place while keeping saved checkpoints/resources">⚡ Retry Step (Keep Checkpoint)</button>`
-                : ''
-            }
-            <button type="button" class="btn ${step.status === 'blocked' || step.status === 'running' ? 'btn-secondary' : 'btn-primary'}" data-step-rerun="1">↻ Rerun Step</button>
+        </div>
+      `;
+    }
+
+    if (state && state.ok === false) {
+      return `
+        <div class="dist-panel">
+          <div class="inline-error" style="margin-bottom:8px">${escapeHtml(state.error || 'Failed to discover participants')}</div>
+          <button type="button" class="btn btn-primary btn-sm" data-dist-refresh="1" ${loading ? 'disabled' : ''}>
+            ${loading ? '<span class="btn-spinner"></span> Retrying…' : '🔍 Retry Participant Discovery via MCP'}
+          </button>
+        </div>
+      `;
+    }
+
+    const candidates = state?.candidates || [];
+    const excludedAuto = state?.excluded_auto || [];
+    const selectedSet = state?.selectedUpns || new Set();
+    const activeCount = candidates.filter((c) => selectedSet.has(c.upn)).length;
+    const oofCount = candidates.length - activeCount;
+    const windowDate = state?.bug_bash_window?.date || '';
+
+    const gridHtml = candidates
+      .map((c) => {
+        const isChecked = selectedSet.has(c.upn);
+        const alias = String(c.upn || '').split('@')[0];
+        let badgeHtml = '';
+        if (c.calendar_oof && !isChecked) {
+          badgeHtml = '<span class="mini-chip warn" title="Out of Office block detected on Outlook calendar">🏖 Calendar OOF</span>';
+        } else if (c.calendar_oof && isChecked) {
+          badgeHtml = '<span class="mini-chip active" title="Has Calendar OOF block, included by you">Included (Cal OOF)</span>';
+        } else if (!isChecked) {
+          badgeHtml = '<span class="mini-chip">Marked OOF</span>';
+        } else {
+          badgeHtml = '<span class="mini-chip ok">Participating</span>';
+        }
+        return `
+          <label class="dist-participant-row ${isChecked ? 'is-selected' : 'is-oof'}">
+            <input type="checkbox" data-dist-toggle-upn="${escapeHtml(c.upn)}" ${isChecked ? 'checked' : ''} />
+            <div class="dist-participant-info">
+              <span class="dist-participant-name">${escapeHtml(c.name)}</span>
+              <span class="dist-participant-upn">${escapeHtml(alias)}</span>
+            </div>
+            ${badgeHtml}
+          </label>
+        `;
+      })
+      .join('');
+
+    const excludedHtml = excludedAuto.length
+      ? `
+        <div class="dist-excluded-box">
+          <span class="dist-excluded-label">Excluded automatically:</span>
+          ${excludedAuto
+            .map(
+              (ex) =>
+                `<span class="mini-chip" title="${escapeHtml(ex.upn)}">${escapeHtml(ex.name)} · ${escapeHtml(
+                  ex.reason
+                )}</span>`
+            )
+            .join(' ')}
+        </div>
+      `
+      : '';
+
+    const hs = cachedPreview?.human_summary || null;
+    const previewErr = cachedPreview?.error || (!reviewHash && cachedPreview ? 'Preview failed — check error details below.' : '');
+    let previewSectionHtml = '';
+
+    if (previewErr) {
+      previewSectionHtml = `<div class="inline-error" style="margin-top:10px">${escapeHtml(previewErr)}</div>`;
+    } else if (hs && reviewHash) {
+      const rowsHtml = (hs.participants || [])
+        .map(
+          (p) => `
+            <tr>
+              <td><strong>${escapeHtml(p.name)}</strong> <span style="color:var(--text-muted);font-family:var(--font-mono);font-size:11px">${escapeHtml(
+                String(p.upn || '').split('@')[0]
+              )}</span></td>
+              <td class="mono-cell" style="text-align:right">${escapeHtml(String(p.broker))}</td>
+              <td class="mono-cell" style="text-align:right">${escapeHtml(String(p.auth))}</td>
+              <td class="mono-cell" style="text-align:right"><strong>${escapeHtml(String(p.total))}</strong></td>
+              <td class="mono-cell" style="text-align:right">${
+                p.changed > 0
+                  ? `<span class="mini-chip active">+${escapeHtml(String(p.changed))} reassigned</span>`
+                  : '<span style="color:var(--text-muted)">unchanged</span>'
+              }</td>
+            </tr>
+          `
+        )
+        .join('');
+
+      const oofBanner =
+        Array.isArray(hs.oof_confirmed) && hs.oof_confirmed.length > 0
+          ? `<div class="toolbar-hint" style="margin-bottom:6px"><strong>Marked OOF (${hs.oof_confirmed.length}):</strong> ${hs.oof_confirmed
+              .map((o) => escapeHtml(o.name))
+              .join(', ')}</div>`
+          : `<div class="toolbar-hint" style="margin-bottom:6px"><strong>Marked OOF:</strong> None (all ${
+              (hs.participants || []).length
+            } eligible engineers participating)</div>`;
+
+      previewSectionHtml = `
+        <div class="dist-preview-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <span class="field-label" style="margin:0;color:var(--accent)">2. Proposed Workload Breakdown</span>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <span class="mini-chip">Broker Manual: ${escapeHtml(String(hs.broker_manual_total))}</span>
+              <span class="mini-chip">Auth Manual: ${escapeHtml(String(hs.auth_manual_total))}</span>
+              <span class="mini-chip">Owner/Test Triage: ${escapeHtml(String(hs.triage_total))}</span>
+              <span class="mini-chip ${hs.already_valid ? 'ok' : 'active'}">${
+                hs.already_valid ? '✔ 0 ADO Updates Needed' : `${escapeHtml(String(hs.point_updates_count))} ADO Point Updates`
+              }</span>
+            </div>
+          </div>
+          ${oofBanner}
+          <table class="journal-table" style="margin-top:6px">
+            <thead>
+              <tr>
+                <th>Participant</th>
+                <th style="text-align:right">Broker</th>
+                <th style="text-align:right">Auth</th>
+                <th style="text-align:right">Total Manual</th>
+                <th style="text-align:right">Delta</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+          <details style="margin-top:8px">
+            <summary style="cursor:pointer;font-size:11px;color:var(--text-muted);user-select:none">
+              Technical audit digest (<code>${escapeHtml(reviewHash.slice(0, 18))}…</code>)
+            </summary>
+            <div class="preview-box" style="margin-top:6px">${escapeHtml(
+              JSON.stringify({ review_hash: reviewHash, operations: cachedPreview?.plan?.operations || [] }, null, 2)
+            )}</div>
+          </details>
+        </div>
+      `;
+    } else if (state?.stalePreviewNotice) {
+      previewSectionHtml = `
+        <div class="toolbar-hint" style="margin-top:8px;color:var(--warning)">
+          Participant selection changed — click <strong>📋 Preview Assignment Plan</strong> to recompute the split before approving.
+        </div>
+      `;
+    }
+
+    return `
+      <div class="dist-panel">
+        <div class="dist-head">
+          <div>
+            <div class="field-label" style="margin:0">1. Select Available Bug Bash Participants</div>
+            <div class="toolbar-hint">
+              Roster: <code>${escapeHtml(state?.roster_group || 'androididentity@microsoft.com')}</code> (WorkIQ MCP)${
+                windowDate ? ` · Calendar OOF checked for <strong>${escapeHtml(windowDate)}</strong>` : ''
+              }
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="mini-chip ok">${activeCount} Participating</span>
+            ${oofCount > 0 ? `<span class="mini-chip warn">${oofCount} OOF</span>` : ''}
+            <button type="button" class="btn btn-xs" data-dist-select-all="1" title="Include all candidate engineers">Select All</button>
+            <button type="button" class="btn btn-xs" data-dist-refresh="1" ${loading ? 'disabled' : ''} title="Re-fetch group roster, IcM on-call, and calendar OOF via MCP">
+              ${loading ? '<span class="btn-spinner"></span>' : '↻ Refresh via MCP'}
+            </button>
           </div>
         </div>
 
-        <!-- Universal Owner Escape Hatches -->
-        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle)">
-          <div class="field-label">Owner Manual Override / Skip:</div>
-          <div class="form-row">
-            <input id="ownerOverrideNoteInput" class="input" placeholder="Audit note / skip reason..." />
-            <button type="button" class="btn" data-step-complete-manual="1">✓ Mark Completed Manually</button>
-            <button type="button" class="btn" data-step-skip="1">⏭ Skip Step</button>
-          </div>
+        <div class="dist-participant-grid">${gridHtml}</div>
+        ${excludedHtml}
+
+        ${previewSectionHtml}
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+          <button
+            type="button"
+            class="btn ${reviewHash ? '' : 'btn-primary'}"
+            data-step-preview-write="1"
+            ${activeCount === 0 || loading ? 'disabled' : ''}
+          >
+            📋 Preview Assignment Plan (${activeCount} Participants)
+          </button>
+          <button
+            type="button"
+            class="btn btn-success"
+            data-step-execute-write="1"
+            data-review-hash="${escapeHtml(reviewHash)}"
+            ${reviewHash && activeCount > 0 && !loading ? '' : 'disabled title="Preview the assignment plan first to enable approval"'}
+          >
+            🚀 Approve List &amp; Distribute Tests
+          </button>
         </div>
       </div>
     `;
@@ -3713,7 +3997,7 @@ export class ReleasesController {
     if (existing) existing.remove();
 
     const actionSelector =
-      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-retry], button[data-step-rerun], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
+      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-step-retry], button[data-step-rerun], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-dist-refresh], button[data-dist-select-all], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip]';
     for (const btn of container.querySelectorAll(actionSelector)) {
       btn.disabled = Boolean(busy);
     }
@@ -4666,6 +4950,23 @@ export class ReleasesController {
       }
     });
 
+    // Right Inspector checkbox delegation (Bug Bash participant toggles)
+    this.els.inspectorContent.addEventListener('change', (e) => {
+      const toggle = e.target.closest('input[data-dist-toggle-upn]');
+      if (!toggle || !this.activeReleaseId) return;
+      const upn = toggle.dataset.distToggleUpn;
+      const dState = this.distParticipantsByRelease.get(this.activeReleaseId);
+      if (!dState?.ok || !upn) return;
+      if (!dState.selectedUpns) dState.selectedUpns = new Set();
+      if (toggle.checked) dState.selectedUpns.add(upn);
+      else dState.selectedUpns.delete(upn);
+      const cacheKey = `${this.activeReleaseId}:bug_bash.distribute_tests`;
+      if (this.previewByStepKey.delete(cacheKey)) {
+        dState.stalePreviewNotice = true;
+      }
+      this.renderInspector();
+    });
+
     // Right Inspector click delegation
     this.els.inspectorContent.addEventListener('click', async (e) => {
       const openRcBtn = e.target.closest('[data-open-rc-report]');
@@ -4883,20 +5184,51 @@ export class ReleasesController {
         return;
       }
 
+      // Participant Discovery & Checkbox Controls for bug_bash.distribute_tests
+      if (e.target.closest('[data-dist-refresh]') && this.activeReleaseId) {
+        await this._loadDistributionParticipants(this.activeReleaseId, { refresh: true });
+        return;
+      }
+
+      if (e.target.closest('[data-dist-select-all]') && this.activeReleaseId) {
+        const dState = this.distParticipantsByRelease.get(this.activeReleaseId);
+        if (dState?.ok && Array.isArray(dState.candidates)) {
+          dState.selectedUpns = new Set(dState.candidates.map((c) => c.upn));
+          const hadPrev = this.previewByStepKey.delete(cacheKey);
+          dState.stalePreviewNotice = hadPrev;
+          this.renderInspector();
+        }
+        return;
+      }
+
       // Preview Write
-      if (e.target.closest('[data-step-preview-write]')) {
+      const previewWriteBtn = e.target.closest('[data-step-preview-write]');
+      if (previewWriteBtn) {
+        const isDist = phase.id === 'bug_bash' && step.id === 'distribute_tests';
+        const oofUpns = isDist ? this._currentDistributeOofUpns(this.activeReleaseId) : null;
+        const dState = isDist ? this.distParticipantsByRelease.get(this.activeReleaseId) : null;
+        if (dState) dState.stalePreviewNotice = false;
         const oof = document.getElementById('writeOofInput')?.value?.trim() || undefined;
         const managerApprovedBy = document.getElementById('writeManagerApprovedInput')?.value?.trim() || undefined;
-        const res = await this.runAction('preview_write', {
-          phase: phase.id,
-          step: step.id,
-          oof,
-          manager_approved_by: managerApprovedBy,
-        });
+        this.setOutputConsoleOpen(true);
+        const res = await this.runAction(
+          'preview_write',
+          {
+            phase: phase.id,
+            step: step.id,
+            ...(Array.isArray(oofUpns) ? { oof_upns: oofUpns } : { oof }),
+            ...(dState?.oce_upn ? { oce: dState.oce_upn } : {}),
+            manager_approved_by: managerApprovedBy,
+          },
+          isDist ? 'Computed Bug Bash test distribution preview' : 'Exact write preview prepared',
+          {
+            triggerBtn: previewWriteBtn,
+            busyLabel: isDist ? 'Reading live ADO test points & computing split…' : 'Preparing write preview…',
+          }
+        );
         if (res?.preview) {
           this.previewByStepKey.set(cacheKey, res.preview);
           this.renderInspector();
-          showToast('Exact write preview prepared');
         }
         return;
       }
@@ -4904,6 +5236,9 @@ export class ReleasesController {
       // Execute Write
       const execWriteBtn = e.target.closest('[data-step-execute-write]');
       if (execWriteBtn) {
+        const isDist = phase.id === 'bug_bash' && step.id === 'distribute_tests';
+        const oofUpns = isDist ? this._currentDistributeOofUpns(this.activeReleaseId) : null;
+        const dState = isDist ? this.distParticipantsByRelease.get(this.activeReleaseId) : null;
         const oof = document.getElementById('writeOofInput')?.value?.trim() || undefined;
         const managerApprovedBy = document.getElementById('writeManagerApprovedInput')?.value?.trim() || undefined;
         const reviewHash = execWriteBtn.dataset.reviewHash || undefined;
@@ -4913,12 +5248,20 @@ export class ReleasesController {
             phase: phase.id,
             step: step.id,
             review_hash: reviewHash,
-            oof,
+            ...(Array.isArray(oofUpns) ? { oof_upns: oofUpns } : { oof }),
+            ...(dState?.oce_upn ? { oce: dState.oce_upn } : {}),
             manager_approved_by: managerApprovedBy,
           },
-          `Executed ${stepKey}`
+          isDist ? 'Approved participant list & distributed Bug Bash tests in ADO!' : `Executed ${stepKey}`,
+          {
+            triggerBtn: execWriteBtn,
+            busyLabel: isDist ? 'Updating Current Testers in ADO Test Plans…' : `Executing ${step.id}…`,
+          }
         );
-        if (res?.ok) this.previewByStepKey.delete(cacheKey);
+        if (res?.ok) {
+          this.previewByStepKey.delete(cacheKey);
+          this.renderInspector();
+        }
         return;
       }
 

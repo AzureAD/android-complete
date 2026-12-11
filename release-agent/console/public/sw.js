@@ -1,4 +1,4 @@
-const CACHE_NAME = 'release-console-shell-v65';
+const CACHE_NAME = 'release-console-shell-v67';
 const APP_SHELL = [
   '/',
   '/index.html',
