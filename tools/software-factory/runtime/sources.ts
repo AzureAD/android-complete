@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { Lifecycle } from "../core/lifecycle.ts";
 import { sourceRepositories, type Execution } from "../core/lifecycle-contracts.ts";
@@ -244,47 +244,6 @@ async function hasGitlinkInTree(root: string, commitRevision: string, prefixes: 
     if (gitlinkTreeCache.size > 4096) gitlinkTreeCache.clear();
     gitlinkTreeCache.set(key, found);
     return found;
-}
-
-function resolveGitDir(root: string): string | null {
-    const dotGit = path.join(root, ".git");
-    try {
-        const stat = lstatSync(dotGit);
-        if (stat.isDirectory()) return dotGit;
-        if (stat.isFile()) {
-            const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
-            if (match?.[1]) {
-                const resolved = path.resolve(root, match[1].trim());
-                if (existsSync(resolved)) return resolved;
-            }
-        }
-    } catch {
-        return null;
-    }
-    return null;
-}
-
-export function fastFileReadToken(execution: Execution, target: string): string | null {
-    if (execution.kind === "implement") return null;
-    const entry = Object.entries(execution.sourcePins).filter(([root]) => contains(root, target))
-        .sort(([a], [b]) => b.length - a.length)[0];
-    if (!entry) return null;
-    const [root] = entry;
-    const gitDir = resolveGitDir(root);
-    if (!gitDir) return null;
-    try {
-        const targetStat = lstatSync(target);
-        if (!targetStat.isFile()) return null;
-        const headStat = lstatSync(path.join(gitDir, "HEAD"));
-        const indexPath = path.join(gitDir, "index");
-        const indexSig = existsSync(indexPath)
-            ? (() => { const s = lstatSync(indexPath); return `${s.size}:${s.mtimeMs}`; })()
-            : "no-index";
-        const fileHash = fileEvidence(target).toString("hex");
-        return `${headStat.size}:${headStat.mtimeMs}|${indexSig}|${targetStat.size}:${targetStat.mtimeMs}:${fileHash}`;
-    } catch {
-        return null;
-    }
 }
 
 export async function sourceReceipt(factory: Lifecycle, execution: Execution, target: string, featureId?: string) {
