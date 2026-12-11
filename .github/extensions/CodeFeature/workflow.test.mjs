@@ -3540,3 +3540,195 @@ test("standalone non-slim prepareCodeFeature omits rigid schemas and accepts for
         rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test("review parsing fails closed when rejecting prose conflicts with fenced passing JSON (tilde, backtick, full-schema) while allowing consistent GO + pass", async () => {
+    const { prepareCodeFeature } = await import("./workflow.mjs");
+    const t = task();
+
+    // 1. Conflicting prose VERDICT: REVISE + Findings followed by tilde-fenced and backtick-fenced passing JSON.
+    for (const fence of ["~~~json", "```json"]) {
+        const close = fence.slice(0, 3);
+        const conflictingReview = [
+            "VERDICT: REVISE",
+            "",
+            "## Findings",
+            "- Missing flight-off guard in Feature.kt",
+            "",
+            fence,
+            "{\"verdict\":\"pass\",\"findings\":[]}",
+            close,
+        ].join("\n");
+        const normalized = normalizeReviewResponse(conflictingReview, t);
+        assert.equal(validateReview(normalized, t), true);
+        assert.equal(normalized.criteria.every((c) => c.pass), false);
+        assert.equal(normalized.findings.length, 1);
+        assert.match(normalized.findings[0].evidence, /Missing flight-off guard/);
+    }
+
+    // 2. Full-schema passing JSON preceded by conflicting VERDICT: REVISE + Findings fails closed.
+    const fullPassing = review(t);
+    const conflictingFullSchema = [
+        "## Verdict: REVISE",
+        "",
+        "## Blocking Findings",
+        "- Unbounded retry loop in CommandDispatcher.java",
+        "",
+        "```json",
+        JSON.stringify(fullPassing),
+        "```",
+    ].join("\n");
+    const normalizedFull = normalizeReviewResponse(conflictingFullSchema, t);
+    assert.equal(validateReview(normalizedFull, t), true);
+    assert.equal(normalizedFull.criteria.every((c) => c.pass), false);
+    assert.ok(normalizedFull.findings.some((f) => /Unbounded retry loop/.test(f.evidence)));
+
+    // 3. Matching prose VERDICT: GO + Findings: - None + fenced passing JSON passes cleanly.
+    const consistentPass = [
+        "VERDICT: GO",
+        "",
+        "## Findings",
+        "- None",
+        "",
+        "```json",
+        "{\"verdict\":\"pass\",\"findings\":[]}",
+        "```",
+    ].join("\n");
+    const normalizedPass = normalizeReviewResponse(consistentPass, t);
+    assert.equal(validateReview(normalizedPass, t), true);
+    assert.equal(normalizedPass.criteria.every((c) => c.pass), true);
+    assert.equal(normalizedPass.findings.length, 0);
+
+    // 4. End-to-end prepareCodeFeature must not publish when reviewer prose rejects despite tilde-fenced passing JSON.
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-review-conflict-"));
+    try {
+        const repoDir = path.join(tmp, "common");
+        mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "test"), { recursive: true });
+        writeFileSync(path.join(repoDir, "src", "main", "Feature.kt"), "class Feature\n", "utf8");
+        writeFileSync(path.join(repoDir, "src", "test", "FeatureTest.kt"), "class FeatureTest\n", "utf8");
+
+        const scopedTask = task();
+        scopedTask.targets = [{ ...scopedTask.targets[0], localPath: "common" }];
+        const fakeGitExec = (_cmd, args) => {
+            if (args.includes("--porcelain")) return "?? src/main/Feature.kt\n?? src/test/FeatureTest.kt\n";
+            if (args.includes("rev-parse")) return "a".repeat(40);
+            return "";
+        };
+        const conflictingTildeReview = [
+            "VERDICT: REVISE",
+            "",
+            "## Findings",
+            "- Missing null check on empty token cache",
+            "",
+            "~~~json",
+            "{\"verdict\":\"pass\",\"findings\":[]}",
+            "~~~",
+        ].join("\n");
+        const ctx = context(
+            [evidence(scopedTask), "Implemented Feature.kt and FeatureTest.kt.", conflictingTildeReview],
+            scopedTask,
+            {
+                workspaceRoot: tmp,
+                slimSchemas: false,
+                maxFixIterations: 0,
+                verifyPrerequisites: false,
+                applyToWorkspace: false,
+                manageWorkspace: false,
+            },
+        );
+        const result = await prepareCodeFeature(ctx, {
+            exec: fakeGitExec,
+            verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }),
+        });
+        assert.equal(result.recommendation, "NO-GO");
+        assert.equal(result.reviews.length, 1);
+        assert.ok(result.reviews[0].review.findings.some((f) => /Missing null check/.test(f.evidence)));
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("plain Markdown standalone builder preserves blockingUnknowns, testsAddedOrUpdated, testPlan, breakingChanges, and rollout", async () => {
+    const { prepareCodeFeature } = await import("./workflow.mjs");
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-md-builder-meta-"));
+    try {
+        const repoDir = path.join(tmp, "common");
+        mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "test"), { recursive: true });
+        writeFileSync(path.join(repoDir, "src", "main", "Feature.kt"), "class Feature\n", "utf8");
+        writeFileSync(path.join(repoDir, "src", "test", "FeatureTest.kt"), "class FeatureTest\n", "utf8");
+
+        const scopedTask = task();
+        scopedTask.targets = [{ ...scopedTask.targets[0], localPath: "common" }];
+        const fakeGitExec = (_cmd, args) => {
+            if (args.includes("--porcelain")) return "?? src/main/Feature.kt\n?? src/test/FeatureTest.kt\n";
+            if (args.includes("rev-parse")) return "a".repeat(40);
+            return "";
+        };
+
+        const plainMarkdownBuilder = [
+            "## Summary",
+            "Implemented Feature behind the new flight and updated public API signature.",
+            "",
+            "## Tests Added / Updated",
+            "- `src/test/FeatureTest.kt` — covers flight-on and flight-off behavior",
+            "- `src/test/ExtraMigrationTest.kt`",
+            "",
+            "## Test Plan",
+            "Run `./gradlew :common:testLocalDebugUnitTest --tests \"*FeatureTest\"` in CI.",
+            "",
+            "## Breaking Changes",
+            "Removes deprecated `legacyAcquire()` overload from `PublicClient`.",
+            "",
+            "## Rollout",
+            "Staged rollout via `EnableFeatureV2` flight (1% -> 10% -> 100%).",
+            "",
+            "## Blocking Unknowns",
+            "- Confirm whether legacy tenants require a 30-day fallback grace period.",
+        ].join("\n");
+
+        const normalized = normalizeImplementationResponse(plainMarkdownBuilder, scopedTask, {
+            workspaceRoot: tmp,
+            exec: fakeGitExec,
+        });
+        assert.deepEqual(normalized.blockingUnknowns, [
+            "Confirm whether legacy tenants require a 30-day fallback grace period.",
+        ]);
+        assert.deepEqual(normalized.targets[0].testsAddedOrUpdated, [
+            "src/test/FeatureTest.kt",
+            "src/test/ExtraMigrationTest.kt",
+        ]);
+        assert.equal(
+            normalized.targets[0].pr.breakingChanges,
+            "Removes deprecated `legacyAcquire()` overload from `PublicClient`.",
+        );
+        assert.match(normalized.targets[0].pr.testPlan, /testLocalDebugUnitTest/);
+        assert.match(normalized.targets[0].pr.rolloutAndFlag, /EnableFeatureV2/);
+
+        // End-to-end prepareCodeFeature must block publication with needs clarification rather than silently continuing.
+        const ctx = context([evidence(scopedTask), plainMarkdownBuilder], scopedTask, {
+            workspaceRoot: tmp,
+            slimSchemas: false,
+            pauseOnBlocker: false,
+            verifyPrerequisites: false,
+            applyToWorkspace: false,
+            manageWorkspace: false,
+        });
+        const result = await prepareCodeFeature(ctx, {
+            exec: fakeGitExec,
+            verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }),
+        });
+        assert.equal(result.recommendation, "needs clarification");
+        assert.deepEqual(result.questions, [
+            "Confirm whether legacy tenants require a 30-day fallback grace period.",
+        ]);
+        assert.deepEqual(result.implementation.blockingUnknowns, [
+            "Confirm whether legacy tenants require a 30-day fallback grace period.",
+        ]);
+        assert.equal(ctx.calls.length, 2, "Reviewer must not run when builder reports Markdown blockingUnknowns");
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});

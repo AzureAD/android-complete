@@ -3433,75 +3433,446 @@ export function buildInspectedFilesContext(workspaceRoot, task, evidence) {
     return results;
 }
 
+const REVIEW_VERDICT_LINE_RE = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?VERDICT(?:\*{1,2})?[ \t]*[:\-](?:\*{1,2})?[ \t]*(?:\*{1,2})?(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|NOGO|BLOCKED)(?:\*{1,2})?\b/i;
+const REVIEW_FINDINGS_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2})(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|problems?|gaps?|required\s+changes?)(?:\*{1,2})?[ \t]*:?[ \t]*$/i;
+const REVIEW_BLOCKING_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2})(?:blocking\s+unknowns?|blockers?)(?:\*{1,2})?[ \t]*:?[ \t]*$/i;
+const MARKDOWN_ANY_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2}[^*\n]+\*{1,2}[ \t]*:?[ \t]*$)/;
+const MARKDOWN_BULLET_RE = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+(.+)$/;
+const REVIEW_EXPLICIT_BLOCKING_BULLET_RE = /^(?:\*{1,2})?(?:\[(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)\](?:\*{1,2})?(?:\s*[:\-]|\s+)|(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)(?:\*{1,2})?\s*[:\-](?:\*{1,2})?)/i;
+
+function isTrivialMarkdownValue(value) {
+    return /^(?:none|no(?:\s+blocking)?\s+(?:findings?|issues?|defects?|problems?|changes?|unknowns?|blockers?)|n\/?a|nil|all\s+clear|\[\])\.?$/i.test(String(value || "").trim());
+}
+
+function getNonFencedLines(rawText) {
+    const result = [];
+    let openFence = null;
+    for (const line of String(rawText || "").split(/\r?\n/)) {
+        if (!openFence) {
+            const openMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+            if (openMatch && !(openMatch[1][0] === "`" && openMatch[2].includes("`"))) {
+                openFence = { char: openMatch[1][0], length: openMatch[1].length };
+                continue;
+            }
+            result.push(line);
+        } else {
+            const closeMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+            if (closeMatch && closeMatch[1][0] === openFence.char && closeMatch[1].length >= openFence.length) {
+                openFence = null;
+            }
+        }
+    }
+    return result;
+}
+
+function normalizeVerdictToken(token) {
+    const norm = String(token || "").trim().toUpperCase().replace(/\s+/g, "-");
+    if (norm === "GO" || norm === "PASS") return "pass";
+    if (norm === "BLOCKED") return "blocked";
+    if (["REVISE", "REPAIR", "FAIL", "NO-GO", "NOGO", "REJECT", "CHANGES_REQUESTED", "CHANGES-REQUESTED"].includes(norm)) {
+        return "revise";
+    }
+    return null;
+}
+
+function isBuilderJsonRecord(rec) {
+    return [
+        "verdict", "summary", "targets", "files", "testsAddedOrUpdated",
+        "blockingUnknowns", "pr", "prTitle", "prSummary", "testPlan",
+        "rolloutAndFlag", "evidence", "verificationCommandsRun",
+    ].some((key) => Object.hasOwn(rec, key));
+}
+
+function isReviewJsonRecord(rec) {
+    return ["verdict", "pass", "criteria", "acceptanceCriteria", "findings", "blockingUnknowns"]
+        .some((key) => Object.hasOwn(rec, key));
+}
+
+function resolveBuilderFieldKey(rawLabel) {
+    const key = String(rawLabel || "").trim().toLowerCase().replace(/\s+/g, " ");
+    if (/^summary$/.test(key)) return "summary";
+    if (/^(?:blocking[\s_-]*unknowns?|blockers?)$/.test(key)) return "blockingUnknowns";
+    if (/^(?:tests?[\s_-]*added(?:\s*(?:or|\/|&)\s*updated)?|unit[\s_-]*tests?(?:\s+added(?:\s*(?:or|\/|&)\s*updated)?)?|testsaddedorupdated)$/.test(key)) return "testsAddedOrUpdated";
+    if (/^(?:pr[\s._-]*title|title)$/.test(key)) return "prTitle";
+    if (/^pr[\s._-]*summary$/.test(key)) return "prSummary";
+    if (/^(?:(?:pr[\s._-]*)?test[\s_-]*plan|testplan|validation(?:\s*[&/]\s*testing)?)$/.test(key)) return "testPlan";
+    if (/^(?:(?:pr[\s._-]*)?breaking[\s_-]*changes?|breakingchanges)$/.test(key)) return "breakingChanges";
+    if (/^(?:(?:pr[\s._-]*)?rollout(?:\s*[&/]\s*(?:feature\s*)?flags?)?|(?:pr[\s._-]*)?rolloutandflag|feature[\s_-]*flag)$/.test(key)) return "rolloutAndFlag";
+    return null;
+}
+
+function parseMarkdownListItems(rawValue, { extractPaths = false, inline = false } = {}) {
+    const trimmed = String(rawValue || "").trim();
+    if (!trimmed || isTrivialMarkdownValue(trimmed)) return [];
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) {
+                return parsed
+                    .filter((item) => typeof item === "string" && nonempty(item) && !isTrivialMarkdownValue(item))
+                    .map((item) => item.trim());
+            }
+        } catch {
+            // Fall through to plain text extraction.
+        }
+    }
+    if (extractPaths) {
+        if (inline) {
+            return trimmed
+                .split(/[,;]/)
+                .map((part) => part.trim().replace(/^`([^`]+)`$/, "$1").replace(/^["']|["']$/g, "").trim())
+                .filter((part) => nonempty(part) && !isTrivialMarkdownValue(part));
+        }
+        const leadingCode = trimmed.match(/^`([^`\r\n]+)`(?:\s*(?:$|[-—:(,]))/);
+        if (leadingCode && !isTrivialMarkdownValue(leadingCode[1])) {
+            return [leadingCode[1].trim()];
+        }
+        const unquoted = trimmed.replace(/^`([^`]+)`$/, "$1").trim();
+        return unquoted && !isTrivialMarkdownValue(unquoted) ? [unquoted] : [];
+    }
+    return [trimmed];
+}
+
+function parseBuilderMarkdown(markdownText) {
+    const lines = getNonFencedLines(markdownText);
+    const sectionLines = {
+        summary: [],
+        prTitle: [],
+        prSummary: [],
+        testPlan: [],
+        breakingChanges: [],
+        rolloutAndFlag: [],
+    };
+    const blockingUnknowns = [];
+    const testsAddedOrUpdated = [];
+    const openingLines = [];
+    let verdict = null;
+    let activeSection = null;
+    let seenAnyHeading = false;
+
+    const pushFieldValue = (field, rawValue, { inline = false } = {}) => {
+        if (field === "blockingUnknowns") {
+            blockingUnknowns.push(...parseMarkdownListItems(rawValue, { inline }));
+        } else if (field === "testsAddedOrUpdated") {
+            testsAddedOrUpdated.push(...parseMarkdownListItems(rawValue, { extractPaths: true, inline }));
+        } else if (field in sectionLines) {
+            const val = String(rawValue || "").trim();
+            if (val) sectionLines[field].push(val);
+        }
+    };
+
+    for (const line of lines) {
+        const trimmedLine = line.trim();
+        const verdictMatch = line.match(REVIEW_VERDICT_LINE_RE);
+        if (verdictMatch) {
+            const parsedVerdict = normalizeVerdictToken(verdictMatch[1]);
+            if (parsedVerdict === "blocked") verdict = "blocked";
+            else if (verdict === null) verdict = parsedVerdict;
+            continue;
+        }
+        if (!trimmedLine) continue;
+
+        const headingMatch = line.match(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/) ||
+            line.match(/^[ \t]*\*{1,2}([^*\n:]+?)\*{1,2}[ \t]*:?[ \t]*$/) ||
+            line.match(/^[ \t]*\*{1,2}([^*\n:]+?):[ \t]*\*{1,2}[ \t]*$/);
+        if (headingMatch) {
+            const headingField = resolveBuilderFieldKey(headingMatch[1].replace(/:+$/, ""));
+            if (headingField) {
+                activeSection = headingField;
+                seenAnyHeading = true;
+                continue;
+            }
+            if (/^[ \t]*#{1,6}[ \t]+/.test(line)) {
+                activeSection = /^(?:pr(?:\s+metadata)?)$/i.test(headingMatch[1].trim()) ? "pr" : "other";
+                seenAnyHeading = true;
+                continue;
+            }
+        }
+
+        const inlineMatch = line.match(
+            /^[ \t]*(?:[-*+•][ \t]+)?(?:\*{1,2}([A-Za-z][A-Za-z0-9 ._/&-]{1,40}?)(?::\*{1,2}|\*{1,2}:)|([A-Za-z][A-Za-z0-9 ._/&-]{1,40}?):)[ \t]*(.+?)[ \t]*$/,
+        );
+        if (inlineMatch) {
+            const inlineField = resolveBuilderFieldKey(inlineMatch[1] || inlineMatch[2]);
+            if (inlineField) {
+                pushFieldValue(inlineField, inlineMatch[3], { inline: true });
+                seenAnyHeading = true;
+                continue;
+            }
+        }
+
+        const bareLabelMatch = line.match(/^[ \t]*([A-Za-z][A-Za-z0-9 ._/&-]{1,40}?)[ \t]*:[ \t]*$/);
+        if (bareLabelMatch) {
+            const labelField = resolveBuilderFieldKey(bareLabelMatch[1]);
+            if (labelField) {
+                activeSection = labelField;
+                seenAnyHeading = true;
+                continue;
+            }
+        }
+
+        if (activeSection === "blockingUnknowns" || activeSection === "testsAddedOrUpdated") {
+            const bullet = line.match(MARKDOWN_BULLET_RE);
+            pushFieldValue(activeSection, bullet ? bullet[1] : trimmedLine);
+        } else if (activeSection && activeSection in sectionLines) {
+            sectionLines[activeSection].push(trimmedLine);
+        } else if (!seenAnyHeading) {
+            openingLines.push(trimmedLine);
+        }
+    }
+
+    const dedupedBlocking = mergeUniqueStrings([blockingUnknowns]);
+    const dedupedTests = mergeUniqueStrings([testsAddedOrUpdated], { normalizePath: true });
+    const summaryText = sectionLines.summary.join("\n").trim() || openingLines.join("\n").trim();
+    const pr = {};
+    if (sectionLines.prTitle.length) pr.title = sectionLines.prTitle.join("\n").trim();
+    if (sectionLines.prSummary.length) pr.summary = sectionLines.prSummary.join("\n").trim();
+    if (sectionLines.testPlan.length) pr.testPlan = sectionLines.testPlan.join("\n").trim();
+    if (sectionLines.breakingChanges.length) pr.breakingChanges = sectionLines.breakingChanges.join("\n").trim();
+    if (sectionLines.rolloutAndFlag.length) pr.rolloutAndFlag = sectionLines.rolloutAndFlag.join("\n").trim();
+
+    return {
+        verdict: verdict === "blocked" || dedupedBlocking.length > 0 ? "blocked" : verdict,
+        summary: summaryText,
+        blockingUnknowns: dedupedBlocking,
+        testsAddedOrUpdated: dedupedTests,
+        pr: Object.keys(pr).length > 0 ? pr : undefined,
+    };
+}
+
 function parseFlexibleBuilderOutput(raw) {
     if (record(raw)) return raw;
     if (typeof raw !== "string") return raw;
     const trimmed = raw.trim();
     if (!trimmed) return null;
     const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, { withProse: true });
-    if (record(extracted)) {
-        if (!nonempty(extracted.summary) && prose) extracted.summary = prose;
-        return extracted;
+    if (record(extracted) && isBuilderJsonRecord(extracted)) {
+        const merged = { ...extracted };
+        const md = prose ? parseBuilderMarkdown(prose) : null;
+        if (md) {
+            if (!nonempty(merged.summary)) {
+                const fallbackSummary = md.summary || prose;
+                if (fallbackSummary) merged.summary = fallbackSummary;
+            }
+            const mergedBlocking = mergeUniqueStrings([merged.blockingUnknowns, md.blockingUnknowns]);
+            if (mergedBlocking.length > 0) {
+                merged.blockingUnknowns = mergedBlocking;
+                if (!Array.isArray(merged.targets)) merged.verdict = "blocked";
+            } else if (md.verdict === "blocked" && !Array.isArray(merged.targets) && merged.verdict === undefined) {
+                merged.verdict = "blocked";
+            }
+            if (md.testsAddedOrUpdated.length > 0 && (!Array.isArray(merged.testsAddedOrUpdated) || merged.testsAddedOrUpdated.length === 0)) {
+                merged.testsAddedOrUpdated = md.testsAddedOrUpdated;
+            }
+            if (md.pr) {
+                const existingPr = record(merged.pr) ? { ...merged.pr } : {};
+                const topLevelAliases = {
+                    title: merged.prTitle,
+                    summary: merged.prSummary,
+                    testPlan: merged.testPlan,
+                    rolloutAndFlag: merged.rolloutAndFlag,
+                };
+                let addedPrField = false;
+                for (const [key, value] of Object.entries(md.pr)) {
+                    if (!nonempty(existingPr[key]) && !nonempty(topLevelAliases[key])) {
+                        existingPr[key] = value;
+                        addedPrField = true;
+                    }
+                }
+                if (addedPrField || record(merged.pr)) merged.pr = existingPr;
+            }
+        }
+        return merged;
     }
-    const blockedMatch = trimmed.match(/^\s*(?:\*{0,2})VERDICT(?:\*{0,2})\s*:\s*(BLOCKED)\b/im);
+
+    const md = parseBuilderMarkdown(trimmed);
+    const blocked = md.verdict === "blocked" || md.blockingUnknowns.length > 0;
+    const blockingUnknowns = md.blockingUnknowns.length > 0
+        ? md.blockingUnknowns
+        : (blocked ? [md.summary || trimmed] : []);
     return {
-        verdict: blockedMatch ? "blocked" : "pass",
-        summary: trimmed,
+        verdict: blocked ? "blocked" : "pass",
+        summary: md.summary || trimmed,
         evidence: [],
-        blockingUnknowns: blockedMatch ? [trimmed] : [],
+        ...(md.testsAddedOrUpdated.length > 0 ? { testsAddedOrUpdated: md.testsAddedOrUpdated } : {}),
+        blockingUnknowns,
+        ...(md.pr ? { pr: md.pr } : {}),
     };
 }
 
-function parseFlexibleReviewOutput(raw) {
+function parseReviewProse(markdownText) {
+    const lines = getNonFencedLines(markdownText);
+    let verdict = null;
+    const findings = [];
+    const blockingUnknowns = [];
+    let section = "";
+
+    for (const line of lines) {
+        const verdictMatch = line.match(REVIEW_VERDICT_LINE_RE);
+        if (verdictMatch) {
+            const parsed = normalizeVerdictToken(verdictMatch[1]);
+            if (parsed === "blocked" || (parsed === "revise" && verdict !== "blocked") || verdict === null) {
+                verdict = parsed;
+            }
+            continue;
+        }
+        const isBullet = MARKDOWN_BULLET_RE.test(line);
+        if (!isBullet && REVIEW_BLOCKING_HEADING_RE.test(line)) {
+            section = "blocking";
+            continue;
+        }
+        if (!isBullet && REVIEW_FINDINGS_HEADING_RE.test(line)) {
+            section = "findings";
+            continue;
+        }
+        if (!isBullet && MARKDOWN_ANY_HEADING_RE.test(line)) {
+            section = "";
+            continue;
+        }
+        if (!isBullet) {
+            const inlineBlocking = line.match(/^[ \t]*(?:\*{1,2})?(?:blocking\s+unknowns?|blockers?)(?::\*{1,2}|\*{1,2}:|:)[ \t]*(.+)$/i);
+            if (inlineBlocking && !isTrivialMarkdownValue(inlineBlocking[1])) {
+                blockingUnknowns.push(inlineBlocking[1].trim());
+                continue;
+            }
+            const inlineFinding = line.match(/^[ \t]*(?:\*{1,2})?(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|required\s+changes?)(?::\*{1,2}|\*{1,2}:|:)[ \t]*(.+)$/i);
+            if (inlineFinding && !isTrivialMarkdownValue(inlineFinding[1])) {
+                findings.push(inlineFinding[1].trim());
+                continue;
+            }
+            continue;
+        }
+        const bullet = line.match(MARKDOWN_BULLET_RE);
+        const textItem = bullet[1].trim();
+        if (!textItem || isTrivialMarkdownValue(textItem)) continue;
+        if (section === "blocking") {
+            blockingUnknowns.push(textItem);
+        } else if (
+            section === "findings" ||
+            REVIEW_EXPLICIT_BLOCKING_BULLET_RE.test(textItem) ||
+            (verdict !== null && verdict !== "pass")
+        ) {
+            findings.push(textItem);
+        }
+    }
+
+    const summary = lines.find((l) => l.trim() && !REVIEW_VERDICT_LINE_RE.test(l))?.trim() ||
+        String(markdownText || "").trim().slice(0, 300);
+    return {
+        verdict,
+        summary,
+        findings: mergeUniqueStrings([findings]),
+        blockingUnknowns: mergeUniqueStrings([blockingUnknowns]),
+    };
+}
+
+function parseFlexibleReviewOutput(raw, task = null) {
     if (record(raw)) return raw;
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const extracted = extractTrailingJsonMetadata(trimmed);
-    if (record(extracted)) return extracted;
+    const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, { withProse: true });
+    if (record(extracted) && isReviewJsonRecord(extracted)) {
+        const proseReview = prose ? parseReviewProse(prose) : null;
+        const proseHasConflict = Boolean(
+            proseReview && (
+                proseReview.verdict === "revise" ||
+                proseReview.verdict === "blocked" ||
+                proseReview.findings.length > 0 ||
+                proseReview.blockingUnknowns.length > 0
+            ),
+        );
+        if (!proseHasConflict) return extracted;
 
-    const verdictMatch = trimmed.match(/^\s*(?:\*{0,2})VERDICT(?:\*{0,2})\s*:\s*(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|BLOCKED)\b/im);
-    if (!verdictMatch) return null;
-    const rawVerdict = verdictMatch[1].toUpperCase().replace(/\s+/g, "-");
-    const verdict = rawVerdict === "GO" || rawVerdict === "PASS"
-        ? "pass"
-        : rawVerdict === "BLOCKED"
+        const mergedBlocking = mergeUniqueStrings([extracted.blockingUnknowns, proseReview.blockingUnknowns]);
+        if (proseReview.verdict === "blocked" && mergedBlocking.length === 0) {
+            mergedBlocking.push(proseReview.summary || "Review blocked in prose.");
+        }
+
+        if (Array.isArray(extracted.criteria) && Array.isArray(extracted.acceptanceCriteria)) {
+            const primaryTargetId = task?.targets?.[0]?.id || "target-1";
+            const existingFindings = Array.isArray(extracted.findings) ? [...extracted.findings] : [];
+            const existingIds = new Set(existingFindings.map((f) => record(f) && nonempty(f.id) ? f.id : ""));
+            const existingEvidence = new Set(
+                existingFindings.map((f) => (record(f) ? [f.evidence, f.requiredChange, f.issue, f.message].find(nonempty) : (nonempty(f) ? f : ""))?.trim() || ""),
+            );
+            let nextIdx = 1;
+            const allocId = () => {
+                while (existingIds.has(`PF${nextIdx}`)) nextIdx += 1;
+                const id = `PF${nextIdx}`;
+                existingIds.add(id);
+                nextIdx += 1;
+                return id;
+            };
+            const findingsToAdd = [...proseReview.findings];
+            if (proseReview.verdict === "revise" && existingFindings.length === 0 && findingsToAdd.length === 0 && mergedBlocking.length === 0) {
+                findingsToAdd.push(proseReview.summary || "Reviewer prose declared REVISE verdict.");
+            }
+            for (const textItem of findingsToAdd) {
+                if (existingEvidence.has(textItem)) continue;
+                existingEvidence.add(textItem);
+                existingFindings.push({
+                    id: allocId(),
+                    rubricId: "correctnessAndEdgeCases",
+                    severity: "major",
+                    targetId: primaryTargetId,
+                    file: textItem.split(":")[0]?.trim() || primaryTargetId,
+                    location: "diff",
+                    evidence: textItem,
+                    requiredChange: textItem,
+                });
+            }
+            const criteria = extracted.criteria.map((c) => (record(c) ? { ...c } : c));
+            if (criteria.length > 0 && criteria.every((c) => record(c) && c.pass === true)) {
+                const targetCrit = criteria.find((c) => record(c) && c.id === "correctnessAndEdgeCases") || criteria[0];
+                if (record(targetCrit)) targetCrit.pass = false;
+            }
+            return {
+                ...extracted,
+                criteria,
+                findings: existingFindings,
+                blockingUnknowns: mergedBlocking,
+            };
+        }
+
+        const jsonVerdict = typeof extracted.verdict === "string"
+            ? normalizeVerdictToken(extracted.verdict)
+            : typeof extracted.pass === "boolean"
+                ? (extracted.pass ? "pass" : "revise")
+                : null;
+        const existingFindings = Array.isArray(extracted.findings)
+            ? [...extracted.findings]
+            : (nonempty(extracted.findings) && !isTrivialMarkdownValue(extracted.findings) ? [extracted.findings.trim()] : []);
+        const seenFindingText = new Set(
+            existingFindings.map((f) => (record(f) ? [f.evidence, f.issue, f.message, f.requiredChange].find(nonempty) : (nonempty(f) ? f : ""))?.trim() || ""),
+        );
+        for (const item of proseReview.findings) {
+            if (!seenFindingText.has(item)) {
+                seenFindingText.add(item);
+                existingFindings.push(item);
+            }
+        }
+        const reconciledVerdict = (jsonVerdict === "blocked" || proseReview.verdict === "blocked" || mergedBlocking.length > 0)
             ? "blocked"
-            : "revise";
-
-    const lines = trimmed.split(/\r?\n/);
-    const findings = [];
-    const blockingUnknowns = [];
-    let section = "";
-    const isNoneBullet = (item) => /^(?:none|no findings|n\/a|nil)\.?$/i.test(item.trim());
-    for (const line of lines) {
-        if (/^\s*(?:#{1,4}\s*|\*{0,2})(?:findings|issues|defects|required changes)(?:\*{0,2})\s*:?\s*$/i.test(line)) {
-            section = "findings";
-            continue;
-        }
-        if (/^\s*(?:#{1,4}\s*|\*{0,2})(?:blocking unknowns|blockers)(?:\*{0,2})\s*:?\s*$/i.test(line)) {
-            section = "blocking";
-            continue;
-        }
-        if (/^\s*#{1,4}\s+/.test(line)) {
-            section = "";
-            continue;
-        }
-        const bullet = line.match(/^\s*(?:[-*+]|\d+[.)])\s+(.+)$/);
-        if (!bullet) continue;
-        const textItem = bullet[1].trim();
-        if (!textItem || isNoneBullet(textItem)) continue;
-        if (section === "blocking") {
-            blockingUnknowns.push(textItem);
-        } else if (section === "findings" || verdict !== "pass") {
-            findings.push(textItem);
-        }
+            : (jsonVerdict === "revise" || proseReview.verdict === "revise" || existingFindings.length > 0)
+                ? "revise"
+                : "pass";
+        return {
+            ...extracted,
+            verdict: reconciledVerdict,
+            ...(Object.hasOwn(extracted, "pass") ? { pass: reconciledVerdict === "pass" } : {}),
+            findings: existingFindings,
+            blockingUnknowns: mergedBlocking,
+        };
     }
+
+    const parsed = parseReviewProse(trimmed);
+    if (!parsed.verdict) return null;
     return {
-        verdict,
-        summary: trimmed.split(/\r?\n/).find((l) => l.trim() && !/^\s*(?:\*{0,2})VERDICT/i.test(l))?.trim() || trimmed.slice(0, 300),
-        findings,
-        blockingUnknowns,
+        verdict: parsed.verdict,
+        summary: parsed.summary,
+        findings: parsed.findings,
+        blockingUnknowns: parsed.blockingUnknowns,
         evidence: [],
     };
 }
@@ -3690,7 +4061,7 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
 }
 
 export function normalizeReviewResponse(rawReview, task) {
-    rawReview = parseFlexibleReviewOutput(rawReview);
+    rawReview = parseFlexibleReviewOutput(rawReview, task);
     if (!record(rawReview) || !record(task)) return rawReview;
     if (Array.isArray(rawReview.criteria) && Array.isArray(rawReview.acceptanceCriteria)) {
         return {
@@ -5517,7 +5888,7 @@ Treat routine assumptions as advisory findings; return verdict "pass" with advis
 ${TIERED_UI_TEST_STANDARD}
 Use DATA.inspectedFiles and DATA.executionEnvironments; do not repeat broad discovery for files/symbols already pre-loaded.
 Distinguish authored tests, commands attempted, successful command exits, and deferred/failed checks; a verdict "pass" is a source implementation handoff, not proof of tests passing. Preserve existing behavior, compatibility, flight-off isolation, and privacy.
-After completing your edits on disk, return a concise Markdown summary (or compact JSON object) with summary, testsAddedOrUpdated, blockingUnknowns (only for genuine product/requirement ambiguity; never invent missing approval or waive a finding), and pr metadata ({ title, summary, testPlan, breakingChanges, rolloutAndFlag }).`;
+After completing your edits on disk, return either a compact JSON object or concise Markdown followed by a trailing \`\`\`json metadata fence with { summary, testsAddedOrUpdated, blockingUnknowns, pr: { title, summary, testPlan, breakingChanges, rolloutAndFlag } } (use blockingUnknowns only for genuine product/requirement ambiguity; never invent missing approval or waive a finding).`;
     const builderTask = implementationHost
         ? `You are the Software Factory coding builder. Inspect existing code and tests with your scoped read/find/search tools, then edit files directly inside the active target repository worktree using:
 - software_factory_edit_file (exact replacement on existing files)
