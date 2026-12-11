@@ -399,6 +399,17 @@ export function createAppServer({
       return sendJson(res, data?.ok === false ? 400 : 200, data);
     }
 
+    // POST /api/releases/:id/skill-cancel (Abort an in-flight AI Assistance turn)
+    const skillCancelMatch = pathname.match(/^\/api\/releases\/([^/]+)\/skill-cancel$/);
+    if (req.method === 'POST' && skillCancelMatch) {
+      const body = await readJsonBody(req);
+      const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+      if (sid && typeof bridge.cancelPrompt === 'function') {
+        await bridge.cancelPrompt(sid);
+      }
+      return sendJson(res, 200, { ok: true, cancelled: Boolean(sid), sessionId: sid || null });
+    }
+
     // POST /api/releases/:id/skill-run (Contextual multi-turn ACP Copilot SSE stream)
     const skillRunMatch = pathname.match(/^\/api\/releases\/([^/]+)\/skill-run$/);
     if (req.method === 'POST' && skillRunMatch) {
@@ -452,19 +463,28 @@ export function createAppServer({
       }, 15_000);
       heartbeat.unref?.();
 
-      req.on('close', () => {
-        clearInterval(heartbeat);
-      });
-
       let fullText = '';
       const toolOutputs = [];
+      let activeSessionId = requestedSessionId;
+      let promptCompleted = false;
+      let clientCancelled = false;
+
+      req.on('close', () => {
+        clearInterval(heartbeat);
+        if (!promptCompleted) {
+          clientCancelled = true;
+          if (activeSessionId && typeof bridge.cancelPrompt === 'function') {
+            Promise.resolve(bridge.cancelPrompt(activeSessionId)).catch(() => {});
+          }
+        }
+      });
 
       try {
-        let activeSessionId = requestedSessionId;
         if (!activeSessionId) {
           const isolatedSession = await bridge.createIsolatedSession();
           activeSessionId = isolatedSession.sessionId;
         }
+        if (clientCancelled) return;
         writeSse('started', {
           sessionId: activeSessionId,
           modelId: requestedModelId || bridge.defaultModelId || null,
@@ -476,45 +496,72 @@ export function createAppServer({
           timestamp: new Date().toISOString(),
         });
 
-        await bridge.streamPrompt({
-          sessionId: activeSessionId,
-          text: scopedPrompt,
-          skill: null, // `scopedPrompt` already starts with `/<skill> ...`
-          modelId: requestedModelId,
-          onEvent: (evt) => {
-            if (evt.type === 'session_switched' && evt.sessionId) {
-              activeSessionId = evt.sessionId;
-              writeSse('session_switched', { sessionId: activeSessionId });
-              return;
-            }
-            if (evt.type === 'session_update' && evt.update) {
-              const u = evt.update;
-              if (u.sessionUpdate === 'agent_message_chunk') {
-                const chunkText = u.content?.text || '';
-                fullText += chunkText;
-                writeSse('chunk', { text: chunkText });
-              } else if (u.sessionUpdate === 'agent_thought_chunk') {
-                writeSse('thought', { text: u.content?.text || '' });
-              } else if (u.sessionUpdate === 'tool_call') {
-                writeSse('tool_call', {
-                  toolCallId: u.toolCallId,
-                  title: u.title || 'Tool execution',
-                  kind: u.kind || 'other',
-                  status: u.status || 'pending',
-                });
-              } else if (u.sessionUpdate === 'tool_call_update') {
-                const outContent = u.rawOutput?.content ? String(u.rawOutput.content).slice(0, 1200) : '';
-                if (outContent) toolOutputs.push(outContent);
-                writeSse('tool_call_update', {
-                  toolCallId: u.toolCallId,
-                  title: u.title,
-                  status: u.status || 'completed',
-                  output: outContent,
-                });
+        const isContextBudgetOverflow = (txt) =>
+          /exceed(?:s)? (?:the|this) model's (?:usable )?context budget/i.test(String(txt || ''));
+
+        const runStreamPass = async (sid, modId, suppressBudgetChunk = false) => {
+          let passText = '';
+          await bridge.streamPrompt({
+            sessionId: sid,
+            text: scopedPrompt,
+            skill: null, // `scopedPrompt` already starts with `/<skill> ...`
+            modelId: modId,
+            onEvent: (evt) => {
+              if (evt.type === 'session_switched' && evt.sessionId) {
+                activeSessionId = evt.sessionId;
+                writeSse('session_switched', { sessionId: activeSessionId });
+                return;
               }
-            }
-          },
-        });
+              if (evt.type === 'session_update' && evt.update) {
+                const u = evt.update;
+                if (u.sessionUpdate === 'agent_message_chunk') {
+                  const chunkText = u.content?.text || '';
+                  passText += chunkText;
+                  if (suppressBudgetChunk && isContextBudgetOverflow(passText)) {
+                    return;
+                  }
+                  fullText += chunkText;
+                  writeSse('chunk', { text: chunkText });
+                } else if (u.sessionUpdate === 'agent_thought_chunk') {
+                  writeSse('thought', { text: u.content?.text || '' });
+                } else if (u.sessionUpdate === 'tool_call') {
+                  writeSse('tool_call', {
+                    toolCallId: u.toolCallId,
+                    title: u.title || 'Tool execution',
+                    kind: u.kind || 'other',
+                    status: u.status || 'pending',
+                  });
+                } else if (u.sessionUpdate === 'tool_call_update') {
+                  const outContent = u.rawOutput?.content ? String(u.rawOutput.content).slice(0, 1200) : '';
+                  if (outContent) toolOutputs.push(outContent);
+                  writeSse('tool_call_update', {
+                    toolCallId: u.toolCallId,
+                    title: u.title,
+                    status: u.status || 'completed',
+                    output: outContent,
+                  });
+                }
+              }
+            },
+          });
+          return passText;
+        };
+
+        const firstPassText = await runStreamPass(activeSessionId, requestedModelId, true);
+        if (!clientCancelled && isContextBudgetOverflow(firstPassText)) {
+          fullText = '';
+          const fallbackModel = 'claude-sonnet-5.5';
+          const freshSession = await bridge.createIsolatedSession();
+          activeSessionId = freshSession.sessionId;
+          writeSse('session_switched', { sessionId: activeSessionId, modelId: fallbackModel });
+          writeSse('chunk', {
+            text: `*(Switched to a fresh \`${fallbackModel}\` long-context session because the previous session/model exceeded its static context budget.)*\n\n`,
+          });
+          await runStreamPass(activeSessionId, fallbackModel, false);
+        }
+
+        promptCompleted = true;
+        if (clientCancelled) return;
 
         const reportPath =
           extractGeneratedReportPath(fullText) ||

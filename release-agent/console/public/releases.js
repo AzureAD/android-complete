@@ -188,6 +188,8 @@ export class ReleasesController {
     this.serverActiveActionByRelease = new Map(); // releaseId -> { method, phase, step, mutating, startedAt }
     this._pendingAssetReloadFile = null;
     this.skillStreaming = false;
+    this.skillAbortController = null;
+    this.activeSkillSessionId = null;
 
     this.els = {
       releaseCountBadge: document.getElementById('releaseCountBadge'),
@@ -243,6 +245,7 @@ export class ReleasesController {
       acpDrawerForm: document.getElementById('acpDrawerForm'),
       acpDrawerInput: document.getElementById('acpDrawerInput'),
       acpDrawerSendBtn: document.getElementById('acpDrawerSendBtn'),
+      acpDrawerStopBtn: document.getElementById('acpDrawerStopBtn'),
       newReleaseModal: document.getElementById('newReleaseModal'),
       newReleaseCloseBtn: document.getElementById('newReleaseCloseBtn'),
       newReleaseCancelBtn: document.getElementById('newReleaseCancelBtn'),
@@ -4345,6 +4348,22 @@ export class ReleasesController {
     }
   }
 
+  stopScopedSkill() {
+    if (!this.skillStreaming) return;
+    const sid = this.activeSkillSessionId;
+    const rid = this.activeReleaseId;
+    if (rid && sid) {
+      fetch(`/api/releases/${encodeURIComponent(rid)}/skill-cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sid }),
+      }).catch(() => {});
+    }
+    if (this.skillAbortController) {
+      this.skillAbortController.abort();
+    }
+  }
+
   async runScopedSkill({ skill = '', prompt = '', phase = '', step = '' }) {
     if (!this.els.acpLog || !this.els.acpDrawerSendBtn || !this.els.acpActiveSkill) {
       return;
@@ -4352,9 +4371,16 @@ export class ReleasesController {
     this.openAiDrawer();
     if (!this.activeReleaseId || this.skillStreaming) return;
     this.skillStreaming = true;
+    const abortController = new AbortController();
+    this.skillAbortController = abortController;
+    this.els.acpDrawerSendBtn.classList.add('hidden');
     this.els.acpDrawerSendBtn.disabled = true;
+    if (this.els.acpDrawerStopBtn) {
+      this.els.acpDrawerStopBtn.classList.remove('hidden');
+    }
 
     const thread = this._getCopilotThread();
+    this.activeSkillSessionId = thread.sessionId || null;
     const ctx = this._buildCopilotContext();
     const shouldAttachContext = !thread.sessionId || thread.lastContextKey !== ctx.contextKey;
     const contextSummary = shouldAttachContext ? ctx.summary : '';
@@ -4399,6 +4425,7 @@ export class ReleasesController {
           modelId,
           contextSummary,
         }),
+        signal: abortController.signal,
       });
 
       if (!res.ok || !res.body) {
@@ -4429,12 +4456,22 @@ export class ReleasesController {
           const payload = JSON.parse(dataStr);
 
           if (evtName === 'started') {
-            if (payload.sessionId) thread.sessionId = payload.sessionId;
+            if (payload.sessionId) {
+              thread.sessionId = payload.sessionId;
+              this.activeSkillSessionId = payload.sessionId;
+            }
             if (payload.modelId) assistantMsg.modelId = payload.modelId;
             thread.lastContextKey = ctx.contextKey;
             this._renderCopilotThread();
           } else if (evtName === 'session_switched' && payload.sessionId) {
             thread.sessionId = payload.sessionId;
+            this.activeSkillSessionId = payload.sessionId;
+            if (payload.modelId) {
+              assistantMsg.modelId = payload.modelId;
+              if (this.els.acpModelSelect) {
+                this.els.acpModelSelect.value = payload.modelId;
+              }
+            }
           } else if (evtName === 'chunk') {
             assistantMsg.text += payload.text || '';
             this._renderCopilotThread();
@@ -4470,15 +4507,30 @@ export class ReleasesController {
       }
     } catch (err) {
       assistantMsg.streaming = false;
-      assistantMsg.text = `> **Error:** ${err.message}`;
+      if (err?.name === 'AbortError' || abortController.signal.aborted) {
+        assistantMsg.text = assistantMsg.text
+          ? `${assistantMsg.text}\n\n*(⏹ Stopped by user)*`
+          : '*(⏹ Request stopped by user)*';
+        this.els.acpActiveSkill.textContent = 'Stopped';
+      } else {
+        assistantMsg.text = `> **Error:** ${err.message}`;
+        this.els.acpActiveSkill.textContent = 'Error';
+      }
       this._renderCopilotThread();
-      this.els.acpActiveSkill.textContent = 'Error';
     } finally {
       assistantMsg.streaming = false;
       thread.updatedAt = new Date().toISOString();
       this._persistCopilotThreads();
       this.skillStreaming = false;
+      if (this.skillAbortController === abortController) {
+        this.skillAbortController = null;
+      }
+      this.activeSkillSessionId = null;
       this.els.acpDrawerSendBtn.disabled = false;
+      this.els.acpDrawerSendBtn.classList.remove('hidden');
+      if (this.els.acpDrawerStopBtn) {
+        this.els.acpDrawerStopBtn.classList.add('hidden');
+      }
     }
   }
 
@@ -5582,6 +5634,12 @@ export class ReleasesController {
       });
     }
 
+    if (this.els.acpDrawerStopBtn) {
+      this.els.acpDrawerStopBtn.addEventListener('click', () => {
+        this.stopScopedSkill();
+      });
+    }
+
     if (this.els.openAiDrawerBtn) {
       this.els.openAiDrawerBtn.addEventListener('click', () => {
         if (this.aiDrawerOpen) this.closeAiDrawer();
@@ -5649,6 +5707,7 @@ export class ReleasesController {
 
     if (this.els.acpClearLogBtn) {
       this.els.acpClearLogBtn.addEventListener('click', () => {
+        if (this.skillStreaming) this.stopScopedSkill();
         const bucket = this._getCopilotBucket();
         const cur = this._getCopilotThread();
         if (cur.messages.length > 0) {

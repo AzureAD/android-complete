@@ -2,6 +2,16 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { resolveAgencyExecutable } from './mcp-inspector.mjs';
 
+const DISABLED_AMBIENT_MCP_SERVERS = [
+  'figma',
+  'playwright',
+  'azure-devops',
+  'azure-devops-msazure',
+  's360-breeze',
+  'es-chat',
+  'watch',
+];
+
 /**
  * Build the prompt sent to ACP, using native `/skill-name` slash dispatch whenever
  * the skill is registered in Copilot CLI's availableCommands.
@@ -185,7 +195,16 @@ export class AgencyAcpBridge extends EventEmitter {
 
     const exe = resolveAgencyExecutable();
     const cwd = this.getWorkspaceRoot();
-    const args = ['copilot', '--acp', '--allow-all', '--no-auto-update'];
+    const args = [
+      'copilot',
+      '--no-config-plugins',
+      '--acp',
+      '--allow-all',
+      '--no-auto-update',
+      '--context',
+      'long_context',
+      ...DISABLED_AMBIENT_MCP_SERVERS.flatMap((name) => ['--disable-mcp-server', name]),
+    ];
 
     const child = spawn(exe, args, {
       cwd,

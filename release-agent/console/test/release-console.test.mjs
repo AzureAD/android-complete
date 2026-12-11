@@ -701,6 +701,85 @@ test('Server rejects duplicate concurrent mutating actions with HTTP 409 and sur
   }
 });
 
+test('/api/releases/:id/skill-cancel aborts active ACP session and /skill-run auto-recovers from static context budget overflow', async () => {
+  const runsRoot = await resetScratchDir('skill-cancel-and-budget-fallback');
+  const cancelledSessions = [];
+  let callIdx = 0;
+
+  const acpBridge = new AgencyAcpBridge({
+    getWorkspaceRoot: () => path.resolve(__dirname, '..', '..', '..'),
+    mockRunner: async ({ modelId, onEvent }) => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        onEvent({
+          type: 'session_update',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              text: "Warning: Static system messages and tool definitions exceed the model's usable context budget.",
+            },
+          },
+        });
+        return { stopReason: 'end_turn' };
+      }
+      assert.equal(modelId, 'claude-sonnet-5.5');
+      onEvent({
+        type: 'session_update',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { text: 'Recovered cleanly on long-context session.' },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  acpBridge.cancelPrompt = async (sid) => {
+    cancelledSessions.push(sid);
+  };
+
+  const releaseBridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => path.resolve(__dirname, '..', '..'),
+    getRunsRoot: () => runsRoot,
+    rpcHandler: async () => ({ ok: true }),
+  });
+  await releaseBridge.start({ enableWatcher: false, enableScheduler: false });
+
+  const { server } = createAppServer({ acpBridge, releaseBridge });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const cancelRes = await fetch(`${baseUrl}/api/releases/2026-12/skill-cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'sess-abort-1' }),
+    }).then((r) => r.json());
+    assert.equal(cancelRes.ok, true);
+    assert.equal(cancelRes.cancelled, true);
+    assert.deepEqual(cancelledSessions, ['sess-abort-1']);
+
+    const runRes = await fetch(`${baseUrl}/api/releases/2026-12/skill-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Check activate_chat status',
+        phase: 'bug_bash',
+        step: 'activate_chat',
+        modelId: 'mai-code-1.1-flash',
+      }),
+    });
+    assert.equal(runRes.status, 200);
+    const sseText = await runRes.text();
+    assert.equal(callIdx, 2);
+    assert.match(sseText, /event: session_switched/);
+    assert.match(sseText, /Recovered cleanly on long-context session/);
+    assert.doesNotMatch(sseText, /Warning: Static system messages/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await Promise.allSettled([acpBridge.shutdown(), releaseBridge.shutdown()]);
+  }
+});
+
 test('ReleaseBridge talks live to Python orchestrator.cli console-rpc --stdio worker', async () => {
   const runsRoot = await resetScratchDir('live-python-rpc');
   const bridge = new ReleaseBridge({
