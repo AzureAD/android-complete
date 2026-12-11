@@ -1002,11 +1002,17 @@ class TransitionKernel:
         key = definition.key
         prior = deepcopy(self.state.task_attempts.get(key) or {})
         history = prior.pop("history", [])
+        from . import evidence_store
+        summarized_runs = (
+            evidence_store.summarize(self.state.pipeline_runs, self.state.release_id)
+            if definition.kind == StepKind.AUTO and self.state.pipeline_runs
+            else {}
+        )
         history.append({
             "attempt": prior or None, "step": asdict(previous),
             "resources": {name: deepcopy(self.state.resources[name])
                           for name in reset_resources if name in self.state.resources},
-            "pipeline_runs": deepcopy(self.state.pipeline_runs) if definition.kind == StepKind.AUTO else {},
+            "pipeline_runs": summarized_runs,
             "versions": deepcopy(self.state.versions) if definition.kind == StepKind.AUTO else {},
             "notifications": notifications, "at": self.now(),
             "writer_stopped": bool(prior_writer_stopped),

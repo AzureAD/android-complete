@@ -1233,7 +1233,10 @@ export class ReleasesController {
   async _fetchHealthAudit(releaseId, { includeAi = false } = {}) {
     if (!releaseId) return;
     this.healthAuditLoading = includeAi;
-    if (includeAi) this.renderBoard();
+    if (includeAi) {
+      this.setOutputConsoleOpen(true);
+      this.renderBoard();
+    }
     try {
       const url = `/api/releases/${encodeURIComponent(releaseId)}/audit`;
       const data = includeAi
@@ -1272,6 +1275,7 @@ export class ReleasesController {
       window.open(action.url, '_blank', 'noopener,noreferrer');
       return;
     }
+    this.setOutputConsoleOpen(true);
     this.unblockBusyId = findingId;
     this.renderBoard();
     try {
@@ -1280,10 +1284,21 @@ export class ReleasesController {
         body: JSON.stringify({ action }),
       });
       if (res?.ok === false) {
-        showToast(`Unblock failed: ${res.error || 'Unknown error'}`, 'danger', 12000);
+        const errMsg = res.error || res?.result?.summary || 'Remediation step reported an error';
+        showToast(`❌ Action failed: ${errMsg}`, 'danger', 12000);
       } else {
-        const extra = Array.isArray(res?.notes) && res.notes.length ? ` (${res.notes.join(' ')})` : '';
-        showToast(`✅ Unblocked: ${action.label}${extra}`, 'ok', 6000);
+        const postCrit = res?.audit?.counts?.critical || 0;
+        const firstCrit = (res?.audit?.findings || []).find((f) => f.severity === 'critical');
+        if (postCrit > 0 && firstCrit) {
+          showToast(
+            `⚠️ ${action.label} finished, but ${firstCrit.phase ? `${firstCrit.phase}.${firstCrit.step}` : firstCrit.title} blocked: ${String(firstCrit.detail || '').slice(0, 140)}`,
+            'danger',
+            12000
+          );
+        } else {
+          const extra = Array.isArray(res?.notes) && res.notes.length ? ` (${res.notes.join(' ')})` : '';
+          showToast(`✅ Completed: ${action.label}${extra}`, 'ok', 6000);
+        }
       }
       if (res?.audit) {
         this.healthAudit = res.audit;
@@ -1351,6 +1366,25 @@ export class ReleasesController {
       })
       .join('');
 
+    const aiAssessmentHtml = busy
+      ? `<div class="audit-ai-box loading">
+           <span class="btn-spinner"></span>
+           <span><strong>Copilot AI Auditor</strong> is inspecting release state, step knowledge, metrics, and recent drain logs…</span>
+         </div>`
+      : audit?.ai_error
+      ? `<div class="audit-ai-box warn">
+           <div><strong>⚠️ Copilot AI Audit unavailable:</strong> ${escapeHtml(audit.ai_error)}</div>
+         </div>`
+      : audit?.ai_used && audit?.ai_summary
+      ? `<div class="audit-ai-box">
+           <div class="audit-ai-head">
+             <span class="audit-src-pill">✨ Copilot AI Assessment</span>
+             ${audit.audited_at ? `<span class="health-audit-meta">${escapeHtml(formatDateTime(audit.audited_at))}</span>` : ''}
+           </div>
+           <div class="audit-ai-text">${escapeHtml(audit.ai_summary)}</div>
+         </div>`
+      : '';
+
     return `
       <div class="health-audit-panel ${toneClass}">
         <div class="health-audit-bar">
@@ -1365,6 +1399,7 @@ export class ReleasesController {
             </button>
           </div>
         </div>
+        ${aiAssessmentHtml}
         ${findings.length ? `<div class="health-audit-list">${findingsHtml}</div>` : ''}
       </div>
     `;

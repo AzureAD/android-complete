@@ -657,6 +657,18 @@ def handle_rpc(
             _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
+    if method == "retry_step":
+        phase = str(p.get("phase") or "").strip()
+        step = str(p.get("step") or "").strip()
+        argv = [
+            *base_flags, "task", "--release", release,
+            "--phase", phase, "--step", step, "--retry",
+        ]
+        code, out = _invoke_cli_json(argv)
+        if code == 0 and p.get("auto_drain", True):
+            _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
+        return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
+
     if method == "skip_step":
         phase = str(p.get("phase") or "").strip()
         step = str(p.get("step") or "").strip()

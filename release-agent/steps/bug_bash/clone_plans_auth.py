@@ -105,7 +105,11 @@ def _effect_input(execution):
 def _dispatch(context, *, allow_create):
     from . import auth_categories
     from tools import auth_partition as A
+    from orchestrator.progress_log import emit_progress
     frozen = _effect_input(context.effect.execution)
+    emit_progress(
+        f"Ensuring Authenticator Bug Bash suite ({(frozen or {}).get('name') or context.release.release_id})…"
+    )
     if not isinstance(frozen, dict):
         return Blocked("clone_plans_auth: malformed frozen execution")
     if "layout" in frozen:

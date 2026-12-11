@@ -21,6 +21,7 @@ const MUTATING_METHODS = new Set([
   'preview_write',
   'execute_write',
   'rerun_step',
+  'retry_step',
   'queue_auth_ui_tests',
   'execute_unblock',
   'skip_step',
@@ -397,9 +398,12 @@ export function parseAiDiagnosisResponse(rawText) {
  */
 const LONG_RUNNING_RPC_METHODS = new Set([
   'rerun_step',
+  'retry_step',
   'drain',
   'finalize_drain',
   'diagnose_step',
+  'audit_release',
+  'execute_unblock',
   'verify_readiness',
   'attest_readiness',
   'resolve_readiness_item',
@@ -468,6 +472,8 @@ export class ReleaseBridge extends EventEmitter {
     this.keepAwakeProc = null;
     this.auditCache = new Map();
     this.aiAuditor = null;
+    this.inFlightDrains = new Map();
+    this._lastProgressAt = 0;
     this.schedulerState = {
       enabled: true,
       window: DEFAULT_SCHEDULE_WINDOW,
@@ -628,6 +634,10 @@ export class ReleaseBridge extends EventEmitter {
         if (!line) continue;
         const progMatch = line.match(/^\[progress(?::(info|ok|warn|error))?\]\s+(.+)$/i);
         if (progMatch) {
+          this._lastProgressAt = Date.now();
+          for (const [, pendingEntry] of this.pending) {
+            pendingEntry.resetWatchdog?.();
+          }
           this.emitLog(
             (progMatch[1] || 'info').toLowerCase(),
             'progress',
@@ -693,21 +703,34 @@ export class ReleaseBridge extends EventEmitter {
       return Promise.reject(new Error('Python console-rpc worker is not running'));
     }
     const id = this.nextId++;
+    const startedAt = Date.now();
+    const maxWallMs = Math.max(timeoutMs, 1_200_000);
     const line = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Timed out waiting for console-rpc '${method}'`));
-        // If a long-running RPC timed out, recycle the wedged single-threaded worker so
-        // subsequent requests don't pile up and time out behind it.
-        if (LONG_RUNNING_RPC_METHODS.has(method) && this.child) {
-          this.emitLog('warn', 'rpc', `Recycling unresponsive Python worker after '${method}' timeout`);
-          try {
-            this.child.kill();
-          } catch {}
+      let timer = null;
+      const armWatchdog = (waitMs) => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`Timed out waiting for console-rpc '${method}'`));
+          // Recycle the single-threaded worker ONLY when it stopped making progress,
+          // so subsequent requests don't pile up behind a wedged call.
+          if (LONG_RUNNING_RPC_METHODS.has(method) && this.child) {
+            this.emitLog('warn', 'rpc', `Recycling unresponsive Python worker after '${method}' timeout`);
+            try {
+              this.child.kill();
+            } catch {}
+          }
+        }, waitMs);
+      };
+      const resetWatchdog = () => {
+        const remainingCeiling = maxWallMs - (Date.now() - startedAt);
+        if (remainingCeiling > 10_000) {
+          armWatchdog(Math.min(timeoutMs, remainingCeiling));
         }
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, method });
+      };
+      armWatchdog(timeoutMs);
+      this.pending.set(id, { resolve, reject, get timer() { return timer; }, method, startedAt, resetWatchdog });
       this.child.stdin.write(line);
     });
   }
@@ -749,10 +772,30 @@ export class ReleaseBridge extends EventEmitter {
           : '';
     const t0 = Date.now();
     if (!noisy) {
-      this.emitLog('info', 'rpc', `Starting ${method}${targetTag}…`);
+      const activeHead = this.pending.size > 0 ? this.pending.values().next().value : null;
+      if (activeHead) {
+        const activeSecs = (((Date.now() - (activeHead.startedAt || t0)) / 1000) || 0).toFixed(0);
+        this.emitLog(
+          'info',
+          'rpc',
+          `Queued ${method}${targetTag} behind active '${activeHead.method}' (${activeSecs}s elapsed)…`
+        );
+      } else {
+        this.emitLog('info', 'rpc', `Starting ${method}${targetTag}…`);
+      }
+    }
+    let heartbeat = null;
+    if (!noisy) {
+      heartbeat = setInterval(() => {
+        if (Date.now() - (this._lastProgressAt || 0) < 10_000) return;
+        const secs = ((Date.now() - t0) / 1000).toFixed(0);
+        this.emitLog('info', 'heartbeat', `Still running ${method}${targetTag} (${secs}s elapsed)…`);
+      }, 15_000);
+      heartbeat.unref?.();
     }
     try {
       const out = await this._sendRawRpc(method, params, timeoutMs);
+      if (heartbeat) clearInterval(heartbeat);
       if (!noisy) {
         const secs = ((Date.now() - t0) / 1000).toFixed(1);
         const summary =
@@ -770,6 +813,7 @@ export class ReleaseBridge extends EventEmitter {
       }
       return out;
     } catch (err) {
+      if (heartbeat) clearInterval(heartbeat);
       if (!noisy) {
         const secs = ((Date.now() - t0) / 1000).toFixed(1);
         this.emitLog('error', 'rpc', `Failed ${method}${targetTag} (${secs}s)`, err?.message || String(err));
@@ -1167,6 +1211,14 @@ export class ReleaseBridge extends EventEmitter {
     if (!clean) {
       return { ok: false, error: 'Unsupported or invalid unblock action' };
     }
+    if (clean.type === 'drain') {
+      const drainRes = await this.call('drain', { release, deliver: true });
+      const auditRes = await this.auditRelease(release, { includeAi: false, trigger: 'post_unblock' });
+      return {
+        ...drainRes,
+        audit: auditRes?.audit || null,
+      };
+    }
     const res = await this.call('execute_unblock', { release, action: clean });
     if (res?.audit) {
       const fresh = { ...res.audit };
@@ -1182,15 +1234,37 @@ export class ReleaseBridge extends EventEmitter {
 
   /**
    * Invoke a `console-rpc` method on the warm Python worker (auto-restarting if needed).
-   * When `drain` pauses in `awaiting_host_work` and a Copilot/Agency bridge is available,
-   * automatically runs read-only AI root-cause triage for newly blocked steps before finalizing.
-   * When `rerun_step` targets `build_verify.rc_report_generate`, automatically runs 3-section
-   * RC AI triage right after so `record_diagnosis` refreshes the HTML report in-place.
+   * Coalesces concurrent `drain` requests per release so duplicate drains never pile up.
    */
   async call(method, params = {}, { emitUpdates = true } = {}) {
     if (method === 'drain' && params?.trigger === 'scheduled' && this.activeUserActions > 0) {
       return { ok: true, deferred: true, reason: 'active_user_action' };
     }
+    if (method === 'drain' && params?.release) {
+      const inflight = this.inFlightDrains.get(params.release);
+      if (inflight) {
+        if (params?.trigger === 'scheduled') {
+          return { ok: true, deferred: true, reason: 'drain_already_in_flight' };
+        }
+        this.emitLog(
+          'info',
+          'rpc',
+          `Joining active drain already in progress for ${params.release} (avoiding duplicate queue)…`
+        );
+        return inflight;
+      }
+      const p = this._callImpl(method, params, { emitUpdates }).finally(() => {
+        if (this.inFlightDrains.get(params.release) === p) {
+          this.inFlightDrains.delete(params.release);
+        }
+      });
+      this.inFlightDrains.set(params.release, p);
+      return p;
+    }
+    return this._callImpl(method, params, { emitUpdates });
+  }
+
+  async _callImpl(method, params = {}, { emitUpdates = true } = {}) {
     const trackUserAction = MUTATING_METHODS.has(method) && params?.trigger !== 'scheduled';
     if (trackUserAction) this.activeUserActions += 1;
     try {

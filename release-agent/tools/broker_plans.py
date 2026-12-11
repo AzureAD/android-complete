@@ -282,6 +282,7 @@ def ensure_plan(release_id, name, record, checkpoint, *, stored_id=MISSING_ID,
                 selected_id=None, reason="", area_path=None, allow_create=True, timeout=120,
                 rc=None, prepared_source=None, expected_identity=None, now=None):
     """Reuse a bound plan or discover exactly one; only a fresh intent can POST a plan."""
+    from orchestrator.progress_log import emit_progress
     now = now or (lambda: datetime.now(timezone.utc))
     expected = deepcopy(expected_identity or identity(release_id, name))
     if not _runtime_matches(expected):
@@ -342,9 +343,11 @@ def ensure_plan(release_id, name, record, checkpoint, *, stored_id=MISSING_ID,
         if (allow_create and record.get("status") == "created"
                 and validation_source and validation_source.get("schema_version") in (3, 4)):
             from tools import broker_scenarios as S
+            emit_progress(f"Resuming Broker test plan {pid} from saved checkpoint ({len(record.get('operations') or {})} op(s) recorded)…")
             ok, _, detail = S.build(name, validation_source, expected["marker"], record, checkpoint, timeout)
             if not ok:
                 return False, pid, detail
+        emit_progress(f"Validating Broker test plan {pid} suites, configs, and points in ADO…")
         ok, info, detail = validate_plan(
             pid,
             validation_identity,
@@ -370,12 +373,15 @@ def ensure_plan(release_id, name, record, checkpoint, *, stored_id=MISSING_ID,
         def created(new_id):
             record.update(plan_id=positive_id(new_id), status="created")
             checkpoint()  # Survives failure/crash during suite creation.
+            emit_progress(f"Created ADO Broker test plan {new_id} ('{name}')", level="ok")
 
+        emit_progress(f"Creating new ADO Broker test plan '{name}'…")
         lifecycle = {"resource": record, "checkpoint": checkpoint} if source.get("schema_version") in (3, 4) else {}
         ok, pid, detail = T.build_broker_plan(
             name, timeout, source=source, description=expected["marker"], on_created=created, **lifecycle)
         if not ok:
             return False, pid, detail
+        emit_progress(f"Validating newly created Broker test plan {pid} in ADO…")
         ok, info, detail = validate_plan(
             pid, expected, source, timeout, runtime_identity=expected, resource=record
         )

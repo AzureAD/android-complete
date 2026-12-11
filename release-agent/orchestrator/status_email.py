@@ -265,6 +265,135 @@ def _bugbash_date(state):
         return ""
 
 
+def _manual_test_pass_details(state, manual_status: str, phase_order, selection) -> list[dict]:
+    """Build accurate, stage-aware DETAILS / UPDATES items for Phase 3 (`Manual Test Pass`)."""
+    if manual_status in ("not_started", "complete"):
+        details: list[dict] = []
+    else:
+        clones_done = (
+            _is_done(state, "bug_bash", "clone_plans_broker", selection)
+            and _is_done(state, "bug_bash", "clone_plans_auth", selection)
+        )
+        ui_fill_done = _is_done(state, "bug_bash", "ui_test_status", selection)
+        invite_done = _is_done(state, "bug_bash", "send_invite", selection)
+        chat_done = _is_done(state, "bug_bash", "activate_chat", selection)
+        updates_done = _is_done(state, "bug_bash", "bugbash_updates", selection)
+        native_done = _is_done(state, "bug_bash", "native_auth_signoff", selection)
+
+        upd_data = _getdata(state, "bug_bash", "bugbash_updates") or {}
+        done_n = upd_data.get("done")
+        total_n = upd_data.get("total")
+        rem_n = upd_data.get("remaining")
+        has_counts = isinstance(done_n, int) and isinstance(total_n, int) and total_n > 0
+        if has_counts and not isinstance(rem_n, int):
+            rem_n = max(0, total_n - done_n)
+
+        if not clones_done:
+            headline = (
+                "On hold while preparing Bug Bash test plans; release team actively resolving."
+                if manual_status == "blocked"
+                else "Preparing Bug Bash test plans for Broker and Authenticator."
+            )
+        elif not ui_fill_done:
+            headline = (
+                "On hold while populating RC automation results & failure triage; release team actively resolving."
+                if manual_status == "blocked"
+                else "Populating RC automation results and assigning failed UI cases for triage."
+            )
+        elif not invite_done:
+            headline = (
+                "On hold while finalizing Bug Bash tester assignments and invite."
+                if manual_status == "blocked"
+                else "Assigning manual test cases and scheduling Bug Bash invite."
+            )
+        elif not chat_done:
+            headline = (
+                "Bug Bash invite sent; on hold activating Bug Bash meeting chat."
+                if manual_status == "blocked"
+                else "Bug Bash invite sent; awaiting kickoff and meeting chat activation."
+            )
+        elif not updates_done:
+            if has_counts:
+                pct = round(done_n * 100.0 / total_n, 1)
+                headline = (
+                    f"Bug Bash on hold ({done_n}/{total_n} cases completed, {pct}% — {rem_n} remaining); investigating open test blockers."
+                    if manual_status == "blocked"
+                    else f"Bug Bash underway: {done_n}/{total_n} cases completed ({pct}% — {rem_n} remaining)."
+                )
+            else:
+                headline = (
+                    "Bug Bash on hold; investigating open manual/triage test blockers."
+                    if manual_status == "blocked"
+                    else "Bug Bash underway — manual and failure-triage test execution in progress."
+                )
+        else:
+            prefix = f"All {total_n} Bug Bash cases completed; " if has_counts else "Manual test execution completed; "
+            if not native_done:
+                headline = prefix + "awaiting Native Auth team sign-off."
+            else:
+                headline = prefix + "awaiting final release-owner Bug Bash sign-off."
+
+        details = [{"text": headline, "stage_headline": True}]
+
+    from tools import testplans as _TP
+    plan_id = (_getdata(state, "bug_bash", "clone_plans_broker") or {}).get("plan_id")
+    if plan_id:
+        details.append({"text": f"Broker test plan {plan_id}", "url": _TP.plan_web_url(plan_id)})
+    auth_data = _getdata(state, "bug_bash", "clone_plans_auth") or {}
+    auth_suite_id = auth_data.get("suite_id")
+    auth_plan_id = auth_data.get("plan_id") or getattr(_TP, "AUTH_PLAN", None)
+    if auth_suite_id and auth_plan_id:
+        details.append({
+            "text": f"Authenticator Bug Bash suite {auth_suite_id}",
+            "url": _TP.plan_web_url(auth_plan_id, auth_suite_id),
+        })
+    return details
+
+
+def _finalize_details(state, fin_status: str, phase_order, selection) -> list[dict]:
+    """Build accurate, stage-aware DETAILS / UPDATES items for Phase 4 (`Final Release builds published`)."""
+    if fin_status == "not_started":
+        return []
+    if fin_status == "complete":
+        return _github_release_links(state)
+
+    orch_done = _is_done(state, "finalize", "orchestrator_finalization", selection)
+    prs_merged = _is_done(state, "finalize", "integ_prs_merged", selection)
+    pub_verified = (
+        _is_done(state, "finalize", "verify_pub", selection)
+        and _is_done(state, "finalize", "verify_release_notes", selection)
+    )
+
+    if not orch_done:
+        headline = (
+            "On hold removing RC tags / publishing final SDK packages."
+            if fin_status == "blocked"
+            else "Removing RC tags and publishing final SDK packages."
+        )
+    elif not prs_merged:
+        headline = (
+            "On hold awaiting final SDK integration PR review/merge."
+            if fin_status == "blocked"
+            else "Final SDK integration PRs open; awaiting review and merge."
+        )
+    elif not pub_verified:
+        headline = (
+            "On hold verifying Maven Central publication and GitHub release notes."
+            if fin_status == "blocked"
+            else "Verifying Maven Central publication and GitHub release notes."
+        )
+    else:
+        headline = (
+            "On hold finalizing OneAuth Common version bump PR."
+            if fin_status == "blocked"
+            else "Finalizing OneAuth Common version bump PR."
+        )
+    out = [{"text": headline, "stage_headline": True}]
+    if pub_verified:
+        out.extend(_github_release_links(state))
+    return out
+
+
 def _rc_build_links(state):
     """[{text,url}] for the MRWP ECS, MRWP Local, and Authenticator ECS build/UI runs."""
     from tools.coordinates import coords
@@ -405,13 +534,7 @@ def milestones(
             manual_status = "blocked"
         elif manual_status == "not_started" and _is_done(state, "bug_bash", "send_invite", selection):
             manual_status = "scheduled"
-    manual_details = []
-    plan_id = (_getdata(state, "bug_bash", "clone_plans_broker") or {}).get("plan_id")
-    if plan_id:
-        from tools import testplans as _TP
-        manual_details.append({"text": f"Broker test plan {plan_id}", "url": _TP.plan_web_url(plan_id)})
-    if manual_status == "blocked":
-        manual_details.insert(0, {"text": "Awaiting remaining Bug Bash sign-offs / issue resolution."})
+    manual_details = _manual_test_pass_details(state, manual_status, phase_order, selection)
 
     # 4. Final Release builds published (Phase 4 `finalize`)
     fin_steps = [
@@ -427,9 +550,7 @@ def milestones(
     fin_status = _roll_up(state, fin_steps, phase_order, selection)
     if cur_phase == "finalize" and stalled_phase == "finalize" and fin_status != "complete":
         fin_status = "blocked"
-    fin_details = _github_release_links(state) if fin_status == "complete" else []
-    if fin_status == "blocked":
-        fin_details.insert(0, {"text": "Awaiting release PR merges or publication verification."})
+    fin_details = _finalize_details(state, fin_status, phase_order, selection)
 
     return [
         {"id": "code_complete", "label": "Code Complete", "status": cc_status, "date": ccd_str, "details": []},
@@ -437,6 +558,13 @@ def milestones(
         {"id": "manual_test_pass", "label": "Manual Test Pass", "status": manual_status, "date": _bugbash_date(state), "details": manual_details},
         {"id": "final_published", "label": "Final Release builds published", "status": fin_status, "date": "", "details": fin_details},
     ]
+
+
+def _stage_headline_for(milestone: dict) -> str:
+    for item in (milestone.get("details") or []):
+        if isinstance(item, dict) and item.get("stage_headline") and item.get("text"):
+            return str(item["text"]).strip()
+    return ""
 
 
 def current_status_line(state, phase_order, ms, *, stage: str = "daily", ccd_long: str = "", ccd_today: bool = False):
@@ -450,16 +578,26 @@ def current_status_line(state, phase_order, ms, *, stage: str = "daily", ccd_lon
         return "All release milestones are complete — Common, MSAL, and Broker builds and release notes are published."
 
     done = [m["label"] for m in ms if m["status"] == "complete"]
-    in_prog = [m["label"] for m in ms if m["status"] == "in_progress"]
-    blocked = [m["label"] for m in ms if m["status"] == "blocked"]
+    in_prog_ms = [m for m in ms if m["status"] == "in_progress"]
+    blocked_ms = [m for m in ms if m["status"] == "blocked"]
     auto_ms = next((m for m in ms if m.get("id") == "automated_test_pass"), None)
     _, ui_holds = _rc_ui_summary_items(state)
     parts = []
-    if blocked:
-        parts.append("Blocked on " + ", ".join(blocked) + ".")
-    if in_prog:
-        parts.append("In progress: " + ", ".join(in_prog) + ".")
-    elif done and not blocked:
+    if blocked_ms:
+        labels = ", ".join(m["label"] for m in blocked_ms)
+        headlines = [h for h in (_stage_headline_for(m) for m in blocked_ms) if h]
+        if headlines:
+            parts.append(f"Blocked on {labels} — {' '.join(headlines)}")
+        else:
+            parts.append(f"Blocked on {labels}.")
+    if in_prog_ms:
+        labels = ", ".join(m["label"] for m in in_prog_ms)
+        headlines = [h for h in (_stage_headline_for(m) for m in in_prog_ms) if h]
+        if headlines:
+            parts.append(f"In progress: {labels} — {' '.join(headlines)}")
+        else:
+            parts.append(f"In progress: {labels}.")
+    elif done and not blocked_ms:
         parts.append("Completed " + done[-1] + ".")
     if auto_ms and auto_ms.get("status") != "complete" and ui_holds:
         parts.append(f"Automated Test Pass on hold pending UI test threshold (≥90%): {'; '.join(ui_holds)}.")

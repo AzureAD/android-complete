@@ -991,9 +991,18 @@ test('ReleaseBridge auditRelease runs Copilot AI audit, emits operation logs, an
   assert.ok(logs.some((l) => l.source === 'audit' && /Running Copilot AI Health Audit/.test(l.message)));
   assert.ok(logs.some((l) => l.source === 'audit' && /Health Audit \(Copilot AI/.test(l.message)));
 
-  const unblocked = await bridge.executeUnblock('2026-12-07', { type: 'drain', label: 'Run Drain' });
-  assert.equal(unblocked.ok, true);
-  assert.equal(unblocked.audit.summary, 'Clean after unblock');
+  const unblockedDrain = await bridge.executeUnblock('2026-12-07', { type: 'drain', label: 'Run Drain' });
+  assert.equal(unblockedDrain.ok, true);
+  assert.equal(unblockedDrain.audit.summary, 'Release state looks healthy');
+
+  const unblockedRerun = await bridge.executeUnblock('2026-12-07', {
+    type: 'rerun_step',
+    phase: 'bug_bash',
+    step: 'ui_test_status',
+    label: 'Rerun ui_test_status',
+  });
+  assert.equal(unblockedRerun.ok, true);
+  assert.equal(unblockedRerun.audit.summary, 'Clean after unblock');
 
   const rejected = await bridge.executeUnblock('2026-12-07', { type: 'shell', cmd: 'bad' });
   assert.equal(rejected.ok, false);

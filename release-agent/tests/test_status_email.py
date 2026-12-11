@@ -391,3 +391,50 @@ def test_blocked_automated_test_pass_keeps_all_three_sdk_links_and_daily_changel
     assert "MSAL (0.045.3324)" in html and "Update common @0.045.3324-RC1" in html
     assert "Broker (0.045.3324)" in html and "#363" in html
 
+
+def test_stage_aware_manual_and_finalize_milestone_details():
+    """Phase 3 (Manual Test Pass) and Phase 4 (Final Release builds published) report
+    accurate stage-specific details and top-banner headlines instead of a hardcoded sign-off string."""
+    from orchestrator.state import StepState
+
+    # 1) Phase 3 pre-clone setup blocked -> reports test-plan preparation, NOT "Awaiting remaining Bug Bash sign-offs"
+    st = _status_state("bug_bash")
+    _active_phase(st, "bug_bash")
+    st.set_step("bug_bash", "clone_plans_broker", StepState(status="blocked", note="validation failed"))
+    st.set_step("bug_bash", "clone_plans_auth", StepState(status="done", data={"suite_id": 714999}))
+    r_setup = _compose(st, ["authsdkrelease@microsoft.com"])
+    assert "On hold while preparing Bug Bash test plans" in r_setup["html"]
+    assert "Awaiting remaining Bug Bash sign-offs" not in r_setup["html"]
+    assert "Authenticator Bug Bash suite 714999" in r_setup["html"]
+
+    # 2) Phase 3 active Bug Bash with live counts from bugbash_updates
+    st_active = _status_state("bug_bash")
+    _active_phase(st_active, "bug_bash")
+    for sid in ("clone_plans_broker", "clone_plans_auth", "ui_test_status", "distribute_tests", "send_invite", "activate_chat"):
+        data = {"plan_id": 3848674} if sid == "clone_plans_broker" else ({"suite_id": 714999} if sid == "clone_plans_auth" else {})
+        st_active.set_step("bug_bash", sid, StepState(status="done", data=data))
+    st_active.set_step("bug_bash", "bugbash_updates", StepState(
+        status="in_flight", data={"done": 34, "total": 40, "remaining": 6}
+    ))
+    r_active = _compose(st_active, ["authsdkrelease@microsoft.com"])
+    assert "Bug Bash underway: 34/40 cases completed (85.0% — 6 remaining)." in r_active["html"]
+    assert "Broker test plan 3848674" in r_active["html"]
+
+    # 3) Phase 3 awaiting Native Auth sign-off after all cases complete
+    st_active.set_step("bug_bash", "bugbash_updates", StepState(
+        status="done", data={"done": 40, "total": 40, "remaining": 0}
+    ))
+    r_signoff = _compose(st_active, ["authsdkrelease@microsoft.com"])
+    assert "All 40 Bug Bash cases completed; awaiting Native Auth team sign-off." in r_signoff["html"]
+
+    # 4) Phase 4 awaiting SDK integration PR merges
+    st_fin = _status_state("finalize")
+    _active_phase(st_fin, "finalize")
+    st_fin.set_step("finalize", "remove_rc_tags_gate", StepState(status="done"))
+    st_fin.set_step("finalize", "orchestrator_finalization", StepState(status="done"))
+    st_fin.set_step("finalize", "integ_prs", StepState(status="done"))
+    st_fin.set_step("finalize", "integ_prs_merged", StepState(status="in_flight"))
+    r_fin = _compose(st_fin, ["authsdkrelease@microsoft.com"])
+    assert "Final SDK integration PRs open; awaiting review and merge." in r_fin["html"]
+
+

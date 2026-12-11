@@ -247,6 +247,8 @@ def _resolve_case_owners(context, broker_projection, auth_projection, monthly_pr
         not os.environ.get("PYTEST_CURRENT_TEST")
         or fetch_fn is not _DEFAULT_FETCH_TEST_CASE_OWNERS
     ):
+        from orchestrator.progress_log import emit_progress
+        emit_progress(f"Resolving ADO Test Case owners for {len(missing_ids)} failed case(s)…")
         fetched = fetch_fn(
             missing_ids,
             org=coordinates["test_plan_org"],
@@ -513,6 +515,8 @@ def _assign_failure_points(context, summary, owner, coordinates, *, case_owners=
                 raise
         if ok:
             recorded[str(cid)] = assigned_upn.strip().casefold()
+            from orchestrator.progress_log import emit_progress
+            emit_progress(f"Assigned failed case #{cid} ({len(points)} point(s)) -> {assigned_upn}", level="ok")
         else:
             errors.append({"case_id": cid, "point_ids": points, "detail": detail,
                            **({"suite_id": sid} if summary.get("mapping_version") in (3, 4) else {})})

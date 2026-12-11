@@ -267,8 +267,17 @@ class ReleaseState:
         return obj
 
     def save(self, path: str) -> None:
+        from dataclasses import fields as _dc_fields
         path = os.path.abspath(path)
-        data = asdict(self)
+        data = {
+            f.name: (
+                None
+                if f.name == "pipeline_runs"
+                else deepcopy(getattr(self, f.name))
+            )
+            for f in _dc_fields(self)
+            if not f.name.startswith("_")
+        }
         data["pipeline_runs"] = evidence_store.externalize(
             self.pipeline_runs, self.release_id, os.path.dirname(path))
         data = evidence_store.externalize_records(data, os.path.dirname(path))

@@ -6,7 +6,7 @@ is edited; outcomes and Testers belong to the release's points.
 from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
-from html import escape
+from html import escape, unescape
 import json
 import re
 from urllib.parse import urlsplit
@@ -245,6 +245,20 @@ def _case_payload(row, release):
     return payload
 
 
+def _case_field_matches(field_name: str, expected, actual) -> bool:
+    if actual == expected:
+        return True
+    if (
+        field_name == "System.Description"
+        and isinstance(expected, str)
+        and isinstance(actual, str)
+        and actual.startswith("<pre>")
+        and actual.endswith("</pre>")
+    ):
+        return unescape(actual) == unescape(expected)
+    return False
+
+
 def _work_item_identity(value):
     from tools.localization import organization
     if (not isinstance(value, str) or any(c.isspace() for c in value)
@@ -422,6 +436,12 @@ def _run_wave(items, fn, max_workers: int):
         return [fut.result() for fut in futures]
 
 
+def _chunks(items, size: int):
+    step = max(1, int(size))
+    for i in range(0, len(items), step):
+        yield items[i:i + step]
+
+
 def build(dest_name, source, description, record, checkpoint, timeout=120, *, max_workers=None):
     """Create/resume only the resources of this frozen versioned source."""
     import os
@@ -473,35 +493,24 @@ def build(dest_name, source, description, record, checkpoint, timeout=120, *, ma
             if category in categories:
                 specs.append((category, category, "triage",
                               sorted({r["config_id"] for r in rows if r["category"] == category}), False))
-        def _locked(fn):
-            if ledger_lock is None:
-                return fn()
-            with ledger_lock:
-                return fn()
+        def _read_suite_config(pid_, sid_, configs_, identity_):
+            ok, full, detail = P._ado_rest_get(
+                f"{T.ORG}/{T.PROJECT}/_apis/testplan/Plans/{pid_}/suites/{sid_}?{T._API}", timeout)
+            require(ok and isinstance(full, dict) and positive_id(full.get("id")) == sid_,
+                    f"Cannot verify suite {sid_} configuration identity: {detail}")
+            require(all((str((full.get(k) or {}).get("id")) == str(value["id"])
+                         if k == "parentSuite" else full.get(k) == value)
+                        for k, value in identity_.items()),
+                    f"Suite {sid_} configuration identity changed")
+            actual = full.get("defaultConfigurations") or []
+            require(isinstance(actual, list) and all(isinstance(c, dict) for c in actual),
+                    f"Suite {sid_} configurations malformed")
+            ids = [positive_id(c.get("id")) for c in actual]
+            return (full.get("inheritDefaultConfigurations") is False
+                    and len(ids) == len(set(ids)) and set(ids) == set(configs_))
 
-        def _ensure_one_suite(spec):
-            key, name, parent, configs, native = spec
-            parent_id = _locked(lambda: suites[parent]) if isinstance(parent, str) else parent
-            body = {"name": name, "suiteType": "dynamicTestSuite" if native else "staticTestSuite",
-                    "parentSuite": {"id": parent_id}, "inheritDefaultConfigurations": native}
-            if native:
-                body["queryString"] = source["native_query"]
-            else:
-                body["defaultConfigurations"] = [{"id": c} for c in configs]
-            was_present = _locked(lambda: ("suite:" + key) in ledger)
-            sid = _create(ledger, "suite:" + key, body, lambda body=body: P._ado_rest_send(
-                f"{T.ORG}/{T.PROJECT}/_apis/testplan/Plans/{pid}/suites?{T._API}",
-                "POST", body, timeout), checkpoint, lock=ledger_lock)
-            _locked(lambda: (suites.__setitem__(key, sid), checkpoint()))
-            from orchestrator.progress_log import emit_progress
-            emit_progress(f"Broker plan {pid}: suite '{name}' ready (id={sid})")
-            if not native:
-                _pin_suite_configs(pid, sid, configs,
-                                   {k: body[k] for k in ("name", "suiteType", "parentSuite")},
-                                   record, checkpoint, timeout,
-                                   lock=ledger_lock, just_created=not was_present)
-
-        # Execute suites in dependency waves so sibling suites & config-pins run concurrently.
+        # Execute suites in dependency waves: reserve/checkpoint on the main thread (which owns
+        # the release state lock) and run ONLY the ADO HTTP calls concurrently in worker threads.
         remaining_specs = list(specs)
         while remaining_specs:
             ready_wave = [
@@ -509,7 +518,110 @@ def build(dest_name, source, description, record, checkpoint, timeout=120, *, ma
                 if not isinstance(sp[2], str) or sp[2] in suites
             ]
             require(bool(ready_wave), "Unresolvable suite parent dependency in Broker plan spec")
-            _run_wave(ready_wave, _ensure_one_suite, workers)
+
+            # 1) Main thread: reserve/create in chunks of `workers` so unsent items are never marked creating.
+            wave_items = []
+            for spec_chunk in _chunks(ready_wave, workers):
+                to_create = []
+                for key, name, parent, configs, native in spec_chunk:
+                    parent_id = suites[parent] if isinstance(parent, str) else parent
+                    body = {"name": name, "suiteType": "dynamicTestSuite" if native else "staticTestSuite",
+                            "parentSuite": {"id": parent_id}, "inheritDefaultConfigurations": native}
+                    if native:
+                        body["queryString"] = source["native_query"]
+                    else:
+                        body["defaultConfigurations"] = [{"id": c} for c in configs]
+                    lkey = "suite:" + key
+                    saved = ledger.get(lkey)
+                    if saved is not None:
+                        require(saved.get("sha256") == digest(body), "Creation payload changed; owner recovery required")
+                        require(saved.get("status") == "created" and _positive_test_id(saved.get("id")),
+                                f"Uncertain create {lkey}; retain intent and recover by exact provider receipt, never retry")
+                        wave_items.append((key, name, configs, native, body, saved["id"], False))
+                    else:
+                        ledger[lkey] = {"status": "creating", "sha256": digest(body), "payload": deepcopy(body)}
+                        to_create.append((key, name, configs, native, body))
+                if to_create:
+                    checkpoint()
+                    created_receipts = _run_wave(
+                        to_create,
+                        lambda item: P._ado_rest_send(
+                            f"{T.ORG}/{T.PROJECT}/_apis/testplan/Plans/{pid}/suites?{T._API}",
+                            "POST", item[4], timeout),
+                        workers,
+                    )
+                    for (key, name, configs, native, body), (ok, receipt, detail) in zip(to_create, created_receipts):
+                        lkey = "suite:" + key
+                        require(ok and isinstance(receipt, dict) and _positive_test_id(receipt.get("id")),
+                                f"Uncertain create {lkey}: {detail}; exact provider receipt required")
+                        sid = positive_id(receipt["id"])
+                        ledger[lkey].update(status="created", id=sid)
+                        wave_items.append((key, name, configs, native, body, sid, True))
+                    checkpoint()
+
+            for key, name, _configs, _native, _body, sid, _just_created in wave_items:
+                suites[key] = sid
+                from orchestrator.progress_log import emit_progress
+                emit_progress(f"Broker plan {pid}: suite '{name}' ready (id={sid})")
+            checkpoint()
+
+            # 2) Config-pin non-native suites in this wave (reads & PATCHes in parallel, checkpoints on main thread).
+            pin_targets = []
+            for key, _name, configs, native, body, sid, just_created in wave_items:
+                if native:
+                    continue
+                pin_body = {"inheritDefaultConfigurations": False,
+                            "defaultConfigurations": [{"id": c} for c in configs]}
+                pkey = "config-pin:" + str(sid)
+                saved = record["operations"].get(pkey)
+                if saved:
+                    require(saved.get("sha256") == digest(pin_body) and saved.get("status") in ("applying", "applied"),
+                            f"Suite {sid} configuration-pin receipt changed")
+                identity = {k: body[k] for k in ("name", "suiteType", "parentSuite")}
+                pin_targets.append((sid, configs, identity, pin_body, pkey, saved, just_created))
+
+            if pin_targets:
+                read_results = _run_wave(
+                    pin_targets,
+                    lambda t: _read_suite_config(pid, t[0], t[1], t[2]),
+                    workers,
+                )
+                to_patch = []
+                for t, is_correct in zip(pin_targets, read_results):
+                    sid, configs, identity, pin_body, pkey, saved, just_created = t
+                    if not is_correct:
+                        require(not saved, f"Suite {sid} configurations changed/uncertain; never reapply a saved pin")
+                        require(not any(k.startswith("membership:") for k in record["operations"])
+                                and (just_created or not _suite_points(pid, sid, timeout)),
+                                f"Suite {sid} configurations changed after membership; preserve points/results")
+                        record["operations"][pkey] = {"status": "applying", "sha256": digest(pin_body)}
+                        to_patch.append((sid, configs, identity, pin_body, pkey))
+                if to_patch:
+                    checkpoint()
+                    patch_results = _run_wave(
+                        to_patch,
+                        lambda t: T._set_suite_configs(pid, t[0], t[1], timeout),
+                        workers,
+                    )
+                    for (sid, _configs, _identity, _pin_body, _pkey), (ok, detail) in zip(to_patch, patch_results):
+                        require(ok, f"Suite {sid} configuration-pin acknowledgement uncertain: {detail}")
+                    readback_results = _run_wave(
+                        to_patch,
+                        lambda t: _read_suite_config(pid, t[0], t[1], t[2]),
+                        workers,
+                    )
+                    for (sid, _configs, _identity, _pin_body, _pkey), ok_rb in zip(to_patch, readback_results):
+                        require(ok_rb, f"Suite {sid} configuration-pin readback differs; never retry blindly")
+                any_pin_saved = False
+                for sid, configs, _identity, pin_body, pkey, saved, _just_created in pin_targets:
+                    if not saved or saved["status"] != "applied":
+                        record["operations"][pkey] = {"status": "applied", "sha256": digest(pin_body)}
+                        any_pin_saved = True
+                        from orchestrator.progress_log import emit_progress
+                        emit_progress(f"Broker plan {pid}: pinned configs {configs} on suite {sid}")
+                if any_pin_saved:
+                    checkpoint()
+
             done_keys = {sp[0] for sp in ready_wave}
             remaining_specs = [sp for sp in remaining_specs if sp[0] not in done_keys]
 
@@ -519,68 +631,106 @@ def build(dest_name, source, description, record, checkpoint, timeout=120, *, ma
             record.setdefault("scenario_bindings", [])
             checkpoint()
 
-        # Create owned failure Test Cases concurrently (independent work items), then bind in order.
-        def _ensure_one_case(row):
+        # 3) Create owned failure Test Cases in chunks of `workers` (reserve & checkpoint on main thread).
+        resolved_case_ids: dict[str, int] = {}
+        pending_case_rows = []
+        for row in rows:
             cid = row["reuse_case_id"]
-            if not cid:
-                body = _case_payload(row, record["identity"]["release_id"])
-                cid = _create(ledger, "case:" + row["key"], body, lambda body=body: P._ado_rest_send(
-                    f"{T.ORG}/{T.PROJECT}/_apis/wit/workitems/$Test%20Case?api-version=7.1",
-                    "POST", body, timeout), checkpoint, lock=ledger_lock)
-                from orchestrator.progress_log import emit_progress
-                emit_progress(f"Broker plan {pid}: created failure case #{cid}")
-            return cid
+            if cid:
+                resolved_case_ids[row["key"]] = cid
+            else:
+                pending_case_rows.append(row)
 
-        case_ids = _run_wave(rows, _ensure_one_case, workers)
-        for row, cid in zip(rows, case_ids):
+        for row_chunk in _chunks(pending_case_rows, workers):
+            cases_to_create = []
+            for row in row_chunk:
+                body = _case_payload(row, record["identity"]["release_id"])
+                ckey = "case:" + row["key"]
+                saved = ledger.get(ckey)
+                if saved is not None:
+                    require(saved.get("sha256") == digest(body), "Creation payload changed; owner recovery required")
+                    require(saved.get("status") == "created" and _positive_test_id(saved.get("id")),
+                            f"Uncertain create {ckey}; retain intent and recover by exact provider receipt, never retry")
+                    resolved_case_ids[row["key"]] = saved["id"]
+                else:
+                    ledger[ckey] = {"status": "creating", "sha256": digest(body), "payload": deepcopy(body)}
+                    cases_to_create.append((row["key"], ckey, body))
+            if cases_to_create:
+                checkpoint()
+                case_receipts = _run_wave(
+                    cases_to_create,
+                    lambda item: P._ado_rest_send(
+                        f"{T.ORG}/{T.PROJECT}/_apis/wit/workitems/$Test%20Case?api-version=7.1",
+                        "POST", item[2], timeout),
+                    workers,
+                )
+                for (rkey, ckey, _body), (ok, receipt, detail) in zip(cases_to_create, case_receipts):
+                    require(ok and isinstance(receipt, dict) and _positive_test_id(receipt.get("id")),
+                            f"Uncertain create {ckey}: {detail}; exact provider receipt required")
+                    cid = positive_id(receipt["id"])
+                    ledger[ckey].update(status="created", id=cid)
+                    resolved_case_ids[rkey] = cid
+                    from orchestrator.progress_log import emit_progress
+                    emit_progress(f"Broker plan {pid}: created failure case #{cid}")
+                checkpoint()
+
+        for row in rows:
+            cid = resolved_case_ids[row["key"]]
             role = (F.category_role(row["flight"], row["category"]) if v4 else
                     "ui" if row["kind"] == "inventory" else row["category"])
             represented.append({**row, "case_id": cid, "suite_id": suites[role]})
         record["scenario_bindings"] = deepcopy(represented)
         checkpoint()
 
+        # 4) Apply suite memberships & verify point read-backs in chunks of `workers` (checkpoints on main thread).
         groups = {suites["broker"]: [(cid, cfg) for cid in source["broker_cases"]
                                      for cfg in source["broker_configs"]]}
         for row in represented:
             groups.setdefault(row["suite_id"], []).append((row["case_id"], row["config_id"]))
 
-        def _apply_one_membership(item):
-            sid, pairs = item
-            require(len(pairs) == len(set(pairs)), "Distinct source scenarios collapsed to one point")
-            body = _membership_body(pairs)
-            key = "membership:" + str(sid)
+        for group_chunk in _chunks(list(groups.items()), workers):
+            membership_items = []
+            to_post_membership = []
+            for sid, pairs in group_chunk:
+                require(len(pairs) == len(set(pairs)), "Distinct source scenarios collapsed to one point")
+                body = _membership_body(pairs)
+                mkey = "membership:" + str(sid)
+                if mkey in ledger:
+                    require(ledger[mkey].get("sha256") == digest(body), "Membership source changed")
+                    require(ledger[mkey].get("status") in ("applying", "applied"), "Invalid membership receipt")
+                else:
+                    ledger[mkey] = {"status": "applying", "sha256": digest(body)}
+                    to_post_membership.append((sid, pairs, body, mkey))
+                membership_items.append((sid, pairs, mkey))
 
-            def _reserve_membership():
-                if key in ledger:
-                    require(ledger[key].get("sha256") == digest(body), "Membership source changed")
-                    require(ledger[key].get("status") in ("applying", "applied"), "Invalid membership receipt")
-                    return True
-                ledger[key] = {"status": "applying", "sha256": digest(body)}
+            if to_post_membership:
                 checkpoint()
-                return False
+                post_results = _run_wave(
+                    to_post_membership,
+                    lambda item: P._ado_rest_send(
+                        f"{T.ORG}/{T.PROJECT}/_apis/testplan/Plans/{pid}/Suites/{item[0]}/TestCase"
+                        "?api-version=7.1-preview.3", "POST", item[2], timeout),
+                    workers,
+                )
+                for (_sid, _pairs, _body, _mkey), (ok, _resp, detail) in zip(to_post_membership, post_results):
+                    require(ok, f"Uncertain membership write: {detail}")
 
-            already_sent = _locked(_reserve_membership)
-            if not already_sent:
-                ok, _, detail = P._ado_rest_send(
-                    f"{T.ORG}/{T.PROJECT}/_apis/testplan/Plans/{pid}/Suites/{sid}/TestCase"
-                    "?api-version=7.1-preview.3", "POST", body, timeout)
-                require(ok, f"Uncertain membership write: {detail}")
-            points = _suite_points(pid, sid, timeout)
-            require(_point_pairs(points) == set(pairs),
-                    f"Uncertain membership write; exact complete point readback required for suite {sid}, never retry")
-
-            def _finish_membership():
-                if ledger[key]["status"] == "applied":
-                    return False
-                ledger[key]["status"] = "applied"
+            point_readbacks = _run_wave(
+                membership_items,
+                lambda item: _suite_points(pid, item[0], timeout),
+                workers,
+            )
+            any_membership_applied = False
+            for (sid, pairs, mkey), points in zip(membership_items, point_readbacks):
+                require(_point_pairs(points) == set(pairs),
+                        f"Uncertain membership write; exact complete point readback required for suite {sid}, never retry")
+                if ledger[mkey]["status"] != "applied":
+                    ledger[mkey]["status"] = "applied"
+                    any_membership_applied = True
+                    from orchestrator.progress_log import emit_progress
+                    emit_progress(f"Broker plan {pid}: added {len(pairs)} test point(s) to suite {sid}", level="ok")
+            if any_membership_applied:
                 checkpoint()
-                return True
-
-            if _locked(_finish_membership):
-                from orchestrator.progress_log import emit_progress
-                emit_progress(f"Broker plan {pid}: added {len(pairs)} test point(s) to suite {sid}", level="ok")
-
-        _run_wave(list(groups.items()), _apply_one_membership, workers)
         return True, pid, ""
     except ValueError as exc:
         return False, pid, str(exc)
@@ -686,8 +836,8 @@ def validate_target(pid, root, children, source, resource, timeout=120):
             require(positive_id(case.get("id")) == cid and fields.get("System.WorkItemType") == "Test Case",
                     f"Owned scenario case provider identity changed (owned case {cid})")
             payload = _case_payload(case_row, resource["identity"]["release_id"])
-            require(all(fields.get(p["path"].split("/")[-1]) == p["value"] for p in payload
-                        if p["path"].startswith("/fields/")),
+            require(all(_case_field_matches(p["path"].split("/")[-1], p["value"], fields.get(p["path"].split("/")[-1]))
+                        for p in payload if p["path"].startswith("/fields/")),
                     f"Owned case provenance/title changed (owned case {cid}, scenario {row['key']})")
             relations = case.get("relations") or []
             require(all(any(_case_relation_matches(p["value"], rel, case, cid, original_proofs, timeout)
@@ -873,7 +1023,8 @@ def recover_create(record, key, resource_id, reason, checkpoint, timeout=120):
         ok, observed, detail = P._ado_rest_get(
             f"{T.ORG}/{T.PROJECT}/_apis/wit/workitems/{rid}?$expand=relations&api-version=7.1", timeout)
         require(ok and isinstance(observed, dict) and observed.get("id") == rid, detail)
-        require(all(observed.get("fields", {}).get(p["path"].split("/")[-1]) == p["value"]
+        require(all(_case_field_matches(p["path"].split("/")[-1], p["value"],
+                                        observed.get("fields", {}).get(p["path"].split("/")[-1]))
                     for p in body if p["path"].startswith("/fields/")), "Exact case receipt provenance mismatch")
         original_proofs = {}
         require(all(any(_case_relation_matches(p["value"], r, observed, rid, original_proofs, timeout)

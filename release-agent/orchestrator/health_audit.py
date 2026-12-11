@@ -199,6 +199,8 @@ def _check_blocked_steps(state: ReleaseState) -> list[dict[str, Any]]:
             continue
         phase, sid = key.split(".", 1)
         note = str(_step_attr(step, "note") or "").strip()
+        execution = _step_attr(step, "execution") or {}
+        is_transactional = isinstance(execution, dict) and execution.get("effect_mode") == "transactional"
         low = note.lower()
         if sid == "auth_ecs_ui" and ("apk" in low or "mismatch" in low or "444678" in low):
             action: dict[str, Any] = {
@@ -207,6 +209,17 @@ def _check_blocked_steps(state: ReleaseState) -> list[dict[str, Any]]:
                 "description": (
                     "Queues pipeline 444678 pinned to the release working branch and exact RC APK, "
                     "clearing any stale build pin."
+                ),
+            }
+        elif is_transactional:
+            action = {
+                "type": "retry_step",
+                "phase": phase,
+                "step": sid,
+                "label": f"Retry {sid} (Keep Checkpoint)",
+                "description": (
+                    f"Retries {key} in place using its saved transactional checkpoint without "
+                    "discarding or duplicating already-created external resources."
                 ),
             }
         else:
@@ -589,21 +602,24 @@ def build_audit_prompt(
     }
     return (
         "You are the Release Health Auditor for the Android Auth Release Orchestrator.\n"
-        "Inspect the compact release state, recent events, and deterministic findings below.\n"
-        "Identify ONLY genuine, actionable anomalies or erroneous states NOT already covered by "
-        "`deterministic_findings` (for example: repeated retry loops, conflicting step notes, "
-        "stuck pipelines/gates, or mismatched versions/bindings). If everything looks healthy "
-        "beyond the deterministic findings, return an empty `findings` list.\n\n"
+        "Inspect the release state, step_knowledge, metrics, recent_drains, recent_events, and "
+        "deterministic_findings below.\n"
+        "1. In `summary`, write a clear, actionable 2-3 sentence diagnosis for the release engineer: "
+        "state overall health AND, if any step is blocked/warning, explain the exact root cause and "
+        "whether they should Retry (reconcile saved checkpoint), Drain, Rerun, or fix something externally.\n"
+        "2. In `findings`, include ONLY additional genuine anomalies NOT already in `deterministic_findings` "
+        "(or `[]` if `deterministic_findings` already covers all active issues).\n\n"
         "For any finding that can be unblocked in Release Console, attach an `unblock_action` using "
         "ONLY one of these allowlisted types:\n"
+        '- `{"type": "retry_step", "phase": "<phase>", "step": "<step>", "label": "<button text>", "description": "<what this does>"}` '
+        "(prefer `retry_step` for transactional steps that already have a saved checkpoint/plan!)\n"
         '- `{"type": "rerun_step", "phase": "<phase>", "step": "<step>", "reason": "<short reason>", '
         '"prior_writer_stopped": false, "label": "<button text>", "description": "<what this does>"}`\n'
-        '- `{"type": "retry_step", "phase": "<phase>", "step": "<step>", "label": "<button text>", "description": "<what this does>"}`\n'
         '- `{"type": "queue_auth_ui_tests", "label": "Queue Auth UI Tests (444678) for RC APK", "description": "<what this does>"}`\n'
         '- `{"type": "drain", "label": "Run Drain Now", "description": "<what this does>"}`\n'
         '- `{"type": "open_url", "url": "https://...", "label": "<button text>", "description": "<what this does>"}`\n\n'
         "Return STRICT JSON ONLY (no markdown fences) with schema:\n"
-        '{"summary": "<1-sentence overall health summary>", "findings": ['
+        '{"summary": "<2-3 sentence actionable AI diagnosis>", "findings": ['
         '{"id": "ai_<slug>", "severity": "critical|warning|info", "phase": "<phase or null>", '
         '"step": "<step or null>", "title": "<short title>", "detail": "<concise explanation>", '
         '"unblock_action": <object or null>}]}\n\n'

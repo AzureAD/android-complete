@@ -19,8 +19,9 @@ def emit_progress(message: str, *, level: str = "info") -> None:
     if not text:
         return
     tag = level if level in ("info", "ok", "warn", "error") else "info"
+    stream = getattr(sys, "__stderr__", None) or sys.stderr
     try:
-        sys.stderr.write(f"[progress:{tag}] {text[:400]}\n")
-        sys.stderr.flush()
+        stream.write(f"[progress:{tag}] {text[:400]}\n")
+        stream.flush()
     except OSError:
         pass
