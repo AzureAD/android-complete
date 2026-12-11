@@ -3296,6 +3296,26 @@ export function extractTrailingJsonMetadata(rawText) {
     return null;
 }
 
+export const UNCITED_FACT_PREFIX = "Uncited (not source-verified): ";
+const EVIDENCE_FACT_CITATION_INSTRUCTION = "Every entry in facts must cite at least one existing reference id from references. Host, approval, process, or other observations that are not backed by a source file reference belong in assumptions or unknowns, never in facts.";
+
+/**
+ * Moves facts that cite nothing into assumptions so a correct, source-backed evidence packet is not discarded for one
+ * uncited observation. Nothing is fabricated: facts that cite a nonexistent id stay in facts and still fail
+ * validation, and evidence is left untouched unless at least one genuinely cited fact remains.
+ */
+function demoteUncitedEvidenceFacts(facts, assumptions) {
+    if (!Array.isArray(facts) || !strings(assumptions)) return null;
+    const isUncited = (fact) => record(fact) && nonempty(fact.statement) &&
+        (fact.referenceIds === undefined || (Array.isArray(fact.referenceIds) && fact.referenceIds.length === 0));
+    const uncited = facts.filter(isUncited);
+    const kept = facts.filter((fact) => !isUncited(fact));
+    if (!uncited.length || !kept.some((fact) => record(fact) && Array.isArray(fact.referenceIds) && fact.referenceIds.length > 0)) {
+        return null;
+    }
+    return { facts: kept, assumptions: [...assumptions, ...uncited.map((fact) => `${UNCITED_FACT_PREFIX}${fact.statement.trim()}`)] };
+}
+
 export function normalizeEvidenceResponse(rawEvidence, task) {
     const candidate = typeof rawEvidence === "string"
         ? extractTrailingJsonMetadata(rawEvidence)
@@ -3323,6 +3343,8 @@ export function normalizeEvidenceResponse(rawEvidence, task) {
             unknowns: candidate.unknowns === undefined ? [] : candidate.unknowns,
             blockingUnknowns: candidate.blockingUnknowns === undefined ? [] : candidate.blockingUnknowns,
         };
+        const demoted = demoteUncitedEvidenceFacts(normalized.facts, normalized.assumptions);
+        if (demoted) Object.assign(normalized, demoted);
         if (record(candidate.extractedSpec) && normalized.clarificationQuestions === undefined) {
             normalized.clarificationQuestions = [];
         }
@@ -3570,6 +3592,46 @@ function parseFlexibleReviewOutput(raw) {
     };
 }
 
+const BUILDER_TRACEABILITY_INSTRUCTION = "Traceability must contain exactly one row for every requirement ID in DATA.task.requirements. Every row, including a process, approval, or history requirement that no test can verify, must cite at least one valid targetId, at least one filePaths entry taken from that target's changed files, at least one testLocations entry taken from its testsAddedOrUpdated, and a non-empty verification that states honestly how the requirement is verified. Never leave filePaths or testLocations empty.";
+
+/**
+ * A process requirement (for example an approval or history requirement) may be traced honestly with no dedicated
+ * file or test. Default only a row's empty filePaths/testLocations to the changed files/tests of the targets it already
+ * cites, and say so in its verification. Rows without valid targets or a verification, and rows that cite files or
+ * tests that do not exist, are left untouched so validateImplementation still rejects them.
+ */
+function defaultEmptyTraceabilityLocations(implementation) {
+    if (!Array.isArray(implementation.traceability) || !Array.isArray(implementation.targets)) return;
+    const targetMap = new Map(implementation.targets.filter(record).map((t) => [t.targetId, t]));
+    const isEmpty = (value) => value === undefined || (Array.isArray(value) && value.length === 0);
+    for (const row of implementation.traceability) {
+        if (!record(row) || !nonempty(row.verification) || !strings(row.targetIds) || !row.targetIds.length ||
+            row.targetIds.some((id) => !targetMap.has(id))) {
+            continue;
+        }
+        const cited = row.targetIds.map((id) => targetMap.get(id));
+        const collect = (select) => [...new Set(cited.flatMap((t) => (Array.isArray(select(t)) ? select(t) : [])).filter(nonempty))];
+        const defaulted = [];
+        if (isEmpty(row.filePaths)) {
+            const files = collect((t) => (Array.isArray(t.files) ? t.files.map((f) => f?.path) : []));
+            if (files.length) {
+                row.filePaths = files;
+                defaulted.push("filePaths");
+            }
+        }
+        if (isEmpty(row.testLocations)) {
+            const tests = collect((t) => t.testsAddedOrUpdated);
+            if (tests.length) {
+                row.testLocations = tests;
+                defaulted.push("testLocations");
+            }
+        }
+        if (defaulted.length) {
+            row.verification = `${row.verification.trim()} (Host note: ${defaulted.join(" and ")} were empty and defaulted to the cited targets' changed files and tests; this requirement may not be directly test-verified.)`;
+        }
+    }
+}
+
 export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot = "", exec = defaultExec, previousImplementation = null } = {}) {
     rawImpl = parseFlexibleBuilderOutput(rawImpl);
     if (!record(rawImpl) || !record(task)) return rawImpl;
@@ -3659,6 +3721,7 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
                 actual.testsAddedOrUpdated = mergedTests;
             }
         }
+        defaultEmptyTraceabilityLocations(rawImpl);
         return reconcileImplementationWithTask(rawImpl, task);
     }
 
@@ -4000,6 +4063,28 @@ export function validateImplementation(implementation, task, { workspaceRoot = "
     return errors;
 }
 
+const REVIEW_CRITERION_INSTRUCTION = "Return exactly one acceptanceCriteria entry for every acceptance criterion of every target in DATA.task.targets, with targetId equal to that target's id and criterion copied character-for-character from the task's acceptanceCriteria. Never summarize, shorten, reword, merge or omit a criterion; put your reasoning in evidence.";
+
+function matchedAcceptanceCriterion(review, task, target, idx) {
+    const targetEntries = review.acceptanceCriteria.filter(
+        (entry) => record(entry) && (entry.targetId === target.id || (task.targets.length === 1 && task.inputMode !== "structured")),
+    );
+    const expectedCriterion = target.acceptanceCriteria[idx];
+    const match = targetEntries.find(
+        (entry) => entry.criterion === expectedCriterion ||
+            (typeof entry.criterion === "string" && entry.criterion.trim().toLowerCase() === expectedCriterion.trim().toLowerCase()),
+    ) || (task.inputMode !== "structured" && targetEntries.length === target.acceptanceCriteria.length ? targetEntries[idx] : null);
+    return match && typeof match.passed === "boolean" && nonempty(match.evidence) ? match : null;
+}
+
+/** Lists the target acceptance criteria that the review does not cover with a valid entry, using the exact rule of validateReview. */
+export function unmatchedAcceptanceCriteria(review, task) {
+    if (!record(review) || !Array.isArray(review.acceptanceCriteria) || !record(task) || !Array.isArray(task.targets)) return [];
+    return task.targets.flatMap((target) => target.acceptanceCriteria
+        .filter((_criterion, idx) => !matchedAcceptanceCriterion(review, task, target, idx))
+        .map((criterion) => ({ targetId: target.id, criterion })));
+}
+
 export function validateReview(review, task) {
     if (!record(review) || !Array.isArray(review.criteria) || review.criteria.length !== rubric.length ||
         !unique(review.criteria.map((c) => c?.id)) ||
@@ -4010,18 +4095,8 @@ export function validateReview(review, task) {
     }
     const targetIds = new Set(task.targets.map((t) => t.id));
     for (const target of task.targets) {
-        const targetEntries = review.acceptanceCriteria.filter(
-            (entry) => record(entry) && (entry.targetId === target.id || (task.targets.length === 1 && task.inputMode !== "structured")),
-        );
         for (let idx = 0; idx < target.acceptanceCriteria.length; idx++) {
-            const expectedCriterion = target.acceptanceCriteria[idx];
-            const match = targetEntries.find(
-                (entry) => entry.criterion === expectedCriterion ||
-                    (typeof entry.criterion === "string" && entry.criterion.trim().toLowerCase() === expectedCriterion.trim().toLowerCase()),
-            ) || (task.inputMode !== "structured" && targetEntries.length === target.acceptanceCriteria.length ? targetEntries[idx] : null);
-            if (!match || typeof match.passed !== "boolean" || !nonempty(match.evidence)) {
-                return false;
-            }
+            if (!matchedAcceptanceCriterion(review, task, target, idx)) return false;
         }
     }
     return unique(review.findings.map((f) => f?.id)) && review.findings.every((f) =>
@@ -5335,7 +5410,7 @@ DATA.plannedFiles lists the exact approved PBI files (${hostedPlannedFiles.lengt
             : `Before inspecting source files, read and apply these repository skill guides: ${evidenceGuides.join(", ")}.`;
         const useMarkdownEvidence = !useSlimSchemas && !(needsSpecExtraction || intakeRound > 0);
         const markdownEvidenceFormat = useMarkdownEvidence
-            ? `\nOUTPUT FORMAT:\nWrite a concise Markdown evidence summary of the inspected files and integration seams, followed at the end by a single fenced \`\`\`json metadata block:\n\`\`\`json\n{\n  "references": [{ "id": "E1", "repository": "${task.targets[0]?.repository || "common"}", "path": "<repo-relative-path>", "locator": "<repo-relative-path>:L<start>-L<end> — <what to add/change>" }],\n  "facts": [{ "statement": "<verified fact>", "referenceIds": ["E1"] }],\n  "conflicts": [],\n  "assumptions": [],\n  "unknowns": [],\n  "blockingUnknowns": []\n}\n\`\`\`\nOmit approvalVerification and commit hashes unless reporting an explicit mismatch; the workflow host stamps them deterministically.`
+            ? `\nOUTPUT FORMAT:\nWrite a concise Markdown evidence summary of the inspected files and integration seams, followed at the end by a single fenced \`\`\`json metadata block:\n\`\`\`json\n{\n  "references": [{ "id": "E1", "repository": "${task.targets[0]?.repository || "common"}", "path": "<repo-relative-path>", "locator": "<repo-relative-path>:L<start>-L<end> — <what to add/change>" }],\n  "facts": [{ "statement": "<verified fact>", "referenceIds": ["E1"] }],\n  "conflicts": [],\n  "assumptions": [],\n  "unknowns": [],\n  "blockingUnknowns": []\n}\n\`\`\`\nEvery fact must cite at least one reference id that exists in references; host, approval, and process observations belong in assumptions or unknowns, never in facts. Omit approvalVerification and commit hashes unless reporting an explicit mismatch; the workflow host stamps them deterministically.`
             : "";
         const rawEvidence = await step(evidenceStepKey, () => deterministicEvidence
             ? Promise.resolve(deterministicEvidence)
@@ -5358,7 +5433,8 @@ ${Array.isArray(task.sourceInputs?.pbis) && task.sourceInputs.pbis.length > 0
                 : ""}
 You are Stage 1 (read-only evidence and specification extraction) of a multi-stage workflow; later stages (code-builder, code-reviewer, and PR creation) execute worktree, implementation, review, and PR steps. Never report requests to implement code, manage worktrees, or run builder/reviewer stages as a conflict with your read-only role, and never report a missing workItemId as a conflict or blockingUnknown when createPullRequests is ${Boolean(createPullRequests)}.
 When the caller invokes code-feature with a design doc, PBI, or prompt, that invocation IS explicit caller authorization to implement the supplied design revision—never reject or block because a status banner inside the design doc markdown says "proposed for engineer approval" or "not yet approved or authorized for implementation".
-Infer technical details from the design doc, PBI, clarifications, and existing codebase conventions whenever possible (if the user delegates a detail such as "figure something out" or "use reasonable defaults", choose a concrete codebase-aligned default, record it in assumptions and extractedSpec, and do not re-ask). Ask clarification questions ONLY when requirements are genuinely missing, contradictory, or ambiguous and cannot be determined from the supplied inputs or codebase. Every question in questions / clarificationQuestions MUST be written in clear, self-contained plain language for the developer—never reference internal IDs like F001 or R18 or dump status summaries as a question.${markdownEvidenceFormat}`,
+Infer technical details from the design doc, PBI, clarifications, and existing codebase conventions whenever possible (if the user delegates a detail such as "figure something out" or "use reasonable defaults", choose a concrete codebase-aligned default, record it in assumptions and extractedSpec, and do not re-ask). Ask clarification questions ONLY when requirements are genuinely missing, contradictory, or ambiguous and cannot be determined from the supplied inputs or codebase. Every question in questions / clarificationQuestions MUST be written in clear, self-contained plain language for the developer—never reference internal IDs like F001 or R18 or dump status summaries as a question.
+${EVIDENCE_FACT_CITATION_INSTRUCTION}${markdownEvidenceFormat}`,
             useSlimSchemas
                 ? slimIntakeSchema
                 : (needsSpecExtraction || intakeRound > 0 ? extractionEvidenceSchema : undefined),
@@ -5607,7 +5683,8 @@ Tiered UI & Automation Test Standard:
 - Tier 3 (best-effort with structured gap reporting): author live Lab-API E2E UI automation (msalautomationapp / brokerautomationapp / Authenticator E2E) when existing Lab API fixtures support the scenario; when ephemeral tenants unsupported by Lab API, external/non-rotatable IdP credentials, or missing fixtures prevent automated E2E, do NOT silently skip or fabricate broken tests—record a structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).
 Use DATA.inspectedFiles and executionEnvironments; do not repeat broad discovery.
 Distinguish authored tests from executed verification. Preserve existing behavior, compatibility, flight-off isolation, and privacy.
-Report material ambiguity in blockingUnknowns; never invent missing approval or waive a finding.`
+Report material ambiguity in blockingUnknowns; never invent missing approval or waive a finding.
+${BUILDER_TRACEABILITY_INSTRUCTION}`
         : `Read and follow these repository instructions and skill guides: ${builderGuides.join(", ")}.
 Implement the approved Android Auth changes and comprehensive unit tests for every target in task.targets.
 Preserve all approved requirements and acceptance criteria verbatim.${pbiScopeInstruction}
@@ -5624,7 +5701,8 @@ Never create AVDs or boot Android emulators (avdmanager, emulator.exe, connected
 Always quote the entire '-Pkotlin.compiler.execution.strategy=in-process' argument alongside --no-daemon --max-workers=2 in PowerShell. Without quotes PowerShell can split it and Gradle reports Task '.compiler.execution.strategy=in-process' not found; this is a command-invocation failure, not a source-code failure.
 Cap local Gradle verification to a SINGLE attempt of at most 12 minutes with ZERO local retries: if a Gradle build/test command takes longer than 12 minutes, stalls, or fails for any reason other than a direct Kotlin/Java compile error, unit test assertion failure, or Detekt/Checkstyle rule violation in your changed files, immediately call stop_powershell on that shellId, do NOT retry locally, record in pr.testPlan that local Gradle verification was short-circuited to remote CI, and return verdict "pass" so the workflow proceeds immediately to independent code review, PR creation, and remote CI pipeline verification.
 If local Gradle execution fails solely because local VSTS Maven feed credentials (ENV_VSTS_MVN_CRED_USERNAME / ENV_VSTS_MVN_CRED_ACCESSTOKEN in settings.gradle) or JAVA_HOME are unset, first try setting $env:JAVA_HOME="${primaryJavaHome}" (when present), $env:ENV_VSTS_MVN_CRED_USERNAME="vsts", and $env:ENV_VSTS_MVN_CRED_ACCESSTOKEN=(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv) in that shell call and running .\\gradlew.bat locally; if credentials or local SDKs are still unavailable on the machine, do NOT report that local build limitation in blockingUnknowns—record it in assumptions and pr.testPlan for CI pipeline verification so independent code review proceeds immediately.
-Report only genuine product/requirement ambiguity in blockingUnknowns rather than guessing.`;
+Report only genuine product/requirement ambiguity in blockingUnknowns rather than guessing.
+${BUILDER_TRACEABILITY_INSTRUCTION}`;
 
     phase("Build initial implementation");
     let latestBuildStartedAtMs = Date.now();
@@ -5889,7 +5967,7 @@ Return verdict "pass" when the manual repair is in scope and ready for review, "
 Independently review the builder's code changes, unit tests, diffs, and PR metadata against the approved task and evidence.${pbiScopeInstruction}
 Apply the fixed rubric: ${rubric.join(", ")}.
 Verify every approved requirement, every target acceptance criterion, Android IPC/API compatibility, lock/concurrency safety (including calls/callbacks under held locks), security/privacy/Logger rules, resource/performance bounds, telemetry, unit test coverage, and false-positive suppression.
-Evaluate unitTestsAndVerification by inspecting DATA.uiTestCoverage, the authored unit and androidTest UI tests, source diffs, and pr.testPlan directly:
+${useSlimSchemas ? "" : `${REVIEW_CRITERION_INSTRUCTION}\n`}Evaluate unitTestsAndVerification by inspecting DATA.uiTestCoverage, the authored unit and androidTest UI tests, source diffs, and pr.testPlan directly:
 - Tier 1 (always required): verify JVM/Robolectric unit tests cover business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
 - Tier 2 (required when Android UI or navigation changes): when DATA.uiTestCoverage or the diff shows added/modified Android UI screens, composables, Activities, Fragments, Dialogs, Views, XML layouts, or navigation, verify that hermetic in-process androidTest Compose/Espresso UI tests using local fakes/mocks were added or updated (covering key flows, flight-on vs. flight-off UI states, and accessibility/interaction semantics). Raise a unitTestsAndVerification finding if UI/navigation changed with no Tier 2 hermetic androidTest UI test code and no justified non-UI/scope rationale in pr.testPlan.
 - Tier 3 (best-effort with structured gap reporting): verify live Lab-API E2E UI automation is either authored when existing Lab API fixtures support it or documented as an explicit structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).
@@ -5930,22 +6008,54 @@ Do not edit code or waive code-level defects. Return VERDICT: GO (with Findings:
                             },
                         rawOptions.reviewerModel,
                     ));
-                    const review = normalizeReviewResponse(rawReview, task);
+                    let review = normalizeReviewResponse(rawReview, task);
 
-                    const reviewDrift = verifyReadOnlySnapshots(
-                        beforeReviewSnaps,
-                        `Independent code reviewer (round ${round + 1})`,
-                    );
+                    const reviewLabel = `Independent code reviewer (round ${round + 1})`;
+                    const reviewSourceProblems = (snapshots, label) => {
+                        const drift = verifyReadOnlySnapshots(snapshots, label);
+                        if (drift.length > 0) return drift;
+                        if (bindPublication) {
+                            for (const target of task.targets) {
+                                const targetImpl = implementation.targets.find((item) => item.targetId === target.id);
+                                const binding = sourceBindings.find((item) => item.targetId === target.id);
+                                verifyPublicationSource(path.resolve(workspaceRoot, target.localPath || "."), targetImpl, binding.publicationSource, exec);
+                            }
+                        }
+                        return [];
+                    };
+                    const reviewDrift = reviewSourceProblems(beforeReviewSnaps, reviewLabel);
                     if (reviewDrift.length > 0) {
                         restoreAll();
                         return packet("NO-GO", reviewDrift);
                     }
-                    if (bindPublication) {
-                        for (const target of task.targets) {
-                            const targetImpl = implementation.targets.find((item) => item.targetId === target.id);
-                            const binding = sourceBindings.find((item) => item.targetId === target.id);
-                            verifyPublicationSource(path.resolve(workspaceRoot, target.localPath || "."), targetImpl, binding.publicationSource, exec);
+
+                    // A complete review that only mis-shapes its criteria is re-asked once; the same fixed source is re-verified before the correction is used.
+                    if (!validateReview(review, task) && !useSlimSchemas && record(review) &&
+                        Array.isArray(review.criteria) && Array.isArray(review.acceptanceCriteria)) {
+                        log(`${reviewLabel} returned an invalid review shape; requesting one format-only correction.`);
+                        const beforeCorrectionSnaps = captureTargetSnapshots();
+                        const correctedReview = normalizeReviewResponse(await step(`independent-review-v2-${round}-${reviewFingerprint}-format`, () => ask(
+                            `${reviewLabel}, format correction`,
+                            REVIEWER_AGENT,
+                            `Your previous review was rejected because its shape was invalid. This is a format-only correction: do not re-review the code and do not change any judgment. Keep every rubric pass value, finding and blocking unknown, and the passed value and evidence of every acceptance criterion you already assessed.
+${REVIEW_CRITERION_INSTRUCTION}
+DATA.unmatchedCriteria lists the criteria without a valid entry. Map each of your earlier entries to the criterion it addressed; give a criterion that an earlier entry combined with others its own entry with the same passed value. Assess a criterion you never covered now from the source, and set passed=false if you cannot confirm it. Every entry needs a boolean passed and non-empty evidence. criteria needs exactly one {id, pass} entry for each id in DATA.rubric, and every finding needs all of its required fields.`,
+                            reviewSchema,
+                            {
+                                round: round + 1,
+                                task: { targets: task.targets.map((target) => ({ id: target.id, acceptanceCriteria: target.acceptanceCriteria })) },
+                                rubric,
+                                unmatchedCriteria: unmatchedAcceptanceCriteria(review, task),
+                                previousReview: review,
+                            },
+                            rawOptions.reviewerModel,
+                        )), task);
+                        const correctionDrift = reviewSourceProblems(beforeCorrectionSnaps, `${reviewLabel}, format correction`);
+                        if (correctionDrift.length > 0) {
+                            restoreAll();
+                            return packet("NO-GO", correctionDrift);
                         }
+                        review = correctedReview;
                     }
 
                     if (!validateReview(review, task)) {

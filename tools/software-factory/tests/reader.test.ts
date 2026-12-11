@@ -15,6 +15,7 @@ import {
 } from "../runtime/reader.ts";
 import { restoreLocalFiles, type LocalBackup } from "../workflows/lifecycle.ts";
 import { blankState } from "../core/lifecycle-store.ts";
+import type { Configuration } from "../core/lifecycle-contracts.ts";
 import { actor, fixture, requirements } from "./helpers.ts";
 import { workerGuidance, workerGuidanceFiles } from "../runtime/guidance.ts";
 import { Application } from "../core/application.ts";
@@ -647,6 +648,7 @@ test("software_factory_approval_evidence verifies host-recorded Stage 0 approval
 
         const result = JSON.parse(String(await approvalTool.handler({ featureId: feature.id, executionId: execution.id })));
         assert.equal(result.verified, true);
+        assert.equal(result.retirementNote, undefined, "the standard route's payload carries no retirement block");
         assert.equal(result.requirementsRevision, feature.current.id);
         assert.equal(result.approval.reference, stage0.approval.reference);
         assert.equal(result.evidenceFile.exists, true);
@@ -661,6 +663,117 @@ test("software_factory_approval_evidence verifies host-recorded Stage 0 approval
         await assert.rejects(() => approvalTool.handler({ featureId: feature.id, executionId: execution.id }),
             (err: unknown) => err instanceof FactoryError && err.code === "approval_evidence_modified" && err.status === 409);
     } finally { f.cleanup(); }
+});
+
+const retirementConfiguration = (baseBranch = "dev"): Configuration => ({
+    repositories: { common: { provider: "github", hostname: "github.com", slug: "example/common", baseBranch, account: "test-account", localPath: "." } },
+    boards: { organization: "example", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "Engineering\\Client", iterationPath: "Engineering\\Current", assignee: "", parentId: null },
+});
+
+const retirementNote = {
+    flights: ["compat_v1_enabled"], repository: "common",
+    permanentBehavior: "The compatible response shape returned while the flight is ON becomes the only behavior.",
+    deletionBoundaries: ["Flight definition compat_v1_enabled", "The OFF-only branch in A.call"],
+    retainedFallbacks: ["The error path for an unavailable provider"],
+    exposureUncertainty: "Production exposure has not been confirmed from this note.",
+    focusedTests: ["A compatibility test"], proposedReviewer: "Example Reviewer",
+    rollbackConfiguration: "Keep the remote configuration entry until older binaries age out.",
+    exceptions: { apiIpcContractChange: false, behaviorChangeBeyondSwitch: false, addsReplacementSwitch: false, removesIndependentFallback: false, unresolvedDecisions: [] },
+    files: ["A.kt"],
+};
+
+function retirementEvidence(f: ReturnType<typeof fixture>) {
+    f.app.lifecycle.configure(retirementConfiguration(), actor);
+    const feature = f.app.execute({ kind: "create_feature", requestId: "retirement-evidence", input: requirements() }, actor);
+    f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+        { granted: true, revisionId: feature.current.id, actor });
+    f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, retirementNote);
+    const execution = f.app.lifecycle.begin(feature.id, "check", actor);
+    const session = {
+        sessionId: execution.sessionId,
+        rpc: { tools: {
+            initializeAndValidate: async () => ({ toolNames: [] }),
+            getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+            execute: async () => "unused",
+        } },
+    };
+    const tool = createReaderTools(() => f.app, () => session).find((entry) => entry.name === "software_factory_approval_evidence")!;
+    const call = async () => JSON.parse(String(await tool.handler({ featureId: feature.id, executionId: execution.id })));
+    const decide = (approved: boolean, reference: string, ado?: { id: string; displayName: string }) =>
+        f.app.lifecycle.decide(feature.id, "retirement", f.app.lifecycle.gate(feature.id, "retirement").scopeHash, approved, { ...actor, reference, ...(ado ? { ado } : {}) });
+    return { feature, execution, session, call, decide };
+}
+
+const refusedWith = (code: string) => (err: unknown) => err instanceof FactoryError && err.code === code;
+
+test("on the flight-retirement route the approval evidence also verifies the exact approved retirement note and its named approver", async () => {
+    const f = fixture();
+    try {
+        const { feature, execution, session, call, decide } = retirementEvidence(f);
+
+        // The requirements approval is real, but it is not the note approval and never stands in for it.
+        await assert.rejects(call, refusedWith("approval_required"));
+
+        const approver = { id: "ado-approver-1", displayName: "Example Approver" };
+        const decision = decide(true, "note-approval-1", approver);
+        const result = await call();
+        const artifact = f.store.latest(feature.id, "retirement")!;
+        assert.equal(result.verified, true);
+        assert.equal(result.approval.id, f.app.registry.get(feature.id).approvals.find((item) => item.revisionId === feature.current.id)!.id, "Stage 0 evidence is unchanged");
+        assert.equal(result.retirementNote.verified, true);
+        assert.equal(result.retirementNote.approved, true);
+        assert.equal(result.retirementNote.decisionId, decision.id);
+        assert.notEqual(result.retirementNote.decisionId, result.approval.id, "the note approval is a separate decision");
+        assert.deepEqual(result.retirementNote.approvedBy, approver);
+        assert.equal(result.retirementNote.actor.ado.displayName, approver.displayName);
+        assert.equal(result.retirementNote.noteId, artifact.id);
+        assert.equal(result.retirementNote.noteHash, artifact.hash);
+        assert.equal(result.retirementNote.scopeHash, decision.scopeHash);
+        assert.equal(result.retirementNote.configurationId, f.store.configuration()!.id);
+        assert.equal(result.retirementNote.requirementsRevision, feature.current.id);
+        assert.deepEqual(result.retirementNote.note.flights, ["compat_v1_enabled"]);
+
+        // An approver without an ADO identity is reported as unnamed, never invented.
+        const anonymous = retirementEvidence(fixture());
+        anonymous.decide(true, "note-approval-anonymous");
+        assert.equal((await anonymous.call()).retirementNote.approvedBy, null);
+
+        // Ownership is still checked before anything is disclosed.
+        session.sessionId = "different-session";
+        await assert.rejects(call, refusedWith("wrong_worker_owner"));
+        assert.equal(execution.id.length > 0, true);
+    } finally { f.cleanup(); }
+});
+
+test("retirement approval evidence refuses a rejected, tampered, or stale note approval", async () => {
+    const rejected = fixture();
+    try {
+        const { call, decide } = retirementEvidence(rejected);
+        decide(true, "note-approval-1", { id: "ado-approver-1", displayName: "Example Approver" });
+        assert.equal((await call()).retirementNote.verified, true);
+        decide(false, "note-rejection-1");
+        await assert.rejects(call, refusedWith("approval_required"));
+    } finally { rejected.cleanup(); }
+
+    const tampered = fixture();
+    try {
+        const { feature, call, decide } = retirementEvidence(tampered);
+        const decision = decide(true, "note-approval-1", { id: "ado-approver-1", displayName: "Example Approver" });
+        tampered.store.change(feature.id, (state) => {
+            const recorded = state.decisions.find((entry) => entry.id === decision.id)!;
+            (recorded.scope as Record<string, unknown>).noteHash = "0".repeat(64);
+        });
+        await assert.rejects(call, refusedWith("approval_lineage_changed"));
+    } finally { tampered.cleanup(); }
+
+    const stale = fixture();
+    try {
+        const { call, decide } = retirementEvidence(stale);
+        decide(true, "note-approval-1", { id: "ado-approver-1", displayName: "Example Approver" });
+        assert.equal((await call()).retirementNote.verified, true);
+        stale.app.lifecycle.configure(retirementConfiguration("release"), actor);
+        await assert.rejects(call, (err: unknown) => err instanceof FactoryError, "a changed configuration invalidates the approved note");
+    } finally { stale.cleanup(); }
 });
 
 test("software_factory_documentation fetches only Stage-0-cited public HTTPS URLs with SSRF and redirect guards", async () => {

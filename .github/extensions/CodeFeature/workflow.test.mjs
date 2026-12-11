@@ -34,6 +34,7 @@ import {
     EVIDENCE_AGENT,
     MAX_FIX_ITERATIONS,
     REVIEWER_AGENT,
+    UNCITED_FACT_PREFIX,
     applyPrerequisiteAnswers,
     applyTargetFiles,
     buildAdoPullRequestPublicationScript,
@@ -87,6 +88,7 @@ import {
     slimResultSchema,
     slimReviewSchema,
     snapshotWorktree,
+    unmatchedAcceptanceCriteria,
     validateEvidence,
     validateImplementation,
     validateReview,
@@ -2634,6 +2636,280 @@ test("interrupted review preserves builder edits instead of treating cancellatio
     } finally {
         rmSync(root, { recursive: true, force: true });
     }
+});
+
+// Mirrors a Factory task: six long requirement-derived criteria plus three short ones, with no pbis, design doc or prompt.
+const longCriterion = (n) => `R${n}: The approved behavior is preserved exactly while the retired switch and its dead OFF-only branch are removed, keeping capability fallbacks #${n}.`;
+const structuredTask = () => {
+    const base = task();
+    base.targets[0].acceptanceCriteria = [
+        ...[1, 2, 3, 4, 5, 6].map(longCriterion),
+        "Focused tests cover the retained behavior",
+        "No replacement flight or kill switch is added",
+        "Older binaries keep their configuration",
+    ];
+    return base;
+};
+const paraphrasedReview = (normalized) => {
+    const full = review(normalized);
+    full.acceptanceCriteria = full.acceptanceCriteria.map((entry, idx) => (
+        idx < 6 ? { ...entry, criterion: `Summary of requirement ${idx + 1}, reworded by the reviewer` } : entry
+    ));
+    return full;
+};
+const reviewerData = (call) => JSON.parse(call.prompt.split("\nDATA:\n").at(-1));
+const MALFORMED_REVIEW = ["Independent code reviewer failed or returned malformed output."];
+
+test("structured tasks still require verbatim acceptance criteria and report exactly the unmatched ones", () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    assert.equal(normalized.inputMode, "structured");
+    const paraphrased = paraphrasedReview(normalized);
+    assert.equal(validateReview(paraphrased, normalized), false);
+    assert.deepEqual(
+        unmatchedAcceptanceCriteria(paraphrased, normalized),
+        [1, 2, 3, 4, 5, 6].map((n) => ({ targetId: "common-throttle", criterion: longCriterion(n) })),
+    );
+    assert.equal(validateReview(review(normalized), normalized), true);
+    assert.deepEqual(unmatchedAcceptanceCriteria(review(normalized), normalized), []);
+    assert.deepEqual(unmatchedAcceptanceCriteria({ acceptanceCriteria: "none" }, normalized), []);
+    // Prompt, PBI and design-doc tasks keep their same-count positional fallback.
+    assert.equal(validateReview(paraphrased, { ...normalized, inputMode: "pbi" }), true);
+});
+
+test("the independent reviewer is told to copy every acceptance criterion verbatim", async () => {
+    const ctx = context([evidence(), implementation(), review(normalizeTask({ task: structuredTask() }))], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "GO to PR Review");
+    assert.equal(ctx.calls.length, 3);
+    assert.match(ctx.calls[2].prompt, /copied character-for-character from the task's acceptanceCriteria/);
+    assert.equal(ctx.keys.some((key) => key.endsWith("-format")), false);
+});
+
+test("a structured review that paraphrases criteria gets one format-only correction and then proceeds", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const ctx = context([evidence(), implementation(), paraphrasedReview(normalized), review(normalized)], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "GO to PR Review");
+    assert.equal(ctx.calls.length, 4);
+    const [first, correction] = ctx.calls.slice(2);
+    assert.equal(first.options.label, "Independent code reviewer (round 1)");
+    assert.equal(correction.options.label, "Independent code reviewer (round 1), format correction");
+    assert.equal(correction.options.agent, REVIEWER_AGENT);
+    assert.ok(correction.options.schema);
+    assert.match(correction.prompt, /format-only correction/);
+    assert.match(correction.prompt, /copied character-for-character/);
+    const data = reviewerData(correction);
+    assert.deepEqual(data.unmatchedCriteria.map((item) => item.criterion), [1, 2, 3, 4, 5, 6].map(longCriterion));
+    assert.equal(data.previousReview.acceptanceCriteria.length, 9);
+    assert.deepEqual(data.task.targets[0].acceptanceCriteria, normalized.targets[0].acceptanceCriteria);
+    assert.equal(ctx.keys.filter((key) => key.includes("-independent-review-v2-0-")).length, 2);
+    assert.equal(ctx.keys.filter((key) => key.endsWith("-format")).length, 1);
+    assert.equal(packet.reviews.length, 1);
+    assert.equal(validateReview(packet.reviews[0].review, packet.task), true);
+});
+
+test("a structured review that stays malformed after the format correction is the same NO-GO as before", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const ctx = context([evidence(), implementation(), paraphrasedReview(normalized), paraphrasedReview(normalized)], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "NO-GO");
+    assert.deepEqual(packet.reasons, MALFORMED_REVIEW);
+    assert.equal(ctx.calls.filter((call) => call.options.agent === REVIEWER_AGENT).length, 2);
+    assert.equal(packet.pullRequests.length, 0);
+});
+
+test("an unrecognizable review object is not re-asked", async () => {
+    const ctx = context([evidence(), implementation(), null], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "NO-GO");
+    assert.deepEqual(packet.reasons, MALFORMED_REVIEW);
+    assert.equal(ctx.calls.filter((call) => call.options.agent === REVIEWER_AGENT).length, 1);
+});
+
+test("source drift during the review or during the format correction is never re-asked or accepted", async () => {
+    for (const driftOnCorrection of [false, true]) {
+        const root = mkdtempSync(path.join(os.tmpdir(), "code-feature-review-drift-"));
+        try {
+            mkdirSync(path.join(root, "common", ".git"), { recursive: true });
+            let head = "head-0";
+            const exec = (_cmd, args) => (args.includes("rev-parse") && args.includes("HEAD") ? head : "");
+            const normalized = normalizeTask({ task: structuredTask() });
+            const results = [evidence(), implementation(), paraphrasedReview(normalized), review(normalized)];
+            const ctx = context(results, structuredTask(), { workspaceRoot: root, applyToWorkspace: true });
+            const agent = ctx.agent;
+            let reviewerCalls = 0;
+            ctx.agent = async (prompt, options) => {
+                if (options.agent === REVIEWER_AGENT) {
+                    reviewerCalls += 1;
+                    if (reviewerCalls === (driftOnCorrection ? 2 : 1)) head = "head-1";
+                }
+                return agent(prompt, options);
+            };
+            const packet = await runCodeFeature(ctx, { exec });
+            assert.equal(packet.recommendation, "NO-GO");
+            assert.match(packet.reasons.join("\n"), /Read-only stage "Independent code reviewer/);
+            assert.equal(reviewerCalls, driftOnCorrection ? 2 : 1);
+            assert.equal(packet.reviews.length, 0);
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
+    }
+});
+
+// Mirrors the Markdown + trailing JSON fence of Factory run ef7a201c: valid source facts plus one host-approval fact with no reference.
+const APPROVAL_FACT = "Host approval evidence verifies requirements approval for revision plan-v2 and a separate retirement-note approval by the named human reviewer.";
+const evidenceReference = (id) => ({
+    id,
+    repository: "common",
+    path: `common4j/src/main/com/microsoft/identity/common/java/flighting/Flight${id}.java`,
+    locator: `Flight${id}.java:L10-L20 - flight declaration`,
+});
+const evidenceMarkdown = (facts, references = [evidenceReference("E1"), evidenceReference("E2")]) => [
+    "# Stage 1 evidence: retire the flight",
+    "",
+    "The flight is referenced only inside the planned files.",
+    "",
+    "```json",
+    JSON.stringify({ references, facts, conflicts: [], assumptions: [], unknowns: [], blockingUnknowns: [] }, null, 2),
+    "```",
+].join("\n");
+const citedFacts = () => [
+    { statement: "The flight constant is declared once.", referenceIds: ["E1"] },
+    { statement: "The activity branches on the flight.", referenceIds: ["E2"] },
+];
+const normalizeStructuredEvidence = (facts, references) => {
+    const normalizedTask = normalizeTask({ task: structuredTask() });
+    const normalized = normalizeEvidenceResponse(evidenceMarkdown(facts, references), normalizedTask);
+    return { normalizedTask, normalized, errors: validateEvidence(normalized, normalizedTask) };
+};
+const UNCITED_FACT_ERROR = ["Every evidence fact must cite existing source references."];
+
+test("evidence facts without any reference are demoted to marked assumptions and the cited facts still validate", () => {
+    const { normalized, errors } = normalizeStructuredEvidence([...citedFacts(), { statement: APPROVAL_FACT, referenceIds: [] }]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(normalized.facts, citedFacts().map((fact) => ({ ...fact })));
+    assert.deepEqual(normalized.assumptions, [`${UNCITED_FACT_PREFIX}${APPROVAL_FACT}`]);
+    assert.equal(normalized.approvalVerification.verified, true);
+    const omitted = normalizeStructuredEvidence([...citedFacts(), { statement: APPROVAL_FACT }]);
+    assert.deepEqual(omitted.errors, []);
+    assert.deepEqual(omitted.normalized.assumptions, [`${UNCITED_FACT_PREFIX}${APPROVAL_FACT}`]);
+});
+
+test("evidence demotion never rescues a fact that cites a missing reference or evidence without cited facts", () => {
+    const missingId = normalizeStructuredEvidence([...citedFacts(), { statement: "Cites a source that was not collected.", referenceIds: ["E9"] }]);
+    assert.deepEqual(missingId.errors, UNCITED_FACT_ERROR);
+    assert.equal(missingId.normalized.facts.length, 3);
+    assert.deepEqual(missingId.normalized.assumptions, []);
+
+    // A missing id still fails even when an uncited fact next to it is demoted.
+    const mixed = normalizeStructuredEvidence([...citedFacts(), { statement: APPROVAL_FACT, referenceIds: [] }, { statement: "Bad id.", referenceIds: ["E9"] }]);
+    assert.deepEqual(mixed.errors, UNCITED_FACT_ERROR);
+
+    const noCitedFacts = normalizeStructuredEvidence([{ statement: APPROVAL_FACT, referenceIds: [] }]);
+    assert.deepEqual(noCitedFacts.errors, UNCITED_FACT_ERROR);
+    assert.deepEqual(noCitedFacts.normalized.assumptions, []);
+
+    const noReferences = normalizeStructuredEvidence([{ statement: "No sources.", referenceIds: [] }], []);
+    assert.deepEqual(noReferences.errors, ["Evidence requires unique references with repository revisions and source locators."]);
+
+    const blankStatement = normalizeStructuredEvidence([...citedFacts(), { statement: "  ", referenceIds: [] }]);
+    assert.deepEqual(blankStatement.errors, UNCITED_FACT_ERROR);
+});
+
+test("the evidence worker is told every fact needs a reference and a run with one uncited fact proceeds to the builder", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const ctx = context([evidenceMarkdown([...citedFacts(), { statement: APPROVAL_FACT, referenceIds: [] }]), implementation(), review(normalized)], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "GO to PR Review");
+    assert.match(ctx.calls[0].prompt, /Every fact must cite at least one reference id that exists in references/);
+    assert.match(ctx.calls[0].prompt, /host, approval, and process observations belong in assumptions or unknowns, never in facts/);
+    assert.deepEqual(packet.evidence.assumptions, [`${UNCITED_FACT_PREFIX}${APPROVAL_FACT}`]);
+
+    const failing = context([evidenceMarkdown([...citedFacts(), { statement: "Bad id.", referenceIds: ["E9"] }])], structuredTask());
+    const failed = await runCodeFeature(failing);
+    assert.equal(failed.recommendation, "needs clarification");
+    assert.deepEqual(failed.reasons, UNCITED_FACT_ERROR);
+    assert.equal(failing.calls.length, 1);
+});
+
+// Mirrors Factory run d30f1cdc round 1: process requirements (approval, history) have no file or test of their own.
+const processTraceabilityImplementation = (row = {}) => {
+    const impl = implementation();
+    impl.traceability[1] = {
+        requirementId: "R2",
+        targetIds: ["common-throttle"],
+        filePaths: [],
+        testLocations: [],
+        verification: "Process requirement confirmed by the approved retirement note.",
+        ...row,
+    };
+    return impl;
+};
+const normalizeStructuredImplementation = (impl, options = {}) => {
+    const normalizedTask = normalizeTask({ task: structuredTask() });
+    const normalized = normalizeImplementationResponse(impl, normalizedTask, options);
+    return { normalizedTask, normalized, errors: validateImplementation(normalized, normalizedTask) };
+};
+
+test("process requirements with empty file or test locations default to the cited target and say so", () => {
+    {
+        const { normalized, errors } = normalizeStructuredImplementation(processTraceabilityImplementation());
+        assert.deepEqual(errors, []);
+        const row = normalized.traceability[1];
+        assert.deepEqual(row.filePaths, normalized.targets[0].files.map((file) => file.path));
+        assert.deepEqual(row.testLocations, normalized.targets[0].testsAddedOrUpdated);
+        assert.match(row.verification, /^Process requirement confirmed by the approved retirement note\. \(Host note: filePaths and testLocations were empty/);
+    }
+
+    const onlyTests = normalizeStructuredImplementation(processTraceabilityImplementation({
+        filePaths: ["common4j/src/main/kotlin/com/microsoft/identity/common/java/throttling/RetryAfterThrottleCache.kt"],
+    }));
+    assert.deepEqual(onlyTests.errors, []);
+    assert.deepEqual(onlyTests.normalized.traceability[1].filePaths, implementation().traceability[1].filePaths);
+    assert.match(onlyTests.normalized.traceability[1].verification, /\(Host note: testLocations were empty/);
+    assert.doesNotMatch(onlyTests.normalized.traceability[1].verification, /filePaths/);
+
+    const untouched = normalizeStructuredImplementation(implementation());
+    assert.deepEqual(untouched.errors, []);
+    assert.deepEqual(untouched.normalized.traceability, implementation().traceability);
+});
+
+test("traceability defaulting never invents a missing row, target, verification, file or test", () => {
+    const rejected = (mutate) => {
+        const impl = processTraceabilityImplementation();
+        mutate(impl);
+        return normalizeStructuredImplementation(impl).errors;
+    };
+    assert.match(rejected((impl) => { impl.traceability[1].targetIds = ["unknown-target"]; })[0], /Traceability row for R2/);
+    assert.match(rejected((impl) => { impl.traceability[1].targetIds = []; })[0], /Traceability row for R2/);
+    assert.match(rejected((impl) => { impl.traceability[1].verification = " "; })[0], /Traceability row for R2/);
+    assert.match(rejected((impl) => { impl.traceability[1].filePaths = ["not/a/changed/file.kt"]; })[0], /Traceability row for R2/);
+    assert.match(rejected((impl) => { impl.targets[0].testsAddedOrUpdated = []; })[0], /./);
+    assert.ok(rejected((impl) => { impl.traceability.splice(1, 1); }).length > 0);
+    assert.ok(rejected((impl) => { impl.traceability.push({ ...impl.traceability[0] }); }).length > 0);
+});
+
+test("a builder round whose only defect was empty process-requirement locations goes straight to review", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const ctx = context([evidence(), processTraceabilityImplementation(), review(normalized)], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "GO to PR Review");
+    assert.equal(packet.fixIterations, 0);
+    assert.deepEqual(ctx.calls.map((call) => call.options.agent), [EVIDENCE_AGENT, BUILDER_AGENT, REVIEWER_AGENT]);
+    assert.match(ctx.calls[1].prompt, /Never leave filePaths or testLocations empty/);
+    assert.match(ctx.calls[1].prompt, /including a process, approval, or history requirement/);
+});
+
+test("the correction-round builder prompt repeats the traceability rule", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const rejected = review(normalized);
+    rejected.criteria[0].pass = false;
+    const ctx = context([evidence(), implementation(), rejected, implementation(), review(normalized)], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "GO to PR Review");
+    const builders = ctx.calls.filter((call) => call.options.agent === BUILDER_AGENT);
+    assert.equal(builders.length, 2);
+    assert.match(builders[1].prompt, /Never leave filePaths or testLocations empty/);
 });
 
 test("PowerShell builder example passes the compiler property as one native argument", {

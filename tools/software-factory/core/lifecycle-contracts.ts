@@ -4,7 +4,7 @@ import { exactKeys, FactoryError, object, parseSuccessCriteria, text, type Actor
 import type { ActivityEntry } from "./progress.ts";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type Stage = "design" | "plan" | "backlog" | "dispatch" | "complete";
+export type Stage = "design" | "plan" | "retirement" | "backlog" | "dispatch" | "complete";
 export type WorkflowKind = "intake" | "design" | "plan" | "implement" | "lifecycle" | "monitor" | "check";
 export type CodingMode = "local" | "remote";
 export const DEFAULT_CODING_MODE: CodingMode = "local";
@@ -97,7 +97,7 @@ export interface CodeReviewRoundSummary {
     suggestedFeedback: string | null;
 }
 export interface Artifact {
-    id: string; kind: "intake" | "design" | "plan" | "implementation" | "implementation_attempt" | "monitor" | "legacy" | "planning_attempt";
+    id: string; kind: "intake" | "design" | "plan" | "retirement" | "implementation" | "implementation_attempt" | "monitor" | "legacy" | "planning_attempt";
     requirementsRevision: string; parentId: string | null; generation: number;
     configurationId: string | null;
     analysisHash: string;
@@ -245,7 +245,7 @@ export interface FactoryFeature extends Feature {
     sessionOwnerOnline?: boolean | null;
     activity: ActivityEntry[];
     currentProgress: ChatProgress | null;
-    currentArtifacts: { intake: string | null; design: string | null; plan: string | null; monitor: string | null };
+    currentArtifacts: { intake: string | null; design: string | null; plan: string | null; monitor: string | null; retirement?: string | null };
     recovery?: {
         code: "shared_completion_reconciliation_required"; message: string;
         command: { kind: "reconcile_shared_completion"; featureId: string };

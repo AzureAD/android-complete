@@ -159,6 +159,8 @@ export async function prepareFactoryCode(input: {
     approvalReference: string;
     requirements: { id: string; text: string }[];
     design: Json;
+    /** Flight-retirement route only: the recorded human approval of the exact note in `design`. */
+    retirementApproval?: Json;
     dependencyContext: Json;
     maxRounds: number;
     assertCurrent(): Promise<void>;
@@ -182,6 +184,10 @@ export async function prepareFactoryCode(input: {
         designSummary: JSON.stringify({
             scope: "Implement only this approved PBI; the feature design is supporting context, not additional scope.",
             item: input.item, design: input.design, dependencyContext: input.dependencyContext,
+            ...(input.retirementApproval === undefined ? {} : {
+                retirementNoteApproval: input.retirementApproval,
+                retirementNoteApprovalVerification: "This is the recorded human approval of the exact retirement note in `design`. Confirm it with software_factory_approval_evidence (retirementNote block); requirements approval is a different approval.",
+            }),
         }),
         targets: [{
             id: input.item.id, repository: input.item.repository, title: input.item.title,

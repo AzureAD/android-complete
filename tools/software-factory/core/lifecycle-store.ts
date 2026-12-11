@@ -347,16 +347,29 @@ export class LifecycleStore {
             return candidates.filter((item) => item.generation === generation && item.parentId === parent).at(-1) || null;
         }
         if (kind === "monitor") {
-            const parent = this.latest(featureId, "plan")?.id;
+            const parent = this.basis(featureId)?.id;
             return candidates.filter((item) => item.parentId === parent).at(-1) || null;
         }
         return candidates.at(-1) || null;
     }
 
-    artifact(featureId: string, kind: Artifact["kind"], revision: string, content: unknown, parentId: string | null = null, executionId?: string): Artifact {
+    /** A feature is on the flight-retirement route once any retirement note exists for its current requirements. */
+    onRetirementRoute(featureId: string): boolean {
+        const revision = this.registry.get(featureId).current.id;
+        return this.state(featureId).artifacts.some((item) => item.kind === "retirement" && item.requirementsRevision === revision);
+    }
+
+    /** The artifact that defines the approved work set: the retirement note on that route, otherwise the plan. */
+    basis(featureId: string): Artifact | null {
+        return this.onRetirementRoute(featureId) ? this.latest(featureId, "retirement") : this.latest(featureId, "plan");
+    }
+
+    artifact(featureId: string, kind: Artifact["kind"], revision: string, content: unknown, parentId: string | null = null, executionId?: string,
+        precondition?: (state: FactoryState) => void): Artifact {
         const body = jsonValue(content);
         const artifact = this.change(featureId, (state) => {
             if (this.registry.get(featureId).current.id !== revision) throw new FactoryError("stale_revision", "Requirements changed during execution.", 409);
+            precondition?.(state);
             const generation = kind === "design" || kind === "plan" ? this.generation(state, kind, revision) : 0;
             const configurationId = this.configuration()?.id || null;
             if (executionId) {
@@ -472,12 +485,15 @@ export class LifecycleStore {
         // even if local repository connections changed analysisHash; currentArtifacts stays strictly current-config.
         const displayDesign = design ?? this.latestSavedDisplay(featureId, "design", null);
         const displayPlan = plan ?? (displayDesign ? this.latestSavedDisplay(featureId, "plan", displayDesign.id) : null);
+        const retirement = this.onRetirementRoute(featureId) ? this.latest(featureId, "retirement") : null;
         const latestDecision = (stage: string, targetId: string) => factory.decisions.filter((item) => item.stage === stage && item.targetId === targetId).at(-1);
         let lifecycleStatus: string = feature.status;
         if (displayDesign) lifecycleStatus = latestDecision("design", displayDesign.id)?.approved ? "ready_for_planning" : "design_review";
         if (displayPlan) lifecycleStatus = "plan_review";
-        if (displayPlan && factory.operations.some((item) => item.planId === displayPlan.id && item.kind === "work_item" && item.status === "completed")) lifecycleStatus = "backlog_review";
-        if (displayPlan && factory.operations.some((item) => item.planId === displayPlan.id && item.kind === "dispatch" && item.status === "completed")) lifecycleStatus = "monitoring";
+        if (retirement) lifecycleStatus = latestDecision("retirement", retirement.id)?.approved ? "ready_for_backlog" : "retirement_review";
+        const basis = retirement ?? displayPlan;
+        if (basis && factory.operations.some((item) => item.planId === basis.id && item.kind === "work_item" && item.status === "completed")) lifecycleStatus = "backlog_review";
+        if (basis && factory.operations.some((item) => item.planId === basis.id && item.kind === "dispatch" && item.status === "completed")) lifecycleStatus = "monitoring";
         if (factory.executions.some((item) => ["starting", "running"].includes(item.status))) lifecycleStatus = "running";
         if (factory.completed?.revision === feature.current.id) lifecycleStatus = "completed";
         if (factory.cancelled) lifecycleStatus = "cancelled";
@@ -486,6 +502,7 @@ export class LifecycleStore {
             sessionOwnerOnline: factory.sessionBinding?.kind === "chat" ? this.ownerOnline(factory.sessionBinding.sessionId) : null,
             activity: featureActivity(feature, factory), currentProgress: currentChatProgress(feature, factory), currentArtifacts: {
             intake: this.latest(featureId, "intake")?.id || null, design: design?.id || null, plan: plan?.id || null, monitor: this.latest(featureId, "monitor")?.id || null,
+            ...(retirement ? { retirement: retirement.id } : {}),
         } };
     }
 

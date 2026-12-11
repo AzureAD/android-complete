@@ -642,6 +642,88 @@ Native Resume is only for within-stage recovery, never a business approval gate.
 Legacy `lifecycle` runs are retired; preserve their history and publish a reviewed
 successor rather than resuming old orchestration.
 
+### Flight-retirement route
+
+A **mechanical flight removal** keeps today's enabled behavior and deletes only the
+flag and the code that runs when it is OFF. It uses a short, human-approved
+**retirement note** instead of the full `design` and `plan` phases.
+Everything else in the lifecycle is unchanged. The standard feature route is untouched.
+
+**What to say.** One sentence is enough:
+
+```text
+Retire <flight name> in <repository> using Factory's flight-retirement flow.
+```
+
+The agent guidance (`.github/agents/software-factory.agent.md`) binds the route
+rules to that phrase, so you do not restate them on each request: no full design,
+no separate planning phase or `plan_required` gate, authorship is not verified,
+and missing or unverified 90-day production-enable history does not block the work.
+This is an agent convention, not a slash command. The implemented behavior is the
+`save_retirement_note` command and the `retirement` gate below; they work the same
+from chat, MCP and the CLI. The optional web UI has no retirement-note screen: it
+cannot author, show or approve a note, so use chat or MCP for the note and its
+approval. Its backlog, dispatch and completion screens use the same gates.
+
+**Continue an existing ADO Feature instead of duplicating it.** Say "Retire
+`<flight>` in `<repository>` using Factory's flight-retirement flow on ADO Feature
+`<id>`". The agent uses `open_shared_feature` for a shared record, or
+`list_shared_features` to find it. A private draft is first
+published with `publish_feature` to that existing Feature. The requirements must be
+approved before a note can be saved. A feature with a real design or plan for its
+current revision stays on the standard route (`standard_route_active`); create a
+successor for the retirement route instead. Earlier design runs that stopped at an
+evidence gate and authored no design (`design: null`, not review-ready, no Ready/GO
+recommendation) are retained as history and do not block the route; saving the note
+neither deletes nor approves them. An active run, an approved design/plan decision,
+or work already created from an earlier note still blocks (`execution_exists`,
+`standard_route_active`, `retirement_note_locked`). Nothing is migrated automatically.
+
+**Steps.**
+
+1. `save_retirement_note` for the approved requirements revision. The note is
+   immutable and revisioned; saving it grants no approval. A changed configuration
+   makes the note stale (`retirement_note_required`); save a new one.
+2. Review the note and approve the `retirement` gate with `approve_stage`
+   (`stage: "retirement"`). It needs a genuine human confirmation of the exact note.
+   Named human review of the note happens here, before any implementation.
+3. `create_backlog` after separately approving the `backlog` scope. The approved note
+   is converted into one execution item (`FLIGHT-RETIREMENT`) for the existing
+   adapters; no design or plan is created or approved under another name.
+4. Approve `dispatch`, then `dispatch_work` (local coding with the independent
+   reviewer loop by default). Execution consent is separate from note approval.
+   The coding and review workers verify the exact approved note and its named
+   approver with `software_factory_approval_evidence`: on this route the result adds
+   a `retirementNote` block (decision id, `approvedBy`, note id/hash, scope hash,
+   configuration, requirements revision and the note). Requirements approval is
+   not note approval. A missing, rejected, stale or mismatched note approval is
+   refused (`approval_required` / `approval_lineage_changed`) before workers start,
+   and an approver without an ADO identity is reported as `approvedBy: null`, never
+   invented. The standard route's payload is unchanged.
+5. `monitor` and the `complete` gate work as before. Independent code review
+   evidence and monitoring are still required to complete.
+
+**The note.** Roughly one page per flight, covering `flights`, `repository`,
+`permanentBehavior`, `deletionBoundaries`, `retainedFallbacks`,
+`exposureUncertainty`, `focusedTests`, `proposedReviewer`, `rollbackConfiguration`,
+optional expected `files`, and an `exceptions` object. Optional
+`historicalEnableEvidence` and `authorshipContext` are stored as `unverified`
+(or `not_provided`) and shown to the reviewer; they are never marked verified and
+never block. `proposedReviewer` is recorded as `proposed`, not as an accepted
+assignment. Keep drive paths and design-document paths out of the note.
+
+**Exceptions need the standard route.** Each exception flag must be stated
+explicitly. Any of `apiIpcContractChange`, `behaviorChangeBeyondSwitch`,
+`addsReplacementSwitch`, `removesIndependentFallback`, or a non-empty
+`unresolvedDecisions` list is rejected with `full_design_required` and nothing is
+stored. Use a separate standard feature with design and planning instead.
+
+**What approving a note authorizes.** Only its recorded scope as the
+implementation specification for this removal. It does not authorize creating work
+items, coding, merging, releasing, production configuration changes, deleting a
+retained fallback, or approving any other feature. Existing features are not
+migrated or approved automatically.
+
 ### Shared domain commands
 
 Use `software_factory_preview` first, then `software_factory_command`, or the UI.
@@ -657,10 +739,11 @@ All JSON commands include a `kind`:
 | `list_shared_features` | No fields; uses configured ADO organization/project |
 | `release_shared_claim` | `featureId`, `claimId`, `reason`; confirmed recovery, not native cancellation |
 | `reconcile_shared_completion` | `featureId`; explicitly confirm the current local recovery evidence against the saved shared completion |
-| `start_workflow` | `featureId`, `workflow` (`intake`, `design`, `plan`, `implement`, `monitor`), optional `mode` (`local` or `remote`), optional `maxReviewRounds` (default `3`), optional `limits` |
+| `save_retirement_note` | `featureId`, `expectedRevision`, `note`; flight-retirement route only (see above). Needs a published shared record; saving grants no approval |
+| `start_workflow` | `featureId`, `workflow` (`intake`, `design`, `plan`, `implement`, `monitor`; `design` and `plan` are rejected on the retirement route), optional `mode` (`local` or `remote`), optional `maxReviewRounds` (default `3`), optional `limits` |
 | `create_backlog` | `featureId`; exact approval plus separate execution confirmation |
 | `dispatch_work` | `featureId`, optional `mode` (`local` default, or `remote`), optional `maxReviewRounds` (default `3`), optional `limits`; exact approval plus separate execution confirmation |
-| `approve_stage` | `featureId`, `stage`, `expectedScopeHash`, `approved` |
+| `approve_stage` | `featureId`, `stage` (`design`, `plan`, `retirement`, `backlog`, `dispatch`, `complete`), `expectedScopeHash`, `approved` |
 | `request_revision` | `featureId`, `stage` (`design` or `plan`), `expectedArtifactId`, `feedback` |
 | `control_run` | `featureId`, `executionId`, `action` (`refresh`, `pause`, `resume`, `cancel`), optional `limits` |
 | `supersede_execution` | `featureId`, `executionId`, `reason`; explicitly revoke unrecoverable local authority without claiming native cancellation |

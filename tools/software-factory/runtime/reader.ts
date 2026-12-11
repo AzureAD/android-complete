@@ -150,6 +150,8 @@ export const readerAgent: CustomAgentConfig = {
         "ask for approval, change requirements, write files, create work items, dispatch, or choose the next phase. " +
         "Use the supplied source manifest's verified commit IDs, not branch names or Git's loose-ref files, for revision identity. " +
         "Call software_factory_sources for application-verified revision/snapshot and checkout mappings, and software_factory_approval_evidence to verify the host-recorded Stage 0 requirements approval without guessing filesystem paths. " +
+        "On the flight-retirement route that same result carries a retirementNote block: the separate human approval of the exact retirement note, with its decision, named approver (approvedBy, null when the approver has no ADO identity), note id and hash. " +
+        "Requirements approval is not note approval; verify a requirement about reviewing the retirement note against retirementNote, and never infer or waive an approval that block does not show. " +
         "Use software_factory_documentation only when needed to inspect HTTPS specification URLs explicitly cited in the approved Stage 0 brief, requirements, or design tasks. " +
         "Successful source reads include an application receipt verified before and after the native read. " +
         "These receipts can establish inspected source identity for sourceVerification when they match the sourceManifest; they do not prove any behavior, trace or acceptance criterion. " +
@@ -230,7 +232,7 @@ export function runReader(ctx: Pick<WorkflowContext, "agent">, featureId: string
             "Use software_factory_read, software_factory_find, software_factory_search, software_factory_sources, software_factory_approval_evidence, and software_factory_documentation to inspect code and approved specs. " +
             "Never emit SEARCH/REPLACE blocks or full-file JSON dumps; edit files directly on disk and return a concise summary."
         : `\nREAD-ONLY TOOL SCOPE (DATA):\n${JSON.stringify({ featureId, executionId })}\n` +
-            "Use software_factory_sources to verify admitted Git snapshots and repository locations, software_factory_approval_evidence to verify the host-recorded Stage 0 requirements approval, " +
+            "Use software_factory_sources to verify admitted Git snapshots and repository locations, software_factory_approval_evidence to verify the host-recorded Stage 0 requirements approval (and, on the flight-retirement route, the retirement-note approval), " +
             "software_factory_documentation for HTTPS URLs explicitly cited in Stage 0, software_factory_read to inspect files/directories, software_factory_find for file globs, " +
             "and software_factory_search for content. Read only the assigned domain guides, not user-facing workflow entry skills.";
     return ctx.agent(`${prompt}${scopeAddendum}`, { ...options, agent: role });
@@ -1392,7 +1394,7 @@ export function createReaderTools(application: () => Application, host: () => Re
         },
     }, {
         name: "software_factory_approval_evidence",
-        description: "Verify the host-recorded Stage 0 requirements approval evidence strictly for this admitted execution's requirements revision. Read-only; avoids guessing filesystem paths. featureId and executionId default to this session's unique active execution when omitted.",
+        description: "Verify the host-recorded Stage 0 requirements approval evidence strictly for this admitted execution's requirements revision. On the flight-retirement route the result also carries the separate, exact human approval of the retirement note (decision, named approver, note id and hash). Read-only; avoids guessing filesystem paths. featureId and executionId default to this session's unique active execution when omitted.",
         skipPermission: true,
         parameters: { type: "object", additionalProperties: false, required: [] as string[],
             properties: { featureId: string, executionId: string } },
@@ -1418,6 +1420,7 @@ export function createReaderTools(application: () => Application, host: () => Re
                     throw new FactoryError("approval_evidence_modified", "The host approval evidence file does not match the recorded Stage 0 approval.", 409);
                 }
             }
+            const retirement = app.lifecycle.retirementApproval(featureId);
             app.lifecycle.assertFresh(featureId, executionId);
             const payload = {
                 verified: true,
@@ -1437,11 +1440,13 @@ export function createReaderTools(application: () => Application, host: () => Re
                     exists: fileExists,
                     matchesRecordedApproval,
                 },
+                // Flight-retirement route only: the separate, exact-scope human approval of the retirement note.
+                ...(retirement ? { retirementNote: { verified: true, approved: true, ...retirement } } : {}),
             };
             const output = JSON.stringify(payload, null, 2);
             app.lifecycle.store.recordTrace(featureId, executionId, {
                 id: `${execution.id}:approval:${Date.now()}`, kind: "tool_call", timestamp: new Date().toISOString(),
-                tool: "software_factory_approval_evidence", target: `Stage 0 revision ${execution.requirementsRevision}`,
+                tool: "software_factory_approval_evidence", target: `Stage 0 revision ${execution.requirementsRevision}${retirement ? " and retirement note" : ""}`,
                 status: "completed", outputPreview: output.slice(0, 600),
             });
             return output;

@@ -284,6 +284,37 @@ function planApprovalReview(gate: Record<string, unknown>, scoped: Record<string
     return lines.join("\n");
 }
 
+function retirementApprovalReview(gate: Record<string, unknown>, scoped: Record<string, unknown>): string {
+    const note = record(scoped.note);
+    const list = (value: unknown) => Array.isArray(value) ? value.map(String) : [];
+    const bullets = (value: unknown) => list(value).map((entry) => `- ${entry}`);
+    const status = (value: unknown) => {
+        const entry = record(value);
+        return entry.status === "unverified" ? `Unverified: ${String(entry.detail)}` : "Not provided (not verified here and not a gate)";
+    };
+    const reviewer = record(note.proposedReviewer);
+    return [
+        "Flight-retirement note approval review",
+        `Flight(s): ${list(note.flights).join(", ")}`,
+        `Repository: ${String(note.repository)}`,
+        `Note artifact: ${String(scoped.noteId)}`,
+        `Requirements revision: ${String(scoped.requirementsRevision)}`,
+        `Exact approval scope SHA-256: ${String(gate.scopeHash || digest(scoped))}`,
+        "",
+        "Behavior that becomes permanent", String(note.permanentBehavior),
+        "", "Delete exactly", ...bullets(note.deletionBoundaries),
+        "", "Retain unchanged (fallbacks and contracts)", ...bullets(note.retainedFallbacks),
+        "", "Known exposure uncertainty", String(note.exposureUncertainty),
+        "", "Focused tests", ...bullets(note.focusedTests),
+        "", "Rollback and older-binary configuration retention", String(note.rollbackConfiguration),
+        "", `Proposed reviewer: ${String(reviewer.name)} (proposed; no acceptance is claimed)`,
+        `Historical production-enable evidence: ${status(note.historicalEnableEvidence)}`,
+        `Authorship context: ${status(note.authorshipContext)}`,
+        "",
+        String(scoped.effect || ""),
+    ].join("\n");
+}
+
 function completeApprovalReview(gate: Record<string, unknown>, scoped: Record<string, unknown>): string {
     const monitor = record(scoped.report);
     const items = Array.isArray(monitor.items) ? monitor.items.map(record) : [];
@@ -372,6 +403,7 @@ export function describeDecision(app: Application, command: Record<string, unkno
         const names: Record<string, [string, string, string]> = {
             design: ["Approve design", "Use the reviewed design as the input to planning.", "Does not start planning or authorize code changes."],
             plan: ["Approve implementation plan", "Accept the reviewed work-item plan and dependencies.", "Does not create PBIs, dispatch coding tasks, or start a workflow."],
+            retirement: ["Approve flight-retirement note", "Accept this short note as the exact scope for the mechanical flight removal; no separate design or plan applies.", "Does not create PBIs, dispatch coding tasks, merge, release, change production configuration, or waive independent code review."],
             backlog: ["Authorize PBI creation", "Allow the separately invoked backlog action to create/reconcile these ADO work items and links.", "This grants remote-write authority for this exact backlog only. Does not dispatch coding tasks."],
             dispatch: ["Authorize coding tasks", "Allow the separately invoked dispatch action to launch the reviewed dependency-ready coding tasks.", "Coding tasks have separate usage. Does not merge PRs or authorize other work."],
             complete: ["Accept feature delivery", "Record your acceptance of the reviewed delivery evidence.", "Does not merge, publish, or deploy anything."],
@@ -508,6 +540,7 @@ export function describeDecision(app: Application, command: Record<string, unkno
         : command.kind === "supersede_execution" ? supersedeExecutionReview(value)
         : command.kind === "approve_stage" && command.stage === "design" ? designApprovalReview(gate, scoped)
         : command.kind === "approve_stage" && command.stage === "plan" ? planApprovalReview(gate, scoped)
+        : command.kind === "approve_stage" && command.stage === "retirement" ? retirementApprovalReview(gate, scoped)
         : command.kind === "approve_stage" && command.stage === "complete" ? completeApprovalReview(gate, scoped)
         : command.kind === "approve_requirements" && brief
         ? [brief.title, `Scope revision ${brief.number}`, ...(brief.description ? ["", "Feature brief", brief.description] : []),

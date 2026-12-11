@@ -8,6 +8,8 @@ export const workflowLabels: Record<WorkflowKind, string> = {
     implement: "Implement and review code", lifecycle: "Retired delivery workflow", monitor: "Check delivery", check: "Runtime check",
 };
 export const stageLabels = ["Define success", "Design", "Plan", "Backlog", "Implementation", "Verify & finish"];
+/** Every approval gate a client may preview, in lifecycle order. The retirement gate only exists on the flight-retirement route. */
+export const gateStages: readonly Stage[] = ["design", "plan", "retirement", "backlog", "dispatch", "complete"];
 export interface ActivityEntry { id: string; createdAt: string; title: string; detail: string; source: string }
 export interface AvailableGate extends Partial<GatePreview> { stage: Stage; available: boolean; reason?: string }
 export interface NextStep {
@@ -118,12 +120,19 @@ export function nextStep(feature: FactoryFeature, gates: AvailableGate[]): NextS
         state.decisions.filter((d) => d.stage === "design" && d.targetId === savedDisplayDesignId).at(-1)?.approved);
     const planApproved = Boolean(savedDisplayPlanId &&
         state.decisions.filter((d) => d.stage === "plan" && d.targetId === savedDisplayPlanId).at(-1)?.approved);
-    const planHasBacklog = Boolean(savedDisplayPlanId &&
-        state.operations.some((op) => op.planId === savedDisplayPlanId && op.kind === "work_item" && op.status === "completed"));
-    const planHasDispatch = Boolean(savedDisplayPlanId &&
-        state.operations.some((op) => op.planId === savedDisplayPlanId && op.kind === "dispatch" && op.status === "completed"));
+    const onRetirementRoute = state.artifacts.some((item) => item.kind === "retirement" && item.requirementsRevision === feature.current.id);
+    const retirementId = feature.currentArtifacts.retirement || null;
+    const retirementApproved = Boolean(retirementId &&
+        state.decisions.filter((d) => d.stage === "retirement" && d.targetId === retirementId).at(-1)?.approved);
+    const basisId = onRetirementRoute ? retirementId : savedDisplayPlanId;
+    const planHasBacklog = Boolean(basisId &&
+        state.operations.some((op) => op.planId === basisId && op.kind === "work_item" && op.status === "completed"));
+    const planHasDispatch = Boolean(basisId &&
+        state.operations.some((op) => op.planId === basisId && op.kind === "dispatch" && op.status === "completed"));
     const stage = state.completed?.revision === feature.current.id || feature.lifecycleStatus === "completed"
         ? 5
+        : onRetirementRoute
+            ? planHasDispatch ? 4 : (retirementApproved || planHasBacklog) ? 3 : 1
         : savedDisplayPlanId
             ? planHasDispatch ? 4 : (planApproved || planHasBacklog) ? 3 : 2
             : designApproved ? 2
@@ -187,8 +196,18 @@ export function nextStep(feature: FactoryFeature, gates: AvailableGate[]): NextS
         return { stage: workflowStage(active.kind, stage), title: "Ready to continue", description: "This run is paused. Continuing uses its original native journal and asks for execution consent.",
             run: active, action: { label: "Continue workflow", command: command("control_run", { executionId: active.id, action: "resume" }) } };
     }
-    if (!feature.currentArtifacts.design) return { stage: 1, title: "Ready, not running.", description: "Your criteria are approved. Start design when you are ready; it uses Copilot usage.", action: start("design", "Run guarded design") };
-    const design = gates.find((entry) => entry.stage === "design");
+    if (onRetirementRoute) {
+        const note = gates.find((entry) => entry.stage === "retirement");
+        if (!retirementId) return { stage: 1, title: "Save a current retirement note",
+            description: "The earlier retirement note is stale for the current criteria or source scope. Save a current short note; nothing runs until a person approves it." };
+        if (note?.available && !note.approved) return {
+            stage: 1, title: note.ready ? "Review the retirement note" : "This removal needs the standard design route",
+            description: note.ready ? "Read the exact deletion boundaries and retained fallbacks. Approval does not create work items, start coding, merge, or release."
+                : note.blockers?.join(" ") || note.reason || "This step is blocked.",
+            gate: note,
+        };
+    } else if (!feature.currentArtifacts.design) return { stage: 1, title: "Ready, not running.", description: "Your criteria are approved. Start design when you are ready; it uses Copilot usage.", action: start("design", "Run guarded design") };
+    const design = onRetirementRoute ? undefined : gates.find((entry) => entry.stage === "design");
     if (design?.available && !design.approved) {
         return {
             stage: 1,
@@ -198,10 +217,11 @@ export function nextStep(feature: FactoryFeature, gates: AvailableGate[]): NextS
             ...(!design.ready ? { action: start("design", "Run guarded design") } : {}),
         };
     }
-    if (!feature.currentArtifacts.plan) return { stage: 2, title: "Turn the design into a plan", description: "Factory will propose repository-specific work items and end for human review. No backlog is created.", action: start("plan", "Create implementation plan") };
+    if (!onRetirementRoute && !feature.currentArtifacts.plan) return { stage: 2, title: "Turn the design into a plan", description: "Factory will propose repository-specific work items and end for human review. No backlog is created.", action: start("plan", "Create implementation plan") };
     const backlog = gates.find((entry) => entry.stage === "backlog" && entry.approved && entry.ready);
-    const plan = state.artifacts.find((entry) => entry.id === feature.currentArtifacts.plan);
-    const planned = plan?.content && typeof plan.content === "object" && !Array.isArray(plan.content) ? plan.content.items : null;
+    const plan = state.artifacts.find((entry) => entry.id === basisId);
+    // The retirement route has exactly one derived execution item.
+    const planned = onRetirementRoute ? [null] : plan?.content && typeof plan.content === "object" && !Array.isArray(plan.content) ? plan.content.items : null;
     if (backlog && Array.isArray(planned) && state.operations.filter((op) => op.planId === plan!.id && op.kind === "links" && op.status === "completed").length < planned.length) {
         return { stage: 3, title: "Create the approved backlog", description: "Create and verify the approved ADO items and dependency links. No agent or coding task starts.",
             action: { label: "Create approved backlog", command: command("create_backlog") } };

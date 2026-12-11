@@ -176,6 +176,7 @@ commands route to the same core; they do not coordinate phase agents themselves.
 4. Let guarded provider adapters create/link work items and dispatch dependency-ready coding tasks with durable receipts.
 5. Monitor actual runs/PRs; post feedback only through the exact confirmed command.
 
+**Flight retirement.** For a mechanical flag removal ("Retire `<flight>` in `<repository>` using Factory's flight-retirement flow"), use the route in `.github/agents/software-factory.agent.md` and `tools/software-factory/README.md`: a short human-approved retirement note replaces the design and plan phases (no `plan_required`), while backlog/dispatch approvals, independent code review, monitoring and release controls are unchanged. Exceptions (API/IPC contract change, behavior beyond removing the switch, unresolved material decisions) use the standard route.
 Workers use domain references and schema-bound read-only contracts, never the
 user-facing entry skills. Do not run mutation subagents, legacy state writers,
 the retired plugin/VS Code extension, or a parallel dispatch script for a Factory
