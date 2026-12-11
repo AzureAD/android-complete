@@ -152,6 +152,13 @@ function formatStepActor(byVal, fallback = '') {
   return v;
 }
 
+const MCP_GROUPS = [
+  { id: 'ado', label: 'ADO', desc: 'Pipelines, builds, PRs & Test Plans' },
+  { id: 'kusto', label: 'Kusto', desc: 'Android & Authenticator telemetry' },
+  { id: 'icm', label: 'IcM', desc: 'Active incidents & primary on-call' },
+  { id: 'workiq', label: 'WorkIQ', desc: 'Calendar, mail, Teams & roster' },
+];
+
 export class ReleasesController {
   constructor({ fetchJson, onSelectReleaseView, onRunSkillInChat, onOpenModal }) {
     this.fetchJson = fetchJson;
@@ -190,6 +197,16 @@ export class ReleasesController {
     this.skillStreaming = false;
     this.skillAbortController = null;
     this.activeSkillSessionId = null;
+    this.mcpMode = localStorage.getItem('releaseConsoleMcpMode') === 'manual' ? 'manual' : 'auto';
+    let savedManualMcps = ['ado', 'icm'];
+    try {
+      const parsed = JSON.parse(localStorage.getItem('releaseConsoleManualMcps') || 'null');
+      if (Array.isArray(parsed)) {
+        savedManualMcps = parsed.filter((id) => MCP_GROUPS.some((g) => g.id === id));
+      }
+    } catch {}
+    this.manualMcps = new Set(savedManualMcps);
+    this.mcpPopoverOpen = false;
 
     this.els = {
       releaseCountBadge: document.getElementById('releaseCountBadge'),
@@ -236,6 +253,8 @@ export class ReleasesController {
       acpCloseBtn: document.getElementById('acpCloseBtn'),
       acpWideToggleBtn: document.getElementById('acpWideToggleBtn'),
       acpContextBadge: document.getElementById('acpContextBadge'),
+      acpMcpPillBtn: document.getElementById('acpMcpPillBtn'),
+      acpMcpPopover: document.getElementById('acpMcpPopover'),
       acpModelSelect: document.getElementById('acpModelSelect'),
       acpHistorySelect: document.getElementById('acpHistorySelect'),
       acpQuickBar: document.getElementById('acpQuickBar'),
@@ -2069,6 +2088,7 @@ export class ReleasesController {
             text: String(m.text || '').slice(0, 12000),
             contextLabel: m.contextLabel || '',
             modelId: m.modelId || '',
+            mcpLabel: m.mcpLabel || '',
             tools: Array.isArray(m.tools) ? m.tools.slice(-8) : [],
           })),
         }));
@@ -2233,7 +2253,113 @@ export class ReleasesController {
     };
   }
 
+  _computeAutoMcpsForSelection(sel = this._findSelection()) {
+    const chosen = new Set();
+    if (!sel) {
+      return ['ado', 'icm'];
+    }
+    if (sel.kind === 'readiness') {
+      const id = String(sel.item?.id || '').toLowerCase();
+      if (/oncall|oce|icm|incident/.test(id)) {
+        chosen.add('icm');
+        chosen.add('workiq');
+      } else if (/ccd|calendar|schedule|roster/.test(id)) {
+        chosen.add('workiq');
+        chosen.add('ado');
+      } else {
+        chosen.add('ado');
+        chosen.add('icm');
+      }
+    } else if (sel.kind === 'step' && sel.step) {
+      const p = String(sel.phase?.id || '').toLowerCase();
+      const s = String(sel.step?.id || '').toLowerCase();
+      const reqTools = Array.isArray(sel.step.required_tools) ? sel.step.required_tools : [];
+      for (const raw of reqTools) {
+        const t = String(raw || '').toLowerCase();
+        if (t === 'az') chosen.add('ado');
+        else if (t === 'kusto') chosen.add('kusto');
+        else if (t === 'icm') chosen.add('icm');
+        else if (t === 'workiq' || t === 'microsoft_teams') chosen.add('workiq');
+      }
+      if (p === 'monitor') {
+        chosen.add('kusto');
+        chosen.add('icm');
+        chosen.add('ado');
+      } else if (p === 'build_verify') {
+        if (s === 'telemetry_verify') chosen.add('kusto');
+        chosen.add('ado');
+      } else if (p === 'bug_bash') {
+        if (s === 'distribute_tests') {
+          chosen.add('ado');
+          chosen.add('workiq');
+          chosen.add('icm');
+        } else if (['send_invite', 'activate_chat', 'bugbash_updates', 'notify_native_auth'].includes(s)) {
+          chosen.add('workiq');
+          chosen.add('ado');
+        } else {
+          chosen.add('ado');
+        }
+      } else if (['ccd', 'finalize', 'rollout_start'].includes(p)) {
+        chosen.add('ado');
+      }
+    }
+    if (chosen.size === 0) {
+      chosen.add('ado');
+      chosen.add('icm');
+    }
+    return MCP_GROUPS.map((g) => g.id).filter((id) => chosen.has(id));
+  }
+
+  _renderMcpPillAndPopover(sel = this._findSelection()) {
+    const pill = this.els.acpMcpPillBtn;
+    const pop = this.els.acpMcpPopover;
+    if (!pill) return;
+    const autoIds = this._computeAutoMcpsForSelection(sel);
+    const isManual = this.mcpMode === 'manual';
+    const activeIds = isManual ? MCP_GROUPS.map((g) => g.id).filter((id) => this.manualMcps.has(id)) : autoIds;
+    const shortList = activeIds.length ? activeIds.join(', ') : 'none';
+    pill.textContent = isManual ? `🔌 Pin: ${shortList}` : `🔌 Auto: ${shortList}`;
+    pill.classList.toggle('is-manual', isManual);
+    pill.setAttribute('aria-expanded', String(this.mcpPopoverOpen));
+    pill.title = isManual
+      ? `Pinned MCP servers (${shortList}) — click to adjust or switch back to Smart Auto`
+      : `Smart Auto MCP routing for current step (${shortList}) — click to inspect or override`;
+
+    if (!pop) return;
+    pop.classList.toggle('hidden', !this.mcpPopoverOpen);
+    if (!this.mcpPopoverOpen) return;
+
+    const optionsHtml = MCP_GROUPS.map((g) => {
+      const checked = activeIds.includes(g.id);
+      return `
+        <label class="acp-mcp-option">
+          <input type="checkbox" data-mcp-toggle-id="${escapeHtml(g.id)}" ${checked ? 'checked' : ''} />
+          <span>
+            <strong>${escapeHtml(g.label)}</strong>
+            <span class="acp-mcp-option-sub">${escapeHtml(g.desc)}</span>
+          </span>
+        </label>
+      `;
+    }).join('');
+
+    pop.innerHTML = `
+      <div class="acp-mcp-mode-row">
+        <button type="button" class="acp-mcp-mode-btn ${!isManual ? 'active' : ''}" data-mcp-mode="auto">✨ Smart Auto</button>
+        <button type="button" class="acp-mcp-mode-btn ${isManual ? 'active' : ''}" data-mcp-mode="manual">🎛 Manual Pin</button>
+      </div>
+      <div class="toolbar-hint" style="margin-bottom:6px;font-size:11px">
+        ${
+          isManual
+            ? 'Pinned MCP servers stay attached on every turn until you switch back to Smart Auto.'
+            : `Auto-selected for this step (<code>${escapeHtml(shortList)}</code>) + prompt keywords. Unneeded MCPs stay off to save tokens &amp; context.`
+        }
+      </div>
+      <div>${optionsHtml}</div>
+    `;
+  }
+
   _updateCopilotContextBadge(sel) {
+    this._renderMcpPillAndPopover(sel);
     if (!this.els.acpContextBadge) return;
     const ctx = this._buildCopilotContext(sel);
     this.els.acpContextBadge.textContent = ctx.badgeText;
@@ -2429,7 +2555,9 @@ export class ReleasesController {
         return `
           <div class="acp-turn acp-turn-assistant">
             <div class="acp-turn-meta">
-              <span>Copilot${msg.modelId ? ` · ${escapeHtml(msg.modelId)}` : ''}</span>
+              <span>Copilot${msg.modelId ? ` · ${escapeHtml(msg.modelId)}` : ''}${
+                msg.mcpLabel ? ` · 🔌 ${escapeHtml(msg.mcpLabel)}` : ''
+              }</span>
               <span>${msg.streaming ? 'Running…' : 'Done'}</span>
             </div>
             ${toolsHtml}
@@ -4381,12 +4509,16 @@ export class ReleasesController {
 
     const thread = this._getCopilotThread();
     this.activeSkillSessionId = thread.sessionId || null;
-    const ctx = this._buildCopilotContext();
+    const sel = this._findSelection();
+    const ctx = this._buildCopilotContext(sel);
     const shouldAttachContext = !thread.sessionId || thread.lastContextKey !== ctx.contextKey;
     const contextSummary = shouldAttachContext ? ctx.summary : '';
     const effectiveSkill = skill || (!thread.sessionId ? 'release-orchestrator' : '');
     const selectedModel = this.els.acpModelSelect?.value || null;
     const modelId = selectedModel && selectedModel !== 'auto' ? selectedModel : null;
+    const stepRequiredTools =
+      sel?.kind === 'step' && Array.isArray(sel.step?.required_tools) ? sel.step.required_tools : [];
+    const manualMcpList = MCP_GROUPS.map((g) => g.id).filter((id) => this.manualMcps.has(id));
 
     const displayPrompt = skill ? `/${skill}${prompt ? ` ${prompt}` : ''}` : prompt;
     const label = effectiveSkill ? `/${effectiveSkill}` : 'Copilot';
@@ -4424,6 +4556,9 @@ export class ReleasesController {
           sessionId: thread.sessionId,
           modelId,
           contextSummary,
+          mcpMode: this.mcpMode,
+          manualMcps: this.mcpMode === 'manual' ? manualMcpList : undefined,
+          requiredTools: stepRequiredTools,
         }),
         signal: abortController.signal,
       });
@@ -4461,6 +4596,9 @@ export class ReleasesController {
               this.activeSkillSessionId = payload.sessionId;
             }
             if (payload.modelId) assistantMsg.modelId = payload.modelId;
+            if (Array.isArray(payload.mcpIds)) {
+              assistantMsg.mcpLabel = payload.mcpIds.length ? payload.mcpIds.join(', ') : 'none';
+            }
             thread.lastContextKey = ctx.contextKey;
             this._renderCopilotThread();
           } else if (evtName === 'session_switched' && payload.sessionId) {
@@ -5637,6 +5775,51 @@ export class ReleasesController {
     if (this.els.acpDrawerStopBtn) {
       this.els.acpDrawerStopBtn.addEventListener('click', () => {
         this.stopScopedSkill();
+      });
+    }
+
+    if (this.els.acpMcpPillBtn && this.els.acpMcpPopover) {
+      this.els.acpMcpPillBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.mcpPopoverOpen = !this.mcpPopoverOpen;
+        this._renderMcpPillAndPopover();
+      });
+
+      this.els.acpMcpPopover.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const modeBtn = e.target.closest('[data-mcp-mode]');
+        if (modeBtn) {
+          const nextMode = modeBtn.dataset.mcpMode === 'manual' ? 'manual' : 'auto';
+          if (nextMode === 'manual' && this.mcpMode === 'auto') {
+            this.manualMcps = new Set(this._computeAutoMcpsForSelection());
+            localStorage.setItem('releaseConsoleManualMcps', JSON.stringify(Array.from(this.manualMcps)));
+          }
+          this.mcpMode = nextMode;
+          localStorage.setItem('releaseConsoleMcpMode', this.mcpMode);
+          this._renderMcpPillAndPopover();
+        }
+      });
+
+      this.els.acpMcpPopover.addEventListener('change', (e) => {
+        const cb = e.target.closest('input[data-mcp-toggle-id]');
+        if (!cb) return;
+        const id = cb.dataset.mcpToggleId;
+        if (this.mcpMode === 'auto') {
+          this.manualMcps = new Set(this._computeAutoMcpsForSelection());
+          this.mcpMode = 'manual';
+          localStorage.setItem('releaseConsoleMcpMode', 'manual');
+        }
+        if (cb.checked) this.manualMcps.add(id);
+        else this.manualMcps.delete(id);
+        localStorage.setItem('releaseConsoleManualMcps', JSON.stringify(Array.from(this.manualMcps)));
+        this._renderMcpPillAndPopover();
+      });
+
+      document.addEventListener('click', () => {
+        if (this.mcpPopoverOpen) {
+          this.mcpPopoverOpen = false;
+          this._renderMcpPillAndPopover();
+        }
       });
     }
 

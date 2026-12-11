@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { resolveAgencyExecutable } from './mcp-inspector.mjs';
 
-const DISABLED_AMBIENT_MCP_SERVERS = [
+const ALL_CLI_DISABLED_MCPS = [
   'figma',
   'playwright',
   'azure-devops',
@@ -10,7 +10,123 @@ const DISABLED_AMBIENT_MCP_SERVERS = [
   's360-breeze',
   'es-chat',
   'watch',
+  'ado',
+  'kusto',
+  'icm',
+  'workiq',
+  'm365-user',
 ];
+
+export const CONSOLE_MCP_CATALOG = [
+  { id: 'ado', label: 'ADO', description: 'Pipelines, builds, PRs & Test Plans', proxies: ['ado'] },
+  { id: 'kusto', label: 'Kusto', description: 'Android & Authenticator telemetry', proxies: ['kusto'] },
+  { id: 'icm', label: 'IcM', description: 'Active incidents & primary on-call', proxies: ['icm'] },
+  { id: 'workiq', label: 'WorkIQ', description: 'Calendar, mail, Teams & roster', proxies: ['workiq', 'm365-user'] },
+];
+
+const VALID_MCP_IDS = new Set(CONSOLE_MCP_CATALOG.map((m) => m.id));
+
+/**
+ * Deterministically select the minimal set of MCP groups needed for a Release Console
+ * AI Assistance turn based on the active step's contract (`requiredTools`), phase/step,
+ * invoked skill, and prompt keywords.
+ */
+export function resolveSmartMcpSelection({
+  phase = '',
+  step = '',
+  skill = '',
+  prompt = '',
+  requiredTools = [],
+} = {}) {
+  const chosen = new Set();
+  const cleanSkill = String(skill || '').replace(/^\/+/, '').trim().toLowerCase();
+  const p = String(phase || '').trim().toLowerCase();
+  const s = String(step || '').trim().toLowerCase();
+  const text = String(prompt || '');
+
+  for (const rawTool of Array.isArray(requiredTools) ? requiredTools : []) {
+    const t = String(rawTool || '').trim().toLowerCase();
+    if (t === 'az') chosen.add('ado');
+    else if (t === 'kusto') chosen.add('kusto');
+    else if (t === 'icm') chosen.add('icm');
+    else if (t === 'workiq' || t === 'microsoft_teams' || t === 'teams' || t === 'mail' || t === 'calendar') {
+      chosen.add('workiq');
+    }
+  }
+
+  if (cleanSkill === 'kusto-analyst') {
+    chosen.add('kusto');
+  } else if (cleanSkill === 'release-monitoring-report' || cleanSkill === 'oncall-weekly-telemetry-report') {
+    chosen.add('kusto');
+    chosen.add('icm');
+    chosen.add('ado');
+  } else if (cleanSkill === 'incident-investigator' || cleanSkill === 'aria-alert-investigator') {
+    chosen.add('icm');
+    chosen.add('kusto');
+    chosen.add('ado');
+  } else if (['release-helper', 'pbi-creator', 'test-planner', 'feature-planner'].includes(cleanSkill)) {
+    chosen.add('ado');
+  }
+
+  if (p === 'readiness') {
+    if (/oncall|oce|icm|incident/.test(s)) {
+      chosen.add('icm');
+      chosen.add('workiq');
+    } else if (/ccd|calendar|schedule|roster/.test(s)) {
+      chosen.add('workiq');
+      chosen.add('ado');
+    } else {
+      chosen.add('ado');
+      chosen.add('icm');
+    }
+  } else if (p === 'monitor') {
+    chosen.add('kusto');
+    chosen.add('icm');
+    chosen.add('ado');
+  } else if (p === 'build_verify') {
+    if (s === 'telemetry_verify') chosen.add('kusto');
+    chosen.add('ado');
+  } else if (p === 'bug_bash') {
+    if (s === 'distribute_tests') {
+      chosen.add('ado');
+      chosen.add('workiq');
+      chosen.add('icm');
+    } else if (['send_invite', 'activate_chat', 'bugbash_updates', 'notify_native_auth'].includes(s)) {
+      chosen.add('workiq');
+      chosen.add('ado');
+    } else {
+      chosen.add('ado');
+    }
+  } else if (p === 'ccd' || p === 'finalize' || p === 'rollout_start') {
+    chosen.add('ado');
+  }
+
+  if (/\bkusto|telemetry|android_spans|crash(?:es)?|vitals|anr\b/i.test(text)) {
+    chosen.add('kusto');
+  }
+  if (/\bicm|incident|outage|on-?call|\boce\b|sev\s*[0-4]\b/i.test(text)) {
+    chosen.add('icm');
+  }
+  if (/\bcalendar|invite|\boof\b|out of office|teams|chat|email|mail|roster|meeting\b/i.test(text)) {
+    chosen.add('workiq');
+  }
+  if (/\bpipeline|build|mrwp|\bpr\b|pull request|test plan|suite|artifact|\bado\b|stage|flank\b/i.test(text)) {
+    chosen.add('ado');
+  }
+
+  if (chosen.size === 0) {
+    chosen.add('ado');
+    chosen.add('icm');
+  }
+
+  return CONSOLE_MCP_CATALOG.map((m) => m.id).filter((id) => chosen.has(id));
+}
+
+export function normalizeMcpSelection(mcpIds) {
+  if (!Array.isArray(mcpIds)) return [];
+  const wanted = new Set(mcpIds.map((x) => String(x || '').trim().toLowerCase()).filter((x) => VALID_MCP_IDS.has(x)));
+  return CONSOLE_MCP_CATALOG.map((m) => m.id).filter((id) => wanted.has(id));
+}
 
 /**
  * Build the prompt sent to ACP, using native `/skill-name` slash dispatch whenever
@@ -110,6 +226,7 @@ export class AgencyAcpBridge extends EventEmitter {
     this.nextRpcId = 1;
     this.pendingRpc = new Map();
     this.loadedSessions = new Set();
+    this.sessionMcpSignatures = new Map();
     this.sessionListeners = new Map();
     this.liveMcpProxies = {};
     this.availableModels = [];
@@ -130,6 +247,7 @@ export class AgencyAcpBridge extends EventEmitter {
       autoApprove: this.autoApprove,
       liveMcpProxies: { ...this.liveMcpProxies },
       availableModels: this.availableModels,
+      mcpCatalog: CONSOLE_MCP_CATALOG,
       defaultModelId: this.defaultModelId,
       availableCommandCount: this.availableCommands.length,
       warmSessionReady: Boolean(this.warmSessionPromise),
@@ -170,6 +288,7 @@ export class AgencyAcpBridge extends EventEmitter {
   async shutdown() {
     this.warmSessionPromise = null;
     this.loadedSessions.clear();
+    this.sessionMcpSignatures.clear();
     if (this.child) {
       const proc = this.child;
       this.child = null;
@@ -203,7 +322,8 @@ export class AgencyAcpBridge extends EventEmitter {
       '--no-auto-update',
       '--context',
       'long_context',
-      ...DISABLED_AMBIENT_MCP_SERVERS.flatMap((name) => ['--disable-mcp-server', name]),
+      '--disable-builtin-mcps',
+      ...ALL_CLI_DISABLED_MCPS.flatMap((name) => ['--disable-mcp-server', name]),
     ];
 
     const child = spawn(exe, args, {
@@ -260,6 +380,7 @@ export class AgencyAcpBridge extends EventEmitter {
         this.child = null;
         this.status = 'stopped';
         this.loadedSessions.clear();
+        this.sessionMcpSignatures.clear();
         this.warmSessionPromise = null;
         for (const [, pending] of this.pendingRpc) {
           pending.reject(new Error(`agency copilot --acp exited (code ${code})`));
@@ -282,6 +403,30 @@ export class AgencyAcpBridge extends EventEmitter {
     this.status = 'ready';
   }
 
+  _buildAcpMcpServers(mcpIds = ['ado', 'icm']) {
+    const cleanIds = normalizeMcpSelection(mcpIds);
+    const servers = [];
+    const seenProxies = new Set();
+    for (const id of cleanIds) {
+      const entry = CONSOLE_MCP_CATALOG.find((m) => m.id === id);
+      if (!entry) continue;
+      for (const proxyName of entry.proxies) {
+        if (seenProxies.has(proxyName)) continue;
+        const url = this.liveMcpProxies[proxyName];
+        if (url) {
+          seenProxies.add(proxyName);
+          servers.push({
+            type: 'http',
+            name: `agency-${proxyName}`,
+            url,
+            headers: [],
+          });
+        }
+      }
+    }
+    return { mcpIds: cleanIds, signature: cleanIds.join(','), mcpServers: servers };
+  }
+
   prewarmSession() {
     if (this.mockRunner) {
       return Promise.resolve({
@@ -291,19 +436,22 @@ export class AgencyAcpBridge extends EventEmitter {
       });
     }
     if (this.warmSessionPromise) return this.warmSessionPromise;
-    this.warmSessionPromise = this._createRawSession().catch((err) => {
+    this.warmSessionPromise = this._createRawSession(['ado', 'icm']).catch((err) => {
       this.warmSessionPromise = null;
       throw err;
     });
     return this.warmSessionPromise;
   }
 
-  async _createRawSession() {
+  async _createRawSession(mcpIds = ['ado', 'icm']) {
+    const { mcpIds: cleanIds, signature, mcpServers } = this._buildAcpMcpServers(mcpIds);
     if (this.mockRunner) {
       const sessionId = `mock_session_${this.nextRpcId++}`;
       this.loadedSessions.add(sessionId);
+      this.sessionMcpSignatures.set(sessionId, signature);
       return {
         sessionId,
+        mcpIds: cleanIds,
         currentModelId: this.defaultModelId,
         availableModels: this.availableModels,
       };
@@ -311,10 +459,11 @@ export class AgencyAcpBridge extends EventEmitter {
     await this.ensureStarted();
     const res = await this._rpcRequest('session/new', {
       cwd: this.getWorkspaceRoot(),
-      mcpServers: [],
+      mcpServers,
     });
     const sessionId = res.sessionId;
     this.loadedSessions.add(sessionId);
+    this.sessionMcpSignatures.set(sessionId, signature);
     if (res.models?.availableModels?.length) {
       this.availableModels = res.models.availableModels.map((m) => ({
         id: m.modelId,
@@ -327,31 +476,38 @@ export class AgencyAcpBridge extends EventEmitter {
     }
     return {
       sessionId,
+      mcpIds: cleanIds,
       currentModelId: res.models?.currentModelId || this.defaultModelId,
       availableModels: this.availableModels,
     };
   }
 
   /**
-   * Create a clean, isolated ACP session without consuming the interactive chat prewarm slot.
+   * Create a clean, isolated ACP session scoped to the requested MCP server IDs.
    */
-  async createIsolatedSession() {
-    return this._createRawSession();
+  async createIsolatedSession(mcpIds = ['ado', 'icm']) {
+    return this._createRawSession(mcpIds);
   }
 
-  async createSession() {
+  async createSession(mcpIds = ['ado', 'kusto', 'icm', 'workiq']) {
     await this.ensureStarted();
+    const { signature } = this._buildAcpMcpServers(mcpIds);
     let session;
     if (this.warmSessionPromise) {
       const pendingWarm = this.warmSessionPromise;
       this.warmSessionPromise = null;
       try {
-        session = await pendingWarm;
+        const candidate = await pendingWarm;
+        if (this.sessionMcpSignatures.get(candidate.sessionId) === signature) {
+          session = candidate;
+        } else {
+          session = await this._createRawSession(mcpIds);
+        }
       } catch {
-        session = await this._createRawSession();
+        session = await this._createRawSession(mcpIds);
       }
     } else {
-      session = await this._createRawSession();
+      session = await this._createRawSession(mcpIds);
     }
     if (!this.mockRunner) {
       setTimeout(() => {
@@ -361,23 +517,38 @@ export class AgencyAcpBridge extends EventEmitter {
     return session;
   }
 
-  async ensureSessionLoaded(sessionId) {
+  async ensureSessionLoaded(sessionId, mcpIds = null) {
     await this.ensureStarted();
-    if (this.loadedSessions.has(sessionId)) return sessionId;
+    const hasTargetMcps = Array.isArray(mcpIds);
+    const { signature, mcpServers } = this._buildAcpMcpServers(
+      hasTargetMcps ? mcpIds : ['ado', 'icm']
+    );
+    if (!sessionId) {
+      const fresh = await this._createRawSession(hasTargetMcps ? mcpIds : ['ado', 'icm']);
+      return fresh.sessionId;
+    }
+    const currentSig = this.sessionMcpSignatures.get(sessionId);
+    if (this.loadedSessions.has(sessionId) && (!hasTargetMcps || currentSig === signature)) {
+      return sessionId;
+    }
     if (this.mockRunner) {
       this.loadedSessions.add(sessionId);
+      if (hasTargetMcps || currentSig === undefined) {
+        this.sessionMcpSignatures.set(sessionId, signature);
+      }
       return sessionId;
     }
     try {
       await this._rpcRequest('session/load', {
         sessionId,
         cwd: this.getWorkspaceRoot(),
-        mcpServers: [],
+        mcpServers,
       });
       this.loadedSessions.add(sessionId);
+      this.sessionMcpSignatures.set(sessionId, signature);
       return sessionId;
     } catch {
-      const fresh = await this.createSession();
+      const fresh = await this._createRawSession(hasTargetMcps ? mcpIds : ['ado', 'icm']);
       return fresh.sessionId;
     }
   }
@@ -403,8 +574,8 @@ export class AgencyAcpBridge extends EventEmitter {
   /**
    * Stream a prompt turn on `sessionId`, calling `onEvent(evt)` for every incremental chunk/tool update.
    */
-  async streamPrompt({ sessionId, text, skill, agent, modelId, onEvent }) {
-    const activeSessionId = await this.ensureSessionLoaded(sessionId);
+  async streamPrompt({ sessionId, text, skill, agent, modelId, mcpIds = null, onEvent }) {
+    const activeSessionId = await this.ensureSessionLoaded(sessionId, mcpIds);
     if (activeSessionId !== sessionId) {
       onEvent({ type: 'session_switched', sessionId: activeSessionId });
     }
@@ -427,6 +598,7 @@ export class AgencyAcpBridge extends EventEmitter {
         skill,
         agent,
         modelId,
+        mcpIds: Array.isArray(mcpIds) ? normalizeMcpSelection(mcpIds) : null,
         onEvent,
       });
       return { sessionId: activeSessionId, ...(result || {}) };

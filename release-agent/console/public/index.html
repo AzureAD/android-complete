@@ -179,6 +179,17 @@
               <span id="acpContextBadge" class="acp-context-pill" title="Live release &amp; step context automatically attached to your prompts">No step selected</span>
             </div>
             <div class="acp-drawer-status-group">
+              <div class="acp-mcp-wrap">
+                <button
+                  id="acpMcpPillBtn"
+                  type="button"
+                  class="acp-mcp-pill"
+                  aria-haspopup="true"
+                  aria-expanded="false"
+                  title="Smart MCP tool routing (click to inspect or override active MCP servers)"
+                >🔌 Auto: ado</button>
+                <div id="acpMcpPopover" class="acp-mcp-popover hidden" role="dialog" aria-label="MCP Server Selection"></div>
+              </div>
               <select id="acpModelSelect" class="control-select control-select-xs" title="Agency Copilot model">
                 <option value="auto">Model: Auto</option>
               </select>

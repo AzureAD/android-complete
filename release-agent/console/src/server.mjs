@@ -18,6 +18,8 @@ import {
   AgencyAcpBridge,
   buildScopedSkillRunPrompt,
   extractGeneratedReportPath,
+  normalizeMcpSelection,
+  resolveSmartMcpSelection,
 } from './acp-bridge.mjs';
 import { ReleaseBridge } from './release-bridge.mjs';
 
@@ -422,6 +424,18 @@ export function createAppServer({
       const requestedSessionId = String(body.sessionId || '').trim() || null;
       const requestedModelId = String(body.modelId || '').trim() || null;
       const contextSummary = String(body.contextSummary || '').trim();
+      const mcpMode = body.mcpMode === 'manual' ? 'manual' : 'auto';
+      const requiredTools = Array.isArray(body.requiredTools) ? body.requiredTools : [];
+      const targetMcps =
+        mcpMode === 'manual'
+          ? normalizeMcpSelection(body.manualMcps)
+          : resolveSmartMcpSelection({
+              phase,
+              step,
+              skill: rawSkill,
+              prompt: rawPrompt,
+              requiredTools,
+            });
 
       if (!rawSkill && !rawPrompt) {
         return sendJson(res, 400, { error: 'skill or prompt is required' });
@@ -481,13 +495,15 @@ export function createAppServer({
 
       try {
         if (!activeSessionId) {
-          const isolatedSession = await bridge.createIsolatedSession();
+          const isolatedSession = await bridge.createIsolatedSession(targetMcps);
           activeSessionId = isolatedSession.sessionId;
         }
         if (clientCancelled) return;
         writeSse('started', {
           sessionId: activeSessionId,
           modelId: requestedModelId || bridge.defaultModelId || null,
+          mcpMode,
+          mcpIds: targetMcps,
           releaseId,
           phase,
           step,
@@ -506,6 +522,7 @@ export function createAppServer({
             text: scopedPrompt,
             skill: null, // `scopedPrompt` already starts with `/<skill> ...`
             modelId: modId,
+            mcpIds: targetMcps,
             onEvent: (evt) => {
               if (evt.type === 'session_switched' && evt.sessionId) {
                 activeSessionId = evt.sessionId;
@@ -551,7 +568,7 @@ export function createAppServer({
         if (!clientCancelled && isContextBudgetOverflow(firstPassText)) {
           fullText = '';
           const fallbackModel = 'claude-sonnet-5.5';
-          const freshSession = await bridge.createIsolatedSession();
+          const freshSession = await bridge.createIsolatedSession(targetMcps);
           activeSessionId = freshSession.sessionId;
           writeSse('session_switched', { sessionId: activeSessionId, modelId: fallbackModel });
           writeSse('chunk', {

@@ -13,7 +13,7 @@ import {
   computeSchedulerTiming,
   diffSnapshotsForAlerts,
 } from '../src/release-bridge.mjs';
-import { AgencyAcpBridge } from '../src/acp-bridge.mjs';
+import { AgencyAcpBridge, resolveSmartMcpSelection } from '../src/acp-bridge.mjs';
 import { createAppServer } from '../src/server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -774,6 +774,86 @@ test('/api/releases/:id/skill-cancel aborts active ACP session and /skill-run au
     assert.match(sseText, /event: session_switched/);
     assert.match(sseText, /Recovered cleanly on long-context session/);
     assert.doesNotMatch(sseText, /Warning: Static system messages/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await Promise.allSettled([acpBridge.shutdown(), releaseBridge.shutdown()]);
+  }
+});
+
+test('resolveSmartMcpSelection scopes MCPs per step/skill/prompt and /skill-run honors auto vs manual MCP pin', async () => {
+  assert.deepEqual(
+    resolveSmartMcpSelection({ phase: 'build_verify', step: 'mrwp_ecs', requiredTools: ['az'] }),
+    ['ado']
+  );
+  assert.deepEqual(
+    resolveSmartMcpSelection({ phase: 'build_verify', step: 'telemetry_verify', requiredTools: ['kusto'] }),
+    ['ado', 'kusto']
+  );
+  assert.deepEqual(
+    resolveSmartMcpSelection({ phase: 'bug_bash', step: 'activate_chat', requiredTools: ['workiq', 'microsoft_teams'] }),
+    ['ado', 'workiq']
+  );
+  assert.deepEqual(
+    resolveSmartMcpSelection({ phase: 'monitor', step: 'prod_25_play_store', skill: 'release-monitoring-report' }),
+    ['ado', 'kusto', 'icm']
+  );
+  assert.deepEqual(
+    resolveSmartMcpSelection({ phase: 'ccd', step: 'localization', prompt: 'Any active Sev2 IcM incident?' }),
+    ['ado', 'icm']
+  );
+
+  const runsRoot = await resetScratchDir('smart-mcp-routing');
+  const seenMcpIds = [];
+  const acpBridge = new AgencyAcpBridge({
+    getWorkspaceRoot: () => path.resolve(__dirname, '..', '..', '..'),
+    mockRunner: async ({ mcpIds, onEvent }) => {
+      seenMcpIds.push(mcpIds);
+      onEvent({
+        type: 'session_update',
+        update: { sessionUpdate: 'agent_message_chunk', content: { text: 'OK' } },
+      });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  const releaseBridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => path.resolve(__dirname, '..', '..'),
+    getRunsRoot: () => runsRoot,
+    rpcHandler: async () => ({ ok: true }),
+  });
+  await releaseBridge.start({ enableWatcher: false, enableScheduler: false });
+
+  const { server } = createAppServer({ acpBridge, releaseBridge });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const autoSse = await fetch(`${baseUrl}/api/releases/2026-12/skill-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Check build logs',
+        phase: 'build_verify',
+        step: 'mrwp_ecs',
+        mcpMode: 'auto',
+        requiredTools: ['az'],
+      }),
+    }).then((r) => r.text());
+    assert.match(autoSse, /"mcpMode":"auto","mcpIds":\["ado"\]/);
+    assert.deepEqual(seenMcpIds[0], ['ado']);
+
+    const manualSse = await fetch(`${baseUrl}/api/releases/2026-12/skill-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Query Kusto & check calendar',
+        phase: 'build_verify',
+        step: 'mrwp_ecs',
+        mcpMode: 'manual',
+        manualMcps: ['kusto', 'workiq', 'figma'],
+      }),
+    }).then((r) => r.text());
+    assert.match(manualSse, /"mcpMode":"manual","mcpIds":\["kusto","workiq"\]/);
+    assert.deepEqual(seenMcpIds[1], ['kusto', 'workiq']);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await Promise.allSettled([acpBridge.shutdown(), releaseBridge.shutdown()]);

@@ -849,12 +849,16 @@ export class ReleaseBridge extends EventEmitter {
     try {
       await Promise.race([
         (async () => {
-          const session = await this.acpBridge.createSession();
+          const session =
+            typeof this.acpBridge.createIsolatedSession === 'function'
+              ? await this.acpBridge.createIsolatedSession(['ado'])
+              : await this.acpBridge.createSession();
           sessionId = session?.sessionId || null;
           if (!sessionId) return;
           await this.acpBridge.streamPrompt({
             sessionId,
             text: promptText,
+            mcpIds: ['ado'],
             onEvent: (evt) => {
               if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
                 collected += evt.update.content?.text || '';
