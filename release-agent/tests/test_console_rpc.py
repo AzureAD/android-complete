@@ -114,12 +114,16 @@ def test_board_snapshot_top_cards_octagon_gate_and_phase_colors():
 
     tc = snap["top_cards"]
     assert tc["orchestrator_pipeline"]["primary"] == "#1084421"
+    assert tc["orchestrator_pipeline"]["chip"]["text"] == "Parked (Remove RC Tags)"
     assert tc["mrwp"]["version_n"] == "14.2.0"
     assert "ECS #1084810" in tc["mrwp"]["ecs"]["label"]
     assert "Local #1084814" in tc["mrwp"]["local"]["label"]
     assert tc["auth_build_ecs"]["primary"] == "#1084990"
     assert tc["auth_ui_testing"]["primary"] == "#1085019"
     assert tc["auth_ui_testing"]["chip"]["tone"] == "danger"
+    assert tc["bug_bash_suites"]["chip"]["text"] == "Pending"
+    assert tc["bug_bash_suites"]["broker"]["label"] == "Broker: Pending"
+    assert tc["bug_bash_suites"]["auth"]["label"] == "Auth: Pending"
     vers = {i["name"]: i["version"] for i in tc["sdk_versions"]["items"]}
     assert vers == {
         "Broker": "14.2.0",
@@ -127,6 +131,33 @@ def test_board_snapshot_top_cards_octagon_gate_and_phase_colors():
         "Common": "4.22.0",
         "Auth App": "6.2612.0412",
     }
+
+    # Verify boolean `parked=True` renders "Parked" (never "Parked (True)") and Bug Bash suites populate
+    st.pipeline_runs["orchestrator"]["parked"] = True
+    st.set_step("bug_bash", "clone_plans_broker", StepState(status="done", data={"plan_id": 3848674}))
+    st.set_step(
+        "bug_bash",
+        "clone_plans_auth",
+        StepState(
+            status="done",
+            data={
+                "plan_id": 714514,
+                "suite_id": 3848787,
+                "manual_suite_id": 3848795,
+                "automated_suite_id": 3848797,
+            },
+        ),
+    )
+    st.set_step("bug_bash", "ui_test_status", StepState(status="done"))
+    snap_bb = board_view.build_board_snapshot(Orchestrator(CONFIG, st, as_of=date(2026, 12, 10)))
+    tc_bb = snap_bb["top_cards"]
+    assert tc_bb["orchestrator_pipeline"]["chip"]["text"] == "Parked"
+    assert tc_bb["bug_bash_suites"]["chip"]["text"] == "Results Filled"
+    assert tc_bb["bug_bash_suites"]["broker"]["label"] == "Broker #3848674 ↗"
+    assert "planId=3848674" in tc_bb["bug_bash_suites"]["broker"]["url"]
+    assert tc_bb["bug_bash_suites"]["auth"]["label"] == "Auth #3848787 ↗"
+    assert "suiteId=3848787" in tc_bb["bug_bash_suites"]["auth"]["url"]
+    assert "sub_links" not in tc_bb["bug_bash_suites"]
 
     p2 = next(p for p in snap["phases"] if p["id"] == "build_verify")
     ui_step = next(s for s in p2["steps"] if s["id"] == "auth_ecs_ui")

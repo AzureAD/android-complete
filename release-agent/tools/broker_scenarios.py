@@ -422,7 +422,7 @@ def _pin_suite_configs(pid, sid, configs, identity, record, checkpoint, timeout,
             checkpoint()
 
         _locked(_mark_applied)
-        from orchestrator.progress_log import emit_progress
+        from tools.progress_log import emit_progress
         emit_progress(f"Broker plan {pid}: pinned configs {configs} on suite {sid}")
 
 
@@ -561,7 +561,7 @@ def build(dest_name, source, description, record, checkpoint, timeout=120, *, ma
 
             for key, name, _configs, _native, _body, sid, _just_created in wave_items:
                 suites[key] = sid
-                from orchestrator.progress_log import emit_progress
+                from tools.progress_log import emit_progress
                 emit_progress(f"Broker plan {pid}: suite '{name}' ready (id={sid})")
             checkpoint()
 
@@ -617,7 +617,7 @@ def build(dest_name, source, description, record, checkpoint, timeout=120, *, ma
                     if not saved or saved["status"] != "applied":
                         record["operations"][pkey] = {"status": "applied", "sha256": digest(pin_body)}
                         any_pin_saved = True
-                        from orchestrator.progress_log import emit_progress
+                        from tools.progress_log import emit_progress
                         emit_progress(f"Broker plan {pid}: pinned configs {configs} on suite {sid}")
                 if any_pin_saved:
                     checkpoint()
@@ -670,7 +670,7 @@ def build(dest_name, source, description, record, checkpoint, timeout=120, *, ma
                     cid = positive_id(receipt["id"])
                     ledger[ckey].update(status="created", id=cid)
                     resolved_case_ids[rkey] = cid
-                    from orchestrator.progress_log import emit_progress
+                    from tools.progress_log import emit_progress
                     emit_progress(f"Broker plan {pid}: created failure case #{cid}")
                 checkpoint()
 
@@ -727,7 +727,7 @@ def build(dest_name, source, description, record, checkpoint, timeout=120, *, ma
                 if ledger[mkey]["status"] != "applied":
                     ledger[mkey]["status"] = "applied"
                     any_membership_applied = True
-                    from orchestrator.progress_log import emit_progress
+                    from tools.progress_log import emit_progress
                     emit_progress(f"Broker plan {pid}: added {len(pairs)} test point(s) to suite {sid}", level="ok")
             if any_membership_applied:
                 checkpoint()

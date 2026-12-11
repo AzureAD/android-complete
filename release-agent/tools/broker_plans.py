@@ -282,7 +282,7 @@ def ensure_plan(release_id, name, record, checkpoint, *, stored_id=MISSING_ID,
                 selected_id=None, reason="", area_path=None, allow_create=True, timeout=120,
                 rc=None, prepared_source=None, expected_identity=None, now=None):
     """Reuse a bound plan or discover exactly one; only a fresh intent can POST a plan."""
-    from orchestrator.progress_log import emit_progress
+    from tools.progress_log import emit_progress
     now = now or (lambda: datetime.now(timezone.utc))
     expected = deepcopy(expected_identity or identity(release_id, name))
     if not _runtime_matches(expected):

@@ -23,6 +23,7 @@ from orchestrator.handler_contracts import HookRole
 from orchestrator.release_contract import HoldKind
 from orchestrator.workflow import StepKind
 from tools import pipelines as P
+from tools import testplans as TP
 from tools.coordinates import coords
 
 
@@ -124,10 +125,12 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
 
     # 1. Release Orchestrator Pipeline
     orch_id = str(final_run.get("orchestrator_run_id") or orch_run.get("run_id") or "").strip() or None
+    parked_val = orch_run.get("parked")
     if final_run.get("orchestrator_run_id") and selection.phase("finalize").complete:
         orch_chip = {"text": "Finalized", "tone": "ok"}
-    elif orch_id and orch_run.get("parked"):
-        orch_chip = {"text": f"Parked ({orch_run.get('parked')})", "tone": "ok"}
+    elif orch_id and parked_val:
+        parked_txt = f"Parked ({parked_val})" if isinstance(parked_val, str) and parked_val.strip() else "Parked"
+        orch_chip = {"text": parked_txt, "tone": "ok"}
     elif orch_id:
         orch_chip = {"text": "Active", "tone": "active"}
     else:
@@ -232,7 +235,77 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         "sub": " · ".join(suite_parts) if suite_parts else (ui_rec.note[:48] if ui_rec.note else "Depends on Auth ECS"),
     }
 
-    # 5. SDK & App Versions (Broker, MSAL, Common, Auth App)
+    # 5. Bug Bash Test Suites (Broker Test Plan + Authenticator Release/Manual/Automated Suites)
+    broker_rec = st.get_step("bug_bash", "clone_plans_broker")
+    broker_data = broker_rec.data if isinstance(broker_rec.data, dict) else {}
+    broker_plan_id = broker_data.get("plan_id")
+    broker_url = TP.plan_web_url(broker_plan_id) if broker_plan_id else None
+    if not broker_url and broker_rec.links:
+        broker_url = next((l.get("url") for l in broker_rec.links if isinstance(l, dict) and l.get("url")), None)
+    if broker_plan_id:
+        bb_broker_chip = {
+            "label": f"Broker #{broker_plan_id} ↗",
+            "tone": "danger" if broker_rec.status == "blocked" else "ok",
+            "url": broker_url,
+        }
+    elif broker_rec.status == "blocked":
+        bb_broker_chip = {"label": "Broker: Blocked", "tone": "danger", "url": None}
+    elif broker_rec.status in ("running", "in_flight"):
+        bb_broker_chip = {"label": "Broker: Cloning…", "tone": "active", "url": None}
+    else:
+        bb_broker_chip = {"label": "Broker: Pending", "tone": "muted", "url": None}
+
+    auth_rec = st.get_step("bug_bash", "clone_plans_auth")
+    auth_data = auth_rec.data if isinstance(auth_rec.data, dict) else {}
+    auth_plan_id = auth_data.get("plan_id") or TP.AUTH_PLAN
+    auth_suite_id = auth_data.get("suite_id")
+    auth_suite_url = TP.plan_web_url(auth_plan_id, auth_suite_id) if auth_suite_id else None
+    if not auth_suite_url and auth_rec.links:
+        auth_suite_url = next((l.get("url") for l in auth_rec.links if isinstance(l, dict) and l.get("url")), None)
+    if auth_suite_id:
+        bb_auth_chip = {
+            "label": f"Auth #{auth_suite_id} ↗",
+            "tone": "danger" if auth_rec.status == "blocked" else "ok",
+            "url": auth_suite_url,
+        }
+    elif auth_rec.status == "blocked":
+        bb_auth_chip = {"label": "Auth: Blocked", "tone": "danger", "url": None}
+    elif auth_rec.status in ("running", "in_flight"):
+        bb_auth_chip = {"label": "Auth: Creating…", "tone": "active", "url": None}
+    else:
+        bb_auth_chip = {"label": "Auth: Pending", "tone": "muted", "url": None}
+
+    bb_phase_def = orch.workflow.phase("bug_bash")
+    bb_statuses = [st.get_step("bug_bash", s.id).status for s in (bb_phase_def.steps if bb_phase_def else [])]
+    upd_rec = st.get_step("bug_bash", "bugbash_updates")
+    upd_data = upd_rec.data if isinstance(upd_rec.data, dict) else {}
+    bb_done, bb_total = upd_data.get("done"), upd_data.get("total")
+    ui_fill_rec = st.get_step("bug_bash", "ui_test_status")
+    if bb_phase_def and selection.phase("bug_bash").complete:
+        bb_chip = {"text": "Signed Off", "tone": "ok"}
+    elif any(x == "blocked" for x in bb_statuses):
+        bb_chip = {"text": "Blocked", "tone": "danger"}
+    elif isinstance(bb_done, int) and isinstance(bb_total, int) and bb_total > 0:
+        bb_chip = {"text": f"{bb_done}/{bb_total} Done", "tone": "ok" if bb_done >= bb_total else "active"}
+    elif ui_fill_rec.status == "done":
+        bb_chip = {"text": "Results Filled", "tone": "ok"}
+    elif broker_plan_id and auth_suite_id:
+        bb_chip = {"text": "Suites Ready", "tone": "ok"}
+    elif broker_plan_id or auth_suite_id or any(x in ("running", "in_flight") for x in bb_statuses):
+        bb_chip = {"text": "In Progress", "tone": "active"}
+    else:
+        bb_chip = {"text": "Pending", "tone": "muted"}
+
+    card_bug_bash = {
+        "id": "bug_bash_suites",
+        "title": "Bug Bash Test Suites",
+        "chip": bb_chip,
+        "broker": bb_broker_chip,
+        "auth": bb_auth_chip,
+        "sub": "Awaiting Phase 3" if not (broker_plan_id or auth_suite_id) else "",
+    }
+
+    # 6. SDK & App Versions (Broker, MSAL, Common, Auth App)
     card_versions = {
         "id": "sdk_versions",
         "title": "SDK & App Versions",
@@ -244,7 +317,7 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         ],
     }
 
-    # 6. Play Store Rollout
+    # 7. Play Store Rollout
     ring_defs = [
         ("Beta", [("rollout_start", "beta_play_store"), ("monitor", "bake_beta")]),
         ("5%", [("monitor", "prod_5_play_store"), ("monitor", "bake_prod_5")]),
@@ -302,6 +375,7 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         "mrwp": card_mrwp,
         "auth_build_ecs": card_auth_build,
         "auth_ui_testing": card_auth_ui,
+        "bug_bash_suites": card_bug_bash,
         "sdk_versions": card_versions,
         "play_rollout": card_rollout,
     }

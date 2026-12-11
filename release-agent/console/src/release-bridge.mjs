@@ -402,7 +402,6 @@ const LONG_RUNNING_RPC_METHODS = new Set([
   'drain',
   'finalize_drain',
   'diagnose_step',
-  'audit_release',
   'execute_unblock',
   'verify_readiness',
   'attest_readiness',
@@ -470,8 +469,6 @@ export class ReleaseBridge extends EventEmitter {
     this.schedulerTimer = null;
     this.schedulerTickInFlight = false;
     this.keepAwakeProc = null;
-    this.auditCache = new Map();
-    this.aiAuditor = null;
     this.inFlightDrains = new Map();
     this._lastProgressAt = 0;
     this.schedulerState = {
@@ -1062,202 +1059,8 @@ export class ReleaseBridge extends EventEmitter {
     return null;
   }
 
-  _actionDedupeKey(action) {
-    const clean = this._sanitizeUnblockAction(action);
-    if (!clean) return null;
-    return `${clean.type}:${clean.phase || ''}:${clean.step || ''}:${clean.url || ''}`;
-  }
-
-  _parseAiAuditJson(rawText) {
-    const text = String(rawText || '').trim();
-    if (!text) return null;
-    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    const candidate = fenced ? fenced[1].trim() : text;
-    const start = candidate.indexOf('{');
-    const end = candidate.lastIndexOf('}');
-    if (start === -1 || end <= start) return null;
-    try {
-      const parsed = JSON.parse(candidate.slice(start, end + 1));
-      return parsed && typeof parsed === 'object' ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-
-  async _runAiAuditPrompt(promptText, release) {
-    if (typeof this.aiAuditor === 'function') {
-      return this.aiAuditor({ release, prompt: promptText });
-    }
-    if (!this.acpBridge || !promptText) return null;
-    let sessionId = null;
-    let collected = '';
-    let timer = null;
-    const timeoutMs = Math.min(this.aiDiagnosisTimeoutMs || 180_000, 180_000);
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        if (sessionId) this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
-        reject(new Error(`AI health audit timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    });
-    try {
-      await Promise.race([
-        (async () => {
-          const session = await this.acpBridge.createSession();
-          sessionId = session?.sessionId || null;
-          if (!sessionId) return;
-          await this.acpBridge.streamPrompt({
-            sessionId,
-            text: promptText,
-            onEvent: (evt) => {
-              if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
-                collected += evt.update.content?.text || '';
-              } else if (evt?.type === 'chunk' && typeof evt.text === 'string') {
-                collected += evt.text;
-              }
-            },
-          });
-        })(),
-        timeoutPromise,
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-    if (!sessionId) return null;
-    return this._parseAiAuditJson(collected);
-  }
-
-  getCachedAudit(release) {
-    return this.auditCache.get(release) || null;
-  }
-
   /**
-   * Run Copilot AI semantic Health Audit for a release (no hardcoded deterministic checks).
-   * Caches and broadcasts `audit_update` over SSE so Release Console stays updated.
-   */
-  async auditRelease(release, { trigger = 'manual' } = {}) {
-    if (!(this.acpBridge || this.aiAuditor)) {
-      return { ok: false, error: 'Copilot AI bridge is not available' };
-    }
-    if (trigger === 'manual') this.activeUserActions += 1;
-    const startedMs = Date.now();
-    this.emitLog(
-      'info',
-      'audit',
-      `Running Copilot AI Health Audit (${trigger})…`,
-      `release=${release}`
-    );
-    try {
-      const res = await this.call('audit_release', { release }, { emitUpdates: false });
-      if (!res?.ok || !res?.audit?.ai_prompt) {
-        return { ok: false, error: res?.error || 'Could not collect release audit context' };
-      }
-      const promptText = res.audit.ai_prompt;
-      const audit = {
-        release_id: release,
-        audited_at: res.audit.audited_at || new Date().toISOString(),
-        healthy: true,
-        counts: { critical: 0, warning: 0, info: 0 },
-        summary: '',
-        ai_summary: '',
-        ai_action: null,
-        findings: [],
-        ai_used: false,
-        ai_error: null,
-        trigger,
-      };
-
-      try {
-        const aiPayload = await this._runAiAuditPrompt(promptText, release);
-        if (aiPayload && typeof aiPayload === 'object') {
-          audit.ai_used = true;
-          if (typeof aiPayload.summary === 'string' && aiPayload.summary.trim()) {
-            audit.ai_summary = aiPayload.summary.trim();
-          }
-          const findings = [];
-          const seenIds = new Set();
-          const seenKeys = new Set();
-          for (const raw of Array.isArray(aiPayload.findings) ? aiPayload.findings : []) {
-            if (!raw || typeof raw !== 'object') continue;
-            const title = String(raw.title || '').trim();
-            const detail = String(raw.detail || '').trim();
-            if (!title || !detail) continue;
-            const phase = raw.phase ? String(raw.phase).trim() : null;
-            const step = raw.step ? String(raw.step).trim() : null;
-            const id = String(raw.id || `ai_${findings.length + 1}`).trim();
-            const key = `${phase || ''}:${step || ''}:${title.toLowerCase()}`;
-            if (seenIds.has(id) || seenKeys.has(key)) continue;
-            seenIds.add(id);
-            seenKeys.add(key);
-            const sev = ['critical', 'warning', 'info'].includes(String(raw.severity || '').toLowerCase())
-              ? String(raw.severity).toLowerCase()
-              : 'warning';
-            findings.push({
-              id,
-              severity: sev,
-              phase,
-              step,
-              title,
-              detail,
-              source: 'copilot',
-              unblock_action: this._sanitizeUnblockAction(raw.unblock_action),
-            });
-          }
-          const rank = { critical: 0, warning: 1, info: 2 };
-          findings.sort((a, b) => (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9));
-
-          // Deduplicate top-level AI recommended_action against finding buttons.
-          let aiAction = this._sanitizeUnblockAction(aiPayload.recommended_action);
-          if (aiAction) {
-            const targetKey = this._actionDedupeKey(aiAction);
-            for (const f of findings) {
-              if (f.unblock_action && this._actionDedupeKey(f.unblock_action) === targetKey) {
-                if (aiAction.reload_worker_first && !f.unblock_action.reload_worker_first) {
-                  f.unblock_action.reload_worker_first = true;
-                }
-                aiAction = null;
-                break;
-              }
-            }
-          }
-          audit.ai_action = aiAction;
-          audit.findings = findings;
-          const crit = findings.filter((f) => f.severity === 'critical').length;
-          const warn = findings.filter((f) => f.severity === 'warning').length;
-          const info = findings.filter((f) => f.severity === 'info').length;
-          audit.counts = { critical: crit, warning: warn, info };
-          audit.healthy = crit === 0 && warn === 0;
-          if (crit) {
-            audit.summary = `${crit} critical issue(s) flagged by Copilot AI` + (warn ? ` (${warn} warning)` : '');
-          } else if (warn) {
-            audit.summary = `${warn} warning(s) flagged by Copilot AI`;
-          } else {
-            audit.summary = audit.ai_summary || 'Copilot AI Audit: Release looks healthy.';
-          }
-        } else {
-          audit.ai_error = 'Copilot AI did not return a valid JSON audit response';
-        }
-      } catch (err) {
-        audit.ai_error = String(err?.message || err);
-      }
-
-      this.auditCache.set(release, audit);
-      this.emit('audit_update', { releaseId: release, trigger, audit });
-      this.emitLog(
-        audit.ai_error ? 'warn' : audit.healthy ? 'ok' : audit.counts?.critical ? 'error' : 'warn',
-        'audit',
-        `Copilot AI Audit (${((Date.now() - startedMs) / 1000).toFixed(1)}s): ${audit.ai_error || audit.summary}`,
-        `release=${release}`
-      );
-      return { ok: !audit.ai_error, ...(audit.ai_error ? { error: audit.ai_error } : {}), audit };
-    } finally {
-      if (trigger === 'manual') {
-        this.activeUserActions = Math.max(0, this.activeUserActions - 1);
-      }
-    }
-  }
-
-  /**
-   * Execute an allowlisted unblock action and clear any resolved/stale cached audit.
+   * Execute an allowlisted console-action / unblock action from AI Assistance.
    */
   async executeUnblock(release, action) {
     const clean = this._sanitizeUnblockAction(action);
@@ -1270,34 +1073,26 @@ export class ReleaseBridge extends EventEmitter {
       await this.restart();
       notes.push('Reloaded Python worker.');
       if (clean.type === 'restart_worker') {
-        this.auditCache.delete(release);
-        this.emit('audit_update', { releaseId: release, trigger: 'post_unblock', audit: null });
         const snapRes = await this.call('snapshot', { release }, { emitUpdates: true });
         return {
           ok: true,
           notes,
           snapshot: snapRes?.snapshot || null,
-          audit: null,
         };
       }
     }
     if (clean.type === 'drain') {
       const drainRes = await this.call('drain', { release, deliver: true });
-      this.auditCache.delete(release);
-      this.emit('audit_update', { releaseId: release, trigger: 'post_unblock', audit: null });
       return {
         ...drainRes,
         notes: [...notes, ...(drainRes?.notes || [])],
-        audit: null,
       };
     }
     const res = await this.call('execute_unblock', { release, action: clean });
     if (notes.length) {
       res.notes = [...notes, ...(res?.notes || [])];
     }
-    this.auditCache.delete(release);
-    this.emit('audit_update', { releaseId: release, trigger: 'post_unblock', audit: null });
-    return { ...res, audit: null };
+    return res;
   }
 
   /**
@@ -1795,14 +1590,6 @@ export class ReleaseBridge extends EventEmitter {
           release_id: rel.release_id,
           ok: Boolean(drainRes?.ok),
         });
-        // Run periodic Copilot AI Health Audit after each scheduled drain when AI is available.
-        if (this.acpBridge || this.aiAuditor) {
-          try {
-            await this.auditRelease(rel.release_id, { trigger: 'scheduled' });
-          } catch {
-            // Best-effort periodic audit; never fail the scheduled tick.
-          }
-        }
       }
 
       this.schedulerState.lastSlotKey = timing.dueSlotKey;
@@ -1823,7 +1610,7 @@ export class ReleaseBridge extends EventEmitter {
   async restart() {
     await this.stopWorker();
     await this.ensureWorker();
-    if (this.watchedPath !== this.getRunsRoot()) {
+    if (this.watchedPath && this.watchedPath !== this.getRunsRoot()) {
       await this.startWatcher();
     }
   }

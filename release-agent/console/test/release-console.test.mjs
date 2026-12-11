@@ -929,97 +929,54 @@ test('ReleaseBridge auto-runs 3-section Copilot AI Failure Triage on rc_report_g
   bridge.activeUserActions = 0;
 });
 
-test('ReleaseBridge auditRelease runs Copilot AI audit, emits operation logs, and executes allowlisted unblock actions', async () => {
-  const scratchRoot = await resetScratchDir('ai-health-audit');
+test('ReleaseBridge executeUnblock enforces strict allowlist and supports reload_worker_first', async () => {
+  const scratchRoot = await resetScratchDir('ai-unblock-actions');
+  const calls = [];
   const logs = [];
   const bridge = new ReleaseBridge({
     getReleaseAgentRoot: () => scratchRoot,
     getRunsRoot: () => scratchRoot,
     rpcHandler: async (method, params) => {
-      if (method === 'audit_release') {
-        return {
-          ok: true,
-          audit: {
-            release_id: params.release,
-            audited_at: '2026-12-10T22:00:00Z',
-            healthy: true,
-            counts: { critical: 0, warning: 0, info: 0 },
-            summary: 'Release state looks healthy',
-            findings: [],
-            ai_prompt: 'RELEASE STATE JSON: {}',
-          },
-        };
-      }
+      calls.push({ method, params });
       if (method === 'execute_unblock') {
         return {
           ok: true,
           notes: ['Unblocked'],
-          audit: {
-            release_id: params.release,
-            audited_at: '2026-12-10T22:01:00Z',
-            healthy: true,
-            counts: { critical: 0, warning: 0, info: 0 },
-            summary: 'Clean after unblock',
-            findings: [],
-          },
+          snapshot: { release_id: params.release, phases: [] },
         };
       }
-      return { ok: true };
+      if (method === 'snapshot') {
+        return { ok: true, snapshot: { release_id: params.release, phases: [] } };
+      }
+      return { ok: true, snapshot: { release_id: params.release, phases: [] } };
     },
-  });
-  bridge.aiAuditor = async () => ({
-    summary: '1 retry loop detected',
-    recommended_action: { type: 'drain', reload_worker_first: true, label: 'Reload & Drain' },
-    findings: [
-      {
-        id: 'ai_loop',
-        severity: 'warning',
-        phase: 'bug_bash',
-        step: 'clone_plans_broker',
-        title: 'Repeated timeout',
-        detail: 'Step timed out twice',
-        unblock_action: { type: 'drain', label: 'Run Drain' },
-      },
-    ],
   });
   bridge.on('operation_log', (entry) => logs.push(entry));
 
-  const res = await bridge.auditRelease('2026-12-07', { includeAi: true, trigger: 'manual' });
-  assert.equal(res.ok, true);
-  assert.equal(res.audit.ai_used, true);
-  assert.equal(res.audit.findings.length, 1);
-  assert.equal(res.audit.findings[0].unblock_action.type, 'drain');
-  // Duplicate recommended_action is suppressed and upgrades reload_worker_first on the existing finding!
-  assert.equal(res.audit.ai_action, null);
-  assert.equal(res.audit.findings[0].unblock_action.reload_worker_first, true);
-
-  // Distinct recommended_action is preserved on audit.ai_action
-  bridge.aiAuditor = async () => ({
-    summary: 'Stale worker modules suspected',
-    recommended_action: { type: 'restart_worker', label: 'Reload Python Worker' },
-    findings: [],
+  const unblockedDrain = await bridge.executeUnblock('2026-12-07', {
+    type: 'drain',
+    reload_worker_first: true,
+    label: 'Reload & Drain',
   });
-  const resDistinct = await bridge.auditRelease('2026-12-07', { trigger: 'manual' });
-  assert.equal(resDistinct.audit.ai_action?.type, 'restart_worker');
-  assert.ok(logs.some((l) => l.source === 'audit' && /Running Copilot AI Health Audit/.test(l.message)));
-  assert.ok(logs.some((l) => l.source === 'audit' && /Copilot AI Audit \(/.test(l.message)));
-
-  const unblockedDrain = await bridge.executeUnblock('2026-12-07', { type: 'drain', label: 'Run Drain' });
   assert.equal(unblockedDrain.ok, true);
-  assert.equal(unblockedDrain.audit, null);
-  assert.equal(bridge.getCachedAudit('2026-12-07'), null);
+  assert.ok(unblockedDrain.notes.includes('Reloaded Python worker.'));
+  assert.ok(logs.some((l) => l.source === 'rpc' && /Reloading warm Python console-rpc worker/.test(l.message)));
 
-  const unblockedRerun = await bridge.executeUnblock('2026-12-07', {
-    type: 'rerun_step',
+  const unblockedRetry = await bridge.executeUnblock('2026-12-07', {
+    type: 'retry_step',
     phase: 'bug_bash',
-    step: 'ui_test_status',
-    label: 'Rerun ui_test_status',
+    step: 'clone_plans_broker',
+    label: 'Retry clone_plans_broker',
   });
-  assert.equal(unblockedRerun.ok, true);
-  assert.equal(unblockedRerun.audit, null);
+  assert.equal(unblockedRetry.ok, true);
+  assert.ok(calls.some((c) => c.method === 'execute_unblock' && c.params.action.type === 'retry_step'));
+
+  const restartedOnly = await bridge.executeUnblock('2026-12-07', { type: 'restart_worker' });
+  assert.equal(restartedOnly.ok, true);
 
   const rejected = await bridge.executeUnblock('2026-12-07', { type: 'shell', cmd: 'bad' });
   assert.equal(rejected.ok, false);
+  await bridge.shutdown();
 });
 
 

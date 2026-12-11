@@ -1032,23 +1032,23 @@ body {
   flex-wrap: wrap;
 }
 
-/* Top 6 Telemetry, Pipeline & Version Strip */
+/* Top 7 Telemetry, Pipeline, Bug Bash Suites & Version Strip */
 .artifact-strip {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 9px;
-  padding: 10px 20px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 16px;
   border-bottom: 1px solid var(--border-subtle);
   background: #0d1322;
 }
 
-@media (max-width: 1440px) {
+@media (max-width: 1620px) {
   .artifact-strip {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 980px) {
   .artifact-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1992,6 +1992,13 @@ a.mini-chip:hover {
   display: none;
 }
 
+.acp-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .acp-saved-reports {
   display: flex;
   align-items: center;
@@ -2906,105 +2913,7 @@ code {
   filter: brightness(1.15);
 }
 
-/* Copilot Release Health Auditor */
-.health-audit-panel {
-  margin-bottom: 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  overflow: hidden;
-}
-
-.health-audit-panel.audit-critical {
-  border-color: rgba(248, 113, 113, 0.55);
-  background: rgba(127, 29, 29, 0.16);
-}
-
-.health-audit-panel.audit-warn {
-  border-color: rgba(251, 191, 36, 0.5);
-  background: rgba(120, 53, 15, 0.16);
-}
-
-.health-audit-panel.audit-healthy {
-  border-color: rgba(52, 211, 153, 0.35);
-  background: rgba(6, 95, 70, 0.12);
-}
-
-.health-audit-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 12px;
-  flex-wrap: wrap;
-}
-
-.health-audit-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.health-audit-summary {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.health-audit-meta {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.health-audit-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 0 12px 10px;
-}
-
-.audit-ai-box {
-  margin: 0 12px 10px;
-  padding: 9px 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid rgba(129, 140, 248, 0.42);
-  background: rgba(49, 46, 129, 0.28);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.audit-ai-box.loading {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: #e0e7ff;
-}
-
-.audit-ai-box.warn {
-  border-color: rgba(251, 191, 36, 0.45);
-  background: rgba(120, 53, 15, 0.22);
-  font-size: 12px;
-  color: #fde68a;
-}
-
-.audit-ai-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.audit-ai-text {
-  font-size: 12.5px;
-  line-height: 1.48;
-  color: #e2e8f0;
-}
-
+/* AI Assistance 1-Click Console Action Cards */
 .acp-action-cards {
   display: flex;
   flex-direction: column;
@@ -3024,90 +2933,10 @@ code {
   background: rgba(14, 116, 144, 0.14);
 }
 
-.audit-finding {
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: rgba(11, 15, 25, 0.65);
-  padding: 9px 11px;
-}
-
-.audit-finding.sev-critical {
-  border-left: 3px solid var(--danger);
-}
-
-.audit-finding.sev-warn {
-  border-left: 3px solid var(--warning);
-}
-
-.audit-finding.sev-info {
-  border-left: 3px solid var(--accent);
-}
-
-.audit-finding-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 4px;
-}
-
-.audit-sev-pill {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 999px;
-  letter-spacing: 0.04em;
-}
-
-.audit-sev-pill.sev-critical {
-  background: rgba(248, 113, 113, 0.22);
-  color: #fecaca;
-}
-
-.audit-sev-pill.sev-warn {
-  background: rgba(251, 191, 36, 0.22);
-  color: #fde68a;
-}
-
-.audit-sev-pill.sev-info {
-  background: rgba(56, 189, 248, 0.2);
-  color: #bae6fd;
-}
-
-.audit-src-pill {
-  font-size: 10px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(129, 140, 248, 0.16);
-  color: #c7d2fe;
-}
-
-.audit-step-tag {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--text-muted);
-}
-
-.audit-finding-title {
-  font-size: 12.5px;
-  color: var(--text-primary);
-}
-
-.audit-finding-detail {
-  font-size: 12px;
-  color: var(--text-secondary);
-  line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.audit-action-row {
-  margin-top: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+.acp-action-card.done {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(6, 95, 70, 0.14);
+  opacity: 0.9;
 }
 
 .audit-what {

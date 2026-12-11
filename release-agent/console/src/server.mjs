@@ -136,10 +136,6 @@ export function createAppServer({
   releases.on('scheduler_tick', (payload) => {
     broadcastReleaseSse('scheduler_tick', payload);
   });
-
-  releases.on('audit_update', (payload) => {
-    broadcastReleaseSse('audit_update', payload);
-  });
   releases.on('assets_updated', (payload) => {
     broadcastReleaseSse('assets_updated', payload);
   });
@@ -364,19 +360,7 @@ export function createAppServer({
       return sendJson(res, data?.ok === false ? 400 : 200, data);
     }
 
-    // GET/POST /api/releases/:id/audit (Copilot AI Health Audit — no deterministic heuristics)
-    const auditMatch = pathname.match(/^\/api\/releases\/([^/]+)\/audit$/);
-    if (auditMatch && (req.method === 'GET' || req.method === 'POST')) {
-      const releaseId = decodeURIComponent(auditMatch[1]);
-      if (req.method === 'GET') {
-        const cached = releases.getCachedAudit(releaseId);
-        return sendJson(res, 200, { ok: true, audit: cached || null, cached: true });
-      }
-      const data = await releases.auditRelease(releaseId, { trigger: 'manual' });
-      return sendJson(res, data?.ok === false ? 400 : 200, data);
-    }
-
-    // POST /api/releases/:id/unblock (Execute an allowlisted Health Auditor unblock action)
+    // POST /api/releases/:id/unblock (Execute an allowlisted AI Assistance console-action)
     const unblockMatch = pathname.match(/^\/api\/releases\/([^/]+)\/unblock$/);
     if (req.method === 'POST' && unblockMatch) {
       const releaseId = decodeURIComponent(unblockMatch[1]);

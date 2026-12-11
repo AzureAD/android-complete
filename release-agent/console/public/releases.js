@@ -273,10 +273,7 @@ export class ReleasesController {
     this._refreshInFlight = false;
     this._lastFocusRefreshAt = 0;
     this._reloadScheduled = false;
-    this.healthAudit = null;
-    this.healthAuditLoading = false;
     this.unblockBusyId = null;
-    this._healthAuditFetchedFor = null;
     this.copilotByRelease = new Map();
     this._renderedCopilotReleaseId = null;
     this.aiDrawerOpen = false;
@@ -489,24 +486,6 @@ export class ReleasesController {
         }
       } catch {}
     });
-
-    es.addEventListener('audit_update', (e) => {
-      try {
-        const payload = JSON.parse(e.data);
-        if (payload?.releaseId === this.activeReleaseId && 'audit' in payload) {
-          this.healthAudit = payload.audit || null;
-          this.renderBoard();
-          const crit = payload.audit?.counts?.critical || 0;
-          if (payload.trigger === 'scheduled' && crit > 0) {
-            showToast(
-              `🩺 Copilot AI Audit flagged ${crit} critical issue(s) on ${payload.releaseId}.`,
-              'danger',
-              10000
-            );
-          }
-        }
-      } catch {}
-    });
   }
 
   _handleOwnerAlert(alert) {
@@ -665,15 +644,9 @@ export class ReleasesController {
   }
 
   _applySnapshot(snap, { preserveSelection = true, preferredKey = null } = {}) {
-    const releaseChanged = snap.release_id && snap.release_id !== this._healthAuditFetchedFor;
     this.snapshot = snap;
     if (snap.active_profile) this.activeProfile = snap.active_profile;
     this._upsertSidebarSummaryFromSnapshot(snap);
-    if (releaseChanged) {
-      this._healthAuditFetchedFor = snap.release_id;
-      this.healthAudit = null;
-      this._fetchHealthAudit(snap.release_id, { includeAi: false }).catch(() => {});
-    }
 
     const expanded = this._ensureExpandedSet(snap);
 
@@ -948,8 +921,9 @@ export class ReleasesController {
     const c2 = tc.mrwp || {};
     const c3 = tc.auth_build_ecs || {};
     const c4 = tc.auth_ui_testing || {};
-    const c5 = tc.sdk_versions || { items: [] };
-    const c6 = tc.play_rollout || { rings: [] };
+    const c5 = tc.bug_bash_suites || {};
+    const c6 = tc.sdk_versions || { items: [] };
+    const c7 = tc.play_rollout || { rings: [] };
 
     const renderPrimaryLink = (primary, url) => {
       const txt = escapeHtml(primary || '—');
@@ -1023,24 +997,37 @@ export class ReleasesController {
         </div>
       </div>
 
-      <!-- 5. SDK & App Versions -->
+      <!-- 5. Bug Bash Test Suites -->
       <div class="artifact-tile">
-        <div class="artifact-label"><span>5. SDK &amp; App Versions</span></div>
+        <div class="artifact-label">
+          <span>5. Bug Bash Test Suites</span>
+          <span class="mini-chip ${chipToneClass(c5.chip?.tone)}">${escapeHtml(c5.chip?.text || 'Pending')}</span>
+        </div>
+        <div class="artifact-sub" style="margin-top:5px;gap:4px">
+          ${renderLaneChip(c5.broker)}
+          ${renderLaneChip(c5.auth)}
+        </div>
+        ${c5.sub ? `<div class="artifact-sub"><span>${escapeHtml(c5.sub)}</span></div>` : ''}
+      </div>
+
+      <!-- 6. SDK & App Versions -->
+      <div class="artifact-tile">
+        <div class="artifact-label"><span>6. SDK &amp; App Versions</span></div>
         <div class="artifact-sub" style="margin-top:4px;gap:4px">
-          ${(c5.items || [])
+          ${(c6.items || [])
             .map((it) => `<span class="mini-chip ver">${escapeHtml(it.name)} ${escapeHtml(it.version || '—')}</span>`)
             .join('')}
         </div>
       </div>
 
-      <!-- 6. Play Store Rollout -->
+      <!-- 7. Play Store Rollout -->
       <div class="artifact-tile">
         <div class="artifact-label">
-          <span>6. Play Store Rollout</span>
-          <span class="mini-chip ${chipToneClass(c6.chip?.tone)}">${escapeHtml(c6.chip?.text || 'Pre-Rollout')}</span>
+          <span>7. Play Store Rollout</span>
+          <span class="mini-chip ${chipToneClass(c7.chip?.tone)}">${escapeHtml(c7.chip?.text || 'Pre-Rollout')}</span>
         </div>
         <div class="ring-dots">
-          ${(c6.rings || [])
+          ${(c7.rings || [])
             .map((r) => `<span class="ring-pill ${escapeHtml(r.state || 'pending')}">${escapeHtml(r.label)}</span>`)
             .join('')}
         </div>
@@ -1225,45 +1212,8 @@ export class ReleasesController {
       })
       .join('');
 
-    const auditHtml = this._renderHealthAuditHtml();
-    this.els.boardPane.innerHTML = auditHtml + jumpBarHtml + legendHtml + octagonHtml + phasesHtml;
+    this.els.boardPane.innerHTML = jumpBarHtml + legendHtml + octagonHtml + phasesHtml;
     this.els.boardPane.scrollTop = prevScrollTop;
-  }
-
-  async _fetchHealthAudit(releaseId, { includeAi = false } = {}) {
-    if (!releaseId) return;
-    this.healthAuditLoading = includeAi;
-    if (includeAi) {
-      this.setOutputConsoleOpen(true);
-      this.renderBoard();
-    }
-    try {
-      const url = `/api/releases/${encodeURIComponent(releaseId)}/audit`;
-      const data = includeAi
-        ? await this.fetchJson(url, { method: 'POST', body: JSON.stringify({}) })
-        : await this.fetchJson(url);
-      if (this.activeReleaseId === releaseId) {
-        this.healthAudit = data?.audit || null;
-        if (includeAi && data?.audit) {
-          const crit = data.audit.counts?.critical || 0;
-          const warn = data.audit.counts?.warning || 0;
-          if (crit > 0) {
-            showToast(`🩺 Copilot AI Audit flagged ${crit} critical issue(s)`, 'danger', 8000);
-          } else if (warn > 0) {
-            showToast(`🩺 Copilot AI Audit flagged ${warn} warning(s)`, 'warn', 8000);
-          } else {
-            showToast('🩺 Copilot AI Audit: Release looks healthy', 'ok', 4500);
-          }
-        }
-      }
-    } catch (err) {
-      if (includeAi) {
-        showToast(`Copilot AI Audit failed: ${err.message}`, 'danger', 10000);
-      }
-    } finally {
-      this.healthAuditLoading = false;
-      this.renderBoard();
-    }
   }
 
   _extractConsoleActions(rawText = '') {
@@ -1292,7 +1242,23 @@ export class ReleasesController {
     return { cleanText: cleanText.trim(), actions };
   }
 
-  async _runUnblockAction(action, { busyKey = null } = {}) {
+  _isConsoleActionSatisfied(action, msg, actIdx) {
+    if (!action || action.type === 'open_url') return null;
+    const rec = msg?.executedActions?.[actIdx];
+    if (rec?.status === 'done') {
+      return { done: true, label: rec.label || 'Executed' };
+    }
+    if (action.type === 'retry_step' && action.phase && action.step && this.snapshot?.phases) {
+      const ph = this.snapshot.phases.find((p) => p.id === action.phase);
+      const st = ph?.steps?.find((s) => s.id === action.step);
+      if (st && (st.status === 'done' || st.status === 'skipped')) {
+        return { done: true, label: 'Step Completed' };
+      }
+    }
+    return null;
+  }
+
+  async _runUnblockAction(action, { busyKey = null, msgIdx = null, actIdx = null } = {}) {
     const rid = this.activeReleaseId;
     if (!rid || !action) return;
     if (action.type === 'open_url' && action.url) {
@@ -1308,11 +1274,18 @@ export class ReleasesController {
         method: 'POST',
         body: JSON.stringify({ action }),
       });
+      let targetStillBlocked = false;
       if (res?.ok === false) {
         const errMsg = res.error || res?.result?.summary || 'Remediation step reported an error';
         showToast(`❌ Action failed: ${errMsg}`, 'danger', 12000);
       } else {
-        const blockedSteps = (res?.snapshot?.phases || [])
+        const snapPhases = res?.snapshot?.phases || [];
+        if (action.phase && action.step) {
+          const targetPh = snapPhases.find((p) => p.id === action.phase);
+          const targetSt = targetPh?.steps?.find((s) => s.id === action.step);
+          if (targetSt?.status === 'blocked') targetStillBlocked = true;
+        }
+        const blockedSteps = snapPhases
           .flatMap((p) => (p.steps || []).map((s) => ({ phase: p.id, ...s })))
           .filter((s) => s.status === 'blocked');
         if (blockedSteps.length > 0) {
@@ -1326,8 +1299,23 @@ export class ReleasesController {
           const extra = Array.isArray(res?.notes) && res.notes.length ? ` (${res.notes.join(' ')})` : '';
           showToast(`✅ Completed: ${action.label || action.type}${extra}`, 'ok', 6000);
         }
+
+        if (!targetStillBlocked && msgIdx !== null && actIdx !== null) {
+          const thread = this._getCopilotThread();
+          const msg = thread?.messages?.[msgIdx];
+          if (msg && typeof msg === 'object') {
+            if (!msg.executedActions || typeof msg.executedActions !== 'object') {
+              msg.executedActions = {};
+            }
+            msg.executedActions[actIdx] = {
+              status: 'done',
+              label: 'Executed',
+              at: new Date().toISOString(),
+            };
+            this._persistCopilotThreads();
+          }
+        }
       }
-      this.healthAudit = res?.audit || null;
       if (res?.snapshot) {
         this._applySnapshot(res.snapshot, { preserveSelection: true });
       } else {
@@ -1340,121 +1328,6 @@ export class ReleasesController {
       this.renderBoard();
       this._renderCopilotThread();
     }
-  }
-
-  async _executeAuditUnblock(findingId) {
-    if (findingId === '__ai_action__') {
-      const aiAct = this.healthAudit?.ai_action;
-      if (aiAct) await this._runUnblockAction(aiAct, { busyKey: '__ai_action__' });
-      return;
-    }
-    const finding = (this.healthAudit?.findings || []).find((f) => f.id === findingId);
-    const action = finding?.unblock_action;
-    if (!action) return;
-    await this._runUnblockAction(action, { busyKey: findingId });
-  }
-
-  _renderHealthAuditHtml() {
-    const audit = this.healthAudit;
-    const busy = this.healthAuditLoading;
-    const findings = Array.isArray(audit?.findings) ? audit.findings : [];
-    const crit = audit?.counts?.critical || 0;
-    const warn = audit?.counts?.warning || 0;
-    const toneClass = !audit
-      ? ''
-      : crit > 0
-      ? 'audit-critical'
-      : warn > 0
-      ? 'audit-warn'
-      : 'audit-healthy';
-    const statusLabel = busy
-      ? 'Running Copilot AI Health Audit…'
-      : !audit
-      ? 'Copilot AI Health Auditor'
-      : audit.summary || (audit.healthy ? 'Release looks healthy' : `${crit + warn} issue(s) flagged`);
-    const metaText = audit?.audited_at
-      ? `Checked ${formatDateTime(audit.audited_at)} · Copilot AI`
-      : 'Click Run AI Audit (or runs automatically after scheduled Auto-Drain)';
-
-    const findingsHtml = findings
-      .map((f) => {
-        const act = f.unblock_action;
-        const isUnblocking = this.unblockBusyId === f.id;
-        const sevClass =
-          f.severity === 'critical' ? 'sev-critical' : f.severity === 'warning' ? 'sev-warn' : 'sev-info';
-        const stepTag = f.phase && f.step ? `<span class="audit-step-tag">${escapeHtml(f.phase)}.${escapeHtml(f.step)}</span>` : '';
-        const actionHtml = act
-          ? `<div class="audit-action-row">
-               ${act.description ? `<div class="audit-what"><strong>What this does:</strong> ${escapeHtml(act.description)}</div>` : ''}
-               <button type="button" class="btn btn-sm ${f.severity === 'critical' ? 'btn-primary' : 'btn-secondary'} audit-unblock-btn"
-                       data-audit-unblock="${escapeHtml(f.id)}" ${isUnblocking ? 'disabled' : ''}>
-                 ${isUnblocking ? '<span class="btn-spinner"></span> Running…' : `⚡ ${escapeHtml(act.label || 'Apply Fix')}`}
-               </button>
-             </div>`
-          : '';
-        return `
-          <div class="audit-finding ${sevClass}">
-            <div class="audit-finding-head">
-              <span class="audit-sev-pill ${sevClass}">${escapeHtml(String(f.severity || 'info').toUpperCase())}</span>
-              <span class="audit-src-pill">✨ Copilot AI</span>
-              ${stepTag}
-              <strong class="audit-finding-title">${escapeHtml(f.title)}</strong>
-            </div>
-            <div class="audit-finding-detail">${escapeHtml(f.detail)}</div>
-            ${actionHtml}
-          </div>
-        `;
-      })
-      .join('');
-
-    const aiAssessmentHtml = busy
-      ? `<div class="audit-ai-box loading">
-           <span class="btn-spinner"></span>
-           <span><strong>Copilot AI Auditor</strong> is inspecting release state, step knowledge, metrics, and recent drain logs…</span>
-         </div>`
-      : audit?.ai_error
-      ? `<div class="audit-ai-box warn">
-           <div><strong>⚠️ Copilot AI Audit unavailable:</strong> ${escapeHtml(audit.ai_error)}</div>
-         </div>`
-      : audit?.ai_used && audit?.ai_summary
-      ? `<div class="audit-ai-box">
-           <div class="audit-ai-head">
-             <span class="audit-src-pill">✨ Copilot AI Assessment</span>
-             ${audit.audited_at ? `<span class="health-audit-meta">${escapeHtml(formatDateTime(audit.audited_at))}</span>` : ''}
-           </div>
-           <div class="audit-ai-text">${escapeHtml(audit.ai_summary)}</div>
-           ${
-             audit.ai_action
-               ? `<div class="audit-action-row">
-                    ${audit.ai_action.description ? `<div class="audit-what"><strong>What this does:</strong> ${escapeHtml(audit.ai_action.description)}</div>` : ''}
-                    <button type="button" class="btn btn-sm btn-primary audit-unblock-btn"
-                            data-audit-unblock="__ai_action__" ${this.unblockBusyId === '__ai_action__' ? 'disabled' : ''}>
-                      ${this.unblockBusyId === '__ai_action__' ? '<span class="btn-spinner"></span> Running…' : `⚡ ${escapeHtml(audit.ai_action.label || 'Apply Fix')}`}
-                    </button>
-                  </div>`
-               : ''
-           }
-         </div>`
-      : '';
-
-    return `
-      <div class="health-audit-panel ${toneClass}">
-        <div class="health-audit-bar">
-          <div class="health-audit-left">
-            <span class="health-audit-icon">🩺</span>
-            <span class="health-audit-summary">${escapeHtml(statusLabel)}</span>
-            ${metaText ? `<span class="health-audit-meta">${escapeHtml(metaText)}</span>` : ''}
-          </div>
-          <div class="health-audit-actions">
-            <button type="button" class="btn btn-xs btn-secondary" data-audit-run="ai" ${busy ? 'disabled' : ''}>
-              ${busy ? '<span class="btn-spinner"></span> Auditing…' : '✨ Run AI Audit'}
-            </button>
-          </div>
-        </div>
-        ${aiAssessmentHtml}
-        ${findings.length ? `<div class="health-audit-list">${findingsHtml}</div>` : ''}
-      </div>
-    `;
   }
 
   renderDrainJournal() {
@@ -2200,6 +2073,18 @@ export class ReleasesController {
           }, status=${lastRun.status || ''})`
         );
       }
+
+      const attention = (snap.phases || [])
+        .flatMap((p) => (p.steps || []).map((s) => ({ key: s.key || `${p.id}.${s.id}`, status: s.status, note: s.note })))
+        .filter((s) => ['blocked', 'running', 'in_flight', 'gate', 'ready'].includes(s.status));
+      if (attention.length) {
+        lines.push(
+          `Active / Attention Steps: ${attention
+            .slice(0, 8)
+            .map((s) => `${s.key}=${s.status}${s.note ? ` (${String(s.note).slice(0, 80)})` : ''}`)
+            .join(' ; ')}`
+        );
+      }
     }
 
     let badgeText = snap ? `Release ${snap.release_id}` : 'No step selected';
@@ -2319,20 +2204,43 @@ export class ReleasesController {
         ? sel.step.data.skill_reports
         : [];
 
-    if (!qa && savedReports.length === 0) {
-      this.els.acpQuickBar.innerHTML = '';
-      return;
-    }
+    const auditPrompt = this.activeReleaseId
+      ? `Audit the health of release ${this.activeReleaseId} across all phases, recent drains, checkpoints, and active/blocked/running steps. Flag only genuine blockers, stuck steps, or anomalies backed by live state/ADO evidence, and include 1-click console-action button(s) only when confident an allowlisted action resolves the root cause — read-only, do not execute or mutate state.`
+      : '';
 
-    const btnHtml = qa
-      ? `<button
+    const quickBtns = [];
+    if (this.activeReleaseId) {
+      quickBtns.push(
+        `<button
           type="button"
           class="btn btn-ai btn-xs"
+          data-run-skill="release-orchestrator"
+          data-skill-phase=""
+          data-skill-step=""
+          data-skill-prompt="${escapeHtml(auditPrompt)}"
+        >🩺 Audit Whole Release</button>`
+      );
+    }
+    if (qa) {
+      quickBtns.push(
+        `<button
+          type="button"
+          class="btn btn-secondary btn-xs"
           data-run-skill="${escapeHtml(qa.skill)}"
           data-skill-phase="${escapeHtml(qa.phase)}"
           data-skill-step="${escapeHtml(qa.step)}"
           data-skill-prompt="${escapeHtml(qa.prompt)}"
         >${escapeHtml(qa.label)}</button>`
+      );
+    }
+
+    if (quickBtns.length === 0 && savedReports.length === 0) {
+      this.els.acpQuickBar.innerHTML = '';
+      return;
+    }
+
+    const btnHtml = quickBtns.length
+      ? `<div class="acp-quick-actions">${quickBtns.join('')}</div>`
       : '';
 
     const reportsHtml = savedReports.length
@@ -2366,7 +2274,7 @@ export class ReleasesController {
       return;
     }
     this.els.acpLog.innerHTML = thread.messages
-      .map((msg) => {
+      .map((msg, msgIdx) => {
         if (msg.role === 'user') {
           return `
             <div class="acp-turn acp-turn-user">
@@ -2399,14 +2307,30 @@ export class ReleasesController {
         const chatActionsHtml = extracted.actions.length
           ? `<div class="acp-action-cards">${extracted.actions
               .map((act, idx) => {
-                const key = `chat-act-${idx}-${act.type}-${act.step || ''}`;
+                const key = `chat-act-${msgIdx}-${idx}-${act.type}-${act.step || ''}`;
                 const isBusy = this.unblockBusyId === key;
+                const satisfied = !isBusy ? this._isConsoleActionSatisfied(act, msg, idx) : null;
                 const encoded = escapeHtml(JSON.stringify(act));
+                if (satisfied?.done) {
+                  return `
+                    <div class="acp-action-card done">
+                      <div class="audit-what">
+                        <strong>${escapeHtml(act.label || 'Action')}:</strong>
+                        ${act.description ? escapeHtml(act.description) : 'Already completed.'}
+                      </div>
+                      <span class="mini-chip ok">✔ ${escapeHtml(satisfied.label)}</span>
+                    </div>
+                  `;
+                }
                 return `
                   <div class="acp-action-card">
                     ${act.description ? `<div class="audit-what"><strong>What this does:</strong> ${escapeHtml(act.description)}</div>` : ''}
                     <button type="button" class="btn btn-sm btn-primary audit-unblock-btn"
-                            data-chat-unblock="${encoded}" data-chat-unblock-key="${escapeHtml(key)}" ${isBusy ? 'disabled' : ''}>
+                            data-chat-unblock="${encoded}"
+                            data-chat-unblock-key="${escapeHtml(key)}"
+                            data-chat-msg-idx="${msgIdx}"
+                            data-chat-act-idx="${idx}"
+                            ${isBusy ? 'disabled' : ''}>
                       ${isBusy ? '<span class="btn-spinner"></span> Running…' : `⚡ ${escapeHtml(act.label || 'Run Action')}`}
                     </button>
                   </div>
@@ -4662,20 +4586,6 @@ export class ReleasesController {
 
     // Left Board click delegation
     this.els.boardPane.addEventListener('click', (e) => {
-      const runAuditBtn = e.target.closest('[data-audit-run]');
-      if (runAuditBtn && this.activeReleaseId) {
-        e.stopPropagation();
-        this._fetchHealthAudit(this.activeReleaseId, { includeAi: true });
-        return;
-      }
-
-      const unblockBtn = e.target.closest('[data-audit-unblock]');
-      if (unblockBtn && this.activeReleaseId) {
-        e.stopPropagation();
-        this._executeAuditUnblock(unblockBtn.dataset.auditUnblock);
-        return;
-      }
-
       const openRcBtn = e.target.closest('[data-open-rc-report]');
       if (openRcBtn) {
         e.stopPropagation();
@@ -5150,7 +5060,9 @@ export class ReleasesController {
         try {
           const action = JSON.parse(btn.dataset.chatUnblock || 'null');
           const key = btn.dataset.chatUnblockKey || 'chat-unblock';
-          if (action) this._runUnblockAction(action, { busyKey: key });
+          const msgIdx = btn.dataset.chatMsgIdx != null ? Number(btn.dataset.chatMsgIdx) : null;
+          const actIdx = btn.dataset.chatActIdx != null ? Number(btn.dataset.chatActIdx) : null;
+          if (action) this._runUnblockAction(action, { busyKey: key, msgIdx, actIdx });
         } catch {}
       });
     }

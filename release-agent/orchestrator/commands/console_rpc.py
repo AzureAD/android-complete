@@ -762,13 +762,6 @@ def handle_rpc(
             C.save_state(st, runs_root, release)
         return {"ok": True, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
-    if method == "audit_release":
-        from orchestrator import health_audit as HA
-
-        st, orch = C.load_orch(runs_root, release, config_path)
-        audit = HA.audit_release(st, orch=orch, runs_root=runs_root)
-        return {"ok": True, "audit": audit}
-
     if method == "execute_unblock":
         from orchestrator import health_audit as HA
 
@@ -783,7 +776,7 @@ def handle_rpc(
                     "release": release,
                     "phase": action["phase"],
                     "step": action["step"],
-                    "reason": action.get("reason") or "Unblocked via Release Health Auditor",
+                    "reason": action.get("reason") or "Unblocked via AI Assistance",
                     "prior_writer_stopped": bool(action.get("prior_writer_stopped")),
                     "auto_drain": bool(p.get("auto_drain", True)),
                 },
