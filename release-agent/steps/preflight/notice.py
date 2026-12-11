@@ -17,7 +17,6 @@ ID = "notice"
 KIND = "external"
 NAME = 'Send early release notice'
 REQUIRED_TOOLS = ('workiq',)
-REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
 @dataclass(frozen=True)

@@ -25,7 +25,6 @@ ID = "pr_reminder"
 KIND = "external"
 NAME = 'Remind Code Reviews chat of the CCD PR-merge deadline'
 REQUIRED_TOOLS = ('workiq',)
-REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
 # Step config (co-located). Posts to the real "Code reviews" chat (redirect for

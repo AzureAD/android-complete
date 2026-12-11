@@ -41,7 +41,6 @@ ID = "notify_native_auth"
 KIND = "external"
 NAME = 'Notify the Native Auth release engineer'
 REQUIRED_TOOLS = ('microsoft_teams', 'workiq')
-REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
 @dataclass(frozen=True)

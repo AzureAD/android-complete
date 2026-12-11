@@ -74,10 +74,9 @@ from orchestrator.authority import OwnStepData
 
 EVIDENCE = (OwnStepData(),)
 ID = "distribute_tests"
-KIND = "external"
+KIND = "checked_write"
 NAME = 'Distribute bug-bash tests across the team'
 REQUIRED_TOOLS = ('az', 'workiq')
-REQUIRES_APPROVAL = True
 REPEATABLE = True
 WRITE_PRECONDITION = 'command'
 WRITE_COMMAND = "distribute-tests"

@@ -9,7 +9,6 @@ ID = "signoff_start"
 KIND = "external"
 NAME = 'Start Release Sign Off'
 REQUIRED_TOOLS = ('az',)
-REQUIRES_APPROVAL = False
 WRITE_COMMAND = "start-release-signoff"
 STAGE_ID = P.AUTH_SIGNOFF_STAGE_ID
 STAGE_NAME = P.AUTH_SIGNOFF_STAGE_NAME

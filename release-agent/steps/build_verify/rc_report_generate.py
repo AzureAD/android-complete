@@ -21,7 +21,6 @@ KIND = "agent"
 NAME = "Generate RC verification report"
 REQUIRED_TOOLS = ()
 EFFECT_MODE = "read_only"
-REQUIRES_APPROVAL = False
 
 
 def build(context: StepContext):

@@ -50,7 +50,6 @@ ID = "send_invite"
 KIND = "external"
 NAME = 'Schedule Bug Bash + send Teams invite'
 REQUIRED_TOOLS = ('workiq',)
-REQUIRES_APPROVAL = True
 MANUAL_RESULT = True
 NOTIFICATION = True
 
@@ -404,12 +403,9 @@ def build(context: StepContext):
             "isOnlineMeeting": True,
         },
         record_as=ID,
-        summary=f"Schedule the {month_year} Bug Bash ({when_note}) + invite {len(recipients)} "
-                f"recipient(s) ({rnote}). This is a proposed slot, not availability or OOF evidence. "
-                "Release Orchestrator must verify a future booking and recipient consent before claiming this exact "
-                "payload; unknown availability stays unresolved, never assume anyone is free or away. "
-                "Save the returned event (including id) with "
-                "notification result --receipt-file so chat activation can bind to this meeting.",
+        summary=f"Auto-schedule the {month_year} Bug Bash ({when_note}) + invite {len(recipients)} "
+                f"recipient(s) ({rnote}). Delivered automatically via Agency MCP calendar/CreateEvent "
+                "and recorded in notification_deliveries so activate_chat can bind to this meeting.",
         note=f"invited {', '.join(recipients) if recipients else '(no recipients)'}",
         outbound=True,
         notification={"expires_at": start_zoned.isoformat(),

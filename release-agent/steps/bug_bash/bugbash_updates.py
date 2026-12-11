@@ -77,7 +77,6 @@ ID = "bugbash_updates"
 KIND = "external"
 NAME = 'Post bug-bash progress updates (active until marked complete)'
 REQUIRED_TOOLS = ('az', 'workiq')
-REQUIRES_APPROVAL = False
 REPEATABLE = True
 POLLABLE = True
 LONG_RUNNING_IN_FLIGHT = True

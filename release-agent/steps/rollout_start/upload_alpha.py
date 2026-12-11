@@ -8,7 +8,6 @@ ID = "upload_alpha"
 KIND = "external"
 NAME = 'Start Upload Alpha - Google Play'
 REQUIRED_TOOLS = ('az',)
-REQUIRES_APPROVAL = False
 WRITE_COMMAND = "start-upload-alpha"
 STAGE_ID = P.AUTH_ALPHA_STAGE_ID
 STAGE_NAME = P.AUTH_ALPHA_STAGE_NAME

@@ -8,7 +8,6 @@ ID = "upload_whats_new"
 KIND = "external"
 NAME = "Start Upload What's New"
 REQUIRED_TOOLS = ('az',)
-REQUIRES_APPROVAL = False
 WRITE_COMMAND = "start-upload-whats-new"
 STAGE_ID = P.AUTH_WHATS_NEW_STAGE_ID
 STAGE_NAME = P.AUTH_WHATS_NEW_STAGE_NAME

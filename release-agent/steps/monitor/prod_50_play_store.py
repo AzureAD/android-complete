@@ -8,11 +8,9 @@ from tools import pipelines as P
 
 PHASE = "monitor"
 ID = "prod_50_play_store"
-KIND = "external"
+KIND = "checked_write"
 NAME = "Promote to 50% Production - Play Store (owner approval)"
 REQUIRED_TOOLS = ("az",)
-REQUIRES_APPROVAL = True
-REQUIRES_OWNER_APPROVAL = True
 ALLOW_FRIDAY = True
 WRITE_COMMAND = "start-prod-50-play-store"
 STAGE_ID = P.AUTH_PROD_50_STAGE_ID

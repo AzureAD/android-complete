@@ -51,7 +51,6 @@ ID = "localization"
 KIND = "external"
 NAME = 'Trigger localization pipeline (OneLoc)'
 REQUIRED_TOOLS = ('az',)
-REQUIRES_APPROVAL = False
 REPEATABLE = True
 POLLABLE = True
 WRITE_COMMAND = "launch-localization"

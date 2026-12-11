@@ -24,7 +24,6 @@ ID = "final_reminder"
 KIND = "external"
 NAME = 'CCD final code-complete reminder (email)'
 REQUIRED_TOOLS = ('workiq',)
-REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
 @dataclass(frozen=True)

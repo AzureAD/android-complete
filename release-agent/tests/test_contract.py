@@ -183,18 +183,29 @@ def test_handoff_json_fits_within_inline_tool_output_budget(tmp_path, monkeypatc
     assert "NEVER wrap" in parsed.get("render_instruction", "")
 
 
-def test_external_steps_declare_requires_approval_order_gather_first_and_bound_error_markdown():
+def test_external_steps_forbid_obsolete_requires_approval_flag_and_bound_error_markdown():
     from datetime import date
+    import steps as steps_pkg
     from orchestrator import render
+    from orchestrator.command_catalog import AUTO_WRITE_COMMANDS, CHECKED_WRITE_COMMANDS
     from orchestrator.workflow import normalize_workflow_config
 
     raw = normalize_workflow_config(yaml.safe_load(open(CONFIG, encoding="utf-8")))
     for phase in raw["phases"]:
         for step in phase["steps"]:
-            if step.get("kind") == "external":
-                assert "requires_approval" in step and isinstance(step["requires_approval"], bool), (
-                    f"{phase['id']}.{step['id']} must explicitly declare boolean requires_approval"
+            assert "requires_approval" not in step, (
+                f"{phase['id']}.{step['id']} must not carry obsolete boolean requires_approval"
+            )
+            mod = steps_pkg.get_step(phase["id"], step["id"])
+            if mod is not None:
+                assert not hasattr(mod, "REQUIRES_APPROVAL"), (
+                    f"{phase['id']}.{step['id']} module still defines obsolete REQUIRES_APPROVAL"
                 )
+                wc = getattr(mod, "WRITE_COMMAND", None)
+                if wc in CHECKED_WRITE_COMMANDS:
+                    assert getattr(mod, "KIND", None) == "checked_write"
+                elif wc in AUTO_WRITE_COMMANDS:
+                    assert getattr(mod, "KIND", None) == "external"
 
     st = ReleaseState(
         release_id="2026-11", ccd="2026-11-20", ccd_source="manual",

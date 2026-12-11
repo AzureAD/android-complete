@@ -4,18 +4,9 @@ from __future__ import annotations
 
 from orchestrator import delivery as D
 from orchestrator import environment as env_mod
+from orchestrator.command_catalog import AUTO_WRITE_COMMANDS as AUTO_APPROVED_WRITE_COMMANDS
 from orchestrator.outcomes import Blocked, Done, InProgress, as_dict
 from orchestrator.transitions import TransitionIntent
-
-AUTO_APPROVED_WRITE_COMMANDS = {
-    "launch-localization",
-    "create-integration-prs",
-    "create-oneauth-common-pr",
-    "create-payload-wiki",
-    "start-release-signoff",
-    "start-upload-whats-new",
-    "start-upload-alpha",
-}
 
 
 def _parse_params(pairs) -> dict:

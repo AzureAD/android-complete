@@ -7,7 +7,12 @@ from importlib import import_module
 class CommandModule:
     name: str
     approvals: tuple[str, ...] = ()
-    external_writes: tuple[str, ...] = ()
+    auto_writes: tuple[str, ...] = ()
+    checked_writes: tuple[str, ...] = ()
+
+    @property
+    def external_writes(self) -> tuple[str, ...]:
+        return self.auto_writes + self.checked_writes
 
 
 # Order is the public --help order. Command modules still own argument semantics.
@@ -23,24 +28,28 @@ COMMAND_MODULES = (
     CommandModule("lockdown"),
     CommandModule("step_action"),
     CommandModule("notice"),
-    CommandModule("localization", external_writes=("launch-localization",)),
+    CommandModule("localization", auto_writes=("launch-localization",)),
     CommandModule("rc_report"),
     CommandModule("telemetry_cmd"),
-    CommandModule("distribute", external_writes=("distribute-tests",)),
+    CommandModule("distribute", checked_writes=("distribute-tests",)),
     CommandModule("broker_plan"),
     CommandModule("bugbash_chat"),
     CommandModule("bugbash_update"),
     CommandModule("gate_approve", approvals=("approve-orchestrator-gate",)),
-    CommandModule("integ_prs_cmd", external_writes=("create-integration-prs",)),
-    CommandModule("oneauth_pr_cmd", external_writes=("create-oneauth-common-pr",)),
-    CommandModule("payload_wiki_cmd", external_writes=("create-payload-wiki",)),
+    CommandModule("integ_prs_cmd", auto_writes=("create-integration-prs",)),
+    CommandModule("oneauth_pr_cmd", auto_writes=("create-oneauth-common-pr",)),
+    CommandModule("payload_wiki_cmd", auto_writes=("create-payload-wiki",)),
     CommandModule(
         "signoff_cmd",
-        external_writes=(
+        auto_writes=(
             "start-release-signoff", "start-upload-whats-new", "start-upload-alpha",
+        ),
+        checked_writes=(
             "start-beta-play-store",
             "start-prod-5-play-store", "start-prod-25-play-store",
-            "start-prod-50-play-store", "start-prod-100-play-store")),
+            "start-prod-50-play-store", "start-prod-100-play-store",
+        ),
+    ),
     CommandModule("logs"),
     CommandModule("automation"),
     CommandModule("infra_cmd"),
@@ -53,7 +62,9 @@ COMMAND_MODULES = (
 )
 
 APPROVAL_COMMANDS = frozenset(verb for item in COMMAND_MODULES for verb in item.approvals)
-EXTERNAL_WRITE_COMMANDS = frozenset(verb for item in COMMAND_MODULES for verb in item.external_writes)
+AUTO_WRITE_COMMANDS = frozenset(verb for item in COMMAND_MODULES for verb in item.auto_writes)
+CHECKED_WRITE_COMMANDS = frozenset(verb for item in COMMAND_MODULES for verb in item.checked_writes)
+EXTERNAL_WRITE_COMMANDS = AUTO_WRITE_COMMANDS | CHECKED_WRITE_COMMANDS
 
 
 def register_commands(subparsers):

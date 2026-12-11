@@ -17,7 +17,6 @@ ID = "activate_chat"
 KIND = "human"
 NAME = 'Activate the Bug Bash meeting chat + store its id'
 REQUIRED_TOOLS = ('workiq', 'microsoft_teams')
-REQUIRES_APPROVAL = False
 
 
 def meeting_matches(invite, verified, chat_id):

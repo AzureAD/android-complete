@@ -15,7 +15,6 @@ ID = "rc_report_notify"
 KIND = "external"
 NAME = 'Send RC verification report to release owner'
 REQUIRED_TOOLS = ('workiq',)
-REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
 

@@ -24,7 +24,6 @@ ID = "flight_reminder"
 KIND = "external"
 NAME = 'Send feature-owner reminders (flights · strings · flag-freeze)'
 REQUIRED_TOOLS = ('workiq',)
-REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
 # Step config (co-located). Target resolved via `config/environment.yaml` active profile.

@@ -38,7 +38,6 @@ ID = "release_announcement"
 KIND = "external"
 NAME = "Announce the release in the 'General' Teams channel"
 REQUIRED_TOOLS = ('microsoft_teams',)
-REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
 # The "General" channel used to sync release plans between Android DevX and partner teams.

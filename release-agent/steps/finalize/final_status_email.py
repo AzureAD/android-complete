@@ -19,7 +19,6 @@ ID = "final_status_email"
 KIND = "external"
 NAME = 'Send the closing partner status email'
 REQUIRED_TOOLS = ('workiq',)
-REQUIRES_APPROVAL = False
 NOTIFICATION = True
 
 def _sdk_changelogs(context) -> dict[str, list[dict]]:

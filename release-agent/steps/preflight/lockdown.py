@@ -26,7 +26,6 @@ KIND = "agent"
 NAME = 'Detect lockdown/holiday overlap'
 EFFECT_MODE = "read_only"
 REQUIRED_TOOLS = ('az',)
-REQUIRES_APPROVAL = False
 
 # Step config (co-located). Queries the Change Manager CCOA REST API directly via
 # `az account get-access-token` and decides overlap deterministically against the

@@ -135,9 +135,14 @@ def _compile_handler(step: StepDefinition, module: object | None) -> StepHandler
         raise WorkflowConfigError(
             f"Step {step.key} requires module ID {step.id!r}, got {module_id!r}."
         )
+    if hasattr(module, "REQUIRES_APPROVAL"):
+        raise WorkflowConfigError(
+            f"Step {step.key} defines obsolete boolean REQUIRES_APPROVAL; "
+            "use KIND = 'checked_write' for reviewed writes or KIND = 'gate' for approval gates."
+        )
     expected_kind = {
         StepKind.AUTO: "agent",
-        StepKind.EXTERNAL: "external",
+        StepKind.EXTERNAL: "checked_write" if step.is_checked_write else "external",
         StepKind.HUMAN_ACTION: "human",
         StepKind.ATTESTATION: "attest",
         StepKind.APPROVAL_GATE: "gate",
@@ -170,6 +175,10 @@ def _compile_handler(step: StepDefinition, module: object | None) -> StepHandler
     notification = getattr(module, "NOTIFICATION", False)
     if not isinstance(notification, bool):
         raise WorkflowConfigError(f"Step {step.key} NOTIFICATION must be a boolean.")
+    if notification and step.requires_approval:
+        raise WorkflowConfigError(
+            f"Step {step.key} NOTIFICATION=True cannot be combined with approval-gated kinds."
+        )
     status_email = getattr(module, "STATUS_EMAIL", False)
     if not isinstance(status_email, bool):
         raise WorkflowConfigError(f"Step {step.key} STATUS_EMAIL must be a boolean.")

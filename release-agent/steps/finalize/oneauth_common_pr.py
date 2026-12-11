@@ -36,7 +36,6 @@ ID = "oneauth_common_pr"
 KIND = "external"
 NAME = 'Ingest published Common into OneAuth (PR to dev)'
 REQUIRED_TOOLS = ('az',)
-REQUIRES_APPROVAL = False
 WRITE_COMMAND = "create-oneauth-common-pr"
 
 def _versions(context):

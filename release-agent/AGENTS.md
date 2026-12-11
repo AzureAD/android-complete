@@ -136,7 +136,7 @@ Before writing new helpers or loaders, reuse these existing canonical entrypoint
 
 ### Single-Source Step Modules (`steps/<phase>/<step>.py`)
 - `config/phases.yaml` defines **only** workflow topology (`id`, `depends_on`, phase `available` anchors, and inline `name`/`kind` for pure YAML `human_action`/`approval_gate` steps).
-- Every Python-backed step module co-locates its own `ID`, `NAME`, `KIND`, `REQUIRED_TOOLS`, `REQUIRES_APPROVAL`, `AVAILABLE`, `EFFECT_MODE`, `WRITE_COMMAND`, and `KNOWLEDGE`. `orchestrator/workflow.py` hydrates these fields automatically at compile time.
+- Every Python-backed step module co-locates its own `ID`, `NAME`, `KIND` (`"agent"`, `"external"`, `"checked_write"`, `"human"`, `"attest"`, or `"gate"`), `REQUIRED_TOOLS`, `AVAILABLE`, `EFFECT_MODE`, `WRITE_COMMAND`, and `KNOWLEDGE`. `orchestrator/workflow.py` hydrates these fields automatically at compile time — there is no separate `REQUIRES_APPROVAL` boolean (`KIND = "checked_write"` and `KIND = "gate"` are the only step kinds requiring approval, matched to `CHECKED_WRITE_COMMANDS` / `APPROVAL_COMMANDS` in `orchestrator/command_catalog.py`).
 
 ### Environment Profiles (`config/environment.yaml` + `orchestrator/environment.py`)
 - Controls all outbound recipients, Teams targets, artifact naming prefixes, and optional local `step_defaults`:

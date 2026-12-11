@@ -171,18 +171,17 @@ def test_deliver_one_step_and_drain_auto_notifications_complete_preflight_silent
     assert not reloaded.is_done("preflight", "lockdown")
 
 
-def test_deliver_one_step_records_nonblocking_failure_and_enforces_requires_approval(tmp_path, monkeypatch):
+def test_deliver_one_step_records_nonblocking_failure_and_rejects_obsolete_requires_approval(tmp_path, monkeypatch):
+    import pytest
+    from orchestrator.workflow import WorkflowConfigError, WorkflowDefinition
+
     monkeypatch.setenv("RELEASE_AGENT_PROFILE", "test")
     monkeypatch.setattr(env_mod, "load_step_defaults", lambda *_a, **_kw: {})
     with open(CONFIG, encoding="utf-8") as fh:
-        cfg = yaml.safe_load(fh)
-    for ph in cfg["phases"]:
-        if ph["id"] == "preflight":
-            for step in ph["steps"]:
-                if step["id"] == "flight_reminder":
-                    step["requires_approval"] = True
-    cfg_path = tmp_path / "phases.yaml"
-    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        bad_cfg = yaml.safe_load(fh)
+    bad_cfg["phases"][0]["steps"][0]["requires_approval"] = True
+    with pytest.raises(WorkflowConfigError, match="requires_approval"):
+        WorkflowDefinition.compile(bad_cfg)
 
     from tests._context import fresh_orchestrator
 
@@ -195,21 +194,20 @@ def test_deliver_one_step_records_nonblocking_failure_and_enforces_requires_appr
     )
     _active_phase(st, "preflight")
     st.workflow_revision = None
-    fresh_orchestrator(str(cfg_path), st)
+    fresh_orchestrator(CONFIG, st)
     C.save_state(st, str(tmp_path), "2026-11")
 
-    blocked_gate = deliver_one_step(
-        str(tmp_path), "2026-11", str(cfg_path), "preflight", "flight_reminder",
-        approved=False, mcp_caller=lambda *_a: {"id": "unused"},
-    )
-    assert blocked_gate["status"] == "needs_approval"
-    assert C.load_state(str(tmp_path), "2026-11").get_step("preflight", "flight_reminder").status == "pending"
+    with pytest.raises(ValueError, match="not a notification step"):
+        deliver_one_step(
+            str(tmp_path), "2026-11", CONFIG, "bug_bash", "distribute_tests",
+            approved=False, mcp_caller=lambda *_a: {"id": "unused"},
+        )
 
     def failing_mcp(_s: str, _t: str, _a: dict) -> dict:
         raise RuntimeError("403 Mailbox unavailable")
 
     failed = deliver_one_step(
-        str(tmp_path), "2026-11", str(cfg_path), "preflight", "notice",
+        str(tmp_path), "2026-11", CONFIG, "preflight", "notice",
         approved=False, mcp_caller=failing_mcp,
     )
     assert failed["status"] == "failed"

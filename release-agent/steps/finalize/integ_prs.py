@@ -40,7 +40,6 @@ ID = "integ_prs"
 KIND = "external"
 NAME = 'Auto-create integration PRs'
 REQUIRED_TOOLS = ('gh', 'az')
-REQUIRES_APPROVAL = False
 POLLABLE = True
 WRITE_COMMAND = "create-integration-prs"
 

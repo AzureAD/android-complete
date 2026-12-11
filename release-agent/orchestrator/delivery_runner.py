@@ -223,18 +223,6 @@ def deliver_one_step(
     handler = orch.handler(phase, step)
     if not handler.notification:
         raise ValueError(f"Step {phase}.{step} is not a notification step")
-    if definition.requires_approval and not approved:
-        return {
-            "status": "needs_approval",
-            "release": release,
-            "phase": phase,
-            "step": step,
-            "requires_approval": True,
-            "error": (
-                f"Step {phase}.{step} requires explicit human approval (`requires_approval: true`). "
-                "Preview first, obtain owner confirmation, then pass --approved."
-            ),
-        }
 
     record_before = st.get_step(phase, step)
     if record_before.status in ("done", "skipped"):

@@ -9,15 +9,13 @@ from steps.rollout_start import release_stage
 from tools import pipelines as P
 
 ID = "beta_play_store"
-KIND = "external"
+KIND = "checked_write"
 NAME = 'Start 100% Beta - Play Store (release-owner approval)'
 REQUIRED_TOOLS = ('az',)
-REQUIRES_APPROVAL = True
 WRITE_COMMAND = "start-beta-play-store"
 STAGE_ID = P.AUTH_BETA_STAGE_ID
 STAGE_NAME = P.AUTH_BETA_STAGE_NAME
 AUTOMATION_LABEL = "beta-play-store"
-REQUIRES_OWNER_APPROVAL = True
 PREVIOUS_STEP_ID = "upload_whats_new"
 PREVIOUS_LABEL = "Upload What's New"
 

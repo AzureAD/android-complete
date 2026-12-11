@@ -75,6 +75,10 @@ def _record(orch, args, step, status, summary, *, url=None):
     W.record_step_write(orch, args, _step_phase(step), step.ID, status, summary, link=link)
 
 
+def _is_checked_write(step) -> bool:
+    return getattr(step, "KIND", None) == "checked_write"
+
+
 def _plan_stage_start(
     orch,
     step,
@@ -87,7 +91,7 @@ def _plan_stage_start(
         step.manager_approval(
             orch.context(phase, step.ID), manager_approved_by,
             now=policy_now)
-        if getattr(step, "REQUIRES_OWNER_APPROVAL", False)
+        if _is_checked_write(step)
         else None
     )
     ok, info, detail = step.resolve_target(orch.context(phase, step.ID, inputs=W.step_defaults(orch, phase, step.ID)))
@@ -124,7 +128,7 @@ def _plan_stage_start(
         "url": info.get("url"),
         "match_basis": info.get("match_basis"),
     }
-    if getattr(step, "REQUIRES_OWNER_APPROVAL", False):
+    if _is_checked_write(step):
         parameters.update(
             start_date=(policy_now or orch.now_local).date().isoformat(),
             manager_approved_by=manager_approved_by,
@@ -177,7 +181,7 @@ def _apply(operation, step):
 
 
 def _validate_owner_execution_policy(state, step, plan):
-    if not getattr(step, "REQUIRES_OWNER_APPROVAL", False):
+    if not _is_checked_write(step):
         return
     owner = str(state.owner_email or "").strip().casefold()
     signed_in = str(checks.current_az_user() or "").strip().casefold()
@@ -202,7 +206,7 @@ def _validate_owner_execution_policy(state, step, plan):
 
 def _cmd_start_stage(args, step):
     if (
-        getattr(step, "REQUIRES_OWNER_APPROVAL", False)
+        _is_checked_write(step)
         and args.execute
         and getattr(args, "as_of", None)
     ):
@@ -222,7 +226,7 @@ def _cmd_start_stage(args, step):
         policy_now = (
             schedule.now_local(schedule.get_tz(state.timezone))
             if (
-                getattr(step, "REQUIRES_OWNER_APPROVAL", False)
+                _is_checked_write(step)
                 and args.execute
             )
             else orch.now_local
@@ -242,7 +246,7 @@ def _cmd_start_stage(args, step):
         if not args.execute:
             print(json.dumps(W.preview(orch, phase, step.ID, planner()), indent=2))
             return 0
-        if getattr(step, "REQUIRES_OWNER_APPROVAL", False):
+        if _is_checked_write(step):
             if getattr(args, "auto_approve", False):
                 raise ValueError(
                     f"{step.STAGE_NAME} requires release-owner approval; auto-approval is forbidden")
@@ -258,7 +262,7 @@ def _cmd_start_stage(args, step):
                     f"in to Azure CLI ({state.owner_email})")
         authorization = W.authorize(
             args, orch, phase, step.ID, planner,
-            auto_approved_by=(None if getattr(step, "REQUIRES_OWNER_APPROVAL", False)
+            auto_approved_by=(None if _is_checked_write(step)
                               else f"{step.AUTOMATION_LABEL}-automation"))
         args.execution_id = authorization.execution_id
         authorization.validate()
@@ -306,7 +310,7 @@ def register(sub):
         p.add_argument("--as-of", default=None, help="Simulated clock (YYYY-MM-DD); default today")
         p.add_argument("--dry-run", action="store_true", help="Preview only (default behavior)")
         p.add_argument("--execute", action="store_true", help="Execute the approved, checked stage start")
-        if getattr(step, "REQUIRES_OWNER_APPROVAL", False):
+        if _is_checked_write(step):
             p.add_argument(
                 "--manager-approved-by",
                 help="Manager identity authorizing a Friday release start override")

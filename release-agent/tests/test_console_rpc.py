@@ -853,16 +853,18 @@ def test_four_archetype_step_classification_and_contract_write_rpc(monkeypatch):
         for s in p["steps"]
         if s["step_type"] == "checked_write"
     }
-    # Strictly the 7 requires_approval=True outbound writes; all requires_approval=False writes are automated.
+    # Strictly the 6 KIND="checked_write" outbound writes; all notifications (including send_invite) and auto_writes are automated.
     assert checked_write_keys == {
         "bug_bash.distribute_tests",
-        "bug_bash.send_invite",
         "rollout_start.beta_play_store",
         "monitor.prod_5_play_store",
         "monitor.prod_25_play_store",
         "monitor.prod_50_play_store",
         "monitor.prod_100_play_store",
     }
+    by_key_check = {s["key"]: s for p in snap["phases"] for s in p["steps"]}
+    assert by_key_check["bug_bash.send_invite"]["step_type"] == "auto_notification"
+    assert by_key_check["bug_bash.send_invite"]["auto_drainable"] is True
 
     auto_write_keys = {
         "ccd.localization",

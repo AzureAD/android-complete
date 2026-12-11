@@ -37,7 +37,6 @@ ID = "wiki_payload"
 KIND = "external"
 NAME = 'Create/update the release payload wiki page'
 REQUIRED_TOOLS = ('az',)
-REQUIRES_APPROVAL = False
 WRITE_COMMAND = "create-payload-wiki"
 
 # The payload page lives in a DIFFERENT project (IdentityWiki) from the release chain — only the

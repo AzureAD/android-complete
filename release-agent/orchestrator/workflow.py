@@ -10,7 +10,12 @@ import re
 from types import MappingProxyType
 from typing import Any, Mapping, Optional
 
-from orchestrator.command_catalog import APPROVAL_COMMANDS, EXTERNAL_WRITE_COMMANDS
+from orchestrator.command_catalog import (
+    APPROVAL_COMMANDS,
+    AUTO_WRITE_COMMANDS,
+    CHECKED_WRITE_COMMANDS,
+    EXTERNAL_WRITE_COMMANDS,
+)
 from orchestrator.effects import EffectMode, EffectRecovery
 from orchestrator.schedule import AvailableRule, parse_available_rule
 
@@ -22,6 +27,7 @@ class WorkflowConfigError(ValueError):
 _MODULE_KIND_TO_STEP_KIND = {
     "agent": "auto",
     "external": "external",
+    "checked_write": "external",
     "human": "human_action",
     "attest": "attestation",
     "gate": "approval_gate",
@@ -59,7 +65,6 @@ def _hydrate_step_from_module(raw_step: Mapping[str, Any], module: object) -> di
         ("MANUAL_RESULT", "manual_result"),
         ("REPEATABLE", "repeatable"),
         ("POLLABLE", "pollable"),
-        ("REQUIRES_APPROVAL", "requires_approval"),
     ):
         if key not in merged and hasattr(module, attr) and getattr(module, attr) is not None:
             merged[key] = getattr(module, attr)
@@ -147,7 +152,6 @@ class StepDefinition:
     effect_mode: Optional[EffectMode]
     effect_recovery: Optional[EffectRecovery]
     effect_retry: bool
-    requires_approval: bool
     depends_on: tuple[str, ...]
     required_tools: tuple[str, ...]
     raw: Mapping[str, Any]
@@ -160,6 +164,14 @@ class StepDefinition:
     @property
     def is_gate(self) -> bool:
         return self.kind == StepKind.APPROVAL_GATE
+
+    @property
+    def is_checked_write(self) -> bool:
+        return bool(self.write_command and self.write_command in CHECKED_WRITE_COMMANDS)
+
+    @property
+    def requires_approval(self) -> bool:
+        return self.is_gate or self.is_checked_write
 
     @property
     def is_human_action(self) -> bool:
@@ -282,7 +294,7 @@ class WorkflowDefinition:
                     raw_step,
                     {
                         "id", "name", "kind", "owner", "source", "gate",
-                        "attest", "available", "depends_on", "required_tools", "requires_approval",
+                        "attest", "available", "depends_on", "required_tools",
                         "approval_command",
                         "write_command", "write_precondition", "manual_result", "repeatable",
                         "pollable", "refresh_invalidation", "effect_mode",
@@ -456,22 +468,6 @@ class WorkflowDefinition:
                     raise WorkflowConfigError(
                         f"Step {phase_id}.{step_id} has invalid required_tools."
                     )
-                default_approval = kind == StepKind.APPROVAL_GATE
-                requires_approval = raw_step.get("requires_approval", default_approval)
-                if type(requires_approval) is not bool:
-                    raise WorkflowConfigError(
-                        f"Step {phase_id}.{step_id} requires_approval must be a boolean."
-                    )
-                if kind == StepKind.APPROVAL_GATE and not requires_approval:
-                    raise WorkflowConfigError(
-                        f"Approval gate {phase_id}.{step_id} cannot set requires_approval: false."
-                    )
-                if "requires_approval" in raw_step and kind not in (
-                    StepKind.EXTERNAL, StepKind.APPROVAL_GATE
-                ) and requires_approval:
-                    raise WorkflowConfigError(
-                        f"Only external or approval_gate steps may declare requires_approval: true ({phase_id}.{step_id})."
-                    )
                 try:
                     step_available = parse_available_rule(
                         raw_step.get("available"),
@@ -496,7 +492,6 @@ class WorkflowDefinition:
                     effect_mode=effect_mode,
                     effect_recovery=effect_recovery,
                     effect_retry=effect_retry,
-                    requires_approval=requires_approval,
                     depends_on=tuple(dependencies),
                     required_tools=tuple(required_tools),
                     raw=_freeze(raw_step),
