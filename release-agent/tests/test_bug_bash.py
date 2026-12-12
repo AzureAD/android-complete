@@ -1154,7 +1154,7 @@ def test_bugbash_updates_composes_needs_skill():
 def test_bugbash_updates_stays_in_flight_across_multiple_posts_until_marked_complete(tmp_path, monkeypatch):
     """Step 7 (`bugbash_updates`) stays `in_flight` across multiple periodic posts, reuses
     `cached_people`, respects the 3h cooldown (unless `force=True`), never triggers a 4h
-    stall alert in `release-drainer`, and unlocks `bugbash_complete` when marked complete."""
+    stall alert in `release-drainer`, and unlocks `remove_rc_tags_gate` when marked complete."""
     from datetime import datetime, timedelta, timezone
     from orchestrator import cli_common as _C, drain as _D, environment as _mocks_mod
     from orchestrator.commands.deliver_cmd import deliver_one_step, drain_auto_notifications
@@ -1230,7 +1230,7 @@ def test_bugbash_updates_stays_in_flight_across_multiple_posts_until_marked_comp
     assert _D._actionable_waiting_items(waiting) == []
 
     # 5) Owner prompt offers `Mark complete` / `Post an immediate update now` / `Keep active`,
-    #    and running `complete-manually` closes Step 7 (`in_flight -> done`) and unlocks `bugbash_complete`!
+    #    and running `complete-manually` closes Step 7 (`in_flight -> done`) and unlocks `remove_rc_tags_gate`!
     from orchestrator import cli as _cli
     rep = decorate_handoff_contract(orch2.status_report())
     assert rep["owner_prompt"]["kind"] == "active_recurring_step"
@@ -1246,7 +1246,7 @@ def test_bugbash_updates_stays_in_flight_across_multiple_posts_until_marked_comp
     ]) == 0
     _, orch3 = _C.load_orch(str(tmp_path), rid, CONFIG)
     assert orch3.state.get_step("bug_bash", "bugbash_updates").status == "done"
-    assert orch3.status_report()["gate"]["step"] == "bugbash_complete"
+    assert orch3.status_report()["gate"]["step"] == "remove_rc_tags_gate"
 
 
 

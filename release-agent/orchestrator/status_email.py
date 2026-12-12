@@ -513,27 +513,22 @@ def milestones(
         rc_details = [{"text": "Investigating RC build/test validation; release team actively triaging."}] + rc_details
 
     # 3. Manual Test Pass (Phase 3 `bug_bash`)
-    bugbash_done = _roll_up(state, [("bug_bash", "bugbash_complete")], phase_order, selection) == "complete"
-    if bugbash_done:
-        manual_status = "complete"
-    else:
-        p3_steps = [
-            ("bug_bash", "clone_plans_broker"),
-            ("bug_bash", "clone_plans_auth"),
-            ("bug_bash", "ui_test_status"),
-            ("bug_bash", "distribute_tests"),
-            ("bug_bash", "send_invite"),
-            ("bug_bash", "activate_chat"),
-            ("bug_bash", "bugbash_updates"),
-            ("bug_bash", "notify_native_auth"),
-            ("bug_bash", "native_auth_signoff"),
-            ("bug_bash", "bugbash_complete"),
-        ]
-        manual_status = _roll_up(state, p3_steps, phase_order, selection)
-        if cur_phase == "bug_bash" and stalled_phase == "bug_bash" and manual_status != "complete":
-            manual_status = "blocked"
-        elif manual_status == "not_started" and _is_done(state, "bug_bash", "send_invite", selection):
-            manual_status = "scheduled"
+    p3_steps = [
+        ("bug_bash", "clone_plans_broker"),
+        ("bug_bash", "clone_plans_auth"),
+        ("bug_bash", "ui_test_status"),
+        ("bug_bash", "distribute_tests"),
+        ("bug_bash", "send_invite"),
+        ("bug_bash", "activate_chat"),
+        ("bug_bash", "bugbash_updates"),
+        ("bug_bash", "notify_native_auth"),
+        ("bug_bash", "native_auth_signoff"),
+    ]
+    manual_status = _roll_up(state, p3_steps, phase_order, selection)
+    if cur_phase == "bug_bash" and stalled_phase == "bug_bash" and manual_status != "complete":
+        manual_status = "blocked"
+    elif manual_status == "not_started" and _is_done(state, "bug_bash", "send_invite", selection):
+        manual_status = "scheduled"
     manual_details = _manual_test_pass_details(state, manual_status, phase_order, selection)
 
     # 4. Final Release builds published (Phase 4 `finalize`)

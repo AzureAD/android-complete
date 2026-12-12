@@ -266,25 +266,6 @@ build_verify.rc_report_gate:
     a: Standard approval is blocked when any of the 3 UI legs is < 90%. If the team confirms lab/infra
       flakiness and telemetry is healthy, approve with the threshold-override option and include a
       short rationale; never skip a gate.
-bug_bash.bugbash_complete:
-  summary: Release owner sign-off confirming the Bug Bash is finished and ready to finalize.
-  what: 'Closes Phase 3 (`Test / Bug Bash`) once assigned manual tests have been run (or triaged/blocked),
-    Authenticator ECS automation failures have been reviewed, and the team agrees the release is ready
-    to finalize.
-    '
-  who: 'Release Owner — click **Approve** below once Bug Bash sign-off is complete.'
-  how: 'Confirm all manual Broker, Native Auth, and Authenticator suites are executed or triaged, review
-    any failed automation items, enter a short sign-off note, and click **Approve** to advance into
-    Phase 4 (`Finalize & Publish`).
-    '
-  faqs:
-  - q: Can I sign off before every single test passes?
-    a: Yes — this is a judgement gate. If the remaining tests are triaged/blocked and the team agrees
-      the bash is done, approve it. It doesn't require 100% pass; that's what the sign-off is for.
-  - q: What about the failed Authenticator automation cases?
-    a: Check `ui_test_status` and `bugbash-progress` for any failed automation or assignment items.
-      Review/triage them as part of sign-off — they don't block the gate, but you should have ruled
-      on them before approving.
 partner.china:
   summary: Upload the final Microsoft Authenticator APKs to the China Android app stores.
   what: 'Human-owned Phase 7 partner-store submission unlocked once `monitor.bake_prod_100` finishes (Prod

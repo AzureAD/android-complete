@@ -371,18 +371,18 @@ def _orch(signed=True):
 
 
 def _advance_to_first_gate(orch):
-    """Position a focused test at the first real gate without replaying the whole workflow."""
+    """Position a focused test at the first pure approval gate without replaying the whole workflow."""
     if orch.state._checkpoint is None:
         _enable_memory_checkpoints(orch.state)
     for phase in orch.workflow.phases:
         for step in phase.steps:
-            if (phase.id, step.id) == ("bug_bash", "bugbash_complete"):
+            if (phase.id, step.id) == ("build_verify", "rc_report_gate"):
                 orch.run_until_gate()
                 return
             orch.state.set_step(phase.id, step.id, StepState(status="done", by="test"))
             if step.is_gate:
                 orch.state.gate_decisions.append(_gate_decision(f"{phase.id}.{step.id}"))
-    raise AssertionError("bug_bash.bugbash_complete is missing from the test workflow")
+    raise AssertionError("build_verify.rc_report_gate is missing from the test workflow")
 
 
 

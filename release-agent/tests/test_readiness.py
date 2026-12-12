@@ -569,7 +569,7 @@ def test_gate_blocks_until_approved():
     assert orch.status_report()["status"] == "holding_gate"
     orch.run_until_gate()
     assert orch.status_report()["status"] == "holding_gate"
-    assert not st.is_done("bug_bash", "bugbash_complete")
+    assert not st.is_done("build_verify", "rc_report_gate")
 
 
 
@@ -577,22 +577,22 @@ def test_gate_blocks_until_approved():
 def test_skip_cannot_bypass_gate():
     st, orch = _orch()
     _advance_to_first_gate(orch)
-    act = orch.skip_step("bug_bash", "bugbash_complete", "n/a this release")
+    act = orch.skip_step("build_verify", "rc_report_gate", "n/a this release")
     assert act.kind == "idle"
     assert "gate steps require approve or deny" in act.message
-    assert not st.is_done("bug_bash", "bugbash_complete")
+    assert not st.is_done("build_verify", "rc_report_gate")
     orch.run_until_gate()
-    assert orch.status_report()["current_step"] == "bugbash_complete"
+    assert orch.status_report()["current_step"] == "rc_report_gate"
 
 
 def test_done_cannot_bypass_gate():
     st, orch = _orch()
     _advance_to_first_gate(orch)
-    act = orch.complete_step("bug_bash", "bugbash_complete", "done")
+    act = orch.complete_step("build_verify", "rc_report_gate", "done")
     assert act.kind == "idle"
     assert "gate steps require approve or deny" in act.message
-    assert not st.is_done("bug_bash", "bugbash_complete")
-    assert not any(d["step"] == "bug_bash.bugbash_complete" for d in st.gate_decisions)
+    assert not st.is_done("build_verify", "rc_report_gate")
+    assert not any(d["step"] == "build_verify.rc_report_gate" for d in st.gate_decisions)
 
 
 def test_generic_record_and_reservation_cannot_bypass_gate():
@@ -601,17 +601,17 @@ def test_generic_record_and_reservation_cannot_bypass_gate():
     st, orch = _orch()
     _advance_to_first_gate(orch)
     with pytest.raises(ValueError, match="record-step cannot complete a human gate"):
-        orch.record_external_step("bug_bash", "bugbash_complete", "pass")
+        orch.record_external_step("build_verify", "rc_report_gate", "pass")
     reserved = orch.reserve_step(
-        "bug_bash",
-        "bugbash_complete",
-        NeedsSkill(tool="workiq_send_email", record_as="bugbash_complete"),
+        "build_verify",
+        "rc_report_gate",
+        NeedsSkill(tool="workiq_send_email", record_as="rc_report_gate"),
         "test-executor",
     )
     assert reserved.kind == "blocked"
     assert "Gate steps cannot be reserved" in reserved.reason
-    assert not st.is_done("bug_bash", "bugbash_complete")
-    assert not any(d["step"] == "bug_bash.bugbash_complete" for d in st.gate_decisions)
+    assert not st.is_done("build_verify", "rc_report_gate")
+    assert not any(d["step"] == "build_verify.rc_report_gate" for d in st.gate_decisions)
 
 
 def test_terminal_gate_without_approval_is_projected_pending():
@@ -620,18 +620,18 @@ def test_terminal_gate_without_approval_is_projected_pending():
     st, orch = _orch()
     _advance_to_first_gate(orch)
     st.set_step(
-        "bug_bash",
-        "bugbash_complete",
+        "build_verify",
+        "rc_report_gate",
         StepState(status="skipped", completed_at="legacy", note="old override", by="human"),
     )
     reloaded = Orchestrator(CONFIG, st, step_defaults={})
-    record = st.get_step("bug_bash", "bugbash_complete")
+    record = st.get_step("build_verify", "rc_report_gate")
     assert record.status == "skipped"
     assert record.note == "old override"
-    assert not reloaded._step_complete("bug_bash", "bugbash_complete")
+    assert not reloaded._step_complete("build_verify", "rc_report_gate")
     assert reloaded.status_report()["status"] == "holding_gate"
     assert reloaded.run_until_gate()[-1].kind == "gate"
-    assert reloaded.status_report()["current_step"] == "bugbash_complete"
+    assert reloaded.status_report()["current_step"] == "rc_report_gate"
 
 
 def test_skip_cannot_target_future_non_gate_step():
@@ -655,7 +655,7 @@ def test_cli_done_and_skip_fail_without_mutating_gate(tmp_path, capsys):
     path = tmp_path / rid / "release-state.json"
     before = path.read_bytes()
     base = ["--runs-root", str(tmp_path)]
-    target = ["--release", rid, "--phase", "bug_bash", "--step", "bugbash_complete"]
+    target = ["--release", rid, "--phase", "build_verify", "--step", "rc_report_gate"]
 
     assert cli.main(base + ["skip"] + target + ["--reason", "not needed"]) == 1
     assert "gate steps require approve or deny" in capsys.readouterr().out
@@ -936,11 +936,11 @@ def test_timed_step_gated_until_fire_time(monkeypatch):
 def test_local_mock_never_mocks_a_gate():
     """Gate steps are not mockable — a gate still holds for a real decision even if
     someone lists it in the mock file."""
-    st, orch = _mock_orch({"bug_bash.bugbash_complete": {"outcome": "done"}}, as_of="2026-07-09")
+    st, orch = _mock_orch({"build_verify.rc_report_gate": {"outcome": "done"}}, as_of="2026-07-09")
     _clear_phase0_scout(orch)          # clear Phase-0 holds
     _clear_ccd_scout(orch)             # clear Phase-1 scout comms (Phase 1 is gateless)
-    _advance_to_first_gate(orch)       # Phases 0-2 gateless; clear ui_failures → hold at bugbash_complete
-    assert not st.is_done("bug_bash", "bugbash_complete")
+    _advance_to_first_gate(orch)       # hold at build_verify.rc_report_gate
+    assert not st.is_done("build_verify", "rc_report_gate")
     assert orch.status_report()["status"] == "holding_gate"
 
 
@@ -1176,8 +1176,8 @@ def test_approve_orchestrator_gate_command_rejects_wrong_gate():
     from orchestrator import cli_common as _C
     from steps.finalize import remove_rc_tags_gate as gw
     st, orch = _orch()
-    _advance_to_first_gate(orch)  # at bug_bash_complete, not remove_rc_tags_gate
-    assert orch.status_report()["current_step"] == "bugbash_complete"
+    _advance_to_first_gate(orch)  # at rc_report_gate, not remove_rc_tags_gate
+    assert orch.status_report()["current_step"] == "rc_report_gate"
 
     o = gw.submit_approval
     called = {"n": 0}

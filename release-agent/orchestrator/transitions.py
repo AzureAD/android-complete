@@ -1587,6 +1587,8 @@ class TransitionKernel:
                 or (hold.phase_id, hold.step_id) != (phase_id, step_id)
                 or self.state.get_step(phase_id, step_id).execution):
             return self._reject("External approval requires the current eligible, unowned gate.", phase_id, step_id)
+        if problem := self._gate_precondition_problem(step):
+            return self._reject(problem, phase_id, step_id)
         return None
 
     def validate_approval_owner(self, phase_id, step_id, execution_id, *, active=False):
@@ -1727,12 +1729,12 @@ class TransitionKernel:
         step = self.workflow.step(hold.phase_id, hold.step_id)
         if not step or not step.is_gate:
             return self._reject("Current hold is not a configured approval gate.")
+        if problem := self._gate_precondition_problem(step):
+            return self._reject(problem, step.phase_id, step.id)
         if step.approval_command:
             return self._reject(
                 f"External gate requires {step.approval_command} and a durable provider receipt.",
                 step.phase_id, step.id)
-        if problem := self._gate_precondition_problem(step):
-            return self._reject(problem, step.phase_id, step.id)
         threshold_overridden = False
         handler = self._get_handler(step.phase_id, step.id)
         validator = getattr(handler, "validate_gate_approval", None) if handler is not None else None

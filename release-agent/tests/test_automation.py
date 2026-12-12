@@ -272,11 +272,11 @@ def test_cleanup_does_not_trust_unapproved_gate_completion():
     st.gate_decisions = [
         decision
         for decision in st.gate_decisions
-        if decision["step"] != "bug_bash.bugbash_complete"
+        if decision["step"] != "build_verify.rc_report_gate"
     ]
     st.set_step(
-        "bug_bash",
-        "bugbash_complete",
+        "build_verify",
+        "rc_report_gate",
         StepState(status="skipped", note="legacy override"),
     )
     entry = {

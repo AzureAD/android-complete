@@ -1344,7 +1344,7 @@ def test_finalize_phase_dependency_graph_matches_approved_10_step_flow():
         "final_status_email",
     ]
     assert deps == {
-        "remove_rc_tags_gate": ["bug_bash.bugbash_complete"],
+        "remove_rc_tags_gate": ["bug_bash.distribute_tests", "bug_bash.bugbash_updates", "bug_bash.native_auth_signoff"],
         "orchestrator_finalization": ["remove_rc_tags_gate"],
         "integ_prs": ["orchestrator_finalization"],
         "integ_prs_merged": ["integ_prs"],

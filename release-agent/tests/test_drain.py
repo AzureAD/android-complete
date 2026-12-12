@@ -635,13 +635,13 @@ def test_diff_executed_steps_excludes_downstream_pending_invalidations():
     """Downstream `note` cascades onto `pending` future steps must never clutter `executed_steps`."""
     before = {
         "bug_bash.bugbash_updates": ("pending", ""),
-        "bug_bash.bugbash_complete": ("pending", ""),
         "finalize.remove_rc_tags_gate": ("pending", ""),
+        "finalize.orchestrator_finalization": ("pending", ""),
     }
     after = {
         "bug_bash.bugbash_updates": ("in_flight", "Update #1 posted"),
-        "bug_bash.bugbash_complete": ("pending", "Invalidated: Refreshed result for bug_bash.bugbash_updates."),
         "finalize.remove_rc_tags_gate": ("pending", "Invalidated: Refreshed result for bug_bash.bugbash_updates."),
+        "finalize.orchestrator_finalization": ("pending", "Invalidated: Refreshed result for bug_bash.bugbash_updates."),
     }
     diff = D._diff_executed_steps(before, after, {"bug_bash.bugbash_updates": "Post bug-bash progress updates"})
     assert [item["step"] for item in diff] == ["bug_bash.bugbash_updates"]

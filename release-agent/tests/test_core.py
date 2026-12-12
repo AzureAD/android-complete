@@ -171,8 +171,9 @@ def test_bug_bash_posts_progress_before_native_auth_notice():
     actions = orch.run_until_gate()
     ran_steps = [a.step for a in actions if a.phase == "bug_bash" and a.kind == "ran"]
     assert {"clone_plans_broker", "clone_plans_auth", "ui_test_status", "distribute_tests",
-            "send_invite", "activate_chat", "bugbash_updates", "notify_native_auth"} <= set(ran_steps)
-    assert actions[-1].kind == "gate" and actions[-1].step == "bugbash_complete"
+            "send_invite", "activate_chat", "bugbash_updates", "notify_native_auth",
+            "native_auth_signoff"} <= set(ran_steps)
+    assert actions[-1].kind == "gate" and actions[-1].step == "remove_rc_tags_gate"
 
 
 
@@ -181,7 +182,7 @@ def test_approve_advances():
     st, orch = _orch()
     _advance_to_first_gate(orch)
     orch.approve_gate("ok")
-    assert st.is_done("bug_bash", "bugbash_complete")
+    assert st.is_done("build_verify", "rc_report_gate")
     orch.run_until_gate()
     report = orch.status_report()
     assert report["current_step"] == "remove_rc_tags_gate"
@@ -288,10 +289,10 @@ def test_persistence_roundtrip():
         orch2 = Orchestrator(CONFIG, st2)
         report = orch2.status_report()
         assert report["status"] == "holding_gate"
-        assert report["current_step"] == "bugbash_complete"
+        assert report["current_step"] == "rc_report_gate"
         assert orch2.gate.signed
         orch2.approve_gate("resumed")
-        assert st2.is_done("bug_bash", "bugbash_complete")
+        assert st2.is_done("build_verify", "rc_report_gate")
 
 
 
@@ -301,11 +302,11 @@ def test_persistence_roundtrip():
 def test_reopen_step():
     st, orch = _orch()
     _advance_to_first_gate(orch); orch.approve_gate("ok")
-    assert st.is_done("bug_bash", "bugbash_complete")
-    orch.reopen_step("bug_bash", "bugbash_complete")
-    assert not st.is_done("bug_bash", "bugbash_complete")        # back to pending
+    assert st.is_done("build_verify", "rc_report_gate")
+    orch.reopen_step("build_verify", "rc_report_gate")
+    assert not st.is_done("build_verify", "rc_report_gate")        # back to pending
     orch.run_until_gate()
-    assert orch.status_report()["current_step"] == "bugbash_complete"
+    assert orch.status_report()["current_step"] == "rc_report_gate"
 
 
 
@@ -1703,14 +1704,14 @@ def test_step_modules_and_config_stay_in_sync():
     import yaml
     import steps
     from orchestrator.handlers import HandlerCatalog
-    from orchestrator.workflow import WorkflowDefinition
+    from orchestrator.workflow import CANONICAL_STEP_KINDS, WorkflowDefinition
     with open(CONFIG, encoding="utf-8") as stream:
         workflow = WorkflowDefinition.compile(yaml.safe_load(stream))
     discovered = steps.discover()
     assert discovered, "no step modules discovered — auto-discovery broke"
     for key, mod in discovered.items():
         assert isinstance(getattr(mod, "ID", None), str) and mod.ID
-        assert getattr(mod, "KIND", None) in ("agent", "external", "human", "attest", "gate"), key
+        assert getattr(mod, "KIND", None) in CANONICAL_STEP_KINDS, key
         assert callable(getattr(mod, "build", None)), key
     catalog = HandlerCatalog.compile(workflow, steps.get_step)
     assert set(catalog.handler_by_key) == set(workflow.step_by_key)

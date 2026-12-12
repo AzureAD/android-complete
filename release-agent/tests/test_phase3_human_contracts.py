@@ -23,15 +23,18 @@ def _config_with_optional_ui_failures(tmp_path=None):
     for p in doc["phases"]:
         if p["id"] == "bug_bash":
             if not any(s["id"] == "ui_failures" for s in p["steps"]):
-                p["steps"].insert(-1, {
+                p["steps"].append({
                     "id": "ui_failures",
                     "name": "Review Phase 2 automation failures (Broker + Authenticator)",
                     "kind": "human_action",
                     "depends_on": ["ui_test_status"],
                 })
-                p["steps"][-1]["depends_on"] = list(dict.fromkeys(
-                    [*p["steps"][-1].get("depends_on", []), "ui_failures"]
-                ))
+        elif p["id"] == "finalize":
+            for s in p["steps"]:
+                if s["id"] == "remove_rc_tags_gate":
+                    s["depends_on"] = list(dict.fromkeys(
+                        [*s.get("depends_on", []), "bug_bash.ui_failures"]
+                    ))
     tdir = tempfile.mkdtemp(prefix="release-agent-uifail-")
     atexit.register(lambda d=tdir: shutil.rmtree(d, ignore_errors=True))
     src_cfg = os.path.dirname(CONFIG)
@@ -163,24 +166,57 @@ def test_human_confirmation_is_retained_with_its_source_binding_and_changes_bloc
     state.save(path)
     state = ReleaseState.load(path)
     orch = Orchestrator(CONFIG, state, step_defaults={})
-    assert orch.status_report()["current_step"] == "bugbash_complete"
+    assert orch.status_report()["current_step"] == "remove_rc_tags_gate"
     state.set_step("bug_bash", "notify_native_auth", StepState(
         status="done", data={"engineer": "replacement@example.test"}))
     decisions = deepcopy(state.gate_decisions)
+    with pytest.raises(ValueError, match="precondition"):
+        orch.preview_gate_approval("finalize", "remove_rc_tags_gate", comment="Sign-off was for a different engineer")
     action = orch.approve_gate("Sign-off was for a different engineer")
     assert action.kind != "ran" and "precondition" in action.message
     assert state.gate_decisions == decisions
-    assert not state.is_done("bug_bash", "bugbash_complete")
+    assert not state.is_done("finalize", "remove_rc_tags_gate")
 
 
 def test_final_gate_can_approve_current_sources_but_never_without_owner_action():
+    from tools import pipelines as P
+
     state, orch = _ready()
     assert orch.complete_step("bug_bash", N.ID, "Owner received sign-off").kind == "ran"
     before = deepcopy(state.gate_decisions)
-    assert orch.step_once().kind == "gate"
-    assert state.gate_decisions == before
-    assert orch.approve_gate("Owner reviewed this release and approved completion").kind == "ran"
-    assert state.is_done("bug_bash", "bugbash_complete")
+    info = {"approval_id": "A1", "build_id": 123, "stage": "Remove RC Tags", "build_url": "u"}
+    orig_find = P.find_orchestrator_pending_approval
+    orig_stage = P.orchestrator_stage_state
+    orig_submit = P.submit_pipeline_approval
+    orig_get = P.get_pipeline_approval
+    P.find_orchestrator_pending_approval = lambda *_a, **_k: (True, info, "ok")
+    P.orchestrator_stage_state = lambda *_a, **_k: (True, {"state": "pending", "result": None}, "ok")
+    P.submit_pipeline_approval = lambda *_a, **_k: (True, "approval A1 -> approved")
+    P.get_pipeline_approval = lambda *_a, **_k: (
+        True,
+        {"id": "A1", "status": "approved", "pipeline": {"owner": {"id": 123}}},
+        "approved",
+    )
+    try:
+        orch2 = Orchestrator(CONFIG, state, step_defaults={})
+        assert orch2.step_once().kind == "gate"
+        assert state.gate_decisions == before
+        preview = orch2.preview_gate_approval(
+            "finalize", "remove_rc_tags_gate", comment="Owner reviewed this release and approved completion"
+        )
+        res = orch2.execute_gate_approval(
+            "finalize", "remove_rc_tags_gate",
+            review_hash=preview["review_hash"],
+            approved_by=state.owner_email,
+            comment="Owner reviewed this release and approved completion",
+        )
+        assert res["status"] == "approved"
+    finally:
+        P.find_orchestrator_pending_approval = orig_find
+        P.orchestrator_stage_state = orig_stage
+        P.submit_pipeline_approval = orig_submit
+        P.get_pipeline_approval = orig_get
+    assert state.is_done("finalize", "remove_rc_tags_gate")
 
 
 def test_ui_failure_human_done_cannot_ignore_stale_or_malformed_producer_conditions():
@@ -239,7 +275,7 @@ def test_native_signoff_can_be_recorded_before_ui_review_without_advancing():
     assert state.get_step("bug_bash", N.ID).data["confirmation_preconditions"]
     assert state.get_step("bug_bash", "ui_failures") == before
     assert state.gate_decisions == decisions
-    assert not state.is_done("bug_bash", "bugbash_complete")
+    assert not state.is_done("finalize", "remove_rc_tags_gate")
 
 
 def test_producer_refresh_cannot_rewrite_what_a_human_already_confirmed():
@@ -257,7 +293,7 @@ def test_producer_refresh_cannot_rewrite_what_a_human_already_confirmed():
     # A later human completion also checks the frozen confirmation on prior work.
     state.set_step("bug_bash", "native_auth_signoff", StepState(status="done"))
     assert orch.approve_gate("Old review cannot cover new plan").kind != "ran"
-    assert not state.is_done("bug_bash", "bugbash_complete")
+    assert not state.is_done("finalize", "remove_rc_tags_gate")
 
 
 def test_legacy_human_done_without_a_source_confirmation_cannot_cover_new_generated_facts():
@@ -269,7 +305,7 @@ def test_legacy_human_done_without_a_source_confirmation_cannot_cover_new_genera
     state.set_step("bug_bash", N.ID, StepState(status="done"))
     action = orch.approve_gate("Legacy status is not a review of new evidence")
     assert action.kind != "ran" and "confirmation source missing" in action.message
-    assert not state.is_done("bug_bash", "bugbash_complete")
+    assert not state.is_done("finalize", "remove_rc_tags_gate")
 
 
 def test_future_human_gate_and_scout_steps_are_pending_not_automatic_or_ready_for_approval():
@@ -278,8 +314,7 @@ def test_future_human_gate_and_scout_steps_are_pending_not_automatic_or_ready_fo
     report = Orchestrator(CONFIG, state, step_defaults={}).status_report()
     steps = {step["id"]: step for step in report["current_steps"]}
     phase_steps = {step["id"]: step for step in report["active_phase"]["steps"]}
-    for step in ("send_invite", "activate_chat", "notify_native_auth",
-                 "native_auth_signoff", "bugbash_complete"):
+    for step in ("send_invite", "activate_chat", "notify_native_auth", "native_auth_signoff"):
         assert steps[step]["state"] == phase_steps[step]["status"] == "pending"
         assert not phase_steps[step]["needs_owner"]
     assert not report["pending_human"]
@@ -299,8 +334,10 @@ def test_final_gate_rechecks_acknowledged_native_notice_after_human_signoff(dama
         record["completion"]["status"] = "suppressed"
     else:
         del state.notification_deliveries[notice.data["notification_id"]]
+    with pytest.raises(ValueError):
+        orch.preview_gate_approval("finalize", "remove_rc_tags_gate", comment="Old confirmation cannot cover a broken delivery")
     assert orch.approve_gate("Old confirmation cannot cover a broken delivery").kind != "ran"
-    assert not state.is_done("bug_bash", "bugbash_complete")
+    assert not state.is_done("finalize", "remove_rc_tags_gate")
 
 
 def test_real_ui_reminder_conditions_preserve_raw_id_types_and_survive_identical_rerun():
@@ -317,7 +354,7 @@ def test_real_ui_reminder_conditions_preserve_raw_id_types_and_survive_identical
     before = deepcopy(state.get_step("bug_bash", "ui_failures").data["confirmation_preconditions"])
     publish(state)
     assert state.get_step("bug_bash", "ui_failures").data["confirmation_preconditions"] == before
-    gate = orch.workflow.step("bug_bash", "bugbash_complete")
+    gate = orch.workflow.step("finalize", "remove_rc_tags_gate")
     assert not orch._transition_kernel()._gate_precondition_problem(gate)
 
 
@@ -343,7 +380,7 @@ def test_changed_failure_facts_cannot_reuse_completed_review_with_the_same_run_i
     assert "Reviewed original failures" in refreshed.note
     assert refreshed.data["confirmation_preconditions"] == reviewed.data["confirmation_preconditions"]
     assert refreshed.data["gate_preconditions"] != reviewed.data["confirmation_preconditions"]
-    gate = orch.workflow.step("bug_bash", "bugbash_complete")
+    gate = orch.workflow.step("finalize", "remove_rc_tags_gate")
     assert "source changed" in orch._transition_kernel()._gate_precondition_problem(gate)
 
     assert orch.reopen("bug_bash", "ui_failures", "Review the changed failures").kind == "ran"

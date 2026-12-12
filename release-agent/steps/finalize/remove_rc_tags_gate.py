@@ -114,18 +114,19 @@ def reconcile_approval(context: StepContext) -> tuple[bool, str]:
     """Read the frozen approval; retain the hold without matching approved evidence."""
     return reconcile_expected_approval(context, expected_stage=STAGE)
 
-KNOWLEDGE = {'summary': "1-click approve the Release Orchestrator's parked 'Remove RC Tags' gate — "
-            'triggers publish.',
- 'what': 'After Phase 3, the Release Orchestrator (def 2828) runs and PARKS at a manual '
-         "approval on its 'Remove RC Tags' stage. This step is the human's 1-click approval of "
-         'that gate: Release Orchestrator finds the orchestrator run for the release, detects the parked '
-         'stage + its pending approval, and shows a brief. When the release owner APPROVES, '
-         'the orchestrator submits the real ADO pipeline approval, which un-parks the orchestrator into '
-         'the publish stages.\n',
- 'who': 'Release Owner — review the parked orchestrator stage and click **Approve** or **Deny** below. '
+KNOWLEDGE = {'summary': "Sign off Bug Bash & approve the Release Orchestrator's parked 'Remove RC Tags' gate — "
+            'triggers final publish.',
+ 'what': 'Single transition barrier from Phase 3 (`Test / Bug Bash`) into Phase 4 (`Finalize & Publish`). '
+         'Once manual Broker, Native Auth, and Authenticator test suites are executed or triaged, '
+         'any Authenticator ECS automation failures are reviewed, and Native Auth has signed off, '
+         "approving this gate signs off Bug Bash and submits the real ADO manual approval on the "
+         "Release Orchestrator's (def 2828) parked 'Remove RC Tags' stage to trigger final publishing.\n",
+ 'who': 'Release Owner — confirm Bug Bash sign-off (manual suites, Native Auth, and automation triage), '
+        'review the parked orchestrator stage, and click **Approve** or **Deny** below. '
         'Approval submits the real ADO pipeline approval automatically (no portal click needed).\n',
- 'how': 'Click **Preview** to verify the Release Orchestrator build and parked `Remove RC Tags` stage, '
-        'enter an approval comment, and click **Approve** to trigger publishing (or **Deny** to hold). '
+ 'how': 'Confirm all manual and automation triage items from Phase 3 are resolved, click **Preview** to '
+        'verify the Release Orchestrator build and parked `Remove RC Tags` stage, enter an approval '
+        'comment, and click **Approve** to trigger publishing (or **Deny** to hold). '
         'If Release Console cannot submit the approval, approve the `Remove RC Tags` stage directly '
         'on the Release Orchestrator run in Azure DevOps and click **Rerun Step**.\n',
  'consequences': "Approving the 'Remove RC Tags' gate makes the Release Orchestrator "
@@ -138,7 +139,11 @@ KNOWLEDGE = {'summary': "1-click approve the Release Orchestrator's parked 'Remo
                  'Deny and investigate if anything looks off.\n',
  'links': [{'name': 'Release Orchestrator pipeline YAML',
             'url': 'https://identitydivision.visualstudio.com/Engineering/_git/AuthClientAndroidPipelines?path=/production/monthly-release/release-orchestrator.yml'}],
- 'faqs': [{'q': 'What exactly happens when I approve?',
+ 'faqs': [{'q': 'Can I approve if a few Bug Bash tests are blocked or triaged?',
+           'a': 'Yes — once remaining items are triaged/blocked, Native Auth has signed off, and '
+                'you have ruled on any failed automation triage cases, approving this gate '
+                'completes Bug Bash sign-off and unparks `Remove RC Tags` in one step.'},
+          {'q': 'What exactly happens when I approve?',
            'a': "Release Orchestrator submits the ADO approval on the orchestrator's 'Remove RC Tags' stage. "
                 'The orchestrator then removes RC tags and publishes: internal artifacts to '
                 'the ADO Maven feed, MSAL/Common to Maven Central, creates '

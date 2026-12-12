@@ -72,7 +72,7 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 
 ---
 
-## Phase 3 — `bug_bash` (Test / Bug Bash · 10 steps)
+## Phase 3 — `bug_bash` (Test / Bug Bash · 9 steps)
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|
@@ -80,12 +80,11 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 | `bug_bash.clone_plans_auth` (Create Authenticator bug-bash test suite) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | `layout`, `name` | `/test-planner`, `/pbi-creator` |
 | `bug_bash.ui_test_status` (Fill current-RC automation results and failure triage) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | — | `/test-planner`, `/pbi-creator` |
 | `bug_bash.distribute_tests` (Distribute bug-bash tests across the team) | `external` | `distribute-tests`, `requires_approval` | Preview Exact Write, Confirm & Execute, OOF aliases input | `oof`, `oce`, `roster_file` | `/test-planner`, `/pbi-creator` |
-| `bug_bash.send_invite` (Schedule Bug Bash + send Teams invite) | `external` | `notification`, `requires_approval` | Preview Exact Write, Confirm & Execute | — | `/test-planner`, `/pbi-creator` |
-| `bug_bash.activate_chat` (Activate the Bug Bash meeting chat + store its id) | `external` | — | *(automatic — no primary action button; universal overrides only)* | — | `/test-planner`, `/pbi-creator` |
-| `bug_bash.bugbash_updates` (Post bug-bash progress updates (active until marked complete)) | `external` | `notification` | *(automatic — no primary action button; universal overrides only)* | `members_file`, `force` | `/test-planner`, `/pbi-creator` |
+| `bug_bash.send_invite` (Schedule Bug Bash + send Teams invite) | `external` | `notification` | *(automatic — no primary action button; universal overrides only)* | — | `/test-planner`, `/pbi-creator` |
+| `bug_bash.activate_chat` (Activate the Bug Bash meeting chat + store its id) | `human_action` | — | Record Completed | — | `/test-planner`, `/pbi-creator` |
+| `bug_bash.bugbash_updates` (Post bug-bash progress updates (active until marked complete)) | `external` | `notification` | Send Progress Update Now, Mark Complete | `members_file`, `force` | `/test-planner`, `/pbi-creator` |
 | `bug_bash.notify_native_auth` (Notify the Native Auth release engineer) | `external` | `notification` | *(automatic — no primary action button; universal overrides only)* | `engineer`, `engineer_source` | `/test-planner`, `/pbi-creator` |
-| `bug_bash.native_auth_signoff` (Native Auth team sign-off (attest)) | `attestation` | `is_human` | Record Completed | — | `/test-planner`, `/pbi-creator` |
-| `bug_bash.bugbash_complete` (Bug bash complete + signed off) | `approval_gate` | `is_gate`, `requires_approval` | Approve Gate, Deny Gate | — | `/test-planner`, `/pbi-creator` |
+| `bug_bash.native_auth_signoff` (Native Auth team sign-off (attest)) | `human_attest` | `is_human` | Attest & Complete | — | `/test-planner`, `/pbi-creator` |
 
 ---
 

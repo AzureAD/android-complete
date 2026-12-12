@@ -60,8 +60,6 @@ def _state():
         status="done", data={"suite_id": 3752749, "suite_name": "October Authenticator"}))
     state.set_step("bug_bash", "native_auth_signoff", StepState(
         status="done", completed_at="2026-09-12T18:00:00+00:00"))
-    state.set_step("bug_bash", "bugbash_complete", StepState(
-        status="done", completed_at="2026-09-12T19:00:00+00:00"))
     state.set_step("rollout_start", "wiki_payload", StepState(
         status="done",
         links=[{"name": "Release payload page", "url": "https://wiki/payload"}]))

@@ -143,11 +143,11 @@ def test_status_email_projection_does_not_complete_legacy_skipped_gate():
     from orchestrator import status_email as SE
     from orchestrator.state import StepState
 
-    st = _status_state("bug_bash")
-    _active_phase(st, "bug_bash")
+    st = _status_state("build_verify")
+    _active_phase(st, "build_verify")
     st.set_step(
-        "bug_bash",
-        "bugbash_complete",
+        "build_verify",
+        "rc_report_gate",
         StepState(status="skipped", note="legacy override"),
     )
     orch = Orchestrator(CONFIG, st, step_defaults={})
@@ -160,7 +160,7 @@ def test_status_email_projection_does_not_complete_legacy_skipped_gate():
     milestone = next(
         item
         for item in result["model"]["milestones"]
-        if item["label"] == "Manual Test Pass"
+        if item.get("id") == "automated_test_pass"
     )
     assert result["skip"] is False
     assert milestone["status"] != "complete"

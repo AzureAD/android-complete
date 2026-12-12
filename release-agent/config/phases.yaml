@@ -58,13 +58,12 @@ phases:
       - { id: bugbash_updates, depends_on: [activate_chat, distribute_tests] }
       - { id: notify_native_auth, depends_on: [clone_plans_broker, activate_chat] }
       - { id: native_auth_signoff, depends_on: [notify_native_auth] }
-      - { id: bugbash_complete, name: "Bug bash complete + signed off", kind: approval_gate, depends_on: [distribute_tests, bugbash_updates, native_auth_signoff] }
 
   - id: finalize
     name: "Finalize & Publish"
     depends_on: [bug_bash]
     steps:
-      - { id: remove_rc_tags_gate, depends_on: [bug_bash.bugbash_complete] }
+      - { id: remove_rc_tags_gate, depends_on: [bug_bash.distribute_tests, bug_bash.bugbash_updates, bug_bash.native_auth_signoff] }
       - { id: orchestrator_finalization, depends_on: [remove_rc_tags_gate] }
       - { id: integ_prs, depends_on: [orchestrator_finalization] }
       - { id: integ_prs_merged, depends_on: [integ_prs] }
