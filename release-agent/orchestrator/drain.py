@@ -289,6 +289,10 @@ def _diff_executed_steps(
     changed: list[dict[str, str]] = []
     name_map = names or {}
     for key, (after_status, after_note) in after.items():
+        if after_status == "pending":
+            # Downstream invalidation cascades update `note` on untouched `pending` future steps;
+            # never record `to_status == "pending"` as an executed step in `drain-runs.jsonl`.
+            continue
         before_status, before_note = before.get(key, ("pending", ""))
         if (before_status, before_note) != (after_status, after_note):
             changed.append({

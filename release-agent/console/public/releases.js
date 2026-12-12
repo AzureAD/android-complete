@@ -1665,22 +1665,51 @@ export class ReleasesController {
           <tbody>
             ${runs
               .map((r) => {
+                const realExecSteps = (r.executed_steps || []).filter(
+                  (st) => !(st && typeof st === 'object' && String(st.to_status || '').toLowerCase() === 'pending')
+                );
+                const effStatus =
+                  r.status === 'advanced_then_parked' && realExecSteps.length === 0 ? 'parked' : r.status;
+                const statusLabels = {
+                  advanced: 'Advanced',
+                  advanced_then_parked: 'Advanced · Waiting',
+                  parked: 'No Changes · Waiting',
+                  complete: 'Complete',
+                  halted: 'Halted',
+                  cancelled: 'Cancelled',
+                  interrupted: 'Interrupted',
+                };
+                const stText = statusLabels[effStatus] || effStatus || 'Unknown';
                 const stTone =
-                  r.status === 'advanced'
+                  effStatus === 'advanced' || effStatus === 'complete'
                     ? 'ok'
-                    : r.status === 'interrupted' || r.status === 'error'
+                    : effStatus === 'interrupted' || effStatus === 'error'
                       ? 'danger'
                       : r.waiting_blocked > 0
                         ? 'warn'
-                        : '';
-                const dur = typeof r.duration_ms === 'number' ? ` · ${r.duration_ms}ms` : '';
+                        : effStatus === 'advanced_then_parked'
+                          ? 'active'
+                          : '';
+                const dur =
+                  typeof r.duration_ms === 'number'
+                    ? r.duration_ms >= 1000
+                      ? `${(r.duration_ms / 1000).toFixed(1)}s`
+                      : `${r.duration_ms}ms`
+                    : '';
                 const prog =
                   r.entered_done != null && r.exited_done != null && r.phase_total != null
                     ? `${r.entered_done}→${r.exited_done}/${r.phase_total}`
                     : '—';
                 const slotTime = r.expected_slot ? String(r.expected_slot).slice(11, 16) : '';
-                const execChips = r.executed_steps?.length
-                  ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">${r.executed_steps
+                const statusWordMap = {
+                  in_flight: 'Active',
+                  running: 'Running',
+                  blocked: 'Blocked',
+                  skipped: 'Skipped',
+                  attested: 'Attested',
+                };
+                const execChips = realExecSteps.length
+                  ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">${realExecSteps
                       .map((st) => {
                         const isObj = st && typeof st === 'object';
                         const label = isObj ? st.name || st.step || 'step' : String(st);
@@ -1696,8 +1725,9 @@ export class ReleasesController {
                         const transition = fromStatus && toStatus ? `${fromStatus} → ${toStatus}` : toStatus;
                         const tooltip = [stepKey, transition, note].filter(Boolean).join(' · ');
                         const titleAttr = tooltip ? ` title="${escapeHtml(tooltip)}"` : '';
+                        const humanState = statusWordMap[toStatus] || toStatus;
                         const chipText = `${icon} ${escapeHtml(label)}${
-                          !isDone && toStatus ? ` (${escapeHtml(toStatus)})` : ''
+                          !isDone && humanState ? ` (${escapeHtml(humanState)})` : ''
                         }`;
                         if (stepKey && stepKey.includes('.')) {
                           return `<button type="button" class="mini-chip ${cls} journal-chip-btn" data-jump-step="${escapeHtml(
@@ -1708,42 +1738,53 @@ export class ReleasesController {
                       })
                       .join('')}</div>`
                   : '<div class="journal-sub">No new automated steps needed</div>';
+                const reasonLabels = {
+                  paced_normal_cooldown: 'Cooldown Active',
+                  immediate_new_hold: 'New Hold Detected',
+                  no_actionable_hold: 'Running Cleanly',
+                  escalation_cadence_due: 'Reminder Due',
+                  interrupted: 'Superseded',
+                  release_halted: 'Release Halted',
+                  release_complete: 'Release Complete',
+                  no_email_needed: 'No Alert Needed',
+                };
+                const humanizeReason = (raw) => reasonLabels[raw] || String(raw || 'No Alert Needed').replace(/_/g, ' ');
                 const emailParts = [];
                 if (r.notification?.sent) {
                   emailParts.push(
-                    `<div><span class="mini-chip ok">Owner Email Sent</span> ${escapeHtml(
-                      r.notification.subject || r.notification.reason
-                    )}</div>`
+                    `<div><span class="mini-chip ok">Owner Email Sent</span> <span class="journal-sub">${escapeHtml(
+                      r.notification.subject || humanizeReason(r.notification.reason)
+                    )}</span></div>`
                   );
                 } else if (r.notification?.due) {
                   emailParts.push(
-                    `<div><span class="mini-chip warn">Owner Email Due</span> ${escapeHtml(
-                      r.notification.reason
-                    )}</div>`
+                    `<div><span class="mini-chip warn">Owner Email Due</span> <span class="journal-sub">${escapeHtml(
+                      humanizeReason(r.notification.reason)
+                    )}</span></div>`
                   );
                 }
                 if (r.partner_status?.sent) {
                   emailParts.push(
-                    `<div><span class="mini-chip ok">Partner Email Sent</span> ${escapeHtml(
-                      r.partner_status.subject || r.partner_status.reason
-                    )}</div>`
+                    `<div><span class="mini-chip ok">Partner Email Sent</span> <span class="journal-sub">${escapeHtml(
+                      r.partner_status.subject || humanizeReason(r.partner_status.reason)
+                    )}</span></div>`
                   );
                 }
                 const emailCell = emailParts.length
                   ? emailParts.join('')
-                  : `<span class="mini-chip">${escapeHtml(r.notification?.reason || 'no_email_needed')}</span>`;
+                  : `<span class="mini-chip">${escapeHtml(humanizeReason(r.notification?.reason))}</span>`;
                 return `
                   <tr>
                     <td class="mono-cell">
                       ${escapeHtml(fmtTimestamp(r.started_at))}
-                      <div class="journal-sub">${escapeHtml(dur.replace(/^ · /, ''))}</div>
+                      <div class="journal-sub">${escapeHtml(dur)}</div>
                     </td>
                     <td>
                       <span class="mini-chip ${r.trigger === 'scheduled' ? 'active' : ''}">${escapeHtml(
-                        r.trigger === 'scheduled' && slotTime ? `2h Auto (${slotTime})` : r.trigger
+                        r.trigger === 'scheduled' && slotTime ? `2h Auto (${slotTime})` : r.trigger === 'manual' ? 'Manual Drain' : r.trigger
                       )}</span>
                     </td>
-                    <td><span class="mini-chip ${stTone}">${escapeHtml(r.status || 'unknown')}</span></td>
+                    <td><span class="mini-chip ${stTone}">${escapeHtml(stText)}</span></td>
                     <td>
                       <strong>${escapeHtml(r.phase_name || '—')}</strong> (${escapeHtml(prog)})
                       ${execChips}

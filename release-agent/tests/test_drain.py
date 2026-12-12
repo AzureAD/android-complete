@@ -631,6 +631,23 @@ def test_release_state_save_retries_transient_windows_permission_error(tmp_path,
     assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
 
 
+def test_diff_executed_steps_excludes_downstream_pending_invalidations():
+    """Downstream `note` cascades onto `pending` future steps must never clutter `executed_steps`."""
+    before = {
+        "bug_bash.bugbash_updates": ("pending", ""),
+        "bug_bash.bugbash_complete": ("pending", ""),
+        "finalize.remove_rc_tags_gate": ("pending", ""),
+    }
+    after = {
+        "bug_bash.bugbash_updates": ("in_flight", "Update #1 posted"),
+        "bug_bash.bugbash_complete": ("pending", "Invalidated: Refreshed result for bug_bash.bugbash_updates."),
+        "finalize.remove_rc_tags_gate": ("pending", "Invalidated: Refreshed result for bug_bash.bugbash_updates."),
+    }
+    diff = D._diff_executed_steps(before, after, {"bug_bash.bugbash_updates": "Post bug-bash progress updates"})
+    assert [item["step"] for item in diff] == ["bug_bash.bugbash_updates"]
+    assert diff[0]["to_status"] == "in_flight"
+
+
 def test_phase2_fixes_ccd_filtering_inprogress_orchestrator_telemetry_and_html_rc_email(monkeypatch):
     """Verify all Phase 2 fixes:
     1. `find_checker_runs` ignores earlier-in-month triggers before `ccd` and catches end-of-month
