@@ -470,55 +470,60 @@ def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, 
         return None, None
 
 
-KNOWLEDGE = {'summary': 'Post periodic bug-bash progress updates to the meeting chat until all tests finish.',
- 'what': 'Posts progress updates to the Bug Bash meeting chat every 3 business hours '
-         '(09:00–18:00 Pacific on weekdays) while manual and triage tests remain open, '
-         'and completes automatically once all tests finish. Each update groups cases by '
-         'their live ADO Current Tester across both Broker and Authenticator plans, @mentions '
-         'testers who still have remaining cases, and includes direct links to the test plans, '
-         'RC builds, and test-account portal.\n',
- 'who': 'Posted automatically by Release Console during Auto-Drain once the Bug Bash meeting '
-        'chat is activated.\n',
- 'how': 'If posting is blocked, verify that the Bug Bash meeting chat was activated in the '
-        'previous step and click **Rerun Step**. If Teams posting remains unavailable, check '
-        'test completion directly in the Broker and Authenticator ADO test plans and post a '
-        'short summary manually in the Bug Bash chat.\n',
- 'faqs': [{'q': 'When do the updates run?',
-           'a': 'On `release-drainer` passes (with a 3-hour cooldown) during 09:00–18:00 '
-                'America/Los_Angeles on weekdays excluding US federal holidays.'},
-          {'q': 'Why does a periodic update still retain a small delivery receipt?',
-           'a': 'It prevents a retry or restarted worker from repeating a confirmed send '
-                'without retaining the full report. Acknowledged message IDs (or provider '
-                'evidence), destination, execution identity and the approved hash remain '
-                'temporarily. Teams contains the delivered report; ADO remains authoritative '
-                'for test progress. Uncertain sends retain full evidence and still require '
-                'recovery.'},
-          {'q': 'When do the updates stop?',
-           'a': 'After every test completes, the final wrap-up must be claimed and '
-                'successfully acknowledged before poll_complete is recorded. Known failed '
-                'sends retry while the phase remains open. Owner sign-off/phase completion '
-                'stops stale sends. Cleanup deletes first, then deregisters.'},
-          {'q': 'Why are resolved tests still listed?',
-           'a': 'The list should show the full denominator: 1/7 done means seven visible '
-                'cases, one checked as passed. Passed and N/A have distinct icons explained '
-                'once in the legend; rows do not repeat status text. Finished owners retain '
-                'all their rows without being mentioned. Every case is labeled Broker or '
-                'Authenticator from the source plan.'},
-          {'q': "Why group by the release point's Tester instead of AssignedTo?",
-           'a': "The release plan/suite point owns this release's manual/triage work. Shared "
-                'test-case System.AssignedTo can belong to another release or template and is '
-                'never the ownership fallback.'},
-          {'q': "Why doesn't progress count every test assigned to someone in the full ADO "
-                'suite?',
-           'a': 'The suite also contains automated results whose shared case owner may be a '
-                "manual tester. Those automation-only cases are not that person's Bug Bash "
-                'workload: exclude them from both completed and total counts. Real manual '
-                'completions still count; applied automation failures remain explicit '
-                'owner-triage work.'},
-          {'q': "Why are some tests marked 'Automation triage'?",
-           'a': 'Those are Broker or Authenticator points recorded as actually written Failed '
-                'by ui_test_status (assigned to their ADO test owner, falling back to the '
-                'release owner when unowned). Current ownership comes from the live '
-                'release-point Tester, not an assumed successful reassignment. They remain '
-                'outstanding until resolved. Broker cases with multiple originally failing '
-                'configurations count once and require every tracked failure to resolve.'}]}
+KNOWLEDGE = {
+    'summary': 'Post Bug Bash progress updates to the bound Teams meeting chat until all tests complete.',
+    'what': 'Driven directly by Drain (no separate background timer): posts Update #1 immediately '
+            'once `activate_chat` binds the meeting thread, then re-evaluates live ADO Test Point '
+            'outcomes on every 2-hour Auto-Drain (`07:00–19:00` PT) or manual Drain. Each message '
+            'splits work into **🧪 Manual Test Pass** and **🔬 Automation Failure Triage**, uses '
+            'human display names (with deduplicated `@mentions` in `prod`), and finishes '
+            'automatically with a `🎉 Final wrap-up` post as soon as `remaining == 0`.\n',
+    'who': 'Automated during Drain (`auto_notify`, `POLLABLE = True`), with an on-demand '
+           '**📤 Send Progress Update Now** button in the Release Console.\n',
+    'how': '- **Automatic cadence:** Evaluated on every Drain pass. Completion (`remaining == 0`) '
+           'is checked **before** any cooldown, so the `🎉 Final wrap-up` posts on the very next '
+           'Drain regardless of time of day. Ongoing reminder posts require `09:00–18:00` PT '
+           '(Mon–Fri, non-holidays) and a 3-hour (`175m`) cooldown — on the 2-hour Auto-Drain '
+           'schedule (`09:00, 11:00, 13:00, 15:00, 17:00`), that spaces automatic reminders ~4 hours '
+           'apart (e.g. `09:00 → 13:00 → 17:00` PT).\n'
+           '- **On-demand update:** Click **📤 Send Progress Update Now** anytime to bypass both '
+           'the cooldown and working-hours window and post live ADO progress immediately.\n'
+           '- **If blocked:** Click **🩺 Diagnose & Fix with AI Assistance** to inspect the bound '
+           'chat or ADO suite state.\n',
+    'faqs': [
+        {
+            'q': 'Is `bugbash_updates` synchronized with Drain, or does it have its own timer?',
+            'a': 'It has no separate timer — it runs strictly inside Drain (`drain_auto_notifications`). '
+                 'Make sure **Auto-Drain** is toggled `Active` in the top bar if you want automatic '
+                 'scheduled checks; if Auto-Drain is paused, updates only run when you click '
+                 '**▶ Drain Ready Steps** or **📤 Send Progress Update Now**.',
+        },
+        {
+            'q': 'Why do automatic reminders post ~4 hours apart on a 2-hour Auto-Drain schedule?',
+            'a': 'Auto-Drain ticks every 2 hours (`09:00, 11:00, 13:00, 15:00, 17:00` PT), while '
+                 '`DEFAULT_POLL_HOURS = 3` enforces a 175-minute cooldown between reminder posts. '
+                 'After a `09:00` post, the `11:00` tick is only 120 minutes later (still checking '
+                 'for 100% completion, though), so the next reminder fires on the `13:00` tick.',
+        },
+        {
+            'q': 'If all tests finish right after an update, does it wait 3 hours to close out?',
+            'a': 'No — `all_complete(progress)` runs before the working-hours and cooldown checks, '
+                 'so the very next Drain (or clicking **📤 Send Progress Update Now**) immediately '
+                 'posts the closing wrap-up and marks `bugbash_updates` `done`.',
+        },
+        {
+            'q': 'How are Manual Test Pass vs. Automation Failure Triage separated?',
+            'a': '**🧪 Manual Test Pass** lists test points testers execute on devices; '
+                 '**🔬 Automation Failure Triage** groups Broker and Authenticator CI failures '
+                 'recorded by `ui_test_status` (assigned to test owners, falling back to the '
+                 'release owner) so engineers investigate pipeline logs rather than re-running '
+                 'the full suite manually.',
+        },
+        {
+            'q': "Why group by the release point's Current Tester instead of AssignedTo?",
+            'a': "Each release suite's Test Point `tester` owns this month's work (set by "
+                 '`distribute_tests`). The shared test-case `System.AssignedTo` field is never '
+                 'mutated or used as an ownership fallback.',
+        },
+    ],
+}

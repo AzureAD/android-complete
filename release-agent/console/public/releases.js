@@ -3402,7 +3402,7 @@ export class ReleasesController {
           <div>
             <div class="field-label">On-Demand Progress Update</div>
             <div class="toolbar-hint" style="margin-bottom:8px">
-              ${escapeHtml(sentText)} · Auto-polls every 3 hours during working hours, or click below to read live ADO test outcomes and post a fresh update to the Bug Bash Teams chat immediately.
+              ${escapeHtml(sentText)} · Synchronized with 2h Auto-Drain (09:00–18:00 PT, 3h cooldown between reminders; instant wrap-up when 0 remain), or click below to post live ADO progress immediately.
             </div>
             <button type="button" class="btn btn-primary" data-step-send-update-now="1">📤 Send Progress Update Now</button>
           </div>
