@@ -648,6 +648,32 @@ def test_diff_executed_steps_excludes_downstream_pending_invalidations():
     assert diff[0]["to_status"] == "in_flight"
 
 
+def test_interactive_drain_skips_synchronous_self_alert_cta_email(tmp_path):
+    """Interactive Console drains (`trigger='interactive'`) track hold state without blocking
+    on synchronous self-alert CTA emails, while `scheduled` drains still deliver CTA emails."""
+    rid = "2026-11"
+    st = ReleaseState(
+        release_id=rid,
+        ccd="2026-11-19",
+        timezone="America/Los_Angeles",
+        owner_email="owner@example.test",
+    )
+    _active_phase(st, "preflight")
+    for sid in ("notice", "flight_reminder", "lockdown", "breaking", "cg", "oneauth_access", "cron"):
+        st.set_step("preflight", sid, StepState(status="done"))
+    C.save_state(st, str(tmp_path), rid)
+
+    mcp_calls = []
+    fake_mcp = lambda s, t, a: mcp_calls.append((s, t)) or {"id": "m1"}
+
+    res_interactive = D.run_drain(
+        str(tmp_path), rid, CONFIG, trigger="interactive", deliver=True, mcp_caller=fake_mcp
+    )
+    assert res_interactive["notification"]["sent"] is False
+    assert res_interactive["notification"]["reason"] == "interactive_session"
+    assert mcp_calls == []
+
+
 def test_phase2_fixes_ccd_filtering_inprogress_orchestrator_telemetry_and_html_rc_email(monkeypatch):
     """Verify all Phase 2 fixes:
     1. `find_checker_runs` ignores earlier-in-month triggers before `ccd` and catches end-of-month

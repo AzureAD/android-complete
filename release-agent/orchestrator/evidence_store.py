@@ -80,9 +80,14 @@ def _pack(snapshot, lane):
         failed = tests.get("failed_suites")
         suites = tests.get("suites")
         if isinstance(failed, list) and isinstance(suites, list):
-            suite_bytes = [_json_bytes(suite) for suite in suites]
-            failed_bytes = [_json_bytes(suite) for suite in failed]
-            indices = [suite_bytes.index(suite) for suite in failed_bytes if suite in suite_bytes]
+            idx_by_bytes: dict[bytes, int] = {}
+            for idx, suite in enumerate(suites):
+                idx_by_bytes.setdefault(_json_bytes(suite), idx)
+            indices = []
+            for suite in failed:
+                found_idx = idx_by_bytes.get(_json_bytes(suite))
+                if found_idx is not None:
+                    indices.append(found_idx)
             if len(indices) == len(failed):
                 tests["failed_suites"] = {"suite_indices": indices}
                 aliases.append("tests.failed_suites")
@@ -93,8 +98,8 @@ def _pack(snapshot, lane):
     return packed, aliases
 
 
-def _unpack(document):
-    snapshot = deepcopy(document["snapshot"])
+def _unpack(document, *, copy_root: bool = True):
+    snapshot = deepcopy(document["snapshot"]) if copy_root else document["snapshot"]
     aliases = document["aliases"]
     if aliases not in ([], ["tests.failed_suites"], ["tests.failed_suites", "failed_suites"]):
         raise EvidenceError("RC evidence has invalid snapshot aliases")
@@ -198,6 +203,9 @@ def _write(directory, parts, content):
             temporary.unlink(missing_ok=True)
 
 
+_VERIFIED_EVIDENCE_SUMMARIES: set[tuple[str, str, type, object, str, bytes]] = set()
+
+
 def _hydrate(snapshot, release_id, rc, lane, directory):
     reference = snapshot["evidence_ref"]
     if (not isinstance(reference, dict)
@@ -228,27 +236,40 @@ def _hydrate(snapshot, release_id, rc, lane, directory):
             or document["lane"] != lane or not isinstance(document["snapshot"], dict)
             or "evidence_ref" in document["snapshot"]):
         raise EvidenceError(f"RC evidence schema/identity mismatch: {path}")
-    restored = _unpack(document)
-    if _json_bytes(_summary(restored, lane)) != _json_bytes(
-            {k: v for k, v in snapshot.items() if k != "evidence_ref"}):
-        raise EvidenceError(f"RC evidence summary mismatch: {path}")
+    restored = _unpack(document, copy_root=False)
+    expected_summary_bytes = _json_bytes({k: v for k, v in snapshot.items() if k != "evidence_ref"})
+    ver_key = (reference["sha256"], release_id, type(rc), rc, lane, expected_summary_bytes)
+    if ver_key not in _VERIFIED_EVIDENCE_SUMMARIES:
+        if _json_bytes(_summary(restored, lane)) != expected_summary_bytes:
+            raise EvidenceError(f"RC evidence summary mismatch: {path}")
+        if len(_VERIFIED_EVIDENCE_SUMMARIES) > 512:
+            _VERIFIED_EVIDENCE_SUMMARIES.clear()
+        _VERIFIED_EVIDENCE_SUMMARIES.add(ver_key)
     return restored
 
 
 def _transform(runs, transform):
-    result = deepcopy(runs)
-    rcs = result.get("rcs")
+    if not isinstance(runs, dict):
+        return deepcopy(runs)
+    rcs = runs.get("rcs")
     if rcs is None:
-        return result
+        return deepcopy(runs)
     if not isinstance(rcs, list) or any(not isinstance(rc, dict) for rc in rcs):
         raise EvidenceError("RC evidence requires an array of RC records")
+    result = {k: deepcopy(v) for k, v in runs.items() if k != "rcs"}
+    new_rcs = []
     for rc in rcs:
+        rc_copy = {k: deepcopy(v) for k, v in rc.items() if k not in LANES}
         for lane in LANES:
             snapshot = rc.get(lane)
             if snapshot is not None:
                 if not isinstance(snapshot, dict):
                     raise EvidenceError(f"Invalid RC{rc.get('rc')} {lane} snapshot")
-                rc[lane] = transform(snapshot, rc.get("rc"), lane)
+                rc_copy[lane] = transform(snapshot, rc.get("rc"), lane)
+            elif lane in rc:
+                rc_copy[lane] = None
+        new_rcs.append(rc_copy)
+    result["rcs"] = new_rcs
     return result
 
 

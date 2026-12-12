@@ -53,6 +53,28 @@ def _invoke_cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
     return code, parsed
 
 
+def _has_ready_auto_work(runs_root: str, config_path: str, release: str) -> bool:
+    """Return True only if the frontier phase currently has pending `auto_*` steps ready to drain."""
+    st, orch = C.load_orch(runs_root, release, config_path)
+    if st.halt or st.cancellation or not orch.gate.signed:
+        return False
+    selection = orch.scheduling()
+    if not selection.frontier or not selection.phase(selection.frontier.id).due:
+        return False
+    for s_ready in selection.steps:
+        step = s_ready.definition
+        if (
+            step.phase_id == selection.frontier.id
+            and not s_ready.complete
+            and s_ready.prerequisites_met
+            and s_ready.time_ready
+            and step.family == "auto"
+            and st.get_step(step.phase_id, step.id).status == "pending"
+        ):
+            return True
+    return False
+
+
 def _run_drain_with_finalize(
     base_flags: list[str],
     release: str,
@@ -60,14 +82,19 @@ def _run_drain_with_finalize(
     deliver: bool = True,
     scheduled: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    argv = [*base_flags, "drain", "--release", release, "--json"]
+    trigger_val = "scheduled" if scheduled else "interactive"
+    argv = [*base_flags, "drain", "--release", release, "--trigger", trigger_val, "--json"]
     if deliver:
         argv.append("--deliver")
     if scheduled:
         argv.insert(0, "--scheduled")
     code, out = _invoke_cli_json(argv)
     if code == 0 and isinstance(out, dict) and out.get("status") == "awaiting_host_work" and out.get("run_id"):
-        fin_argv = [*base_flags, "drain", "--release", release, "--finalize-run", str(out["run_id"]), "--json"]
+        fin_argv = [
+            *base_flags, "drain", "--release", release,
+            "--trigger", trigger_val,
+            "--finalize-run", str(out["run_id"]), "--json",
+        ]
         if deliver:
             fin_argv.append("--deliver")
         if scheduled:
@@ -912,7 +939,7 @@ def handle_rpc(
             *base_flags, "skip", "--release", release,
             "--phase", phase, "--step", step, "--reason", reason, "--json",
         ])
-        if code == 0 and p.get("auto_drain", True):
+        if code == 0 and p.get("auto_drain", True) and _has_ready_auto_work(runs_root, config_path, release):
             _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
@@ -932,7 +959,7 @@ def handle_rpc(
                 if isinstance(url, str) and url.strip():
                     argv.extend(["--evidence", url.strip()])
         code, out = _invoke_cli_json(argv)
-        if code == 0 and p.get("auto_drain", True):
+        if code == 0 and p.get("auto_drain", True) and _has_ready_auto_work(runs_root, config_path, release):
             _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 

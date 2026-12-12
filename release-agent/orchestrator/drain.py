@@ -902,6 +902,7 @@ def evaluate_risk_and_cta(
     config_path: str,
     now_utc: datetime,
     deliver: bool = False,
+    trigger: str = "scheduled",
     mcp_caller: MCPCaller | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Evaluate Idle-Stall + External-Cutoff risk and stage/deliver due CTA notifications."""
@@ -1091,6 +1092,15 @@ def evaluate_risk_and_cta(
     }
 
     sent_channels: list[str] = []
+
+    if trigger == "interactive":
+        # User is actively driving the Release Console right now: record hold signature
+        # without blocking the click for ~15-20s to send a self-alert CTA email.
+        state.drain_tracker = tracker
+        return (
+            risk,
+            {"sent": False, "due": False, "reason": "interactive_session", "channels": []},
+        )
 
     if not deliver:
         planned_channels = [
@@ -1504,6 +1514,7 @@ def run_drain(
         config_path=config_path,
         now_utc=now_utc,
         deliver=deliver,
+        trigger=trigger,
         mcp_caller=mcp_caller,
     )
     from orchestrator import status_email as SE

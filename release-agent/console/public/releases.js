@@ -1746,6 +1746,7 @@ export class ReleasesController {
                   interrupted: 'Superseded',
                   release_halted: 'Release Halted',
                   release_complete: 'Release Complete',
+                  interactive_session: 'Interactive Session (In Console)',
                   no_email_needed: 'No Alert Needed',
                 };
                 const humanizeReason = (raw) => reasonLabels[raw] || String(raw || 'No Alert Needed').replace(/_/g, ' ');
@@ -1781,7 +1782,13 @@ export class ReleasesController {
                     </td>
                     <td>
                       <span class="mini-chip ${r.trigger === 'scheduled' ? 'active' : ''}">${escapeHtml(
-                        r.trigger === 'scheduled' && slotTime ? `2h Auto (${slotTime})` : r.trigger === 'manual' ? 'Manual Drain' : r.trigger
+                        r.trigger === 'scheduled' && slotTime
+                          ? `2h Auto (${slotTime})`
+                          : r.trigger === 'interactive'
+                            ? 'Console Action'
+                            : r.trigger === 'manual'
+                              ? 'Manual Drain'
+                              : r.trigger
                       )}</span>
                     </td>
                     <td><span class="mini-chip ${stTone}">${escapeHtml(stText)}</span></td>

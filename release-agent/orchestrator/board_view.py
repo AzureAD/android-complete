@@ -50,6 +50,9 @@ def _latest_rc(pipeline_summary: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+_PASS_RATE_CHIP_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
 def _pass_rate_chip(lane: dict[str, Any] | None, label_prefix: str) -> dict[str, Any]:
     if not isinstance(lane, dict) or not lane.get("run_id"):
         return {"label": f"{label_prefix}: Pending", "tone": "muted", "run_id": None, "url": None}
@@ -58,6 +61,24 @@ def _pass_rate_chip(lane: dict[str, Any] | None, label_prefix: str) -> dict[str,
     complete = lane.get("complete")
     failed_cnt = int(lane.get("failed_stages_count") or len(lane.get("failed_stages") or ()))
     tests = lane.get("tests") if isinstance(lane.get("tests"), dict) else {}
+    cache_key = (
+        label_prefix,
+        rid,
+        url,
+        complete,
+        failed_cnt,
+        len(lane.get("never_ran") or ()),
+        tests.get("total"),
+        tests.get("passed"),
+        tests.get("failed"),
+        tests.get("category_basis"),
+        len(tests.get("suites") or ()) if isinstance(tests.get("suites"), list) else None,
+        str(tests.get("categories")) if isinstance(tests.get("categories"), dict) else None,
+    )
+    cached_chip = _PASS_RATE_CHIP_CACHE.get(cache_key)
+    if cached_chip is not None:
+        return dict(cached_chip)
+
     if isinstance(tests.get("suites"), list) and tests.get("category_basis") != P.TEST_CATEGORY_BASIS:
         try:
             from tools.pipelines.test_evidence import report_snapshot
@@ -84,17 +105,25 @@ def _pass_rate_chip(lane: dict[str, Any] | None, label_prefix: str) -> dict[str,
     if complete is False:
         never_ran = lane.get("never_ran") or []
         if never_ran or failed_cnt > 0:
-            return {"label": f"{label_prefix} #{rid} Aborted", "tone": "danger", "run_id": rid, "url": url}
-        return {"label": f"{label_prefix} #{rid} Running", "tone": "active", "run_id": rid, "url": url}
-    if ui_pct is not None:
+            out_chip = {"label": f"{label_prefix} #{rid} Aborted", "tone": "danger", "run_id": rid, "url": url}
+        else:
+            out_chip = {"label": f"{label_prefix} #{rid} Running", "tone": "active", "run_id": rid, "url": url}
+    elif ui_pct is not None:
         if ui_pct < threshold:
-            return {"label": f"{label_prefix} #{rid} (UI {ui_pct:g}%)", "tone": "danger", "run_id": rid, "url": url}
-        if (ui_failed or 0) > 0 or failed_cnt > 0:
-            return {"label": f"{label_prefix} #{rid} (UI {ui_pct:g}%)", "tone": "warn", "run_id": rid, "url": url}
-        return {"label": f"{label_prefix} #{rid} (UI {ui_pct:g}%) ✔", "tone": "ok", "run_id": rid, "url": url}
-    if failed_cnt > 0:
-        return {"label": f"{label_prefix} #{rid} ({failed_cnt} fail)", "tone": "danger", "run_id": rid, "url": url}
-    return {"label": f"{label_prefix} #{rid} ✔", "tone": "ok", "run_id": rid, "url": url}
+            out_chip = {"label": f"{label_prefix} #{rid} (UI {ui_pct:g}%)", "tone": "danger", "run_id": rid, "url": url}
+        elif (ui_failed or 0) > 0 or failed_cnt > 0:
+            out_chip = {"label": f"{label_prefix} #{rid} (UI {ui_pct:g}%)", "tone": "warn", "run_id": rid, "url": url}
+        else:
+            out_chip = {"label": f"{label_prefix} #{rid} (UI {ui_pct:g}%) ✔", "tone": "ok", "run_id": rid, "url": url}
+    elif failed_cnt > 0:
+        out_chip = {"label": f"{label_prefix} #{rid} ({failed_cnt} fail)", "tone": "danger", "run_id": rid, "url": url}
+    else:
+        out_chip = {"label": f"{label_prefix} #{rid} ✔", "tone": "ok", "run_id": rid, "url": url}
+
+    if len(_PASS_RATE_CHIP_CACHE) > 256:
+        _PASS_RATE_CHIP_CACHE.clear()
+    _PASS_RATE_CHIP_CACHE[cache_key] = dict(out_chip)
+    return out_chip
 
 
 def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[str, Any]:
@@ -986,7 +1015,7 @@ def build_board_snapshot(
     st = orch.state
     selection = orch.scheduling()
     chk = orch.gate.checklist()
-    pipeline_summary = evidence_store.summarize(st.pipeline_runs, st.release_id)
+    pipeline_summary = st.pipeline_runs if isinstance(st.pipeline_runs, dict) else {}
     top_cards = _build_top_cards(orch, pipeline_summary, selection)
 
     try:
