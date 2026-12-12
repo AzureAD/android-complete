@@ -120,7 +120,9 @@ def validate_step(state: ReleaseState, workflow: WorkflowDefinition, key: str):
         add("duplicate_execution", f"shares execution identity {execution['id']} with another step.")
     if "refresh" in execution and type(execution["refresh"]) is not bool:
         add("invalid_execution", "has a non-boolean refresh marker.")
-    if execution.get("refresh") is True and execution.get("previous_status") not in (None, "done", "blocked", "pending"):
+    if execution.get("refresh") is True and execution.get("previous_status") not in (
+        None, "done", "blocked", "pending", "in_flight"
+    ):
         add("invalid_execution", "has an invalid refresh baseline status.")
     if status not in ("running", "in_flight", "blocked"):
         add("inactive_execution", f"retains an active execution while {status!r}.")

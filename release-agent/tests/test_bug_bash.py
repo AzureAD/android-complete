@@ -1398,3 +1398,94 @@ def test_rerunning_activate_chat_resets_passive_in_flight_bugbash_updates_withou
     quarantined = st.get_step("bug_bash", "bugbash_updates")
     assert quarantined.status == "blocked"
     assert "live-exec-99" in (quarantined.note or "")
+
+
+def test_on_demand_bugbash_updates_force_send_after_owner_rerun_preserves_valid_in_flight_refresh_baseline(
+    tmp_path, monkeypatch
+):
+    """Regression test: after an owner `rerun_task` on `bugbash_updates` leaves `invalidated_at`
+    set on Update #1 (`in_flight`), clicking 'Send Progress Update Now' (`deliver_one_step` with
+    `param=['force=true']`) for Update #2 and Update #3 must validate `previous_status == 'in_flight'`
+    cleanly without wedging in `running`."""
+    from orchestrator import cli_common as _C, delivery as _D, environment as _env_mod
+    from orchestrator.delivery_runner import deliver_one_step
+    from orchestrator.invariants import validate_snapshot
+    from orchestrator.state import StepState
+
+    st = _bb_updates_state()
+    _active_phase(st, "bug_bash")
+    for dep_step in (
+        "clone_plans_broker",
+        "clone_plans_auth",
+        "ui_test_status",
+        "distribute_tests",
+        "send_invite",
+        "activate_chat",
+        "notify_native_auth",
+        "native_auth_signoff",
+    ):
+        rec = st.get_step("bug_bash", dep_step)
+        if rec.status != "done":
+            rec.status = "done"
+            st.set_step("bug_bash", dep_step, rec)
+
+    orch = Orchestrator(CONFIG, st, step_defaults={})
+    assert orch.rerun_task(
+        "bug_bash", "bugbash_updates", reason="Owner rerun test", confirmed_by=st.owner_email, cli=True
+    ).changed
+    rid = st.release_id
+    _C.save_state(st, str(tmp_path), rid)
+
+    prog = {
+        "total": 4,
+        "done": 1,
+        "remaining": 3,
+        "unassigned": 0,
+        "owners": {
+            "a@x": {
+                "name": "Alice",
+                "total": 4,
+                "done": 1,
+                "remaining": 3,
+                "tests": [{"id": "1", "name": "T1", "url": "u1", "state": "notrun", "products": ["Broker"]}],
+            }
+        },
+    }
+    monkeypatch.setattr(
+        _env_mod,
+        "load_step_defaults",
+        lambda *_a, **_kw: {
+            "bug_bash.bugbash_updates": {
+                "progress": prog,
+                "people": {"a@x": {"id": "11111111-1111-1111-1111-111111111111", "name": "Alice"}},
+                "now": "2026-08-18T10:00:00-07:00",
+            }
+        },
+    )
+    sent = []
+    fake_mcp = lambda srv, tool, args: sent.append((srv, tool, args)) or {"id": f"msg-{len(sent)}"}
+
+    # Update #1 (initial post after owner rerun -> `in_flight` with `invalidated_at` preserved)
+    r1 = deliver_one_step(str(tmp_path), rid, CONFIG, "bug_bash", "bugbash_updates", mcp_caller=fake_mcp)
+    assert r1["status"] == "done"
+
+    # Update #2 (`Send Progress Update Now` -> `force=true` while `in_flight` + `invalidated_at` set)
+    r2 = deliver_one_step(
+        str(tmp_path), rid, CONFIG, "bug_bash", "bugbash_updates", param=["force=true"], mcp_caller=fake_mcp
+    )
+    assert r2["status"] == "done"
+
+    # Update #3 (back-to-back `Send Progress Update Now`)
+    r3 = deliver_one_step(
+        str(tmp_path), rid, CONFIG, "bug_bash", "bugbash_updates", param=["force=true"], mcp_caller=fake_mcp
+    )
+    assert r3["status"] == "done"
+    assert len(sent) == 3
+
+    final_st = _C.load_state(str(tmp_path), rid)
+    final_orch = Orchestrator(CONFIG, final_st, step_defaults={})
+    assert [v for v in validate_snapshot(final_st, final_orch.workflow) if v.severity == "error"] == []
+    upd = final_st.get_step("bug_bash", "bugbash_updates")
+    assert upd.status == "in_flight"
+    assert upd.execution is None
+    assert upd.data["posts_sent"] == 3
