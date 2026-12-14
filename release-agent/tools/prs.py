@@ -20,6 +20,8 @@ does not decide dry-run, the caller does.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import re
 from pathlib import Path
@@ -28,11 +30,26 @@ from urllib.parse import quote
 # android-complete root = <root>/release-agent/tools/prs.py -> parents[2]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+_WIN_CLI_FALLBACKS = {
+    "az": r"C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin\az.cmd",
+    "gh": r"C:\Program Files\GitHub CLI\gh.exe",
+    "git": r"C:\Program Files\Git\cmd\git.exe",
+}
+
 
 def _run(args, cwd=None, timeout=120):
     """Run a command; return (returncode, stdout, stderr). Never raises."""
     try:
-        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True,
+        cmd = list(args)
+        if cmd and isinstance(cmd[0], str) and not Path(cmd[0]).is_absolute():
+            resolved = shutil.which(cmd[0])
+            if resolved and resolved.lower().endswith((".cmd", ".bat")):
+                cmd[0] = resolved
+            elif not resolved and os.name == "nt" and not os.environ.get("PYTEST_CURRENT_TEST"):
+                fallback = _WIN_CLI_FALLBACKS.get(cmd[0].lower())
+                if fallback and os.path.isfile(fallback):
+                    cmd[0] = fallback
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
                            timeout=timeout, encoding="utf-8", errors="replace")
         return p.returncode, (p.stdout or ""), (p.stderr or "")
     except Exception as e:  # noqa: BLE001 — surface as a failed command, not a crash
@@ -51,78 +68,99 @@ _GITC = ["git", "-c", "core.commitGraph=false"]
 
 
 # --------------------------------------------------------------------------- git
+def _resolve_repo_and_remote(dir_name: str):
+    from tools import git_review as G
+    candidate = repo_dir(dir_name)
+    root = G.ensure_repository(candidate)
+    remote = G.remote_url(root)
+    return root, remote
+
+
+def _resolve_branch_tip(root, remote: str, name: str) -> tuple[str, bool]:
+    from tools import git_review as G
+    try:
+        return G.remote_tip(root, remote, name), True
+    except ValueError:
+        local_oid = G._git(root, "rev-parse", f"refs/remotes/origin/{G.branch(name)}").decode().strip()
+        return G.object_id(local_oid), False
+
+
 def remote_branch_exists(dir_name: str, branch: str, timeout=60):
     """(ok, exists, detail) — is `branch` present on origin?"""
-    rc, out, e = _run(["git", "ls-remote", "--heads", "origin", branch],
-                      cwd=str(repo_dir(dir_name)), timeout=timeout)
-    if rc != 0:
-        return (False, False, e.strip() or "ls-remote failed")
-    return (True, bool(out.strip()), "")
+    from tools import git_review as G
+    try:
+        root, remote = _resolve_repo_and_remote(dir_name)
+        env = G._transport_environment(remote)
+        p = subprocess.run(
+            ["git", "-c", "safe.bareRepository=all", "ls-remote", "--heads", remote, branch],
+            cwd=str(root), env=env, capture_output=True, text=True,
+            timeout=timeout, encoding="utf-8", errors="replace",
+        )
+        if p.returncode != 0:
+            return (False, False, (p.stderr or "").strip() or "ls-remote failed")
+        return (True, bool((p.stdout or "").strip()), "")
+    except Exception as exc:  # noqa: BLE001
+        return (False, False, str(exc))
 
 
 def behind_count(dir_name: str, head: str, base: str, timeout=60):
-    """(ok, n, detail) — number of commits on origin/`base` NOT in origin/`head`
-    (i.e. how far `head` is BEHIND `base`). 0 = head already contains base."""
-    rc, out, e = _run(
-        _GITC + ["rev-list", "--count", f"origin/{head}..origin/{base}"],
-        cwd=str(repo_dir(dir_name)), timeout=timeout)
-    if rc != 0:
-        return (False, None, e.strip() or "rev-list failed")
+    """(ok, n, detail) — number of commits on remote `base` NOT in remote `head`."""
+    from tools import git_review as G
     try:
-        return (True, int(out.strip() or "0"), "")
-    except ValueError:
-        return (False, None, f"unexpected rev-list output: {out!r}")
+        root, remote = _resolve_repo_and_remote(dir_name)
+        h_oid, h_rem = _resolve_branch_tip(root, remote, head)
+        b_oid, b_rem = _resolve_branch_tip(root, remote, base)
+        refs = tuple(r for r, is_rem in ((head, h_rem), (base, b_rem)) if is_rem)
+        with G.scratch(root, remote=remote if refs else None, refs=refs, oids=(h_oid, b_oid)) as (work, env):
+            out = G._git(work, "rev-list", "--count", f"{h_oid}..{b_oid}", env=env).decode().strip()
+        return (True, int(out or "0"), "")
+    except Exception as exc:  # noqa: BLE001
+        return (False, None, str(exc))
 
 
 def gradle_diff_files(dir_name: str, head: str, base: str, timeout=60):
-    """(ok, files, detail) — build.gradle files that DIFFER between origin/base and
-    origin/head (three-dot: changes on head relative to the merge-base with base).
-    These are the files `integ_prs` reverts so the target stays dynamic."""
-    rc, out, e = _run(
-        _GITC + ["diff", "--name-only", f"origin/{base}...origin/{head}"],
-        cwd=str(repo_dir(dir_name)), timeout=timeout)
-    if rc != 0:
-        return (False, None, e.strip() or "diff failed")
-    files = [ln.strip() for ln in out.splitlines()
-             if ln.strip().endswith("build.gradle") or ln.strip().endswith("build.gradle.kts")]
-    return (True, files, "")
+    """(ok, files, detail) — build.gradle files that DIFFER between remote `base` and remote `head`."""
+    from tools import git_review as G
+    try:
+        root, remote = _resolve_repo_and_remote(dir_name)
+        h_oid, h_rem = _resolve_branch_tip(root, remote, head)
+        b_oid, b_rem = _resolve_branch_tip(root, remote, base)
+        refs = tuple(r for r, is_rem in ((head, h_rem), (base, b_rem)) if is_rem)
+        with G.scratch(root, remote=remote if refs else None, refs=refs, oids=(h_oid, b_oid)) as (work, env):
+            out = G._git(work, "diff", "--name-only", f"{b_oid}...{h_oid}", env=env).decode("utf-8", "replace")
+        files = [ln.strip() for ln in out.splitlines()
+                 if ln.strip().endswith("build.gradle") or ln.strip().endswith("build.gradle.kts")]
+        return (True, files, "")
+    except Exception as exc:  # noqa: BLE001
+        return (False, None, str(exc))
 
 
 def merge_conflict_preview(dir_name: str, head: str, base: str, timeout=90):
-    """(ok, conflicts, detail) — best-effort list of paths that WOULD conflict when
-    merging origin/base INTO origin/head, computed with `git merge-tree` WITHOUT
-    touching the working tree. `conflicts` is a list of file paths (possibly empty).
-
-    Uses the modern `git merge-tree --write-tree` form; if the git is too old it
-    returns ok=False so the caller can degrade gracefully."""
+    """(ok, conflicts, detail) — list of unresolved human-review paths when merging remote `base`
+    into remote `head`, accounting for automatic Gradle/submodule dynamic reverts and changelog merges."""
     from tools import git_review as G
     try:
-        root = G.clean_repository(repo_dir(dir_name))
-        tips = [G.object_id(G._git(root, "rev-parse", f"refs/remotes/origin/{G.branch(name)}")
-                            .decode().strip()) for name in (head, base)]
-        with G.scratch(root) as (work, env):
-            result = subprocess.run(
-                _GITC + ["-c", "core.longpaths=true", "merge-tree", "--write-tree", "--name-only", *tips],
-                cwd=work, env=env, capture_output=True, timeout=timeout)
-            rc, out, e = (result.returncode, result.stdout.decode("utf-8"),
-                          result.stderr.decode("utf-8", "replace"))
+        root, remote = _resolve_repo_and_remote(dir_name)
+        h_oid, h_rem = _resolve_branch_tip(root, remote, head)
+        b_oid, b_rem = _resolve_branch_tip(root, remote, base)
+        try:
+            G.plan_ri(
+                root, h_oid, b_oid, base,
+                remote=remote if (h_rem or b_rem) else None,
+                head_ref=head if h_rem else None,
+                base_ref=base if b_rem else None,
+            )
+            return (True, [], "")
+        except ValueError as exc:
+            msg = str(exc)
+            prefix = "Merge conflicts require human resolution:"
+            if prefix in msg:
+                tail = msg.split(prefix, 1)[1].strip()
+                paths = [p.strip() for p in tail.split(",") if p.strip()]
+                return (True, paths, "")
+            return (False, None, msg)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        return False, None, str(exc)
-    # merge-tree exit: 0 = clean, 1 = conflicts (with a conflict list on stdout).
-    if rc not in (0, 1):
-        return (False, None, e.strip() or "merge-tree unsupported")
-    if rc == 0:
-        return (True, [], "")
-    # stdout (conflict case): line 0 is the written-tree OID, then the conflicted
-    # file paths, then a BLANK line, then informational messages. Collect the paths
-    # between the OID and that blank line.
-    lines = out.splitlines()
-    paths = []
-    for ln in lines[1:]:
-        if not ln.strip():
-            break
-        paths.append(ln.strip())
-    return (True, paths, "")
+        return (False, None, str(exc))
 
 
 # ---------------------------------------------------------------------------- gh

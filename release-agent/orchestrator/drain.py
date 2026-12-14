@@ -1255,13 +1255,36 @@ def _drain_auto_external_writes(
         ]
         out_buf = io.StringIO()
         err_buf = io.StringIO()
+        rc = 0
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             try:
-                cli_mod.main(argv)
-            except SystemExit:
-                pass
+                res_code = cli_mod.main(argv)
+                rc = int(res_code) if isinstance(res_code, int) else 0
+            except SystemExit as sys_exc:
+                rc = int(sys_exc.code) if isinstance(sys_exc.code, int) else (1 if sys_exc.code else 0)
         progressed = True
         st, orch = C.load_orch(runs_root, release, config_path)
+        rec_after = st.get_step(step.phase_id, step.id)
+        if rc != 0 and rec_after.status == "pending" and not orch.step_execution(step.phase_id, step.id):
+            raw_out = out_buf.getvalue().strip()
+            err_msg = ""
+            if raw_out:
+                for line in reversed(raw_out.splitlines()):
+                    line = line.strip()
+                    if line.startswith("{"):
+                        try:
+                            parsed = json.loads(line)
+                            if isinstance(parsed, dict) and parsed.get("error"):
+                                err_msg = str(parsed["error"]).strip()
+                                break
+                        except json.JSONDecodeError:
+                            pass
+            if not err_msg:
+                err_msg = (err_buf.getvalue().strip() or raw_out or f"{step.write_command} exited with code {rc}")
+            act = orch.fail_step(step.phase_id, step.id, err_msg)
+            C.save_state(st, runs_root, release)
+            C.log_actions(C.elog(runs_root, release), [act], state=st)
+            st, orch = C.load_orch(runs_root, release, config_path)
         selection = orch.scheduling()
         if not selection.frontier or not selection.phase(selection.frontier.id).due:
             break
@@ -1279,6 +1302,7 @@ def _drain_python_loop(
     deliver: bool = False,
     mcp_caller: MCPCaller | None = None,
     defer_rc_report_for_ai_diagnosis: bool = False,
+    interactive: bool = False,
 ):
     """Advance all eligible Python readiness checks, Python `auto` steps, `in_flight` reconciliations,
     and `requires_approval: false` notifications until quiescent."""
@@ -1337,7 +1361,7 @@ def _drain_python_loop(
                     continue
                 reconciled_once.add(step.key)
                 if step.kind == StepKind.AUTO:
-                    act = orch.run_task(step.phase_id, step.id, retry=True)
+                    act = orch.run_task(step.phase_id, step.id, retry=True, force_poll=interactive)
                     C.save_state(st, runs_root, release)
                     C.log_actions(C.elog(runs_root, release), [act], state=st)
                 else:
@@ -1458,6 +1482,7 @@ def run_drain(
         deliver=deliver,
         mcp_caller=mcp_caller,
         defer_rc_report_for_ai_diagnosis=bool(deliver and not finalize_run),
+        interactive=(trigger == "interactive"),
     )
     elapsed_ms = prior_ms + max(1, int((_monotonic.monotonic() - t_mono_start) * 1000))
     pending_host_work = (

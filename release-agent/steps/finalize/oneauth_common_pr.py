@@ -1,7 +1,7 @@
 """Step: `oneauth_common_pr` — bump AndroidCommon in OneAuth and PR it to dev (Phase 4, finalize).
 
-After the release publishes and `verify_pub` confirms Common is live on Maven Central, update
-OneAuth to ingest that final (non-RC) Common version and raise a PR into `dev`.
+After `orchestrator_finalization` completes, update OneAuth to ingest that final (non-RC)
+Common version and raise a PR into `dev` (runs in parallel with `verify_pub` and `integ_prs`).
 
 The mechanic (see tools/oneauth.py):
   1. Compute the exact merge of `dev` and `android/common-ingestion` in an isolated
@@ -124,8 +124,8 @@ def build(context: StepContext):
 
 KNOWLEDGE = {'summary': 'Ingest the published final Common version into OneAuth through an exact checked '
             'PR plan.',
- 'what': 'After the release publishes and verify_pub confirms Common is live on Maven Central, '
-         'update OneAuth to consume that final (non-RC) Common version. On the standing '
+ 'what': 'After `orchestrator_finalization` completes, update OneAuth to consume the final '
+         '(non-RC) Common version (runs in parallel with `verify_pub` and `integ_prs`). On the standing '
          '`android/common-ingestion` branch it bumps the AndroidCommon version in FOUR files — '
          'the gradle version catalog (msIdentityCommon in libs.versions.toml), the CG manifest '
          '(com.microsoft.identity:common maven version in deps/cgmanifest.json), the '
@@ -150,9 +150,8 @@ KNOWLEDGE = {'summary': 'Ingest the published final Common version into OneAuth 
                 'object database and preserves its history; it never requests an unreviewed '
                 'server-side merge.'},
           {'q': 'What version does it write?',
-           'a': 'state.versions.common — the final non-RC Common version published to Maven '
-                'Central (verify_pub confirms it first). The changelog line also references '
-                'state.versions.msal.'},
+           'a': 'state.versions.common — the final non-RC Common version for this release. '
+                'The changelog line also references state.versions.msal.'},
           {'q': 'What if the merge conflicts?',
            'a': 'The step holds (attention) and surfaces it — a human resolves the '
                 'dev->ingestion merge, then re-runs. Release Orchestrator never force-merges.'}]}

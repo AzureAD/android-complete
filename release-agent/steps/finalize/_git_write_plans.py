@@ -103,8 +103,18 @@ def _integration_scope(context, args):
         cfg = deepcopy(I.CONFIG[key])
         if cfg["tool"] not in ("gh", "ado"):
             raise ValueError("Unsupported PR provider")
-        root = Path(PR.repo_dir(cfg["dir"])).resolve()
-        target = {"key": key, "root": str(root), "remote": G.remote_url(root),
+        candidate = Path(PR.repo_dir(cfg["dir"])).resolve()
+        try:
+            remote = G.remote_url(candidate)
+            root = candidate
+        except (ValueError, OSError):
+            if candidate.is_dir():
+                raise
+            provider_urls = PR.provider_repository_urls(cfg)
+            https_url = next((u for u in provider_urls if str(u).startswith("https://")), provider_urls[0])
+            root = G.ensure_repository(candidate, remote=https_url)
+            remote = G.remote_url(root)
+        target = {"key": key, "root": str(root), "remote": remote,
                   "tool": cfg["tool"]}
         target.update({"gh_repo": cfg["gh_repo"]} if cfg["tool"] == "gh" else {"ado": cfg["ado"]})
         branches = I._branches(context, key, cfg, version)
@@ -125,12 +135,32 @@ def integration_progress(orch, context, args):
                             reconcile_operation, resolve_operation)
 
 
+def _extract_ri_conflicts(exc: ValueError) -> list[str] | None:
+    if isinstance(exc, G.MergeConflictError):
+        return list(exc.conflicts) or ["unresolved merge conflict"]
+    msg = str(exc)
+    for prefix in ("Merge conflicts require human resolution:", "Human conflicts:"):
+        if msg.startswith(prefix):
+            items = [p.strip() for p in msg[len(prefix):].split(",") if p.strip()]
+            return items or ["unresolved merge conflict"]
+    return None
+
+
+def _ri_conflict_banner(head: str, base: str, conflicts: list[str]) -> str:
+    joined = ", ".join(f"`{c}`" for c in conflicts)
+    return (
+        f"\n\n> **Merge conflict(s) require manual resolution before merging:** {joined}\n"
+        f"> Auto-sync with `{base}` was skipped so conflicting edits are never overwritten. "
+        f"Resolve the conflict(s) on `{head}` (keeping `build.gradle` dynamic on `{base}`) before completing this PR."
+    )
+
+
 def integration_plan(context, args, progress=None):
     scope = _integration_scope(context, args)
     if progress and progress.scope != revision.digest(scope):
         raise ValueError("Compound write scope changed during planning")
     selected, versions, pbi = scope["repos"], scope["versions"], scope["pbi"]
-    repos, operations = [], []
+    repos, operations, conflict_warnings = [], [], []
     outputs = progress.outputs() if progress else {}
     work_item = outputs.get("pbi.id", {"output": "pbi.id"}) if pbi["mode"] == "create" else pbi["id"]
     for item in scope["targets"]:
@@ -155,23 +185,48 @@ def integration_plan(context, args, progress=None):
             record["prs"].append(guard)
             op_target = {**target, "head": head, "base": base}
             expected_head = tips[head]
+            ri_conflicts: list[str] = []
             if (kind == "integration" and existing is None
                     and not (progress and progress.manual_push(op_target, tips[head], tips[base]))):
-                ri = G.plan_ri(root, tips[head], tips[base], base)
-                record["ri"] = ri
-                if ri["commit"]:
-                    operations.append(WriteOperation(
-                        "integration.push", op_target, ri,
-                        {"head_tip": tips[head], "base_tip": tips[base], "existing": existing}))
-                    expected_head = ri["commit_id"]
+                ri_kwargs = (
+                    {
+                        "remote": target["remote"],
+                        "head_ref": head,
+                        "base_ref": base,
+                        "fallback_email": scope.get("owner"),
+                    }
+                    if getattr(G.plan_ri, "__kwdefaults__", None)
+                    else {}
+                )
+                try:
+                    ri = G.plan_ri(root, tips[head], tips[base], base, **ri_kwargs)
+                except ValueError as exc:
+                    detected = _extract_ri_conflicts(exc)
+                    if detected is None:
+                        raise ValueError(f"{exc} [{key}: {head} -> {base}]") from exc
+                    ri = None
+                    ri_conflicts = detected
+                    record["ri_conflicts"] = detected
+                    conflict_warnings.append(f"{key} ({head} -> {base}): {', '.join(detected)}")
+                if ri is not None:
+                    record["ri"] = ri
+                    if ri["commit"]:
+                        operations.append(WriteOperation(
+                            "integration.push", op_target, ri,
+                            {"head_tip": tips[head], "base_tip": tips[base], "existing": existing}))
+                        expected_head = ri["commit_id"]
             if isinstance(work_item, dict):
                 body = I.pr_body(key, kind, branches, "__REVIEWED_PBI_ID__")
+                if ri_conflicts:
+                    body = body + _ri_conflict_banner(head, base, ri_conflicts)
                 pieces = body.split("__REVIEWED_PBI_ID__")
                 if len(pieces) != 2:
                     raise ValueError("Ambiguous PBI output placeholder")
                 body = [pieces[0], work_item, pieces[1]]
             else:
                 body = I.pr_body(key, kind, branches, work_item)
+                if ri_conflicts:
+                    body = body + _ri_conflict_banner(head, base, ri_conflicts)
             operations.append(WriteOperation(
                 "integration.reuse" if existing else "integration.create", op_target,
                 {"title": existing["title"] if existing else I._title(kind, version),
@@ -186,8 +241,11 @@ def integration_plan(context, args, progress=None):
         operations.insert(0, WriteOperation(
             "pbi.create", {"org": pbi["org"], "project": pbi["project"]},
             {"title": pbi["title"], "type": "Product Backlog Item", "output": "pbi.id"}))
+    plan_params = {"repos": selected, "versions": versions, "pbi": pbi}
+    if conflict_warnings:
+        plan_params["ri_conflicts"] = conflict_warnings
     plan = WritePlan("create-integration-prs",
-                     {"repos": selected, "versions": versions, "pbi": pbi},
+                     plan_params,
                      tuple(operations), {"repos": repos})
     # Check again after every repo has been fully planned, before emitting any review.
     _check_integration(plan.as_dict()["preconditions"]["repos"], set())
@@ -515,7 +573,12 @@ def execute_integration(authorization):
         results.append(kind.rsplit(".", 1)[1] + " " + str(url))
     authorization.validate()
     progress.finish()
-    return "integ_prs: " + "; ".join(results) + progress.result_note()
+    ri_conflicts = (plan.get("parameters") or {}).get("ri_conflicts") or []
+    conflict_note = (
+        " | Manual conflict resolution needed before merge: " + "; ".join(ri_conflicts)
+        if ri_conflicts else ""
+    )
+    return "integ_prs: " + "; ".join(results) + conflict_note + progress.result_note()
 
 
 def _oa_tip(repository, name):
@@ -594,9 +657,29 @@ def oneauth_plan(context, args, progress=None):
         (f"Merge {base} into {head}; " if counts["behind"] else "")
         + f"Ingest AndroidCommon {common} (bump libs.versions.toml, cgmanifest.json, README, CHANGELOG)")
     manual = progress and progress.manual_push(target, tips[head], tips[base])
+    key_by_path = {rel: key for key, rel in relative_paths.items()}
+
+    def _resolve_oneauth_conflict(path, mb_text, head_text, base_text):
+        key = key_by_path.get(path)
+        if not key:
+            return None
+        return OA.resolve_managed_conflict(key, mb_text, head_text, base_text)
+
+    oa_kwargs = (
+        {
+            "remote": remote,
+            "head_ref": head,
+            "base_ref": base,
+            "fallback_email": scope.get("owner"),
+            "resolve_conflict": _resolve_oneauth_conflict,
+        }
+        if getattr(G.plan_merge_edits, "__kwdefaults__", None)
+        else {}
+    )
     content = None if manual else G.plan_merge_edits(
         root, tips[head], tips[base], relative_paths,
-        lambda merged: OA.apply_edits(merged, common, msal, paths=relative_paths), comment)
+        lambda merged: OA.apply_edits(merged, common, msal, paths=relative_paths), comment,
+        **oa_kwargs)
     if content and (files != content["files_before"]
                     or any(content[k] != counts[k] for k in ("ahead", "behind"))):
         raise ValueError("OneAuth local Git objects and provider content/ancestry disagree")

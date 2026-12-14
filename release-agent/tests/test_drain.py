@@ -674,6 +674,105 @@ def test_interactive_drain_skips_synchronous_self_alert_cta_email(tmp_path):
     assert mcp_calls == []
 
 
+def test_drain_auto_external_writes_records_blocked_instead_of_silent_pending_on_preauth_failure(
+    tmp_path, monkeypatch
+):
+    from orchestrator import cli as cli_mod
+
+    rid = "2026-11"
+    st = ReleaseState(
+        release_id=rid,
+        ccd="2026-11-19",
+        timezone="America/Los_Angeles",
+        owner_email="owner@example.test",
+    )
+    _active_phase(st, "finalize")
+    st.set_step("finalize", "remove_rc_tags_gate", StepState(status="done"))
+    st.gate_decisions.append({
+        "step": "finalize.remove_rc_tags_gate",
+        "decision": "approved",
+        "at": "2026-11-20T00:00:00Z",
+        "by": "human",
+        "comment": "ok",
+    })
+    st.set_step("finalize", "orchestrator_finalization", StepState(status="skipped", note="rehearsal"))
+    C.save_state(st, str(tmp_path), rid)
+
+    def fake_cli_main(argv):
+        if "create-integration-prs" in argv:
+            print('{"error": "integ_prs: Merge conflicts require human resolution: app.yml [authenticator: ri -> working]"}')
+            return 1
+        return 0
+
+    monkeypatch.setattr(cli_mod, "main", fake_cli_main)
+    st_cur, orch = C.load_orch(str(tmp_path), rid, CONFIG)
+    attempted: set[str] = set()
+    assert D._drain_auto_external_writes(str(tmp_path), rid, CONFIG, st_cur, orch, attempted_keys=attempted) is True
+
+    st_after, _ = C.load_orch(str(tmp_path), rid, CONFIG)
+    rec = st_after.get_step("finalize", "integ_prs")
+    assert rec.status == "blocked"
+    assert "Merge conflicts require human resolution: app.yml" in rec.note
+
+
+def test_interactive_drain_forces_live_poll_for_in_flight_orchestrator_finalization(tmp_path, monkeypatch):
+    """Scheduled drains respect the 2-hour cadence on `orchestrator_finalization`, whereas
+    interactive drains (`trigger='interactive'`) bypass the throttle and poll ADO immediately."""
+    from datetime import datetime, timedelta, timezone
+    from orchestrator import cli_common as C, drain as D
+    from orchestrator.state import ReleaseState, StepState
+    from tools import pipelines as P
+
+    rid = "2026-11"
+    started = datetime(2026, 11, 20, 18, 0, tzinfo=timezone.utc)
+    st = ReleaseState(
+        release_id=rid,
+        ccd="2026-11-19",
+        timezone="UTC",
+        owner_email="owner@example.test",
+    )
+    _active_phase(st, "finalize")
+    st.set_step("finalize", "remove_rc_tags_gate", StepState(status="done"))
+    st.gate_decisions.append({
+        "step": "finalize.remove_rc_tags_gate",
+        "decision": "approved",
+        "at": "2026-11-20T00:00:00Z",
+        "by": "human",
+        "comment": "ok",
+    })
+    st.set_step("finalize", "orchestrator_finalization", StepState(
+        status="in_flight",
+        note="Waiting on orchestrator",
+        data={
+            "in_flight_since": started.isoformat(),
+            "last_polled_at": started.isoformat(),
+            "poll_in_min": 120,
+        },
+    ))
+    C.save_state(st, str(tmp_path), rid)
+
+    calls = []
+
+    def fake_finalization(*args, **kwargs):
+        calls.append(args)
+        return (True, {"status": "failed", "orchestrator_run_id": "1737120", "mrwp_run_id": "1741046"}, "final MRWP failed")
+
+    monkeypatch.setattr("orchestrator.environment.load_step_defaults", lambda *_a, **_k: {})
+    monkeypatch.setattr(P, "orchestrator_finalization_status", fake_finalization)
+
+    # Scheduled drain 10 minutes later respects the 2-hour throttle (zero ADO calls).
+    D.run_drain(str(tmp_path), rid, CONFIG, trigger="scheduled", now=started + timedelta(minutes=10))
+    assert calls == []
+    assert C.load_state(str(tmp_path), rid).get_step("finalize", "orchestrator_finalization").status == "in_flight"
+
+    # Interactive drain 11 minutes later forces a live poll and surfaces the real ADO status.
+    D.run_drain(str(tmp_path), rid, CONFIG, trigger="interactive", now=started + timedelta(minutes=11))
+    assert len(calls) == 1
+    rec_after = C.load_state(str(tmp_path), rid).get_step("finalize", "orchestrator_finalization")
+    assert rec_after.status == "blocked"
+    assert "final MRWP failed" in rec_after.note
+
+
 def test_phase2_fixes_ccd_filtering_inprogress_orchestrator_telemetry_and_html_rc_email(monkeypatch):
     """Verify all Phase 2 fixes:
     1. `find_checker_runs` ignores earlier-in-month triggers before `ccd` and catches end-of-month

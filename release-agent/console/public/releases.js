@@ -46,7 +46,7 @@ export function showToast(message, tone = 'ok', durationMs = null) {
   scheduleRemove(effectiveMs);
 }
 
-function statusIconHtml(status) {
+function statusIconHtml(status, rawStatus = null) {
   switch (status) {
     case 'done':
       return '<span style="color:var(--success)">✔</span>';
@@ -56,9 +56,13 @@ function statusIconHtml(status) {
       return '<span style="color:var(--danger)">✖</span>';
     case 'gate':
       return '<span style="color:var(--accent)">◉</span>';
-    case 'in_flight':
     case 'running':
-      return '<span class="step-spinner" aria-label="In flight"></span>';
+      return '<span class="step-spinner" aria-label="Running"></span>';
+    case 'in_flight':
+      if (rawStatus === 'running') {
+        return '<span class="step-spinner" aria-label="Running"></span>';
+      }
+      return '<span style="color:var(--warning)" title="Waiting on external status — re-checked automatically by Auto-Drain" aria-label="Waiting / Polling">⏳</span>';
     case 'ready':
       return '<span style="color:var(--accent)">⏱</span>';
     case 'scheduled':
@@ -72,7 +76,12 @@ function stepBadgeMeta(status, step = null, scheduler = null) {
   if (status === 'done') return { cls: 'ready', text: 'COMPLETED' };
   if (status === 'skipped') return { cls: 'sched', text: 'SKIPPED' };
   if (status === 'blocked') return { cls: 'blocked', text: 'BLOCKED' };
-  if (status === 'in_flight') return { cls: 'test', text: 'IN FLIGHT' };
+  if (status === 'in_flight') {
+    if (step?.raw_status === 'running') return { cls: 'test', text: 'RUNNING' };
+    const pollMin = Number(step?.data?.poll_in_min);
+    const pollSuffix = Number.isFinite(pollMin) && pollMin > 0 ? ` · POLLS ${pollMin}M` : '';
+    return { cls: 'test', text: `WAITING${pollSuffix}` };
+  }
   if (status === 'gate') {
     if (step?.step_type === 'approval_gate' || step?.is_gate) return { cls: 'gate', text: 'APPROVAL GATE' };
     if (step?.step_type === 'checked_write' || step?.write_command) {
@@ -1293,7 +1302,7 @@ export class ReleasesController {
                         const isRunningNow = this._effectiveRunningStepKey() === key;
                         const rowIcon = isRunningNow
                           ? '<span class="btn-spinner" aria-label="Running step"></span>'
-                          : statusIconHtml(st.status);
+                          : statusIconHtml(st.status, st.raw_status);
                         return `
                           <div class="step-row ${selected}" data-select-step="${escapeHtml(key)}">
                             <div class="step-icon">${rowIcon}</div>
@@ -3030,7 +3039,13 @@ export class ReleasesController {
       return 'Awaiting your manual completion / attestation';
     }
     if (step.status === 'in_flight') {
-      return 'In progress — monitored automatically by Auto-Drain';
+      if (step.raw_status === 'running') {
+        return 'Running — executing in background';
+      }
+      const pollMin = Number(step.data?.poll_in_min);
+      return Number.isFinite(pollMin) && pollMin > 0
+        ? `Waiting on external status — auto-polls every ${pollMin}m`
+        : 'Waiting on external status — re-checked automatically by Auto-Drain';
     }
     if (!this.snapshot?.entry_gate?.signed) {
       return 'Waiting for Entry Gate sign-off';
@@ -3102,14 +3117,23 @@ export class ReleasesController {
     }
 
     if (step.status === 'in_flight') {
+      const isActivelyRunning = step.raw_status === 'running';
+      const pollMin = Number(step.data?.poll_in_min);
+      const cadenceNote = Number.isFinite(pollMin) && pollMin > 0 ? ` · every ${pollMin}m` : '';
+      const heading = isActivelyRunning
+        ? '⟳ Running'
+        : `⏳ Waiting on External Status (Auto-Polling${cadenceNote})`;
+      const body = isActivelyRunning
+        ? 'This step is currently executing. Auto-Drain reconciles its status automatically on each pass.'
+        : 'Not currently executing — waiting on external completion. Auto-Drain re-checks automatically on schedule, or click <strong>▶ Drain Ready Steps</strong> to check status immediately.';
       return `
         <div class="card transition-card tone-sched">
           <div class="card-title" style="color:var(--accent)">
-            <span>⟳ In Progress (Monitored Automatically)</span>
+            <span>${heading}</span>
             <span class="mini-chip active">${escapeHtml(typeLabel)}</span>
           </div>
           <div style="font-size:12.5px;color:#e2e8f0;line-height:1.45">
-            Auto-Drain reconciles this in-flight step automatically on each pass. Click <strong>▶ Drain Ready Steps</strong> to check status immediately.
+            ${body}
           </div>
         </div>
       `;

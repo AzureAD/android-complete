@@ -433,6 +433,39 @@ def test_orchestrator_finalization_ado_reads_respect_two_hour_cadence(monkeypatc
     assert len(calls) == 1
 
 
+def test_orchestrator_finalization_force_poll_bypasses_two_hour_cadence(monkeypatch):
+    """Interactive drains and explicit retries pass `force_poll=True` so live ADO state is read immediately."""
+    from datetime import datetime, timedelta, timezone
+    from orchestrator.state import StepState
+    from steps.finalize import orchestrator_finalization as S
+    from tools import pipelines as P
+
+    started = datetime(2026, 9, 16, 8, 0, tzinfo=timezone.utc)
+    st = ReleaseState(release_id="2026-09", ccd="2026-09-09", timezone="UTC")
+    st.set_step("finalize", "orchestrator_finalization", StepState(
+        status="in_flight",
+        note="Still running",
+        data={
+            "in_flight_since": started.isoformat(),
+            "last_polled_at": started.isoformat(),
+            "poll_in_min": 120,
+        },
+    ))
+    calls = []
+    monkeypatch.setattr(P, "orchestrator_finalization_status", lambda *args, **kw: (
+        calls.append(args) or True,
+        {"status": "ready", "orchestrator_run_id": "1737120", "mrwp_run_id": "1741046"},
+        "",
+    ))
+
+    # Scheduled poll within 2 hours skips ADO; forced poll checks immediately and advances.
+    assert S.build(_context(st, now=started + timedelta(minutes=5))).kind == "in_progress"
+    assert calls == []
+    out = S.build(_context(st, now=started + timedelta(minutes=5), force_poll=True))
+    assert out.kind == "done"
+    assert len(calls) == 1
+
+
 def test_integ_prs_build_only_prepares_pr_action():
     from tests import _fixtures as mockctx
     from steps.finalize import integ_prs as S
@@ -599,20 +632,67 @@ def test_create_integration_prs_execute_opens_and_records(monkeypatch):
 
 
 
-def test_create_integration_prs_holds_pr_on_human_conflict(monkeypatch):
-    """Incomplete conflict planning refuses the entire write batch before approval."""
+def test_create_integration_prs_opens_pr_with_conflict_banner_without_pushing(monkeypatch):
+    """A human merge conflict on an RI branch skips auto-push for that branch (never guesses)
+    while still opening both Freeze and Integration PRs with an explicit conflict banner."""
     import tempfile
-    from orchestrator.commands import integ_prs_cmd as CMD
-    created = _integration_provider(monkeypatch, behind=1, conflicts=["changelog"])
+    from orchestrator import cli_common as _C
+    created = _integration_provider(monkeypatch, behind=1, conflicts=[".pipelines/app.yml"])
     with tempfile.TemporaryDirectory() as d:
         ns, restore_mocks = _integ_release(d, {"versions": {"msal": "8.4.2"},
                                                "repos": ["msal"], "pbi": "skip"})
+        ns.execute = True
         try:
-            rc = CMD.cmd_create_integration_prs(ns)
+            rc = _run_integration_review(ns)
+            after = _C.load_state(d, "2026-08")
         finally:
             restore_mocks()
-    assert created == []
-    assert rc == 1
+    assert rc == 0
+    assert ("push", "release-integration/8.4.2") not in created          # never pushes conflicted merge
+    assert ("working/release/8.4.2", "release/8.4.2") in created        # freeze still opened
+    assert ("release-integration/8.4.2", "dev") in created              # integration still opened
+    rec = after.get_step("finalize", "integ_prs")
+    assert ".pipelines/app.yml" in rec.note and "Manual conflict resolution needed" in rec.note
+
+
+def test_create_integration_prs_isolates_conflict_across_multiple_repos(monkeypatch):
+    """When one repo's RI branch conflicts, other clean repos still get their auto-sync push
+    and all PRs across all repos are created."""
+    import tempfile
+    from steps.finalize import _git_write_plans as WP
+    from tools import git_review as G
+
+    created = _integration_provider(monkeypatch, behind=2)
+    orig_plan_ri = G.plan_ri
+
+    def per_repo_plan_ri(root, head, base, target, **kw):
+        if "msal" in str(root):
+            raise G.MergeConflictError(
+                "Merge conflicts require human resolution: .pipelines/app.yml",
+                conflicts=(".pipelines/app.yml",),
+            )
+        return orig_plan_ri(root, head, base, target)
+
+    monkeypatch.setattr(G, "plan_ri", per_repo_plan_ri)
+    with tempfile.TemporaryDirectory() as d:
+        ns, restore_mocks = _integ_release(d, {
+            "versions": {"common": "24.6.0", "msal": "8.4.2"},
+            "repos": ["common", "msal"],
+            "pbi": "skip",
+        })
+        ns.execute = True
+        try:
+            rc = _run_integration_review(ns)
+        finally:
+            restore_mocks()
+    assert rc == 0
+    assert ("push", "release-integration/24.6.0") in created            # common clean -> pushed
+    assert ("push", "release-integration/8.4.2") not in created         # msal conflicted -> skipped push
+    assert ("working/release/24.6.0", "release/24.6.0") in created
+    assert ("release-integration/24.6.0", "dev") in created
+    assert ("working/release/8.4.2", "release/8.4.2") in created
+    assert ("release-integration/8.4.2", "dev") in created
+    assert WP._extract_ri_conflicts(ValueError("unrelated error")) is None
 
 
 
@@ -836,6 +916,78 @@ def test_verify_pub_common4j_uses_common_version():
     finally:
         M.is_published = o
     assert seen == {"common4j": "24.6.0", "common": "24.6.0", "msal": "8.4.2"}
+
+
+def test_verify_pub_blocks_when_publish_external_stage_failed():
+    """Missing Maven artifacts + failed/canceled/skipped `PublishExternal` -> Blocked immediately."""
+    from tests import _fixtures as mockctx
+    from steps.finalize import verify_pub as VP
+
+    st = ReleaseState(release_id="2026-08")
+    st.record_versions({"common": "24.6.0", "msal": "8.4.2"})
+    for bad_result in ("failed", "canceled", "skipped"):
+        with mockctx.active({
+            "results": {"common4j": "missing", "common": "missing", "msal": "missing"},
+            "publish_stage": {"state": "completed", "result": bad_result, "build_id": 1737120},
+        }):
+            out = _invoke(VP.build, st)
+        assert out.kind == "blocked", bad_result
+        assert "PublishExternal" in out.reason and bad_result in out.reason
+        assert any("buildId=1737120" in (l.get("url") or "") for l in out.links)
+
+
+def test_verify_pub_in_progress_reflects_publish_external_state():
+    """`PublishExternal` still running vs succeeded distinguishes ADO build wait from Maven propagation."""
+    from tests import _fixtures as mockctx
+    from steps.finalize import verify_pub as VP
+
+    st = ReleaseState(release_id="2026-08")
+    st.record_versions({"common": "24.6.0", "msal": "8.4.2"})
+    with mockctx.active({
+        "results": {"common4j": "missing", "common": "missing", "msal": "missing"},
+        "publish_stage": {"state": "inProgress", "result": None, "build_id": 1737120},
+    }):
+        out_running = _invoke(VP.build, st)
+    assert out_running.kind == "in_progress"
+    assert "inProgress" in out_running.note
+    assert any("buildId=1737120" in (l.get("url") or "") for l in out_running.links)
+
+    with mockctx.active({
+        "results": {"common4j": "published", "common": "published", "msal": "missing"},
+        "publish_stage": {"state": "completed", "result": "succeeded", "build_id": 1737120},
+    }):
+        out_prop = _invoke(VP.build, st)
+    assert out_prop.kind == "in_progress"
+    assert "succeeded; waiting on Maven Central propagation" in out_prop.note
+
+
+def test_verify_pub_live_check_reads_publish_external_only_when_missing(monkeypatch):
+    """Live 404 queries `orchestrator_stage_state(..., 'PublishExternal')` and blocks on failure;
+    live 200 across all 3 artifacts finishes immediately without querying ADO."""
+    from steps.finalize import verify_pub as VP
+    from tools import maven as M, pipelines as P
+
+    st = ReleaseState(release_id="2026-12-07", ccd="2026-12-07")
+    st.record_versions({"common": "0.045.3325", "msal": "0.045.3325"})
+    st.pipeline_runs["orchestrator"] = {"run_id": "1737120"}
+
+    stage_calls = []
+
+    def fake_stage_state(org, project, rel, stage, **kw):
+        stage_calls.append((stage, kw.get("pinned_run_id")))
+        return (True, {"state": "completed", "result": "failed", "stage_id": stage, "build_id": 1737120}, "")
+
+    monkeypatch.setattr(P, "orchestrator_stage_state", fake_stage_state)
+    monkeypatch.setattr(M, "is_published", lambda key, ver, timeout=25: (True, False, "HTTP 404"))
+    out_missing = _invoke(VP.build, st)
+    assert out_missing.kind == "blocked"
+    assert stage_calls == [("PublishExternal", "1737120")]
+
+    stage_calls.clear()
+    monkeypatch.setattr(M, "is_published", lambda key, ver, timeout=25: (True, True, "HTTP 200"))
+    out_live = _invoke(VP.build, st)
+    assert out_live.kind == "done"
+    assert stage_calls == []
 
 
 

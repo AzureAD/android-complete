@@ -191,7 +191,8 @@ class Orchestrator(StatusViewMixin):
         return self.handlers.get(phase_id, step_id)
 
     def context(self, phase_id, step_id, *, permit=None, parameters=None,
-                inputs=None, role=HookRole.BUILD, execution_id=None) -> StepContext:
+                inputs=None, role=HookRole.BUILD, execution_id=None,
+                force_poll: bool = False) -> StepContext:
         """Build one immutable invocation. Writers require current engine authority."""
         from uuid import uuid4
         from . import service_adapters
@@ -313,7 +314,7 @@ class Orchestrator(StatusViewMixin):
             parameters,
             freeze(inputs if inputs is not None else self.step_defaults.get(f"{phase_id}.{step_id}", {})),
             effect_context, self._new_id or (lambda: uuid4().hex), approval_writer,
-            role, handler.definition.key,
+            role, handler.definition.key, force_poll=bool(force_poll),
         )
 
     def apply_evidence(self, permit, outcome, *, checkpoint=False):
@@ -634,7 +635,7 @@ class Orchestrator(StatusViewMixin):
         return action
 
     def _run_auto_step(self, phase: dict, step: dict, block_holds: bool, *,
-                       refresh=False, parameters=None) -> NextAction:
+                       refresh=False, parameters=None, force_poll: bool = False) -> NextAction:
         """Run an agent step. On success → done. On failure: in sequential mode
         (block_holds=True) HOLD as action-needed and break; in parallel mode
         (block_holds=False) mark it blocked + register it, but return 'ran' so the
@@ -766,7 +767,10 @@ class Orchestrator(StatusViewMixin):
                     )
             else:
                 try:
-                    outcome = handler.build(self.context(pid, step["id"], permit=permit, parameters=parameters))
+                    outcome = handler.build(self.context(
+                        pid, step["id"], permit=permit, parameters=parameters,
+                        force_poll=force_poll,
+                    ))
                 except (FileNotFoundError, OSError) as exc:
                     outcome = Blocked(f"Required tool/connector error: {exc}")
         outcome = require_auto_outcome(outcome)
@@ -815,7 +819,8 @@ class Orchestrator(StatusViewMixin):
         if transition.changed:
             self._evidence_sessions.pop(permit, None)
         return self._next_from_transition(transition)
-    def run_task(self, phase_id: str, step_id: str, *, retry=False, parameters=None) -> NextAction:
+    def run_task(self, phase_id: str, step_id: str, *, retry=False, parameters=None,
+                 force_poll: bool = False) -> NextAction:
         """Execute only the selected automatic operation, never its siblings."""
         definition = self._workflow_definition().step(phase_id, step_id)
         if not definition or definition.kind != StepKind.AUTO:
@@ -839,7 +844,7 @@ class Orchestrator(StatusViewMixin):
                               message=(record.note or "Task is held.") + " Use --retry after resolving the cause.")
         return self._run_auto_step(
             self.workflow.phase(phase_id).raw, definition.raw, block_holds=True,
-            refresh=refresh, parameters=parameters)
+            refresh=refresh, parameters=parameters, force_poll=force_poll)
     def rerun_task(self, phase_id: str, step_id: str, *, reason, confirmed_by,
                    parameters=None, cli=False, prior_writer_stopped=False) -> TransitionResult:
         """Prepare a fresh owner-requested attempt; execution remains a separate boundary."""

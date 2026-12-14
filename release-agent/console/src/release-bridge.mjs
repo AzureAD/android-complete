@@ -200,6 +200,35 @@ export function diffSnapshotsForAlerts(prevSnapshot, nextSnapshot) {
   return alerts;
 }
 
+const WIN32_FALLBACK_CLI_DIRS = [
+  'C:\\Program Files\\GitHub CLI',
+  'C:\\Program Files\\Microsoft SDKs\\Azure\\CLI2\\wbin',
+  'C:\\Program Files\\Git\\cmd',
+];
+
+function buildWorkerEnv() {
+  const env = {
+    ...process.env,
+    PYTHONIOENCODING: 'utf-8',
+    RELEASE_CONSOLE_PROGRESS: '1',
+  };
+  if (process.platform === 'win32') {
+    const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
+    const parts = String(env[pathKey] || '')
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const lower = new Set(parts.map((p) => p.toLowerCase()));
+    for (const dir of WIN32_FALLBACK_CLI_DIRS) {
+      if (!lower.has(dir.toLowerCase()) && fsSync.existsSync(dir)) {
+        parts.push(dir);
+      }
+    }
+    env[pathKey] = parts.join(';');
+  }
+  return env;
+}
+
 function isCommandOnPath(binName) {
   try {
     const locator = process.platform === 'win32' ? 'where.exe' : 'which';
@@ -603,11 +632,7 @@ export class ReleaseBridge extends EventEmitter {
       cwd: releaseAgentRoot,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: {
-        ...process.env,
-        PYTHONIOENCODING: 'utf-8',
-        RELEASE_CONSOLE_PROGRESS: '1',
-      },
+      env: buildWorkerEnv(),
     });
     this.child = child;
 

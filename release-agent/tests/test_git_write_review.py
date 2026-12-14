@@ -266,12 +266,19 @@ def test_reviewed_git_executor_rehydrates_exact_commit_without_recomputing_merge
     assert git(checkout.root, "rev-parse", "release-integration/1") == checkout.head
 
 
-@pytest.mark.parametrize("problem", ["dirty", "conflict", "missing-object", "symlink"])
-def test_ri_holds_dirty_conflicts_missing_objects_unsupported_paths(checkout, problem):
+def test_ri_dirty_working_tree_succeeds_in_isolation_without_mutating_checkout(checkout):
     root, head, base = checkout.root, checkout.head, checkout.base
-    if problem == "dirty":
-        (root / "source.txt").write_text("dirty\n", encoding="utf-8")
-    elif problem == "missing-object":
+    (root / "source.txt").write_text("dirty\n", encoding="utf-8")
+    plan = G.plan_ri(root, head, base, "dev")
+    assert plan["commit"]
+    assert (root / "source.txt").read_text(encoding="utf-8") == "dirty\n"
+    assert not list(root.glob(".write-review-*"))
+
+
+@pytest.mark.parametrize("problem", ["conflict", "missing-object", "symlink"])
+def test_ri_holds_conflicts_missing_objects_unsupported_paths(checkout, problem):
+    root, head, base = checkout.root, checkout.head, checkout.base
+    if problem == "missing-object":
         head = "f" * 40
     elif problem == "symlink":
         blob = git(root, "rev-parse", base + ":source.txt")

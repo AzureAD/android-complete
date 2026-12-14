@@ -173,6 +173,7 @@ class StepContext(Generic[Parameters]):
     approval: ApprovalContext | None = None
     role: HookRole = HookRole.BUILD
     step_key: str | None = None
+    force_poll: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "inputs", freeze(dict(self.inputs)))

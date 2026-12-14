@@ -81,7 +81,10 @@ def cmd_task(args):
         return cmd_step_action(args)
     parameters = (handler.parse_parameters(
         handler.task_parameter_role, values=_parse_params(args.param), cli=True) if args.param else None)
-    action = orch.run_task(args.phase, args.step, retry=args.retry, parameters=parameters)
+    action = orch.run_task(
+        args.phase, args.step, retry=args.retry, parameters=parameters,
+        force_poll=bool(args.retry),
+    )
     C.save_state(state, args.runs_root, args.release)
     C.log_actions(C.elog(args.runs_root, args.release), [action], state=state)
     status = ("done" if action.kind == "ran" else "waiting"

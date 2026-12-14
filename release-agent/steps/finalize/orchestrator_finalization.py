@@ -67,6 +67,8 @@ def _stage_status(context):
     return status.get("status", "wait"), detail, status
 
 def _poll_due(context):
+    if getattr(context, "force_poll", False):
+        return True
     from orchestrator import schedule
     record = context.evidence.step("finalize", ID)
     if record.status != "in_flight":
@@ -144,8 +146,9 @@ KNOWLEDGE = {'summary': 'Monitor final orchestration until the Publish GitHub Re
          'verifies the returned build ID and configured MRWP pipeline definition before '
          'accepting final success. Authenticator build/version capture happens later in '
          'rollout_start.identify_auth_build.\n',
- 'trigger': 'Runs after `remove_rc_tags_gate`. `release-drainer` reconciles this step '
-            'every 2 hours and binds to the stable YAML stage identifier '
+ 'trigger': 'Runs after `remove_rc_tags_gate`. Scheduled `release-drainer` passes reconcile '
+            'this step every 2 hours (interactive drains and explicit retries check ADO '
+            'immediately) and bind to the stable YAML stage identifier '
             "`PublishGitHubReleaseNotes`, whose display name is 'Publish GitHub Release "
             "Notes'.\n",
  'who': 'The release-agent performs the read-only Azure Pipelines checks automatically.',

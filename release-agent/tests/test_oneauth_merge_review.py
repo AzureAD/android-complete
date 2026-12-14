@@ -293,8 +293,61 @@ def test_conflicts_hold_without_any_provider_writes_or_checkout_changes(oneauth)
     assert s.calls == []
 
 
+def test_managed_readme_version_bump_conflict_auto_resolves_preserving_base_edits(oneauth):
+    """When `android/common-ingestion` only bumped the `MSAL Android Common` row and `dev`
+    updated an adjacent row (causing a Git hunk conflict on `deps/README.md`), `oneauth_plan`
+    deterministically resolves to `dev` and re-applies the new version bump with zero data loss."""
+    s = oneauth
+    git(s.root, "checkout", "--quiet", s.base_name)
+    write(
+        s.root,
+        s.paths["readme"],
+        "| MSAL Android Common | 1.0.0 |\n| MSAL Objective-C Common | 2.18.2 |\n",
+    )
+    commit(s.root, "dev bumps adjacent dep row")
+    git(s.root, "checkout", "--quiet", s.head_name)
+    write(
+        s.root,
+        s.paths["readme"],
+        "| MSAL Android Common | 1.0.0 |\n",
+    )
+    commit(s.root, "ingestion prior common bump only")
+    git(s.root, "push", "--quiet", "origin", s.head_name, s.base_name)
+
+    plan = P.oneauth_plan(s.context, s.args).as_dict()
+    push = plan["operations"][0]["content"]
+    assert push["resolved_conflicts"] == ["deps/README.md"]
+    assert "| MSAL Android Common | 1.2.3 |" in push["final_files"]["readme"]
+    assert "| MSAL Objective-C Common | 2.18.2 |" in push["final_files"]["readme"]
+
+
+def test_non_bump_edit_on_managed_readme_still_holds(oneauth):
+    """If `android/common-ingestion` also altered non-bump text in `deps/README.md`, the
+    resolver cannot prove losslessness and MUST still hold for human resolution."""
+    s = oneauth
+    git(s.root, "checkout", "--quiet", s.base_name)
+    write(
+        s.root,
+        s.paths["readme"],
+        "| MSAL Android Common | 1.0.0 |\n| MSAL Objective-C Common | 2.18.2 |\n",
+    )
+    commit(s.root, "dev bumps adjacent dep row")
+    git(s.root, "checkout", "--quiet", s.head_name)
+    write(
+        s.root,
+        s.paths["readme"],
+        "| MSAL Android Common | 1.0.0 |\nCustom ingestion note\n",
+    )
+    commit(s.root, "ingestion non-bump readme edit")
+    git(s.root, "push", "--quiet", "origin", s.head_name, s.base_name)
+
+    with pytest.raises(ValueError, match="Merge conflicts"):
+        P.oneauth_plan(s.context, s.args)
+    assert s.calls == []
+
+
 @pytest.mark.parametrize("dirty", ["tracked", "untracked", "staged", "merge"])
-def test_dirty_or_in_progress_checkout_is_held(oneauth, dirty):
+def test_dirty_or_in_progress_checkout_succeeds_in_isolation_without_touching_user_files(oneauth, dirty):
     s = oneauth
     if dirty == "merge":
         (s.root / ".git" / "MERGE_HEAD").write_text(s.head + "\n", encoding="utf-8")
@@ -303,10 +356,10 @@ def test_dirty_or_in_progress_checkout_is_held(oneauth, dirty):
         if dirty == "staged":
             git(s.root, "add", ".")
     before = checkout_snapshot(s.root)
-    with pytest.raises(ValueError, match="checkout|In-progress"):
-        P.oneauth_plan(s.context, s.args)
+    plan = P.oneauth_plan(s.context, s.args)
+    assert "PR https://example.test/pr/12" in P.execute_oneauth(Permit(plan))
     assert checkout_snapshot(s.root) == before
-    assert s.calls == []
+    assert [call[0] for call in s.calls] == ["push", "create"]
 
 
 def test_origin_mismatch_even_with_same_commit_ids_is_held(oneauth, tmp_path):
@@ -370,41 +423,112 @@ def test_base_drift_during_commit_rehydration_prevents_push(oneauth, monkeypatch
     assert s.calls == []
 
 
-def test_checkout_becomes_dirty_during_commit_rehydration_prevents_push(oneauth, monkeypatch):
+def test_stale_local_checkout_auto_fetches_remote_deltas_into_isolated_cache(oneauth, tmp_path):
     s = oneauth
-    auth = Permit(P.oneauth_plan(s.context, s.args))
-    original = G._git
+    # Advance `dev` on the bare remote from a separate clone so `s.root` lacks the new commit/tree/blob.
+    pusher = tmp_path / "external_pusher"
+    git(tmp_path, "clone", "--quiet", str(s.remote), str(pusher))
+    git(pusher, "config", "user.name", "Upstream Dev")
+    git(pusher, "config", "user.email", "upstream@example.test")
+    git(pusher, "checkout", "--quiet", s.base_name)
+    write(pusher, "upstream-remote-only.txt", "landed on remote after local clone\n")
+    new_base = commit(pusher, "remote-only commit on dev")
+    git(pusher, "push", "--quiet", "origin", s.base_name)
 
-    def race(root, *args, **kwargs):
-        if args[0] == "write-tree":
-            write(s.root, s.paths["readme"], "concurrent local edit\n")
-        assert args[0] != "push", "Dirty checkout must block before pushing"
-        return original(root, *args, **kwargs)
-
-    monkeypatch.setattr(G, "_git", race)
-    with pytest.raises(ValueError, match="Dirty"):
-        P.execute_oneauth(auth)
-    assert s.calls == []
-    assert (s.root / s.paths["readme"][1:]).read_bytes() == b"concurrent local edit\n"
+    before = checkout_snapshot(s.root)
+    plan = P.oneauth_plan(s.context, s.args)
+    content = plan.as_dict()["operations"][0]["content"]
+    assert content["parents"] == [s.head, new_base]
+    assert "upstream-remote-only.txt" in content["edits"]
+    assert "PR https://example.test/pr/12" in P.execute_oneauth(Permit(plan))
+    # User's local checkout, refs, index, and `.git/objects` remain 100% untouched!
+    assert checkout_snapshot(s.root) == before
+    assert git(s.remote, "show", s.head_name + ":upstream-remote-only.txt") == "landed on remote after local clone"
 
 
-def test_missing_local_objects_require_separate_fetch_without_preview_fetch(oneauth, monkeypatch):
+def test_missing_local_checkout_auto_bootstraps_managed_bare_cache(oneauth, tmp_path, monkeypatch):
     s = oneauth
-    monkeypatch.setattr(OA, "branch_object_id", lambda *a, **kw: (True, "f" * 40, ""))
-    monkeypatch.setattr(G, "remote_tip", lambda *a, **kw: "f" * 40)
-    monkeypatch.setattr(OA, "ahead_behind", lambda *a, **kw: (True, {"ahead": 1, "behind": 1}, ""))
-    monkeypatch.setattr(OA, "read_text", lambda *a, **kw: (True, "", ""))
-    original = G._git
+    missing_dir = tmp_path / "uncloned_oneauth"
+    monkeypatch.setattr(PR, "repo_dir", lambda _name: missing_dir)
+    s.args.repo_dir = None
+    s.context.release.owner_email = "owner@example.test"
 
-    def no_fetch(root, *args, **kwargs):
-        assert args[0] not in ("fetch", "pull", "push", "clone")
-        return original(root, *args, **kwargs)
+    plan = P.oneauth_plan(s.context, s.args)
+    assert not missing_dir.exists()
+    assert "PR https://example.test/pr/12" in P.execute_oneauth(Permit(plan))
+    assert [call[0] for call in s.calls] == ["push", "create"]
 
-    monkeypatch.setattr(G, "_git", no_fetch)
-    with pytest.raises(ValueError, match="fetch separately"):
-        P.oneauth_plan(s.context, s.args)
-    assert s.calls == []
-    assert not list(s.root.glob(".write-review-*"))
+
+def test_plan_ri_resolves_release_changelog_and_preserves_dynamic_submodule(tmp_path):
+    remote = tmp_path / "lib_remote.git"
+    work_clone = tmp_path / "lib_clone"
+    remote.mkdir()
+    work_clone.mkdir()
+    git(remote, "init", "--quiet", "--bare", "--template=")
+    git(work_clone, "init", "--quiet", "-b", "dev", "--template=")
+    git(work_clone, "config", "user.name", "Reviewer")
+    git(work_clone, "config", "user.email", "reviewer@example.test")
+    git(work_clone, "config", "core.autocrlf", "false")
+
+    sub_old = "1" * 40
+    sub_dev = "2" * 40
+    sub_rel = "3" * 40
+    write(work_clone, "build.gradle", "ext.dynamic = true\n")
+    write(work_clone, "version.properties", "VERSION=1.0.0\n")
+    write(
+        work_clone,
+        "changelog.txt",
+        "vNext\n----------\n- [MINOR] Feature A (#1)\n- [PATCH] Cherry-picked fix (#2)\n\nVersion 1.0.0\n----------\n- [MINOR] Initial\n",
+    )
+    git(work_clone, "add", ".")
+    git(work_clone, "update-index", "--add", "--cacheinfo", "160000", sub_old, "common")
+    git(work_clone, "commit", "--quiet", "-m", "cut point")
+
+    # Release-integration branch wraps vNext into Version 1.1.0 and pins build.gradle + common submodule
+    git(work_clone, "checkout", "--quiet", "-b", "release-integration/1.1.0")
+    write(work_clone, "build.gradle", "ext.dynamic = false\n")
+    write(work_clone, "version.properties", "VERSION=1.1.0\n")
+    write(
+        work_clone,
+        "changelog.txt",
+        "vNext\n----------\n\nVersion 1.1.0\n----------\n- [MINOR] Feature A (#1)\n- [PATCH] Cherry-picked fix (#2)\n\nVersion 1.0.0\n----------\n- [MINOR] Initial\n",
+    )
+    git(work_clone, "add", ".")
+    git(work_clone, "update-index", "--add", "--cacheinfo", "160000", sub_rel, "common")
+    git(work_clone, "commit", "--quiet", "-m", "release 1.1.0")
+    ri_head = git(work_clone, "rev-parse", "HEAD")
+
+    # Meanwhile `dev` gets new vNext bullets (plus the cherry-picked one) and advances `common` submodule
+    git(work_clone, "checkout", "--quiet", "dev")
+    write(
+        work_clone,
+        "changelog.txt",
+        "vNext\n----------\n- [MINOR] Post-cut feature B (#3)\n- [PATCH] Cherry-picked fix (#2)\n\nVersion 1.0.0\n----------\n- [MINOR] Initial\n",
+    )
+    git(work_clone, "add", "changelog.txt")
+    git(work_clone, "update-index", "--add", "--cacheinfo", "160000", sub_dev, "common")
+    git(work_clone, "commit", "--quiet", "-m", "dev post-cut")
+    dev_base = git(work_clone, "rev-parse", "HEAD")
+    git(work_clone, "remote", "add", "origin", str(remote))
+    git(work_clone, "push", "--quiet", "origin", "dev", "release-integration/1.1.0")
+
+    ri_plan = G.plan_ri(
+        work_clone, ri_head, dev_base, "dev",
+        remote=str(remote), head_ref="release-integration/1.1.0", base_ref="dev",
+    )
+    assert "common" in ri_plan["gradle_reverted"]
+    assert ri_plan["edits"]["common"]["after"]["object_id"] == sub_dev
+    assert ri_plan["edits"]["build.gradle"]["after"]["text"] == "ext.dynamic = true\n"
+    merged_cl = ri_plan["edits"]["changelog.txt"]["after"]["text"]
+    assert "- [MINOR] Post-cut feature B (#3)" in merged_cl
+    assert "Version 1.1.0\n----------\n- [MINOR] Feature A (#1)" in merged_cl
+    assert merged_cl.count("Cherry-picked fix (#2)") == 1
+
+    pushed = G.push_reviewed(
+        work_clone, str(remote), "release-integration/1.1.0", ri_head, ri_plan, lambda: None
+    )
+    assert pushed == ri_plan["commit_id"]
+    assert git(remote, "ls-tree", pushed, "common").split()[2] == sub_dev
 
 
 def test_changed_symlink_is_explicitly_unsupported(oneauth):

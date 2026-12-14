@@ -56,14 +56,18 @@ def add_review_arguments(parser):
 
 def review_repo_dir(repository, requested=None):
     from pathlib import Path
+    from tools import git_review as G
     from tools.prs import repo_dir
     root = Path(requested).expanduser() if requested else repo_dir(repository["repository"])
     root = root.resolve()
-    if not root.is_dir():
-        raise ValueError(
-            f"HELD: OneAuth needs a local checkout at {root}; provide --repo-dir with a clean checkout "
-            "and fetch its complete branch objects separately before requesting a review")
-    return root
+    if root.is_dir():
+        return root
+    # If the user specifically requested an invalid --repo-dir path, fail explicitly;
+    # otherwise auto-bootstrap an isolated bare repository cache from the verified remote URI.
+    if requested:
+        raise ValueError(f"Requested path does not exist; provide --repo-dir to a valid checkout: {root}")
+    remote = repository_remote_url(repository)
+    return G.ensure_repository(root, remote=remote)
 
 
 def repository_remote_url(repository, timeout=60):
@@ -161,6 +165,66 @@ def apply_edits(files: dict, common: str, msal: str, *, paths=None) -> dict:
         if new != files[key]:
             out[paths[key]] = new
     return out
+
+
+_TOML_COMMON_RE = re.compile(r'(?m)^\s*msIdentityCommon\s*=\s*"([^"]*)"')
+_CG_COMMON_RE = re.compile(
+    r'"groupId"\s*:\s*"com\.microsoft\.identity"\s*,\s*'
+    r'"artifactId"\s*:\s*"common"\s*,\s*"version"\s*:\s*"([^"]*)"'
+)
+_README_COMMON_RE = re.compile(r'(?m)^\|\s*MSAL Android Common\s*\|\s*(\d[\w.\-]*)\s*\|')
+_README_CELL_NORM_RE = re.compile(r'(?m)^(\|\s*MSAL Android Common\s*\|)\s*\d[\w.\-]*\s*(\|)')
+_CHANGELOG_INGEST_LINE_RE = re.compile(
+    r'(?m)^- \(Android\) Ingest AndroidCommon [^\r\n]*(?:\r?\n|$)'
+)
+
+
+def resolve_managed_conflict(
+    key: str,
+    merge_base_text: str | None,
+    head_text: str | None,
+    base_text: str | None,
+) -> str | None:
+    """Provably lossless conflict resolver for the 4 managed OneAuth version-bump files.
+
+    Returns `base_text` (`dev`) ONLY when we can mathematically prove that `head`
+    (`android/common-ingestion`) changed NOTHING outside the managed AndroidCommon bump
+    relative to `merge_base` AND `base_text` still contains the valid bump anchor.
+    Any non-bump edit on `head` or missing anchor on `base` returns `None` (hold for human).
+    """
+    if not all(isinstance(t, str) for t in (merge_base_text, head_text, base_text)):
+        return None
+    try:
+        if key == "toml":
+            m = _TOML_COMMON_RE.search(head_text)
+            if not m or edit_toml(merge_base_text, m.group(1)) != head_text:
+                return None
+            edit_toml(base_text, m.group(1))
+            return base_text
+        if key == "cgmanifest":
+            m = _CG_COMMON_RE.search(head_text)
+            if not m or edit_cgmanifest(merge_base_text, m.group(1)) != head_text:
+                return None
+            edit_cgmanifest(base_text, m.group(1))
+            return base_text
+        if key == "readme":
+            m = _README_COMMON_RE.search(head_text)
+            if not m:
+                return None
+            mb_norm = _README_CELL_NORM_RE.sub(r'\1 <VER> \2', merge_base_text, count=1)
+            head_norm = _README_CELL_NORM_RE.sub(r'\1 <VER> \2', head_text, count=1)
+            if mb_norm != head_norm:
+                return None
+            edit_readme(base_text, m.group(1))
+            return base_text
+        if key == "changelog":
+            if _CHANGELOG_INGEST_LINE_RE.sub("", merge_base_text) != _CHANGELOG_INGEST_LINE_RE.sub("", head_text):
+                return None
+            edit_changelog(base_text, "0.0.0", "0.0.0")
+            return base_text
+    except ValueError:
+        return None
+    return None
 
 
 # ============================ REST helpers ============================

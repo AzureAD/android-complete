@@ -46,7 +46,7 @@ def command_inputs(key, values):
 
 
 def context(state, *, inputs=None, now=None, parameters=None, model=NoParameters,
-            role=HookRole.BUILD, step_key=None):
+            role=HookRole.BUILD, step_key=None, force_poll=False):
     state = state or ReleaseState()
     return StepContext(
         release_view(state), evidence_view(state),
@@ -54,7 +54,7 @@ def context(state, *, inputs=None, now=None, parameters=None, model=NoParameters
         ParameterSchema.compile(model, "Test context").parse(parameters),
         freeze(mockctx._current.get() if inputs is None else inputs),
         new_id=lambda: uuid4().hex,
-        role=role, step_key=step_key,
+        role=role, step_key=step_key, force_poll=bool(force_poll),
     )
 
 
