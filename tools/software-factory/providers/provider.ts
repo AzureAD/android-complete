@@ -38,6 +38,7 @@ export interface Provider {
     prepareLocalPublication?(config: Configuration, item: PlannedItem, workItem: WorkItem, marker: string, implementation: LocalImplementationInput): Promise<LocalPublicationBinding>;
     publishLocal?(config: Configuration, item: PlannedItem, workItem: WorkItem, marker: string, implementation: LocalImplementationInput, binding: LocalPublicationBinding): Promise<Json>;
     findLocalPublication?(config: Configuration, item: PlannedItem, workItem: WorkItem, marker: string, binding: LocalPublicationBinding): Promise<Json | null>;
+    ensurePublicationLabels?(config: Configuration, item: PlannedItem, prNumber: number): Promise<void>;
     prepareRepair?(repo: RepositoryTarget, input: RepairPublicationInput): Promise<string>;
     publishRepair?(config: Configuration, item: PlannedItem, workItem: WorkItem, marker: string,
         original: LocalPublicationBinding, input: RepairPublicationInput, headSha: string, beforeSend: () => Promise<void>): Promise<Json>;

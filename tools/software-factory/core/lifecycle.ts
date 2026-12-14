@@ -581,6 +581,17 @@ export class Lifecycle {
         return hash({ featureId, planId, target, kind, itemId: item.id });
     }
 
+    private async ensureReconciledPublicationLabels(config: Configuration, item: PlannedItem, receipt: Json): Promise<void> {
+        if (!this.provider.ensurePublicationLabels || !receipt || typeof receipt !== "object" || Array.isArray(receipt)) return;
+        const prNumber = Number((receipt as Record<string, unknown>).prNumber);
+        if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return;
+        try {
+            await this.provider.ensurePublicationLabels(config, item, prNumber);
+        } catch {
+            // Best-effort; reconciled dispatch already completed.
+        }
+    }
+
     private async operation(featureId: string, kind: Operation["kind"], item: PlannedItem, stage: "backlog" | "dispatch",
         reconcile: (marker: string) => Promise<Json | null>, send: (marker: string) => Promise<Json>, idempotent = false,
         dispatchDecision?: { id: string; scopeHash: string }, dispatchMode?: "local" | "remote",
@@ -623,6 +634,9 @@ export class Lifecycle {
                     this.store.event(state, `${kind}_reconciled`, key);
                 });
                 await this.checkpoint?.(featureId);
+                if (kind === "dispatch" && dispatchMode === "local") {
+                    await this.ensureReconciledPublicationLabels(config.value, item, receipt);
+                }
                 return receipt;
             }
             if (!idempotent && existing.status !== "failed") throw new FactoryError("reconciliation_required", `Operation ${key} has an uncertain outcome. Do not redispatch; reconcile it explicitly.`, 409);
@@ -693,6 +707,9 @@ export class Lifecycle {
                 this.store.event(state, `${kind}_completed`, key);
             });
             await this.checkpoint?.(featureId);
+            if (!sent && kind === "dispatch" && dispatchMode === "local") {
+                await this.ensureReconciledPublicationLabels(config.value, item, receipt);
+            }
             return receipt;
         } catch (error) {
             this.store.change(featureId, (state) => {
@@ -1147,6 +1164,9 @@ export class Lifecycle {
             this.store.event(state, "operation_reconciled", key);
         });
         await this.checkpoint?.(featureId);
+        if (operation.kind === "dispatch" && operation.dispatchMode === "local") {
+            await this.ensureReconciledPublicationLabels(config, item, receipt);
+        }
         return receipt;
     }
 }
