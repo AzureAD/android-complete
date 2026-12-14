@@ -1580,7 +1580,7 @@ def drain_log_summary(
     release: str,
     config_path: str,
     *,
-    limit: int = 25,
+    limit: int = 0,
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Read structured drain history plus live unrecorded missed slots for external tools."""

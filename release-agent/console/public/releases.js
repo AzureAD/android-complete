@@ -1978,8 +1978,8 @@ export class ReleasesController {
 
       <div class="card">
         <div class="card-title">
-          <span>📜 2-Hour Auto-Drain Run Log (<code>drain-runs.jsonl</code>)</span>
-          <span>Last ${runs.length} run(s)</span>
+          <span>📜 Drain &amp; Activity Run Log (<code>drain-runs.jsonl</code>)</span>
+          <span>${runs.length} run(s)</span>
         </div>
         ${runsHtml}
       </div>
@@ -5221,7 +5221,7 @@ export class ReleasesController {
 
     // Drain Ready Steps
     this.els.drainReadyBtn.addEventListener('click', async () => {
-      await this.runAction('drain', { deliver: true }, 'Completed Python drain pass', {
+      await this.runAction('drain', { deliver: true, trigger: 'interactive' }, 'Completed Python drain pass', {
         triggerBtn: this.els.drainReadyBtn,
         busyLabel: 'Draining ready steps…',
       });

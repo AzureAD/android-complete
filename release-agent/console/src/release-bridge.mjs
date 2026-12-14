@@ -1090,7 +1090,7 @@ export class ReleaseBridge extends EventEmitter {
       }
     }
     if (clean.type === 'drain') {
-      const drainRes = await this.call('drain', { release, deliver: true });
+      const drainRes = await this.call('drain', { release, deliver: true, trigger: 'interactive' });
       return {
         ...drainRes,
         notes: [...notes, ...(drainRes?.notes || [])],
@@ -1214,9 +1214,11 @@ export class ReleaseBridge extends EventEmitter {
     );
 
     if (deferDrainForAiTriage && res?.ok) {
+      const drainTrigger = params?.trigger || 'interactive';
       const drainRes = await this._invokeRpc('drain', {
         release: params.release,
         deliver: true,
+        trigger: drainTrigger,
         auto_finalize: false,
       });
       if (
@@ -1229,6 +1231,7 @@ export class ReleaseBridge extends EventEmitter {
           release: params.release,
           run_id: drainRes.result.run_id,
           deliver: true,
+          trigger: drainTrigger,
         });
         if (finRes?.snapshot) {
           res = { ...res, snapshot: finRes.snapshot };

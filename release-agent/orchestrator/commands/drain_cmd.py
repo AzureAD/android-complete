@@ -161,7 +161,7 @@ def register(sub) -> None:
         help="Read structured drain-runs.jsonl history and missed drain slots",
     )
     dl.add_argument("--release", default=None, help="Release ID (default: active release)")
-    dl.add_argument("--limit", type=int, default=25, help="Max recent runs to return (0 = all)")
+    dl.add_argument("--limit", type=int, default=0, help="Max recent runs to return (0 = all)")
     dl.add_argument("--now", default=None, help="Optional ISO-8601 timestamp with TZ for missed-slot check")
     dl.add_argument("--json", action="store_true")
     dl.set_defaults(func=cmd_drain_log)

@@ -409,11 +409,12 @@ def handle_rpc(
     if method == "drain":
         deliver = bool(p.get("deliver", True))
         scheduled = p.get("trigger") == "scheduled"
+        trigger_val = "scheduled" if scheduled else "interactive"
         auto_finalize = bool(p.get("auto_finalize", True))
         if auto_finalize:
             code, out = _run_drain_with_finalize(base_flags, release, deliver=deliver, scheduled=scheduled)
         else:
-            argv = [*base_flags, "drain", "--release", release, "--json"]
+            argv = [*base_flags, "drain", "--release", release, "--trigger", trigger_val, "--json"]
             if deliver:
                 argv.append("--deliver")
             if scheduled:
@@ -533,7 +534,11 @@ def handle_rpc(
             return {"ok": False, "error": "finalize_drain requires `run_id`."}
         deliver = bool(p.get("deliver", True))
         scheduled = p.get("trigger") == "scheduled"
-        fin_argv = [*base_flags, "drain", "--release", release, "--finalize-run", run_id, "--json"]
+        trigger_val = "scheduled" if scheduled else "interactive"
+        fin_argv = [
+            *base_flags, "drain", "--release", release,
+            "--trigger", trigger_val, "--finalize-run", run_id, "--json",
+        ]
         if deliver:
             fin_argv.append("--deliver")
         if scheduled:

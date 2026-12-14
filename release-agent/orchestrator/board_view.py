@@ -735,8 +735,8 @@ def _build_drain_journal(
         if s.get("key")
     }
 
-    # 4. Recent drain-runs.jsonl records (newest first)
-    raw_runs = drain_mod.read_drain_runs(runs_root, st.release_id, limit=25) if runs_root else []
+    # 4. All drain-runs.jsonl records (newest first — never silently truncate Activity Log)
+    raw_runs = drain_mod.read_drain_runs(runs_root, st.release_id) if runs_root else []
     runs_out: list[dict[str, Any]] = []
     last_cta_subject = None
     for row in reversed(raw_runs):

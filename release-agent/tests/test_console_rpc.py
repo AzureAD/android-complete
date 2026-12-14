@@ -672,6 +672,65 @@ def test_board_snapshot_includes_drain_journal_and_email_forecasts(monkeypatch):
         assert any(s["key"] == "ccd.final_reminder" for s in dj["upcoming_step_notifications"])
 
 
+def test_console_rpc_interactive_drain_trigger_and_unbounded_activity_log(monkeypatch):
+    import json
+
+    calls: list[list[str]] = []
+
+    def fake_invoke(argv):
+        calls.append(list(argv))
+        return 0, {"status": "parked", "run_id": "drain-ui-1", "finalized": True}
+
+    monkeypatch.setattr(console_rpc, "_invoke_cli_json", fake_invoke)
+    monkeypatch.setattr(console_rpc, "_load_snapshot", lambda *_a, **_kw: {"release_id": "2026-12-07"})
+
+    # `auto_finalize: False` (used by ReleaseBridge when ACP is active) must pass `--trigger interactive`.
+    res = console_rpc.handle_rpc(
+        "drain",
+        {"release": "2026-12-07", "deliver": True, "auto_finalize": False},
+        runs_root=".",
+        config_path=CONFIG,
+    )
+    assert res["ok"] is True
+    assert len(calls) == 1
+    assert "--trigger" in calls[0]
+    assert calls[0][calls[0].index("--trigger") + 1] == "interactive"
+    assert "--scheduled" not in calls[0]
+
+    # `finalize_drain` must also preserve `--trigger interactive` when not scheduled.
+    fin = console_rpc.handle_rpc(
+        "finalize_drain",
+        {"release": "2026-12-07", "run_id": "drain-ui-1", "deliver": True},
+        runs_root=".",
+        config_path=CONFIG,
+    )
+    assert fin["ok"] is True
+    assert len(calls) == 2
+    assert "--trigger" in calls[1]
+    assert calls[1][calls[1].index("--trigger") + 1] == "interactive"
+    assert "--scheduled" not in calls[1]
+
+    # Snapshot must return all (>25) drain runs without silent truncation.
+    with tempfile.TemporaryDirectory() as tmp:
+        st = _signed_state(release_id="2026-12", ccd="2026-12-09")
+        C.save_state(st, tmp, "2026-12")
+        jpath = os.path.join(tmp, "2026-12", "drain-runs.jsonl")
+        with open(jpath, "w", encoding="utf-8") as fh:
+            for idx in range(35):
+                fh.write(json.dumps({
+                    "run_id": f"drain-test-{idx}",
+                    "trigger": "interactive" if idx % 2 else "scheduled",
+                    "started_at": f"2026-12-04T20:{idx:02d}:00+00:00",
+                    "duration_ms": 100,
+                    "status": "parked",
+                }) + "\n")
+        orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 9))
+        snap = board_view.build_board_snapshot(orch, runs_root=tmp)
+        assert len(snap["drain_journal"]["runs"]) == 35
+        assert snap["drain_journal"]["runs"][0]["run_id"] == "drain-test-34"
+        assert snap["drain_journal"]["runs"][-1]["run_id"] == "drain-test-0"
+
+
 def test_console_rpc_init_release_reconcile_ccd_invokes_set_ccd_before_verify(monkeypatch):
     calls: list[list[str]] = []
 
