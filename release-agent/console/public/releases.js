@@ -2499,6 +2499,19 @@ export class ReleasesController {
     }
   }
 
+  _formatToolPillTitle(tool) {
+    const raw = String(tool?.title || 'Running tool…').replace(/\s+/g, ' ').trim();
+    if (!raw) return 'Running tool…';
+    if (/^@['"]|\|\s*python\b|^python(?:\.exe)?\s+-c\b/i.test(raw)) {
+      return 'Inline Python inspection';
+    }
+    if (/^(?:Set-Location|Get-ChildItem|Get-Content|Select-String|Invoke-RestMethod)\b/i.test(raw) && raw.length > 56) {
+      const cmd = raw.split(/\s+/)[0];
+      return `PowerShell · ${cmd}`;
+    }
+    return raw.length > 64 ? `${raw.slice(0, 61).trimEnd()}…` : raw;
+  }
+
   _renderCopilotThread() {
     this._renderCopilotHistorySelect();
     if (!this.els.acpLog) return;
@@ -2567,17 +2580,22 @@ export class ReleasesController {
         let toolsHtml = '';
         if (msg.streaming && tools.length) {
           const latestTool = tools[tools.length - 1];
+          const fullTitle = String(latestTool.rawTitle || latestTool.title || 'Running tool…').trim();
+          const shortTitle = this._formatToolPillTitle(latestTool);
           toolsHtml = `
-            <div class="acp-tools-live">
+            <div class="acp-tools-live" title="${escapeHtml(fullTitle)}">
               <span class="btn-spinner" aria-hidden="true"></span>
-              <span>${escapeHtml(latestTool.title || 'Running tool…')} (${tools.length})</span>
+              <span class="acp-tools-live-label">${escapeHtml(shortTitle)}</span>
+              <span class="acp-tools-live-count">(${tools.length})</span>
             </div>
           `;
         } else if (!msg.streaming && tools.length) {
           const chips = tools
             .map((t) => {
               const cls = t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'danger' : 'active';
-              return `<span class="mini-chip ${cls}">${escapeHtml(t.title)}</span>`;
+              const fullTitle = String(t.rawTitle || t.title || 'tool').trim();
+              const shortTitle = this._formatToolPillTitle(t);
+              return `<span class="mini-chip ${cls} acp-tool-chip" title="${escapeHtml(fullTitle)}">${escapeHtml(shortTitle)}</span>`;
             })
             .join('');
           toolsHtml = `
@@ -4713,6 +4731,8 @@ export class ReleasesController {
             assistantMsg.tools.push({
               id: payload.toolCallId,
               title: payload.title || 'tool',
+              rawTitle: payload.rawTitle || payload.title || 'tool',
+              kind: payload.kind || 'other',
               status: payload.status || 'running',
             });
             this._renderCopilotThread();

@@ -542,9 +542,13 @@ export function createAppServer({
                 } else if (u.sessionUpdate === 'agent_thought_chunk') {
                   writeSse('thought', { text: u.content?.text || '' });
                 } else if (u.sessionUpdate === 'tool_call') {
+                  const rawTitle = String(u.title || 'Tool execution');
+                  const desc = typeof u.rawInput?.description === 'string' ? u.rawInput.description.trim() : '';
+                  const preferDesc = desc && (rawTitle.length > 72 || /[\r\n]|^@['"]|\|\s*python\b/i.test(rawTitle));
                   writeSse('tool_call', {
                     toolCallId: u.toolCallId,
-                    title: u.title || 'Tool execution',
+                    title: preferDesc ? desc : rawTitle,
+                    rawTitle,
                     kind: u.kind || 'other',
                     status: u.status || 'pending',
                   });
@@ -763,16 +767,21 @@ export function createAppServer({
                 case 'agent_thought_chunk':
                   writeSse('thought', { text: u.content?.text || '' });
                   break;
-                case 'tool_call':
+                case 'tool_call': {
+                  const rawTitle = String(u.title || 'Tool execution');
+                  const desc = typeof u.rawInput?.description === 'string' ? u.rawInput.description.trim() : '';
+                  const preferDesc = desc && (rawTitle.length > 72 || /[\r\n]|^@['"]|\|\s*python\b/i.test(rawTitle));
                   writeSse('tool_call', {
                     toolCallId: u.toolCallId,
-                    title: u.title || 'Tool execution',
+                    title: preferDesc ? desc : rawTitle,
+                    rawTitle,
                     kind: u.kind || 'other',
                     status: u.status || 'pending',
                     rawInput: u.rawInput || null,
                     locations: u.locations || [],
                   });
                   break;
+                }
                 case 'tool_call_update':
                   writeSse('tool_call_update', {
                     toolCallId: u.toolCallId,

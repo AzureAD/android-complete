@@ -2295,14 +2295,41 @@ a.mini-chip:hover {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  max-width: 100%;
+  overflow: hidden;
   font-family: var(--font-mono);
   font-size: 11px;
   color: #93c5fd;
   background: rgba(30, 58, 138, 0.28);
   border: 1px solid rgba(96, 165, 250, 0.25);
   border-radius: 999px;
-  padding: 3px 10px;
+  padding: 4px 10px;
   margin-bottom: 8px;
+}
+
+.acp-tools-live .btn-spinner {
+  flex-shrink: 0;
+}
+
+.acp-tools-live-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acp-tools-live-count {
+  flex-shrink: 0;
+  opacity: 0.8;
+}
+
+.acp-tool-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: middle;
 }
 
 .acp-tools-disclosure {
