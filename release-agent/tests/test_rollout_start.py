@@ -325,6 +325,46 @@ def test_signoff_start_pins_to_final_auth_release_pipeline_run_id():
     assert result.payload["plan"]["build_id"] == 397224999
 
 
+def test_unstarted_manual_pending_stage_is_not_started_and_patch_sends_run(monkeypatch):
+    """Regression: ADO initializes unstarted `trigger: manual` stages on pipeline 397224 with
+    state='pending', result=None, startTime=None, and no Checkpoint child. Must NOT be treated
+    as already started, and `start_auth_signoff_stage` must PATCH `{'state': 'run'}`."""
+    from tools import pipelines as P
+
+    # Unstarted manual stage (exact shape returned by ADO on build 195219031)
+    unstarted_records = [
+        {"id": "stg-1", "parentId": None, "type": "Stage", "identifier": "Sign_Off",
+         "name": "Release Sign Off", "state": "pending", "result": None, "startTime": None},
+        {"id": "ph-1", "parentId": "stg-1", "type": "Phase", "name": "CompleteSignOff",
+         "state": "pending", "result": None, "startTime": None},
+    ]
+    monkeypatch.setattr(P, "_ado_rest_get", lambda url, timeout=60: (True, {
+        "id": 195219031, "definition": {"id": P.AUTH_SIGNOFF_DEF},
+        "sourceBranch": "refs/heads/release/2026/12/08", "sourceVersion": COMMIT,
+        "buildNumber": "20261208.1", "status": "completed", "result": "succeeded",
+    }, ""))
+    monkeypatch.setattr(P, "get_timeline", lambda org, proj, bid, timeout=60: (True, unstarted_records, ""))
+    ok, info, _ = P.read_auth_signoff_run(195219031, stage_name="Sign_Off")
+    assert ok and info["stage_state"] == "pending" and info["stage_triggered"] is False
+    assert P.signoff_stage_started(info) is False
+
+    # Once ADO attaches a Checkpoint child (even while stage is still pending), it IS started!
+    triggered_records = unstarted_records + [
+        {"id": "chk-1", "parentId": "stg-1", "type": "Checkpoint", "name": "Checkpoint",
+         "state": "inProgress", "result": None, "startTime": "2026-12-15T01:00:00Z"},
+    ]
+    monkeypatch.setattr(P, "get_timeline", lambda org, proj, bid, timeout=60: (True, triggered_records, ""))
+    ok2, info2, _ = P.read_auth_signoff_run(195219031, stage_name="Sign_Off")
+    assert ok2 and info2["stage_triggered"] is True
+    assert P.signoff_stage_started(info2) is True
+
+    # PATCH payload must send {"state": "run"} (StageUpdateType.Run), NEVER "pending"
+    sent = []
+    monkeypatch.setattr(P, "_ado_rest_send", lambda url, method, body, timeout=60: (sent.append((method, body)) or True, {}, ""))
+    ok_s, _, _ = P.start_auth_signoff_stage(195219031, "Sign_Off")
+    assert ok_s and sent == [("PATCH", {"state": "run"})]
+
+
 def test_signoff_start_prepares_checked_stage_start():
     ctx = _production_context(_state())
     calls = []

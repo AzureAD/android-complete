@@ -27,19 +27,19 @@ resolve_target, build = release_stage.make_chained_stage_step(
     previous_label=PREVIOUS_LABEL,
 )
 
-KNOWLEDGE = {'summary': "Start the Authenticator Upload What's New stage (Upload_Whats_New) in pipeline 397224.",
- 'what': 'Locates the exact Android Build Release run verified by `verify_alpha_uploaded` and '
-         "starts stage `Upload_Whats_New` ('Upload What's New') after `Upload_To_Alpha_GPS` "
-         'has completed.\n',
- 'who': 'Release Orchestrator performs the checked ADO stage-start write. It is not a human approval gate: '
-        '`start-upload-whats-new` recomputes the target, checkpoints the current plan hash and '
-        'sends one Run-stage request.\n',
- 'where': ['pipeline: msazure/One Android Build Release definition 397224',
-           "stage_id: Upload_Whats_New (Upload What's New)",
-           "release branch: state.versions.authenticator ('release/YYYY/MM/DD')"],
- 'how': 'Run step-action for rollout_start.upload_whats_new. If it returns the checked '
-        'follow-up, run `start-upload-whats-new --release <id> --execute --auto-approve '
-        '--executor upload-whats-new-automation`. The command binds the selected build id, '
-        'canonical stage identifier (`Upload_Whats_New`) and current stage state before setting '
-        "the stage state to `pending` (ADO's Run-stage operation), then verifies the stage is "
-        'queued/running.\n'}
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    return release_stage.stage_remediation_hint(STAGE_NAME, STAGE_ID, reason, connector_error=connector_error)
+
+
+KNOWLEDGE = {'summary': "Start the Upload What's New stage (`Upload_Whats_New`) in pipeline 397224.",
+ 'what': 'Triggers stage `Upload_Whats_New` (`Upload What\'s New`) on the pinned '
+         '`AndroidBuildRelease` (397224) run once `verify_alpha_uploaded` confirms the Alpha APK '
+         'upload succeeded.\n',
+ 'who': 'Automated by Release Console (Auto-Drain) — submits a checked ADO stage-run request '
+        '(`state: run`) against the pinned `397224` run.\n',
+ 'where': ['Pipeline: msazure/One AndroidBuildRelease (def 397224)',
+           "Stage: Upload What's New (`Upload_Whats_New`)",
+           "Branch: state.versions.authenticator ('release/YYYY/MM/DD')"],
+ 'how': 'Runs automatically after `verify_alpha_uploaded` succeeds and unlocks `beta_play_store` '
+        'for release-owner review. If blocked, inspect the linked 397224 run in Azure DevOps and '
+        'click **Retry Step**.\n'}

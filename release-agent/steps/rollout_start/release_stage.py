@@ -302,3 +302,50 @@ def build_stage_action(
         note=summary,
         outbound=True,
     )
+
+
+def stage_remediation_hint(
+    stage_name: str,
+    stage_id: str,
+    reason: str,
+    *,
+    connector_error: bool = False,
+    owner_approved: bool = False,
+):
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "friday" in low:
+        return RemediationSpec(
+            category="policy_hold",
+            system=f"AndroidBuildRelease (397224) — {stage_name}",
+            headline=f"{stage_name} is held on Friday by release policy.",
+            steps=(
+                "Wait until Monday–Thursday to start this rollout ring.",
+                "Or obtain manager approval, enter the manager's alias in the **Manager Approval** field, and click **Preview & Approve**.",
+            ),
+            recommended_actions=("preview_write",),
+        )
+    if "did not pass" in low or "failed" in low:
+        return RemediationSpec(
+            category="pipeline_stage_failed",
+            system=f"AndroidBuildRelease (397224) — {stage_name}",
+            headline=f"Stage `{stage_id}` failed on the pinned pipeline-397224 run.",
+            steps=(
+                f"Open the linked `AndroidBuildRelease` (397224) run and inspect the `{stage_name}` stage logs.",
+                "Fix or retry the failed stage in Azure DevOps, then click **Retry Step** (or **Mark Complete** if already succeeded).",
+            ),
+            recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+        )
+    return RemediationSpec(
+        category="domain_blocker",
+        system=f"AndroidBuildRelease (397224) — {stage_name}",
+        headline=f"Could not start or verify stage `{stage_id}` on pipeline 397224.",
+        steps=(
+            f"Open the linked `AndroidBuildRelease` (397224) run in `msazure/One` and check stage `{stage_name}`.",
+            "Click **Retry Step** once resolved" + (" (or **Preview & Approve** when ready)." if owner_approved else "."),
+        ),
+        recommended_actions=("open_link", "preview_write" if owner_approved else "retry_step", "diagnose_ai"),
+    )

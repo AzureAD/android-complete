@@ -32,7 +32,7 @@ STAGE_ID = P.AUTH_ALPHA_STAGE_ID
 STAGE_NAME = P.AUTH_ALPHA_STAGE_NAME
 PREVIOUS_STEP_ID = "upload_alpha"
 PREVIOUS_LABEL = "Upload Alpha - Google Play"
-POLL_INTERVAL_MIN = 30
+POLL_INTERVAL_MIN = 10
 
 def build(context: StepContext):
     fail = context.input("fail", MISSING)
@@ -93,24 +93,28 @@ def build(context: StepContext):
         updates=(step_update,),
     )
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    return release_stage.stage_remediation_hint(STAGE_NAME, STAGE_ID, reason, connector_error=connector_error)
+
+
 KNOWLEDGE = {
     "summary": "Verify Google Play Alpha APK upload (`Upload_To_Alpha_GPS`) completed and succeeded.",
     "what": (
-        "Reads the pinned pipeline-397224 timeline and confirms stage `Upload_To_Alpha_GPS` "
-        "('Upload Alpha - Google Play') has finished (`state=completed`, `result=succeeded`) "
-        "before `upload_whats_new` and `beta_play_store` can run.\n"
+        "Reads the pinned `AndroidBuildRelease` (397224) timeline and confirms stage `Upload_To_Alpha_GPS` "
+        "(`Upload Alpha - Google Play`) has completed with `result=succeeded` before `upload_whats_new` "
+        "and `beta_play_store` run (preventing Beta from promoting a stale Alpha APK).\n"
     ),
     "who": (
-        "Checked automatically by Release Console. Polls while the Alpha upload stage is running "
+        "Automated by Release Console (Auto-Drain) — polls every 10m while the Alpha upload runs "
         "and re-checks automatically if retried after a failure.\n"
     ),
     "where": [
-        "pipeline: msazure/One Android Build Release definition 397224",
-        "stage_id: Upload_To_Alpha_GPS (Upload Alpha - Google Play)",
+        "Pipeline: msazure/One AndroidBuildRelease (def 397224)",
+        "Stage: Upload Alpha - Google Play (`Upload_To_Alpha_GPS`)",
     ],
     "how": (
-        "If this check blocks: open the Android Build Release (397224) run in Azure DevOps, inspect "
-        "the `Upload Alpha - Google Play` stage logs, retry the failed stage in ADO if needed, and "
-        "click **Rerun Step** once it succeeds.\n"
+        "No action needed while the upload is running. If this check blocks, open the linked "
+        "`AndroidBuildRelease` (397224) run in Azure DevOps, inspect or retry the `Upload Alpha - Google Play` "
+        "stage, and click **Retry Step** once it succeeds.\n"
     ),
 }

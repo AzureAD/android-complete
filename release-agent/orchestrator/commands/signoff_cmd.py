@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from orchestrator import cli_common as C, schedule, write_review as W
 from orchestrator.outcomes import Blocked
@@ -145,7 +146,7 @@ def _plan_stage_start(
                 "build_id": build_id,
                 "stage_ref": stage_ref,
             },
-            {"state": "pending", "stage": info.get("stage_name") or step.STAGE_NAME},
+            {"state": "run", "stage": info.get("stage_name") or step.STAGE_NAME},
             preconditions,
         ),),
     )
@@ -161,23 +162,28 @@ def _apply(operation, step):
     may_have_written = result[2] if len(result) > 2 else True
     if not ok:
         raise StageStartError(detail, may_have_written=may_have_written)
-    ok, current, detail = P.read_auth_signoff_run(
-        target["build_id"],
-        stage_name=getattr(step, "STAGE_ID", step.STAGE_NAME),
-    )
-    if not ok or not current:
-        raise ValueError(f"could not verify {step.STAGE_NAME} start after PATCH: {detail}")
-    if current.get("stage_id") != operation.preconditions.get("stage_id"):
-        raise ValueError(f"{step.STAGE_NAME} stage identity changed during start")
-    if step.stage_failed(current):
-        raise VerifiedStageFailure(
-            f"{step.STAGE_NAME} started but has already failed "
-            f"(result {current.get('stage_result')!r})")
-    if not step.stage_started(current):
-        raise ValueError(
-            f"{step.STAGE_NAME} did not enter a started state after PATCH "
-            f"(state {current.get('stage_state')!r}, result {current.get('stage_result')!r})")
-    return current
+    current = None
+    last_detail = ""
+    for attempt in range(3):
+        ok, current, last_detail = P.read_auth_signoff_run(
+            target["build_id"],
+            stage_name=getattr(step, "STAGE_ID", step.STAGE_NAME),
+        )
+        if not ok or not current:
+            raise ValueError(f"could not verify {step.STAGE_NAME} start after PATCH: {last_detail}")
+        if current.get("stage_id") != operation.preconditions.get("stage_id"):
+            raise ValueError(f"{step.STAGE_NAME} stage identity changed during start")
+        if step.stage_failed(current):
+            raise VerifiedStageFailure(
+                f"{step.STAGE_NAME} started but has already failed "
+                f"(result {current.get('stage_result')!r})")
+        if step.stage_started(current):
+            return current
+        if attempt < 2:
+            time.sleep(2)
+    raise ValueError(
+        f"{step.STAGE_NAME} did not enter a started state after PATCH "
+        f"(state {current.get('stage_state')!r}, result {current.get('stage_result')!r})")
 
 
 def _validate_owner_execution_policy(state, step, plan):

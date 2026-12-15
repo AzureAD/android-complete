@@ -34,15 +34,14 @@ the Android Build Release run in msazure/One pipeline 397224 for
 
 Selection is deterministic:
 
-- When pipeline 397224 exposes a pipeline-resource link to AndroidBuildBroker1ES, Release Orchestrator
-  matches that resource to `state.pipeline_runs.final_auth.authenticator_build_id`.
-- Until that resource link exists, Release Orchestrator falls back to the newest pipeline-397224 run on
-  the Authenticator release branch.
-- After Release Sign Off starts, every downstream stage is pinned to the build ID in
-  its completed prerequisite's durable run link; a newer pipeline run cannot redirect
+- `identify_auth_build` verifies the `AndroidBuildRelease` (397224) run whose `resourcePipelineRunID`
+  tag matches `state.pipeline_runs.final_auth.authenticator_build_id` (`AndroidBuild-1ES`, def 355246)
+  and records it as `final_auth.release_pipeline_run_id`.
+- `signoff_start` pins to `final_auth.release_pipeline_run_id`, and every downstream stage pins to
+  the build ID in its completed prerequisite's durable run link; a newer pipeline run cannot redirect
   Upload Alpha, Verify Alpha, Upload What's New, or Beta.
 - Each checked command binds the selected build id, canonical stage identifier and current
-  stage state in the review hash before it sends ADO's Run-stage request.
+  stage state in the review hash before it sends ADO's Run-stage request (`PATCH` with `state: "run"`).
 
 Run the follow-up with the matching command and fixed automation identity:
 `start-release-signoff --executor release-signoff-automation`,

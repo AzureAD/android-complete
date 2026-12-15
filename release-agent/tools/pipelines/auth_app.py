@@ -419,6 +419,31 @@ def _signoff_build_url(build_id) -> str:
     return f"{AUTH_ORG.rstrip('/')}/{AUTH_PROJECT}/_build/results?buildId={build_id}&view=results"
 
 
+def _stage_triggered(record, records) -> bool:
+    """True when ADO has actually started/triggered a stage (as opposed to an unstarted
+    `trigger: manual` stage which ADO initializes with `state="pending"`, `startTime=None`,
+    and only an unstarted `Phase` child without any `Checkpoint` child)."""
+    state = str((record or {}).get("state") or "").lower()
+    result = str((record or {}).get("result") or "").lower()
+    if result in {"skipped", "canceled"} or state == "canceled":
+        return False
+    if state in {"inprogress", "completed"}:
+        return True
+    if record.get("startTime") or record.get("finishTime"):
+        return True
+    sid = record.get("id")
+    if not sid:
+        return False
+    for child in records or ():
+        if child.get("parentId") != sid:
+            continue
+        if str(child.get("type") or "") == "Checkpoint":
+            return True
+        if child.get("startTime") or str(child.get("state") or "").lower() in {"inprogress", "completed"}:
+            return True
+    return False
+
+
 def _signoff_info(build, records, *, match_basis, stage_name=AUTH_SIGNOFF_STAGE_ID,
                   linked_build_ids=None):
     record = _stage_record(records, stage_name)
@@ -441,6 +466,7 @@ def _signoff_info(build, records, *, match_basis, stage_name=AUTH_SIGNOFF_STAGE_
         "stage_result": record.get("result"),
         "stage_start_time": record.get("startTime"),
         "stage_finish_time": record.get("finishTime"),
+        "stage_triggered": _stage_triggered(record, records),
         "linked_auth_build_ids": linked_build_ids or [],
         "match_basis": match_basis,
         "url": _signoff_build_url(build.get("id")),
@@ -450,7 +476,13 @@ def _signoff_info(build, records, *, match_basis, stage_name=AUTH_SIGNOFF_STAGE_
 def signoff_stage_started(info):
     state = str((info or {}).get("stage_state") or "").lower()
     result = str((info or {}).get("stage_result") or "").lower()
-    return state in {"pending", "inprogress", "completed"} and result not in {"skipped", "canceled"}
+    if result in {"skipped", "canceled"} or state == "canceled":
+        return False
+    if state in {"inprogress", "completed"}:
+        return True
+    if state == "pending":
+        return bool((info or {}).get("stage_triggered") or (info or {}).get("stage_start_time"))
+    return False
 
 
 def signoff_stage_failed(info):
@@ -581,10 +613,10 @@ def find_auth_signoff_run(
 
 
 def start_auth_signoff_stage(build_id, stage_ref, timeout=60):
-    """Start the Release Sign Off stage for a pipeline-397224 build/run.
+    """Start a manual stage on a pipeline-397224 (`AndroidBuildRelease`) run.
 
-    Azure DevOps exposes this as the build-stage update endpoint; setting the stage
-    state to `pending` is the documented "Run" operation used by the UI.
+    Azure DevOps exposes this as `PATCH _apis/build/builds/{buildId}/stages/{stageRefName}`
+    with `UpdateStageParameters.state = "run"` (StageUpdateType: cancel | retry | run).
     """
     if not _positive_build_id(build_id):
         return (False, f"invalid signoff build id: {build_id!r}", False)
@@ -596,7 +628,7 @@ def start_auth_signoff_stage(build_id, stage_ref, timeout=60):
         f"{quote(str(build_id), safe='')}/stages/{quote(stage, safe='')}"
         "?api-version=7.1"
     )
-    ok, _response, detail = _pp._ado_rest_send(url, "PATCH", {"state": "pending"}, timeout)
+    ok, _response, detail = _pp._ado_rest_send(url, "PATCH", {"state": "run"}, timeout)
     if not ok:
         no_request_or_definitive_rejection = (
             detail == "az CLI not found"

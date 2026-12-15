@@ -164,41 +164,52 @@ def _apply_target(context, target):
                    f"A human must reconcile (delete/repoint the tag) before this can pass.",
                    links=links)
 
-KNOWLEDGE = {'summary': "Tag the Auth App's released commit with its version (no 'v' prefix) in the auth "
-            'repo.',
- 'what': "Once the release has published, mark the Authenticator app's released build by "
-         'creating a lightweight git tag on its release commit. The tag NAME is the Auth App '
-         "version (e.g. '6.2608.5658' — the auth app does NOT use a 'v' prefix). It tags the "
-         'EXACT commit the final Authenticator build (AndroidBuildBroker1ES, def 475778) was '
-         'built from — build.sourceVersion — on the release branch, not merely the branch '
-         'head.\n',
- 'who': 'Release Orchestrator does it (an agent step). There is NO preview/execute — the tag is created when '
-        'the step is reached. It writes to the Authenticator repo (msazure/One, '
-        'AD-MFA-phonefactor-phoneApp-android).\n',
- 'where': ['repo: msazure/One AD-MFA-phonefactor-phoneApp-android (config/coordinates.yaml '
-           'repos.authenticator)',
-           "release branch: state.versions.authenticator ('release/YYYY/MM/DD', set at Phase 2 "
-           'by orchestrator_health)',
-           'version source: the numeric (\\d+.\\d+.\\d+) version parsed from the final '
-           'Authenticator build number (pipeline 475778)'],
- 'how': 'Runs automatically. It reads the release branch from state.versions.authenticator, '
-        'finds the final pipeline-475778 build captured by identify_auth_build, verifies its '
-        'version + commit, and creates a lightweight git tag <version> at that commit. '
-        'Idempotent: if the tag already exists AT that commit it passes (no-op); if it exists '
-        'at a DIFFERENT commit it BLOCKS for a human to reconcile. If the final Authenticator '
-        "build hasn't been identified yet, it blocks. Rehearse via `step_defaults` (`version`/`commit`), "
-        '`dry_run` (compose without writing), or `fail`.\n',
- 'consequences': 'A real WRITE to the Authenticator repo: it creates the git tag ref. It never '
-                 'force-updates an existing tag (an existing tag at a different commit blocks '
-                 'instead), and it makes no other change.\n',
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "already exists" in low and "different" in low or "points at" in low:
+        return RemediationSpec(
+            category="domain_blocker",
+            system="Authenticator Git Repo (AD-MFA-phonefactor-phoneApp-android)",
+            headline="The Authenticator release tag already exists on a different commit.",
+            steps=(
+                "Open the linked tag in `msazure/One` and verify which commit is the true released build.",
+                "Delete or repoint the conflicting tag if safe, then click **Retry Step**.",
+            ),
+            recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+        )
+    return RemediationSpec(
+        category="domain_blocker",
+        system="Authenticator Git Repo (AD-MFA-phonefactor-phoneApp-android)",
+        headline="Could not create the Authenticator release git tag.",
+        steps=(
+            "Verify `identify_auth_build` recorded the `AndroidBuild-1ES` (355246) build ID, version tag, and commit, and that Azure CLI has push permission to `msazure/One`.",
+            "Click **Retry Step** once resolved (or run **Diagnose with AI**).",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+    )
+
+
+KNOWLEDGE = {'summary': "Create a lightweight git tag with the bare Authenticator version (no 'v' prefix) on the released commit.",
+ 'what': "Marks the released Authenticator build by creating a lightweight git tag on the exact commit "
+         "built by the official `AndroidBuild-1ES` (pipeline 355246) release run (`build.sourceVersion`). "
+         "The tag name is the bare numeric app version stamped on that build (e.g. `6.2611.7583` — no `v` prefix).\n",
+ 'who': 'Automated by Release Console (Auto-Drain) — idempotent write to `msazure/One` '
+        '`AD-MFA-phonefactor-phoneApp-android`.\n',
+ 'where': ['Repo: msazure/One AD-MFA-phonefactor-phoneApp-android',
+           "Branch: state.versions.authenticator ('release/YYYY/MM/DD')",
+           'Version & commit: captured from AndroidBuild-1ES (def 355246) by identify_auth_build'],
+ 'how': 'Runs automatically once `identify_auth_build` completes. If the tag already exists on the exact '
+        'same commit, it succeeds as an idempotent no-op. If the tag already exists pointing at a '
+        'different commit, it blocks so you can reconcile the tag in Azure DevOps before clicking **Retry Step**.\n',
+ 'consequences': 'Creates a lightweight git tag ref in `AD-MFA-phonefactor-phoneApp-android` (never force-updates an existing tag).\n',
  'faqs': [{'q': "Does the tag use a 'v' prefix?",
-           'a': "No. The auth app tags with the bare version (e.g. '6.2608.5658'). Older "
-                "'v6.YYMM.xxxx' tags in the repo are a different/legacy scheme and don't map "
-                'to the release-branch heads.'},
+           'a': "No. Authenticator release tags use the bare numeric version (e.g. `6.2611.7583`)."},
           {'q': 'Which commit gets tagged — the branch head or the built commit?',
-           'a': 'The exact commit the final pipeline-475778 build was built from '
-                '(build.sourceVersion). Usually that equals the release-branch head, but '
-                'tagging the built commit is deterministic even if commits land afterward.'},
+           'a': 'The exact commit (`sourceVersion`) built by the official `AndroidBuild-1ES` (355246) run, '
+                'so late commits on the release branch never skew the tag.'},
           {'q': 'Where does the version come from?',
-           'a': 'The final pipeline-475778 run carries the app version in its build number; '
-                "Release Orchestrator parses that exact run — it doesn't compute or guess the version."}]}
+           'a': 'From the numeric version build tag (`6.YYYY.xxxx`) on the `AndroidBuild-1ES` (355246) run captured by `identify_auth_build`.'}]}

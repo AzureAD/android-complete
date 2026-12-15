@@ -31,6 +31,10 @@ def build(context: StepContext):
         label=AUTOMATION_LABEL,
     )
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    return release_stage.stage_remediation_hint(STAGE_NAME, STAGE_ID, reason, connector_error=connector_error)
+
+
 KNOWLEDGE = {'summary': 'Start the Authenticator Release Sign Off stage in pipeline 397224.',
  'what': 'Locates the verified AndroidBuildRelease (pipeline 397224) run captured by '
          '`identify_auth_build` (resource-linked to the official `AndroidBuild-1ES` def 355246 '

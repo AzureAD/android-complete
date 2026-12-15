@@ -578,8 +578,9 @@ def test_find_final_auth_build_reads_latest_release_branch_build(monkeypatch):
         "build_number": "Authenticator-6.2609.6000",
         "status": "completed",
         "result": "succeeded",
+        "definition_id": P.AUTH_RELEASE_APP_DEF,
     }
-    assert "--definition-ids" in seen and str(P.AUTH_BUILD_DEF) in seen
+    assert "--definition-ids" in seen and str(P.AUTH_RELEASE_APP_DEF) in seen
     assert "refs/heads/release/2026/09/10" in seen
 
 

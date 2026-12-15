@@ -86,6 +86,12 @@ def build(context: StepContext[BuildParameters]):
         },
     )
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    return release_stage.stage_remediation_hint(
+        STAGE_NAME, STAGE_ID, reason, connector_error=connector_error, owner_approved=True
+    )
+
+
 KNOWLEDGE = {'summary': 'Start 100% Beta - Play Store with release-owner approval.',
  'what': 'Locates the matching Android Build Release run in msazure/One pipeline 397224 and '
          'prepares the exact `100% Beta - Play Store` stage start. Unlike the earlier Phase-5 '

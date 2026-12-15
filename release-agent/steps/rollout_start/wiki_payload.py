@@ -216,43 +216,42 @@ def build(context: StepContext):
         outbound=True,
     )
 
-KNOWLEDGE = {'summary': 'Create/update the monthly release payload wiki page (preview-first).',
- 'what': "Fills the release PAYLOAD wiki subpage under IdentityWiki / 'Monthly Releases "
-         "Payloads History'. Auto-fills the deterministic parts — the '#App Version' line (the "
-         'Authenticator version + its pipeline-475778 build link), the merged-PR list for this '
-         'release (derived from the auth working branch + release-branch bumps), and the SDK '
-         'versions (Broker/Common/MSAL) — and leaves the hand-curated sections (release-notes '
-         'email title, sign-offs, expected feature-flag rollouts) as clearly-marked '
-         'placeholders. This runs in Phase 5 in parallel after identify_auth_build once the '
-         'final Authenticator build and SDK versions are captured. It '
-         "REPLACES the old Phase-0 'wiki' step (no more empty placeholder page created "
-         'early).\n',
- 'who': 'Release Orchestrator composes and writes it as scheduled release automation. The checked command '
-        'still recomputes the exact page content, checkpoints the current plan hash, and uses '
-        'an ETag-guarded write; the release owner edits the placeholder sections afterward if '
-        'needed.\n',
- 'where': ["wiki: IdentityWiki / IdentityWiki.wiki, parent 'Monthly Releases Payloads History'",
-           "page: '<Ship Month> <Year> Release' (the release's display name, e.g. 'September "
-           "2026 Release')",
-           'version + PR list: state.pipeline_runs.final_auth + tools.merged_release_prs'],
- 'how': 'Runs via step-action → returns a checked follow-up; run `create-payload-wiki '
-        '--release <id> --execute --auto-approve --executor payload-wiki-automation` to '
-        'recompute and checkpoint the full composed markdown + target page (create vs update), '
-        'then write. Create-or-update: an existing page is updated ETag-guarded; otherwise '
-        "it's created. Under `active_profile: test`, `artifacts.wiki_page_prefix` prefixes the page name.\n",
- 'consequences': 'A real WRITE to the IdentityWiki payload page (create or content overwrite). '
-                 'The email title, sign-offs and feature-flag sections are placeholders the '
-                 'owner completes by hand.\n',
- 'faqs': [{'q': 'Why did this move from Phase 0 to Phase 5?',
-           'a': 'The old Phase-0 step only created an empty placeholder page and relied on a '
-                'later manual fill. Doing it once at rollout start — when the version, commit '
-                'and SDK versions are all final — is simpler and avoids the empty-note step.'},
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    return RemediationSpec(
+        category="domain_blocker",
+        system="IdentityWiki — Monthly Releases Payloads History",
+        headline="Could not compose or write the monthly release payload wiki page.",
+        steps=(
+            "Check IdentityWiki permissions and verify `identify_auth_build` captured the final `AndroidBuild-1ES` (355246) build.",
+            "Click **Retry Step** to re-run the ETag-guarded wiki write (or run **Diagnose with AI**).",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+    )
+
+
+KNOWLEDGE = {'summary': 'Create or update the monthly Authenticator release payload page in IdentityWiki.',
+ 'what': "Creates or updates the monthly payload subpage under IdentityWiki / 'Monthly Releases "
+         "Payloads History'. Auto-fills `#App Version` (the final `AndroidBuild-1ES` def 355246 "
+         'version + run link), the noise-filtered merged-PR list for this release, and the final '
+         'SDK versions (Broker, Common, MSAL), leaving hand-curated sections (release-notes email '
+         'title, sign-offs, expected feature-flag rollouts) as clearly marked placeholders.\n',
+ 'who': 'Automated by Release Console (Auto-Drain) — performs an ETag-guarded create/update write; '
+        'the release owner fills in the placeholder sections afterward if needed.\n',
+ 'where': ["Wiki: IdentityWiki / IdentityWiki.wiki → 'Monthly Releases Payloads History'",
+           "Page: '<Ship Month> <Year> Release' (prefixed with `[TEST] ` in test profile)",
+           'Inputs: state.pipeline_runs.final_auth (def 355246) + merged release PRs'],
+ 'how': 'Runs automatically once `identify_auth_build` completes. If the page already exists, it is '
+        'updated with an ETag precondition check; otherwise it is created. Under `active_profile: test`, '
+        'the page name is prefixed with `[TEST] ` so production history pages are never overwritten. '
+        'If blocked, check IdentityWiki access and click **Retry Step**.\n',
+ 'consequences': 'Creates or updates the IdentityWiki payload page for this release month.\n',
+ 'faqs': [{'q': 'Why does this run in Phase 5 instead of Phase 0?',
+           'a': 'Running once at rollout start — when the Authenticator version, commit, merged PRs, '
+                'and SDK versions are all final — fills the page in one pass instead of seeding an empty placeholder.'},
           {'q': 'Is the whole page auto-filled?',
-           'a': 'No. App Version + build link, the merged-PR list, and the SDK versions are '
-                'derived; the release-notes email title, sign-offs, and expected feature-flag '
-                'rollouts are hand-curated placeholders for the owner to fill or adjust after '
-                'creation.'},
-          {'q': 'Why does the App Version link a different pipeline than older payload pages?',
-           'a': 'The auth build source changed — the version now comes from the final '
-                'Authenticator build found by rollout_start.identify_auth_build in pipeline '
-                '475778. Older payload pages may link a different pipeline.'}]}
+           'a': 'App Version + `AndroidBuild-1ES` (355246) link, merged PR list, and SDK versions are '
+                'auto-filled; email title, sign-offs, and feature-flag rollouts remain placeholders for manual completion.'}]}

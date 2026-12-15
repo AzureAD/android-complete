@@ -377,7 +377,7 @@ def test_stage_start_commands_bind_their_stage(step, stage_id, stage, command, a
     monkeypatch.setattr(signoff.P, "start_auth_signoff_stage", lambda build_id, ref: (True, "started"))
     monkeypatch.setattr(signoff.P, "read_auth_signoff_run", lambda build_id, **kw: (
         True, _signoff_info(stage_name=stage, stage_ref=kw["stage_name"],
-                            stage_state="pending", build_id=build_id), ""))
+                            stage_state="inProgress", build_id=build_id), ""))
     args = arguments(command, "--execute", "--auto-approve", "--executor", approver)
     assert signoff._cmd_start_stage(args, step) == 0
     record = orch.state.get_step("rollout_start", step.ID)
@@ -404,7 +404,7 @@ def test_beta_stage_start_requires_exact_release_owner_approval(memory, monkeypa
         _signoff_info(
             stage_name=kw["stage_name"],
             stage_ref="BetaPlayStore",
-            stage_state="pending",
+            stage_state="inProgress",
             build_id=build_id),
         "",
     ))
@@ -669,7 +669,7 @@ def test_signoff_auto_approve_starts_stage_once(memory, monkeypatch):
 
     monkeypatch.setattr(signoff.P, "start_auth_signoff_stage", start)
     monkeypatch.setattr(signoff.P, "read_auth_signoff_run", lambda build_id, **kw: (
-        True, _signoff_info(stage_state="pending", build_id=build_id), ""))
+        True, _signoff_info(stage_state="inProgress", build_id=build_id), ""))
     args = arguments(
         "start-release-signoff",
         "--execute",
