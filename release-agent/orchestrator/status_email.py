@@ -1226,12 +1226,21 @@ def send_partner_update_now(
     `prod` -> partner DLs) and records confirmed sends in `state.notification_deliveries` with
     `audience="partner_email"`.
     """
-    from orchestrator import cli_common as C, delivery as D, environment as env, notifications as notif
+    from orchestrator import auth_rollout_email as ARE, cli_common as C, delivery as D, environment as env, notifications as notif
 
     state = orch.state
     selection = orch.scheduling()
     phase_order = [p.id for p in orch.workflow.phases]
     frontier_id = selection.frontier.id if selection.frontier else "release"
+    if frontier_id in ARE.AUTH_ROLLOUT_PHASES:
+        return ARE.send_auth_rollout_update_now(
+            orch,
+            runs_root=runs_root,
+            config_path=config_path,
+            owner_note=owner_note,
+            preview_only=preview_only,
+            mcp_caller=mcp_caller,
+        )
     profile = env.active_profile_name(config_path)
 
     try:

@@ -25,6 +25,9 @@ profiles:
       subject_prefix: "[TEST] "
       partner_status:
         - "@owner"
+      auth_rollout:
+        - "@owner"
+      auth_rollout_cc: []
       bug_bash_invite:
         - "@owner"
     teams:
@@ -50,6 +53,10 @@ profiles:
       partner_status:
         - "authsdkrelease@microsoft.com"
         - "androididentity@microsoft.com"
+      auth_rollout:
+        - "MAuthenticatorRel@microsoft.com"
+      auth_rollout_cc:
+        - "windevxeng@microsoft.com"
       bug_bash_invite:
         - "androididentity@microsoft.com"
         - "idnadevexciamdublin@microsoft.com"

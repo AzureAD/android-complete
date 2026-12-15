@@ -912,51 +912,88 @@ def _build_drain_journal(
         partner_actual_to = [st.owner_email] if (active_profile == "test" and st.owner_email) else list(prod_partner_to)
     frontier_id = selection.frontier.id if selection.frontier else None
     frontier_due = bool(frontier_id and selection.phase(frontier_id).due)
-    partner_final_done = st.is_done("finalize", "final_status_email")
-    partner_active = (
-        bool(orch.gate.signed)
-        and not st.halt
-        and not st.cancellation
-        and frontier_id in ("build_verify", "bug_bash", "finalize")
-        and frontier_due
-        and not partner_final_done
-    )
-    bv_phase = next((p for p in phases_out if p["id"] == "build_verify"), None)
-    bv_opens = bv_phase.get("opens") if isinstance(bv_phase, dict) else None
-    next_partner_eta: str | None = None
-    if partner_final_done:
-        partner_status_state = "completed"
-        partner_when = "Completed — closing final status email was already sent."
-    elif st.halt or st.cancellation:
-        partner_status_state = "paused"
-        partner_when = "Paused while release is halted or cancelled."
-    elif partner_active:
-        partner_status_state = "active"
-        from datetime import timedelta
-        now_loc = orch.now_local
-        today_loc = now_loc.date()
-        last_sent_dt = schedule.parse_iso_utc(partner_tracker.get("last_sent_at"))
-        last_sent_loc = last_sent_dt.astimezone(now_loc.tzinfo) if last_sent_dt else None
-        sent_today = bool(last_sent_loc and last_sent_loc.date() == today_loc)
-        today_eod = now_loc.replace(hour=17, minute=0, second=0, microsecond=0)
-        too_close_to_eod = bool(
-            last_sent_loc and (today_eod - last_sent_loc).total_seconds() < 12 * 3600
-        )
-        # Match status_email.py: EOD sends on business days at >=17:00 when no update was sent today (>=12h gap).
-        target_day = today_loc
-        if sent_today or too_close_to_eod or now_loc.hour >= 17 or today_loc.weekday() >= 5:
-            target_day = today_loc + timedelta(days=1)
-            while target_day.weekday() >= 5:
-                target_day += timedelta(days=1)
-        next_partner_eta = f"{target_day.isoformat()} 17:00 local (or earlier on milestone change)"
-        partner_when = (
-            f"Active in Phase '{frontier_id}' — sends daily at >=17:00 local (or 24h recovery / "
-            "milestone transition with 4h cooldown)."
-        )
+    in_auth_rollout_window = frontier_id in ("rollout_start", "monitor", "partner")
+
+    if in_auth_rollout_window:
+        from orchestrator import auth_rollout_email as ARE
+        try:
+            ar_to, ar_cc, _, ar_prod_to, ar_prod_cc = ARE.resolve_auth_rollout_targets(
+                owner_email=st.owner_email, config_path=orch.config_path
+            )
+        except Exception:  # noqa: BLE001
+            ar_prod_to = ["MAuthenticatorRel@microsoft.com"]
+            ar_prod_cc = ["windevxeng@microsoft.com"]
+            ar_to = [st.owner_email] if (active_profile == "test" and st.owner_email) else list(ar_prod_to)
+            ar_cc = [] if active_profile == "test" else list(ar_prod_cc)
+        partner_actual_to = list(ar_to) + ([f"CC: {', '.join(ar_cc)}"] if ar_cc else [])
+        prod_partner_to = list(ar_prod_to) + ([f"CC: {', '.join(ar_prod_cc)}"] if ar_prod_cc else [])
+        partner_tracker = dict(tracker.get("auth_rollout_status") or {})
+        partner_final_done = st.is_done("partner", "approvals")
+        partner_active = bool(orch.gate.signed) and not st.halt and not st.cancellation and not partner_final_done
+        next_partner_eta: str | None = None
+        if partner_final_done:
+            partner_status_state = "completed"
+            partner_when = "Completed — Authenticator rollout & partner stores complete."
+        elif st.halt or st.cancellation:
+            partner_status_state = "paused"
+            partner_when = "Paused while release is halted or cancelled."
+        elif partner_active:
+            partner_status_state = "active"
+            next_partner_eta = "On next ring promotion (Beta / 5% / 25% / 50% / 100%) or immediate HOLD"
+            partner_when = (
+                "Authenticator Rollout Status Email — sends automatically on every ring transition "
+                "(100% Beta → 5% → 25% → 50% → 100% → Partner Stores) and immediately on any HOLD / clear."
+            )
+        else:
+            partner_status_state = "upcoming"
+            next_partner_eta = "When 100% Beta starts"
+            partner_when = "Starts automatically once 100% Beta is promoted."
     else:
-        partner_status_state = "upcoming"
-        next_partner_eta = f"{bv_opens} 17:00 local (when Phase 2 opens)" if bv_opens else "When Phase 2 (RC Builds & Quality Verification) opens"
-        partner_when = "Starts automatically once the release enters Phase 2 (RC Builds & Quality Verification) through Phase 4 (Finalize & Publish SDKs)."
+        partner_final_done = st.is_done("finalize", "final_status_email")
+        partner_active = (
+            bool(orch.gate.signed)
+            and not st.halt
+            and not st.cancellation
+            and frontier_id in ("build_verify", "bug_bash", "finalize")
+            and frontier_due
+            and not partner_final_done
+        )
+        bv_phase = next((p for p in phases_out if p["id"] == "build_verify"), None)
+        bv_opens = bv_phase.get("opens") if isinstance(bv_phase, dict) else None
+        next_partner_eta = None
+        if partner_final_done:
+            partner_status_state = "completed"
+            partner_when = "Completed — closing final status email was already sent."
+        elif st.halt or st.cancellation:
+            partner_status_state = "paused"
+            partner_when = "Paused while release is halted or cancelled."
+        elif partner_active:
+            partner_status_state = "active"
+            from datetime import timedelta
+            now_loc = orch.now_local
+            today_loc = now_loc.date()
+            last_sent_dt = schedule.parse_iso_utc(partner_tracker.get("last_sent_at"))
+            last_sent_loc = last_sent_dt.astimezone(now_loc.tzinfo) if last_sent_dt else None
+            sent_today = bool(last_sent_loc and last_sent_loc.date() == today_loc)
+            today_eod = now_loc.replace(hour=17, minute=0, second=0, microsecond=0)
+            too_close_to_eod = bool(
+                last_sent_loc and (today_eod - last_sent_loc).total_seconds() < 12 * 3600
+            )
+            # Match status_email.py: EOD sends on business days at >=17:00 when no update was sent today (>=12h gap).
+            target_day = today_loc
+            if sent_today or too_close_to_eod or now_loc.hour >= 17 or today_loc.weekday() >= 5:
+                target_day = today_loc + timedelta(days=1)
+                while target_day.weekday() >= 5:
+                    target_day += timedelta(days=1)
+            next_partner_eta = f"{target_day.isoformat()} 17:00 local (or earlier on milestone change)"
+            partner_when = (
+                f"Active in Phase '{frontier_id}' — sends daily at >=17:00 local (or 24h recovery / "
+                "milestone transition with 4h cooldown)."
+            )
+        else:
+            partner_status_state = "upcoming"
+            next_partner_eta = f"{bv_opens} 17:00 local (when Phase 2 opens)" if bv_opens else "When Phase 2 (RC Builds & Quality Verification) opens"
+            partner_when = "Starts automatically once the release enters Phase 2 (RC Builds & Quality Verification) through Phase 4 (Finalize & Publish SDKs)."
 
     # 3. Upcoming notification steps in the workflow
     step_notifs: list[dict[str, Any]] = []

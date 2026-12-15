@@ -640,3 +640,69 @@ def test_bake_surfaces_play_error_and_attaches_blocking_icm_links():
         for key in ("summary", "what", "who", "where", "how"):
             assert mod.KNOWLEDGE.get(key), f"{mod.ID} missing KNOWLEDGE[{key!r}]"
         assert callable(getattr(mod, "remediation_hint", None)), f"{mod.ID} missing remediation_hint"
+
+
+def test_auth_rollout_email_compose_routing_and_milestone_dedup(monkeypatch, tmp_path):
+    """Verify Authenticator Rollout Status Email matches the 8-row progression table format,
+    routes To MAuthenticatorRel + CC windevxeng in prod (and @owner-only with [TEST] in test),
+    and deduplicates sends until a ring milestone or HOLD changes."""
+    from orchestrator import auth_rollout_email as ARE
+
+    state = _state()
+    state.set_step("rollout_start", "wiki_payload", StepState(
+        status="done",
+        links=[{"name": "Release payload page", "url": "https://wiki/payload"}],
+    ))
+    state.set_step("rollout_start", "beta_play_store", StepState(
+        status="done",
+        completed_at="2026-09-14T22:30:00+00:00",
+        links=[{"name": "100% Beta - Play Store run", "url": BUILD_URL}],
+    ))
+
+    # 1. Prod routing: To MAuthenticatorRel, CC windevxeng
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "prod")
+    to_p, cc_p, pfx_p, _, _ = ARE.resolve_auth_rollout_targets(owner_email=state.owner_email)
+    assert to_p == ["MAuthenticatorRel@microsoft.com"]
+    assert cc_p == ["windevxeng@microsoft.com"]
+    assert pfx_p == ""
+
+    # 2. Test routing: To @owner only, empty CC, [TEST] subject prefix
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "test")
+    to_t, cc_t, pfx_t, prod_to, prod_cc = ARE.resolve_auth_rollout_targets(owner_email=state.owner_email)
+    assert to_t == ["owner@microsoft.com"] and cc_t == [] and pfx_t == "[TEST] "
+    assert prod_to == ["MAuthenticatorRel@microsoft.com"] and prod_cc == ["windevxeng@microsoft.com"]
+
+    # 3. Compose HTML at 100% Beta
+    composed = ARE.compose(
+        state,
+        to=to_t,
+        cc=cc_t,
+        subject_prefix=pfx_t,
+        now_local=datetime(2026, 9, 14, 15, 30, tzinfo=timezone.utc),
+    )
+    assert composed["subject"].startswith("[TEST] Microsoft Authenticator Android")
+    assert "100% Beta" in composed["subject"]
+    assert "6.2609.6000" in composed["html"]
+    assert "Run 180500000" in composed["html"]
+    assert "release/2026/09/10" in composed["html"]
+    assert "Payload Wiki" in composed["html"]
+    assert "Publishing to BETA 100%" in composed["html"]
+    assert "Publishing to PROD 5%" in composed["html"]
+    assert "Publishing to Partner Stores: Samsung, China, Intune AOSP" in composed["html"]
+    assert "Final release completion mail notification" in composed["html"]
+    assert len(composed["model"]["rows"]) == 8
+
+    # 4. Event signature changes on HOLD and on next ring promotion, stays stable otherwise
+    sig_beta = ARE.event_signature(composed["model"]["meta"])
+    state.set_step("monitor", "bake_beta", StepState(status="blocked", note="HOLD — IcM #999 (Sev2)"))
+    composed_hold = ARE.compose(state, to=to_t, cc=cc_t, subject_prefix=pfx_t)
+    sig_hold = ARE.event_signature(composed_hold["model"]["meta"])
+    assert sig_hold != sig_beta
+    assert "HOLD" in composed_hold["subject"]
+
+    state.set_step("monitor", "bake_beta", StepState(status="done"))
+    state.set_step("monitor", "prod_5_play_store", StepState(status="done", completed_at="2026-09-16T18:00:00+00:00"))
+    composed_p5 = ARE.compose(state, to=to_t, cc=cc_t, subject_prefix=pfx_t)
+    sig_p5 = ARE.event_signature(composed_p5["model"]["meta"])
+    assert sig_p5 not in (sig_beta, sig_hold)
+    assert "5% Production" in composed_p5["html"]
