@@ -32,7 +32,7 @@ from typing import Any
 from orchestrator import schedule
 from orchestrator.evidence import StepData
 from orchestrator.outcomes import Blocked, Done, InProgress
-from orchestrator.step_context import MISSING, StepContext
+from orchestrator.step_context import MISSING, StepContext, thaw
 from steps.monitor import _bake_report as BR
 from steps.rollout_start import release_stage
 from tools import play_console as PC
@@ -145,7 +145,7 @@ def _eval_play(
 ) -> dict[str, Any]:
     injected = context.input("play", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
-        return dict(injected)
+        return thaw(injected)
     return PC.collect_play_signals(
         track, version_name=app_ver, baseline_version_name=baseline_ver
     )
@@ -344,13 +344,61 @@ def _evaluate_signals(
                 "detail": f"User-perceived crash rate ({crash}%) is >=1.5x prior track baseline ({base_crash}%).",
                 "url": coords.link("play_console_vitals"),
             })
-        new_issues = int(play.get("new_issue_count") or 0)
-        if new_issues > 0:
-            warnings.append({
-                "code": "play_new_error_issues",
-                "source": "play_console",
-                "detail": f"{new_issues} net-new Play ANR/Crash errorIssues cluster(s) introduced in this build.",
-            })
+        new_issue_objs = [
+            iss
+            for iss in (*(play.get("top_crash_issues") or ()), *(play.get("top_anr_issues") or ()))
+            if isinstance(iss, dict) and iss.get("is_new_in_version")
+        ]
+        if new_issue_objs:
+            min_users = int(coords.monitoring("play_new_issue_min_users"))
+            impact_thr = float(coords.monitoring("play_new_issue_impact_pct"))
+            abs_users = int(coords.monitoring("play_new_issue_abs_users"))
+            denom = (
+                play.get("distinct_users")
+                or ((broker_health.get("host_scoped") or {}).get("current_devices") if broker_health.get("status") == "ok" else None)
+                or ((adoption or {}).get("version_devices") if (adoption and adoption.get("status") == "ok") else None)
+            )
+            denom_int = int(denom) if (denom is not None and int(denom) > 0) else None
+            watch_new_count = 0
+            for idx, iss in enumerate(new_issue_objs):
+                d_users = int(iss.get("distinct_users") or 0)
+                impact_pct = round(100.0 * d_users / denom_int, 4) if denom_int else None
+                iss["impact_pct"] = impact_pct
+                is_high_impact = (
+                    d_users >= abs_users
+                    or (d_users >= min_users and impact_pct is not None and impact_pct >= impact_thr)
+                )
+                iss["severity_tier"] = "anomaly" if is_high_impact else "watch"
+                if is_high_impact:
+                    itype = "ANR" if "ANR" in str(iss.get("type") or "").upper() or "NOT_RESPONDING" in str(iss.get("type") or "").upper() else "CRASH"
+                    cause_short = str(iss.get("cause") or iss.get("location") or "Unknown cluster")[:90]
+                    pct_txt = f" ({impact_pct:.3f}% of active users)" if impact_pct is not None else ""
+                    anomalies.append({
+                        "code": f"play_new_issue:{itype.lower()}:{idx}:{cause_short[:40]}",
+                        "source": "play_console",
+                        "title": f"New Play {itype}: {cause_short} ({d_users:,} users)",
+                        "detail": (
+                            f"Net-new {itype} first seen in VC {iss.get('first_version_code')} affecting "
+                            f"{d_users:,} users{pct_txt} ({int(iss.get('error_report_count') or 0):,} reports)."
+                        ),
+                        "url": str(iss.get("issue_uri") or coords.link("play_console_vitals")),
+                    })
+                else:
+                    watch_new_count += 1
+            if watch_new_count > 0:
+                warnings.append({
+                    "code": "play_new_error_issues",
+                    "source": "play_console",
+                    "detail": f"{watch_new_count} lower-impact net-new Play ANR/Crash cluster(s) below anomaly threshold (review in Rollout Report).",
+                })
+        else:
+            new_issues = int(play.get("new_issue_count") or 0)
+            if new_issues > 0:
+                warnings.append({
+                    "code": "play_new_error_issues",
+                    "source": "play_console",
+                    "detail": f"{new_issues} net-new Play ANR/Crash errorIssues cluster(s) introduced in this build.",
+                })
         revs = play.get("reviews") if isinstance(play.get("reviews"), dict) else {}
         if revs.get("status") == "ok" and int(revs.get("low_star_count") or 0) >= 5:
             warnings.append({
@@ -949,3 +997,111 @@ def bake_remediation_hint(
         ),
         recommended_actions=("open_link", "retry_step", "diagnose_ai"),
     )
+
+
+_HALT_HOTFIX_LINKS: tuple[dict[str, str], ...] = (
+    {
+        "name": "Auth App Hotfix & Deployment Troubleshooting Guide",
+        "url": "https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/microsoft-authenticator/microsoft-authenticator/android/onboarding-to-android-and-authenticator/authappdeploymenttroubleshooting",
+    },
+    {
+        "name": "Broker Libraries Cherry-Pick / Hotfix Guide",
+        "url": "https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/internal-release-checklist/cherry-pick-process-for-broker-libraries",
+    },
+)
+
+
+def make_bake_knowledge(
+    *,
+    ring_label: str,
+    stage_id: str,
+    play_track: str,
+    next_step_label: str,
+    adoption_rule: str,
+) -> dict[str, Any]:
+    """Build aligned Task Guide, FAQs, and Halt/Hotfix SOPs for a Phase-6 `monitor.bake_*` step."""
+    return {
+        "summary": (
+            f"Monitor {ring_label} bake for 2 business days ({adoption_rule}) using unified Play Console, "
+            "Kusto (13 Auth + Broker MVs), IcM/Aria, and optional App Center signals."
+        ),
+        "what": (
+            f"Verifies `{stage_id}` succeeded on `AndroidBuildRelease` (397224) and keeps this step "
+            f"**In Progress (`in_flight`)** on every 2-hour Auto-Drain (`07:00–19:00` local) until all "
+            f"bake conditions clear (2 business days + {adoption_rule} + zero active anomalies + zero "
+            f"degraded required signals), then unlocks `{next_step_label}`.\n\n"
+            "Every drain refreshes the live **📊 Rollout Report** tab with:\n"
+            "- **Google Play Console (Key Vault API, requires MSFT VPN):** track review (`NOT_APPROVED`), "
+            "user-perceived ANR (`< 0.47%`), Crash (`< 1.09%` & baseline ratio), slow-start/render, top ANR/Crash "
+            "`errorIssues` (true historical `First VC`, tiered `NEW · Anomaly` vs `NEW · Watch`), and 1–2★ Play reviews.\n"
+            "- **Kusto Telemetry (14d vs. baseline, `≥ 500` device floor):** Adoption / Beta Fleet Share, all 13 "
+            "Authenticator MV scenarios, and Broker health (Host-Scoped `com.azure.authenticator` + Fleet & P50–P99 latency).\n"
+            "- **IcM & Aria Alerts (team `78848`):** Active/Mitigating Sev `0–2` or version-attributed Sev `3`.\n"
+            "- **App Center Crashes (optional):** Crashes/1k devices + net-new Java crash signatures when "
+            "`~/.android-release-reports/appcenter.token` is configured.\n"
+            "- **Tier 2 AI Causal Deep-Dive:** Runs automatically once per business day and immediately on any "
+            "new anomaly (plus on-demand via **✨ Run AI Deep-Dive**).\n"
+        ),
+        "who": (
+            "Automated by Release Console (Auto-Drain every 2h). Anomalies and degraded signals (e.g., off-VPN "
+            "Key Vault `401`) email **only the release owner** (deduplicated). Partner-facing HOLD emails are "
+            "never auto-sent — send manually from **📣 Communications** if you halt.\n"
+        ),
+        "where": [
+            f"Release Console: **📊 Rollout Report** sub-tab (auto-updated HTML under `~/android-release-reports/`)",
+            f"Pipeline: `msazure/One` `AndroidBuildRelease` (def `397224`, stage `{stage_id}`)",
+            f"Google Play Console (`{play_track}` track via Key Vault RS256 — requires MSFT VPN)",
+            "Kusto ADX (`Authenticator` 13 MVs + `ad-accounts-android-otel` Broker MVs), IcM (`78848`), App Center (optional)",
+        ],
+        "how": (
+            "**Normal bake:** Open the **📊 Rollout Report** tab to monitor trends or click **↻ Refresh Signals** / "
+            "**✨ Run AI Deep-Dive** anytime. Once 2 business days + adoption pass with zero anomalies/degraded signals, "
+            "the step completes automatically.\n\n"
+            "**If an Anomaly or Degraded signal fires:**\n"
+            "1. Open **📊 Rollout Report** (or run `/release-monitoring-report` from **✨ AI Assistance** for deep OS/OEM/span/PR triage).\n"
+            "2. If degraded due to Key Vault `401`, connect to **MSFT VPN** and run `az login`, then click **↻ Refresh Signals**.\n"
+            "3. If confirmed benign/external and approved by the team, you may override via **Mark Complete**.\n\n"
+            "**🚨 Emergency Halt Procedure (you have unilateral authority — halt first, notify after):**\n"
+            "1. **Halt in Google Play Console** *(required — the Console header `⏸ Halt` button ONLY pauses local automation and does NOT stop Play Store)*: "
+            "open Google Play Console → *Production* (or *Beta*) → *Releases* → active release → **Halt rollout**. "
+            "*(Halting stops new installs but does not roll back already-installed devices; promote the previous stable version to 100% if rollback is needed.)*\n"
+            "2. Click **⏸ Halt** in Release Console's top header to freeze Auto-Drain and notifications.\n"
+            "3. **Notify within 30 minutes:** post in **Android Core Team** Teams chat (version, reason, crash signature, rollout %), "
+            "send `[HALTED] Auth App v<version> — <reason>` to `MAuthenticatorRel@microsoft.com` (CC `windevxeng@microsoft.com`) "
+            "from **📣 Communications**, and alert On-Call (IcM `78848`) & your team lead/EM.\n\n"
+            "**🔥 Hotfix Procedure (P0/P1 release regressions or customer blockers with an IcM only):**\n"
+            "- **Auth App hotfix:** cherry-pick the fix onto the `AD-MFA-phonefactor-phoneApp-android` release/hotfix branch, "
+            "queue `AndroidBuild-1ES` (`355246`) → auto-triggers a new `AndroidBuildRelease` (`397224`) run → **Rerun** "
+            "`rollout_start.identify_auth_build` with `build_id=<new_355246_id>` to re-pin the hotfix and roll out Alpha → Beta → Prod.\n"
+            "- **Broker / MSAL / Common hotfix:** follow the Broker Libraries Cherry-Pick Guide, publish the patched SDK, "
+            "and ingest it into the Auth App release/hotfix branch before rebuilding `355246`.\n"
+        ),
+        "links": [
+            *_HALT_HOTFIX_LINKS,
+            {"name": "Google Play Console Dashboard", "url": coords.link("play_console")},
+            {"name": "App Center Crashes", "url": coords.link("appcenter_crashes")},
+            {"name": "Crash Tracking Parent Feature (AB#3380391)", "url": coords.link("crash_parent_feature")},
+        ],
+        "faqs": [
+            {
+                "q": "Does the top header `⏸ Halt` button halt the Google Play Store rollout?",
+                "a": "No. Our Google Play API service account is strictly read-only. The header `⏸ Halt` button pauses local Release Console automation and emails only — you must click **Halt rollout** directly in the Google Play Console web UI to stop new installs.",
+            },
+            {
+                "q": "Why did this step stay `In Progress` instead of `Done` after 2 business days?",
+                "a": "Auto-completion is held whenever eligible-pool adoption is below target, an active Anomaly exists, or a required signal is Degraded (for example, Play Console Key Vault `401` while off MSFT VPN). Resolve the issue and click **↻ Refresh Signals**, or use **Mark Complete** if approved.",
+            },
+            {
+                "q": "How do I enable App Center Crashes in the Rollout Report?",
+                "a": "Run `pwsh -File .github/skills/release-monitoring-report/assets/scripts/preflight-appcenter.ps1 -Setup` once in a terminal to store a Read-only App Center User API token in `~/.android-release-reports/appcenter.token`, then click **↻ Refresh Signals**.",
+            },
+            {
+                "q": "How do I compare against a specific baseline version instead of the auto-resolved one?",
+                "a": "Click **Rerun Step** and pass `baseline_version=<e.g. 6.2611.7583>`. The override persists across subsequent 2-hour drains for this ring.",
+            },
+            {
+                "q": "Who gets emailed when an anomaly or VPN issue is detected?",
+                "a": "Only the release owner (`owner_email`), deduplicated per alert signature (with a morning reminder if still unresolved and a Cleared notice when recovered). Partner-facing HOLD updates to `MAuthenticatorRel@microsoft.com` are never auto-sent.",
+            },
+        ],
+    }

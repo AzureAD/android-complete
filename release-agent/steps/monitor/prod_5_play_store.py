@@ -2,7 +2,7 @@
 """Step: `prod_5_play_store` — owner-approved 5% Production Play Store stage start."""
 from __future__ import annotations
 
-from steps.monitor._ring_promote import BuildParameters, make_prod_promote_step
+from steps.monitor._ring_promote import BuildParameters, make_prod_promote_step, make_promote_knowledge
 from steps.rollout_start import release_stage
 from tools import pipelines as P
 
@@ -40,23 +40,10 @@ def remediation_hint(release_id: str, reason: str, *, connector_error: bool = Fa
     )
 
 
-KNOWLEDGE = {
-    "summary": "Promote to 5% Production (`Progress_Prod_5`) with release-owner approval.",
-    "what": (
-        "Promotes the pinned `AndroidBuildRelease` (397224) release from Beta to 5% Production in Google Play "
-        "after `bake_beta` clears 2 business days with clean health signals.\n"
-    ),
-    "who": (
-        "Release Owner — review the bake scorecard and stage preview, then click **Approve & Execute**. "
-        "Friday starts are blocked by default unless you record manager approval.\n"
-    ),
-    "where": [
-        "Pipeline: msazure/One AndroidBuildRelease (def 397224)",
-        "Stage: 5% Production - Play Store (`Progress_Prod_5`)",
-    ],
-    "how": (
-        "Optionally run `/release-monitoring-report` from AI Assistance for a deep-dive report. "
-        "Click **Preview** to verify the pinned `397224` build and bake scorecard, then click **Approve & Execute** "
-        "(Monday–Thursday). On Friday, enter the approving manager's alias in **Manager Approval** before previewing.\n"
-    ),
-}
+KNOWLEDGE = make_promote_knowledge(
+    ring_label="5% Production",
+    stage_id=STAGE_ID,
+    prev_bake_step=PREVIOUS_STEP_ID,
+    prereq_summary="2 business days on 100% Beta with clean health signals",
+    allow_friday=ALLOW_FRIDAY,
+)

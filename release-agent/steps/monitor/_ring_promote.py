@@ -145,3 +145,69 @@ def make_prod_promote_step(
         )
 
     return _resolve, _manager_approval, _build
+
+
+def make_promote_knowledge(
+    *,
+    ring_label: str,
+    stage_id: str,
+    prev_bake_step: str,
+    prereq_summary: str,
+    allow_friday: bool,
+    extra_note: str = "",
+) -> dict[str, Any]:
+    """Build aligned Task Guide & Halt/Hotfix references for Phase-6 `prod_*_play_store` steps."""
+    friday_rule = (
+        "Allowed on Fridays (release is already ≥ 25%)."
+        if allow_friday
+        else "Monday–Thursday by default; Friday promotions below 25% require recording an approving manager's alias in **Manager Approval**."
+    )
+    extra_line = f" {extra_note}" if extra_note else ""
+    return {
+        "summary": f"Promote to {ring_label} (`{stage_id}`) with release-owner approval.",
+        "what": (
+            f"Promotes the pinned `AndroidBuildRelease` (397224) release to **{ring_label}** in Google Play "
+            f"after `{prev_bake_step}` clears {prereq_summary}.{extra_line} {friday_rule}\n"
+        ),
+        "who": f"Release Owner — verify the **📊 Rollout Report** and stage preview, then click **Approve & Execute**. {friday_rule}\n",
+        "where": [
+            f"Pipeline: `msazure/One` `AndroidBuildRelease` (def `397224`, stage `{stage_id}`)",
+            "Pre-advancement check: **📊 Rollout Report** sub-tab (Play Vitals, 13 Auth MVs, Broker MVs, IcMs, App Center)",
+        ],
+        "how": (
+            "**Pre-advancement checklist (verify all before approving):**\n"
+            f"1. Open **📊 Rollout Report** to confirm `{prev_bake_step}` met 2 business days, adoption target, "
+            "clean crash/ANR rates vs. baseline, and zero release-attributed IcMs (optionally click **✨ Run AI Deep-Dive** "
+            "or run `/release-monitoring-report` from **✨ AI Assistance**).\n"
+            "2. Confirm no hotfix evaluation or halt is in progress.\n"
+            "3. Click **Preview** to verify the pinned `397224` build and embedded bake scorecard, then click **Approve & Execute**.\n\n"
+            "**Need to halt or hotfix instead?** Do **not** promote — halt the active rollout directly in **Google Play Console** "
+            "(*Releases → Halt rollout*), click **⏸ Halt** in Release Console's top header, notify **Android Core Team** + "
+            "`MAuthenticatorRel@microsoft.com` (`[HALTED]`) within 30 minutes, and follow the Hotfix Guide to cherry-pick & rebuild `355246`.\n"
+        ),
+        "links": [
+            {
+                "name": "Auth App Hotfix & Deployment Troubleshooting Guide",
+                "url": "https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/microsoft-authenticator/microsoft-authenticator/android/onboarding-to-android-and-authenticator/authappdeploymenttroubleshooting",
+            },
+            {
+                "name": "Broker Libraries Cherry-Pick / Hotfix Guide",
+                "url": "https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/internal-release-checklist/cherry-pick-process-for-broker-libraries",
+            },
+            {"name": "Google Play Console Dashboard", "url": coords.link("play_console")},
+        ],
+        "faqs": [
+            {
+                "q": "Can I promote on a Friday?",
+                "a": (
+                    "Yes — promotions at 50% and 100% are allowed on Fridays because the release has already stabilized at ≥25%."
+                    if allow_friday
+                    else "Not without manager approval. Starting or promoting below 25% on Friday requires entering the approving manager's alias in **Manager Approval**."
+                ),
+            },
+            {
+                "q": "What if a P0/P1 regression appears right before or after promoting?",
+                "a": "Halt immediately in Google Play Console (halt first, notify after), pause Release Console via the header `⏸ Halt` button, notify Android Core Team + `MAuthenticatorRel@microsoft.com` within 30 minutes, and follow the Hotfix Guide to rebuild `355246` and re-pin `rollout_start.identify_auth_build`.",
+            },
+        ],
+    }

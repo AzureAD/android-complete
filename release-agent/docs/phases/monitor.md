@@ -55,5 +55,21 @@ Each `bake_*` step (`LONG_RUNNING_IN_FLIGHT = True`, `RECHECK_WHEN_BLOCKED = Tru
   automatically triggers `Publish_To_nGMS` in `AndroidRelease.yml`.
 
 Every promotion preview embeds the preceding `bake_*` scorecard, Play Console / App Center / ADX links,
-and a reminder to run `/release-monitoring-report` for a full Kusto + App Center deep-dive before approving.
+and a reminder to inspect **📊 Rollout Report** (or run `/release-monitoring-report`) before approving.
+
+## Emergency Halt & Hotfix Procedures
+
+### Emergency Halt (Unilateral Release-Owner Authority — Halt First, Notify After)
+1. **Halt in Google Play Console** *(required — the Release Console header `⏸ Halt` button pauses local automation only and does NOT halt Google Play, because our Play API SA is read-only)*:
+   open Google Play Console → **Production** (or **Beta**) → **Releases** → click the active release → **Halt rollout**.
+   Halting stops new installs but does not roll back devices that already installed; if full rollback is needed, promote the previous stable version to 100%.
+2. **Pause Release Console:** click **⏸ Halt** in the top header to stop Auto-Drain and notifications.
+3. **Notify within 30 minutes:**
+   - Post in **Android Core Team** Teams chat (version halted, reason, crash signature, rollout %).
+   - Send `[HALTED] Auth App v<version> — <reason>` to `MAuthenticatorRel@microsoft.com` (CC `windevxeng@microsoft.com`) from **📣 Communications**.
+   - Notify On-Call (IcM team `78848`) and team lead / engineering manager.
+
+### Hotfix Procedure (P0/P1 Release Regressions or Customer Blockers with an IcM Only)
+- **Authenticator App hotfix:** cherry-pick the fix onto the `AD-MFA-phonefactor-phoneApp-android` release/hotfix branch, queue `AndroidBuild-1ES` (`355246`) → auto-triggers a new `AndroidBuildRelease` (`397224`) run → **Rerun** `rollout_start.identify_auth_build` with `build_id=<new_355246_id>` to re-pin the hotfix build and roll out Alpha → Beta → Prod.
+- **Broker / MSAL / Common hotfix:** follow the *Cherry-Pick Process for Broker Libraries* guide on EngHub, publish the patched SDK, and ingest it into the Authenticator release/hotfix branch before rebuilding `355246`.
 

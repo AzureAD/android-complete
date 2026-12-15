@@ -1133,3 +1133,78 @@ def test_play_console_beta_cross_track_production_baseline_and_bake_override(tmp
     assert out2.updates[0].values["baseline_source"] == "manual_override"
 
 
+def test_bake_tiered_play_new_issue_impact_gating():
+    """Low-impact NEW Play clusters stay Watch (allowing Day-2 Done); high-impact rate or >=5k users escalate to Anomaly."""
+    state = _state()
+    day2 = datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc)
+
+    # 1. Huge fleet (90M) + 600-user NEW crash (0.0007% < 0.05% and < 5k) -> Watch only, Day-2 clears to Done
+    low_res = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs(
+            "Progress_Beta_100", "100% Beta - Play Store",
+            play={
+                "status": "ok", "track": "beta", "lifecycle_state": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+                "user_perceived_anr_rate_pct": 0.05, "user_perceived_crash_rate_pct": 0.04,
+                "distinct_users": 90_000_000,
+                "top_crash_issues": [{
+                    "type": "CRASH", "cause": "MainActivity.onStop", "location": "IllegalStateException",
+                    "distinct_users": 600, "error_report_count": 700, "first_version_code": 202675831,
+                    "is_new_in_version": True, "issue_uri": "https://play/issue/low",
+                }],
+                "top_anr_issues": [], "new_issue_count": 1,
+            },
+        ),
+        now=day2,
+    ))
+    assert isinstance(low_res, Done)
+    assert low_res.updates[0].values["verdict"] == "watch"
+    assert low_res.updates[0].values["anomalies"] == []
+
+    # 2. Beta-sized cohort (100k) + 80-user NEW crash (0.08% >= 0.05% and >= 50) -> Anomaly, blocks Day-2 Done
+    beta_res = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs(
+            "Progress_Beta_100", "100% Beta - Play Store",
+            play={
+                "status": "ok", "track": "beta", "lifecycle_state": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+                "user_perceived_anr_rate_pct": 0.05, "user_perceived_crash_rate_pct": 0.04,
+                "distinct_users": 100_000,
+                "top_crash_issues": [{
+                    "type": "CRASH", "cause": "NewFeature.crash", "location": "NPE",
+                    "distinct_users": 80, "error_report_count": 120, "first_version_code": 202682061,
+                    "is_new_in_version": True, "issue_uri": "https://play/issue/beta",
+                }],
+                "top_anr_issues": [], "new_issue_count": 1,
+            },
+        ),
+        now=day2,
+    ))
+    assert isinstance(beta_res, InProgress)
+    assert beta_res.updates[0].values["verdict"] == "anomaly"
+    assert any(a["code"].startswith("play_new_issue:crash") for a in beta_res.updates[0].values["anomalies"])
+
+    # 3. Huge fleet (90M) + 16k-user NEW ANR (>= 5,000 absolute safety net) -> Anomaly, blocks Day-2 Done
+    abs_res = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs(
+            "Progress_Beta_100", "100% Beta - Play Store",
+            play={
+                "status": "ok", "track": "beta", "lifecycle_state": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+                "user_perceived_anr_rate_pct": 0.05, "user_perceived_crash_rate_pct": 0.04,
+                "distinct_users": 90_000_000,
+                "top_anr_issues": [{
+                    "type": "APPLICATION_NOT_RESPONDING", "cause": "PhoneFactorApplication.mainProcessInit",
+                    "location": "ANR binder", "distinct_users": 16_000, "error_report_count": 20_000,
+                    "first_version_code": 202675831, "is_new_in_version": True, "issue_uri": "https://play/issue/big",
+                }],
+                "top_crash_issues": [], "new_issue_count": 1,
+            },
+        ),
+        now=day2,
+    ))
+    assert isinstance(abs_res, InProgress)
+    assert any(a["code"].startswith("play_new_issue:anr") for a in abs_res.updates[0].values["anomalies"])
+
+
+

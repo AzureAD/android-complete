@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from orchestrator.authority import OwnStepData
 from orchestrator.step_context import StepContext
-from steps.monitor._ring_bake import BAKE_PARAMETERS, bake_remediation_hint, build_ring_bake
+from steps.monitor._ring_bake import (
+    BAKE_PARAMETERS,
+    bake_remediation_hint,
+    build_ring_bake,
+    make_bake_knowledge,
+)
 from tools import pipelines as P
 from tools.coordinates import coords
 
@@ -42,22 +47,10 @@ def remediation_hint(release_id: str, reason: str, *, connector_error: bool = Fa
     return bake_remediation_hint(STAGE_NAME, STAGE_ID, reason, connector_error=connector_error)
 
 
-KNOWLEDGE = {
-    "summary": "Monitor 25% Production bake for 2 business days and >=15% eligible-pool adoption.",
-    "what": (
-        "Verifies `Progress_Prod_25` completed on `AndroidBuildRelease` (397224), tracks 2 business days "
-        "of bake time and >=15% eligible-pool adoption in Kusto, checks active Sev 0–2 / release-attributed "
-        "IcMs and Google Play vitals/review state, and unlocks `prod_50_play_store`.\n"
-    ),
-    "who": "Automated by Release Console (Auto-Drain) — immediately holds on any blocking IcM, Play rejection, or ANR spike.\n",
-    "where": [
-        "Pipeline: msazure/One AndroidBuildRelease (def 397224, stage `Progress_Prod_25`)",
-        "Signals: Kusto adoption MV (>=15% of 25% eligible pool), IcM (team 78848), Google Play Console (`production` track; requires MSFT VPN)",
-    ],
-    "how": (
-        "No action needed while baking. If adoption is still below 15% after 2 business days, Auto-Drain "
-        "keeps polling (or you can override via **Mark Complete** if approved). If held on an IcM or Play "
-        "alert, run `/release-monitoring-report` from AI Assistance, halt in Play Console if customer-impacting, "
-        "and click **Retry Step** once cleared.\n"
-    ),
-}
+KNOWLEDGE = make_bake_knowledge(
+    ring_label="25% Production",
+    stage_id=STAGE_ID,
+    play_track="production",
+    next_step_label="prod_50_play_store",
+    adoption_rule=">=15% eligible-pool adoption",
+)

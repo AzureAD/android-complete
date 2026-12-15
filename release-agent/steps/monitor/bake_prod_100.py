@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from orchestrator.authority import OwnStepData
 from orchestrator.step_context import StepContext
-from steps.monitor._ring_bake import BAKE_PARAMETERS, bake_remediation_hint, build_ring_bake
+from steps.monitor._ring_bake import (
+    BAKE_PARAMETERS,
+    bake_remediation_hint,
+    build_ring_bake,
+    make_bake_knowledge,
+)
 from tools import pipelines as P
 
 ID = "bake_prod_100"
@@ -39,20 +44,10 @@ def remediation_hint(release_id: str, reason: str, *, connector_error: bool = Fa
     return bake_remediation_hint(STAGE_NAME, STAGE_ID, reason, connector_error=connector_error)
 
 
-KNOWLEDGE = {
-    "summary": "Monitor 100% Production bake for 2 business days before unlocking Phase 7 (Partner Stores).",
-    "what": (
-        "Verifies `Progress_Prod_100` completed on `AndroidBuildRelease` (397224), tracks 2 business days "
-        "at 100% with clean IcM and Play Console health signals, and unlocks Phase 7 (**Partner Stores**).\n"
-    ),
-    "who": "Automated by Release Console (Auto-Drain) — immediately holds on any blocking IcM, Play rejection, or ANR spike.\n",
-    "where": [
-        "Pipeline: msazure/One AndroidBuildRelease (def 397224, stage `Progress_Prod_100`)",
-        "Signals: Kusto adoption MV (informational at 100%), IcM (team 78848), Google Play Console (`production` track; requires MSFT VPN)",
-    ],
-    "how": (
-        "No action needed while baking cleanly. If held on an IcM or Play alert, run "
-        "`/release-monitoring-report` from AI Assistance, investigate or halt in Play Console if "
-        "customer-impacting, and click **Retry Step** once cleared.\n"
-    ),
-}
+KNOWLEDGE = make_bake_knowledge(
+    ring_label="100% Production",
+    stage_id=STAGE_ID,
+    play_track="production",
+    next_step_label="Phase 7 (Partner Stores)",
+    adoption_rule="informational 100% fleet adoption",
+)

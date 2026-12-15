@@ -371,24 +371,32 @@ def render_bake_report_html(
     if play.get("status") == "ok":
         issues_rows = ""
         all_issues = [*(play.get("top_anr_issues") or ()), *(play.get("top_crash_issues") or ())]
-        for iss in all_issues[:12]:
-            new_tag = _pill("anomaly", "NEW") if iss.get("is_new_in_version") else _pill("low_volume", "Existing")
+        for iss in all_issues[:16]:
+            if iss.get("is_new_in_version"):
+                tier = str(iss.get("severity_tier") or "watch").lower()
+                new_tag = _pill("anomaly", "NEW · Anomaly") if tier == "anomaly" else _pill("watch", "NEW · Watch")
+            else:
+                new_tag = _pill("low_volume", "Existing")
+            raw_type = str(iss.get("type") or "").upper()
+            short_type = "ANR" if ("ANR" in raw_type or "NOT_RESPONDING" in raw_type) else ("CRASH" if "CRASH" in raw_type else raw_type)
             loc = escape(str(iss.get("location") or iss.get("cause") or "—"))
             cause = escape(str(iss.get("cause") or ""))
             uri = str(iss.get("issue_uri") or "")
             loc_cell = f'<a href="{escape(uri, quote=True)}" target="_blank">{loc}</a>' if uri else loc
+            imp = iss.get("impact_pct")
+            users_cell = _fmt_int(iss.get("distinct_users")) + (f'<div class="small-muted">{imp:.3f}%</div>' if imp is not None else "")
             issues_rows += (
-                f"<tr><td><code>{escape(str(iss.get('type') or ''))}</code></td>"
+                f"<tr><td><code>{escape(short_type)}</code></td>"
                 f"<td>{new_tag}</td>"
-                f"<td>{loc_cell}<div class='small-muted'>{cause}</div></td>"
-                f"<td class='num'>{_fmt_int(iss.get('distinct_users'))}</td>"
+                f"<td class='wrap-cell'>{loc_cell}<div class='small-muted'>{cause}</div></td>"
+                f"<td class='num'>{users_cell}</td>"
                 f"<td class='num'>{_fmt_int(iss.get('error_report_count'))}</td>"
-                f"<td><code>{escape(str(iss.get('first_version_code') or '—'))}</code></td></tr>"
+                f"<td class='num'><code>{escape(str(iss.get('first_version_code') or '—'))}</code></td></tr>"
             )
         issues_table = (
-            '<table><thead><tr><th>Type</th><th>Origin</th><th>Location / Cause</th>'
-            '<th class="num">Users</th><th class="num">Reports</th><th>First VC</th></tr></thead>'
-            f"<tbody>{issues_rows}</tbody></table>"
+            '<div class="table-wrap"><table><thead><tr><th>Type</th><th>Origin</th><th>Location / Cause</th>'
+            '<th class="num">Users</th><th class="num">Reports</th><th class="num">First VC</th></tr></thead>'
+            f"<tbody>{issues_rows}</tbody></table></div>"
             if issues_rows
             else '<p class="muted">No ANR or Crash errorIssues returned for active version codes.</p>'
         )
@@ -464,9 +472,9 @@ def render_bake_report_html(
             '<section class="card">'
             '<div class="card-head"><h2>🔐 Authenticator Telemetry — All 13 Scenarios (Kusto MVs)</h2>'
             f'<span class="meta"><code>{escape(app_ver)}</code> vs <code>{escape(str(auth_health.get("baseline_version") or base_ver))}</code> ({auth_health.get("window_days", 14)}d)</span></div>'
-            '<table><thead><tr><th>Scenario</th><th>Metric</th><th class="num">Current</th><th class="num">Baseline</th>'
+            '<div class="table-wrap"><table><thead><tr><th>Scenario</th><th>Metric</th><th class="num">Current</th><th class="num">Baseline</th>'
             '<th class="num">Δ pp</th><th class="num">Fail / Err</th><th class="num">Volume</th><th>Status</th></tr></thead>'
-            f"<tbody>{auth_rows}</tbody></table></section>"
+            f"<tbody>{auth_rows}</tbody></table></div></section>"
         )
     else:
         auth_html = (
@@ -498,9 +506,9 @@ def render_bake_report_html(
         )
         movers_html = (
             '<div class="subhead">Top Broker Error-Code Movers inside Authenticator</div>'
-            '<table><thead><tr><th>Error Code</th><th class="num">Current Share</th>'
+            '<div class="table-wrap"><table><thead><tr><th>Error Code</th><th class="num">Current Share</th>'
             '<th class="num">Baseline Share</th><th class="num">Δ pp</th><th class="num">Devices</th></tr></thead>'
-            f"<tbody>{movers_rows}</tbody></table>"
+            f"<tbody>{movers_rows}</tbody></table></div>"
             if movers_rows else ""
         )
         fleet = broker_health.get("fleet")
@@ -573,7 +581,7 @@ def render_bake_report_html(
     if ac_status == "ok":
         ac_new = appcenter.get("new_crashes") or []
         ac_rows = "".join(
-            f"<tr><td><code>{escape(str(c.get('signature') or ''))}</code>"
+            f"<tr><td class='wrap-cell'><code>{escape(str(c.get('signature') or ''))}</code>"
             f"<div class='small-muted'>{escape(str(c.get('message') or ''))}</div></td>"
             f"<td>{_pill('watch' if c.get('is_native') else 'anomaly', 'Native?' if c.get('is_native') else 'New Java')}</td>"
             f"<td class='num'>{_fmt_int(c.get('count'))}</td><td class='num'>{_fmt_int(c.get('devices'))}</td></tr>"
@@ -587,8 +595,8 @@ def render_bake_report_html(
             f'<span><b>Rate Ratio:</b> {appcenter.get("rate_ratio") or "—"}x</span></div>'
             + (
                 '<div class="subhead">Net-New Crash Signatures (anti-joined vs. prior releases)</div>'
-                '<table><thead><tr><th>Signature</th><th>Kind</th><th class="num">Count</th><th class="num">Devices</th></tr></thead>'
-                f"<tbody>{ac_rows}</tbody></table>"
+                '<div class="table-wrap"><table><thead><tr><th>Signature</th><th>Kind</th><th class="num">Count</th><th class="num">Devices</th></tr></thead>'
+                f"<tbody>{ac_rows}</tbody></table></div>"
                 if ac_rows else '<p class="muted">No net-new crash signatures (count ≥ 5) vs. prior releases.</p>'
             )
         )
@@ -629,10 +637,10 @@ def render_bake_report_html(
         '<section class="card">'
         f'<div class="card-head"><h2>⏱ Drain-over-Drain Bake Timeline ({len(history)} drain(s))</h2>'
         '<span class="meta">Updated automatically on every 2h drain</span></div>'
-        '<table><thead><tr><th>Drain Time (UTC)</th><th class="num">Bake</th><th class="num">Adoption</th>'
+        '<div class="table-wrap"><table><thead><tr><th>Drain Time (UTC)</th><th class="num">Bake</th><th class="num">Adoption</th>'
         '<th class="num">Play ANR</th><th class="num">Play Crash</th><th class="num">IcMs</th>'
         '<th class="num">Anom / Deg</th><th>Verdict</th></tr></thead>'
-        f"<tbody>{hist_rows or '<tr><td colspan=8 class=muted>No drains recorded yet.</td></tr>'}</tbody></table>"
+        f"<tbody>{hist_rows or '<tr><td colspan=8 class=muted>No drains recorded yet.</td></tr>'}</tbody></table></div>"
         "</section>"
     )
 
@@ -666,7 +674,9 @@ def render_bake_report_html(
   .kpi-lbl {{ font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); font-weight:600; }}
   .kpi-val {{ font-size:21px; font-weight:700; margin:4px 0 2px; }}
   .kpi-sub {{ font-size:11.5px; color:var(--muted); }}
-  .card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px 18px; margin-bottom:16px; }}
+  .card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px 18px; margin-bottom:16px; min-width:0; }}
+  .table-wrap {{ width:100%; overflow-x:auto; }}
+  .wrap-cell {{ overflow-wrap:anywhere; word-break:break-word; }}
   .card-danger {{ border-color:rgba(239,68,68,.55); background:rgba(239,68,68,.07); }}
   .card-degraded {{ border-color:rgba(249,115,22,.5); background:rgba(249,115,22,.07); }}
   .card-warn {{ border-color:rgba(245,158,11,.45); background:rgba(245,158,11,.06); }}
