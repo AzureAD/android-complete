@@ -824,17 +824,56 @@ def test_unified_signals_play_issues_kusto_health_and_appcenter(tmp_path):
     # 1. Play errorIssues (tags net-new via firstAppVersion) & reviews
     def fake_play_http(url, **_kw):
         if "errorIssues:search" in url:
+            if "versionCode" in url:
+                # Google Play scopes `firstAppVersion` to the filter on version-filtered calls
+                return (200, {
+                    "errorIssues": [
+                        {
+                            "type": "CRASH",
+                            "cause": "NullPointerException",
+                            "location": "com.azure.authenticator.Main.onCreate",
+                            "distinctUsers": "42",
+                            "errorReportCount": "55",
+                            "firstAppVersion": {"versionCode": "202660004"},
+                            "lastAppVersion": {"versionCode": "202660004"},
+                            "issueUri": "https://play.google.com/console/issue/new1",
+                        },
+                        {
+                            "type": "CRASH",
+                            "cause": "Hilt.SwitchingProvider.get0",
+                            "location": "ANR binder",
+                            "distinctUsers": "14010",
+                            "errorReportCount": "14539",
+                            "firstAppVersion": {"versionCode": "202660004"},
+                            "lastAppVersion": {"versionCode": "202660004"},
+                            "issueUri": "https://play.google.com/console/issue/old1",
+                        },
+                    ]
+                }, "")
+            # Unfiltered call reveals true historical firstAppVersion
             return (200, {
-                "errorIssues": [{
-                    "type": "CRASH",
-                    "cause": "NullPointerException",
-                    "location": "com.azure.authenticator.Main.onCreate",
-                    "distinctUsers": "42",
-                    "errorReportCount": "55",
-                    "firstAppVersion": {"versionCode": "202660004"},
-                    "lastAppVersion": {"versionCode": "202660004"},
-                    "issueUri": "https://play.google.com/console/issue/1",
-                }]
+                "errorIssues": [
+                    {
+                        "type": "CRASH",
+                        "cause": "Hilt.SwitchingProvider.get0",
+                        "location": "ANR binder",
+                        "distinctUsers": "16749",
+                        "errorReportCount": "20000",
+                        "firstAppVersion": {"versionCode": "202371743"},
+                        "lastAppVersion": {"versionCode": "202660004"},
+                        "issueUri": "https://play.google.com/console/issue/old1",
+                    },
+                    {
+                        "type": "CRASH",
+                        "cause": "NullPointerException",
+                        "location": "com.azure.authenticator.Main.onCreate",
+                        "distinctUsers": "42",
+                        "errorReportCount": "55",
+                        "firstAppVersion": {"versionCode": "202660004"},
+                        "lastAppVersion": {"versionCode": "202660004"},
+                        "issueUri": "https://play.google.com/console/issue/new1",
+                    },
+                ]
             }, "")
         if "/reviews" in url:
             return (200, {
@@ -856,7 +895,11 @@ def test_unified_signals_play_issues_kusto_health_and_appcenter(tmp_path):
     code, issues, _ = PC.fetch_error_issues(
         "com.azure.authenticator", "tok", issue_type="CRASH", version_codes=[202660004], http_fn=fake_play_http
     )
-    assert code == 200 and len(issues) == 1 and issues[0]["is_new_in_version"] is True
+    assert code == 200 and len(issues) == 2
+    by_uri = {i["issue_uri"]: i for i in issues}
+    assert by_uri["https://play.google.com/console/issue/new1"]["is_new_in_version"] is True
+    assert by_uri["https://play.google.com/console/issue/old1"]["is_new_in_version"] is False
+    assert by_uri["https://play.google.com/console/issue/old1"]["first_version_code"] == 202371743
     revs = PC.fetch_recent_reviews("com.azure.authenticator", "tok", version_codes=[202660004], http_fn=fake_play_http)
     assert revs["status"] == "ok" and revs["low_star_count"] == 1 and revs["version_matched"] == 1
 

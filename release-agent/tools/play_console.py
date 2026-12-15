@@ -625,35 +625,10 @@ def fetch_vitals_rates(
     return (200, result, "")
 
 
-def fetch_error_issues(
-    package_name: str,
-    access_token: str,
-    *,
-    issue_type: str = "ANR",
-    version_codes: list[int] | None = None,
-    top: int = 8,
-    timeout: int = 30,
-    http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
-) -> tuple[int, list[dict[str, Any]], str]:
-    """Query `playdeveloperreporting/v1beta1` `errorIssues:search` for top ANR or CRASH clusters."""
-    pkg = urllib.parse.quote(package_name, safe="")
-    itype = str(issue_type or "ANR").upper()
-    filters = [f"errorIssueType = {itype}"]
-    vc_set = {int(vc) for vc in (version_codes or ())}
-    if vc_set:
-        vc_expr = " OR ".join(f"versionCode = {vc}" for vc in sorted(vc_set)[:8])
-        filters.append(f"({vc_expr})")
-    qs = urllib.parse.urlencode({
-        "filter": " AND ".join(filters),
-        "orderBy": "distinctUsers desc",
-        "pageSize": str(min(50, max(1, int(top)))),
-    })
-    url = f"{REPORTING_BASE}/apps/{pkg}/errorIssues:search?{qs}"
-    code, body, detail = http_fn(
-        url, method="GET", headers={"Authorization": f"Bearer {access_token}"}, timeout=timeout
-    )
-    if code != 200 or not isinstance(body, dict):
-        return (code, [], detail)
+def _parse_error_issue_rows(
+    body: dict[str, Any],
+    itype: str,
+) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
     for raw in body.get("errorIssues") or ():
         if not isinstance(raw, dict):
@@ -684,9 +659,102 @@ def fetch_error_issues(
             "error_report_count": reports,
             "first_version_code": first_vc,
             "last_version_code": last_vc,
-            "is_new_in_version": bool(first_vc is not None and first_vc in vc_set),
+            "is_new_in_version": False,
             "issue_uri": str(raw.get("issueUri") or ""),
         })
+    return issues
+
+
+def fetch_error_issues(
+    package_name: str,
+    access_token: str,
+    *,
+    issue_type: str = "ANR",
+    version_codes: list[int] | None = None,
+    baseline_version_codes: list[int] | None = None,
+    top: int = 8,
+    timeout: int = 30,
+    http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
+) -> tuple[int, list[dict[str, Any]], str]:
+    """Query `playdeveloperreporting/v1beta1` `errorIssues:search` for top ANR or CRASH clusters.
+
+    Because Google Play scopes `firstAppVersion` to the query's `versionCode` filter,
+    when `version_codes` is provided we cross-reference against an unfiltered query
+    (and optional `baseline_version_codes`) to recover each cluster's true historical
+    `first_version_code` and avoid falsely flagging perennial issues as `NEW`.
+    """
+    pkg = urllib.parse.quote(package_name, safe="")
+    itype = str(issue_type or "ANR").upper()
+    vc_set = {int(vc) for vc in (version_codes or ())}
+
+    def _search(filter_expr: str, page_size: int) -> tuple[int, list[dict[str, Any]], str]:
+        qs = urllib.parse.urlencode({
+            "filter": filter_expr,
+            "orderBy": "distinctUsers desc",
+            "pageSize": str(min(100, max(1, int(page_size)))),
+        })
+        url = f"{REPORTING_BASE}/apps/{pkg}/errorIssues:search?{qs}"
+        c, b, d = http_fn(
+            url, method="GET", headers={"Authorization": f"Bearer {access_token}"}, timeout=timeout
+        )
+        if c != 200 or not isinstance(b, dict):
+            return (c, [], d)
+        return (200, _parse_error_issue_rows(b, itype), "")
+
+    filters = [f"errorIssueType = {itype}"]
+    if vc_set:
+        vc_expr = " OR ".join(f"versionCode = {vc}" for vc in sorted(vc_set)[:8])
+        filters.append(f"({vc_expr})")
+    code, issues, detail = _search(" AND ".join(filters), min(50, max(1, int(top))))
+    if code != 200:
+        return (code, [], detail)
+
+    if vc_set and issues:
+        # 1) Unfiltered query exposes true historical `firstAppVersion` across all versions.
+        hist_by_uri: dict[str, int] = {}
+        hist_by_sig: dict[tuple[str, str], int] = {}
+        u_code, u_issues, _ = _search(f"errorIssueType = {itype}", 100)
+        if u_code == 200:
+            for ui in u_issues:
+                fvc = ui.get("first_version_code")
+                if fvc is None:
+                    continue
+                if ui.get("issue_uri"):
+                    hist_by_uri[ui["issue_uri"]] = fvc
+                sig = (ui.get("cause") or "", ui.get("location") or "")
+                if sig != ("", "") and (sig not in hist_by_sig or fvc < hist_by_sig[sig]):
+                    hist_by_sig[sig] = fvc
+
+        # 2) Optional baseline-version query catches lower-volume pre-existing issues outside top 100.
+        base_uris: set[str] = set()
+        base_sigs: set[tuple[str, str]] = set()
+        bvc_set = {int(vc) for vc in (baseline_version_codes or ())} - vc_set
+        if bvc_set:
+            bvc_expr = " OR ".join(f"versionCode = {vc}" for vc in sorted(bvc_set)[:8])
+            b_code, b_issues, _ = _search(f"errorIssueType = {itype} AND ({bvc_expr})", 100)
+            if b_code == 200:
+                for bi in b_issues:
+                    if bi.get("issue_uri"):
+                        base_uris.add(bi["issue_uri"])
+                    sig = (bi.get("cause") or "", bi.get("location") or "")
+                    if sig != ("", ""):
+                        base_sigs.add(sig)
+
+        min_cur_vc = min(vc_set)
+        for iss in issues:
+            uri = iss.get("issue_uri") or ""
+            sig = (iss.get("cause") or "", iss.get("location") or "")
+            true_first = hist_by_uri.get(uri)
+            if true_first is None:
+                true_first = hist_by_sig.get(sig)
+            if true_first is not None:
+                iss["first_version_code"] = true_first
+                iss["is_new_in_version"] = bool(true_first in vc_set)
+            elif uri in base_uris or sig in base_sigs:
+                iss["is_new_in_version"] = False
+            else:
+                fvc = iss.get("first_version_code")
+                iss["is_new_in_version"] = bool(fvc is not None and fvc in vc_set and fvc >= min_cur_vc)
     return (200, issues, "")
 
 
@@ -880,20 +948,6 @@ def collect_play_signals(
             limit = int(top_issues if top_issues is not None else coords.monitoring("play_top_issues"))
         except KeyError:
             limit = 8
-        anr_iss_code, anr_issues, _ = fetch_error_issues(
-            pkg, token, issue_type="ANR", version_codes=v_codes, top=limit, timeout=timeout, http_fn=http_fn
-        )
-        crash_iss_code, crash_issues, _ = fetch_error_issues(
-            pkg, token, issue_type="CRASH", version_codes=v_codes, top=limit, timeout=timeout, http_fn=http_fn
-        )
-        out["top_anr_issues"] = anr_issues if anr_iss_code == 200 else []
-        out["top_crash_issues"] = crash_issues if crash_iss_code == 200 else []
-        out["new_issue_count"] = sum(
-            1 for iss in (*out["top_anr_issues"], *out["top_crash_issues"]) if iss.get("is_new_in_version")
-        )
-        out["reviews"] = fetch_recent_reviews(
-            pkg, token, version_codes=v_codes, timeout=min(timeout, 20), http_fn=http_fn
-        )
         base_codes = (t_data or {}).get("baseline_version_codes") or []
         base_rel_name = (t_data or {}).get("baseline_release_name")
         # On Beta/Alpha tracks, last month's GA baseline usually lives on `production`.
@@ -914,6 +968,34 @@ def collect_play_signals(
                 if set(prod_codes) != set(v_codes or ()):
                     base_codes = prod_codes
                     base_rel_name = p_data.get("release_name")
+        anr_iss_code, anr_issues, _ = fetch_error_issues(
+            pkg,
+            token,
+            issue_type="ANR",
+            version_codes=v_codes,
+            baseline_version_codes=base_codes,
+            top=limit,
+            timeout=timeout,
+            http_fn=http_fn,
+        )
+        crash_iss_code, crash_issues, _ = fetch_error_issues(
+            pkg,
+            token,
+            issue_type="CRASH",
+            version_codes=v_codes,
+            baseline_version_codes=base_codes,
+            top=limit,
+            timeout=timeout,
+            http_fn=http_fn,
+        )
+        out["top_anr_issues"] = anr_issues if anr_iss_code == 200 else []
+        out["top_crash_issues"] = crash_issues if crash_iss_code == 200 else []
+        out["new_issue_count"] = sum(
+            1 for iss in (*out["top_anr_issues"], *out["top_crash_issues"]) if iss.get("is_new_in_version")
+        )
+        out["reviews"] = fetch_recent_reviews(
+            pkg, token, version_codes=v_codes, timeout=min(timeout, 20), http_fn=http_fn
+        )
         if base_codes and set(base_codes) != set(v_codes or ()):
             bv_code, bv_data, _ = fetch_vitals_rates(
                 pkg,
