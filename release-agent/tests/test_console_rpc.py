@@ -1067,8 +1067,8 @@ def test_board_snapshot_aligns_structured_remediation_with_available_actions():
 
     im_rem = by_p4["integ_prs_merged"]["remediation"]
     assert im_rem["category"] == "prs_unmerged"
-    assert [a["id"] for a in im_rem["actions"]] == ["open_link", "retry_step"]
-    assert im_rem["actions"][0]["url"] == "https://github.com/AzureAD/msal/pull/12"
+    assert im_rem["waiting"] is True
+    assert im_rem["actions"] == []
 
 
 def test_board_snapshot_top_card_release_prs_tracks_open_and_merged():

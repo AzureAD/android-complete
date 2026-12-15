@@ -47,6 +47,7 @@ class RemediationSpec:
     cli_hint: str = ""
     external_url: str = ""
     external_label: str = ""
+    waiting: bool = False
 
 
 def _is_connector_error(low: str, tool: Optional[str]) -> bool:
@@ -166,6 +167,7 @@ def step_remediation(
         "headline": spec.headline,
         "steps": list(spec.steps),
         "actions": actions,
+        "waiting": bool(spec.waiting),
         "how_to_fix": _legacy_how_to_fix(spec, clean_reason),
         "complete_manually_command": (
             f"complete-manually --release {rid} --phase {phase_id} --step {step_id} "

@@ -3408,7 +3408,8 @@ export class ReleasesController {
     const inlineActionsHtml = remedActions.length
       ? `<div class="remed-actions">${remedActions.map(renderActionButton).filter(Boolean).join('')}</div>`
       : '';
-    const cardHasAiCta = remedActions.some((a) => a && a.id === 'diagnose_ai');
+    const isWaitingHold = Boolean(remed?.waiting);
+    const cardHasAiCta = isWaitingHold || remedActions.some((a) => a && a.id === 'diagnose_ai');
 
     const manualOverrideDetailsHtml = (topRule = false) => `
       <details style="${
@@ -3460,10 +3461,11 @@ export class ReleasesController {
       if (remed && (remed.headline || remed.how_to_fix || (Array.isArray(remed.steps) && remed.steps.length))) {
         const remedSteps = Array.isArray(remed.steps) ? remed.steps.filter(Boolean) : [];
         const headline = remed.headline || remed.how_to_fix || '';
+        const cardHeading = isWaitingHold ? '⏳ Waiting' : '🛠 Action Required';
         return `
           <div class="card remed-card">
             <div class="card-title" style="color:var(--warning)">
-              <span>🛠 Action Required${remed.system ? ` · ${formatInlineText(remed.system)}` : ''}</span>
+              <span>${cardHeading}${remed.system ? ` · ${formatInlineText(remed.system)}` : ''}</span>
             </div>
             ${headline ? `<div class="remed-headline">${formatInlineText(headline)}</div>` : ''}
             ${

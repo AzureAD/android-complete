@@ -206,10 +206,11 @@ def remediation_hint(release_id: str, reason: str, *, connector_error: bool = Fa
             system="Freeze & Release-Integration Pull Requests",
             headline=headline,
             steps=(
-                "Open each unmerged PR from the links below, resolve any conflicts, get approvals, and complete the merges.",
-                "Click **Retry Step** once all PRs are merged (Auto-Drain also re-checks automatically).",
+                "Open each unmerged PR from **Release PRs** (top card) or **Latest Activity** below, resolve any conflicts, get approvals, and merge.",
+                "Auto-Drain checks merge status automatically and will advance once all PRs are merged (or click **▶ Drain Ready Steps** to re-check right away).",
             ),
-            recommended_actions=("open_link", "retry_step"),
+            recommended_actions=(),
+            waiting=True,
         )
     return RemediationSpec(
         category="domain_blocker",
