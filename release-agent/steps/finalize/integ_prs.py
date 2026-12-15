@@ -57,17 +57,17 @@ CONFIG = {
     "common": {
         "name": "common", "dir": "common", "tool": "gh",
         "gh_repo": "AzureAD/microsoft-authentication-library-common-for-android",
-        "target": "dev", "labels": ["skip-coverage-check", "Skip-Consumers-Check"],
+        "target": "dev", "labels": ["skip-coverage-check", "Skip-Consumers-Check", "changelog:none"],
     },
     "msal": {
         "name": "msal", "dir": "msal", "tool": "gh",
         "gh_repo": "AzureAD/microsoft-authentication-library-for-android",
-        "target": "dev", "labels": ["skip-coverage-check"],
+        "target": "dev", "labels": ["skip-coverage-check", "changelog:none"],
     },
     "broker": {
         "name": "broker", "dir": "broker", "tool": "gh",
         "gh_repo": "msft.ghe.com/security/ad-accounts-for-android",
-        "target": "dev", "labels": ["skip-coverage-check"],
+        "target": "dev", "labels": ["skip-coverage-check", "changelog:none"],
     },
     "authenticator": {
         "name": "authenticator", "dir": "authenticator", "tool": "ado",
@@ -135,8 +135,16 @@ def _title(kind, version):
             else f"Working/release/{version}")
 
 def pr_body(repo_key, kind, br, pbi_id):
-    """PR description skeleton (owner fills details later). Includes the shared PBI ref."""
-    ab = f"\nAB#{pbi_id}\n" if pbi_id else "\n"
+    """PR description skeleton (owner fills details later). Includes the shared PBI ref:
+    `AB#<id>` on GitHub/GHE PRs and `WIClose: <ado-url>/_workitems/edit/<id>` on ADO PRs."""
+    is_ado = (CONFIG.get(repo_key) or {}).get("tool") == "ado"
+    if pbi_id and is_ado:
+        pbi_url = f"{PL.ENGINEERING_ORG.rstrip('/')}/{PL.ENGINEERING_PROJECT}/_workitems/edit/{pbi_id}"
+        ab = f"\nWIClose: {pbi_url}\n"
+    elif pbi_id:
+        ab = f"\nAB#{pbi_id}\n"
+    else:
+        ab = "\n"
     if kind == "integration":
         what = (f"Merge `{br['ri']}` into `{br['target']}` to bring this release's version "
                 f"+ changelog back. build.gradle changes are reverted so `{br['target']}` "
@@ -388,7 +396,8 @@ KNOWLEDGE = {'summary': 'Auto-open the 8 release integration/freeze PRs across t
         'When it looks right, run `create-integration-prs --release <id> --execute` to create '
         'the PBI, edit the RI branches, and open the PRs. Idempotent: an existing open PR '
         'head->base is reused (labels ensured), never duplicated. Labels: skip-coverage-check '
-        'on all github/GHE PRs; common also gets Skip-Consumers-Check. Rehearse safely with '
+        'and changelog:none on all github/GHE PRs; common also gets Skip-Consumers-Check. '
+        'Authenticator ADO PRs include `WIClose: <PBI URL>`. Rehearse safely with '
         "`step_defaults` (`versions`/`branches`/`repos`/`pbi`).\n",
  'consequences': '--execute is a WRITE: it creates a real PBI, PUSHES commits to the '
                  'release-integration branches (fast-forward only, never force), and opens '

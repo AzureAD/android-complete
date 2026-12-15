@@ -335,9 +335,15 @@ def test_integ_prs_plan_computes_8_prs_offline():
     # authenticator integration targets 'working', not 'dev', with hyphenated WR prefix
     auth = by["authenticator"]["prs"]
     assert auth[1]["base"] == "working" and auth[0]["head"] == "working-release/9.9.9"
-    # labels: common gets both; msal/broker just skip-coverage-check
-    assert set(by["common"]["labels"]) == {"skip-coverage-check", "Skip-Consumers-Check"}
-    assert by["msal"]["labels"] == ["skip-coverage-check"]
+    # labels: all github/GHE repos get skip-coverage-check + changelog:none; common also gets Skip-Consumers-Check
+    assert set(by["common"]["labels"]) == {"skip-coverage-check", "Skip-Consumers-Check", "changelog:none"}
+    assert set(by["msal"]["labels"]) == {"skip-coverage-check", "changelog:none"}
+    assert set(by["broker"]["labels"]) == {"skip-coverage-check", "changelog:none"}
+    # ADO PR body uses WIClose URL for the PBI; GitHub PR body uses AB#<id>
+    auth_body = S.pr_body("authenticator", "freeze", auth[0] | {"wr": "working-release/9.9.9", "r": "release/9.9.9"}, "3852055")
+    assert "WIClose: https://identitydivision.visualstudio.com/Engineering/_workitems/edit/3852055" in auth_body
+    gh_body = S.pr_body("msal", "freeze", {"wr": "working/release/8.4.2", "r": "release/8.4.2"}, "3852055")
+    assert "\nAB#3852055\n" in gh_body and "WIClose:" not in gh_body
     # RI analysis separates the human conflict (changelog) from the build.gradle revert
     ri = msal[1]["ri_analysis"]
     assert ri["behind_target"] == 3 and ri["gradle_to_revert"] == ["msal/build.gradle"]
