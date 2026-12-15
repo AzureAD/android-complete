@@ -30,10 +30,26 @@ def cmd_create_oneauth_common_pr(args):
             progress.prepare()
             print(json.dumps(W.preview(orch, "finalize", S.ID, planner()), indent=2))
             return 0
-        authorization = W.authorize(
-            args, orch, "finalize", S.ID, planner,
-            auto_approved_by="oneauth-common-automation", progress=progress)
-        summary = execute_oneauth(authorization)
+        authorization = None
+        max_attempts = 2 if getattr(args, "auto_approve", False) else 1
+        for attempt in range(max_attempts):
+            try:
+                authorization = W.authorize(
+                    args, orch, "finalize", S.ID, planner,
+                    auto_approved_by="oneauth-common-automation", progress=progress)
+                summary = execute_oneauth(authorization)
+                break
+            except ValueError as drift_exc:
+                # If OneAuth `dev` moved during auto-approved planning/push before any operation
+                # wrote externally, cleanly re-plan once against the new tip.
+                if (
+                    attempt + 1 < max_attempts
+                    and "branch changed after review" in str(drift_exc).lower()
+                    and not (progress and progress.operations)
+                ):
+                    authorization = None
+                    continue
+                raise
     except Exception as exc:
         summary = f"oneauth_common_pr: {exc}"
         if authorization is not None:

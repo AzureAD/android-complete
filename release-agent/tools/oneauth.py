@@ -228,7 +228,21 @@ def resolve_managed_conflict(
 
 
 # ============================ REST helpers ============================
+_TOKEN_CACHE: dict[str, object] = {"token": None, "expires_at": 0.0}
+_TOKEN_TTL_SEC = 300.0
+
+
+def _clear_token_cache() -> None:
+    _TOKEN_CACHE["token"] = None
+    _TOKEN_CACHE["expires_at"] = 0.0
+
+
 def _token(timeout=60):
+    import time as _time
+    now = _time.monotonic()
+    cached = _TOKEN_CACHE.get("token")
+    if isinstance(cached, str) and cached and now < float(_TOKEN_CACHE.get("expires_at") or 0.0):
+        return cached
     az = shutil.which("az")
     if az is None:
         return None
@@ -236,7 +250,11 @@ def _token(timeout=60):
         r = subprocess.run([az, "account", "get-access-token", "--resource", _ADO_RESOURCE,
                             "--query", "accessToken", "-o", "tsv"],
                            capture_output=True, text=True, timeout=timeout, encoding="utf-8")
-        return (r.stdout or "").strip() or None
+        tok = (r.stdout or "").strip() or None
+        if tok:
+            _TOKEN_CACHE["token"] = tok
+            _TOKEN_CACHE["expires_at"] = now + _TOKEN_TTL_SEC
+        return tok
     except (subprocess.TimeoutExpired, OSError):
         return None
 
@@ -272,6 +290,8 @@ def read_text(path: str, ref: str, ref_type: str = "branch", timeout=60, *, repo
     try:
         raw = urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8")
     except Exception as e:  # noqa: BLE001
+        if getattr(e, "code", None) == 401:
+            _clear_token_cache()
         return (False, None, f"read {path}@{ref} failed: {e}")
     try:
         item = json.loads(raw)

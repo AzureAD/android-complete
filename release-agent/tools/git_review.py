@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -25,12 +26,17 @@ def object_id(value):
     return value
 
 
+@lru_cache(maxsize=256)
+def _check_branch_ref_format(value: str) -> bool:
+    result = subprocess.run(["git", "check-ref-format", "refs/heads/" + value],
+                            capture_output=True, env=_environment())
+    return result.returncode == 0
+
+
 def branch(value):
     if not isinstance(value, str) or not value or value.startswith("-"):
         raise ValueError("Invalid Git branch")
-    result = subprocess.run(["git", "check-ref-format", "refs/heads/" + value],
-                            capture_output=True, env=_environment())
-    if result.returncode:
+    if not _check_branch_ref_format(value):
         raise ValueError("Invalid Git branch: " + value)
     return value
 
@@ -103,11 +109,16 @@ def ensure_repository(root, *, remote: str | None = None) -> Path:
     """Resolve an existing local checkout/bare repo, or bootstrap a managed bare cache when absent."""
     candidate = Path(root).resolve()
     if candidate.is_dir():
-        is_bare = _git(candidate, "rev-parse", "--is-bare-repository").decode().strip() == "true"
-        if not is_bare:
-            top = _git(candidate, "rev-parse", "--show-toplevel").decode().strip()
-            if Path(top).resolve() != candidate:
-                raise ValueError("Repository directory must be its own checkout root")
+        try:
+            lines = _git(candidate, "rev-parse", "--is-bare-repository", "--show-toplevel").decode().splitlines()
+            if len(lines) >= 2 and lines[0].strip() == "false":
+                if Path(lines[1].strip()).resolve() != candidate:
+                    raise ValueError("Repository directory must be its own checkout root")
+                return candidate
+        except ValueError:
+            is_bare = _git(candidate, "rev-parse", "--is-bare-repository").decode().strip() == "true"
+            if not is_bare:
+                raise
         return candidate
     if not remote:
         raise ValueError(f"Repository directory does not exist and no remote URI was provided: {candidate}")
@@ -170,11 +181,20 @@ def remote_identity(remote):
 
 def remote_url(root):
     env = _environment(isolated=False)
-    url = _git(root, "remote", "get-url", "--push", "origin", env=env).decode().strip()
-    fetch_url = _git(root, "remote", "get-url", "origin", env=env).decode().strip()
-    all_urls = _git(root, "remote", "get-url", "--push", "--all", "origin", env=env).decode().splitlines()
-    if not url or url != fetch_url or all_urls != [url]:
+    lines = _git(root, "remote", "-v", env=env).decode().splitlines()
+    fetch_urls: list[str] = []
+    push_urls: list[str] = []
+    for line in lines:
+        if not line.startswith("origin\t"):
+            continue
+        rest = line[len("origin\t"):]
+        if rest.endswith(" (fetch)"):
+            fetch_urls.append(rest[:-len(" (fetch)")])
+        elif rest.endswith(" (push)"):
+            push_urls.append(rest[:-len(" (push)")])
+    if len(fetch_urls) != 1 or not fetch_urls[0] or push_urls != fetch_urls:
         raise ValueError("Origin must have one matching fetch/push URL")
+    url = fetch_urls[0]
     remote_identity(url)
     return url
 
@@ -203,14 +223,18 @@ def _objects_ready(work: Path, oids: tuple[str, ...], env: dict[str, str], *, sh
 
 def _resolve_author(root: Path, fallback_email: str | None = None) -> tuple[str, str]:
     cfg_env = _environment(isolated=False)
+    name = ""
+    email = ""
     try:
-        name = _git(root, "config", "user.name", env=cfg_env).decode().strip()
+        out = _git(root, "config", "--get-regexp", r"^user\.(name|email)$", env=cfg_env).decode()
+        for line in out.splitlines():
+            k, _, v = line.partition(" ")
+            if k == "user.name":
+                name = v.strip()
+            elif k == "user.email":
+                email = v.strip()
     except ValueError:
-        name = ""
-    try:
-        email = _git(root, "config", "user.email", env=cfg_env).decode().strip()
-    except ValueError:
-        email = ""
+        pass
     if not name:
         name = "Release Orchestrator"
     if not email:
@@ -228,10 +252,13 @@ def scratch(root, *, remote: str | None = None, refs: tuple[str, ...] = (), oids
     path = parent / (".write-review-" + uuid.uuid4().hex)
     path.mkdir()
     try:
-        fmt = _git(root, "rev-parse", "--show-object-format").decode().strip()
-        shallow = _git(root, "rev-parse", "--is-shallow-repository").decode().strip() == "true"
+        meta = _git(
+            root, "rev-parse", "--show-object-format", "--is-shallow-repository", "--git-path", "objects"
+        ).decode().splitlines()
+        fmt = meta[0].strip()
+        shallow = meta[1].strip() == "true"
+        objects = meta[2].strip()
         _git(path, "init", "--quiet", "--bare", "--template=", "--object-format=" + fmt)
-        objects = _git(root, "rev-parse", "--git-path", "objects").decode().strip()
         root_objects = str((root / objects).resolve())
 
         digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:12]
@@ -320,9 +347,111 @@ def _file(root, entry, env):
             "text": text}
 
 
+def _files_batch(root, entries: list[tuple[str, str, str] | None], env) -> list[dict | None]:
+    """Read many tree entries in ONE `git cat-file --batch` process (instead of N `git.exe` spawns)."""
+    needed_oids: list[str] = []
+    seen_oids: set[str] = set()
+    for entry in entries:
+        if entry is None:
+            continue
+        mode, kind, oid = entry
+        if kind == "commit" and mode == "160000":
+            continue
+        if kind != "blob" or mode not in ("100644", "100755"):
+            raise ValueError("Symlink/submodule/non-regular changed files require human review")
+        if oid not in seen_oids:
+            seen_oids.add(oid)
+            needed_oids.append(oid)
+
+    blobs: dict[str, bytes] = {}
+    if needed_oids:
+        stdin_data = ("\n".join(needed_oids) + "\n").encode("ascii")
+        raw = _git(root, "cat-file", "--batch", env=env, data=stdin_data)
+        pos = 0
+        total = len(raw)
+        for expected_oid in needed_oids:
+            nl = raw.find(b"\n", pos)
+            if nl == -1:
+                raise ValueError(f"Truncated git cat-file --batch header for {expected_oid}")
+            header = raw[pos:nl].decode("ascii")
+            pos = nl + 1
+            parts = header.split()
+            if len(parts) != 3 or parts[1] != "blob":
+                raise ValueError(f"Unexpected git cat-file --batch entry: {header}")
+            size = int(parts[2])
+            if pos + size > total:
+                raise ValueError(f"Truncated git cat-file --batch body for {expected_oid}")
+            blobs[parts[0]] = raw[pos:pos + size]
+            pos += size
+            if pos < total and raw[pos:pos + 1] == b"\n":
+                pos += 1
+
+    out: list[dict | None] = []
+    for entry in entries:
+        if entry is None:
+            out.append(None)
+            continue
+        mode, kind, oid = entry
+        if kind == "commit" and mode == "160000":
+            out.append({"mode": mode, "kind": "commit", "object_id": oid, "base64": None, "text": None})
+            continue
+        data = blobs[oid]
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        out.append({"mode": mode, "object_id": oid, "base64": base64.b64encode(data).decode(),
+                    "text": text})
+    return out
+
+
+def _build_edits_batch(root, old_tree: dict, final_tree: dict, env) -> dict[str, dict]:
+    changed = [p for p in sorted(set(old_tree) | set(final_tree)) if old_tree.get(p) != final_tree.get(p)]
+    if not changed:
+        return {}
+    entries: list[tuple[str, str, str] | None] = []
+    for p in changed:
+        entries.append(old_tree.get(p))
+        entries.append(final_tree.get(p))
+    materialized = _files_batch(root, entries, env)
+    return {
+        p: {"before": materialized[i * 2], "after": materialized[i * 2 + 1]}
+        for i, p in enumerate(changed)
+    }
+
+
+def _existing_oids_batch(root, oids: list[str], env) -> set[str]:
+    if not oids:
+        return set()
+    unique = list(dict.fromkeys(oids))
+    raw = _git(root, "cat-file", "--batch-check", env=env,
+               data=("\n".join(unique) + "\n").encode("ascii"))
+    present: set[str] = set()
+    for line in raw.decode("ascii").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] == "blob":
+            present.add(parts[0])
+    return present
+
+
 def _remove_from_index(root, path, env, oid_length):
     _git(root, "update-index", "-z", "--index-info", env=env,
          data=("0 " + "0" * oid_length + "\t" + path + "\0").encode("utf-8"))
+
+
+def _batch_remove_from_index(root, paths: list[str], env, oid_length: int):
+    if not paths:
+        return
+    zeros = "0" * oid_length
+    payload = "".join(f"0 {zeros}\t{p}\0" for p in paths).encode("utf-8")
+    _git(root, "update-index", "-z", "--index-info", env=env, data=payload)
+
+
+def _batch_add_to_index(root, items: list[tuple[str, str, str]], env):
+    if not items:
+        return
+    payload = "".join(f"{mode} {oid}\t{path}\0" for mode, oid, path in items).encode("utf-8")
+    _git(root, "update-index", "-z", "--index-info", env=env, data=payload)
 
 
 _VNEXT_SPLIT_RE = re.compile(r"(?m)^vNext\n(-{3,})\n")
@@ -497,9 +626,7 @@ def plan_ri(
             _git(work, "update-index", "--add", "--cacheinfo", mode, cl_oid, path, env=env)
         tree = object_id(_git(work, "write-tree", env=env).decode().strip())
         final = _tree(work, tree, env)
-        edits = {p: {"before": _file(work, old.get(p), env),
-                     "after": _file(work, final.get(p), env)}
-                 for p in sorted(set(old) | set(final)) if old.get(p) != final.get(p)}
+        edits = _build_edits_batch(work, old, final, env)
         content = {"tree": tree, "parents": parents, "behind": behind,
                    "merge": "merge-tree" if behind else "none",
                    "resolved_gradle_conflicts": conflicts, "gradle_reverted": reverts,
@@ -633,11 +760,13 @@ def plan_merge_edits(
         merged = _tree(work, merged_tree, env)
 
         def texts(tree):
+            keys = list(paths.keys())
+            entries = [tree.get(paths[k]) for k in keys]
+            materialized = _files_batch(work, entries, env)
             files = {}
-            for key, path in paths.items():
-                entry = _file(work, tree.get(path), env)
+            for key, entry in zip(keys, materialized):
                 if entry is None or entry["text"] is None:
-                    raise ValueError("Missing regular UTF-8 reviewed file: " + path)
+                    raise ValueError("Missing regular UTF-8 reviewed file: " + paths[key])
                 files[key] = entry["text"]
             return files
 
@@ -655,9 +784,7 @@ def plan_merge_edits(
             _git(work, "update-index", "--add", "--cacheinfo", mode, oid, path, env=env)
         tree = object_id(_git(work, "write-tree", env=env).decode().strip())
         final = _tree(work, tree, env)
-        edits = {p: {"before": _file(work, old.get(p), env),
-                     "after": _file(work, final.get(p), env)}
-                 for p in sorted(set(old) | set(final)) if old.get(p) != final.get(p)}
+        edits = _build_edits_batch(work, old, final, env)
         content = {"tree": tree, "merged_tree": merged_tree, "parents": parents,
                    **counts, "merge": "merge-tree" if counts["behind"] else "none",
                    "resolved_conflicts": resolved_conflicts,
@@ -687,10 +814,20 @@ def push_reviewed(root, remote, name, expected_tip, content, validate):
     parent_oids = tuple(content["parents"])
     with scratch(root, remote=remote, refs=(name,), oids=parent_oids) as (work, env):
         _git(work, "read-tree", expected_tip, env=env)
-        # Remove replaced paths first, including file/directory transitions.
-        for path in content["edits"]:
-            _path(path)
-            _remove_from_index(work, path, env, len(expected_tip))
+        edit_paths = [_path(p) for p in content["edits"]]
+        # Remove replaced paths first in a single batched update-index call.
+        _batch_remove_from_index(work, edit_paths, env, len(expected_tip))
+
+        fmt = "sha1" if len(expected_tip) == 40 else "sha256"
+        candidate_blob_oids = [
+            object_id(edit["after"]["object_id"])
+            for edit in content["edits"].values()
+            if edit.get("after") is not None
+            and not (edit["after"].get("kind") == "commit" and edit["after"].get("mode") == "160000")
+        ]
+        present_blobs = _existing_oids_batch(work, candidate_blob_oids, env)
+
+        additions: list[tuple[str, str, str]] = []
         for path, edit in content["edits"].items():
             _path(path)
             after = edit["after"]
@@ -698,12 +835,22 @@ def push_reviewed(root, remote, name, expected_tip, content, validate):
                 if after.get("kind") == "commit" and after.get("mode") == "160000":
                     oid = object_id(after["object_id"])
                 else:
-                    oid = _git(work, "hash-object", "-w", "--stdin", env=env,
-                               data=base64.b64decode(after["base64"], validate=True)).decode().strip()
-                    if oid != after["object_id"]:
-                        raise ValueError("Reviewed blob mismatch")
-                _git(work, "update-index", "--add", "--cacheinfo",
-                     after["mode"], oid, path, env=env)
+                    raw_bytes = base64.b64decode(after["base64"], validate=True)
+                    expected_oid = object_id(after["object_id"])
+                    if expected_oid in present_blobs:
+                        computed = hashlib.new(
+                            fmt, f"blob {len(raw_bytes)}\0".encode("ascii") + raw_bytes
+                        ).hexdigest()
+                        if computed != expected_oid:
+                            raise ValueError("Reviewed blob mismatch")
+                        oid = expected_oid
+                    else:
+                        oid = _git(work, "hash-object", "-w", "--stdin", env=env,
+                                   data=raw_bytes).decode().strip()
+                        if oid != expected_oid:
+                            raise ValueError("Reviewed blob mismatch")
+                additions.append((after["mode"], oid, path))
+        _batch_add_to_index(work, additions, env)
         tree = _git(work, "write-tree", env=env).decode().strip()
         if tree != content["tree"]:
             raise ValueError("Reviewed tree mismatch")
