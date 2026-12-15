@@ -424,6 +424,65 @@ def test_identify_auth_build_explicit_build_id_param_bypasses_open_freeze_pr():
     assert out.updates[0].values["final_auth"]["release_pipeline_run_id"] == "49385801"
 
 
+def test_wiki_payload_renders_manifest_did_split_and_ecs_flight_table():
+    """Verify wiki_payload renders build metadata, Authenticator vs DID clickable PR sections,
+    SDK table (with Common4j), Sign-offs table, and auto-diffed ECS flight table."""
+    from steps.rollout_start import wiki_payload as W
+
+    state = _state()
+    manifest = {
+        "branch": "release/2026/09/10",
+        "target_commit": COMMIT,
+        "baseline_branch": "release/2026/08/10",
+        "baseline_commit": "f" * 40,
+        "reachable_commit_count": 42,
+        "general": [{
+            "id": 17621225,
+            "commit": COMMIT,
+            "title": "Add sections to the account list (AccountListSections flight)",
+            "url": "https://msazure.visualstudio.com/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/17621225",
+            "paths": ["/PhoneFactor/src/EcsFlight.kt", "/PhoneFactor/src/AccountList.kt"],
+        }],
+        "did": [{
+            "id": 17806268,
+            "commit": "e" * 40,
+            "title": "Flight issuance response issuer binding",
+            "url": "https://msazure.visualstudio.com/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/17806268",
+            "paths": ["/PhoneFactor/WalletLibrary/EcsFlight.kt"],
+        }],
+        "flight_changes": {
+            "added": [{"name": "AccountListSections", "key": "AccountListSections", "default": "false"}],
+            "default_changed": [{"name": "OTelEnabled", "key": "OTelEnabled", "previous_default": "false", "default": "true"}],
+        },
+    }
+    ctx = context(state, inputs={
+        "version": {
+            "version": "6.2609.6000",
+            "build_number": "20260910.5",
+            "build_url": "https://msazure.visualstudio.com/One/_build/results?buildId=180500000&view=results",
+            "commit": COMMIT,
+            "branch": "release/2026/09/10",
+            "result": "succeeded",
+            "definition_id": 355246,
+            "finish_time": "2026-09-11T18:00:00Z",
+        },
+        "manifest": manifest,
+    })
+    ok, plan, detail = W.compose_payload(ctx)
+    assert ok, detail
+    md = plan["content"]
+    assert "# App Version\n\n**6.2609.6000** — [Final Authenticator build]" in md
+    assert "- Pipeline: AndroidBuild-1ES (355246)" in md
+    assert "- Completed: September 11, 2026" in md
+    assert "42 reachable commits" in md
+    assert "## Authenticator\n\n- [PR 17621225:" in md
+    assert "## DID / Verified ID\n\n- [PR 17806268:" in md
+    assert "| Common4j | 24.7.0 |" in md
+    assert "| `AccountListSections` | `false` | [PR 17621225]" in md
+    assert "| `OTelEnabled` | `false` | `true` |" in md
+    assert plan["pr_count"] == 2 and plan["did_pr_count"] == 1 and plan["flight_count"] == 2
+
+
 def test_signoff_start_prepares_checked_stage_start():
     ctx = _production_context(_state())
     calls = []

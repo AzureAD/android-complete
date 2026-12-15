@@ -1362,12 +1362,13 @@ def test_wiki_payload_composes_page_and_filters_noise():
         ok, plan, det = W.compose_payload(_context(st))
     assert ok, det
     c = plan["content"]
-    assert "#App Version\n6.2608.5658 [Pipelines - Run 20260824.9]" in c
-    assert "PR 1: Real feature" in c and "LEGO: check in to working" not in c   # noise filtered
-    assert "*   Broker: 16.5.0" in c and "*   Common: 24.6.0" in c and "*   Msal: 8.4.2" in c
-    assert "### Release: August 2026" in c
+    assert "# App Version\n\n**6.2608.5658** — [Final Authenticator build](https://msazure.visualstudio.com/One/_build/results?buildId=177976153&view=results)" in c
+    assert "- Pipeline run number: 20260824.9" in c
+    assert "[PR 1: Real feature](" in c and "LEGO: check in to working" not in c   # noise filtered
+    assert "| Broker | 16.5.0 |" in c and "| Common | 24.6.0 |" in c and "| Common4j | 24.6.0 |" in c and "| MSAL | 8.4.2 |" in c
+    assert "## Release: August 2026" in c
     assert "_Add the Broker release-announcement email title._" in c
-    assert "Expected Feature flags rollouts" in c
+    assert "# Expected Feature Flags Rollouts" in c
     assert plan["page_name"] == "August 2026 Release" and plan["pr_count"] == 1
 
 
@@ -1393,7 +1394,7 @@ def test_wiki_payload_build_reports_create_or_update():
         checks.wiki_page_exists = oe
     assert out.kind == "needs_skill" and out.tool == "create-payload-wiki"
     assert out.payload["plan"]["action"] == "update"
-    assert "#App Version" in out.payload["plan"]["content"]
+    assert "# App Version" in out.payload["plan"]["content"]
     assert "--execute --auto-approve" in out.payload["followup_command"]
 
 

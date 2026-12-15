@@ -230,7 +230,7 @@ def test_wiki_plan_binds_content_target_and_etag(wiki_inputs, monkeypatch):
     plan = wiki.plan_payload_wiki(orch)
     operation = plan.operations[0]
     assert operation.preconditions == {"exists": True, "content": "owner's existing page", "etag": '"etag-7"'}
-    assert operation.content["content"].startswith("#App Version\n6.0.0")
+    assert operation.content["content"].startswith("# App Version\n\n**6.0.0**")
     digest = W.review_hash(orch, "rollout_start", "wiki_payload", plan)
     wiki_inputs["etag"] = '"etag-8"'
     assert W.review_hash(orch, "rollout_start", "wiki_payload", wiki.plan_payload_wiki(orch)) != digest

@@ -339,7 +339,7 @@ def find_final_auth_build(auth_branch, timeout=90, *, build_id=None, commit=None
     if completed_ok and not version:
         return (False, None, f"final Authenticator build {newest.get('id')} has no numeric app "
                              f"version in tags or buildNumber {newest.get('buildNumber')!r}")
-    return (True, {
+    out = {
         "build_id": newest.get("id"),
         "version": version,
         "commit": newest.get("sourceVersion"),
@@ -347,7 +347,13 @@ def find_final_auth_build(auth_branch, timeout=90, *, build_id=None, commit=None
         "status": newest.get("status"),
         "result": newest.get("result"),
         "definition_id": AUTH_RELEASE_APP_DEF,
-    }, "")
+    }
+    raw_branch = str(newest.get("sourceBranch") or "").strip()
+    if raw_branch:
+        out["source_branch"] = raw_branch[len("refs/heads/"):] if raw_branch.startswith("refs/heads/") else raw_branch
+    if newest.get("finishTime"):
+        out["finish_time"] = newest.get("finishTime")
+    return (True, out, "")
 
 
 def _stage_record(records, stage_name=AUTH_SIGNOFF_STAGE_ID):

@@ -250,6 +250,14 @@ def wiki_page_exists(org: str, project: str, wiki: str, path: str,
     return None
 
 
+def _az_utf8_env() -> dict[str, str]:
+    import os as _os
+    env = dict(_os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def create_wiki_page(org: str, project: str, wiki: str, path: str,
                      content: str, timeout: int = 60, *, require_absent: bool = False) -> CheckResult:
     az = shutil.which("az")
@@ -264,9 +272,12 @@ def create_wiki_page(org: str, project: str, wiki: str, path: str,
             fh.write(content)
         cmd = [az, "devops", "wiki", "page", "create", "--path", path,
                "--wiki", wiki, "--org", org, "--project", project,
-               "--file-path", tmp, "--output", "json"]
+               "--file-path", tmp, "--encoding", "utf-8", "--output", "json"]
         try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            out = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout,
+                encoding="utf-8", errors="replace", env=_az_utf8_env(),
+            )
         except subprocess.TimeoutExpired:
             return CheckResult(False, True, f"timeout creating wiki page '{path}'")
         except OSError as e:
@@ -288,35 +299,30 @@ def create_wiki_page(org: str, project: str, wiki: str, path: str,
 
 
 def get_wiki_page(org: str, project: str, wiki: str, path: str, timeout: int = 60):
-    """Read a wiki page's content + ETag. Returns (ok, content, etag, detail). ok is False
-    (with content=None) when the page can't be read; a MISSING page returns ok=False and a
-    detail that contains 'not found' so callers can distinguish absent from error."""
-    az = shutil.which("az")
-    if az is None:
-        return (False, None, None, "az CLI not found")
-    try:
-        out = subprocess.run(
-            [az, "devops", "wiki", "page", "show", "--path", path, "--wiki", wiki,
-             "--org", org, "--project", project, "--include-content", "-o", "json"],
-            capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace",
-        )
-    except subprocess.TimeoutExpired:
-        return (False, None, None, f"timeout reading wiki page '{path}'")
-    except OSError as e:
-        return (False, None, None, f"failed to run az: {e}")
-    if out.returncode != 0:
-        err = (out.stderr or "").strip()
-        low = err.lower()
-        if "could not be found" in low or "notfound" in low or "does not exist" in low:
+    """Read a wiki page's content + ETag via ADO REST (lossless UTF-8 on Windows).
+
+    Returns (ok, content, etag, detail). A missing page returns ok=False with 'not found'
+    in detail so callers can distinguish absent from error.
+    """
+    from urllib.parse import quote
+    from tools import pipelines as _P
+
+    url = (
+        f"{org.rstrip('/')}/{quote(project, safe='')}/_apis/wiki/wikis/"
+        f"{quote(wiki, safe='')}/pages?path={quote(path, safe='')}"
+        "&includeContent=true&api-version=7.1"
+    )
+    ok, data, headers, detail = _P._ado_rest_get_h(url, timeout)
+    if not ok:
+        low = str(detail or "").lower()
+        if "http 404" in low or "could not be found" in low or "notfound" in low or "does not exist" in low:
             return (False, None, None, f"not found: '{path}'")
-        return (False, None, None, (err.splitlines()[-1] if err else "az returned non-zero")[:200])
-    import json as _json
-    try:
-        d = _json.loads(out.stdout or "{}")
-    except ValueError:
-        return (False, None, None, "could not parse az wiki page show output")
-    etag = (d.get("eTag") or d.get("etag") or "").strip().strip('"')
-    content = ((d.get("page") or {}).get("content")) if isinstance(d.get("page"), dict) else d.get("content")
+        return (False, None, None, str(detail or "ADO wiki REST GET failed")[:200])
+    if not isinstance(data, dict):
+        return (False, None, None, "could not parse ADO wiki page response")
+    raw_etag = (headers or {}).get("etag") or (headers or {}).get("ETag") or data.get("eTag") or ""
+    etag = str(raw_etag).strip().strip('"')
+    content = ((data.get("page") or {}).get("content")) if isinstance(data.get("page"), dict) else data.get("content")
     if not isinstance(content, str):
         return (False, None, None, "wiki page response omitted its content")
     return (True, content, etag, "")
@@ -340,7 +346,10 @@ def update_wiki_page(org: str, project: str, wiki: str, path: str, content: str,
                "--org", org, "--project", project, "--version", (etag or "").strip().strip('"'),
                "--file-path", tmp, "--encoding", "utf-8", "--output", "json"]
         try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            out = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout,
+                encoding="utf-8", errors="replace", env=_az_utf8_env(),
+            )
         except subprocess.TimeoutExpired:
             return CheckResult(False, True, f"timeout updating wiki page '{path}'")
         except OSError as e:

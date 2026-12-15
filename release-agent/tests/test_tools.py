@@ -579,6 +579,7 @@ def test_find_final_auth_build_reads_latest_release_branch_build(monkeypatch):
         "status": "completed",
         "result": "succeeded",
         "definition_id": P.AUTH_RELEASE_APP_DEF,
+        "source_branch": "release/2026/09/10",
     }
     assert "--definition-ids" in seen and str(P.AUTH_RELEASE_APP_DEF) in seen
     assert "refs/heads/release/2026/09/10" in seen
