@@ -32,31 +32,23 @@ def build(context: StepContext):
     )
 
 KNOWLEDGE = {'summary': 'Start the Authenticator Release Sign Off stage in pipeline 397224.',
- 'what': 'Locates the Android Build Release run for this Authenticator release in msazure/One '
-         "pipeline 397224 and starts the stage named 'Release Sign Off'. Today the matching "
-         'run is selected by the Authenticator release branch; when pipeline 397224 is '
-         'resource-linked to AndroidBuildBroker1ES, Release Orchestrator prefers the run whose pipeline '
-         'resource matches `state.pipeline_runs.final_auth.authenticator_build_id`.\n',
- 'who': 'Release Orchestrator performs the checked ADO stage-start write. It is not a human approval gate: '
-        'the stage start runs through `start-release-signoff`, which recomputes the target, '
-        'checkpoints the current plan hash and sends one Run-stage request.\n',
- 'where': ['signoff pipeline: msazure/One Android Build Release definition 397224',
-           'stage: Release Sign Off',
+ 'what': 'Locates the verified AndroidBuildRelease (pipeline 397224) run captured by '
+         '`identify_auth_build` (resource-linked to the official `AndroidBuild-1ES` def 355246 '
+         "build via `resourcePipelineRunID`) and starts its 'Release Sign Off' stage.\n",
+ 'who': 'Automated by Release Console (Auto-Drain) — submits a checked ADO stage-start write '
+        'against the pinned `397224` run.\n',
+ 'where': ['signoff pipeline: msazure/One AndroidBuildRelease definition 397224',
+           'stage: Release Sign Off (`Sign_Off`)',
            "release branch: state.versions.authenticator ('release/YYYY/MM/DD')",
-           'future resource match: state.pipeline_runs.final_auth.authenticator_build_id'],
- 'how': 'Run step-action for rollout_start.signoff_start. If it returns the checked follow-up, '
-        'run `start-release-signoff --release <id> --execute --auto-approve --executor '
-        'release-signoff-automation`. The command binds the selected build id, stage identity '
-        "and current stage state before setting the stage state to `pending` (ADO's Run-stage "
-        'operation), then verifies the stage is queued/running. If no matching run or stage is '
-        'found, the step blocks for release-owner investigation instead of starting a '
-        'different run.\n',
- 'consequences': 'A real WRITE to Azure DevOps: it starts the Release Sign Off stage on the '
-                 'selected pipeline-397224 run. An uncertain provider response is recorded as '
-                 'attention and must be inspected before retrying.\n',
- 'faqs': [{'q': 'Why is pipeline 397224 involved if the final Authenticator build came from '
-                '475778?',
-           'a': 'Pipeline 475778 supplies the app build/version evidence. Pipeline 397224 is '
-                'the Release Sign Off pipeline/stage. Once 397224 links to '
-                'AndroidBuildBroker1ES as a resource, Release Orchestrator matches the 397224 run back to the '
-                'captured 475778 build id.'}]}
+           'linked build: state.pipeline_runs.final_auth.authenticator_build_id (def 355246)'],
+ 'how': 'Runs automatically once `identify_auth_build` links the Freeze PR, `AndroidBuild-1ES` '
+        '(355246) build, and `AndroidBuildRelease` (397224) run. If blocked, inspect the linked '
+        '397224 run in `msazure/One` and click **Retry Step**.\n',
+ 'consequences': 'A real WRITE to Azure DevOps: starts the Release Sign Off stage on the '
+                 'verified pipeline-397224 run.\n',
+ 'faqs': [{'q': 'How are pipelines 355246 and 397224 linked?',
+           'a': '`AndroidBuild-1ES` (355246) builds the signed Play Store APK after the Freeze PR '
+                'merges and tags it with the app version (`6.YYYY.xxxx`). `AndroidBuildRelease` '
+                '(397224) auto-triggers from that 355246 run and stamps '
+                '`resourcePipelineRunID=<355246 build ID>`, which `identify_auth_build` verifies '
+                'and pins for all rollout stages.'}]}

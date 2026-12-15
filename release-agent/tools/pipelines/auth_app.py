@@ -196,11 +196,103 @@ def find_auth_ecs_build(auth_branch, timeout=90, *, build_id=None):
                    "status": newest["status"], "result": newest["result"]}, "")
 
 
-def find_final_auth_build(auth_branch, timeout=90, *, build_id=None):
-    """Find/read the final Authenticator build from def 475778 on the release branch.
+def _build_version_from_tags_or_number(build: dict | None) -> str | None:
+    """Extract numeric Authenticator app version (e.g. `6.2611.7583`) from build tags first
+    (how `AndroidBuild-1ES` def 355246 stamps official release builds), falling back to `buildNumber`."""
+    if not isinstance(build, dict):
+        return None
+    for tag in build.get("tags") or ():
+        tok = str(tag or "").strip()
+        if _AUTH_RELEASE_VERSION.match(tok):
+            return tok
+    return _build_number_version(build.get("buildNumber"))
 
-    This is Phase-5 evidence: the latest run on refs/heads/release/YYYY/MM/DD supplies the
-    Authenticator build id, numeric app version (from buildNumber), and built commit.
+
+def _tag_resource_run_ids(build: dict | None) -> list[str]:
+    """Read `resourcePipelineRunID=<id>` build tag stamped by `AndroidRelease.yml` `Tag_Run`."""
+    if not isinstance(build, dict):
+        return []
+    ids: list[str] = []
+    for tag in build.get("tags") or ():
+        s = str(tag or "").strip()
+        if s.lower().startswith("resourcepipelinerunid="):
+            val = s.split("=", 1)[1].strip()
+            if _positive_build_id(val):
+                norm = str(int(val))
+                if norm not in ids:
+                    ids.append(norm)
+    return ids
+
+
+def find_auth_freeze_pr(auth_branch, *, pr_id=None, timeout=60):
+    """Find/read the Authenticator Freeze PR (`working-release/<tok> -> release/<tok>`) in `msazure/One`.
+
+    Returns `(ok, info|None, detail)` where `info` is:
+      `{pr_id, url, status, merge_commit, source_ref, target_ref}`
+    with `status` normalized to `'merged'`, `'open'`, or `'closed'`.
+    """
+    ref = _auth_release_ref(auth_branch)
+    if not ref and pr_id is None:
+        return (False, None, "no authenticator release branch known (run orchestrator_health first)")
+    repo = coords.repo("authenticator")
+    org = str(repo["org"]).rstrip("/")
+    project = str(repo["project"])
+    repo_name = str(repo["name"])
+    base_api = f"{org}/{quote(project, safe='')}/_apis/git/repositories/{quote(repo_name, safe='')}/pullrequests"
+
+    pr = None
+    if pr_id is not None and _positive_build_id(pr_id):
+        ok, data, detail = _pp._ado_rest_get(f"{base_api}/{int(str(pr_id))}?api-version=7.1", timeout)
+        if not ok:
+            hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
+            return (False, None, f"{detail}{hint}")
+        pr = data if isinstance(data, dict) else None
+    else:
+        token = ref[len("refs/heads/release/"):]
+        src_ref = f"refs/heads/working-release/{token}"
+        qs = urlencode({
+            "searchCriteria.sourceRefName": src_ref,
+            "searchCriteria.targetRefName": ref,
+            "searchCriteria.status": "all",
+            "$top": "20",
+            "api-version": "7.1",
+        })
+        ok, data, detail = _pp._ado_rest_get(f"{base_api}?{qs}", timeout)
+        if not ok:
+            hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
+            return (False, None, f"{detail}{hint}")
+        vals = [p for p in ((data or {}).get("value") or []) if isinstance(p, dict) and _positive_build_id(p.get("pullRequestId"))]
+        if vals:
+            completed = [p for p in vals if str(p.get("status") or "").lower() == "completed"]
+            active = [p for p in vals if str(p.get("status") or "").lower() == "active"]
+            pool = completed or active or vals
+            pr = max(pool, key=lambda p: int(p["pullRequestId"]))
+
+    if not pr or not _positive_build_id(pr.get("pullRequestId")):
+        return (True, None, f"no Authenticator Freeze PR found targeting {ref or pr_id}")
+    pid = int(pr["pullRequestId"])
+    raw_status = str(pr.get("status") or "").lower()
+    norm_status = "merged" if raw_status == "completed" else ("open" if raw_status == "active" else "closed")
+    merge_commit = ((pr.get("lastMergeCommit") or {}).get("commitId") or "").strip() or None
+    pr_url = f"{org}/{quote(project, safe='')}/_git/{quote(repo_name, safe='')}/pullrequest/{pid}"
+    return (True, {
+        "pr_id": pid,
+        "url": pr_url,
+        "status": norm_status,
+        "merge_commit": merge_commit,
+        "source_ref": pr.get("sourceRefName"),
+        "target_ref": pr.get("targetRefName"),
+    }, "")
+
+
+def find_final_auth_build(auth_branch, timeout=90, *, build_id=None, commit=None):
+    """Find/read the official final Authenticator build from `AndroidBuild-1ES` (def 355246)
+    on `refs/heads/release/YYYY/MM/DD`.
+
+    When `commit` (the merged Freeze PR's merge commit SHA) is provided, only builds with
+    matching `sourceVersion` are considered (strictly ignoring pre-merge branch-cut runs and
+    `pullRequest` validation runs). Extracts the numeric app version from build tags first
+    (e.g. `6.2611.7583`), falling back to `buildNumber`.
     """
     ref = _auth_release_ref(auth_branch)
     if not ref and build_id is None:
@@ -218,26 +310,34 @@ def find_final_auth_build(auth_branch, timeout=90, *, build_id=None):
         builds = [build or {}]
     else:
         ok, builds, detail = _pp._az_json(
-            ["pipelines", "build", "list", "--definition-ids", str(AUTH_BUILD_DEF),
+            ["pipelines", "build", "list", "--definition-ids", str(AUTH_RELEASE_APP_DEF),
              "--org", AUTH_ORG, "--project", AUTH_PROJECT, "--branch", ref, "--top", "60"], timeout)
         if not ok:
             return (False, None, detail)
-    valid = [b for b in (builds or []) if _positive_build_id(b.get("id"))]
+    valid = [
+        b for b in (builds or [])
+        if _positive_build_id(b.get("id"))
+        and str(b.get("reason") or "").lower() != "pullrequest"
+    ]
+    if commit and build_id is None:
+        want = str(commit).strip().lower()
+        valid = [b for b in valid if str(b.get("sourceVersion") or "").strip().lower() == want]
     if not valid:
-        return (True, None, f"no final Authenticator build found on {ref or 'pinned build'} in def {AUTH_BUILD_DEF}")
+        suffix = f" for commit {str(commit)[:10]}" if commit else ""
+        return (True, None, f"no final Authenticator build found on {ref or 'pinned build'}{suffix} in def {AUTH_RELEASE_APP_DEF}")
     non_canceled = [b for b in valid if str(b.get("result") or "").lower() != "canceled"]
     newest = max(non_canceled or valid, key=lambda item: int(item["id"]))
     if ref and str(newest.get("sourceBranch") or ref) != ref:
         return (False, None, f"final Authenticator build {newest.get('id')} belongs to "
                 f"{newest.get('sourceBranch') or 'an unknown branch'}, not {ref}")
-    version = _build_number_version(newest.get("buildNumber"))
+    version = _build_version_from_tags_or_number(newest)
     completed_ok = (
         str(newest.get("status") or "").lower() == "completed"
         and str(newest.get("result") or "").lower() in ("succeeded", "partiallysucceeded")
     )
     if completed_ok and not version:
         return (False, None, f"final Authenticator build {newest.get('id')} has no numeric app "
-                             f"version in buildNumber {newest.get('buildNumber')!r}")
+                             f"version in tags or buildNumber {newest.get('buildNumber')!r}")
     return (True, {
         "build_id": newest.get("id"),
         "version": version,
@@ -245,6 +345,7 @@ def find_final_auth_build(auth_branch, timeout=90, *, build_id=None):
         "build_number": newest.get("buildNumber"),
         "status": newest.get("status"),
         "result": newest.get("result"),
+        "definition_id": AUTH_RELEASE_APP_DEF,
     }, "")
 
 
@@ -387,13 +488,14 @@ def find_auth_signoff_run(
     build_id=None,
     scan=100,
     stage_name=AUTH_SIGNOFF_STAGE_ID,
+    require_resource_match=False,
 ):
-    """Find the pipeline-397224 run that owns the release's Release Sign Off stage.
+    """Find the pipeline-397224 (`AndroidBuildRelease`) run that owns the release's stages.
 
-    Current pipeline 397224 is a legacy Android Build Release run on the release branch.
-    When it is re-wired to consume AndroidBuildBroker1ES as a pipeline resource, a matching
-    resource build id (the Phase-5 `final_auth` id) takes precedence over the branch-only
-    legacy fallback.
+    Matches `final_auth_build_id` (from `AndroidBuild-1ES`, def 355246) via the build's
+    `resourcePipelineRunID=<id>` tag first, falling back to the pipeline resources API.
+    When `require_resource_match=True` (used by `identify_auth_build`), returns `(True, None, ...)`
+    instead of falling back to an unrelated branch run (e.g. a stale `individualCI` run).
     """
     ref = _auth_release_ref(auth_branch)
     if not ref:
@@ -436,10 +538,12 @@ def find_auth_signoff_run(
     )
     if expected:
         for build in ordered:
-            okr, linked_ids, resource_detail = _resource_build_ids(AUTH_SIGNOFF_DEF, build.get("id"), timeout)
-            if not okr:
-                return (False, None, f"could not read pipeline resources for signoff build "
-                                     f"{build.get('id')} ({resource_detail})")
+            linked_ids = _tag_resource_run_ids(build)
+            if not linked_ids:
+                okr, linked_ids, resource_detail = _resource_build_ids(AUTH_SIGNOFF_DEF, build.get("id"), timeout)
+                if not okr:
+                    return (False, None, f"could not read pipeline resources for signoff build "
+                                         f"{build.get('id')} ({resource_detail})")
             if not linked_ids:
                 continue
             resource_reads += 1
@@ -458,10 +562,10 @@ def find_auth_signoff_run(
             if info is None:
                 return (True, None, f"{stage_name} stage not found on signoff build {build.get('id')}")
             return (True, info, "")
-        if resource_reads:
+        if resource_reads or require_resource_match:
             sample = ", ".join(f"{bid}->{ids}" for bid, ids in resource_mismatches[:5])
-            return (True, None, f"no signoff run resource-linked to final Authenticator build "
-                                f"{expected}; scanned {resource_reads} resource-linked run(s): {sample}")
+            extra = f"; scanned {resource_reads} resource-linked run(s): {sample}" if resource_reads else ""
+            return (True, None, f"no signoff run resource-linked to final Authenticator build {expected}{extra}")
 
     build = ordered[0]
     okt, records, timeline_detail = _pp.get_timeline(AUTH_ORG, AUTH_PROJECT, build.get("id"), timeout)
@@ -1131,4 +1235,4 @@ def create_lightweight_tag(org, project, repo, tag_name, commit, timeout=60):
     why = entry.get("customMessage") or d or "tag ref create rejected"
     return (False, None, why)
 
-__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_ui_suite_rates', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'parse_ecs_flights', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']
+__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_ui_suite_rates', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'parse_ecs_flights', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']

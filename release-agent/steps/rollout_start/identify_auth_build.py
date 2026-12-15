@@ -1,98 +1,288 @@
-"""Identify the final Authenticator build from pipeline 475778 on the release branch."""
+"""Identify and link the 3 final Authenticator release artifacts (Phase 5, rollout_start):
+
+  1. Merged Authenticator Freeze PR (`working-release/YYYY/MM/DD` -> `release/YYYY/MM/DD`),
+  2. Official `AndroidBuild-1ES` (pipeline 355246) CI build for that exact merge commit,
+  3. Auto-triggered `AndroidBuildRelease` (pipeline 397224) run linked via `resourcePipelineRunID`.
+
+Stays `InProgress` (auto-polling) until all 3 linked artifacts exist and match end-to-end.
+"""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from orchestrator.authority import PipelineScope, PipelineSlot
 from orchestrator.evidence import PipelineEvidence
 from orchestrator.outcomes import Blocked, Done, InProgress
-from orchestrator.step_context import StepContext, thaw
-from orchestrator.step_context import MISSING
-from tools.pipelines import auth_build_url
+from orchestrator.step_context import MISSING, StepContext, thaw
+from tools.pipelines import AUTH_RELEASE_APP_DEF, AUTH_SIGNOFF_DEF, auth_build_url
 
 ID = "identify_auth_build"
 KIND = "auto_step"
-NAME = 'Identify final Authenticator build'
-REQUIRED_TOOLS = ('az',)
+NAME = "Identify final Authenticator build & release run"
+REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
 EVIDENCE = (PipelineScope(PipelineSlot.FINAL_AUTH),)
+POLL_IN_MIN = 15
 
 
 @dataclass(frozen=True)
 class BuildParameters:
     build_id: str | None = None
+    release_run_id: str | None = None
 
 
 PARAMETERS = {"build": BuildParameters}
 
-def _branch(context):
+
+def _branch(context: StepContext):
     return (getattr(context.release, "versions", None) or {}).get("authenticator")
 
-def _build_info(context):
+
+def _recorded_freeze_pr(context: StepContext) -> tuple[str | None, str | None]:
+    """Read the Authenticator Freeze PR receipt (`working-release/* -> release/*`) from `finalize.integ_prs`."""
+    try:
+        integ = context.evidence.step("finalize", "integ_prs")
+        data = thaw(integ.data) if integ and integ.data else {}
+    except Exception:  # noqa: BLE001
+        return None, None
+    ops = (data.get("last_write_progress") or {}).get("operations")
+    items = list(ops.values()) if isinstance(ops, Mapping) else (list(ops) if isinstance(ops, list) else [])
+    for op in items:
+        if not isinstance(op, Mapping):
+            continue
+        desc = op.get("descriptor") if isinstance(op.get("descriptor"), Mapping) else op
+        if desc.get("kind") not in ("integration.create", "integration.reuse"):
+            continue
+        target = desc.get("target") or {}
+        if str(target.get("key") or target.get("repo") or "").lower() != "authenticator":
+            continue
+        if not str(target.get("head") or "").startswith("working-release/"):
+            continue
+        receipt = op.get("receipt") or {}
+        pr_id = receipt.get("id")
+        pr_url = str(receipt.get("url") or op.get("candidate") or "").strip() or None
+        if pr_id:
+            return str(pr_id), pr_url
+    return None, None
+
+
+def _resolve_freeze_pr(context: StepContext, branch: str | None, *, build_only_injected: bool):
+    injected = context.input("freeze_pr", MISSING)
+    if injected is not MISSING:
+        return True, injected, ""
+    if build_only_injected:
+        return True, None, ""
+    finder = getattr(context.services.pipelines, "find_auth_freeze_pr", None)
+    if not callable(finder) or not branch:
+        return True, None, ""
+    rec_pr_id, _ = _recorded_freeze_pr(context)
+    try:
+        return finder(branch, pr_id=rec_pr_id)
+    except TypeError:
+        return finder(branch)
+
+
+def _resolve_build_info(context: StepContext, branch: str | None, *, merge_commit: str | None):
     param_bid = getattr(context.parameters, "build_id", None)
     injected = context.input("build", MISSING)
     if param_bid is None and injected is not MISSING:
-        return injected, ""
-    branch = _branch(context)
+        return True, injected, ""
     if not branch and param_bid is None:
-        return None, "no Authenticator release branch on state.versions"
+        return False, None, "no Authenticator release branch on state.versions"
     finder = context.services.pipelines.find_final_auth_build
     if param_bid is not None:
-        ok, info, detail = finder(branch or "", build_id=param_bid)
+        return finder(branch or "", build_id=param_bid)
+    if merge_commit:
+        try:
+            return finder(branch, commit=merge_commit)
+        except TypeError:
+            return finder(branch)
+    return finder(branch)
+
+
+def _resolve_release_run(context: StepContext, branch: str | None, auth_build_id, *, build_only_injected: bool):
+    param_rel_id = getattr(context.parameters, "release_run_id", None)
+    injected = context.input("release_run", MISSING)
+    if param_rel_id is None and injected is not MISSING:
+        return True, injected, ""
+    if build_only_injected:
+        return True, None, ""
+    if not branch and param_rel_id is None:
+        return True, None, ""
+    finder = context.services.pipelines.find_auth_signoff_run
+    kwargs = {"final_auth_build_id": auth_build_id}
+    if param_rel_id is not None:
+        kwargs["build_id"] = param_rel_id
     else:
-        ok, info, detail = finder(branch)
-    if not ok:
-        return None, detail
-    return info, detail
+        kwargs["require_resource_match"] = True
+    try:
+        return finder(branch or "", **kwargs)
+    except TypeError:
+        kwargs.pop("require_resource_match", None)
+        return finder(branch or "", **kwargs)
+
 
 def build(context: StepContext):
-    info, detail = _build_info(context)
     branch = _branch(context)
+    param_bid = getattr(context.parameters, "build_id", None)
+    param_rel_id = getattr(context.parameters, "release_run_id", None)
+    build_only_injected = (
+        param_bid is None
+        and param_rel_id is None
+        and context.input("build", MISSING) is not MISSING
+        and context.input("freeze_pr", MISSING) is MISSING
+        and context.input("release_run", MISSING) is MISSING
+    )
+
+    links: list[dict[str, str]] = []
+
+    # Artifact 1: Merged Authenticator Freeze PR (`working-release/* -> release/*`)
+    ok_pr, pr_info, pr_detail = _resolve_freeze_pr(context, branch, build_only_injected=build_only_injected)
+    if not ok_pr:
+        return Blocked(
+            f"identify_auth_build: could not inspect Authenticator Freeze PR ({pr_detail}). "
+            "Check Azure DevOps connectivity and retry."
+        )
+    merge_commit = None
+    if isinstance(pr_info, Mapping):
+        pr_id = pr_info.get("pr_id")
+        pr_url = str(pr_info.get("url") or "").strip()
+        pr_status = str(pr_info.get("status") or "").lower()
+        if pr_url:
+            links.append({"name": f"Authenticator Freeze PR #{pr_id}" if pr_id else "Authenticator Freeze PR", "url": pr_url})
+        if pr_status and pr_status != "merged":
+            return InProgress(
+                f"identify_auth_build: [1/3] waiting for Authenticator Freeze PR #{pr_id} "
+                f"(status: {pr_status}) to merge into {branch or 'the release branch'} before "
+                f"AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) runs.",
+                poll_in_min=POLL_IN_MIN,
+                links=links,
+            )
+        merge_commit = str(pr_info.get("merge_commit") or "").strip() or None
+
+    # Artifact 2: Official `AndroidBuild-1ES` (def 355246) CI run for the merged Freeze commit
+    ok_b, info, detail = _resolve_build_info(context, branch, merge_commit=merge_commit)
+    if not ok_b:
+        return Blocked(
+            "identify_auth_build: could not inspect final Authenticator build "
+            f"for {branch or 'the release branch'} in pipeline {AUTH_RELEASE_APP_DEF} ({detail}). "
+            "Investigate the release branch/build; the release digest will notify the owner "
+            "by email and Release Console.",
+            links=links,
+        )
     if not info:
+        if isinstance(pr_info, Mapping):
+            sha_note = f" (commit {merge_commit[:10]})" if merge_commit else ""
+            return InProgress(
+                f"identify_auth_build: [1/3] Freeze PR #{pr_info.get('pr_id')} merged{sha_note}; "
+                f"[2/3] waiting for AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) CI build to start on "
+                f"{branch or 'the release branch'}.",
+                poll_in_min=POLL_IN_MIN,
+                links=links,
+            )
         return Blocked(
             "identify_auth_build: no final Authenticator build found for "
-            f"{branch or 'the release branch'} in pipeline 475778 ({detail}). "
+            f"{branch or 'the release branch'} in pipeline {AUTH_RELEASE_APP_DEF} ({detail}). "
             "Investigate the release branch/build; the release digest will notify the owner "
-            "by email and Release Console."
+            "by email and Release Console.",
+            links=links,
         )
+
     bid = info.get("build_id")
-    links = [{"name": "Final Authenticator build", "url": auth_build_url(bid)}] if bid else []
+    ver = info.get("version")
+    bnum = info.get("build_number")
+    if bid:
+        b_label = f"AndroidBuild-1ES #{bid}" + (f" ({ver})" if ver else (f" ({bnum})" if bnum else ""))
+        links.append({"name": b_label, "url": auth_build_url(bid)})
+
     if str(info.get("status") or "").lower() != "completed":
         return InProgress(
-            f"identify_auth_build: final Authenticator build {bid} is "
-            f"{info.get('status') or 'not completed'}; the orchestrator will keep checking.",
-            poll_in_min=30,
+            f"identify_auth_build: [2/3] AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) build #{bid} is "
+            f"{info.get('status') or 'not completed'}; waiting for it to finish and trigger "
+            f"AndroidBuildRelease ({AUTH_SIGNOFF_DEF}).",
+            poll_in_min=POLL_IN_MIN,
             links=links,
         )
     if str(info.get("result") or "").lower() not in ("succeeded", "partiallysucceeded"):
         return Blocked(
-            f"identify_auth_build: final Authenticator build {bid} completed "
+            f"identify_auth_build: AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) build #{bid} completed "
             f"with result={info.get('result') or 'unknown'}; investigate before rollout.",
             links=links,
         )
-    if not bid or not info.get("version") or not info.get("commit"):
+    if not bid or not ver or not info.get("commit"):
         return Blocked(
-            "identify_auth_build: final Authenticator build evidence is incomplete.",
+            "identify_auth_build: final Authenticator build evidence is incomplete "
+            "(need build_id, numeric app version tag, and commit).",
             links=links,
         )
+
+    # Artifact 3: Auto-triggered `AndroidBuildRelease` (def 397224) linked to Artifact 2
+    ok_rel, rel_info, rel_detail = _resolve_release_run(
+        context, branch, bid, build_only_injected=build_only_injected
+    )
+    if not ok_rel:
+        return Blocked(
+            f"identify_auth_build: could not inspect AndroidBuildRelease ({AUTH_SIGNOFF_DEF}) "
+            f"linked to build #{bid} ({rel_detail}).",
+            links=links,
+        )
+    if not build_only_injected and not rel_info:
+        return InProgress(
+            f"identify_auth_build: [2/3] AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) build #{bid} "
+            f"({ver}) succeeded; [3/3] waiting for auto-triggered AndroidBuildRelease "
+            f"({AUTH_SIGNOFF_DEF}) run linked to build #{bid}.",
+            poll_in_min=POLL_IN_MIN,
+            links=links,
+        )
+
+    rel_id = None
+    rel_url = None
+    if isinstance(rel_info, Mapping):
+        rel_id = rel_info.get("build_id")
+        rel_url = str(rel_info.get("url") or (auth_build_url(rel_id) if rel_id else "")).strip() or None
+        if rel_id and rel_url:
+            links.append({"name": f"AndroidBuildRelease #{rel_id}", "url": rel_url})
+        rel_status = str(rel_info.get("status") or "").lower()
+        rel_result = str(rel_info.get("result") or "").lower()
+        if rel_status == "completed" and rel_result in ("failed", "canceled"):
+            return Blocked(
+                f"identify_auth_build: linked AndroidBuildRelease ({AUTH_SIGNOFF_DEF}) run #{rel_id} "
+                f"completed with result={rel_info.get('result')}; investigate before rollout.",
+                links=links,
+            )
+
     runs = thaw(context.evidence.pipeline_runs)
     final_auth = dict(runs.get("final_auth") or {})
     final_auth.update(
-        authenticator_build_id=str(info["build_id"]),
-        authenticator_version=str(info["version"]),
+        authenticator_build_id=str(bid),
+        authenticator_version=str(ver),
         authenticator_commit=str(info["commit"]),
-        authenticator_build_number=str(info.get("build_number") or ""),
+        authenticator_build_number=str(bnum or ""),
         authenticator_resolved_at=context.clock.iso(),
     )
+    if isinstance(pr_info, Mapping) and pr_info.get("pr_id"):
+        final_auth["freeze_pr_id"] = str(pr_info["pr_id"])
+        if pr_info.get("url"):
+            final_auth["freeze_pr_url"] = str(pr_info["url"])
+    if rel_id:
+        final_auth["release_pipeline_run_id"] = str(rel_id)
+        if rel_url:
+            final_auth["release_pipeline_run_url"] = rel_url
     runs["final_auth"] = final_auth
-    url = auth_build_url(info["build_id"])
+
+    parts = [f"AndroidBuild-1ES #{bid} ({ver})"]
+    if isinstance(pr_info, Mapping) and pr_info.get("pr_id"):
+        parts.insert(0, f"Freeze PR #{pr_info['pr_id']}")
+    if rel_id:
+        parts.append(f"AndroidBuildRelease #{rel_id}")
     return Done(
-        f"Identified final Authenticator build {info['build_id']} "
-        f"({info['version']}) on {branch}.",
-        links=[{"name": "Final Authenticator build", "url": url}],
+        f"Linked all release artifacts on {branch}: {' → '.join(parts)}.",
+        links=links,
         updates=(PipelineEvidence(runs),),
     )
+
 
 def evict_evidence(state) -> None:
     pr = getattr(state, "pipeline_runs", None)
@@ -100,18 +290,55 @@ def evict_evidence(state) -> None:
         pr.pop("final_auth", None)
 
 
-KNOWLEDGE = {'summary': 'Capture the final Authenticator build/version from pipeline 475778 on the release '
-            'branch.',
- 'what': 'Finds the latest completed successful AndroidBuildBroker1ES run (pipeline 475778) on '
-         '`state.versions.authenticator` (`release/YYYY/MM/DD`) and records its build id, '
-         'numeric app version, build number and built commit into '
-         '`state.pipeline_runs.final_auth`.\n',
- 'who': 'Release Orchestrator runs it automatically at the start of Phase 5. If no build is found, the step '
-        'blocks for release-owner investigation; the release digest contacts the owner by '
-        'email and Release Console.\n',
- 'where': ['pipeline: msazure/One AndroidBuildBroker1ES definition 475778',
-           "branch: state.versions.authenticator ('release/YYYY/MM/DD')"],
- 'how': "Runs automatically after Freeze PRs merge. It never uses the Release Orchestrator's "
-        'old AuthenticatorBuild tags. It reads the latest run on the release branch, parses the '
-        "numeric app version from the run's build number, and stores it for tag_authenticator, "
-        'wiki_payload and pipeline-397224 rollout stages.\n'}
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "completed with result=" in low:
+        return RemediationSpec(
+            category="pipeline_stage_failed",
+            system="Authenticator Release Build / Pipeline (355246 / 397224)",
+            headline="The official Authenticator release build or linked AndroidBuildRelease run failed.",
+            steps=(
+                "Open the linked Azure DevOps build to inspect the failure.",
+                "Fix or retry the failed build in `msazure/One`, then click **Retry Step**.",
+            ),
+            recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+        )
+    return RemediationSpec(
+        category="domain_blocker",
+        system="Authenticator Release Artifact Chain (Freeze PR → 355246 → 397224)",
+        headline="Could not resolve all 3 linked Authenticator release artifacts.",
+        steps=(
+            "Confirm the Authenticator Freeze PR merged into `release/YYYY/MM/DD`, `AndroidBuild-1ES` (355246) ran for that commit, and `AndroidBuildRelease` (397224) is linked via `resourcePipelineRunID`.",
+            "Click **Retry Step** once available (or run **Diagnose with AI**).",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+    )
+
+
+KNOWLEDGE = {
+    "summary": "Link and verify all 3 Authenticator release artifacts: Freeze PR → AndroidBuild-1ES (355246) → AndroidBuildRelease (397224).",
+    "what": (
+        "Tracks the exact 3-artifact Play Store release chain on `state.versions.authenticator` "
+        "(`release/YYYY/MM/DD`) and stays waiting (`in_flight`) until all 3 linked artifacts exist:\n"
+        "1. **Authenticator Freeze PR** (`working-release/YYYY/MM/DD` → `release/YYYY/MM/DD`) merged (captures exact merge commit).\n"
+        "2. **Official `AndroidBuild-1ES` (pipeline 355246)** CI build for that merge commit (ignores PR-validation builds; captures build ID and numeric app version tag `6.YYYY.xxxx`).\n"
+        "3. **Auto-triggered `AndroidBuildRelease` (pipeline 397224)** run linked via `resourcePipelineRunID=<355246 build ID>` (ignoring any stale `individualCI` run).\n"
+    ),
+    "who": "Automated by Release Console (Auto-Drain) — polls automatically every 15m until all 3 linked artifacts are ready.",
+    "where": [
+        "Build pipeline: msazure/One AndroidBuild-1ES (def 355246)",
+        "Release pipeline: msazure/One AndroidBuildRelease (def 397224)",
+        "Branch: state.versions.authenticator ('release/YYYY/MM/DD')",
+    ],
+    "how": (
+        "No action needed while the Freeze PR is merging or `AndroidBuild-1ES` (355246) / "
+        "`AndroidBuildRelease` (397224) are still running — Auto-Drain polls until all 3 artifacts "
+        "are linked, then unlocks `tag_authenticator`, `wiki_payload`, and `signoff_start` pinned "
+        "to the exact verified `397224` run. If a build fails, fix/retry it in `msazure/One` and "
+        "click **Retry Step**.\n"
+    ),
+}

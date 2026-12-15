@@ -6,20 +6,20 @@ integration setup. Result recording never approves a rollout gate.
 The detailed source/target rules below remain enforced by the checked adapters;
 they are not permission to send or start stages during a status request.
 
-## `identify_auth_build` — final Authenticator build/version capture
+## `identify_auth_build` — 3-artifact linked Authenticator release verification
 
 `rollout_start.identify_auth_build` is the first Phase-5 step (`depends_on: [finalize.integ_prs_merged]`).
-It reads pipeline 475778 (`AndroidBuildBroker1ES`) on `state.versions.authenticator`
-(`release/YYYY/MM/DD`) and records the latest completed successful run into
-`state.pipeline_runs.final_auth`.
+It tracks and verifies all 3 linked Play Store release artifacts on `state.versions.authenticator`
+(`release/YYYY/MM/DD`), staying `InProgress` (auto-polling every 15m) until all 3 exist and match:
+1. **Authenticator Freeze PR** (`working-release/YYYY/MM/DD` → `release/YYYY/MM/DD`) merged (captures exact merge commit SHA).
+2. **Official `AndroidBuild-1ES` (pipeline 355246)** CI run on `release/YYYY/MM/DD` for that exact merge commit (ignores `pullRequest` validation runs; reads numeric app version `6.YYYY.xxxx` from build tags).
+3. **Auto-triggered `AndroidBuildRelease` (pipeline 397224)** run linked to the 355246 build via `resourcePipelineRunID=<355246 build ID>` (strictly rejecting stale `individualCI` 397224 runs).
 
-If no run is found, the step blocks (`RECHECK_WHEN_BLOCKED = True`) for release-owner
-investigation; `release-drainer` re-checks automatically and contacts the owner by
-email and Release Orchestrator. Once `identify_auth_build` completes, three steps become eligible in
-parallel:
-- `tag_authenticator` (auto idempotent git tag on `final_auth.commit`)
+Once all 3 artifacts are linked, `identify_auth_build` records all 3 IDs/URLs into
+`state.pipeline_runs.final_auth` and unlocks three parallel steps:
+- `tag_authenticator` (auto idempotent git tag on `final_auth.authenticator_commit`)
 - `wiki_payload` (`create-payload-wiki` in IdentityWiki)
-- `signoff_start` (`start-release-signoff` on pipeline 397224)
+- `signoff_start` (`start-release-signoff` pinned to `final_auth.release_pipeline_run_id` in pipeline 397224)
 
 ## `signoff_start`, `upload_alpha`, `verify_alpha_uploaded`, `upload_whats_new` — pipeline 397224 stages
 

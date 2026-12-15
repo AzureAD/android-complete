@@ -68,6 +68,7 @@ def production_services(*, status_email=None, status_recipients=None):
             P.get_pipeline_approval,
             LOC.inspect_build, LOC.inspect_pr,
             _query_kusto,
+            P.find_auth_freeze_pr,
         ),
         RepositoryReads(
             PR.remote_branch_exists, PR.gh_find_open_pr, PR.az_find_open_pr,

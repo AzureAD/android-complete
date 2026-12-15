@@ -12,6 +12,12 @@ def final_auth_build_id(context: StepContext):
     final = (context.evidence.pipeline_runs or {}).get("final_auth") or {}
     return final.get("authenticator_build_id")
 
+
+def final_auth_release_run_id(context: StepContext):
+    final = (context.evidence.pipeline_runs or {}).get("final_auth") or {}
+    val = final.get("release_pipeline_run_id")
+    return str(val) if val and str(val).isdigit() else None
+
 def resolve_target(context: StepContext, *, stage_name: str, stage_id: str | None = None, pinned_build_id=None):
     injected = context.input("run", MISSING)
     if injected is not MISSING and injected:
@@ -146,7 +152,7 @@ def resolve_pinned_target(
     fallbacks = _PRIOR_STAGE_FALLBACKS.get(for_step_id or "", ())
     pinned = (
         completed_stage_build_id(context, previous_step_id, fallback_step_ids=fallbacks)
-        if previous_step_id else None
+        if previous_step_id else final_auth_release_run_id(context)
     )
     if require_pin_in_resolve and pinned is None and context.input("run", MISSING) is MISSING:
         return False, None, f"completed {previous_label} evidence has no pipeline-397224 build identity"
@@ -169,7 +175,7 @@ def build_pinned_stage_action(
     fallbacks = _PRIOR_STAGE_FALLBACKS.get(step_id, ())
     pinned = (
         completed_stage_build_id(context, previous_step_id, fallback_step_ids=fallbacks)
-        if previous_step_id else None
+        if previous_step_id else final_auth_release_run_id(context)
     )
     if previous_step_id and pinned is None and context.input("run", MISSING) is MISSING:
         return Blocked(

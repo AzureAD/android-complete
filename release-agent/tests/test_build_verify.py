@@ -1480,6 +1480,7 @@ def test_identify_auth_build_ignores_canceled_over_succeeded_and_attaches_link_o
     assert ok and info["build_id"] == 199 and info["version"] == "6.2611.1234"
 
     # 2. Failed build without numeric buildNumber still surfaces build ID + clickable link.
+    monkeypatch.setattr(P, "_ado_rest_get", lambda url, timeout=60: (True, {"value": []}, ""))
     monkeypatch.setattr(P, "_az_json", lambda args, timeout=60: (True, [
         {"id": 201, "sourceBranch": "refs/heads/release/2026/11/28", "sourceVersion": "c" * 40,
          "buildNumber": "20261128.3", "status": "completed", "result": "failed"},

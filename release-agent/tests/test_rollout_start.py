@@ -163,12 +163,166 @@ def test_identify_auth_build_blocks_when_no_run_found():
     ctx = _production_context(_state())
     pipelines = replace(
         ctx.services.pipelines,
-        find_final_auth_build=lambda branch: (True, None, "no run on release branch"),
+        find_auth_freeze_pr=lambda branch, **kwargs: (True, None, "no freeze PR"),
+        find_final_auth_build=lambda branch, **kwargs: (True, None, "no run on release branch"),
     )
     result = identify_auth_build.build(replace(ctx, services=replace(ctx.services, pipelines=pipelines)))
     assert isinstance(result, Blocked)
     assert "no final Authenticator build found" in result.reason
     assert "email and Release Console" in result.reason
+
+
+def test_identify_auth_build_3_artifact_chain_in_progress_until_all_linked():
+    """Verify the 3-artifact Phase-5 chain (Freeze PR -> AndroidBuild-1ES 355246 -> AndroidBuildRelease 397224)
+    stays InProgress with partial links until all 3 linked artifacts are complete, then records all 3 IDs."""
+    pr_url = "https://msazure.visualstudio.com/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18333850"
+    state = _state()
+
+    # Stage 1: Freeze PR still active -> InProgress with PR link
+    r1 = identify_auth_build.build(context(
+        state,
+        inputs={"freeze_pr": {"pr_id": 18333850, "url": pr_url, "status": "open", "merge_commit": None}},
+    ))
+    assert isinstance(r1, InProgress)
+    assert "[1/3]" in r1.note and "18333850" in r1.note
+    assert any(l["url"] == pr_url for l in r1.links)
+
+    # Stage 2: Freeze PR merged, 355246 CI build not queued yet -> InProgress
+    merged_pr = {"pr_id": 18333850, "url": pr_url, "status": "merged", "merge_commit": COMMIT}
+    r2 = identify_auth_build.build(context(
+        state,
+        inputs={"freeze_pr": merged_pr, "build": None},
+    ))
+    assert isinstance(r2, InProgress)
+    assert "[2/3]" in r2.note and "355246" in r2.note
+    assert any(l["url"] == pr_url for l in r2.links)
+
+    # Stage 3: 355246 CI build still running -> InProgress with PR + build links
+    running_build = {
+        "build_id": 196523495, "version": None, "commit": COMMIT,
+        "build_number": "20261215.2", "status": "inProgress", "result": None,
+    }
+    r3 = identify_auth_build.build(context(
+        state,
+        inputs={"freeze_pr": merged_pr, "build": running_build},
+    ))
+    assert isinstance(r3, InProgress)
+    assert "[2/3]" in r3.note and "196523495" in r3.note
+    assert len(r3.links) == 2
+
+    # Stage 4: 355246 succeeded (tagged 6.2612.8001), 397224 not auto-triggered yet -> InProgress
+    done_build = {
+        "build_id": 196523495, "version": "6.2612.8001", "commit": COMMIT,
+        "build_number": "20261215.2", "status": "completed", "result": "succeeded",
+    }
+    r4 = identify_auth_build.build(context(
+        state,
+        inputs={"freeze_pr": merged_pr, "build": done_build, "release_run": None},
+    ))
+    assert isinstance(r4, InProgress)
+    assert "[3/3]" in r4.note and "397224" in r4.note
+    assert len(r4.links) == 2
+
+    # Stage 5: Linked 397224 run created -> Done with all 3 links + all 3 IDs persisted in final_auth
+    rel_run = _signoff_run(build_id=196600001, match_basis="pipeline_resource",
+                           url="https://msazure.visualstudio.com/One/_build/results?buildId=196600001")
+    r5 = identify_auth_build.build(context(
+        state,
+        inputs={"freeze_pr": merged_pr, "build": done_build, "release_run": rel_run},
+    ))
+    assert isinstance(r5, Done)
+    assert len(r5.links) == 3
+    fa = r5.updates[0].values["final_auth"]
+    assert fa["freeze_pr_id"] == "18333850"
+    assert fa["freeze_pr_url"] == pr_url
+    assert fa["authenticator_build_id"] == "196523495"
+    assert fa["authenticator_version"] == "6.2612.8001"
+    assert fa["authenticator_commit"] == COMMIT
+    assert fa["release_pipeline_run_id"] == "196600001"
+    assert fa["release_pipeline_run_url"].endswith("buildId=196600001")
+
+
+def test_find_final_auth_build_355246_tags_and_signoff_rejects_stale_ci(monkeypatch):
+    """Verify 355246 filters out PR validation runs, matches merge commit, reads version from tags,
+    and 397224 rejects stale individualCI runs when require_resource_match=True."""
+    from tools import pipelines as P
+
+    seen_args = []
+    def fake_az_json(args, timeout=60):
+        seen_args.append(args)
+        if str(P.AUTH_RELEASE_APP_DEF) in args:
+            return True, [
+                # PR validation run — must be ignored
+                {"id": 9001, "reason": "pullRequest", "sourceBranch": "refs/heads/release/2026/12/08",
+                 "sourceVersion": COMMIT, "buildNumber": "20261215.1", "status": "completed",
+                 "result": "succeeded", "tags": ["6.2612.9999"]},
+                # Pre-merge branch-cut CI run — wrong commit, must be ignored when commit is given
+                {"id": 9002, "reason": "individualCI", "sourceBranch": "refs/heads/release/2026/12/08",
+                 "sourceVersion": "f" * 40, "buildNumber": "20261208.1", "status": "completed",
+                 "result": "succeeded", "tags": ["6.2612.7000"]},
+                # Official post-merge CI run — date-stamped buildNumber, version in tags!
+                {"id": 9003, "reason": "individualCI", "sourceBranch": "refs/heads/release/2026/12/08",
+                 "sourceVersion": COMMIT, "buildNumber": "20261215.2", "status": "completed",
+                 "result": "succeeded", "tags": ["6.2612.8001", "official"]},
+            ], ""
+        if str(P.AUTH_SIGNOFF_DEF) in args:
+            return True, [
+                # Stale individualCI 397224 run pointing at OLD 355246 build 9002!
+                {"id": 397100, "reason": "individualCI", "sourceBranch": "refs/heads/release/2026/12/08",
+                 "sourceVersion": COMMIT, "buildNumber": "20261215.1", "status": "completed",
+                 "result": "succeeded", "tags": ["resourcePipelineRunID=9002"]},
+            ], ""
+        return False, None, f"unexpected {args}"
+
+    monkeypatch.setattr(P, "_az_json", fake_az_json)
+    ok, info, _ = P.find_final_auth_build("release/2026/12/08", commit=COMMIT)
+    assert ok and info["build_id"] == 9003 and info["version"] == "6.2612.8001"
+    assert str(P.AUTH_RELEASE_APP_DEF) in seen_args[0]
+
+    # Stale 397224 run pointing at 9002 must NOT match 9003 when require_resource_match=True
+    monkeypatch.setattr(P, "_ado_rest_get", lambda url, timeout=60: (True, {"value": [
+        {"id": 397100, "reason": "individualCI", "sourceBranch": "refs/heads/release/2026/12/08",
+         "sourceVersion": COMMIT, "buildNumber": "20261215.1", "status": "completed",
+         "result": "succeeded", "tags": ["resourcePipelineRunID=9002"]},
+    ]}, ""))
+    ok_r, rel, detail = P.find_auth_signoff_run(
+        "release/2026/12/08", final_auth_build_id=9003, require_resource_match=True,
+    )
+    assert ok_r and rel is None and "9003" in detail
+
+    # Once auto-triggered 397224 run tagged resourcePipelineRunID=9003 appears, it matches via tag!
+    monkeypatch.setattr(P, "_ado_rest_get", lambda url, timeout=60: (True, {"value": [
+        {"id": 397200, "reason": "resourceTrigger", "sourceBranch": "refs/heads/release/2026/12/08",
+         "sourceVersion": COMMIT, "buildNumber": "20261215.2", "status": "inProgress",
+         "result": None, "tags": ["resourcePipelineRunID=9003", "resourcePipelineName=AndroidBuild-1ES"]},
+        {"id": 397100, "reason": "individualCI", "sourceBranch": "refs/heads/release/2026/12/08",
+         "sourceVersion": COMMIT, "buildNumber": "20261215.1", "status": "completed",
+         "result": "succeeded", "tags": ["resourcePipelineRunID=9002"]},
+    ]}, ""))
+    monkeypatch.setattr(P, "get_timeline", lambda org, proj, bid, timeout=60: (True, [
+        {"type": "Stage", "id": "s-1", "identifier": "Sign_Off", "name": "Release Sign Off",
+         "state": "pending", "result": None},
+    ], ""))
+    ok_r2, rel2, _ = P.find_auth_signoff_run(
+        "release/2026/12/08", final_auth_build_id=9003, require_resource_match=True,
+    )
+    assert ok_r2 and rel2["build_id"] == 397200 and rel2["match_basis"] == "pipeline_resource"
+
+
+def test_signoff_start_pins_to_final_auth_release_pipeline_run_id():
+    state = _state()
+    state.pipeline_runs["final_auth"]["release_pipeline_run_id"] = "397224999"
+    ctx = _production_context(state)
+    calls = []
+    pipelines = replace(
+        ctx.services.pipelines,
+        find_auth_signoff_run=lambda branch, **kwargs: (
+            calls.append(kwargs) or True, _signoff_run(build_id=397224999), ""),
+    )
+    result = signoff_start.build(replace(ctx, services=replace(ctx.services, pipelines=pipelines)))
+    assert isinstance(result, NeedsSkill)
+    assert calls[0]["build_id"] == "397224999"
+    assert result.payload["plan"]["build_id"] == 397224999
 
 
 def test_signoff_start_prepares_checked_stage_start():
