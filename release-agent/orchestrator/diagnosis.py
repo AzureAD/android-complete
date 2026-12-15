@@ -1954,6 +1954,7 @@ def record_bake_ai_triage(
     verdict: str = "WATCH",
     summary: str = "",
     causal_findings: list[str] | None = None,
+    code_attributions: list[dict[str, Any]] | None = None,
     suspect_prs: list[dict[str, Any]] | None = None,
     recommended_actions: list[str] | None = None,
     source: str = "ai",
@@ -1972,6 +1973,7 @@ def record_bake_ai_triage(
     data = dict(rec.data or {}) if isinstance(rec.data, dict) else {}
     tz = sched_mod.get_tz(st.timezone)
     local_today = now_utc.astimezone(tz).date().isoformat() if tz else now_utc.date().isoformat()
+    norm_attrs = [x for x in (code_attributions or ()) if isinstance(x, dict)][:6]
     ai_record = {
         "source": str(source or "ai"),
         "trigger": str(trigger or "manual"),
@@ -1981,6 +1983,7 @@ def record_bake_ai_triage(
         "verdict": str(verdict or "WATCH").upper(),
         "summary": str(summary or "").strip(),
         "causal_findings": [str(x) for x in (causal_findings or ()) if x][:8],
+        "code_attributions": norm_attrs,
         "suspect_prs": [x for x in (suspect_prs or ()) if isinstance(x, dict)][:6],
         "recommended_actions": [str(x) for x in (recommended_actions or ()) if x][:6],
         **({"error": str(error)} if error else {}),
@@ -1993,6 +1996,7 @@ def record_bake_ai_triage(
         "alert_signature": ai_record["alert_signature"],
         "verdict": ai_record["verdict"],
         "summary": ai_record["summary"][:400],
+        "code_attribution_count": len(norm_attrs),
         "recommended_actions": ai_record["recommended_actions"][:4],
         **({"error": ai_record["error"]} if "error" in ai_record else {}),
     }

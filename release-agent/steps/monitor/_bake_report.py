@@ -177,6 +177,65 @@ def _safe_link(key: str) -> str:
         return ""
 
 
+def _conf_pill(conf: str) -> str:
+    c = str(conf or "LOW-MED").strip().upper()
+    if "WIN" in c or "EXCLUD" in c:
+        return _pill("ok", c)
+    if c == "HIGH":
+        return _pill("anomaly", c)
+    if c == "MED" or c == "MEDIUM":
+        return _pill("watch", c)
+    return '<span class="pill" style="background:rgba(59,130,246,.2);color:#93c5fd;">' + escape(c) + "</span>"
+
+
+def _render_code_attribution_cards(attrs: list[dict[str, Any]]) -> str:
+    if not attrs:
+        return ""
+    cards: list[str] = []
+    for attr in attrs[:6]:
+        if not isinstance(attr, dict):
+            continue
+        target = escape(str(attr.get("target") or "Code Attribution"))
+        originator = escape(str(attr.get("originator") or "—"))
+        mechanism = escape(str(attr.get("mechanism") or "—"))
+        rel_range = escape(str(attr.get("release_range") or ""))
+        next_step = escape(str(attr.get("next_step") or ""))
+        prs = [p for p in (attr.get("likely_prs") or ()) if isinstance(p, dict)]
+        pr_cards = []
+        for pr in prs[:6]:
+            ref = escape(str(pr.get("ref") or pr.get("id") or "PR"))
+            title = escape(str(pr.get("title") or ""))
+            url = str(pr.get("url") or "")
+            ref_html = f'<a href="{escape(url, quote=True)}" target="_blank"><b>{ref}</b> ↗</a>' if url else f"<b>{ref}</b>"
+            meta_bits = [x for x in (pr.get("sha"), pr.get("author"), pr.get("files")) if x]
+            meta_line = f'<div class="small-muted"><code>{escape(" · ".join(str(b) for b in meta_bits))}</code></div>' if meta_bits else ""
+            analysis = escape(str(pr.get("analysis") or pr.get("reason") or ""))
+            pr_cards.append(
+                '<div class="attr-pr">'
+                f'<div class="attr-pr-head">{_conf_pill(str(pr.get("confidence") or "LOW-MED"))} '
+                f'{ref_html} {("· " + title) if title else ""}</div>'
+                f"{meta_line}"
+                + (f'<div class="attr-pr-body">{analysis}</div>' if analysis else "")
+                + "</div>"
+            )
+        rows = [
+            f'<div class="attr-row"><div class="attr-k">ORIGINATOR</div><div class="attr-v">{originator}</div></div>',
+            f'<div class="attr-row"><div class="attr-k">MECHANISM</div><div class="attr-v">{mechanism}</div></div>',
+        ]
+        if rel_range:
+            rows.append(f'<div class="attr-row"><div class="attr-k">RELEASE RANGE</div><div class="attr-v"><code>{rel_range}</code></div></div>')
+        if pr_cards:
+            rows.append(f'<div class="attr-row"><div class="attr-k">LIKELY PRS</div><div class="attr-v">{"".join(pr_cards)}</div></div>')
+        if next_step:
+            rows.append(f'<div class="attr-row"><div class="attr-k">NEXT STEP</div><div class="attr-v">{next_step}</div></div>')
+        cards.append(
+            '<div class="attr-card">'
+            f'<div class="attr-head">🔬 CODE ATTRIBUTION — {target}</div>'
+            f'{"".join(rows)}</div>'
+        )
+    return "".join(cards)
+
+
 def _render_ai_section(ai_triage: dict[str, Any] | None) -> str:
     if not isinstance(ai_triage, dict) or not ai_triage:
         return ""
@@ -195,14 +254,16 @@ def _render_ai_section(ai_triage: dict[str, Any] | None) -> str:
     verdict = str(ai_triage.get("verdict") or "WATCH").upper()
     summary = str(ai_triage.get("summary") or "").strip()
     findings = [f for f in (ai_triage.get("causal_findings") or ()) if f]
+    attrs = [a for a in (ai_triage.get("code_attributions") or ()) if isinstance(a, dict)]
     suspects = [p for p in (ai_triage.get("suspect_prs") or ()) if isinstance(p, dict)]
     actions = [a for a in (ai_triage.get("recommended_actions") or ()) if a]
     findings_html = (
         "<ul>" + "".join(f"<li>{escape(str(f))}</li>" for f in findings[:8]) + "</ul>"
         if findings else ""
     )
+    attrs_html = _render_code_attribution_cards(attrs)
     suspects_html = ""
-    if suspects:
+    if suspects and not attrs:
         rows = []
         for pr in suspects[:6]:
             title = escape(str(pr.get("title") or pr.get("id") or "Suspect PR"))
@@ -221,10 +282,10 @@ def _render_ai_section(ai_triage: dict[str, Any] | None) -> str:
     trigger_lbl = str(ai_triage.get("trigger") or "auto")
     return (
         '<section class="card card-ai">'
-        '<div class="card-head"><h2>✨ Tier 2 AI Causal Synthesis &amp; PR Attribution</h2>'
+        '<div class="card-head"><h2>✨ Tier 2 AI Causal Synthesis &amp; Code Attribution</h2>'
         f'<div>{_pill(verdict.lower(), verdict)} <span class="meta">({escape(trigger_lbl)} · {escape(at[:19].replace("T", " "))} UTC)</span></div></div>'
         f'<p>{escape(summary or "AI review completed.")}</p>'
-        f"{findings_html}{suspects_html}{actions_html}</section>"
+        f"{findings_html}{attrs_html}{suspects_html}{actions_html}</section>"
     )
 
 
@@ -677,6 +738,15 @@ def render_bake_report_html(
   .card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px 18px; margin-bottom:16px; min-width:0; }}
   .table-wrap {{ width:100%; overflow-x:auto; }}
   .wrap-cell {{ overflow-wrap:anywhere; word-break:break-word; }}
+  .attr-card {{ margin-top:14px; border:1px solid var(--border); border-radius:10px; background:rgba(15,23,42,.65); overflow:hidden; }}
+  .attr-head {{ padding:9px 14px; font-size:11.5px; font-weight:700; letter-spacing:.05em; text-transform:uppercase; color:#93c5fd; background:rgba(30,41,59,.75); border-bottom:1px solid var(--border); }}
+  .attr-row {{ display:grid; grid-template-columns:130px minmax(0,1fr); gap:12px; padding:9px 14px; border-top:1px solid rgba(37,48,74,.65); font-size:12.5px; }}
+  .attr-k {{ font-size:11px; font-weight:700; letter-spacing:.05em; color:var(--muted); text-transform:uppercase; padding-top:2px; }}
+  .attr-v {{ min-width:0; overflow-wrap:anywhere; }}
+  .attr-pr {{ padding:9px 11px; border:1px solid var(--border); border-radius:8px; background:rgba(11,15,25,.6); margin-bottom:8px; }}
+  .attr-pr:last-child {{ margin-bottom:0; }}
+  .attr-pr-head {{ display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:4px; }}
+  .attr-pr-body {{ margin-top:4px; color:#cbd5e1; font-size:12.5px; }}
   .card-danger {{ border-color:rgba(239,68,68,.55); background:rgba(239,68,68,.07); }}
   .card-degraded {{ border-color:rgba(249,115,22,.5); background:rgba(249,115,22,.07); }}
   .card-warn {{ border-color:rgba(245,158,11,.45); background:rgba(245,158,11,.06); }}

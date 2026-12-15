@@ -427,6 +427,7 @@ export function parseAiDiagnosisResponse(rawText) {
  * unified bake snapshot (Play Console, all 13 Authenticator MVs, Host & Fleet Broker, IcMs, App Center).
  */
 export function buildBakeAiTriagePrompt(bakeSnapshot = {}, item = {}, history = []) {
+  const play = bakeSnapshot.play_console || {};
   const compact = {
     release_id: bakeSnapshot.release_id || '',
     step_id: bakeSnapshot.step_id || item.step_id || item.step || '',
@@ -443,10 +444,23 @@ export function buildBakeAiTriagePrompt(bakeSnapshot = {}, item = {}, history = 
     degraded: (bakeSnapshot.degraded || []).slice(0, 6),
     adoption: bakeSnapshot.adoption,
     icms: bakeSnapshot.icms,
-    play_console: bakeSnapshot.play_console,
+    play_console: {
+      status: play.status,
+      track: play.track,
+      lifecycle_state: play.lifecycle_state,
+      distinct_users: play.distinct_users,
+      user_perceived_anr_rate_pct: play.user_perceived_anr_rate_pct,
+      baseline_anr_rate_pct: play.baseline_anr_rate_pct,
+      user_perceived_crash_rate_pct: play.user_perceived_crash_rate_pct,
+      baseline_crash_rate_pct: play.baseline_crash_rate_pct,
+      top_anr_issues: (play.top_anr_issues || []).slice(0, 8),
+      top_crash_issues: (play.top_crash_issues || []).slice(0, 8),
+      reviews: play.reviews,
+    },
     auth_health: {
       status: bakeSnapshot.auth_health?.status,
       baseline_version: bakeSnapshot.auth_health?.baseline_version,
+      window_days: bakeSnapshot.auth_health?.window_days,
       scenarios: (bakeSnapshot.auth_health?.scenarios || []).slice(0, 15),
     },
     broker_health: bakeSnapshot.broker_health,
@@ -454,14 +468,27 @@ export function buildBakeAiTriagePrompt(bakeSnapshot = {}, item = {}, history = 
     recent_history: (Array.isArray(history) ? history : []).slice(-10),
   };
   return [
-    'You are the Android Auth & Authenticator Tier 2 Rollout Monitoring Analyst (applying `/release-monitoring-report` diagnostic patterns P1-P10).',
-    'STRICT RULES:',
-    '1. Strictly READ-ONLY. Do NOT modify files, run write commands, or send emails/messages.',
-    '2. Evaluate the unified deterministic snapshot below across Google Play Console, all 13 Authenticator MVs, Host-Scoped & Fleet Broker MVs, IcM/Aria alerts, and App Center.',
-    '3. Distinguish real release regressions from early-rollout cohort bias, low-volume noise, or backend/orthogonal shifts.',
-    '4. If anomalies or net-new crashes exist and you have read-only git/Kusto/IcM tools available, briefly inspect suspect PRs or error breakdowns; otherwise synthesize directly from the snapshot.',
-    '5. Respond with ONLY a valid JSON object matching this exact schema (no prose outside JSON):',
-    '{"verdict":"SAFE|WATCH|HOLD","summary":"2-3 sentence executive summary","causal_findings":["bullet 1","bullet 2"],"suspect_prs":[{"id":"PR #","repo":"authenticator|broker|common","title":"...","url":"","reason":"..."}],"recommended_actions":["concrete owner action 1","action 2"]}',
+    'You are the Android Auth & Authenticator Tier 2 Rollout Monitoring & Code-Attribution Analyst.',
+    'You MUST perform a real, evidence-backed root-cause & code-attribution investigation — NEVER merely summarize the JSON below.',
+    '',
+    'MANDATORY INVESTIGATION WORKFLOW (STRICTLY READ-ONLY — do NOT modify files, commit, or send emails/messages):',
+    '1. Read `.github/skills/release-monitoring-report/assets/docs/investigation-patterns.md` (patterns P1–P10) and `.github/skills/release-monitoring-report/assets/queries/README.md` for diagnostic rules.',
+    '2. Investigate EVERY active Anomaly, EVERY high-impact NEW Play ANR/Crash cluster (e.g., `PhoneFactorApplication.mainProcessInit`), and the top Broker error-code movers inside Authenticator (`broker_health.host_scoped.top_error_movers`):',
+    '   - Run targeted read-only Kusto drill-downs via `kusto` MCP (or `run-kql.ps1`):',
+    '     * For Broker error movers (`invalid_grant`, `interaction_required`, etc.): check per-span request rates (`broker-errors-by-host-app-span.kql`) and daily trends to separate day-1 rollout-wave decay from steady regressions, plus host-app control (P6) for Simpson\'s paradox.',
+    '     * For moved Authenticator scenarios: drill into the companion `*_Errors_MV_V1` sliced by `OsLevel` / `DeviceInfoMake` (P6) and separate benign user abandonment from client bugs (P5).',
+    '3. Perform REAL CODE ATTRIBUTION using local git repos in `C:\\repos\\android-complete` (`authenticator/`, `broker/`, `common/`):',
+    '   - Run `.github/skills/release-monitoring-report/assets/scripts/find-suspect-prs.ps1` and/or `git log` over:',
+    '     * `authenticator/` tag range `<baseline_version>..<app_version>` (use `-Symbol` and `-DiffGrep` for crashing/ANR methods or callers; parse ADO `Merged PR NNNNNNNN:`).',
+    '     * `broker/` + pinned `common/` submodule tag range (if `broker_version` is a synthetic test version like `0.045.*`, resolve the latest live GA `broker_version` vs prior from Kusto `BrokerAdoptionStatsUpdated` and inspect that real tag range).',
+    '   - For every attributed finding, clearly distinguish:',
+    '     * **ORIGINATOR:** Who actually originates the error (e.g. `eSTS`, `Auth App`, `Broker`, `Common`, `Android OS`) vs. whether a client PR is an upstream trigger.',
+    '     * **MECHANISM:** Exact causal behavior (e.g. rollout-wave decay, retry unmasking, binder wait during startup, flight interaction).',
+    '     * **RELEASE RANGE:** Exact repo tag/commit range and commit count inspected via `git log`.',
+    '     * **LIKELY PRS:** Specific PRs/commits with calibrated confidence (`HIGH`, `MED`, `LOW-MED`, or `WIN / EXCLUDED` for PRs that explain improvements or are ruled out), commit SHA, author, touched file(s), and concrete analysis.',
+    '     * **NEXT STEP:** Actionable follow-up check or halt/hotfix decision criteria.',
+    '4. Respond with ONLY a valid JSON object matching this exact schema (no prose outside JSON):',
+    '{"verdict":"SAFE|WATCH|HOLD","summary":"2-4 sentence executive verdict distinguishing real regressions from cohort skew / re-bucketed clusters","causal_findings":["P1-P10 verified finding 1","finding 2"],"code_attributions":[{"target":"Concise finding title (e.g. PhoneFactorApplication.mainProcessInit ANR or Silent invalid_grant)","originator":"Owner component (e.g. Auth App / eSTS / Broker) — 1-line ownership explanation","mechanism":"Detailed causal mechanism from Kusto trend + code inspection","release_range":"repo tagA..tagB (N commits) [+ common shaA..shaB (M commits)]","likely_prs":[{"ref":"broker#363 or PR #18123456","confidence":"HIGH|MED|LOW-MED|WIN / EXCLUDED","title":"PR title (AB#...)","url":"https://...","sha":"abc1234","author":"Author Name","files":"File.kt","analysis":"Why this PR is implicated, explains an improvement, or is excluded"}],"next_step":"Concrete next check or owner action"}],"suspect_prs":[{"id":"PR #","repo":"authenticator|broker|common","title":"...","url":"","reason":"..."}],"recommended_actions":["concrete owner action 1","action 2"]}',
     '',
     'UNIFIED BAKE SNAPSHOT JSON:',
     JSON.stringify(compact),
@@ -481,12 +508,37 @@ export function parseBakeAiTriageResponse(rawText) {
     if (!parsed || typeof parsed !== 'object' || !String(parsed.summary || '').trim()) return null;
     const rawVerdict = String(parsed.verdict || 'WATCH').toUpperCase();
     const verdict = ['SAFE', 'WATCH', 'HOLD'].includes(rawVerdict) ? rawVerdict : 'WATCH';
+    const rawAttrs = Array.isArray(parsed.code_attributions) ? parsed.code_attributions : [];
+    const codeAttributions = rawAttrs
+      .filter((a) => a && typeof a === 'object' && String(a.target || a.mechanism || '').trim())
+      .slice(0, 6)
+      .map((a) => ({
+        target: String(a.target || 'Code Attribution').trim(),
+        originator: String(a.originator || '').trim(),
+        mechanism: String(a.mechanism || '').trim(),
+        release_range: String(a.release_range || '').trim(),
+        likely_prs: (Array.isArray(a.likely_prs) ? a.likely_prs : [])
+          .filter((p) => p && typeof p === 'object')
+          .slice(0, 6)
+          .map((p) => ({
+            ref: String(p.ref || p.id || '').trim(),
+            confidence: String(p.confidence || 'LOW-MED').trim().toUpperCase(),
+            title: String(p.title || '').trim(),
+            url: String(p.url || '').trim(),
+            sha: String(p.sha || '').trim(),
+            author: String(p.author || '').trim(),
+            files: String(p.files || '').trim(),
+            analysis: String(p.analysis || p.reason || '').trim(),
+          })),
+        next_step: String(a.next_step || '').trim(),
+      }));
     return {
       verdict,
       summary: String(parsed.summary).trim(),
       causal_findings: Array.isArray(parsed.causal_findings)
         ? parsed.causal_findings.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8)
         : [],
+      code_attributions: codeAttributions,
       suspect_prs: Array.isArray(parsed.suspect_prs)
         ? parsed.suspect_prs.filter((x) => x && typeof x === 'object').slice(0, 6)
         : [],
@@ -535,6 +587,7 @@ export class ReleaseBridge extends EventEmitter {
     acpBridge = null,
     aiDiagnoser = null,
     aiDiagnosisTimeoutMs = 300_000,
+    bakeAiTimeoutMs = Number(process.env.RELEASE_CONSOLE_BAKE_AI_TIMEOUT_MS || 0),
     spawnImpl = spawn,
     schedulerIntervalMs = 60_000,
     watchDebounceMs = 180,
@@ -547,6 +600,7 @@ export class ReleaseBridge extends EventEmitter {
     this.acpBridge = acpBridge;
     this.aiDiagnoser = aiDiagnoser;
     this.aiDiagnosisTimeoutMs = aiDiagnosisTimeoutMs;
+    this.bakeAiTimeoutMs = Number.isFinite(bakeAiTimeoutMs) && bakeAiTimeoutMs > 0 ? bakeAiTimeoutMs : 0;
     this.activeUserActions = 0;
     this.activeActionsByRelease = new Map();
     this.operationLogs = [];
@@ -1105,37 +1159,39 @@ export class ReleaseBridge extends EventEmitter {
     let sessionId = null;
     let collected = '';
     let timer = null;
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        if (sessionId) this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
-        reject(new Error(`Bake AI deep-dive timed out after ${this.aiDiagnosisTimeoutMs}ms`));
-      }, this.aiDiagnosisTimeoutMs);
-    });
+    const runWork = (async () => {
+      const mcps = ['kusto', 'icm', 'ado'];
+      const session =
+        typeof this.acpBridge.createIsolatedSession === 'function'
+          ? await this.acpBridge.createIsolatedSession(mcps)
+          : await this.acpBridge.createSession();
+      sessionId = session?.sessionId || null;
+      if (!sessionId) return;
+      await this.acpBridge.streamPrompt({
+        sessionId,
+        text: promptText,
+        mcpIds: mcps,
+        onEvent: (evt) => {
+          if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
+            collected += evt.update.content?.text || '';
+          } else if (evt?.type === 'chunk' && typeof evt.text === 'string') {
+            collected += evt.text;
+          }
+        },
+      });
+    })();
     try {
-      await Promise.race([
-        (async () => {
-          const mcps = ['kusto', 'icm', 'ado'];
-          const session =
-            typeof this.acpBridge.createIsolatedSession === 'function'
-              ? await this.acpBridge.createIsolatedSession(mcps)
-              : await this.acpBridge.createSession();
-          sessionId = session?.sessionId || null;
-          if (!sessionId) return;
-          await this.acpBridge.streamPrompt({
-            sessionId,
-            text: promptText,
-            mcpIds: mcps,
-            onEvent: (evt) => {
-              if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
-                collected += evt.update.content?.text || '';
-              } else if (evt?.type === 'chunk' && typeof evt.text === 'string') {
-                collected += evt.text;
-              }
-            },
-          });
-        })(),
-        timeoutPromise,
-      ]);
+      if (this.bakeAiTimeoutMs > 0) {
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            if (sessionId) this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
+            reject(new Error(`Bake AI deep-dive timed out after ${this.bakeAiTimeoutMs}ms`));
+          }, this.bakeAiTimeoutMs);
+        });
+        await Promise.race([runWork, timeoutPromise]);
+      } else {
+        await runWork;
+      }
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -1183,6 +1239,7 @@ export class ReleaseBridge extends EventEmitter {
               verdict: parsed.verdict,
               summary: parsed.summary,
               causal_findings: parsed.causal_findings,
+              code_attributions: parsed.code_attributions || [],
               suspect_prs: parsed.suspect_prs,
               recommended_actions: parsed.recommended_actions,
               source: 'ai',

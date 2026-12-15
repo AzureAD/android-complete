@@ -1266,6 +1266,8 @@ test('ReleaseBridge auto-runs Tier 2 AI Rollout Deep-Dive on bake_ai_triage drai
     async cancelPrompt() {},
     async streamPrompt({ text, onEvent }) {
       assert.match(text, /UNIFIED BAKE SNAPSHOT JSON/);
+      assert.match(text, /find-suspect-prs\.ps1/);
+      assert.match(text, /investigation-patterns\.md/);
       onEvent({
         type: 'session_update',
         update: {
@@ -1275,6 +1277,23 @@ test('ReleaseBridge auto-runs Tier 2 AI Rollout Deep-Dive on bake_ai_triage drai
               verdict: 'HOLD',
               summary: 'Passkey auth regressed -4.5 pp on 6.2612.8206.',
               causal_findings: ['Consistent across OS 14/15; not cohort skew'],
+              code_attributions: [{
+                target: 'Passkey auth regression (-4.5 pp)',
+                originator: 'Auth App — regression in PasskeyCallback.kt',
+                mechanism: 'Callback drop on OS 14/15',
+                release_range: 'authenticator 6.2611.7583..6.2612.8206 (14 commits)',
+                likely_prs: [{
+                  ref: 'PR #181234',
+                  confidence: 'HIGH',
+                  title: 'Update passkey flow',
+                  url: 'https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/181234',
+                  sha: 'abc1234',
+                  author: 'Dev Name',
+                  files: 'PasskeyCallback.kt',
+                  analysis: 'Changed callback threading on main thread.',
+                }],
+                next_step: 'Revert PR #181234 and cut hotfix.',
+              }],
               suspect_prs: [{ id: 'PR 1234', repo: 'authenticator', title: 'Update passkey flow', url: '', reason: 'Changed callback' }],
               recommended_actions: ['Halt Beta rollout and inspect PR 1234.'],
             }),
@@ -1330,6 +1349,8 @@ test('ReleaseBridge auto-runs Tier 2 AI Rollout Deep-Dive on bake_ai_triage drai
   assert.equal(saved.params.source, 'ai');
   assert.equal(saved.params.verdict, 'HOLD');
   assert.equal(saved.params.trigger, 'anomaly');
+  assert.equal(saved.params.code_attributions.length, 1);
+  assert.equal(saved.params.code_attributions[0].likely_prs[0].confidence, 'HIGH');
 
   calls.length = 0;
   const manualRes = await bridge.triageBakeReport('2026-12-07', 'bake_beta');
