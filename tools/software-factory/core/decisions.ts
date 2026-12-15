@@ -296,7 +296,10 @@ function retirementApprovalReview(gate: Record<string, unknown>, scoped: Record<
     return [
         "Flight-retirement note approval review",
         `Flight(s): ${list(note.flights).join(", ")}`,
-        `Repository: ${String(note.repository)}`,
+        `Repository: ${String(note.repository)}${Array.isArray(note.callSites) && note.callSites.length ? " (definition; retired last)" : ""}`,
+        ...(Array.isArray(note.callSites) ? ["Call-site repositories (retired first, in parallel):", ...note.callSites.map(record).flatMap((site) => [
+            `- ${String(site.repository)}`, ...list(site.deletionBoundaries).map((entry) => `    delete: ${entry}`),
+        ])] : []),
         `Note artifact: ${String(scoped.noteId)}`,
         `Requirements revision: ${String(scoped.requirementsRevision)}`,
         `Exact approval scope SHA-256: ${String(gate.scopeHash || digest(scoped))}`,

@@ -689,7 +689,9 @@ or work already created from an earlier note still blocks (`execution_exists`,
    Named human review of the note happens here, before any implementation.
 3. `create_backlog` after separately approving the `backlog` scope. The approved note
    is converted into one execution item (`FLIGHT-RETIREMENT`) for the existing
-   adapters; no design or plan is created or approved under another name.
+   adapters; no design or plan is created or approved under another name. If the
+   flight is read in other repositories, list them under `callSites` (below): the
+   Factory then derives one item per repository and orders them for you.
 4. Approve `dispatch`, then `dispatch_work` (local coding with the independent
    reviewer loop by default). Execution consent is separate from note approval.
    The coding and review workers verify the exact approved note and its named
@@ -711,6 +713,18 @@ optional expected `files`, and an `exceptions` object. Optional
 (or `not_provided`) and shown to the reviewer; they are never marked verified and
 never block. `proposedReviewer` is recorded as `proposed`, not as an accepted
 assignment. Keep drive paths and design-document paths out of the note.
+
+**Several repositories (ordering is automatic).** `repository` is the repository
+that holds the flight definition. Optional `callSites` lists every other repository
+that reads the flight, each with its own `repository`, `deletionBoundaries`,
+`focusedTests` and optional `files`. The Factory derives one item per repository:
+the call-site items (`FLIGHT-RETIREMENT-<repository>`) have no dependencies and can
+run in parallel; the definition item (`FLIGHT-RETIREMENT`) depends on all of them and
+is dispatched only after each call-site PR is merged. You do not choose the order.
+The Factory orders only what the note declares; it cannot discover a reader you
+leave out (for example OneAuth or another first-party app), so the note approver
+must confirm the list is complete. Without `callSites` the note derives exactly the
+single item described above.
 
 **Exceptions need the standard route.** Each exception flag must be stated
 explicitly. Any of `apiIpcContractChange`, `behaviorChangeBeyondSwitch`,

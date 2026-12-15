@@ -118,6 +118,48 @@ test("saving a note requires approved current criteria, a current revision, and 
     } finally { f.cleanup(); }
 });
 
+const requirementList = requirements().requirements;
+
+test("call sites are retired in parallel first and the definition repository last, with one item per repository", () => {
+    const withRepos = config();
+    for (const key of ["msal", "broker"]) withRepos.repositories[key] = { ...withRepos.repositories.common!, slug: `example/${key}` };
+    const callSites = [
+        { repository: "msal", deletionBoundaries: ["The OFF branch in M.call"], files: ["M.kt"], focusedTests: ["An MSAL test"] },
+        { repository: "broker", deletionBoundaries: ["The OFF branch in B.call"], focusedTests: ["A broker test"] },
+    ];
+    const parsed = parseRetirementNote(note({ callSites }), withRepos);
+    assert.deepEqual(parseRetirementNote(parsed, withRepos), parsed, "a stored multi-repository note must parse to itself");
+    const items = deriveRetirementPlan(parsed, withRepos, requirementList).items;
+    assert.deepEqual(items.map((item) => [item.id, item.repository]), [
+        [`${RETIREMENT_ITEM_ID}-msal`, "msal"], [`${RETIREMENT_ITEM_ID}-broker`, "broker"], [RETIREMENT_ITEM_ID, "common"],
+    ]);
+    assert.deepEqual(items[0]!.dependsOn, []);
+    assert.deepEqual(items[1]!.dependsOn, []);
+    assert.deepEqual(items[2]!.dependsOn, [`${RETIREMENT_ITEM_ID}-msal`, `${RETIREMENT_ITEM_ID}-broker`]);
+    assert.match(items[0]!.description, /The OFF branch in M\.call/);
+    assert.doesNotMatch(items[0]!.description, /The OFF branch in A\.call/);
+    assert.match(items[0]!.description, /Leave the flight definition in common untouched/);
+    assert.match(items[2]!.description, /runs only after the call sites in msal, broker are removed/);
+    for (const bad of [
+        [{ ...callSites[0]!, repository: "common" }],
+        [callSites[0]!, callSites[0]!],
+        [{ ...callSites[0]!, repository: "missing" }],
+    ]) assert.throws(() => parseRetirementNote(note({ callSites: bad }), withRepos), rejects("invalid_retirement_note"));
+    for (const bad of [[], [{ ...callSites[0]!, surprise: true }], [{ ...callSites[0]!, focusedTests: [] }]]) {
+        assert.throws(() => parseRetirementNote(note({ callSites: bad }), withRepos));
+    }
+});
+
+test("a note without call sites derives exactly the same single item as before", () => {
+    const parsed = parseRetirementNote(note(), config());
+    assert.equal("callSites" in parsed, false, "the stored note must not gain a callSites key");
+    const items = deriveRetirementPlan(parsed, config(), requirementList).items;
+    assert.equal(items.length, 1);
+    assert.equal(items[0]!.id, RETIREMENT_ITEM_ID);
+    assert.deepEqual(items[0]!.dependsOn, []);
+    assert.doesNotMatch(items[0]!.description, /call-site removal|definition removal/);
+});
+
 test("a saved note derives one execution item and needs a genuine approval without any design or plan", async () => {
     const { f, feature } = readyFeature();
     try {
@@ -363,7 +405,6 @@ test("the next step and gate listing follow the retirement route", () => {
 });
 
 test("a derived plan is rejected when it cannot represent the note", () => {
-    const requirementList = requirements().requirements;
     const parsed = parseRetirementNote(note({ files: ["C:\\Users\\someone\\A.kt"] }), config());
     assert.throws(() => deriveRetirementPlan(parsed, config(), requirementList));
     const plan = deriveRetirementPlan(parseRetirementNote(note(), config()), config(), requirementList);

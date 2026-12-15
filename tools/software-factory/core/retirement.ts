@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 
 import { exactKeys, FactoryError, object, text, type Requirement } from "./contracts.ts";
-import { isDesignReadyRecommendation, parsePlan, strings, type Artifact, type Configuration, type Json, type Plan } from "./lifecycle-contracts.ts";
+import { isDesignReadyRecommendation, jsonValue, parsePlan, strings, type Artifact, type Configuration, type Json, type Plan } from "./lifecycle-contracts.ts";
 
 /**
  * Flight-retirement route.
@@ -17,12 +17,23 @@ export const RETIREMENT_AUTHORIZES = "Approving this note authorizes only its re
     "It does not authorize merging, releasing, production configuration changes, approval of any other feature, or deleting a retained fallback.";
 
 const EXCEPTION_KEYS = ["apiIpcContractChange", "behaviorChangeBeyondSwitch", "addsReplacementSwitch", "removesIndependentFallback", "unresolvedDecisions"] as const;
-const NOTE_KEYS = ["flights", "repository", "permanentBehavior", "deletionBoundaries", "retainedFallbacks", "exposureUncertainty", "focusedTests",
+const NOTE_KEYS = ["flights", "repository", "callSites", "permanentBehavior", "deletionBoundaries", "retainedFallbacks", "exposureUncertainty", "focusedTests",
     "proposedReviewer", "rollbackConfiguration", "exceptions", "files", "historicalEnableEvidence", "authorshipContext"];
+
+/** A repository that reads the flight. Its removal is done before the definition is removed. */
+export interface RetirementCallSite {
+    repository: string;
+    deletionBoundaries: string[];
+    files: string[];
+    focusedTests: string[];
+}
 
 export interface RetirementNote {
     flights: string[];
+    /** The repository that holds the flight definition. It is always retired last. */
     repository: string;
+    /** Other repositories that read the flight. Omitted for a single-repository removal. */
+    callSites?: RetirementCallSite[];
     permanentBehavior: string;
     deletionBoundaries: string[];
     retainedFallbacks: string[];
@@ -98,6 +109,26 @@ export function isEvidenceOnlyDesignAttempt(artifact: Pick<Artifact, "kind" | "c
     return packet.design === null && packet.reviewReady === false && packet.planningReady !== true && !isDesignReadyRecommendation(packet.recommendation);
 }
 
+function parseCallSites(value: unknown, definitionRepository: string, config: Configuration): RetirementCallSite[] {
+    if (!Array.isArray(value) || !value.length) throw new FactoryError("invalid_retirement_note", "callSites must be a non-empty list when provided.");
+    const sites = value.map((entry, index): RetirementCallSite => {
+        const raw = object(entry, `Call site ${index + 1}`);
+        exactKeys(raw, ["repository", "deletionBoundaries", "files", "focusedTests"], `Call site ${index + 1}`);
+        const repository = text(raw.repository, "Call-site repository key");
+        if (!Object.hasOwn(config.repositories, repository)) throw new FactoryError("invalid_retirement_note", `Unknown repository: ${repository}.`);
+        return {
+            repository, deletionBoundaries: strings(raw.deletionBoundaries, "Call-site deletion boundaries", true),
+            files: raw.files === undefined ? [] : strings(raw.files, "Call-site expected files"),
+            focusedTests: strings(raw.focusedTests, "Call-site focused tests", true),
+        };
+    });
+    const repositories = sites.map((site) => site.repository);
+    if (new Set(repositories).size !== repositories.length || repositories.includes(definitionRepository)) {
+        throw new FactoryError("invalid_retirement_note", "Each call-site repository must be unique and different from the definition repository.");
+    }
+    return sites;
+}
+
 export function parseRetirementNote(value: unknown, config: Configuration): RetirementNote {
     const raw = object(value, "Retirement note");
     exactKeys(raw, NOTE_KEYS, "Retirement note");
@@ -114,8 +145,10 @@ export function parseRetirementNote(value: unknown, config: Configuration): Reti
     };
     const flights = strings(raw.flights, "Flights", true);
     if (new Set(flights).size !== flights.length) throw new FactoryError("invalid_retirement_note", "Flights must be unique.");
+    const callSites = raw.callSites === undefined ? undefined : parseCallSites(raw.callSites, repository, config);
     return {
         flights, repository,
+        ...(callSites ? { callSites } : {}),
         permanentBehavior: text(raw.permanentBehavior, "Behavior becoming permanent"),
         deletionBoundaries: strings(raw.deletionBoundaries, "Deletion boundaries", true),
         retainedFallbacks: strings(raw.retainedFallbacks, "Retained fallbacks and contracts", true),
@@ -137,37 +170,53 @@ export function parseRetirementNote(value: unknown, config: Configuration): Reti
 export function deriveRetirementPlan(note: RetirementNote, config: Configuration, requirements: Requirement[]): Plan {
     const flights = note.flights.join(", ");
     const list = (title: string, entries: string[]) => `${title}:\n${entries.map((entry) => `- ${entry}`).join("\n")}`;
-    const description = [
+    const common = (boundaries: string[], definitionNote: string) => [
         `Mechanical flight retirement of ${flights}. Remove only the flight definition(s), their checks, and the code that runs only when they are OFF. Do not change any other behavior.`,
+        ...(definitionNote ? [definitionNote] : []),
         `Behavior that becomes permanent: ${note.permanentBehavior}`,
-        list("Delete exactly", note.deletionBoundaries),
+        list("Delete exactly", boundaries),
         list("Retain unchanged", note.retainedFallbacks),
         `Do not add a replacement flight, kill switch, or configuration toggle. Do not change any API or IPC contract.`,
         `Rollback and older-binary configuration retention: ${note.rollbackConfiguration}`,
         `Known exposure uncertainty: ${note.exposureUncertainty}`,
     ].join("\n\n");
+    const criteria = [
+        ...requirements.map((entry) => entry.text),
+        `${flights} and the code reachable only when it is OFF are removed exactly within the approved deletion boundaries.`,
+        "Every retained fallback and contract listed in the approved retirement note is unchanged.",
+        "No replacement flight, kill switch, or API/IPC contract change is introduced.",
+    ];
+    const requirementIds = requirements.map((entry) => entry.id);
+    const callSites = note.callSites ?? [];
+    const callSiteIds = callSites.map((site) => `${RETIREMENT_ITEM_ID}-${site.repository}`);
+    const title = `Retire flight${note.flights.length > 1 ? "s" : ""}: ${flights}`;
+    // Call-site repositories are independent of each other and always precede the definition.
+    const items = [
+        ...callSites.map((site, index) => ({
+            id: callSiteIds[index]!, title: `${title} (call sites in ${site.repository})`, repository: site.repository,
+            description: common(site.deletionBoundaries, `This is a call-site removal. Leave the flight definition in ${note.repository} untouched; it is removed by a later item once every call site is gone.`),
+            requirementIds, acceptanceCriteria: criteria, dependsOn: [], files: site.files, tests: site.focusedTests,
+        })),
+        {
+            id: RETIREMENT_ITEM_ID, title: callSites.length ? `${title} (definition in ${note.repository})` : title,
+            repository: note.repository,
+            description: common(note.deletionBoundaries, callSites.length
+                ? `This is the definition removal. It runs only after the call sites in ${callSites.map((site) => site.repository).join(", ")} are removed.` : ""),
+            requirementIds, acceptanceCriteria: criteria, dependsOn: callSiteIds, files: note.files, tests: note.focusedTests,
+        },
+    ];
     return parsePlan({
-        summary: `Mechanical retirement of ${flights} in ${note.repository}.`,
-        items: [{
-            id: RETIREMENT_ITEM_ID, title: `Retire flight${note.flights.length > 1 ? "s" : ""}: ${flights}`,
-            repository: note.repository, description,
-            requirementIds: requirements.map((entry) => entry.id),
-            acceptanceCriteria: [
-                ...requirements.map((entry) => entry.text),
-                `${flights} and the code reachable only when it is OFF are removed exactly within the approved deletion boundaries.`,
-                "Every retained fallback and contract listed in the approved retirement note is unchanged.",
-                "No replacement flight, kill switch, or API/IPC contract change is introduced.",
-            ],
-            dependsOn: [], files: note.files, tests: note.focusedTests,
-        }],
+        summary: `Mechanical retirement of ${flights} in ${[...callSites.map((site) => site.repository), note.repository].join(", ")}.`,
+        items,
         blockingUnknowns: [],
-    }, config, requirements.map((entry) => entry.id));
+    }, config, requirementIds);
 }
 
 /** Facts the human approver sees. Unknowns stay visible and are never inferred safe. */
 export function retirementReview(note: RetirementNote): Json {
     return {
-        flights: note.flights, repository: note.repository, permanentBehavior: note.permanentBehavior,
+        flights: note.flights, repository: note.repository, ...(note.callSites ? { callSites: jsonValue(note.callSites) } : {}),
+        permanentBehavior: note.permanentBehavior,
         deletionBoundaries: note.deletionBoundaries, retainedFallbacks: note.retainedFallbacks,
         exposureUncertainty: note.exposureUncertainty, focusedTests: note.focusedTests,
         proposedReviewer: note.proposedReviewer, rollbackConfiguration: note.rollbackConfiguration,
