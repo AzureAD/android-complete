@@ -1157,11 +1157,16 @@ export class ReleasesController {
           <span>8. Play Store Rollout</span>
           <span class="mini-chip ${chipToneClass(c7.chip?.tone)}">${escapeHtml(c7.chip?.text || 'Pre-Rollout')}</span>
         </div>
+        ${c7.version ? `<div class="artifact-val">${renderPrimaryLink(c7.version, c7.version_url)}</div>` : ''}
         <div class="ring-dots">
           ${(c7.rings || [])
             .map((r) => `<span class="ring-pill ${escapeHtml(r.state || 'pending')}">${escapeHtml(r.label)}</span>`)
             .join('')}
         </div>
+        ${(c7.artifacts || []).length ? `
+          <div class="rollout-artifacts">
+            ${(c7.artifacts || []).map((a) => renderLaneChip({ ...a, label: `${a.label} ↗` })).join('')}
+          </div>` : ''}
       </div>
     `;
   }

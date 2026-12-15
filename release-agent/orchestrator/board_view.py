@@ -430,11 +430,74 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     else:
         rollout_chip = {"text": "Pre-Rollout", "tone": "muted"}
 
+    # Important Phase-5 artifacts surfaced directly on Card #8
+    final_auth = (st.pipeline_runs or {}).get("final_auth") if isinstance(st.pipeline_runs, dict) else {}
+    final_auth = final_auth if isinstance(final_auth, dict) else {}
+    auth_ver = str(final_auth.get("authenticator_version") or "").strip() or None
+    auth_bid = str(final_auth.get("authenticator_build_id") or "").strip() or None
+    auth_build_url_str = P.auth_build_url(auth_bid) if auth_bid else None
+
+    rel_run_id = str(final_auth.get("release_pipeline_run_id") or "").strip() or None
+    rel_run_url = str(final_auth.get("release_pipeline_run_url") or "").strip() or (
+        P.auth_build_url(rel_run_id) if rel_run_id else None
+    )
+    if not rel_run_url:
+        for sid in ("signoff_start", "upload_alpha", "beta_play_store"):
+            rec = st.get_step("rollout_start", sid)
+            for lnk in rec.links or ():
+                u = str(lnk.get("url") or "").strip()
+                if "buildId=" in u:
+                    rel_run_url = u
+                    m_bid = re.search(r"buildId=(\d+)", u)
+                    if m_bid and not rel_run_id:
+                        rel_run_id = m_bid.group(1)
+                    break
+            if rel_run_url:
+                break
+
+    tag_rec = st.get_step("rollout_start", "tag_authenticator")
+    tag_url = next((str(l.get("url") or "").strip() for l in (tag_rec.links or ()) if l.get("url")), None)
+    wiki_rec = st.get_step("rollout_start", "wiki_payload")
+    wiki_url = next((str(l.get("url") or "").strip() for l in (wiki_rec.links or ()) if l.get("url")), None)
+
+    p5_artifacts: list[dict[str, Any]] = []
+    if auth_bid and auth_build_url_str:
+        p5_artifacts.append({
+            "label": f"Build #{auth_bid}",
+            "url": auth_build_url_str,
+            "tone": "ok",
+            "title": f"AndroidBuild-1ES (355246) #{auth_bid}" + (f" ({auth_ver})" if auth_ver else ""),
+        })
+    if rel_run_url:
+        p5_artifacts.append({
+            "label": f"Release #{rel_run_id}" if rel_run_id else "Release Run",
+            "url": rel_run_url,
+            "tone": "active",
+            "title": "Pinned AndroidBuildRelease pipeline run",
+        })
+    if tag_url:
+        p5_artifacts.append({
+            "label": f"Tag {auth_ver}" if auth_ver else "Git Tag",
+            "url": tag_url,
+            "tone": "ok" if tag_rec.status == "done" else "muted",
+            "title": "Authenticator release git tag in msazure/One",
+        })
+    if wiki_url:
+        p5_artifacts.append({
+            "label": "Payload Wiki",
+            "url": wiki_url,
+            "tone": "ok" if wiki_rec.status == "done" else "muted",
+            "title": "IdentityWiki Monthly Release Payload page",
+        })
+
     card_rollout = {
         "id": "play_rollout",
         "title": "Play Store Rollout",
         "chip": rollout_chip,
+        "version": auth_ver,
+        "version_url": auth_build_url_str,
         "rings": rings,
+        "artifacts": p5_artifacts,
     }
 
     # 8. Release PRs (Freeze + Integration PRs + OneAuth PR, with OPEN / MERGED status)

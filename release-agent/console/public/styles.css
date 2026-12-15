@@ -1168,6 +1168,23 @@ a.mini-chip:hover {
   flex-wrap: wrap;
 }
 
+.rollout-artifacts {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.rollout-artifacts a.mini-chip {
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.rollout-artifacts a.mini-chip:hover {
+  filter: brightness(1.18);
+}
+
 .ring-pill {
   font-size: 10.5px;
   padding: 1px 6px;
