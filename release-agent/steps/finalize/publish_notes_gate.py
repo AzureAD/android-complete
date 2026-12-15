@@ -1,124 +1,211 @@
-"""Step: `publish_notes_gate` — approve the orchestrator's 'Publish GitHub Release Notes' gate."""
+"""Step: `publish_notes_gate` — auto-approve & monitor 'Publish GitHub Release Notes' (Phase 4).
+
+Once `integ_prs_merged` confirms all 8 Freeze and Release-Integration PRs are merged, this
+automated idempotent step submits the ADO pipeline approval on the Release Orchestrator's
+`PublishGitHubReleaseNotes` stage and monitors it until completion (publishing the GitHub
+release notes for Broker, MSAL, and Common).
+"""
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from orchestrator.authority import WriteOperation
-from orchestrator.outcomes import Done, NeedsHuman
+from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import StepContext
 from steps.finalize._orchestrator_gate import (
-    ApprovalParameters,
     GATE_CONFIG,
-    GATE_PARAMETERS,
     approval_matches_stage,
     gate_links,
     pending_approval,
-    prepare_expected_approval,
-    reconcile_expected_approval,
     stage_state,
 )
 from tools.pipelines import ORCH_NOTES_STAGE_ID
 
 WRITES = (WriteOperation.SUBMIT_PIPELINE_APPROVAL,)
 ID = "publish_notes_gate"
-KIND = "approval_gate"
-NAME = "Approve 'Publish GitHub Release Notes' gate"
-REQUIRED_TOOLS = ('az',)
-APPROVAL_COMMAND = "approve-orchestrator-gate"
+KIND = "auto_step"
+NAME = "Publish GitHub release notes (auto-approve orchestrator stage)"
+REQUIRED_TOOLS = ("az",)
+EFFECT_MODE = "idempotent"
+EFFECT_RECOVERY = "frozen"
+RECHECK_WHEN_BLOCKED = True
+
 STAGE_ID = ORCH_NOTES_STAGE_ID
 STAGE = "Publish GitHub Release Notes"
 CONFIG = dict(GATE_CONFIG)
-CONSEQUENCES = "publishes the GitHub release notes for MSAL and Common"
-PARAMETERS = dict(GATE_PARAMETERS)
+POLL_IN_MIN = 15
+DEFAULT_COMMENT = (
+    "Approved automatically via Release Orchestrator (release-agent publish_notes_gate) "
+    "after all release PRs merged."
+)
+
 
 def _pending(context):
     return pending_approval(context, CONFIG)
 
+
 def _stage_state(context):
     return stage_state(context, STAGE_ID, CONFIG)
+
 
 def _links(info=None):
     return gate_links(info, CONFIG)
 
-def build(context: StepContext):
-    # Already published? (the notes stage completed) → nothing to approve.
-    oks, ss, _ds = _stage_state(context)
-    if oks and ss and str(ss.get("state")).lower() == "completed" \
-            and str(ss.get("result")).lower() in ("succeeded", "succeededwithissues"):
-        return Done(f"'{STAGE}' already completed for {context.release.release_id} — GitHub release notes "
-                    f"are published; nothing to approve.", links=_links())
 
+def prepare_effect(context: StepContext):
+    execution = context.evidence.step("finalize", ID).execution or {}
+    if isinstance(execution.get("effect_input"), dict):
+        return dict(execution["effect_input"])
+    return {
+        "release": context.release.release_id,
+        "org": CONFIG["org"],
+        "project": CONFIG["project"],
+        "stage_id": STAGE_ID,
+        "comment": DEFAULT_COMMENT,
+    }
+
+
+def execute(context: StepContext):
+    target = context.effect.execution["effect_input"]
+
+    # 1. Check stage state first: if already completed, settle immediately (idempotent).
+    oks, ss, ds = _stage_state(context)
+    if not oks:
+        return Blocked(
+            f"publish_notes_gate: couldn't read the '{STAGE}' stage state ({ds}). "
+            "Check Azure DevOps connectivity and retry.",
+            links=_links(),
+        )
+    if isinstance(ss, Mapping):
+        st_state = str(ss.get("state") or "").lower()
+        st_result = str(ss.get("result") or "").lower()
+        if st_state == "completed":
+            if st_result in ("succeeded", "succeededwithissues"):
+                return Done(
+                    f"'{STAGE}' completed for {context.release.release_id} — GitHub release notes "
+                    "are published for Broker, MSAL, and Common.",
+                    links=_links(),
+                )
+            return Blocked(
+                f"publish_notes_gate: '{STAGE}' completed with result={ss.get('result')!r}. "
+                "Investigate and retry the stage in Azure DevOps before continuing.",
+                links=_links(),
+            )
+
+    # 2. Inspect pending approval checkpoint on the Release Orchestrator run.
     ok, info, detail = _pending(context)
     if not ok:
-        return NeedsHuman(
-            f"publish_notes_gate: couldn't read the orchestrator gate ({detail}). Check the "
-            f"Release Orchestrator run for {context.release.release_id} manually before approving.",
-            attest=False)
-    if info and approval_matches_stage(info, STAGE_ID, STAGE):
-        return NeedsHuman(
-            f"Release Orchestrator build {info['build_id']} is parked at '{STAGE}'. APPROVING "
-            f"submits the ADO approval, after which the orchestrator {CONSEQUENCES}. Make sure "
-            f"the integration PRs are merged first. Approve to publish the notes, or deny to hold.",
-            attest=False)
-    if info:
-        # parked, but at a DIFFERENT stage (e.g. the earlier 'Remove RC Tags' gate).
-        return NeedsHuman(
-            f"The Release Orchestrator is parked at '{info['stage']}', NOT the '{STAGE}' gate. "
-            f"Resolve that gate first (and make sure the integration PRs are merged); this gate "
-            f"only approves '{STAGE}'. It will not submit until the notes stage is the parked one.",
-            attest=False)
-    # nothing parked yet — the orchestrator hasn't reached the notes gate.
-    return NeedsHuman(
-        f"The '{STAGE}' gate isn't parked yet for {context.release.release_id} — the orchestrator reaches "
-        f"it after the integration PRs merge. Approve once it's parked (this gate verifies the "
-        f"stage before submitting, so approving early is safe — it just won't submit yet).",
-        attest=False)
+        return Blocked(
+            f"publish_notes_gate: couldn't read the orchestrator approval ({detail}). "
+            "Inspect the Release Orchestrator run and retry.",
+            links=_links(),
+        )
+    if isinstance(info, Mapping) and approval_matches_stage(info, STAGE_ID, STAGE):
+        build_id, approval_id = info.get("build_id"), info.get("approval_id")
+        if (
+            type(build_id) is not int or build_id <= 0
+            or not isinstance(approval_id, str) or not approval_id.strip()
+            or approval_id != approval_id.strip()
+        ):
+            return Blocked(
+                f"publish_notes_gate: pending approval for '{STAGE}' has no valid build/approval identity.",
+                links=_links(info),
+            )
+        sub_ok, sub_detail = context.effect.services.submit_pipeline_approval(
+            target["org"], target["project"], approval_id, target["comment"],
+        )
+        if not sub_ok:
+            return Blocked(
+                f"publish_notes_gate: failed to submit ADO approval {approval_id} on build {build_id} "
+                f"({sub_detail}). Approve '{STAGE}' in Azure DevOps or retry.",
+                links=_links(info),
+            )
+        return InProgress(
+            f"Submitted ADO approval {approval_id} for '{STAGE}' on build {build_id}; "
+            "waiting for GitHub release notes to finish publishing.",
+            links=_links(info),
+            poll_in_min=POLL_IN_MIN,
+        )
+    if isinstance(info, Mapping):
+        return Blocked(
+            f"The Release Orchestrator is parked at '{info.get('stage')}', not '{STAGE}' — "
+            "refusing to auto-approve another stage. Resolve that gate first.",
+            links=_links(info),
+        )
 
-def prepare_approval(context: StepContext[ApprovalParameters]):
-    """Freeze the exact notes-stage approval and comment without submitting."""
-    return prepare_expected_approval(
-        context,
-        pending=_pending,
-        config=CONFIG,
-        expected_stage=STAGE,
-        expected_stage_id=STAGE_ID,
-        comment=context.parameters.comment,
-        default_comment="Approved via Release Orchestrator (release-agent publish_notes_gate).",
+    st_state = str((ss or {}).get("state") or "") if isinstance(ss, Mapping) else ""
+    if st_state.lower() == "inprogress":
+        return InProgress(
+            f"'{STAGE}' is running in Azure DevOps; waiting for GitHub release notes to finish.",
+            links=_links(),
+            poll_in_min=POLL_IN_MIN,
+        )
+    return InProgress(
+        f"Waiting for Release Orchestrator to park at '{STAGE}' "
+        f"(stage state: {st_state or 'not reached'}). Re-checking automatically.",
+        links=_links(),
+        poll_in_min=POLL_IN_MIN,
     )
 
-def submit_approval(context: StepContext) -> tuple[bool, str]:
-    """Invoke only core's fenced writer for the already-frozen request."""
-    return context.approval.submit()
 
-def reconcile_approval(context: StepContext) -> tuple[bool, str]:
-    """Read the frozen approval; retain the hold without matching approved evidence."""
-    return reconcile_expected_approval(context, expected_stage=STAGE)
+def build(context: StepContext):
+    if context.effect is None:
+        raise ValueError("Publishing release notes requires an authorized effect context")
+    return execute(context)
 
-KNOWLEDGE = {'summary': "1-click approve the orchestrator's SECOND gate — 'Publish GitHub Release Notes'.",
- 'what': 'After the integration PRs merge, the Release Orchestrator (def 2828) parks at a '
-         "SECOND manual approval — the 'Publish GitHub Release Notes' stage. This step is the "
-         "human's 1-click approval of that gate: on approval Release Orchestrator submits the real ADO "
-         'pipeline approval, which publishes the GitHub release notes for MSAL and Common. It '
-         "is the sibling of remove_rc_tags_gate (the first gate, 'Remove RC Tags') and runs "
-         'later in the phase.\n',
- 'who': 'Release Owner — review the parked `Publish GitHub Release Notes` stage and click **Approve** '
-        'or **Deny** below. Only approves that specific stage (refuses any other stage).\n',
- 'how': 'Confirm all 8 Freeze and Release-Integration PRs are merged, click **Preview** to verify the '
-        'parked `Publish GitHub Release Notes` stage on the Release Orchestrator run, then click '
-        '**Approve** (or **Deny** to hold). If Release Console cannot submit the approval, approve the '
-        'stage directly in Azure DevOps and click **Rerun Step**.\n',
- 'consequences': 'Approving publishes the GitHub release notes for MSAL and Common (the '
-                 "orchestrator's final publish stage). Make sure the integration PRs are "
-                 'merged first.\n',
- 'links': [{'name': 'Release Orchestrator pipeline YAML',
-            'url': 'https://identitydivision.visualstudio.com/Engineering/_git/AuthClientAndroidPipelines?path=/production/monthly-release/release-orchestrator.yml'}],
- 'faqs': [{'q': 'How is this different from remove_rc_tags_gate?',
-           'a': "remove_rc_tags_gate approves the FIRST gate ('Remove RC Tags', which "
-                'publishes to Maven Central + creates the integration branches). '
-                "publish_notes_gate approves the SECOND gate ('Publish GitHub Release Notes'), "
-                'which parks only after the integration PRs merge.'},
-          {'q': 'What if I approve before the orchestrator reaches the notes gate?',
-           'a': "Safe — the gate verifies the 'Publish GitHub Release Notes' stage is the "
-                'parked one before submitting the ADO approval. If a different stage is parked '
-                '(or none), it refuses to submit and stays holding.'},
-          {'q': 'Nothing is parked — is that an error?',
-           'a': "No. If the notes stage already completed, the step reports there's nothing to "
-                "approve. If it hasn't parked yet, approve once it's waiting."}]}
+
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "completed with result=" in low:
+        return RemediationSpec(
+            category="pipeline_stage_failed",
+            system="Release Orchestrator — Publish GitHub Release Notes",
+            headline="The ADO `PublishGitHubReleaseNotes` stage failed or was skipped.",
+            steps=(
+                "Open the linked Release Orchestrator run in Azure DevOps and inspect the failed job under `Publish GitHub Release Notes`.",
+                "Verify all Freeze PRs (`working/release/<v>` → `release/<v>`) are merged, retry the stage in ADO, and click **Retry Step**.",
+            ),
+            recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+        )
+    return RemediationSpec(
+        category="domain_blocker",
+        system="Release Orchestrator — Publish GitHub Release Notes",
+        headline="Could not auto-approve or verify the `PublishGitHubReleaseNotes` stage.",
+        steps=(
+            "Open the linked Release Orchestrator run in Azure DevOps to inspect the `Publish GitHub Release Notes` checkpoint.",
+            "Approve or resolve the stage in ADO (or run **Diagnose with AI**), then click **Retry Step**.",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+    )
+
+
+KNOWLEDGE = {
+    "summary": "Auto-approve the orchestrator's 'Publish GitHub Release Notes' stage once all PRs merge and wait for it to finish.",
+    "what": (
+        "Runs automatically after `integ_prs_merged` confirms all 8 Freeze and Release-Integration "
+        "PRs are merged. It submits the Azure DevOps approval on the Release Orchestrator's (def 2828) "
+        "`PublishGitHubReleaseNotes` stage and monitors that stage until it succeeds (publishing GitHub "
+        "release notes for Broker, MSAL, and Common). Refuses to approve any other parked stage.\n"
+    ),
+    "who": "Automated by Release Console (Auto-Drain) — no manual gate click needed once PRs are merged.",
+    "how": (
+        "No action needed on the happy path — once all 8 PRs merge, Auto-Drain automatically approves "
+        "`Publish GitHub Release Notes` and polls until the stage completes. If the stage fails or cannot "
+        "be approved via `az`, open the Release Orchestrator run in Azure DevOps, approve/retry the stage, "
+        "and click **Retry Step**.\n"
+    ),
+    "consequences": (
+        "Submits the ADO approval for `PublishGitHubReleaseNotes`, which publishes the GitHub release "
+        "notes for Broker, MSAL, and Common.\n"
+    ),
+    "links": [
+        {
+            "name": "Release Orchestrator pipeline YAML",
+            "url": "https://identitydivision.visualstudio.com/Engineering/_git/AuthClientAndroidPipelines?path=/production/monthly-release/release-orchestrator.yml",
+        }
+    ],
+}

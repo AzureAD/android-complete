@@ -182,70 +182,16 @@ def test_remove_rc_tags_gate_submit_approval_skip_knob():
 
 
 
-# ---- Phase 4: publish_notes_gate (2nd orchestrator gate — 'Publish GitHub Release Notes') ----
+# ---- Phase 4: publish_notes_gate (auto-approve & monitor 'Publish GitHub Release Notes') ----
 
-def test_publish_notes_gate_brief_when_parked_at_notes():
-    """build() with the notes stage parked → a needs_human brief naming the stage + consequence."""
+def test_publish_notes_gate_auto_submits_when_parked_at_notes(monkeypatch):
+    """When parked at `PublishGitHubReleaseNotes`, `publish_notes_gate` auto-submits the ADO
+    approval and returns `InProgress` to poll stage completion."""
     from steps.finalize import publish_notes_gate as PG
     from tests import _fixtures as mockctx
     from orchestrator.outcomes import as_dict
-    st = ReleaseState(release_id="2026-08")
-    info = {"approval_id": "A2", "build_id": 1678611, "stage": "Publish GitHub Release Notes", "build_url": "u"}
-    with mockctx.active({"approval": info, "stage_state": {"state": "inProgress", "result": None}}):
-        out = as_dict(_invoke(PG.build, st))
-    assert out["kind"] == "needs_human"
-    assert "Publish GitHub Release Notes" in out["prompt"] and "1678611" in out["prompt"]
-    assert "GitHub release notes" in out["prompt"]
-
-
-
-
-def test_publish_notes_gate_done_when_stage_completed():
-    """If the notes stage already completed → Done (nothing to approve)."""
-    from steps.finalize import publish_notes_gate as PG
-    from tests import _fixtures as mockctx
-    from orchestrator.outcomes import as_dict
-    st = ReleaseState(release_id="2026-08")
-    with mockctx.active({"stage_state": {"state": "completed", "result": "succeeded"}}):
-        out = as_dict(_invoke(PG.build, st))
-    assert out["kind"] == "done" and "already completed" in out["note"]
-
-
-
-
-def test_publish_notes_gate_warns_when_parked_elsewhere():
-    """Parked at a DIFFERENT stage (e.g. Remove RC Tags) → holds with a warning, not the gate."""
-    from steps.finalize import publish_notes_gate as PG
-    from tests import _fixtures as mockctx
-    from orchestrator.outcomes import as_dict
-    st = ReleaseState(release_id="2026-08")
-    info = {"approval_id": "A1", "build_id": 1, "stage": "Remove RC Tags", "build_url": "u"}
-    with mockctx.active({"approval": info, "stage_state": {"state": "notStarted", "result": None}}):
-        out = as_dict(_invoke(PG.build, st))
-    assert out["kind"] == "needs_human"
-    assert "Remove RC Tags" in out["prompt"] and "only approves" in out["prompt"]
-
-
-
-
-def test_publish_notes_gate_waits_when_not_parked():
-    """Nothing parked + notes not completed → holds ('isn't parked yet')."""
-    from steps.finalize import publish_notes_gate as PG
-    from tests import _fixtures as mockctx
-    from orchestrator.outcomes import as_dict
-    st = ReleaseState(release_id="2026-08")
-    with mockctx.active({"approval": None, "stage_state": None}):
-        out = as_dict(_invoke(PG.build, st))
-    assert out["kind"] == "needs_human" and "isn't parked yet" in out["prompt"]
-
-
-
-
-def test_publish_notes_gate_submit_verifies_stage():
-    """Prepare/submit freezes ONLY the notes-stage approval and forwards its comment."""
-    from steps.finalize import publish_notes_gate as PG
-    from tests import _fixtures as mockctx
     from tools import pipelines as P
+
     st = ReleaseState(release_id="2026-08")
     sent = {}
 
@@ -253,34 +199,67 @@ def test_publish_notes_gate_submit_verifies_stage():
         sent.update(org=org, project=project, id=approval_id, comment=comment)
         return (True, f"approval {approval_id} -> approved")
 
-    o = P.submit_pipeline_approval
-    P.submit_pipeline_approval = fake_submit
-    try:
-        # right stage → submits
-        good = {"approval_id": "A2", "build_id": 5, "stage": "Publish GitHub Release Notes", "build_url": "u"}
-        with mockctx.active({"approval": good}):
-            ok, detail = _approval(PG.submit_approval, st, "go")
-        assert ok and detail == "approval A2 -> approved"
-        assert sent == {"org": PG.CONFIG["org"], "project": PG.CONFIG["project"],
-                        "id": "A2", "comment": "go"}
-        # wrong stage → refuses (no submit)
-        sent.clear()
-        bad = {"approval_id": "A1", "build_id": 5, "stage": "Remove RC Tags", "build_url": "u"}
-        with mockctx.active({
-            "approval": bad,
-            "stage_state": {"state": "pending", "result": None},
-        }):
-            ok2, detail2 = _approval(PG.submit_approval, st, "go")
-        assert ok2 is False and "not 'Publish GitHub Release Notes'" in detail2 and "id" not in sent
-        # not parked → refuses
-        with mockctx.active({
-            "approval": None,
-            "stage_state": {"state": "pending", "result": None},
-        }):
-            ok3, detail3 = _approval(PG.submit_approval, st, "go")
-        assert ok3 is False and "No identifiable pending approval" in detail3
-    finally:
-        P.submit_pipeline_approval = o
+    monkeypatch.setattr(P, "submit_pipeline_approval", fake_submit)
+    info = {"approval_id": "A2", "build_id": 1678611, "stage": "Publish GitHub Release Notes",
+            "stage_id": "PublishGitHubReleaseNotes", "build_url": "u"}
+    with mockctx.active({"approval": info, "stage_state": {"state": "pending", "result": None}}):
+        out = as_dict(_invoke(PG.build, st))
+    assert out["kind"] == "in_progress"
+    assert "A2" in out["note"] and "1678611" in out["note"]
+    assert sent["id"] == "A2" and sent["org"] == PG.CONFIG["org"] and sent["project"] == PG.CONFIG["project"]
+
+
+def test_publish_notes_gate_done_when_stage_completed():
+    """If the notes stage completed successfully -> Done without re-submitting."""
+    from steps.finalize import publish_notes_gate as PG
+    from tests import _fixtures as mockctx
+    from orchestrator.outcomes import as_dict
+
+    st = ReleaseState(release_id="2026-08")
+    with mockctx.active({"stage_state": {"state": "completed", "result": "succeeded"}}):
+        out = as_dict(_invoke(PG.build, st))
+    assert out["kind"] == "done" and "completed" in out["note"]
+
+
+def test_publish_notes_gate_blocks_when_stage_failed():
+    """Failed/skipped notes stage -> Blocked."""
+    from steps.finalize import publish_notes_gate as PG
+    from tests import _fixtures as mockctx
+    from orchestrator.outcomes import as_dict
+
+    st = ReleaseState(release_id="2026-08")
+    with mockctx.active({"stage_state": {"state": "completed", "result": "failed"}}):
+        out = as_dict(_invoke(PG.build, st))
+    assert out["kind"] == "blocked" and "failed" in out["reason"]
+
+
+def test_publish_notes_gate_blocks_and_refuses_different_stage(monkeypatch):
+    """Parked at a DIFFERENT stage (e.g. Remove RC Tags) -> Blocked and NEVER submits."""
+    from steps.finalize import publish_notes_gate as PG
+    from tests import _fixtures as mockctx
+    from orchestrator.outcomes import as_dict
+    from tools import pipelines as P
+
+    monkeypatch.setattr(P, "submit_pipeline_approval", lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("wrong stage must never be auto-approved")))
+    st = ReleaseState(release_id="2026-08")
+    info = {"approval_id": "A1", "build_id": 1, "stage": "Remove RC Tags", "stage_id": "RemoveRCTags", "build_url": "u"}
+    with mockctx.active({"approval": info, "stage_state": {"state": "notStarted", "result": None}}):
+        out = as_dict(_invoke(PG.build, st))
+    assert out["kind"] == "blocked"
+    assert "Remove RC Tags" in out["reason"] and "refusing to auto-approve" in out["reason"]
+
+
+def test_publish_notes_gate_waits_when_not_parked():
+    """Nothing parked + notes not completed -> InProgress (auto-poll)."""
+    from steps.finalize import publish_notes_gate as PG
+    from tests import _fixtures as mockctx
+    from orchestrator.outcomes import as_dict
+
+    st = ReleaseState(release_id="2026-08")
+    with mockctx.active({"approval": None, "stage_state": None}):
+        out = as_dict(_invoke(PG.build, st))
+    assert out["kind"] == "in_progress" and "Waiting for Release Orchestrator" in out["note"]
 
 
 
@@ -1067,70 +1046,6 @@ def test_verify_pub_live_check_reads_publish_external_only_when_missing(monkeypa
 
 
 
-def test_verify_release_notes_all_published_done():
-    """All three GitHub releases present → Done, with per-repo links (broker via GHE)."""
-    from tests import _fixtures as mockctx
-    from steps.finalize import verify_release_notes as VR
-    from orchestrator.outcomes import as_dict
-    with mockctx.active({"results": {"broker": "published", "msal": "published", "common": "published"}}):
-        out = as_dict(_invoke(VR.build, _vrn_state()))
-    assert out["kind"] == "done"
-    assert "Broker 16.5.0" in out["note"] and "MSAL 8.4.2" in out["note"] and "Common 24.6.0" in out["note"]
-    urls = [l["url"] for l in out["links"]]
-    assert any("msft.ghe.com/security/ad-accounts-for-android/releases/tag/v16.5.0" in u for u in urls)
-    assert any("AzureAD/microsoft-authentication-library-for-android/releases/tag/v8.4.2" in u for u in urls)
-
-
-
-
-def test_verify_release_notes_missing_is_in_progress():
-    """A not-yet-published release → InProgress (poll), never failed."""
-    from tests import _fixtures as mockctx
-    from steps.finalize import verify_release_notes as VR
-    with mockctx.active({"results": {"broker": "published", "msal": "published", "common": "missing"}}):
-        out = _invoke(VR.build, _vrn_state())
-    assert out.kind == "in_progress"
-    assert "Common 24.6.0" in out.note                       # names the pending release
-    assert "Broker 16.5.0" in out.note                       # notes what's already published
-
-
-
-
-def test_verify_release_notes_error_blocks():
-    """A gh error (auth/network/draft) → Blocked (surface it; don't assume 'not published')."""
-    from tests import _fixtures as mockctx
-    from steps.finalize import verify_release_notes as VR
-    with mockctx.active({"results": {"broker": "error", "msal": "published", "common": "published"}}):
-        out = _invoke(VR.build, _vrn_state())
-    assert out.kind == "blocked" and "Broker 16.5.0" in out.reason
-
-
-
-
-def test_verify_release_notes_blocks_without_versions():
-    """Missing a version in state → Blocked (nothing to verify)."""
-    from tests import _fixtures as mockctx
-    from steps.finalize import verify_release_notes as VR
-    st = ReleaseState(release_id="2026-08")
-    st.record_versions({"common": "24.6.0", "msal": "8.4.2"})     # no broker
-    with mockctx.active({}):
-        out = _invoke(VR.build, st)
-    assert out.kind == "blocked" and "broker" in out.reason.lower()
-
-
-
-
-def test_verify_release_notes_tags_v_prefixed_from_integ_config():
-    """The checked tag is v<version> and the repo slugs come from integ_prs.CONFIG."""
-    from steps.finalize import verify_release_notes as VR
-    from steps.finalize import integ_prs as IP
-    assert VR._tag("16.5.0") == "v16.5.0"
-    assert VR._gh_repo("broker") == IP.CONFIG["broker"]["gh_repo"]
-    assert VR._gh_repo("common") == IP.CONFIG["common"]["gh_repo"]
-
-
-
-
 def test_tag_authenticator_creates_tag():
     """Discovers the version+commit from the release-app build and creates a lightweight tag
     (no 'v' prefix) at the built commit."""
@@ -1566,7 +1481,6 @@ def test_finalize_phase_dependency_graph_matches_approved_10_step_flow():
         "oneauth_common_pr",
         "integ_prs_merged",
         "publish_notes_gate",
-        "verify_release_notes",
         "release_announcement",
         "final_status_email",
     ]
@@ -1578,8 +1492,7 @@ def test_finalize_phase_dependency_graph_matches_approved_10_step_flow():
         "oneauth_common_pr": ["orchestrator_finalization"],
         "integ_prs_merged": ["integ_prs"],
         "publish_notes_gate": ["integ_prs_merged"],
-        "verify_release_notes": ["publish_notes_gate"],
-        "release_announcement": ["verify_pub", "verify_release_notes", "oneauth_common_pr"],
+        "release_announcement": ["verify_pub", "publish_notes_gate", "oneauth_common_pr"],
         "final_status_email": ["release_announcement"],
     }
 

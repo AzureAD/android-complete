@@ -425,11 +425,21 @@ def test_canonical_yaml_identifiers_survive_display_title_changes():
     }))
     assert rg_res.kind == "needs_human" and "APPROVING submits" in rg_res.prompt
 
-    pg_res = PG.build(context(st, inputs={
-        "approval": {"approval_id": "A2", "build_id": 5001, "stage": "Renamed Notes Title", "stage_id": "PublishGitHubReleaseNotes", "build_url": "u"},
-        "stage_state": {"state": "pending", "result": None},
-    }))
-    assert pg_res.kind == "needs_human" and "APPROVING submits" in pg_res.prompt
+    pg_submitted = []
+    from tools import pipelines as P_pkg
+    orig_submit = P_pkg.submit_pipeline_approval
+    P_pkg.submit_pipeline_approval = lambda *a, **k: (pg_submitted.append(a), (True, "ok"))[1]
+    try:
+        from tests._context import invoke as _inv
+        from tests import _fixtures as _mockctx
+        with _mockctx.active({
+            "approval": {"approval_id": "A2", "build_id": 5001, "stage": "Renamed Notes Title", "stage_id": "PublishGitHubReleaseNotes", "build_url": "u"},
+            "stage_state": {"state": "pending", "result": None},
+        }):
+            pg_res = _inv(PG.build, st)
+    finally:
+        P_pkg.submit_pipeline_approval = orig_submit
+    assert pg_res.kind == "in_progress" and len(pg_submitted) == 1 and pg_submitted[0][2] == "A2"
 
     # 4. Phase 5 `AndroidRelease.yml` stage identifiers (`Sign_Off`, `Upload_To_Alpha_GPS`, `Upload_Whats_New`, `Progress_Beta_100`):
     auth_records = [

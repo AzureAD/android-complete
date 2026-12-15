@@ -212,12 +212,8 @@ _SAFE_AGENTS = {
     # Phase-4 oneauth_common_pr — real agent (OneAuth REST reads/merge/PR). Short-circuit so flow
     # tests never hit the network; dedicated tests exercise its logic offline.
     "finalize.oneauth_common_pr": {"outcome": "done", "note": "OneAuth common ingested (test)"},
-    # Phase-4 publish_notes_gate — a GATE (not an agent): keep it offline + holding in flow tests by
-    # injecting no parked approval + no stage state (build() -> 'not parked yet' NeedsHuman).
-    "finalize.publish_notes_gate": {"approval": None, "stage_state": None},
-    # Phase-4 verify_release_notes — real agent (gh release view). Short-circuit for flow tests;
-    # dedicated tests exercise its logic offline.
-    "finalize.verify_release_notes": {"outcome": "done", "note": "github release notes verified (test)"},
+    # Phase-4 publish_notes_gate — automated idempotent step (submits ADO approval + polls stage).
+    "finalize.publish_notes_gate": {"outcome": "done", "note": "github release notes published (test)"},
     # Phase-5 wiki_payload — real agent (ADO wiki create/update). Short-circuit so flow tests never
     # hit the network; dedicated wiki_payload tests exercise its compose logic offline.
     "rollout_start.wiki_payload": {"outcome": "done", "note": "payload wiki page updated (test)"},

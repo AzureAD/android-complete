@@ -96,9 +96,8 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 | `finalize.orchestrator_finalization` (Monitor Release Orchestrator to 'Publish GitHub Release Notes') | `auto` | — | *(automatic — no primary action button; universal overrides only)* | — | `/release-helper` |
 | `finalize.integ_prs` (Auto-create integration PRs) | `external` | `create-integration-prs` | Preview Exact Write, Confirm & Execute | — | `/release-helper` |
 | `finalize.integ_prs_merged` (Verify freeze & release-integration PRs merged) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | — | `/release-helper` |
-| `finalize.publish_notes_gate` (Approve 'Publish GitHub Release Notes' gate) | `approval_gate` | `is_gate`, `approve-orchestrator-gate`, `requires_approval` | Preview Exact Gate, Approve Gate, Deny Gate | — | `/release-helper` |
+| `finalize.publish_notes_gate` (Publish GitHub release notes (auto-approve orchestrator stage)) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | — | `/release-helper` |
 | `finalize.verify_pub` (Verify Maven Central publication (Common4j + Common + MSAL)) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | — | `/release-helper` |
-| `finalize.verify_release_notes` (Verify GitHub release notes (Broker + MSAL + Common)) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | — | `/release-helper` |
 | `finalize.oneauth_common_pr` (Ingest published Common into OneAuth (PR to dev)) | `external` | `create-oneauth-common-pr` | Preview Exact Write, Confirm & Execute | — | `/release-helper` |
 | `finalize.release_announcement` (Announce the release in the 'General' Teams channel) | `external` | `notification` | *(automatic — no primary action button; universal overrides only)* | — | `/release-helper` |
 | `finalize.final_status_email` (Send the closing partner status email) | `external` | `notification` | *(automatic — no primary action button; universal overrides only)* | — | `/release-helper` |

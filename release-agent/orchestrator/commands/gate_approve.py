@@ -1,9 +1,7 @@
-"""`approve-orchestrator-gate` — approve a Phase-4 Release Orchestrator gate in one step.
+"""`approve-orchestrator-gate` — approve the Phase-4 Release Orchestrator gate in one step.
 
-The finalize phase has TWO orchestrator gates, each a normal engine gate whose approval must ALSO
-submit the real ADO pipeline approval:
-  * `remove_rc_tags_gate` → the 'Remove RC Tags' stage (publishes the release),
-  * `publish_notes_gate` → the 'Publish GitHub Release Notes' stage (after the integration PRs merge).
+Submits the real ADO pipeline approval for `remove_rc_tags_gate` ('Remove RC Tags' stage).
+(`publish_notes_gate` now auto-approves 'Publish GitHub Release Notes' once PRs merge.)
 
 Preview the exact provider target, then submit only its reviewed hash. The engine checkpoints
 ownership, the attempt, the provider receipt and local completion separately. Interrupted work

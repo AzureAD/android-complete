@@ -1181,7 +1181,11 @@ def _should_recheck_step(step, rec) -> bool:
     Driven declaratively by step metadata (`EffectMode.READ_ONLY` + module `RECHECK_WHEN_BLOCKED`
     or `should_recheck_blocked(rec)`) so `_drain_python_loop` has zero per-step conditionals.
     """
-    if step.kind == StepKind.AUTO and step.effect_mode == EffectMode.READ_ONLY and rec.status == "in_flight":
+    if (
+        step.kind == StepKind.AUTO
+        and step.effect_mode in (EffectMode.READ_ONLY, EffectMode.IDEMPOTENT)
+        and rec.status == "in_flight"
+    ):
         return True
     if rec.status != "blocked":
         return False
@@ -1194,7 +1198,7 @@ def _should_recheck_step(step, rec) -> bool:
         return bool(pred(rec))
     return bool(
         step.kind == StepKind.AUTO
-        and step.effect_mode == EffectMode.READ_ONLY
+        and step.effect_mode in (EffectMode.READ_ONLY, EffectMode.IDEMPOTENT)
         and getattr(mod, "RECHECK_WHEN_BLOCKED", False)
     )
 

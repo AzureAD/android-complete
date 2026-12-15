@@ -268,8 +268,8 @@ def _compile_authority(step, module):
         elif operations:
             if not step.effect_mode or not step.effect_mode.writes_external_state:
                 raise ValueError("WRITES requires an effect-capable handler")
-            if approval in operations:
-                raise ValueError("SUBMIT_PIPELINE_APPROVAL requires an approval hook")
+            if approval in operations and step.effect_mode is not EffectMode.IDEMPOTENT:
+                raise ValueError("SUBMIT_PIPELINE_APPROVAL requires an approval hook or idempotent effect mode")
         if WriteOperation.ENSURE_BROKER_PLAN in operations and not evidence.for_update(BrokerResource):
             raise ValueError("ENSURE_BROKER_PLAN requires BrokerPlanEvidence")
         if WriteOperation.CREATE_AUTH_QUERY_SUITE in operations and not evidence.for_update(StepData):

@@ -361,7 +361,7 @@ def _finalize_details(state, fin_status: str, phase_order, selection) -> list[di
     prs_merged = _is_done(state, "finalize", "integ_prs_merged", selection)
     pub_verified = (
         _is_done(state, "finalize", "verify_pub", selection)
-        and _is_done(state, "finalize", "verify_release_notes", selection)
+        and _is_done(state, "finalize", "publish_notes_gate", selection)
     )
 
     if not orch_done:
@@ -539,7 +539,6 @@ def milestones(
         ("finalize", "integ_prs_merged"),
         ("finalize", "publish_notes_gate"),
         ("finalize", "verify_pub"),
-        ("finalize", "verify_release_notes"),
         ("finalize", "oneauth_common_pr"),
     ]
     fin_status = _roll_up(state, fin_steps, phase_order, selection)

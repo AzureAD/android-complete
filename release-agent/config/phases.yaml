@@ -70,8 +70,7 @@ phases:
       - { id: oneauth_common_pr, depends_on: [orchestrator_finalization] }
       - { id: integ_prs_merged, depends_on: [integ_prs] }
       - { id: publish_notes_gate, depends_on: [integ_prs_merged] }
-      - { id: verify_release_notes, depends_on: [publish_notes_gate] }
-      - { id: release_announcement, depends_on: [verify_pub, verify_release_notes, oneauth_common_pr] }
+      - { id: release_announcement, depends_on: [verify_pub, publish_notes_gate, oneauth_common_pr] }
       - { id: final_status_email, depends_on: [release_announcement] }
 
   - id: rollout_start
