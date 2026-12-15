@@ -363,6 +363,7 @@ def _collect_pending_host_work(
     if deliver and runs_root and config_path:
         from orchestrator import diagnosis as DIAG
         out.extend(DIAG.pending_diagnosis_targets(orch, runs_root, config_path))
+        out.extend(_pending_bake_ai_targets(orch))
 
     # Queue any remaining `requires_approval: false` two-stage gather notifications (`notify_native_auth`,
     # `bugbash_updates`) only if Python auto-resolution could not complete them inside `_drain_python_loop`.
@@ -926,11 +927,14 @@ def evaluate_risk_and_cta(
     if not actionable:
         existing_partner = (state.drain_tracker or {}).get("partner_status")
         existing_auth_rollout = (state.drain_tracker or {}).get("auth_rollout_status")
+        existing_bake_alert = (state.drain_tracker or {}).get("bake_owner_alert")
         preserved = {}
         if existing_partner:
             preserved["partner_status"] = existing_partner
         if existing_auth_rollout:
             preserved["auth_rollout_status"] = existing_auth_rollout
+        if existing_bake_alert:
+            preserved["bake_owner_alert"] = existing_bake_alert
         state.drain_tracker = preserved
         return (
             {
@@ -1179,6 +1183,320 @@ def evaluate_risk_and_cta(
             "subject": subject,
         },
     )
+
+
+def _pending_bake_ai_targets(orch) -> list[dict[str, Any]]:
+    """Return active `in_flight` `monitor.bake_*` steps due for Tier 2 AI causal synthesis.
+
+    Fires on two triggers:
+      1. Immediately whenever a new anomaly signature appears (`anomalies` non-empty and
+         not yet analyzed by `ai_triage`).
+      2. Once per business day during bake (when `ai_triage.generated_date != today_local`).
+    """
+    if orch.state.halt or orch.state.cancellation or not orch.gate.signed:
+        return []
+    selection = orch.scheduling()
+    frontier = selection.frontier
+    if frontier is None or frontier.id != "monitor" or not selection.phase("monitor").due:
+        return []
+    today_local = orch.now_local.date().isoformat()
+    is_biz_day = orch.now_local.weekday() < 5
+    targets: list[dict[str, Any]] = []
+    for s_ready in selection.steps:
+        step = s_ready.definition
+        if step.phase_id != "monitor" or not step.id.startswith("bake_") or s_ready.complete:
+            continue
+        rec = orch.state.get_step("monitor", step.id)
+        if rec.status != "in_flight" or not isinstance(rec.data, dict) or not rec.data.get("checked_at"):
+            continue
+        anomalies = rec.data.get("anomalies") or []
+        alert_sig = rec.data.get("alert_signature")
+        prior_ai = rec.data.get("ai_triage") if isinstance(rec.data.get("ai_triage"), dict) else {}
+        trigger_reason = None
+        if anomalies and alert_sig and prior_ai.get("alert_signature") != alert_sig:
+            trigger_reason = "anomaly"
+        elif is_biz_day and prior_ai.get("generated_date") != today_local:
+            trigger_reason = "daily"
+        if trigger_reason:
+            targets.append({
+                "scope": "bake_ai_triage",
+                "step": step.key,
+                "phase": "monitor",
+                "step_id": step.id,
+                "name": step.name,
+                "trigger_reason": trigger_reason,
+                "alert_signature": alert_sig,
+                "requires_approval": False,
+            })
+    return targets
+
+
+def _render_bake_owner_alert_email(
+    state,
+    step_id: str,
+    step_name: str,
+    data: dict[str, Any],
+    *,
+    kind: str,
+) -> tuple[str, str]:
+    """Render `(subject, html_body)` for owner-only Phase-6 bake anomaly / degraded / cleared alerts."""
+    stage_name = str(data.get("stage_name") or step_name)
+    app_ver = str(data.get("app_version") or "TBD")
+    anomalies = [a for a in (data.get("anomalies") or ()) if isinstance(a, dict)]
+    degraded = [d for d in (data.get("degraded") or ()) if isinstance(d, dict)]
+    ai_triage = data.get("ai_triage") if isinstance(data.get("ai_triage"), dict) else None
+    elapsed = data.get("elapsed_business_days")
+    req_days = data.get("required_business_days")
+
+    if kind == "cleared":
+        subject = f"[✅ Bake Signals Cleared] Release {state.release_id} — {stage_name} ({app_ver})"
+        body = (
+            '<div style="font-family:-apple-system,Segoe UI,sans-serif;font-size:14px;color:#101828;">'
+            '<div style="background:#ECFDF3;border-left:4px solid #12B76A;padding:12px 14px;margin-bottom:14px;">'
+            f'<b>✅ Bake Signals Healthy Again &middot; Release {escape(str(state.release_id))}</b>'
+            f'<div style="margin-top:4px;">{escape(stage_name)} (<code>{escape(app_ver)}</code>) '
+            f'— bake {elapsed}/{req_days} business day(s). Previously flagged anomalies/degraded signals have cleared.</div></div>'
+            '<p>Open <a href="http://localhost:4317"><b>Release Console</b> (http://localhost:4317)</a> '
+            '→ <b>📊 Rollout Report</b> to review the latest drain.</p></div>'
+        )
+        return subject, body
+
+    has_vpn = any(
+        d.get("error_kind") == "vpn_or_auth" or "vpn" in str(d.get("hint") or d.get("detail") or "").lower()
+        for d in degraded
+    )
+    if anomalies:
+        badge = "🚨 Bake Anomaly"
+        b_bg, b_border = "#FEF3F2", "#F04438"
+        subject = (
+            f"[{badge}] Release {state.release_id} — {stage_name} ({app_ver}): "
+            f"{len(anomalies)} anomaly(ies) detected"
+        )
+    else:
+        badge = "🔌 Bake Signal Degraded — Check VPN" if has_vpn else "🔌 Bake Signal Degraded"
+        b_bg, b_border = "#FFF7ED", "#F97316"
+        subject = (
+            f"[{badge}] Release {state.release_id} — {stage_name} ({app_ver}): "
+            f"{len(degraded)} signal(s) unavailable"
+        )
+
+    anom_html = ""
+    if anomalies:
+        rows = "".join(
+            f'<li style="margin-bottom:8px;"><b>[{escape(str(a.get("source") or "signal").upper())}] '
+            f'{escape(str(a.get("title") or a.get("code") or "Anomaly"))}:</b> '
+            f'{escape(str(a.get("detail") or ""))}'
+            + (
+                f' &mdash; <a href="{escape(str(a["url"]), quote=True)}">Open</a>'
+                if a.get("url") and str(a["url"]).startswith("http")
+                else ""
+            )
+            + "</li>"
+            for a in anomalies
+        )
+        anom_html = f"<p><b>Active Anomalies ({len(anomalies)}):</b></p><ul>{rows}</ul>"
+
+    deg_html = ""
+    if degraded:
+        rows = "".join(
+            f'<li style="margin-bottom:8px;"><b>[{escape(str(d.get("source") or "signal").upper())}]</b> '
+            f'{escape(str(d.get("detail") or "Unavailable"))}'
+            + (f' &mdash; <i>{escape(str(d.get("hint")))}</i>' if d.get("hint") else "")
+            + "</li>"
+            for d in degraded
+        )
+        vpn_callout = (
+            '<div style="background:#FFFAEB;border:1px solid #FDE68A;border-radius:6px;padding:10px 12px;margin:10px 0;">'
+            '<b>VPN Action Needed:</b> Google Play Console Key Vault signing requires <b>MSFT VPN</b> '
+            '(corpnet) and an active <code>az login</code>. Connect to VPN so subsequent drains can verify '
+            'Play vitals — auto-completion at Day 2 is held until all required signals report cleanly.</div>'
+            if has_vpn else ""
+        )
+        deg_html = f"<p><b>Degraded / Unavailable Signals ({len(degraded)}):</b></p><ul>{rows}</ul>{vpn_callout}"
+
+    ai_html = ""
+    if ai_triage and ai_triage.get("source") not in (None, "ai_unavailable") and ai_triage.get("summary"):
+        ai_verdict = escape(str(ai_triage.get("verdict") or "WATCH").upper())
+        ai_sum = escape(str(ai_triage.get("summary") or ""))
+        ai_actions = "".join(
+            f"<li>{escape(str(act))}</li>"
+            for act in (ai_triage.get("recommended_actions") or ())[:4]
+        )
+        ai_html = (
+            '<div style="background:#EEF2FF;border-left:4px solid #6366F1;padding:10px 12px;margin:12px 0;">'
+            f'<b>✨ AI Causal Triage ({ai_verdict}):</b> {ai_sum}'
+            + (f"<ul style='margin:6px 0 0 18px;'>{ai_actions}</ul>" if ai_actions else "")
+            + "</div>"
+        )
+
+    halt_hint = (
+        '<p style="color:#B42318;"><b>Emergency Halt:</b> If customer-impacting, halt immediately in '
+        'Google Play Console (Production → Releases → Halt rollout). Partner-facing HOLD emails are '
+        '<b>not</b> auto-sent — send from Release Console → <b>📣 Communications</b> once confirmed.</p>'
+        if anomalies else ""
+    )
+
+    body = (
+        '<div style="font-family:-apple-system,Segoe UI,sans-serif;font-size:14px;color:#101828;">'
+        f'<div style="background:{b_bg};border-left:4px solid {b_border};padding:12px 14px;margin-bottom:14px;">'
+        f'<div><b>{escape(badge)} &middot; Android Release {escape(str(state.release_id))}</b></div>'
+        f'<div style="margin-top:4px;">Ring: <b>{escape(stage_name)}</b> (<code>{escape(app_ver)}</code>) '
+        f'&middot; Bake {elapsed}/{req_days} business day(s) &middot; Step remains <b>In Progress</b></div></div>'
+        f"{anom_html}{deg_html}{ai_html}{halt_hint}"
+        '<p style="margin-top:14px;"><b>Next step:</b> Open '
+        '<a href="http://localhost:4317"><b>Release Console</b> (http://localhost:4317)</a> '
+        f'→ <b>📊 Rollout Report</b> for the live drain-by-drain report (or run <code>/release-monitoring-report</code> '
+        'from AI Assistance).</p></div>'
+    )
+    return subject, body
+
+
+def evaluate_and_deliver_bake_owner_alert(
+    orch,
+    *,
+    runs_root: str,
+    config_path: str,
+    now_utc: datetime,
+    deliver: bool = False,
+    trigger: str = "scheduled",
+    mcp_caller: MCPCaller | None = None,
+) -> dict[str, Any]:
+    """Send deduplicated owner-only emails when an `in_flight` `monitor.bake_*` step flags
+    an anomaly or degraded signal (e.g. off-VPN Key Vault 401), and a cleared note on recovery."""
+    state = orch.state
+    selection = orch.scheduling()
+    if (
+        not orch.gate.signed
+        or state.halt
+        or state.cancellation
+        or not state.owner_email
+        or not selection.frontier
+        or selection.frontier.id != "monitor"
+    ):
+        return {"sent": False, "due": False, "reason": "outside_monitor_phase"}
+
+    active_bake = None
+    for s_ready in selection.steps:
+        step = s_ready.definition
+        if step.phase_id != "monitor" or not step.id.startswith("bake_") or s_ready.complete:
+            continue
+        rec = state.get_step("monitor", step.id)
+        if rec.status == "in_flight" and isinstance(rec.data, dict) and rec.data.get("checked_at"):
+            active_bake = (step.id, step.name, rec.data)
+            break
+
+    tracker_all = dict(state.drain_tracker or {})
+    b_tracker = dict(tracker_all.get("bake_owner_alert") or {})
+
+    if active_bake is None:
+        return {"sent": False, "due": False, "reason": "no_active_bake"}
+
+    step_id, step_name, data = active_bake
+    anomalies = [a for a in (data.get("anomalies") or ()) if isinstance(a, dict)]
+    degraded = [d for d in (data.get("degraded") or ()) if isinstance(d, dict)]
+    sig = data.get("alert_signature")
+    prev_sig = b_tracker.get("last_alert_sig") if b_tracker.get("step_id") == step_id else None
+    last_sent_dt = schedule.parse_iso_utc(b_tracker.get("last_sent_at"))
+    hours_since = (
+        (now_utc - last_sent_dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+        if last_sent_dt is not None else None
+    )
+    last_sent_local_date = (
+        last_sent_dt.astimezone(orch.tz).date()
+        if (last_sent_dt is not None and orch.tz is not None)
+        else (last_sent_dt.date() if last_sent_dt is not None else None)
+    )
+
+    kind = None
+    reason = "bake_healthy"
+    if sig and (anomalies or degraded):
+        if prev_sig != sig:
+            kind = "anomaly" if anomalies else "degraded"
+            reason = f"immediate_{kind}"
+        elif (
+            7 <= orch.now_local.hour < 11
+            and last_sent_local_date != orch.now_local.date()
+            and (hours_since or 0.0) >= 12.0
+        ):
+            kind = "anomaly" if anomalies else "degraded"
+            reason = f"daily_reminder_{kind}"
+        else:
+            return {"sent": False, "due": False, "reason": "already_alerted", "alert_signature": sig}
+    elif prev_sig:
+        kind = "cleared"
+        reason = "bake_signals_cleared"
+    else:
+        return {"sent": False, "due": False, "reason": "bake_healthy"}
+
+    subject, html_body = _render_bake_owner_alert_email(
+        state, step_id, step_name, data, kind=kind
+    )
+    if trigger == "interactive":
+        return {"sent": False, "due": False, "reason": "interactive_session", "alert_signature": sig}
+    if not deliver:
+        return {"sent": False, "due": True, "reason": f"dry_run:{reason}", "subject": subject, "alert_signature": sig}
+
+    ep = int(b_tracker.get("send_count") or 0) + 1
+    sig_tok = (sig or "cleared").split(":")[-1]
+    logical_id = f"bake-owner-alert:{state.release_id}:{step_id}:{sig_tok}:ep{ep}"
+    scope = {
+        "kind": "phase",
+        "phase": "monitor",
+        "date": orch.now_local.date().isoformat(),
+        "release_matches": {"owner_email": state.owner_email},
+    }
+    desc = D.descriptor(
+        state,
+        logical_id,
+        scope,
+        "workiq_send_email",
+        {"to": [state.owner_email], "subject": subject, "body": html_body, "isHtml": True},
+    )
+    if not D.available(orch, desc):
+        return {"sent": False, "due": False, "reason": "already_delivered", "alert_signature": sig}
+
+    from orchestrator.delivery_runner import deliver_descriptor_items
+    C.save_state(state, runs_root, state.release_id)
+    results = deliver_descriptor_items(
+        runs_root,
+        state.release_id,
+        config_path,
+        [desc],
+        executor="release-drainer-bake-alert",
+        mcp_caller=mcp_caller,
+        as_of=orch.now_local,
+    )
+    res0 = results[0] if results else {}
+    if res0.get("status") != "done":
+        return {
+            "sent": False,
+            "due": True,
+            "reason": f"delivery_failed:{res0.get('error') or res0.get('status', 'unknown')}",
+            "alert_signature": sig,
+        }
+
+    reloaded = C.load_state(runs_root, state.release_id)
+    state.notification_deliveries = reloaded.notification_deliveries
+    tracker_all = dict(reloaded.drain_tracker or {})
+    tracker_all["bake_owner_alert"] = {
+        "step_id": step_id,
+        "last_alert_sig": sig if kind != "cleared" else None,
+        "last_sent_at": now_utc.isoformat(),
+        "last_kind": kind,
+        "last_subject": subject,
+        "send_count": ep,
+    }
+    state.drain_tracker = tracker_all
+    C.save_state(state, runs_root, state.release_id)
+    return {
+        "sent": True,
+        "due": True,
+        "reason": reason,
+        "kind": kind,
+        "to": [state.owner_email],
+        "subject": subject,
+        "alert_signature": sig,
+    }
 
 
 def _should_recheck_step(step, rec) -> bool:
@@ -1576,6 +1894,15 @@ def run_drain(
         trigger=trigger,
         mcp_caller=mcp_caller,
     )
+    bake_owner_alert = evaluate_and_deliver_bake_owner_alert(
+        orch,
+        runs_root=runs_root,
+        config_path=config_path,
+        now_utc=now_utc,
+        deliver=deliver,
+        trigger=trigger,
+        mcp_caller=mcp_caller,
+    )
     from orchestrator import auth_rollout_email as ARE, status_email as SE
     partner_status = SE.evaluate_and_deliver_partner_status(
         orch,
@@ -1620,6 +1947,7 @@ def run_drain(
         "waiting": waiting,
         "risk": risk,
         "notification": notif_summary,
+        "bake_owner_alert": bake_owner_alert,
         "partner_status": partner_status,
         "auth_rollout_status": auth_rollout_status,
     }

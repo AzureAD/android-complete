@@ -384,6 +384,27 @@ def _decimal_to_pct(value: Any) -> float | None:
         return None
 
 
+def _decimal_to_num(value: Any) -> float | None:
+    """Convert Google's `google.type.Decimal` ({'value': '1234'}) to float."""
+    if isinstance(value, dict):
+        value = value.get("value")
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _classify_play_error(detail: str) -> str:
+    low = str(detail or "").lower()
+    if any(tok in low for tok in ("vpn", "key vault", "az login", "auth:", "http 401", "http 403")):
+        return "vpn_or_auth"
+    if any(tok in low for tok in ("network", "timed out", "timeout", "urlopen", "dns")):
+        return "network"
+    return "config"
+
+
 def _match_release_summary(releases: list[dict[str, Any]], version_name: str | None) -> dict[str, Any] | None:
     if not releases:
         return None
@@ -395,12 +416,23 @@ def _match_release_summary(releases: list[dict[str, Any]], version_name: str | N
     return releases[0]
 
 
+def _extract_version_codes(release_obj: dict[str, Any] | None) -> list[int]:
+    if not isinstance(release_obj, dict):
+        return []
+    return [
+        int(art["versionCode"])
+        for art in (release_obj.get("activeArtifacts") or [])
+        if isinstance(art, dict) and art.get("versionCode") is not None
+    ]
+
+
 def fetch_track_release_status(
     package_name: str,
     track: str,
     access_token: str,
     *,
     version_name: str | None = None,
+    baseline_version_name: str | None = None,
     timeout: int = 30,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
 ) -> tuple[int, dict[str, Any] | None, str]:
@@ -416,12 +448,37 @@ def fetch_track_release_status(
     releases = [r for r in (body.get("releases") or []) if isinstance(r, dict)]
     matched = _match_release_summary(releases, version_name)
     if not matched:
-        return (200, {"track": track, "lifecycle_state": None, "release_name": None, "version_codes": []}, "")
-    codes = [
-        int(art["versionCode"])
-        for art in (matched.get("activeArtifacts") or [])
-        if isinstance(art, dict) and art.get("versionCode") is not None
-    ]
+        return (
+            200,
+            {
+                "track": track,
+                "lifecycle_state": None,
+                "release_name": None,
+                "version_codes": [],
+                "user_fraction": None,
+                "baseline_release_name": None,
+                "baseline_version_codes": [],
+            },
+            "",
+        )
+    codes = _extract_version_codes(matched)
+    base_rel = None
+    if baseline_version_name:
+        needle = str(baseline_version_name).strip()
+        for rel in releases:
+            if rel is not matched and needle and needle in str(rel.get("releaseName") or ""):
+                base_rel = rel
+                break
+    if base_rel is None:
+        for rel in releases:
+            if rel is not matched and _extract_version_codes(rel):
+                base_rel = rel
+                break
+    user_frac = matched.get("userFraction")
+    try:
+        user_frac_val = round(float(user_frac) * 100.0, 2) if user_frac is not None else None
+    except (TypeError, ValueError):
+        user_frac_val = None
     return (
         200,
         {
@@ -429,6 +486,9 @@ def fetch_track_release_status(
             "release_name": matched.get("releaseName"),
             "lifecycle_state": matched.get("releaseLifecycleState"),
             "version_codes": codes,
+            "user_fraction_pct": user_frac_val,
+            "baseline_release_name": base_rel.get("releaseName") if isinstance(base_rel, dict) else None,
+            "baseline_version_codes": _extract_version_codes(base_rel),
         },
         "",
     )
@@ -471,10 +531,11 @@ def fetch_vitals_rates(
     version_codes: list[int] | None = None,
     days: int = 7,
     today_utc: date | None = None,
+    include_startup_rendering: bool = False,
     timeout: int = 30,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
 ) -> tuple[int, dict[str, Any] | None, str]:
-    """Query `playdeveloperreporting/v1beta1` for user-perceived ANR & crash rates."""
+    """Query `playdeveloperreporting/v1beta1` for user-perceived ANR & crash rates (plus optional startup/rendering)."""
     pkg = urllib.parse.quote(package_name, safe="")
     end_d = today_utc or _play_reporting_today()
     span_days = max(1, int(days))
@@ -541,17 +602,160 @@ def fetch_vitals_rates(
 
     anr_latest = _latest_metrics(anr_body)
     crash_latest = _latest_metrics(crash_body if crash_code == 200 else None)
-    return (
-        200,
-        {
-            "anr_rate_pct": _decimal_to_pct(anr_latest.get("anrRate")),
-            "user_perceived_anr_rate_pct": _decimal_to_pct(anr_latest.get("userPerceivedAnrRate")),
-            "crash_rate_pct": _decimal_to_pct(crash_latest.get("crashRate")),
-            "user_perceived_crash_rate_pct": _decimal_to_pct(crash_latest.get("userPerceivedCrashRate")),
-            "version_codes": list(version_codes or ()),
-        },
-        "",
+    distinct_users_raw = _decimal_to_num(anr_latest.get("distinctUsers"))
+    result: dict[str, Any] = {
+        "anr_rate_pct": _decimal_to_pct(anr_latest.get("anrRate")),
+        "user_perceived_anr_rate_pct": _decimal_to_pct(anr_latest.get("userPerceivedAnrRate")),
+        "crash_rate_pct": _decimal_to_pct(crash_latest.get("crashRate")),
+        "user_perceived_crash_rate_pct": _decimal_to_pct(crash_latest.get("userPerceivedCrashRate")),
+        "distinct_users": int(distinct_users_raw) if distinct_users_raw is not None else None,
+        "freshness_end_date": end_d.isoformat(),
+        "version_codes": list(version_codes or ()),
+    }
+    if include_startup_rendering:
+        ss_code, ss_body, _ = _query_metric("slowStartRateMetricSet", ["slowStartRate"], end_d)
+        sr_code, sr_body, _ = _query_metric(
+            "slowRenderingRateMetricSet", ["slowRenderingRate20Fps", "slowRenderingRate30Fps"], end_d
+        )
+        ss_latest = _latest_metrics(ss_body if ss_code == 200 else None)
+        sr_latest = _latest_metrics(sr_body if sr_code == 200 else None)
+        result["slow_start_rate_pct"] = _decimal_to_pct(ss_latest.get("slowStartRate"))
+        result["slow_rendering_20fps_pct"] = _decimal_to_pct(sr_latest.get("slowRenderingRate20Fps"))
+        result["slow_rendering_30fps_pct"] = _decimal_to_pct(sr_latest.get("slowRenderingRate30Fps"))
+    return (200, result, "")
+
+
+def fetch_error_issues(
+    package_name: str,
+    access_token: str,
+    *,
+    issue_type: str = "ANR",
+    version_codes: list[int] | None = None,
+    top: int = 8,
+    timeout: int = 30,
+    http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
+) -> tuple[int, list[dict[str, Any]], str]:
+    """Query `playdeveloperreporting/v1beta1` `errorIssues:search` for top ANR or CRASH clusters."""
+    pkg = urllib.parse.quote(package_name, safe="")
+    itype = str(issue_type or "ANR").upper()
+    filters = [f"errorIssueType = {itype}"]
+    vc_set = {int(vc) for vc in (version_codes or ())}
+    if vc_set:
+        vc_expr = " OR ".join(f"versionCode = {vc}" for vc in sorted(vc_set)[:8])
+        filters.append(f"({vc_expr})")
+    qs = urllib.parse.urlencode({
+        "filter": " AND ".join(filters),
+        "orderBy": "distinctUsers desc",
+        "pageSize": str(min(50, max(1, int(top)))),
+    })
+    url = f"{REPORTING_BASE}/apps/{pkg}/errorIssues:search?{qs}"
+    code, body, detail = http_fn(
+        url, method="GET", headers={"Authorization": f"Bearer {access_token}"}, timeout=timeout
     )
+    if code != 200 or not isinstance(body, dict):
+        return (code, [], detail)
+    issues: list[dict[str, Any]] = []
+    for raw in body.get("errorIssues") or ():
+        if not isinstance(raw, dict):
+            continue
+        first_vc_raw = ((raw.get("firstAppVersion") or {}).get("versionCode"))
+        last_vc_raw = ((raw.get("lastAppVersion") or {}).get("versionCode"))
+        try:
+            first_vc = int(first_vc_raw) if first_vc_raw is not None else None
+        except (TypeError, ValueError):
+            first_vc = None
+        try:
+            last_vc = int(last_vc_raw) if last_vc_raw is not None else None
+        except (TypeError, ValueError):
+            last_vc = None
+        try:
+            d_users = int(raw.get("distinctUsers") or 0)
+        except (TypeError, ValueError):
+            d_users = 0
+        try:
+            reports = int(raw.get("errorReportCount") or 0)
+        except (TypeError, ValueError):
+            reports = 0
+        issues.append({
+            "type": str(raw.get("type") or itype),
+            "cause": str(raw.get("cause") or "")[:180],
+            "location": str(raw.get("location") or "")[:180],
+            "distinct_users": d_users,
+            "error_report_count": reports,
+            "first_version_code": first_vc,
+            "last_version_code": last_vc,
+            "is_new_in_version": bool(first_vc is not None and first_vc in vc_set),
+            "issue_uri": str(raw.get("issueUri") or ""),
+        })
+    return (200, issues, "")
+
+
+def fetch_recent_reviews(
+    package_name: str,
+    access_token: str,
+    *,
+    version_codes: list[int] | None = None,
+    max_results: int = 25,
+    timeout: int = 20,
+    http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
+) -> dict[str, Any]:
+    """Best-effort query of `androidpublisher/v3/reviews` for recent 1-2 star feedback."""
+    pkg = urllib.parse.quote(package_name, safe="")
+    qs = urllib.parse.urlencode({"maxResults": str(min(100, max(1, int(max_results))))})
+    url = f"{PUBLISHER_BASE}/applications/{pkg}/reviews?{qs}"
+    code, body, detail = http_fn(
+        url, method="GET", headers={"Authorization": f"Bearer {access_token}"}, timeout=timeout
+    )
+    if code != 200 or not isinstance(body, dict):
+        return {"status": "unavailable", "detail": detail or f"HTTP {code}"}
+
+    vc_set = {int(vc) for vc in (version_codes or ())}
+    reviews_raw = [r for r in (body.get("reviews") or ()) if isinstance(r, dict)]
+    matched_ratings: list[int] = []
+    all_ratings: list[int] = []
+    low_star_samples: list[dict[str, Any]] = []
+    for rev in reviews_raw:
+        comments = rev.get("comments") or []
+        user_comment = next(
+            (c.get("userComment") for c in comments if isinstance(c, dict) and isinstance(c.get("userComment"), dict)),
+            None,
+        )
+        if not user_comment:
+            continue
+        try:
+            rating = int(user_comment.get("starRating") or 0)
+        except (TypeError, ValueError):
+            rating = 0
+        try:
+            vc = int(user_comment.get("appVersionCode")) if user_comment.get("appVersionCode") is not None else None
+        except (TypeError, ValueError):
+            vc = None
+        if rating > 0:
+            all_ratings.append(rating)
+        in_ver = bool(vc_set and vc in vc_set)
+        if in_ver and rating > 0:
+            matched_ratings.append(rating)
+        if rating in (1, 2) and (in_ver or not vc_set):
+            if len(low_star_samples) < 5:
+                low_star_samples.append({
+                    "rating": rating,
+                    "text": str(user_comment.get("text") or "").strip()[:240],
+                    "version_code": vc,
+                    "version_name": str(user_comment.get("appVersionName") or ""),
+                    "os_version": user_comment.get("androidOsVersion"),
+                    "device": str(user_comment.get("device") or ""),
+                })
+    ratings_for_avg = matched_ratings if matched_ratings else all_ratings
+    avg_rating = round(sum(ratings_for_avg) / len(ratings_for_avg), 2) if ratings_for_avg else None
+    low_count = sum(1 for r in (matched_ratings if vc_set else all_ratings) if r <= 2)
+    return {
+        "status": "ok",
+        "total_sampled": len(all_ratings),
+        "version_matched": len(matched_ratings),
+        "low_star_count": low_count,
+        "avg_rating": avg_rating,
+        "low_star_samples": low_star_samples,
+    }
 
 
 def collect_play_signals(
@@ -559,8 +763,11 @@ def collect_play_signals(
     *,
     package_name: str | None = None,
     version_name: str | None = None,
+    baseline_version_name: str | None = None,
     sa_path: str | None = None,
     kv_config_path: str | None = None,
+    include_extended: bool = True,
+    top_issues: int | None = None,
     timeout: int = 30,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
     signer: Callable[[bytes, str], str] | None = None,
@@ -575,7 +782,7 @@ def collect_play_signals(
       - `ok`                 : live Play APIs returned data
       - `not_configured`     : neither Key Vault config nor local SA key is present
       - `permission_pending` : token minted, but Play Console returned 403 (OSGS #65536890 pending)
-      - `error`              : invalid config/key or transient network error
+      - `error`              : invalid config/key, off-VPN Key Vault 401/403, or transient network error
     """
     pkg = package_name or coords.monitoring("package_name")
     cred_status, sa, detail = ("missing", None, "")
@@ -586,57 +793,138 @@ def collect_play_signals(
     if cred_status == "missing":
         return {
             "status": "not_configured",
+            "error_kind": "config",
             "track": track,
             "detail": detail,
             "ticket_url": OSGS_TICKET_URL,
         }
     if cred_status != "ok" or sa is None:
-        return {"status": "error", "track": track, "detail": detail}
+        return {"status": "error", "error_kind": "config", "track": track, "detail": detail}
 
     ok_tok, token, tok_detail = mint_access_token(
         sa, timeout=timeout, http_fn=http_fn, signer=signer, kv_token_fn=kv_token_fn
     )
     if not ok_tok or not token:
-        return {"status": "error", "track": track, "detail": tok_detail}
+        return {
+            "status": "error",
+            "error_kind": _classify_play_error(tok_detail),
+            "track": track,
+            "detail": tok_detail,
+        }
 
     t_code, t_data, t_detail = fetch_track_release_status(
-        pkg, track, token, version_name=version_name, timeout=timeout, http_fn=http_fn
+        pkg,
+        track,
+        token,
+        version_name=version_name,
+        baseline_version_name=baseline_version_name,
+        timeout=timeout,
+        http_fn=http_fn,
     )
     if t_code == 403:
         return {
             "status": "permission_pending",
+            "error_kind": "vpn_or_auth",
             "track": track,
-            "detail": f"Play Console API returned 403 PERMISSION_DENIED (awaiting OSGS #65536890 invite)",
+            "detail": "Play Console API returned 403 PERMISSION_DENIED (awaiting OSGS #65536890 invite)",
             "ticket_url": OSGS_TICKET_URL,
         }
 
     v_codes = (t_data or {}).get("version_codes") or None
     v_code, v_data, v_detail = fetch_vitals_rates(
-        pkg, token, version_codes=v_codes, timeout=timeout, http_fn=http_fn
+        pkg,
+        token,
+        version_codes=v_codes,
+        include_startup_rendering=include_extended,
+        timeout=timeout,
+        http_fn=http_fn,
     )
     if v_code == 403 and t_code != 200:
         return {
             "status": "permission_pending",
+            "error_kind": "vpn_or_auth",
             "track": track,
-            "detail": f"Play Developer Reporting API returned 403 PERMISSION_DENIED (awaiting OSGS #65536890)",
+            "detail": "Play Developer Reporting API returned 403 PERMISSION_DENIED (awaiting OSGS #65536890)",
             "ticket_url": OSGS_TICKET_URL,
         }
     if t_code != 200 and v_code != 200:
+        err_msg = f"Publisher API ({t_detail}); Reporting API ({v_detail})"
         return {
             "status": "error",
+            "error_kind": _classify_play_error(err_msg),
             "track": track,
-            "detail": f"Publisher API ({t_detail}); Reporting API ({v_detail})",
+            "detail": err_msg,
         }
 
-    return {
+    out: dict[str, Any] = {
         "status": "ok",
         "track": track,
         "release_name": (t_data or {}).get("release_name"),
         "lifecycle_state": (t_data or {}).get("lifecycle_state"),
+        "user_fraction_pct": (t_data or {}).get("user_fraction_pct"),
         "version_codes": v_codes or [],
+        "distinct_users": (v_data or {}).get("distinct_users"),
+        "freshness_end_date": (v_data or {}).get("freshness_end_date"),
         "anr_rate_pct": (v_data or {}).get("anr_rate_pct"),
         "user_perceived_anr_rate_pct": (v_data or {}).get("user_perceived_anr_rate_pct"),
         "crash_rate_pct": (v_data or {}).get("crash_rate_pct"),
         "user_perceived_crash_rate_pct": (v_data or {}).get("user_perceived_crash_rate_pct"),
+        "slow_start_rate_pct": (v_data or {}).get("slow_start_rate_pct"),
+        "slow_rendering_20fps_pct": (v_data or {}).get("slow_rendering_20fps_pct"),
+        "slow_rendering_30fps_pct": (v_data or {}).get("slow_rendering_30fps_pct"),
         "vitals_status": "ok" if v_code == 200 else ("permission_pending" if v_code == 403 else v_detail),
     }
+
+    if include_extended and v_code == 200:
+        try:
+            limit = int(top_issues if top_issues is not None else coords.monitoring("play_top_issues"))
+        except KeyError:
+            limit = 8
+        anr_iss_code, anr_issues, _ = fetch_error_issues(
+            pkg, token, issue_type="ANR", version_codes=v_codes, top=limit, timeout=timeout, http_fn=http_fn
+        )
+        crash_iss_code, crash_issues, _ = fetch_error_issues(
+            pkg, token, issue_type="CRASH", version_codes=v_codes, top=limit, timeout=timeout, http_fn=http_fn
+        )
+        out["top_anr_issues"] = anr_issues if anr_iss_code == 200 else []
+        out["top_crash_issues"] = crash_issues if crash_iss_code == 200 else []
+        out["new_issue_count"] = sum(
+            1 for iss in (*out["top_anr_issues"], *out["top_crash_issues"]) if iss.get("is_new_in_version")
+        )
+        out["reviews"] = fetch_recent_reviews(
+            pkg, token, version_codes=v_codes, timeout=min(timeout, 20), http_fn=http_fn
+        )
+        base_codes = (t_data or {}).get("baseline_version_codes") or []
+        base_rel_name = (t_data or {}).get("baseline_release_name")
+        # On Beta/Alpha tracks, last month's GA baseline usually lives on `production`.
+        if track != "production" and (
+            not base_codes
+            or (baseline_version_name and baseline_version_name not in str(base_rel_name or ""))
+        ):
+            p_code, p_data, _ = fetch_track_release_status(
+                pkg,
+                "production",
+                token,
+                version_name=baseline_version_name,
+                timeout=timeout,
+                http_fn=http_fn,
+            )
+            if p_code == 200 and isinstance(p_data, dict) and p_data.get("version_codes"):
+                prod_codes = list(p_data["version_codes"])
+                if set(prod_codes) != set(v_codes or ()):
+                    base_codes = prod_codes
+                    base_rel_name = p_data.get("release_name")
+        if base_codes and set(base_codes) != set(v_codes or ()):
+            bv_code, bv_data, _ = fetch_vitals_rates(
+                pkg,
+                token,
+                version_codes=base_codes,
+                include_startup_rendering=False,
+                timeout=timeout,
+                http_fn=http_fn,
+            )
+            if bv_code == 200 and isinstance(bv_data, dict):
+                out["baseline_release_name"] = base_rel_name
+                out["baseline_anr_rate_pct"] = bv_data.get("user_perceived_anr_rate_pct")
+                out["baseline_crash_rate_pct"] = bv_data.get("user_perceived_crash_rate_pct")
+    return out

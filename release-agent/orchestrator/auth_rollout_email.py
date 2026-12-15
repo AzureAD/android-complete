@@ -628,7 +628,12 @@ def evaluate_and_deliver_auth_rollout_status(
         return {"sent": False, "due": False, "reason": "outside_auth_rollout_window"}
 
     rows, meta = _build_progression_rows(state, orch.tz, orch.now_local)
-    if meta["reached_key"] == "pre_rollout" and not meta.get("active_hold"):
+    # Automated partner rollout emails fire ONLY on clean ring promotions/completions.
+    # Automated bake anomalies/blocks alert the release owner first (`bake_owner_alert` in drain.py);
+    # partner-facing HOLD broadcasts stay manual / owner-confirmed from the Communications tab.
+    if meta.get("active_hold"):
+        return {"sent": False, "due": False, "reason": "hold_requires_owner_confirmation"}
+    if meta["reached_key"] == "pre_rollout":
         return {"sent": False, "due": False, "reason": "before_beta_start"}
 
     sig = event_signature(meta)

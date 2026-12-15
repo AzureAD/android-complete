@@ -139,6 +139,9 @@
           <button id="subTabRcReportBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="rc_report">
             📄 RC Report <span id="rcReportCountBadge" class="subtab-count">0</span>
           </button>
+          <button id="subTabRolloutReportBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="rollout_report">
+            📊 Rollout Report <span id="rolloutReportCountBadge" class="subtab-count">0</span>
+          </button>
           <button id="subTabCommsBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="comms">
             📣 Communications <span id="commsCountBadge" class="subtab-count">0</span>
           </button>
@@ -223,6 +226,9 @@
 
         <!-- RC Verification Report View (Full-Height Embedded Report + RC Switcher) -->
         <div id="rcReportPane" class="rc-report-pane hidden"></div>
+
+        <!-- Phase 6 Rollout / Bake Health Report View (Per-Drain Live Unified Report + Ring Switcher) -->
+        <div id="rolloutReportPane" class="rc-report-pane hidden"></div>
 
         <!-- Communications View (Partner Update Composer + Sent & Upcoming Messages) -->
         <div id="commsPane" class="journal-pane hidden"></div>

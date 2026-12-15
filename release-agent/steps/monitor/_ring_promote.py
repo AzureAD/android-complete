@@ -57,6 +57,7 @@ def _bake_scorecard(context: StepContext, bake_step_id: str) -> dict:
     icms = data.get("icms") or {}
     play = data.get("play_console") or {}
     return {
+        "verdict": data.get("verdict"),
         "bake_business_days": (
             f"{data.get('elapsed_business_days')}/{data.get('required_business_days')}"
             if data.get("elapsed_business_days") is not None else None
@@ -66,6 +67,10 @@ def _bake_scorecard(context: StepContext, bake_step_id: str) -> dict:
         "blocking_icms": len(icms.get("blocking") or ()) if icms.get("status") == "ok" else None,
         "play_console_status": play.get("lifecycle_state") or play.get("status"),
         "play_anr_pct": play.get("user_perceived_anr_rate_pct"),
+        "play_crash_pct": play.get("user_perceived_crash_rate_pct"),
+        "anomalies": len(data.get("anomalies") or ()),
+        "degraded_signals": len(data.get("degraded") or ()),
+        "rollout_report_url": data.get("report_url"),
     }
 
 

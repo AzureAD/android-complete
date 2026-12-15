@@ -2,31 +2,38 @@
 """Shared Phase-6 ring bake monitoring builder (`bake_beta`, `bake_prod_5`, `bake_prod_25`,
 `bake_prod_50`, `bake_prod_100`).
 
-Each `bake_*` step is an automated read-only (`agent`, `LONG_RUNNING_IN_FLIGHT = True`,
-`RECHECK_WHEN_BLOCKED = True`) gate that:
+Each `bake_*` step is an automated read-only (`auto_step`, `LONG_RUNNING_IN_FLIGHT = True`,
+`RECHECK_WHEN_BLOCKED = True`) stabilization monitor that runs on every drain tick:
   1. Verifies the current ring's canonical YAML stage on pinned pipeline 397224 completed
      with `succeeded` and anchors the 2-business-day bake timer to `stage_finish_time`
-     (converted to the release owner's timezone).
-  2. Evaluates non-redundant rollout health signals on every drain tick:
-     - Active Release IcM check (team 78848): any active Sev 0-2 or version-attributed IcM
-       immediately transitions the step to `Blocked` (HOLD) with emergency halt instructions
-       without waiting for the 2-business-day timer.
-     - Google Play Console API (`tools/play_console.py`): checks track review status
-       (`NOT_APPROVED` -> immediate HOLD) and user-perceived ANR rate (`>= 0.47%` -> immediate
-       HOLD) via Azure Key Vault remote RS256 signing (`mobilebuildvault`).
-     - Ring Eligible-Pool Adoption % (Kusto MV via `tools/rollout_signals.py`): for Prod 5%
-       (>= 20%), Prod 25% (>= 15%), and Prod 50% (>= 15%), holds in `InProgress` after 2
-       business days if adoption is still below threshold (`wait_in_flight`; owner can
-       override with `complete-manually`).
+     (in the release owner's timezone).
+  2. Collects unified rollout health signals in parallel:
+     - Google Play Console API (`tools/play_console.py` via Key Vault RS256): track review
+       state, ANR (<0.47%), Crash (<1.09%), startup/rendering vitals, top ANR/Crash
+       `errorIssues` (tagging net-new clusters), and best-effort store reviews.
+     - Active Release IcMs + Aria alerts (team 78848 via Agency `icm` MCP).
+     - Kusto Eligible-Pool Adoption % + Full Authenticator (13 MVs) & Broker (host-scoped
+       `com.azure.authenticator` + fleet reliability/latency/error-movers) vs. baseline.
+     - Optional App Center crash rate & net-new Java crash signatures (when local token exists).
+  3. Stays `InProgress` (`in_flight`) throughout the bake with a structured `verdict`
+     (`healthy | watch | degraded | anomaly`), `anomalies[]`, `warnings[]`, and `degraded[]`,
+     regenerating the owner's unified HTML Rollout Health Report on every drain.
+     Transitions to `Done` ONLY once bake time + adoption threshold are satisfied AND both
+     `anomalies` and `degraded` are empty (owner can always override via **Mark Complete**).
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import hashlib
+import json
 from typing import Any
 
 from orchestrator import schedule
 from orchestrator.evidence import StepData
 from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import MISSING, StepContext
+from steps.monitor import _bake_report as BR
 from steps.rollout_start import release_stage
 from tools import play_console as PC
 from tools import rollout_signals as RS
@@ -36,12 +43,28 @@ POLL_STAGE_RUNNING_MIN = 10
 POLL_BAKE_MIN = 120
 
 
-def _monitoring_links(run_url: str | None, stage_name: str) -> list[dict[str, str]]:
+@dataclass(frozen=True)
+class BakeParameters:
+    baseline_version: str | None = None
+
+
+BAKE_PARAMETERS = {"build": BakeParameters}
+
+
+def _monitoring_links(
+    run_url: str | None,
+    stage_name: str,
+    *,
+    report_url: str | None = None,
+) -> list[dict[str, str]]:
     links: list[dict[str, str]] = []
+    if report_url:
+        links.append({"name": "View Rollout Health Report", "url": report_url})
     if run_url:
         links.append({"name": f"{stage_name} run", "url": run_url})
     for label, key in (
         ("Google Play Console", "play_console"),
+        ("Play Console Reviews", "play_console_reviews"),
         ("App Center Crashes", "appcenter_crashes"),
         ("ADX Auth Dashboard", "adx_auth_dashboard"),
         ("ADX Broker Dashboard", "adx_broker_dashboard"),
@@ -114,26 +137,363 @@ def _eval_icms(context: StepContext, app_ver: str | None, broker_ver: str | None
     )
 
 
-def _eval_play(context: StepContext, track: str, app_ver: str | None) -> dict[str, Any]:
+def _eval_play(
+    context: StepContext,
+    track: str,
+    app_ver: str | None,
+    baseline_ver: str | None,
+) -> dict[str, Any]:
     injected = context.input("play", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
         return dict(injected)
-    return PC.collect_play_signals(track, version_name=app_ver)
+    return PC.collect_play_signals(
+        track, version_name=app_ver, baseline_version_name=baseline_ver
+    )
 
 
 def _eval_adoption(
     context: StepContext,
     app_ver: str | None,
     ring_pct: float | None,
+    baseline_info: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    if ring_pct is None:
-        return None
     injected = context.input("adoption", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
         return dict(injected)
+    if ring_pct is None:
+        # Beta is an opt-in channel (no Prod eligible-pool % gate): show informational 7d fleet share.
+        if context.input("baseline", MISSING) is not MISSING and isinstance(baseline_info, dict):
+            v_devs = int(baseline_info.get("version_devices") or 0)
+            b_devs = int(baseline_info.get("baseline_devices") or 0)
+            fleet = v_devs + b_devs
+            if fleet > 0:
+                return {
+                    "status": "ok",
+                    "mode": "fleet_share",
+                    "app_version": app_ver,
+                    "ring_pct": 100.0,
+                    "version_devices": v_devs,
+                    "fleet_devices": fleet,
+                    "eligible_pool": fleet,
+                    "adoption_pct": round(100.0 * v_devs / fleet, 1),
+                    "window_days": int(baseline_info.get("window_days") or 7),
+                }
+            return None
+        if not app_ver:
+            return None
+        res = RS.query_adoption_ratio(app_ver, 100.0, query_fn=_agency_or_rest_kusto_query)
+        res["mode"] = "fleet_share"
+        return res
     if not app_ver:
         return {"status": "unavailable", "detail": "Authenticator version not recorded in pipeline_runs.final_auth"}
-    return RS.query_adoption_ratio(app_ver, ring_pct, query_fn=_agency_or_rest_kusto_query)
+    res = RS.query_adoption_ratio(app_ver, ring_pct, query_fn=_agency_or_rest_kusto_query)
+    res["mode"] = "eligible_pool"
+    return res
+
+
+def _eval_baseline(context: StepContext, app_ver: str | None) -> dict[str, Any]:
+    injected = context.input("baseline", MISSING)
+    if injected is not MISSING and isinstance(injected, dict):
+        return dict(injected)
+    if not app_ver:
+        return {"status": "unavailable", "detail": "Authenticator version not recorded"}
+    return RS.resolve_auth_baseline_versions(app_ver, query_fn=_agency_or_rest_kusto_query)
+
+
+def _eval_auth_health(
+    context: StepContext,
+    app_ver: str | None,
+    baseline_ver: str | None,
+) -> dict[str, Any]:
+    injected = context.input("auth_health", MISSING)
+    if injected is not MISSING and isinstance(injected, dict):
+        return dict(injected)
+    if not app_ver:
+        return {"status": "unavailable", "detail": "Authenticator version not recorded"}
+    return RS.query_authenticator_health(
+        app_ver,
+        baseline_ver,
+        now_utc=context.clock.now(),
+        query_fn=_agency_or_rest_kusto_query,
+    )
+
+
+def _eval_broker_health(
+    context: StepContext,
+    app_ver: str | None,
+    baseline_ver: str | None,
+    broker_ver: str | None,
+) -> dict[str, Any]:
+    injected = context.input("broker_health", MISSING)
+    if injected is not MISSING and isinstance(injected, dict):
+        return dict(injected)
+    if not app_ver:
+        return {"status": "unavailable", "detail": "Authenticator version not recorded"}
+    return RS.query_broker_health(
+        app_ver,
+        baseline_ver,
+        broker_version=broker_ver,
+        now_utc=context.clock.now(),
+        query_fn=_agency_or_rest_kusto_query,
+    )
+
+
+def _eval_appcenter(
+    context: StepContext,
+    app_ver: str | None,
+    baseline_ver: str | None,
+    baseline_info: dict[str, Any],
+) -> dict[str, Any]:
+    injected = context.input("appcenter", MISSING)
+    if injected is not MISSING and isinstance(injected, dict):
+        return dict(injected)
+    if not app_ver:
+        return {"status": "not_configured", "detail": "Authenticator version not recorded"}
+    return RS.query_appcenter_crashes(
+        app_ver,
+        baseline_ver,
+        prior_versions=list(baseline_info.get("prior_versions") or ()),
+        current_devices=baseline_info.get("version_devices"),
+        baseline_devices=baseline_info.get("baseline_devices"),
+    )
+
+
+def _evaluate_signals(
+    *,
+    stage_name: str,
+    play_track: str,
+    app_ver: str | None,
+    min_adoption_pct: float | None,
+    adoption: dict[str, Any] | None,
+    icms: dict[str, Any],
+    play: dict[str, Any],
+    auth_health: dict[str, Any],
+    broker_health: dict[str, Any],
+    appcenter: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Classify all unified signals into `(verdict, anomalies, warnings, degraded)`."""
+    anomalies: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    degraded: list[dict[str, Any]] = []
+
+    # 1. IcMs & Aria health alerts
+    if icms.get("status") == "ok":
+        for inc in icms.get("blocking") or ():
+            if not isinstance(inc, dict):
+                continue
+            iid = str(inc.get("id") or "")
+            sev = inc.get("severity")
+            aria_prefix = "Aria " if inc.get("is_aria_alert") else ""
+            anomalies.append({
+                "code": f"icm:{iid or 'blocking'}",
+                "source": "icm",
+                "title": f"{aria_prefix}IcM #{iid} (Sev{sev})",
+                "detail": str(inc.get("title") or inc.get("reason") or "Active blocking incident"),
+                "url": str(inc.get("url") or ""),
+            })
+    else:
+        degraded.append({
+            "key": "icms",
+            "source": "icm",
+            "detail": str(icms.get("detail") or "IcM MCP unavailable"),
+            "hint": "Check Copilot Agency `icm` MCP connectivity.",
+        })
+
+    # 2. Google Play Console (Review, ANR, Crash, ErrorIssues, Reviews)
+    anr_limit = float(coords.monitoring("anr_bad_behavior_pct"))
+    crash_limit = float(coords.monitoring("crash_bad_behavior_pct"))
+    if play.get("status") == "ok":
+        if play.get("lifecycle_state") == "RELEASE_LIFECYCLE_STATE_NOT_APPROVED":
+            anomalies.append({
+                "code": "play_not_approved",
+                "source": "play_console",
+                "title": f"Play Store rejected release on '{play_track}'",
+                "detail": f"'{play.get('release_name') or app_ver}' is RELEASE_LIFECYCLE_STATE_NOT_APPROVED.",
+                "url": coords.link("play_console"),
+            })
+        anr = play.get("user_perceived_anr_rate_pct")
+        if anr is not None and float(anr) >= anr_limit:
+            anomalies.append({
+                "code": "play_anr_high",
+                "source": "play_console",
+                "title": f"Play ANR rate {anr}% >= {anr_limit}%",
+                "detail": f"User-perceived ANR rate ({anr}%) breached Google Play bad-behavior threshold ({anr_limit}%).",
+                "url": coords.link("play_console_vitals"),
+            })
+        crash = play.get("user_perceived_crash_rate_pct")
+        base_crash = play.get("baseline_crash_rate_pct")
+        if crash is not None and float(crash) >= crash_limit:
+            anomalies.append({
+                "code": "play_crash_high",
+                "source": "play_console",
+                "title": f"Play Crash rate {crash}% >= {crash_limit}%",
+                "detail": f"User-perceived crash rate ({crash}%) breached Google Play bad-behavior threshold ({crash_limit}%).",
+                "url": coords.link("play_console_vitals"),
+            })
+        elif (
+            crash is not None
+            and base_crash is not None
+            and float(base_crash) > 0
+            and float(crash) >= 0.30
+            and float(crash) >= float(base_crash) * 1.5
+        ):
+            anomalies.append({
+                "code": "play_crash_vs_baseline",
+                "source": "play_console",
+                "title": f"Play Crash rate {crash}% vs {base_crash}% baseline",
+                "detail": f"User-perceived crash rate ({crash}%) is >=1.5x prior track baseline ({base_crash}%).",
+                "url": coords.link("play_console_vitals"),
+            })
+        new_issues = int(play.get("new_issue_count") or 0)
+        if new_issues > 0:
+            warnings.append({
+                "code": "play_new_error_issues",
+                "source": "play_console",
+                "detail": f"{new_issues} net-new Play ANR/Crash errorIssues cluster(s) introduced in this build.",
+            })
+        revs = play.get("reviews") if isinstance(play.get("reviews"), dict) else {}
+        if revs.get("status") == "ok" and int(revs.get("low_star_count") or 0) >= 5:
+            warnings.append({
+                "code": "play_low_star_reviews",
+                "source": "play_console",
+                "detail": f"{revs.get('low_star_count')} recent 1–2★ Play Store reviews matched this version.",
+            })
+    else:
+        err_kind = str(play.get("error_kind") or "")
+        hint = (
+            "Connect to MSFT VPN and run `az login` (Key Vault `mobilebuildvault` is corpnet-restricted)."
+            if err_kind == "vpn_or_auth" or "vpn" in str(play.get("detail") or "").lower()
+            else "Check Google Play Console API / Key Vault configuration."
+        )
+        degraded.append({
+            "key": "play_console",
+            "source": "play_console",
+            "detail": str(play.get("detail") or f"Play Console status={play.get('status')}"),
+            "hint": hint,
+            "error_kind": err_kind or "unavailable",
+        })
+
+    # 3. Kusto Eligible-Pool Adoption % (required on Prod rings with adoption gate)
+    if min_adoption_pct is not None and adoption is not None and adoption.get("status") != "ok":
+        degraded.append({
+            "key": "kusto_adoption",
+            "source": "kusto",
+            "detail": str(adoption.get("detail") or "Kusto adoption MV unavailable"),
+            "hint": "Check Copilot Agency `kusto` MCP or run `az login`.",
+        })
+
+    # 4. Kusto Authenticator 13-Scenario Health
+    if auth_health.get("status") == "ok":
+        for sc in auth_health.get("scenarios") or ():
+            if not isinstance(sc, dict):
+                continue
+            v = sc.get("verdict")
+            name = str(sc.get("scenario") or "")
+            if v == "anomaly":
+                anomalies.append({
+                    "code": f"kusto_auth:{name}",
+                    "source": "kusto_auth",
+                    "title": f"Authenticator {name} regressed ({sc.get('delta_pp')} pp)",
+                    "detail": (
+                        f"{name} {sc.get('metric')}: {sc.get('current_pct')}% vs "
+                        f"{sc.get('baseline_pct')}% baseline (vol {sc.get('current_volume')})."
+                    ),
+                    "url": coords.link("adx_auth_dashboard"),
+                })
+            elif v == "watch":
+                warnings.append({
+                    "code": f"kusto_auth_watch:{name}",
+                    "source": "kusto_auth",
+                    "detail": f"Authenticator {name}: {sc.get('current_pct')}% vs {sc.get('baseline_pct')}% ({sc.get('delta_pp')} pp).",
+                })
+    else:
+        degraded.append({
+            "key": "kusto_auth_health",
+            "source": "kusto",
+            "detail": str(auth_health.get("detail") or "Authenticator Kusto MVs unavailable"),
+            "hint": "Check Copilot Agency `kusto` MCP or run `az login`.",
+        })
+
+    # 5. Kusto Broker Health (host-scoped to com.azure.authenticator)
+    if broker_health.get("status") == "ok":
+        hs = broker_health.get("host_scoped") or {}
+        for kpi in hs.get("kpis") or ():
+            if not isinstance(kpi, dict):
+                continue
+            v = kpi.get("verdict")
+            lbl = str(kpi.get("label") or kpi.get("metric") or "")
+            if v == "anomaly":
+                anomalies.append({
+                    "code": f"kusto_broker:{kpi.get('metric')}",
+                    "source": "kusto_broker",
+                    "title": f"Broker ({lbl}) regressed ({kpi.get('delta_pp')} pp)",
+                    "detail": (
+                        f"{lbl} inside Authenticator: {kpi.get('current_pct')}% vs "
+                        f"{kpi.get('baseline_pct')}% baseline ({kpi.get('current_volume')} devices)."
+                    ),
+                    "url": coords.link("adx_broker_dashboard"),
+                })
+            elif v == "watch":
+                warnings.append({
+                    "code": f"kusto_broker_watch:{kpi.get('metric')}",
+                    "source": "kusto_broker",
+                    "detail": f"Broker {lbl}: {kpi.get('current_pct')}% vs {kpi.get('baseline_pct')}% ({kpi.get('delta_pp')} pp).",
+                })
+    else:
+        degraded.append({
+            "key": "kusto_broker_health",
+            "source": "kusto",
+            "detail": str(broker_health.get("detail") or "Broker Kusto MVs unavailable"),
+            "hint": "Check Copilot Agency `kusto` MCP or run `az login`.",
+        })
+
+    # 6. Optional App Center Crashes (never degrades if `not_configured`)
+    ac_ratio_limit = float(coords.monitoring("appcenter_crash_rate_anomaly_ratio"))
+    if appcenter.get("status") == "ok":
+        ratio = appcenter.get("rate_ratio")
+        cur_cnt = int(appcenter.get("current_crashes") or 0)
+        if ratio is not None and float(ratio) >= ac_ratio_limit and cur_cnt >= 25:
+            anomalies.append({
+                "code": "appcenter_crash_spike",
+                "source": "appcenter",
+                "title": f"App Center crash rate {ratio}x baseline",
+                "detail": (
+                    f"{appcenter.get('current_per_1k')}/1k devices vs "
+                    f"{appcenter.get('baseline_per_1k')}/1k baseline ({cur_cnt} crashes)."
+                ),
+                "url": coords.link("appcenter_crashes"),
+            })
+        new_java = int(appcenter.get("new_java_crash_count") or 0)
+        if new_java > 0:
+            warnings.append({
+                "code": "appcenter_new_java_crashes",
+                "source": "appcenter",
+                "detail": f"{new_java} net-new Java crash signature(s) in App Center vs. prior releases.",
+            })
+
+    if anomalies:
+        verdict = "anomaly"
+    elif degraded:
+        verdict = "degraded"
+    elif warnings:
+        verdict = "watch"
+    else:
+        verdict = "healthy"
+    return verdict, anomalies, warnings, degraded
+
+
+def _alert_signature(step_id: str, anomalies: list[dict[str, Any]], degraded: list[dict[str, Any]]) -> str | None:
+    if not anomalies and not degraded:
+        return None
+    canonical = {
+        "step_id": step_id,
+        "anomalies": sorted(str(a.get("code") or "") for a in anomalies),
+        "degraded": sorted(str(d.get("key") or "") for d in degraded),
+    }
+    digest = hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    return f"sha256:{digest[:16]}"
 
 
 def _format_pulse_summary(
@@ -144,29 +504,89 @@ def _format_pulse_summary(
     min_adoption_pct: float | None,
     icms: dict[str, Any],
     play: dict[str, Any],
+    verdict: str,
+    anomalies: list[dict[str, Any]],
+    degraded: list[dict[str, Any]],
 ) -> str:
     parts = [f"bake {elapsed_days}/{required_days} biz day(s)"]
     if adoption and adoption.get("status") == "ok":
         pct = adoption.get("adoption_pct")
-        if min_adoption_pct is not None:
-            parts.append(f"adoption {pct}%/{min_adoption_pct:.0f}% eligible pool")
+        if adoption.get("mode") == "fleet_share":
+            parts.append(f"fleet share {pct}%")
+        elif min_adoption_pct is not None:
+            parts.append(f"adoption {pct}%/{min_adoption_pct:.0f}%")
         else:
-            parts.append(f"adoption {pct}% eligible pool")
+            parts.append(f"adoption {pct}%")
     elif min_adoption_pct is not None and adoption:
-        parts.append(f"adoption unavailable ({adoption.get('detail') or 'Kusto'})")
+        parts.append("adoption degraded")
     if icms.get("status") == "ok":
         parts.append(f"{len(icms.get('blocking') or ())} blocking IcM(s)")
     else:
-        parts.append("IcM check unavailable")
-    p_status = play.get("status")
-    if p_status == "ok":
-        st = play.get("lifecycle_state") or "unknown"
+        parts.append("IcM degraded")
+    if play.get("status") == "ok":
+        st = str(play.get("lifecycle_state") or "unknown").replace("RELEASE_LIFECYCLE_STATE_", "")
         anr = play.get("user_perceived_anr_rate_pct")
-        anr_txt = f", ANR {anr}%" if anr is not None else ""
-        parts.append(f"Play: {st}{anr_txt}")
-    elif p_status in ("not_configured", "permission_pending", "error"):
-        parts.append("Play: unavailable (check VPN / Key Vault access)")
+        cr = play.get("user_perceived_crash_rate_pct")
+        bits = [st]
+        if anr is not None:
+            bits.append(f"ANR {anr}%")
+        if cr is not None:
+            bits.append(f"Crash {cr}%")
+        parts.append("Play: " + ", ".join(bits))
+    else:
+        parts.append("Play: degraded (check VPN)")
+    if anomalies:
+        parts.append(f"⚠ {len(anomalies)} anomaly(ies)")
+    elif degraded:
+        parts.append(f"🔌 {len(degraded)} degraded")
+    elif verdict == "watch":
+        parts.append("👀 watch")
     return " · ".join(parts)
+
+
+def _compact_play_summary(play: dict[str, Any]) -> dict[str, Any]:
+    """Compact Play summary for `release-state.json` (full lists live in the snapshot/HTML)."""
+    keys = (
+        "status", "error_kind", "track", "release_name", "lifecycle_state",
+        "user_fraction_pct", "freshness_end_date", "anr_rate_pct",
+        "user_perceived_anr_rate_pct", "crash_rate_pct", "user_perceived_crash_rate_pct",
+        "baseline_anr_rate_pct", "baseline_crash_rate_pct", "slow_start_rate_pct",
+        "new_issue_count", "vitals_status", "detail",
+    )
+    out = {k: play[k] for k in keys if k in play}
+    revs = play.get("reviews")
+    if isinstance(revs, dict):
+        out["reviews_summary"] = {
+            k: revs.get(k) for k in ("status", "version_matched", "low_star_count", "avg_rating")
+        }
+    return out
+
+
+def _compact_kusto_summary(auth_health: dict[str, Any], broker_health: dict[str, Any]) -> dict[str, Any]:
+    hs = broker_health.get("host_scoped") if isinstance(broker_health.get("host_scoped"), dict) else {}
+    return {
+        "auth_status": auth_health.get("status"),
+        "auth_baseline": auth_health.get("baseline_version"),
+        "auth_scenario_count": len(auth_health.get("scenarios") or ()),
+        "auth_anomalies": int(auth_health.get("anomaly_count") or 0),
+        "auth_watches": int(auth_health.get("watch_count") or 0),
+        "broker_status": broker_health.get("status"),
+        "broker_host_devices": hs.get("current_devices"),
+        "broker_anomalies": int(broker_health.get("anomaly_count") or 0),
+        "broker_watches": int(broker_health.get("watch_count") or 0),
+    }
+
+
+def _compact_appcenter_summary(appcenter: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: appcenter.get(k)
+        for k in (
+            "status", "current_crashes", "baseline_crashes",
+            "current_per_1k", "baseline_per_1k", "rate_ratio",
+            "new_java_crash_count", "detail",
+        )
+        if k in appcenter
+    }
 
 
 def build_ring_bake(
@@ -210,7 +630,7 @@ def build_ring_bake(
     build_id = info.get("build_id")
     state = str(info.get("stage_state") or "").lower()
     result = str(info.get("stage_result") or "").lower()
-    links = _monitoring_links(info.get("url"), stage_name)
+    run_url = info.get("url")
     app_ver = _app_version(context)
     broker_ver = _broker_version(context)
 
@@ -227,7 +647,7 @@ def build_ring_bake(
             f"{info.get('stage_state') or 'in progress'} — waiting for pipeline stage to finish "
             "before starting the 2-business-day bake timer.",
             poll_in_min=POLL_STAGE_RUNNING_MIN,
-            links=links,
+            links=_monitoring_links(run_url, stage_name),
             updates=(step_update,),
         )
 
@@ -242,7 +662,7 @@ def build_ring_bake(
         return Blocked(
             f"{step_id}: '{stage_name}' ({stage_id}) finished with result={info.get('stage_result')!r} "
             f"on build {build_id}. Fix or re-run the stage in pipeline 397224.",
-            links=links,
+            links=_monitoring_links(run_url, stage_name),
             updates=(step_update,),
         )
 
@@ -252,27 +672,144 @@ def build_ring_bake(
     start_date, start_iso = _anchor_start_date(context, info, previous_step)
     elapsed_days = max(0, schedule.business_days_until(start_date, local_today))
 
-    icms = _eval_icms(context, app_ver, broker_ver)
-    play = _eval_play(context, play_track, app_ver)
-    adoption = _eval_adoption(context, app_ver, ring_pct)
+    # Preserve prior step data (including any pinned `baseline_override` or Tier 2 `ai_triage`)
+    prev_rec = context.evidence.step("monitor", step_id)
+    prev_data = (prev_rec.data if (prev_rec and isinstance(prev_rec.data, dict)) else {}) or {}
+    prior_ai = prev_data.get("ai_triage") if isinstance(prev_data.get("ai_triage"), dict) else None
 
-    scorecard = {
+    param_base = str(getattr(context.parameters, "baseline_version", None) or "").strip() or None
+    pinned_base = param_base or (str(prev_data.get("baseline_override") or "").strip() or None)
+    if pinned_base and not RS._SAFE_VERSION_RE.match(pinned_base):
+        return Blocked(f"{step_id}: invalid baseline_version parameter {pinned_base!r}.")
+
+    # Resolve baseline version (fast single MV query, or injected in tests; manual override wins)
+    baseline_info = _eval_baseline(context, app_ver)
+    baseline_ver = pinned_base or (str(baseline_info.get("baseline_version") or "").strip() or None)
+    baseline_source = "manual_override" if pinned_base else "auto_kusto"
+
+    # Collect independent monitoring sources concurrently
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_icms = pool.submit(_eval_icms, context, app_ver, broker_ver)
+        f_play = pool.submit(_eval_play, context, play_track, app_ver, baseline_ver)
+        f_adopt = pool.submit(_eval_adoption, context, app_ver, ring_pct, baseline_info)
+        f_auth = pool.submit(_eval_auth_health, context, app_ver, baseline_ver)
+        f_broker = pool.submit(_eval_broker_health, context, app_ver, baseline_ver, broker_ver)
+        icms = f_icms.result()
+        play = f_play.result()
+        adoption = f_adopt.result()
+        auth_health = f_auth.result()
+        broker_health = f_broker.result()
+
+    appcenter = _eval_appcenter(context, app_ver, baseline_ver, baseline_info)
+
+    verdict, anomalies, warnings, degraded = _evaluate_signals(
+        stage_name=stage_name,
+        play_track=play_track,
+        app_ver=app_ver,
+        min_adoption_pct=min_adoption_pct,
+        adoption=adoption,
+        icms=icms,
+        play=play,
+        auth_health=auth_health,
+        broker_health=broker_health,
+        appcenter=appcenter,
+    )
+    alert_sig = _alert_signature(step_id, anomalies, degraded)
+
+    full_snapshot = {
+        "release_id": context.release.release_id,
+        "step_id": step_id,
         "checked_at": context.clock.iso(),
         "build_id": str(build_id) if build_id is not None else None,
         "stage_id": stage_id,
         "stage_name": stage_name,
+        "stage_run_url": run_url,
         "app_version": app_ver,
+        "baseline_version": baseline_ver,
+        "baseline_source": baseline_source,
+        **({"baseline_override": pinned_base} if pinned_base else {}),
+        "broker_version": broker_ver,
         "bake_started_at": start_iso,
         "bake_start_date": start_date.isoformat(),
         "elapsed_business_days": elapsed_days,
         "required_business_days": req_days,
         "ring_pct": ring_pct,
         "min_adoption_pct": min_adoption_pct,
+        "verdict": verdict,
+        "alert_signature": alert_sig,
+        "anomalies": anomalies,
+        "warnings": warnings,
+        "degraded": degraded,
         "adoption": adoption,
         "icms": icms,
         "play_console": play,
+        "auth_health": auth_health,
+        "broker_health": broker_health,
+        "appcenter": appcenter,
+        **({"ai_triage": prior_ai} if prior_ai else {}),
     }
-    step_update = StepData(scorecard)
+
+    report_meta = {}
+    try:
+        report_meta = BR.persist_bake_report(
+            context.release.release_id,
+            step_id,
+            full_snapshot,
+            append_history=True,
+        )
+    except OSError:
+        report_meta = {}
+
+    links = _monitoring_links(run_url, stage_name, report_url=report_meta.get("report_url"))
+    if anomalies:
+        icm_links = [
+            {"name": str(a.get("title") or a.get("code") or "Anomaly"), "url": str(a["url"])}
+            for a in anomalies[:4]
+            if a.get("url") and str(a["url"]).startswith("http")
+        ]
+        if icm_links:
+            links = [*icm_links, *links]
+
+    compact_scorecard = {
+        "checked_at": context.clock.iso(),
+        "build_id": str(build_id) if build_id is not None else None,
+        "stage_id": stage_id,
+        "stage_name": stage_name,
+        "app_version": app_ver,
+        "baseline_version": baseline_ver,
+        "baseline_source": baseline_source,
+        **({"baseline_override": pinned_base} if pinned_base else {}),
+        "broker_version": broker_ver,
+        "bake_started_at": start_iso,
+        "bake_start_date": start_date.isoformat(),
+        "elapsed_business_days": elapsed_days,
+        "required_business_days": req_days,
+        "ring_pct": ring_pct,
+        "min_adoption_pct": min_adoption_pct,
+        "verdict": verdict,
+        "alert_signature": alert_sig,
+        "anomalies": anomalies[:8],
+        "warnings": warnings[:8],
+        "degraded": degraded[:6],
+        "adoption": adoption,
+        "icms": {
+            "status": icms.get("status"),
+            "team_id": icms.get("team_id"),
+            "blocking": (icms.get("blocking") or [])[:5],
+            "aria_alert_count": int(icms.get("aria_alert_count") or 0),
+            "other_active_count": int(icms.get("other_active_count") or 0),
+            **({"detail": icms["detail"]} if icms.get("detail") else {}),
+        },
+        "play_console": _compact_play_summary(play),
+        "kusto_summary": _compact_kusto_summary(auth_health, broker_health),
+        "appcenter_summary": _compact_appcenter_summary(appcenter),
+        "report_path": report_meta.get("report_path"),
+        "report_url": report_meta.get("report_url"),
+        "snapshot_path": report_meta.get("snapshot_path"),
+        "drain_count": report_meta.get("history_count", int(prev_data.get("drain_count") or 0) + 1),
+        **({"ai_triage": prior_ai} if prior_ai else {}),
+    }
+    step_update = StepData(compact_scorecard)
     pulse = _format_pulse_summary(
         elapsed_days=elapsed_days,
         required_days=req_days,
@@ -280,48 +817,56 @@ def build_ring_bake(
         min_adoption_pct=min_adoption_pct,
         icms=icms,
         play=play,
+        verdict=verdict,
+        anomalies=anomalies,
+        degraded=degraded,
     )
 
-    # --- Early HOLD checks (fire immediately even before 2 business days elapse) ---
-    blocking_icms = icms.get("blocking") or []
-    if blocking_icms:
-        icm_links = [
-            {"name": f"IcM #{c.get('id')} (Sev{c.get('severity')})", "url": str(c["url"])}
-            for c in blocking_icms[:5]
-            if c.get("url")
-        ]
-        sample = "; ".join(
-            f"IcM #{c.get('id')} (Sev{c.get('severity')}): {c.get('title')}"
-            for c in blocking_icms[:3]
-        )
-        return Blocked(
-            f"{step_id}: HOLD — {len(blocking_icms)} active blocking IcM(s) detected during "
-            f"{stage_name} bake ({sample}). Evaluate halting the rollout in Google Play Console "
-            "and run `/release-monitoring-report` before widening.",
-            links=[*icm_links, *links],
+    # --- Stay `InProgress` throughout bake while conditions are unmet OR anomalies/degraded exist ---
+    adoption_met = True
+    if min_adoption_pct is not None:
+        if adoption and adoption.get("status") == "ok":
+            adoption_met = float(adoption.get("adoption_pct") or 0.0) >= float(min_adoption_pct)
+        else:
+            adoption_met = False
+
+    if anomalies:
+        sample = "; ".join(f"{a.get('title') or a.get('code')}" for a in anomalies[:3])
+        if elapsed_days >= req_days and adoption_met:
+            return InProgress(
+                f"{step_id}: Bake window met, but auto-completion is HELD by {len(anomalies)} active "
+                f"anomaly(ies) ({sample}; {pulse}). Resolve or override via **Mark Complete**.",
+                poll_in_min=POLL_BAKE_MIN,
+                links=links,
+                updates=(step_update,),
+            )
+        return InProgress(
+            f"{step_id}: {stage_name} baking with {len(anomalies)} anomaly(ies) flagged "
+            f"({sample}; {pulse}). Inspect Rollout Report or halt in Play Console if customer-impacting.",
+            poll_in_min=POLL_BAKE_MIN,
+            links=links,
             updates=(step_update,),
         )
 
-    anr_limit = float(coords.monitoring("anr_bad_behavior_pct"))
-    if play.get("status") == "ok":
-        if play.get("lifecycle_state") == "RELEASE_LIFECYCLE_STATE_NOT_APPROVED":
-            return Blocked(
-                f"{step_id}: HOLD — Google Play Console rejected '{play.get('release_name') or app_ver}' "
-                f"on track '{play_track}' (RELEASE_LIFECYCLE_STATE_NOT_APPROVED). Inspect Play Console.",
+    if degraded:
+        deg_names = ", ".join(str(d.get("source") or d.get("key") or "signal") for d in degraded[:4])
+        if elapsed_days >= req_days and adoption_met:
+            return InProgress(
+                f"{step_id}: Bake window met, but auto-completion is HELD because {len(degraded)} "
+                f"signal(s) are degraded ({deg_names}; {pulse}). Check MSFT VPN / `az login` and retry, "
+                "or override via **Mark Complete**.",
+                poll_in_min=POLL_BAKE_MIN,
                 links=links,
                 updates=(step_update,),
             )
-        anr = play.get("user_perceived_anr_rate_pct")
-        if anr is not None and float(anr) >= anr_limit:
-            return Blocked(
-                f"{step_id}: HOLD — Play Console user-perceived ANR rate is {anr}% "
-                f"(>= {anr_limit}% bad-behavior threshold). Evaluate halting in Play Console "
-                "and run `/release-monitoring-report`.",
-                links=links,
-                updates=(step_update,),
-            )
+        return InProgress(
+            f"{step_id}: {stage_name} baking with degraded signal(s) ({deg_names}; {pulse}). "
+            "Check MSFT VPN / connectivity so all monitoring signals report cleanly.",
+            poll_in_min=POLL_BAKE_MIN,
+            links=links,
+            updates=(step_update,),
+        )
 
-    # --- Bake duration gate ---
     if elapsed_days < req_days:
         return InProgress(
             f"{step_id}: {stage_name} baking ({pulse}).",
@@ -330,22 +875,20 @@ def build_ring_bake(
             updates=(step_update,),
         )
 
-    # --- Eligible-pool adoption % gate (wait_in_flight policy) ---
-    if min_adoption_pct is not None and adoption and adoption.get("status") == "ok":
-        cur_pct = float(adoption.get("adoption_pct") or 0.0)
-        if cur_pct < float(min_adoption_pct):
-            return InProgress(
-                f"{step_id}: 2-business-day bake met, waiting for eligible-pool adoption "
-                f"({cur_pct}% < {min_adoption_pct:.0f}% target; {pulse}). "
-                "Keep waiting or override via **Mark Complete** if approved.",
-                poll_in_min=POLL_BAKE_MIN,
-                links=links,
-                updates=(step_update,),
-            )
+    if not adoption_met:
+        cur_pct = float((adoption or {}).get("adoption_pct") or 0.0)
+        return InProgress(
+            f"{step_id}: 2-business-day bake met, waiting for eligible-pool adoption "
+            f"({cur_pct}% < {min_adoption_pct:.0f}% target; {pulse}). "
+            "Keep waiting or override via **Mark Complete** if approved.",
+            poll_in_min=POLL_BAKE_MIN,
+            links=links,
+            updates=(step_update,),
+        )
 
     return Done(
-        f"{stage_name} bake gate cleared ({pulse}). Run `/release-monitoring-report` for a "
-        "full Kusto + App Center deep-dive before approving the next ring.",
+        f"{stage_name} bake gate cleared ({pulse}). Review the Rollout Health Report "
+        "(or run `/release-monitoring-report`) before approving the next ring.",
         links=links,
         updates=(step_update,),
     )

@@ -528,6 +528,77 @@ def handle_rpc(
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 
+    if method == "get_bake_snapshot":
+        step = str(p.get("step") or "").strip()
+        if not step:
+            return {"ok": False, "error": "get_bake_snapshot requires `step` (e.g. bake_beta)."}
+        from steps.monitor import _bake_report as BR
+        snap_data = BR.read_snapshot(release, step)
+        history = BR.read_history(release, step, limit=25)
+        with C.state_lock(runs_root, release):
+            st_cur, _ = C.load_orch(runs_root, release, config_path)
+            rec = st_cur.get_step("monitor", step)
+            step_data = dict(rec.data or {}) if isinstance(rec.data, dict) else {}
+        return {
+            "ok": bool(snap_data or step_data),
+            "step": step,
+            "bake_snapshot": snap_data or step_data,
+            "history": history,
+            "release_context": {
+                "release_id": release,
+                "owner_email": st_cur.owner_email,
+                "versions": dict(st_cur.versions or {}),
+            },
+        }
+
+    if method == "record_bake_ai_triage":
+        step = str(p.get("step") or "").strip()
+        if not step:
+            return {"ok": False, "error": "record_bake_ai_triage requires `step`."}
+        from orchestrator import diagnosis as DIAG
+        from steps.monitor import _bake_report as BR
+
+        with C.state_lock(runs_root, release):
+            ai_record = DIAG.record_bake_ai_triage(
+                runs_root,
+                release,
+                config_path,
+                step_id=step,
+                verdict=str(p.get("verdict") or "WATCH"),
+                summary=str(p.get("summary") or ""),
+                causal_findings=list(p.get("causal_findings") or []),
+                suspect_prs=list(p.get("suspect_prs") or []),
+                recommended_actions=list(p.get("recommended_actions") or []),
+                source=str(p.get("source") or "ai"),
+                trigger=str(p.get("trigger") or "manual"),
+                alert_signature=p.get("alert_signature"),
+                error=p.get("error"),
+            )
+            updated = BR.update_report_with_ai_triage(release, step, ai_record)
+            if updated:
+                DIAG.record_bake_ai_triage(
+                    runs_root,
+                    release,
+                    config_path,
+                    step_id=step,
+                    verdict=ai_record["verdict"],
+                    summary=ai_record["summary"],
+                    causal_findings=ai_record["causal_findings"],
+                    suspect_prs=ai_record["suspect_prs"],
+                    recommended_actions=ai_record["recommended_actions"],
+                    source=ai_record["source"],
+                    trigger=ai_record["trigger"],
+                    alert_signature=ai_record.get("alert_signature"),
+                    error=ai_record.get("error"),
+                    report_path=updated["report_path"],
+                    report_url=updated["report_url"],
+                )
+        return {
+            "ok": True,
+            "ai_triage": ai_record,
+            "snapshot": _load_snapshot(runs_root, config_path, release),
+        }
+
     if method == "finalize_drain":
         run_id = str(p.get("run_id") or "").strip()
         if not run_id:

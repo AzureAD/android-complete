@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from orchestrator.authority import OwnStepData
 from orchestrator.step_context import StepContext
-from steps.monitor._ring_bake import bake_remediation_hint, build_ring_bake
+from steps.monitor._ring_bake import BAKE_PARAMETERS, bake_remediation_hint, build_ring_bake
 from tools import pipelines as P
 
 ID = "bake_beta"
@@ -15,6 +15,7 @@ EFFECT_MODE = "read_only"
 LONG_RUNNING_IN_FLIGHT = True
 RECHECK_WHEN_BLOCKED = True
 EVIDENCE = (OwnStepData(),)
+PARAMETERS = BAKE_PARAMETERS
 
 STAGE_ID = P.AUTH_BETA_STAGE_ID
 STAGE_NAME = P.AUTH_BETA_STAGE_NAME

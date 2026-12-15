@@ -423,6 +423,83 @@ export function parseAiDiagnosisResponse(rawText) {
 }
 
 /**
+ * Build a read-only Tier 2 AI Rollout Causal Synthesis prompt grounded in the canonical
+ * unified bake snapshot (Play Console, all 13 Authenticator MVs, Host & Fleet Broker, IcMs, App Center).
+ */
+export function buildBakeAiTriagePrompt(bakeSnapshot = {}, item = {}, history = []) {
+  const compact = {
+    release_id: bakeSnapshot.release_id || '',
+    step_id: bakeSnapshot.step_id || item.step_id || item.step || '',
+    stage_name: bakeSnapshot.stage_name || '',
+    trigger_reason: item.trigger_reason || 'manual',
+    app_version: bakeSnapshot.app_version,
+    baseline_version: bakeSnapshot.baseline_version,
+    broker_version: bakeSnapshot.broker_version,
+    elapsed_business_days: bakeSnapshot.elapsed_business_days,
+    required_business_days: bakeSnapshot.required_business_days,
+    verdict: bakeSnapshot.verdict,
+    anomalies: (bakeSnapshot.anomalies || []).slice(0, 8),
+    warnings: (bakeSnapshot.warnings || []).slice(0, 8),
+    degraded: (bakeSnapshot.degraded || []).slice(0, 6),
+    adoption: bakeSnapshot.adoption,
+    icms: bakeSnapshot.icms,
+    play_console: bakeSnapshot.play_console,
+    auth_health: {
+      status: bakeSnapshot.auth_health?.status,
+      baseline_version: bakeSnapshot.auth_health?.baseline_version,
+      scenarios: (bakeSnapshot.auth_health?.scenarios || []).slice(0, 15),
+    },
+    broker_health: bakeSnapshot.broker_health,
+    appcenter: bakeSnapshot.appcenter,
+    recent_history: (Array.isArray(history) ? history : []).slice(-10),
+  };
+  return [
+    'You are the Android Auth & Authenticator Tier 2 Rollout Monitoring Analyst (applying `/release-monitoring-report` diagnostic patterns P1-P10).',
+    'STRICT RULES:',
+    '1. Strictly READ-ONLY. Do NOT modify files, run write commands, or send emails/messages.',
+    '2. Evaluate the unified deterministic snapshot below across Google Play Console, all 13 Authenticator MVs, Host-Scoped & Fleet Broker MVs, IcM/Aria alerts, and App Center.',
+    '3. Distinguish real release regressions from early-rollout cohort bias, low-volume noise, or backend/orthogonal shifts.',
+    '4. If anomalies or net-new crashes exist and you have read-only git/Kusto/IcM tools available, briefly inspect suspect PRs or error breakdowns; otherwise synthesize directly from the snapshot.',
+    '5. Respond with ONLY a valid JSON object matching this exact schema (no prose outside JSON):',
+    '{"verdict":"SAFE|WATCH|HOLD","summary":"2-3 sentence executive summary","causal_findings":["bullet 1","bullet 2"],"suspect_prs":[{"id":"PR #","repo":"authenticator|broker|common","title":"...","url":"","reason":"..."}],"recommended_actions":["concrete owner action 1","action 2"]}',
+    '',
+    'UNIFIED BAKE SNAPSHOT JSON:',
+    JSON.stringify(compact),
+  ].join('\n');
+}
+
+export function parseBakeAiTriageResponse(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return null;
+  const fenced = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : txt;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1));
+    if (!parsed || typeof parsed !== 'object' || !String(parsed.summary || '').trim()) return null;
+    const rawVerdict = String(parsed.verdict || 'WATCH').toUpperCase();
+    const verdict = ['SAFE', 'WATCH', 'HOLD'].includes(rawVerdict) ? rawVerdict : 'WATCH';
+    return {
+      verdict,
+      summary: String(parsed.summary).trim(),
+      causal_findings: Array.isArray(parsed.causal_findings)
+        ? parsed.causal_findings.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8)
+        : [],
+      suspect_prs: Array.isArray(parsed.suspect_prs)
+        ? parsed.suspect_prs.filter((x) => x && typeof x === 'object').slice(0, 6)
+        : [],
+      recommended_actions: Array.isArray(parsed.recommended_actions)
+        ? parsed.recommended_actions.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6)
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Persistent warm bridge to `python -m orchestrator.cli console-rpc --stdio`,
  * `.release-runs/` debounced file watcher, owner-alert differ, and `07:00-19:00/2h` scheduler.
  */
@@ -1013,6 +1090,160 @@ export class ReleaseBridge extends EventEmitter {
    * verification report. `record_diagnosis` refreshes the persisted HTML report in-place
    * without invalidating `build_verify.rc_report_gate`.
    */
+  async _runSingleBakeAiTriage(bakeSnapshot, item, history = []) {
+    if (typeof this.aiDiagnoser === 'function') {
+      return this.aiDiagnoser({
+        kind: 'bake_ai_triage',
+        bakeSnapshot,
+        item,
+        history,
+        prompt: buildBakeAiTriagePrompt(bakeSnapshot, item, history),
+      });
+    }
+    if (!this.acpBridge) return null;
+    const promptText = buildBakeAiTriagePrompt(bakeSnapshot, item, history);
+    let sessionId = null;
+    let collected = '';
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if (sessionId) this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
+        reject(new Error(`Bake AI deep-dive timed out after ${this.aiDiagnosisTimeoutMs}ms`));
+      }, this.aiDiagnosisTimeoutMs);
+    });
+    try {
+      await Promise.race([
+        (async () => {
+          const mcps = ['kusto', 'icm', 'ado'];
+          const session =
+            typeof this.acpBridge.createIsolatedSession === 'function'
+              ? await this.acpBridge.createIsolatedSession(mcps)
+              : await this.acpBridge.createSession();
+          sessionId = session?.sessionId || null;
+          if (!sessionId) return;
+          await this.acpBridge.streamPrompt({
+            sessionId,
+            text: promptText,
+            mcpIds: mcps,
+            onEvent: (evt) => {
+              if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
+                collected += evt.update.content?.text || '';
+              } else if (evt?.type === 'chunk' && typeof evt.text === 'string') {
+                collected += evt.text;
+              }
+            },
+          });
+        })(),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!sessionId) return null;
+    return parseBakeAiTriageResponse(collected);
+  }
+
+  async _resolveBakeAiTriageHostWork(release, pendingHostWork = []) {
+    const items = (Array.isArray(pendingHostWork) ? pendingHostWork : [])
+      .filter((w) => w && w.scope === 'bake_ai_triage' && (w.step_id || w.step))
+      .slice(0, 2);
+    for (const item of items) {
+      const stepId = String(item.step_id || item.step || '').replace(/^monitor\./, '');
+      if (!stepId) continue;
+      let failureReason = null;
+      let alertSig = item.alert_signature || null;
+      try {
+        const snapRes = await this._invokeRpc('get_bake_snapshot', { release, step: stepId });
+        const bakeSnap = snapRes?.bake_snapshot || null;
+        const history = snapRes?.history || [];
+        alertSig = alertSig || bakeSnap?.alert_signature || null;
+        if (!snapRes?.ok || !bakeSnap) {
+          failureReason = snapRes?.error || `No bake snapshot found for monitor.${stepId}.`;
+        } else {
+          this.emitLog(
+            'info',
+            'ai',
+            `Running Tier 2 AI Rollout Deep-Dive for monitor.${stepId} (${item.trigger_reason || 'auto'})…`
+          );
+          const parsed = await this._runSingleBakeAiTriage(bakeSnap, item, history);
+          if (!parsed) {
+            failureReason = 'Copilot/Agency returned an empty or invalid JSON rollout triage response.';
+          } else {
+            this.emitLog(
+              'ok',
+              'ai',
+              `Tier 2 AI Rollout Deep-Dive completed for monitor.${stepId} (${parsed.verdict})`,
+              parsed.summary
+            );
+            const recRes = await this._invokeRpc('record_bake_ai_triage', {
+              release,
+              step: stepId,
+              trigger: item.trigger_reason || 'auto',
+              alert_signature: alertSig,
+              verdict: parsed.verdict,
+              summary: parsed.summary,
+              causal_findings: parsed.causal_findings,
+              suspect_prs: parsed.suspect_prs,
+              recommended_actions: parsed.recommended_actions,
+              source: 'ai',
+            });
+            if (!recRes?.ok) {
+              failureReason = recRes?.error || 'Failed to persist AI rollout triage.';
+            }
+          }
+        }
+      } catch (err) {
+        failureReason = err?.message || String(err);
+      }
+      if (failureReason) {
+        this.emitLog('error', 'ai', `Tier 2 AI Rollout Deep-Dive unavailable for monitor.${stepId}`, failureReason);
+        try {
+          await this._invokeRpc('record_bake_ai_triage', {
+            release,
+            step: stepId,
+            trigger: item.trigger_reason || 'auto',
+            alert_signature: alertSig,
+            verdict: 'WATCH',
+            summary: `Copilot/Agency AI analysis unavailable: ${failureReason}`,
+            error: failureReason,
+            source: 'ai_unavailable',
+          });
+        } catch {
+          // Best-effort recording; never block drain finalization.
+        }
+      }
+    }
+  }
+
+  /**
+   * On-demand Tier 2 AI Rollout Deep-Dive for a Phase-6 `monitor.bake_*` step.
+   */
+  async triageBakeReport(release, stepId = '') {
+    this.activeUserActions += 1;
+    try {
+      let targetStep = String(stepId || '').replace(/^monitor\./, '').trim();
+      if (!targetStep) {
+        const cur = await this.call('snapshot', { release }, { emitUpdates: false });
+        const latest = (cur?.snapshot?.bake_reports || [])[0];
+        targetStep = latest?.step_id || 'bake_beta';
+      }
+      await this._resolveBakeAiTriageHostWork(release, [
+        { scope: 'bake_ai_triage', phase: 'monitor', step_id: targetStep, trigger_reason: 'manual' },
+      ]);
+      const snapRes = await this.call('snapshot', { release }, { emitUpdates: false });
+      if (snapRes?.snapshot) {
+        this.emit('release_updated', {
+          releaseId: release,
+          reason: 'triage_bake_report',
+          snapshot: snapRes.snapshot,
+        });
+      }
+      return snapRes;
+    } finally {
+      this.activeUserActions = Math.max(0, this.activeUserActions - 1);
+    }
+  }
+
   async triageRcReport(release) {
     this.activeUserActions += 1;
     try {
@@ -1293,6 +1524,7 @@ export class ReleaseBridge extends EventEmitter {
       res?.result?.run_id
     ) {
       await this._resolveAiDiagnosisHostWork(params.release, res.result.pending_host_work);
+      await this._resolveBakeAiTriageHostWork(params.release, res.result.pending_host_work);
       res = await this._invokeRpc('finalize_drain', {
         release: params.release,
         run_id: res.result.run_id,

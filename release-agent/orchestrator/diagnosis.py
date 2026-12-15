@@ -1945,6 +1945,74 @@ def record_step_diagnosis(
     }
 
 
+def record_bake_ai_triage(
+    runs_root: str,
+    release_id: str,
+    config_path: str,
+    *,
+    step_id: str,
+    verdict: str = "WATCH",
+    summary: str = "",
+    causal_findings: list[str] | None = None,
+    suspect_prs: list[dict[str, Any]] | None = None,
+    recommended_actions: list[str] | None = None,
+    source: str = "ai",
+    trigger: str = "manual",
+    alert_signature: str | None = None,
+    error: str | None = None,
+    report_path: str | None = None,
+    report_url: str | None = None,
+) -> dict[str, Any]:
+    """Persist Tier 2 AI Rollout Causal Synthesis metadata onto `monitor.<step_id>.data`."""
+    from orchestrator import schedule as sched_mod
+
+    now_utc = datetime.now(timezone.utc)
+    st, _ = C.load_orch(runs_root, release_id, config_path)
+    rec = st.get_step("monitor", step_id)
+    data = dict(rec.data or {}) if isinstance(rec.data, dict) else {}
+    tz = sched_mod.get_tz(st.timezone)
+    local_today = now_utc.astimezone(tz).date().isoformat() if tz else now_utc.date().isoformat()
+    ai_record = {
+        "source": str(source or "ai"),
+        "trigger": str(trigger or "manual"),
+        "generated_at": now_utc.isoformat(),
+        "generated_date": local_today,
+        "alert_signature": alert_signature or data.get("alert_signature"),
+        "verdict": str(verdict or "WATCH").upper(),
+        "summary": str(summary or "").strip(),
+        "causal_findings": [str(x) for x in (causal_findings or ()) if x][:8],
+        "suspect_prs": [x for x in (suspect_prs or ()) if isinstance(x, dict)][:6],
+        "recommended_actions": [str(x) for x in (recommended_actions or ()) if x][:6],
+        **({"error": str(error)} if error else {}),
+    }
+    data["ai_triage"] = {
+        "source": ai_record["source"],
+        "trigger": ai_record["trigger"],
+        "generated_at": ai_record["generated_at"],
+        "generated_date": ai_record["generated_date"],
+        "alert_signature": ai_record["alert_signature"],
+        "verdict": ai_record["verdict"],
+        "summary": ai_record["summary"][:400],
+        "recommended_actions": ai_record["recommended_actions"][:4],
+        **({"error": ai_record["error"]} if "error" in ai_record else {}),
+    }
+    if report_path:
+        data["report_path"] = report_path
+    if report_url:
+        data["report_url"] = report_url
+    rec.data = data
+    st.set_step("monitor", step_id, rec)
+    C.save_state(st, runs_root, release_id)
+    C.elog(runs_root, release_id).log(
+        "bake_ai_triage_recorded",
+        step=step_id,
+        source=ai_record["source"],
+        trigger=ai_record["trigger"],
+        verdict=ai_record["verdict"],
+    )
+    return ai_record
+
+
 def format_diagnosis_markdown(diag: dict[str, Any], *, indent: str = "  ") -> list[str]:
     """Render a compact Markdown triage sub-block for Release Console / `/release-agent status`."""
     if not isinstance(diag, dict) or not diag.get("headline"):

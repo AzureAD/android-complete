@@ -406,8 +406,17 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         elif any(x in ("in_flight", "running") for x in statuses) or (
             statuses and statuses[0] in ("done", "skipped") and len(statuses) > 1 and statuses[1] == "pending"
         ):
-            r_state = "active"
-            active_ring_label = f"Baking {label}"
+            bake_rec = st.get_step(*pairs[1]) if len(pairs) > 1 else None
+            b_verdict = str(((bake_rec.data or {}) if bake_rec and isinstance(bake_rec.data, dict) else {}).get("verdict") or "").lower()
+            if b_verdict == "anomaly":
+                r_state = "blocked"
+                active_ring_label = f"{label} Anomaly"
+            elif b_verdict == "degraded":
+                r_state = "active"
+                active_ring_label = f"{label} Degraded"
+            else:
+                r_state = "active"
+                active_ring_label = f"Baking {label}"
         else:
             # Check if the promote step is currently ready at frontier
             promote_p, promote_s = pairs[0]
@@ -425,6 +434,10 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
 
     if completed_rings == len(ring_defs):
         rollout_chip = {"text": "100% Complete", "tone": "ok"}
+    elif active_ring_label and ("Blocked" in active_ring_label or "Anomaly" in active_ring_label):
+        rollout_chip = {"text": active_ring_label, "tone": "danger"}
+    elif active_ring_label and "Degraded" in active_ring_label:
+        rollout_chip = {"text": active_ring_label, "tone": "warn"}
     elif active_ring_label:
         rollout_chip = {"text": active_ring_label, "tone": "active"}
     else:
@@ -1587,6 +1600,7 @@ def build_board_snapshot(
     )
 
     rc_reports = _collect_rc_reports(st)
+    bake_reports = _collect_bake_reports(st)
 
     return {
         "release_id": st.release_id,
@@ -1612,6 +1626,7 @@ def build_board_snapshot(
         "entry_gate": entry_gate,
         "phases": phases_out,
         "rc_reports": rc_reports,
+        "bake_reports": bake_reports,
         "drain_journal": drain_journal,
         "resources": dict(st.resources or {}),
     }
@@ -1671,4 +1686,67 @@ def _collect_rc_reports(st: ReleaseState) -> list[dict[str, Any]]:
 
     out = list(by_rc.values())
     out.sort(key=lambda r: (r.get("rc") if isinstance(r.get("rc"), int) else -1, str(r.get("generated_at") or "")), reverse=True)
+    return out
+
+
+_BAKE_RING_SPECS: tuple[tuple[str, str], ...] = (
+    ("bake_prod_100", "100% Production"),
+    ("bake_prod_50", "50% Production"),
+    ("bake_prod_25", "25% Production"),
+    ("bake_prod_5", "5% Production"),
+    ("bake_beta", "100% Beta"),
+)
+
+
+def _collect_bake_reports(st: ReleaseState) -> list[dict[str, Any]]:
+    """Collect live Phase-6 Rollout / Bake Health Reports (active/most-advanced ring first)."""
+    import os
+    import re
+    from pathlib import Path
+    from urllib.parse import quote
+
+    safe_rid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(st.release_id or "")).strip("_")
+    override = os.environ.get("RELEASE_AGENT_REPORTS_DIR")
+    reports_root = Path(override).expanduser() if override else (Path.home() / "android-release-reports")
+
+    out: list[dict[str, Any]] = []
+    for sid, ring_label in _BAKE_RING_SPECS:
+        rec = st.get_step("monitor", sid)
+        data = rec.data if isinstance(rec.data, dict) else {}
+        report_url = str(data.get("report_url") or "").strip()
+        report_path = str(data.get("report_path") or "").strip()
+        if not report_url and safe_rid and reports_root.exists():
+            candidate = (reports_root / f"{safe_rid}-rollout-{sid}.html").resolve()
+            if candidate.is_file():
+                report_path = str(candidate)
+                report_url = f"/api/releases/report?path={quote(report_path, safe='')}"
+        if not report_url and not data.get("checked_at"):
+            continue
+        adoption = data.get("adoption") if isinstance(data.get("adoption"), dict) else {}
+        play = data.get("play_console") if isinstance(data.get("play_console"), dict) else {}
+        icms = data.get("icms") if isinstance(data.get("icms"), dict) else {}
+        out.append({
+            "step_id": sid,
+            "ring_label": ring_label,
+            "label": f"{ring_label} Bake Report",
+            "status": rec.status,
+            "verdict": str(data.get("verdict") or "healthy"),
+            "app_version": data.get("app_version"),
+            "baseline_version": data.get("baseline_version"),
+            "elapsed_business_days": data.get("elapsed_business_days"),
+            "required_business_days": data.get("required_business_days"),
+            "adoption_pct": adoption.get("adoption_pct") if adoption.get("status") == "ok" else None,
+            "min_adoption_pct": data.get("min_adoption_pct"),
+            "play_anr_pct": play.get("user_perceived_anr_rate_pct") if play.get("status") == "ok" else None,
+            "play_crash_pct": play.get("user_perceived_crash_rate_pct") if play.get("status") == "ok" else None,
+            "blocking_icms": len(icms.get("blocking") or ()) if icms.get("status") == "ok" else None,
+            "anomaly_count": len(data.get("anomalies") or ()),
+            "degraded_count": len(data.get("degraded") or ()),
+            "watch_count": len(data.get("warnings") or ()),
+            "drain_count": int(data.get("drain_count") or 0),
+            "checked_at": data.get("checked_at") or rec.completed_at or "",
+            "path": report_path,
+            "url": report_url,
+            "ai_triage": data.get("ai_triage") if isinstance(data.get("ai_triage"), dict) else None,
+        })
     return out

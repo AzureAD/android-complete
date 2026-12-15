@@ -403,6 +403,15 @@ export function createAppServer({
       return sendJson(res, data?.ok === false ? 400 : 200, data);
     }
 
+    // POST /api/releases/:id/triage-bake-report (Run Tier 2 AI Rollout Causal Deep-Dive + regenerate HTML)
+    const bakeTriageMatch = pathname.match(/^\/api\/releases\/([^/]+)\/triage-bake-report$/);
+    if (req.method === 'POST' && bakeTriageMatch) {
+      const releaseId = decodeURIComponent(bakeTriageMatch[1]);
+      const body = await readJsonBody(req);
+      const data = await releases.triageBakeReport(releaseId, body?.step || '');
+      return sendJson(res, data?.ok === false ? 400 : 200, data);
+    }
+
     // POST /api/releases/:id/unblock (Execute an allowlisted AI Assistance console-action)
     const unblockMatch = pathname.match(/^\/api\/releases\/([^/]+)\/unblock$/);
     if (req.method === 'POST' && unblockMatch) {

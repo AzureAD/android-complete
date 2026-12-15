@@ -88,11 +88,82 @@ def _stage_run(stage_id: str, stage_name: str, *, state="completed", result="suc
     }
 
 
+@pytest.fixture(autouse=True)
+def _isolate_bake_reports_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("RELEASE_AGENT_REPORTS_DIR", str(tmp_path / "reports"))
+
+
 def _clean_inputs(stage_id: str, stage_name: str, *, adoption_pct: float | None = None, **extra):
     base = {
         "run": _stage_run(stage_id, stage_name),
-        "icms": {"status": "ok", "team_id": 78848, "blocking": [], "other_active_count": 1},
-        "play": {"status": "not_configured", "track": "production", "detail": "pending OSGS #65536890"},
+        "icms": {"status": "ok", "team_id": 78848, "blocking": [], "aria_alert_count": 0, "other_active_count": 1},
+        "play": {
+            "status": "ok",
+            "track": "production",
+            "release_name": "6.2609.6000",
+            "lifecycle_state": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+            "user_perceived_anr_rate_pct": 0.05,
+            "user_perceived_crash_rate_pct": 0.04,
+            "new_issue_count": 0,
+            "vitals_status": "ok",
+        },
+        "baseline": {
+            "status": "ok",
+            "app_version": "6.2609.6000",
+            "version_devices": 12000,
+            "baseline_version": "6.2608.5000",
+            "baseline_devices": 800000,
+            "prior_versions": ["6.2608.5000"],
+        },
+        "auth_health": {
+            "status": "ok",
+            "app_version": "6.2609.6000",
+            "baseline_version": "6.2608.5000",
+            "window_days": 14,
+            "scenarios": [
+                {
+                    "scenario": "Entra MFA PN+CFA",
+                    "family": "pn_cfa",
+                    "metric": "CompletionRate",
+                    "current_pct": 94.2,
+                    "baseline_pct": 94.0,
+                    "delta_pp": 0.2,
+                    "current_volume": 5000,
+                    "baseline_volume": 500000,
+                    "verdict": "ok",
+                },
+            ],
+            "anomaly_count": 0,
+            "watch_count": 0,
+        },
+        "broker_health": {
+            "status": "ok",
+            "package_name": "com.azure.authenticator",
+            "app_version": "6.2609.6000",
+            "baseline_version": "6.2608.5000",
+            "window_days": 14,
+            "host_scoped": {
+                "current_devices": 12000,
+                "baseline_devices": 800000,
+                "kpis": [
+                    {
+                        "metric": "DeviceErrorRate",
+                        "label": "Device Error Rate",
+                        "current_pct": 1.2,
+                        "baseline_pct": 1.3,
+                        "delta_pp": -0.1,
+                        "lower_is_better": True,
+                        "current_volume": 12000,
+                        "verdict": "ok",
+                    }
+                ],
+                "top_error_movers": [],
+            },
+            "fleet": None,
+            "anomaly_count": 0,
+            "watch_count": 0,
+        },
+        "appcenter": {"status": "not_configured", "detail": "no local token"},
     }
     if adoption_pct is not None:
         base["adoption"] = {
@@ -175,10 +246,10 @@ def test_bake_beta_waits_for_stage_then_two_business_days_then_clears():
     assert "/release-monitoring-report" in day2.note
 
 
-def test_bake_immediately_holds_on_active_icm_or_play_rejection_or_high_anr():
+def test_bake_stays_in_flight_on_anomalies_and_blocks_day2_auto_complete():
     state = _state()
-    # Day 0 (mid-bake) + active Sev2 IcM -> immediate Blocked HOLD
-    icm_hold = bake_beta.build(context(
+    # Day 0 (mid-bake) + active Sev2 IcM -> stays InProgress with structured anomaly flag
+    icm_flag = bake_beta.build(context(
         state,
         inputs=_clean_inputs(
             "Progress_Beta_100", "100% Beta - Play Store",
@@ -191,10 +262,13 @@ def test_bake_immediately_holds_on_active_icm_or_play_rejection_or_high_anr():
         ),
         now=datetime(2026, 9, 14, 20, 0, tzinfo=timezone.utc),
     ))
-    assert isinstance(icm_hold, Blocked)
-    assert "HOLD" in icm_hold.reason and "777001" in icm_hold.reason
+    assert isinstance(icm_flag, InProgress)
+    icm_data = icm_flag.updates[0].values
+    assert icm_data["verdict"] == "anomaly"
+    assert any("777001" in str(a.get("code")) for a in icm_data["anomalies"])
+    assert icm_data["report_path"] and Path(icm_data["report_path"]).is_file()
 
-    # Play Console rejected release -> immediate Blocked HOLD
+    # Day 2 (bake timer met) + Play rejection -> stays InProgress, refuses auto-completion to Done
     play_rej = bake_beta.build(context(
         state,
         inputs=_clean_inputs(
@@ -206,13 +280,14 @@ def test_bake_immediately_holds_on_active_icm_or_play_rejection_or_high_anr():
                 "lifecycle_state": "RELEASE_LIFECYCLE_STATE_NOT_APPROVED",
             },
         ),
-        now=datetime(2026, 9, 14, 20, 0, tzinfo=timezone.utc),
+        now=datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc),
     ))
-    assert isinstance(play_rej, Blocked)
-    assert "RELEASE_LIFECYCLE_STATE_NOT_APPROVED" in play_rej.reason
+    assert isinstance(play_rej, InProgress)
+    assert "HELD" in play_rej.note
+    assert play_rej.updates[0].values["verdict"] == "anomaly"
 
-    # Play Console ANR >= 0.47% -> immediate Blocked HOLD
-    anr_hold = bake_beta.build(context(
+    # Play Console ANR >= 0.47% OR Crash >= 1.09% -> flagged anomaly, stays InProgress
+    anr_flag = bake_beta.build(context(
         state,
         inputs=_clean_inputs(
             "Progress_Beta_100", "100% Beta - Play Store",
@@ -221,12 +296,42 @@ def test_bake_immediately_holds_on_active_icm_or_play_rejection_or_high_anr():
                 "track": "beta",
                 "lifecycle_state": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
                 "user_perceived_anr_rate_pct": 0.52,
+                "user_perceived_crash_rate_pct": 1.25,
             },
         ),
-        now=datetime(2026, 9, 14, 20, 0, tzinfo=timezone.utc),
+        now=datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc),
     ))
-    assert isinstance(anr_hold, Blocked)
-    assert "0.52%" in anr_hold.reason
+    assert isinstance(anr_flag, InProgress)
+    codes = {a["code"] for a in anr_flag.updates[0].values["anomalies"]}
+    assert {"play_anr_high", "play_crash_high"}.issubset(codes)
+
+    # Kusto Authenticator or Broker regression above volume floor -> flagged anomaly, blocks Day 2 Done
+    kusto_flag = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs(
+            "Progress_Beta_100", "100% Beta - Play Store",
+            auth_health={
+                "status": "ok",
+                "app_version": "6.2609.6000",
+                "baseline_version": "6.2608.5000",
+                "scenarios": [{
+                    "scenario": "Passkey WebAuthN Auth",
+                    "family": "outcome",
+                    "metric": "SuccessRate",
+                    "current_pct": 88.0,
+                    "baseline_pct": 92.5,
+                    "delta_pp": -4.5,
+                    "current_volume": 2000,
+                    "verdict": "anomaly",
+                }],
+                "anomaly_count": 1,
+                "watch_count": 0,
+            },
+        ),
+        now=datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc),
+    ))
+    assert isinstance(kusto_flag, InProgress)
+    assert any(a["code"] == "kusto_auth:Passkey WebAuthN Auth" for a in kusto_flag.updates[0].values["anomalies"])
 
 
 def test_bake_prod_5_waits_in_flight_until_20pct_adoption_met():
@@ -598,23 +703,27 @@ def test_rollout_signals_adoption_and_icm_filtering():
     assert icms["other_active_count"] == 1
 
 
-def test_bake_surfaces_play_error_and_attaches_blocking_icm_links():
+def test_bake_surfaces_degraded_vpn_and_attaches_anomaly_links():
     state = _state()
-    # Play Console status='error' (e.g. KV 403 off-VPN) is surfaced in pulse summary, not silently dropped
+    # Play Console status='error' (e.g. KV 401 off-VPN) is flagged `degraded` and blocks Day-2 auto-complete
     waiting = bake_beta.build(context(
         state,
         inputs=_clean_inputs(
             "Progress_Beta_100", "100% Beta - Play Store",
-            play={"status": "error", "track": "beta", "detail": "HTTP 403"},
+            play={"status": "error", "error_kind": "vpn_or_auth", "track": "beta", "detail": "Key Vault HTTP 401"},
         ),
-        now=datetime(2026, 9, 15, 18, 0, tzinfo=timezone.utc),
+        now=datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc),
     ))
     assert isinstance(waiting, InProgress)
-    assert "Play: unavailable" in waiting.note
+    assert "degraded" in waiting.note.lower() and "vpn" in waiting.note.lower()
+    wdata = waiting.updates[0].values
+    assert wdata["verdict"] == "degraded"
+    assert wdata["degraded"][0]["key"] == "play_console"
+    assert "VPN" in wdata["degraded"][0]["hint"]
 
-    # Blocking IcM attaches direct clickable IcM URL in links + remediation_hint categorizes HOLD
+    # Blocking IcM stays InProgress, attaches clickable IcM URL + Rollout Report link, and updates history
     icm_url = "https://portal.microsofticm.com/imp/v5/incidents/details/987654/summary"
-    hold = bake_beta.build(context(
+    flagged = bake_beta.build(context(
         state,
         inputs=_clean_inputs(
             "Progress_Beta_100", "100% Beta - Play Store",
@@ -627,9 +736,11 @@ def test_bake_surfaces_play_error_and_attaches_blocking_icm_links():
         ),
         now=datetime(2026, 9, 15, 18, 0, tzinfo=timezone.utc),
     ))
-    assert isinstance(hold, Blocked)
-    assert any(l.get("url") == icm_url for l in hold.links)
-    hint = bake_beta.remediation_hint("2026-09", hold.reason)
+    assert isinstance(flagged, InProgress)
+    assert any(l.get("url") == icm_url for l in flagged.links)
+    assert any("Rollout Health Report" in l.get("name", "") for l in flagged.links)
+    assert flagged.updates[0].values["drain_count"] >= 2
+    hint = bake_beta.remediation_hint("2026-09", "active blocking icm detected")
     assert hint is not None and "IcM" in hint.headline
 
     # All 9 Phase-6 steps expose complete KNOWLEDGE (summary/what/who/where/how) + remediation_hint
@@ -706,3 +817,276 @@ def test_auth_rollout_email_compose_routing_and_milestone_dedup(monkeypatch, tmp
     sig_p5 = ARE.event_signature(composed_p5["model"]["meta"])
     assert sig_p5 not in (sig_beta, sig_hold)
     assert "5% Production" in composed_p5["html"]
+
+
+def test_unified_signals_play_issues_kusto_health_and_appcenter(tmp_path):
+    """Verify Play errorIssues/reviews, Kusto 13-scenario Auth + Host/Fleet Broker health, and App Center newcrashes."""
+    # 1. Play errorIssues (tags net-new via firstAppVersion) & reviews
+    def fake_play_http(url, **_kw):
+        if "errorIssues:search" in url:
+            return (200, {
+                "errorIssues": [{
+                    "type": "CRASH",
+                    "cause": "NullPointerException",
+                    "location": "com.azure.authenticator.Main.onCreate",
+                    "distinctUsers": "42",
+                    "errorReportCount": "55",
+                    "firstAppVersion": {"versionCode": "202660004"},
+                    "lastAppVersion": {"versionCode": "202660004"},
+                    "issueUri": "https://play.google.com/console/issue/1",
+                }]
+            }, "")
+        if "/reviews" in url:
+            return (200, {
+                "reviews": [{
+                    "comments": [{
+                        "userComment": {
+                            "starRating": 1,
+                            "text": "Crashes after update",
+                            "appVersionCode": 202660004,
+                            "appVersionName": "6.2609.6000",
+                            "androidOsVersion": 34,
+                            "device": "Pixel 8",
+                        }
+                    }]
+                }]
+            }, "")
+        return (404, {}, "HTTP 404")
+
+    code, issues, _ = PC.fetch_error_issues(
+        "com.azure.authenticator", "tok", issue_type="CRASH", version_codes=[202660004], http_fn=fake_play_http
+    )
+    assert code == 200 and len(issues) == 1 and issues[0]["is_new_in_version"] is True
+    revs = PC.fetch_recent_reviews("com.azure.authenticator", "tok", version_codes=[202660004], http_fn=fake_play_http)
+    assert revs["status"] == "ok" and revs["low_star_count"] == 1 and revs["version_matched"] == 1
+
+    # 2. Kusto Authenticator 13-scenario health + Broker host/fleet/latency health
+    def fake_kusto(_cluster, _db, kql, **_kw):
+        if "Entra_PSI_Push_Notification_Registration_MV_V1" in kql:
+            return (True, [
+                {"Scenario": "Passkey WebAuthN Auth", "AppVersion": "6.2609.6000", "Initiated": 2000, "Succeeded": 1700, "Failed": 300, "SuccessRate": 85.0, "FailureRate": 15.0},
+                {"Scenario": "Passkey WebAuthN Auth", "AppVersion": "6.2608.5000", "Initiated": 50000, "Succeeded": 46000, "Failed": 4000, "SuccessRate": 92.0, "FailureRate": 8.0},
+            ], "")
+        if "Entra_MSA_Push_Notification_And_CheckForAuth_Results_MV_V1" in kql:
+            return (True, [
+                {"Scenario": "Entra MFA PN+CFA", "AppVersion": "6.2609.6000", "Initiated": 5000, "Completed": 4700, "Approved": 4500, "Denied": 200, "Error": 10, "CompletionRate": 94.0, "ErrorRate": 0.21, "ApprovedRate": 95.5},
+                {"Scenario": "Entra MFA PN+CFA", "AppVersion": "6.2608.5000", "Initiated": 100000, "Completed": 94100, "Approved": 90000, "Denied": 4100, "Error": 200, "CompletionRate": 94.1, "ErrorRate": 0.21, "ApprovedRate": 95.4},
+            ], "")
+        if "active_broker_package_name" in kql and "shareDeltaPp" not in kql:
+            return (True, [
+                {"AppInfo_Version": "6.2609.6000", "TotalDevices": 4000, "DevicesWithError": 200, "DeviceErrorRate": 5.0, "SilentReqReliability": 98.5, "SilentDevReliability": 97.5, "InteractiveReqReliability": 96.0, "InteractiveDevReliability": 95.0},
+                {"AppInfo_Version": "6.2608.5000", "TotalDevices": 50000, "DevicesWithError": 1000, "DeviceErrorRate": 2.0, "SilentReqReliability": 98.6, "SilentDevReliability": 97.6, "InteractiveReqReliability": 96.1, "InteractiveDevReliability": 95.1},
+            ], "")
+        if "shareDeltaPp" in kql:
+            return (True, [{"error_code": "invalid_grant", "firstDevs": 100, "secondDevs": 500, "firstReqs": 200, "secondReqs": 1000, "firstShare": 2.5, "secondShare": 1.0, "shareDeltaPp": 1.5}], "")
+        if "PerfStatsUpdated" in kql:
+            return (True, [
+                {"broker_version": "16.6.0", "Percentile": "P50", "LatencyMs": 120},
+                {"broker_version": "16.5.0", "Percentile": "P50", "LatencyMs": 115},
+            ], "")
+        if "broker_version in (vers)" in kql:
+            return (True, [
+                {"broker_version": "16.6.0", "TotalDevices": 4000, "DeviceErrorRate": 2.1, "SilentDevReliability": 98.0, "InteractiveDevReliability": 96.0},
+                {"broker_version": "16.5.0", "TotalDevices": 50000, "DeviceErrorRate": 2.0, "SilentDevReliability": 98.1, "InteractiveDevReliability": 96.0},
+            ], "")
+        return (True, [], "")
+
+    ah = RS.query_authenticator_health("6.2609.6000", "6.2608.5000", query_fn=fake_kusto)
+    assert ah["status"] == "ok" and len(ah["scenarios"]) == 13 and ah["anomaly_count"] == 1
+    bh = RS.query_broker_health(
+        "6.2609.6000", "6.2608.5000", broker_version="16.6.0", baseline_broker_version="16.5.0", query_fn=fake_kusto
+    )
+    assert bh["status"] == "ok" and bh["anomaly_count"] == 1
+    assert bh["host_scoped"]["top_error_movers"][0]["error_code"] == "invalid_grant"
+    assert bh["fleet"]["latency"][0]["delta_ms"] == 5
+
+    # 3. Optional App Center crashes + newcrashes anti-join
+    tok_file = tmp_path / "ac.token"
+    tok_file.write_text("fake-ac-token", encoding="utf-8")
+
+    def fake_ac(url, _tok):
+        if "version=6.2609.6000" in url:
+            return (200, {"errorGroups": [
+                {"errorGroupId": "g1", "exceptionType": "NPE", "codeRaw": "com.ms.NewCrash.run", "count": 40, "deviceCount": 30},
+                {"errorGroupId": "g2", "exceptionType": "IOE", "codeRaw": "com.ms.OldCrash.run", "count": 10, "deviceCount": 8},
+            ]}, "")
+        return (200, {"errorGroups": [
+            {"errorGroupId": "b1", "exceptionType": "IOE", "codeRaw": "com.ms.OldCrash.run", "count": 100, "deviceCount": 80},
+        ]}, "")
+
+    ac = RS.query_appcenter_crashes(
+        "6.2609.6000", "6.2608.5000", current_devices=10_000, baseline_devices=100_000,
+        token_path=str(tok_file), http_fn=fake_ac,
+    )
+    assert ac["status"] == "ok" and ac["new_java_crash_count"] == 1 and ac["rate_ratio"] == 5.0
+
+
+def test_bake_owner_only_alerts_partner_decoupling_and_ai_triggers(tmp_path, monkeypatch):
+    """Verify owner-only anomaly/VPN emails, deduplication, recovery, partner HOLD decoupling,
+    Tier 2 AI scheduling triggers, and console_rpc bake report wiring."""
+    from orchestrator import auth_rollout_email as ARE, board_view as BV, drain as DR
+    from orchestrator.commands import console_rpc as CRPC
+
+    runs_root = str(tmp_path / "runs")
+    state = _active_step(
+        ReleaseState(release_id="mon-alert", owner_email="owner@microsoft.com", ccd="2026-09-09", timezone="America/Los_Angeles"),
+        "monitor", "bake_beta",
+    )
+    state.versions = {"authenticator": "release/2026/09/10", "broker": "16.6.0"}
+    state.pipeline_runs = {"final_auth": {"authenticator_version": "6.2609.6000"}}
+    state.set_step("monitor", "bake_beta", StepState(
+        status="in_flight",
+        note="bake_beta: baking with degraded VPN",
+        data={
+            "checked_at": "2026-09-15T18:00:00+00:00",
+            "stage_name": "100% Beta - Play Store",
+            "app_version": "6.2609.6000",
+            "elapsed_business_days": 1,
+            "required_business_days": 2,
+            "verdict": "degraded",
+            "alert_signature": "sha256:degvpn1111111111",
+            "anomalies": [],
+            "degraded": [{"key": "play_console", "source": "play_console", "detail": "Key Vault HTTP 401", "hint": "Connect to MSFT VPN", "error_kind": "vpn_or_auth"}],
+            "drain_count": 1,
+        },
+    ))
+    C.save_state(state, runs_root, "mon-alert")
+
+    sent_emails = []
+    def fake_mcp(server, tool, args):
+        sent_emails.append((server, tool, args))
+        return {"ok": True, "id": f"msg-{len(sent_emails)}"}
+
+    now_tue = datetime(2026, 9, 15, 18, 0, tzinfo=timezone.utc)
+    _, orch = C.load_orch(runs_root, "mon-alert", CONFIG, now_tue)
+
+    # 1. Degraded VPN signal emails ONLY release owner immediately
+    res1 = DR.evaluate_and_deliver_bake_owner_alert(
+        orch, runs_root=runs_root, config_path=CONFIG, now_utc=now_tue,
+        deliver=True, trigger="scheduled", mcp_caller=fake_mcp,
+    )
+    assert res1["sent"] is True and res1["kind"] == "degraded" and res1["to"] == ["owner@microsoft.com"]
+    assert "VPN" in res1["subject"]
+
+    # 2. Same signature on next drain -> deduplicated (no duplicate email)
+    res2 = DR.evaluate_and_deliver_bake_owner_alert(
+        orch, runs_root=runs_root, config_path=CONFIG,
+        now_utc=datetime(2026, 9, 15, 20, 0, tzinfo=timezone.utc),
+        deliver=True, trigger="scheduled", mcp_caller=fake_mcp,
+    )
+    assert res2["sent"] is False and res2["reason"] == "already_alerted"
+
+    # 3. Tier 2 AI triggers daily on business day AND on new anomaly
+    ai_daily = DR._pending_bake_ai_targets(orch)
+    assert len(ai_daily) == 1 and ai_daily[0]["trigger_reason"] == "daily"
+
+    # 4. record_bake_ai_triage persists AI synthesis and updates board_view.bake_reports
+    rec_ai = CRPC.handle_rpc(
+        "record_bake_ai_triage",
+        {
+            "release": "mon-alert",
+            "step": "bake_beta",
+            "trigger": "daily",
+            "verdict": "WATCH",
+            "summary": "VPN degraded Play vitals; Kusto MVs remain stable.",
+            "causal_findings": ["Play Console offline due to VPN"],
+            "recommended_actions": ["Connect to MSFT VPN and refresh"],
+        },
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert rec_ai["ok"] is True
+    assert len(rec_ai["snapshot"]["bake_reports"]) == 1
+    assert rec_ai["snapshot"]["bake_reports"][0]["ai_triage"]["verdict"] == "WATCH"
+
+    # 5. Partner rollout email does NOT auto-broadcast on bake HOLD/blocked
+    st_hold, orch_hold = C.load_orch(runs_root, "mon-alert", CONFIG, now_tue)
+    st_hold.set_step("monitor", "bake_beta", StepState(status="blocked", note="HOLD — IcM #999"))
+    ar_res = ARE.evaluate_and_deliver_auth_rollout_status(
+        orch_hold, runs_root=runs_root, config_path=CONFIG, now_utc=now_tue, deliver=True, mcp_caller=fake_mcp
+    )
+    assert ar_res["sent"] is False and ar_res["reason"] == "hold_requires_owner_confirmation"
+
+
+def test_play_console_beta_cross_track_production_baseline_and_bake_override(tmp_path):
+    """Verify Beta Play vitals fall back to `production` track for baseline comparison, and
+    `--param baseline_version=...` overrides and persists on `monitor.bake_*`."""
+    sa_file = tmp_path / "sa.json"
+    sa_file.write_text(json.dumps({
+        "client_email": "monitor@example.iam.gserviceaccount.com",
+        "private_key": "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n",
+    }), encoding="utf-8")
+
+    def fake_beta_http(url, **kwargs):
+        if "oauth2.googleapis.com" in url:
+            return (200, {"access_token": "tok"}, "")
+        if "tracks/beta/releases" in url:
+            return (200, {
+                "releases": [{
+                    "releaseName": "6.2612.8206",
+                    "track": "beta",
+                    "releaseLifecycleState": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+                    "activeArtifacts": [{"versionCode": 202682061}],
+                }]
+            }, "")
+        if "tracks/production/releases" in url:
+            return (200, {
+                "releases": [{
+                    "releaseName": "6.2611.7583",
+                    "track": "production",
+                    "releaseLifecycleState": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+                    "activeArtifacts": [{"versionCode": 202675831}],
+                }]
+            }, "")
+        if "anrRateMetricSet:query" in url:
+            body = json.loads(kwargs["body"].decode("utf-8"))
+            is_base = "202675831" in str(body.get("filter") or "")
+            val = "0.0004" if is_base else "0.0005"
+            return (200, {"rows": [{"metrics": [{"metric": "userPerceivedAnrRate", "decimalValue": {"value": val}}]}]}, "")
+        if "crashRateMetricSet:query" in url:
+            body = json.loads(kwargs["body"].decode("utf-8"))
+            is_base = "202675831" in str(body.get("filter") or "")
+            val = "0.0003" if is_base else "0.0004"
+            return (200, {"rows": [{"metrics": [{"metric": "userPerceivedCrashRate", "decimalValue": {"value": val}}]}]}, "")
+        return (200, {"rows": []}, "")
+
+    res = PC.collect_play_signals(
+        "beta",
+        version_name="6.2612.8206",
+        baseline_version_name="6.2611.7583",
+        sa_path=str(sa_file),
+        http_fn=fake_beta_http,
+        signer=lambda _b, _k: "sig",
+    )
+    assert res["status"] == "ok"
+    assert res["baseline_release_name"] == "6.2611.7583"
+    assert res["baseline_anr_rate_pct"] == 0.04
+    assert res["baseline_crash_rate_pct"] == 0.03
+
+    # Manual `baseline_version` parameter override on bake_beta + persistence across drains
+    state = _state()
+    out1 = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store"),
+        now=datetime(2026, 9, 15, 19, 0, tzinfo=timezone.utc),
+        parameters={"baseline_version": "6.2607.4000"},
+        model=bake_beta.PARAMETERS["build"],
+    ))
+    assert isinstance(out1, InProgress)
+    d1 = out1.updates[0].values
+    assert d1["baseline_version"] == "6.2607.4000"
+    assert d1["baseline_source"] == "manual_override"
+    assert d1["baseline_override"] == "6.2607.4000"
+
+    # Subsequent drain with no parameter preserves pinned override
+    state.set_step("monitor", "bake_beta", StepState(status="in_flight", data=d1))
+    out2 = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store"),
+        now=datetime(2026, 9, 15, 21, 0, tzinfo=timezone.utc),
+        model=bake_beta.PARAMETERS["build"],
+    ))
+    assert out2.updates[0].values["baseline_version"] == "6.2607.4000"
+    assert out2.updates[0].values["baseline_source"] == "manual_override"
+
+

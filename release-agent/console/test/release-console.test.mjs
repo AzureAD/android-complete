@@ -1255,6 +1255,92 @@ test('ReleaseBridge executeUnblock enforces strict allowlist and supports reload
   await bridge.shutdown();
 });
 
+test('ReleaseBridge auto-runs Tier 2 AI Rollout Deep-Dive on bake_ai_triage drain work and on-demand triageBakeReport', async () => {
+  const scratchRoot = await resetScratchDir('ai-bake-triage');
+  const calls = [];
+  const acpBridge = {
+    async createIsolatedSession(mcps) {
+      assert.deepEqual(mcps, ['kusto', 'icm', 'ado']);
+      return { sessionId: 'bake-ai-sess-1' };
+    },
+    async cancelPrompt() {},
+    async streamPrompt({ text, onEvent }) {
+      assert.match(text, /UNIFIED BAKE SNAPSHOT JSON/);
+      onEvent({
+        type: 'session_update',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            text: JSON.stringify({
+              verdict: 'HOLD',
+              summary: 'Passkey auth regressed -4.5 pp on 6.2612.8206.',
+              causal_findings: ['Consistent across OS 14/15; not cohort skew'],
+              suspect_prs: [{ id: 'PR 1234', repo: 'authenticator', title: 'Update passkey flow', url: '', reason: 'Changed callback' }],
+              recommended_actions: ['Halt Beta rollout and inspect PR 1234.'],
+            }),
+          },
+        },
+      });
+    },
+  };
+
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => scratchRoot,
+    getRunsRoot: () => scratchRoot,
+    acpBridge,
+    rpcHandler: async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'drain') {
+        return {
+          ok: true,
+          result: {
+            status: 'awaiting_host_work',
+            run_id: 'run-bake-1',
+            pending_host_work: [
+              { scope: 'bake_ai_triage', phase: 'monitor', step: 'monitor.bake_beta', step_id: 'bake_beta', trigger_reason: 'anomaly', alert_signature: 'sha256:anom1' },
+            ],
+          },
+        };
+      }
+      if (method === 'get_bake_snapshot') {
+        return {
+          ok: true,
+          step: params.step,
+          bake_snapshot: { release_id: params.release, step_id: params.step, verdict: 'anomaly', alert_signature: 'sha256:anom1', anomalies: [{ code: 'kusto_auth:Passkey' }] },
+          history: [],
+        };
+      }
+      if (method === 'record_bake_ai_triage') {
+        return { ok: true, ai_triage: { ...params }, snapshot: makeSnapshot(params.release, 'in_flight') };
+      }
+      if (method === 'finalize_drain' || method === 'snapshot') {
+        return { ok: true, result: { status: 'parked', run_id: params.run_id }, snapshot: makeSnapshot(params.release, 'in_flight') };
+      }
+      return { ok: true };
+    },
+  });
+
+  const drainRes = await bridge.call('drain', { release: '2026-12-07', deliver: true, trigger: 'scheduled' });
+  assert.equal(drainRes.ok, true);
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['drain', 'get_bake_snapshot', 'record_bake_ai_triage', 'finalize_drain']
+  );
+  const saved = calls.find((c) => c.method === 'record_bake_ai_triage');
+  assert.equal(saved.params.source, 'ai');
+  assert.equal(saved.params.verdict, 'HOLD');
+  assert.equal(saved.params.trigger, 'anomaly');
+
+  calls.length = 0;
+  const manualRes = await bridge.triageBakeReport('2026-12-07', 'bake_beta');
+  assert.equal(manualRes.ok, true);
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['get_bake_snapshot', 'record_bake_ai_triage', 'snapshot']
+  );
+  await bridge.shutdown();
+});
+
 
 
 

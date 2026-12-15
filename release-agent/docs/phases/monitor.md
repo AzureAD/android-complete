@@ -7,7 +7,7 @@ Phase 6 (`monitor`) drives the staged Google Play Production rollout for Microso
 
 `Progress_Prod_10` (10%) is intentionally skipped per team convention.
 
-## `bake_*` steps (automated read-only `agent` with early HOLD)
+## `bake_*` steps (automated read-only `auto_step` staying `in_flight` until conditions clear)
 
 Each `bake_*` step (`LONG_RUNNING_IN_FLIGHT = True`, `RECHECK_WHEN_BLOCKED = True`) runs on every
 `release-drainer` tick:
@@ -16,18 +16,35 @@ Each `bake_*` step (`LONG_RUNNING_IN_FLIGHT = True`, `RECHECK_WHEN_BLOCKED = Tru
    `Progress_Prod_25`, `Progress_Prod_50`, `Progress_Prod_100`) completed with `succeeded` on the
    pinned pipeline-397224 build and anchors the **2-business-day** bake timer to `stage_finish_time`
    in the release owner's timezone.
-2. Evaluates non-redundant rollout health signals (without duplicating `release-monitoring-report`):
-   - **Active Release IcMs (team 78848):** any active Sev 0-2 or version-attributed IcM immediately
-     transitions `bake_*` to `Blocked` (`HOLD`) with emergency halt guidance.
+2. Evaluates all unified rollout health signals in parallel and regenerates the owner's self-contained
+   HTML Rollout Health Report (`~/android-release-reports/<release>-rollout-<step>.html`, surfaced in
+   the **`📊 Rollout Report`** Console tab and inline Step Inspector scorecard) plus append-only
+   drain-over-drain history:
+   - **Active Release IcMs & Aria Alerts (team 78848):** any active Sev 0-2 or version-attributed IcM
+     flags an anomaly (`Aria detected...` incidents are explicitly tagged).
    - **Google Play Console API (`tools/play_console.py` — live via [OSGS #65536890](https://dev.azure.com/microsoft/OSGS/_workitems/edit/65536890)):** signs a short-lived Google OAuth JWT
      remotely inside Azure Key Vault (`mobilebuildvault`) via `az login` (**requires MSFT VPN / corporate network**;
-     off-VPN returns `HTTP 401`) using the non-secret `monitoring.play_console_kv`
-     coordinates in `config/coordinates.yaml` (with optional env/local overrides), checking track
-     review state (`NOT_APPROVED` -> immediate `HOLD`) and user-perceived ANR rate (`>= 0.47%` ->
-     immediate `HOLD`, clamped to Google's `America/Los_Angeles` daily Vitals freshness boundary).
-   - **Eligible-Pool Adoption % (Kusto MV):** for `bake_prod_5` (`>= 20%`), `bake_prod_25` (`>= 15%`),
-     and `bake_prod_50` (`>= 15%`), keeps the step `in_flight` after 2 business days until adoption
-     reaches the threshold (owner can override via `complete-manually`).
+     off-VPN returns `HTTP 401` and flags a `degraded` VPN alert), checking track review state
+     (`NOT_APPROVED` → anomaly), user-perceived ANR (`>= 0.47%` → anomaly), user-perceived Crash
+     (`>= 1.09%` or `>= 1.5x` baseline → anomaly), slow-start/rendering, top ANR/Crash `errorIssues`
+     clusters (tagging net-new `firstAppVersion` clusters), and best-effort Play Store reviews.
+   - **Kusto Adoption + Full Authenticator (13 MVs) & Broker (Host-Scoped + Fleet) Parity (`tools/rollout_signals.py`):**
+     eligible-pool adoption % (`prod_5 >= 20%`, `prod_25 >= 15%`, `prod_50 >= 15%`), all 13 Authenticator
+     scenarios vs. auto-resolved baseline, and Broker (`com.azure.authenticator` host-scoped + fleet
+     `broker_version` reliability, device error rate, P50–P99 latency, and top error-code movers) with
+     volume-floor guards (`>= 500` devices).
+   - **Optional App Center Crashes:** best-effort crashes-per-1k-devices + `newcrashes` anti-join
+     whenever `~/.android-release-reports/appcenter.token` exists (never blocks or degrades if absent).
+3. **State & Alerting Contract:**
+   - Stays **`in_flight`** throughout the bake with structured `verdict` (`healthy | watch | degraded | anomaly`).
+   - Any new **anomaly** or **degraded signal** (e.g., off-VPN Key Vault 401) immediately emails
+     **only the release owner** (deduplicated by `alert_signature`; partner-facing HOLD notices in
+     `auth_rollout_email.py` remain manual / owner-confirmed).
+   - Transitions to **`Done`** only once 2 business days + adoption target are met AND both `anomalies`
+     and `degraded` are empty (owner can always override via **Mark Complete**).
+   - **Tier 2 AI Causal Synthesis & PR Attribution (`release-bridge.mjs`):** automatically runs once per
+     business day during bake and immediately on any new anomaly (plus on-demand via **✨ Run AI Deep-Dive**),
+     merging its verdict & suspect PRs straight into the same Rollout Health Report.
 
 ## `prod_*_play_store` steps (owner-approved checked writes)
 

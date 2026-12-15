@@ -240,6 +240,8 @@ export class ReleasesController {
       subTabBoardBtn: document.getElementById('subTabBoardBtn'),
       subTabRcReportBtn: document.getElementById('subTabRcReportBtn'),
       rcReportCountBadge: document.getElementById('rcReportCountBadge'),
+      subTabRolloutReportBtn: document.getElementById('subTabRolloutReportBtn'),
+      rolloutReportCountBadge: document.getElementById('rolloutReportCountBadge'),
       subTabCommsBtn: document.getElementById('subTabCommsBtn'),
       commsCountBadge: document.getElementById('commsCountBadge'),
       subTabJournalBtn: document.getElementById('subTabJournalBtn'),
@@ -247,6 +249,7 @@ export class ReleasesController {
       releasesEmptyState: document.getElementById('releasesEmptyState'),
       releaseSplitWorkspace: document.getElementById('releaseSplitWorkspace'),
       rcReportPane: document.getElementById('rcReportPane'),
+      rolloutReportPane: document.getElementById('rolloutReportPane'),
       commsPane: document.getElementById('commsPane'),
       drainJournalPane: document.getElementById('drainJournalPane'),
       outputConsoleBar: document.getElementById('outputConsoleBar'),
@@ -785,6 +788,8 @@ export class ReleasesController {
     this.renderDrainJournal();
     if (this.activeSubTab === 'rc_report') {
       this.renderRcReportTab();
+    } else if (this.activeSubTab === 'rollout_report') {
+      this.renderRolloutReportTab();
     }
   }
 
@@ -792,11 +797,14 @@ export class ReleasesController {
     if (tab === 'journal' || tab === 'activity') this.activeSubTab = 'activity';
     else if (tab === 'comms') this.activeSubTab = 'comms';
     else if (tab === 'rc_report') this.activeSubTab = 'rc_report';
+    else if (tab === 'rollout_report') this.activeSubTab = 'rollout_report';
     else this.activeSubTab = 'board';
     this.renderEmptyVsBoard();
     this.renderHeader();
     if (this.activeSubTab === 'rc_report') {
       this.renderRcReportTab();
+    } else if (this.activeSubTab === 'rollout_report') {
+      this.renderRolloutReportTab();
     } else if (this.activeSubTab === 'comms') {
       this.renderCommunications();
     } else if (this.activeSubTab === 'activity') {
@@ -808,6 +816,7 @@ export class ReleasesController {
     const hasRelease = Boolean(this.snapshot);
     const isBoard = hasRelease && this.activeSubTab === 'board';
     const isRcReport = hasRelease && this.activeSubTab === 'rc_report';
+    const isRolloutReport = hasRelease && this.activeSubTab === 'rollout_report';
     const isComms = hasRelease && this.activeSubTab === 'comms';
     const isActivity = hasRelease && this.activeSubTab === 'activity';
 
@@ -816,12 +825,14 @@ export class ReleasesController {
     this.els.releaseSubTabs?.classList.toggle('hidden', !hasRelease);
     this.els.releaseSplitWorkspace.classList.toggle('hidden', !isBoard);
     this.els.rcReportPane?.classList.toggle('hidden', !isRcReport);
+    this.els.rolloutReportPane?.classList.toggle('hidden', !isRolloutReport);
     this.els.commsPane?.classList.toggle('hidden', !isComms);
     this.els.drainJournalPane?.classList.toggle('hidden', !isActivity);
 
     const tabs = [
       [this.els.subTabBoardBtn, isBoard],
       [this.els.subTabRcReportBtn, isRcReport],
+      [this.els.subTabRolloutReportBtn, isRolloutReport],
       [this.els.subTabCommsBtn, isComms],
       [this.els.subTabJournalBtn, isActivity],
     ];
@@ -834,6 +845,25 @@ export class ReleasesController {
       const reports = Array.isArray(this.snapshot?.rc_reports) ? this.snapshot.rc_reports : [];
       const latest = reports[0];
       this.els.rcReportCountBadge.textContent = latest?.rc != null ? `RC${latest.rc}` : String(reports.length);
+    }
+    if (this.els.rolloutReportCountBadge) {
+      const bakeReports = Array.isArray(this.snapshot?.bake_reports) ? this.snapshot.bake_reports : [];
+      const activeBake = bakeReports.find((r) => r.status === 'in_flight') || bakeReports[0];
+      if (!activeBake) {
+        this.els.rolloutReportCountBadge.textContent = '0';
+      } else {
+        const shortRing = String(activeBake.ring_label || '').replace(' Production', '').replace('100% ', '');
+        const v = String(activeBake.verdict || 'healthy').toLowerCase();
+        const tag =
+          v === 'anomaly'
+            ? `⚠ ${activeBake.anomaly_count || 1}`
+            : v === 'degraded'
+              ? `🔌 ${activeBake.degraded_count || 1}`
+              : v === 'watch'
+                ? '👀'
+                : 'OK';
+        this.els.rolloutReportCountBadge.textContent = `${shortRing} · ${tag}`;
+      }
     }
     if (this.els.commsCountBadge) {
       const sentCount = this.snapshot?.drain_journal?.recent_deliveries?.length || 0;
@@ -3372,6 +3402,70 @@ export class ReleasesController {
         `
         : '';
 
+    const isBakeStep = phase.id === 'monitor' && String(step.id || '').startsWith('bake_');
+    const bakeData = isBakeStep && step.data && typeof step.data === 'object' ? step.data : null;
+    let bakeScorecardHtml = '';
+    if (isBakeStep && bakeData && bakeData.checked_at) {
+      const verdict = String(bakeData.verdict || 'healthy').toLowerCase();
+      const vBadge =
+        verdict === 'anomaly'
+          ? '<span class="badge blocked">🚨 Anomaly</span>'
+          : verdict === 'degraded'
+            ? '<span class="badge warn">🔌 Degraded</span>'
+            : verdict === 'watch'
+              ? '<span class="badge warn">👀 Watch</span>'
+              : '<span class="badge ok">✅ Healthy</span>';
+      const play = bakeData.play_console || {};
+      const adopt = bakeData.adoption || {};
+      const icms = bakeData.icms || {};
+      const ks = bakeData.kusto_summary || {};
+      const anoms = Array.isArray(bakeData.anomalies) ? bakeData.anomalies : [];
+      const degs = Array.isArray(bakeData.degraded) ? bakeData.degraded : [];
+      const reportHref = normalizeReportHref(bakeData.report_url || '');
+      const anomList = anoms.length
+        ? `<div style="margin:8px 0;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4);font-size:12px">
+             <b style="color:#fca5a5">Active Anomalies (${anoms.length}):</b>
+             <ul style="margin:4px 0 0 16px;padding:0">${anoms
+               .slice(0, 4)
+               .map((a) => `<li><b>${escapeHtml(a.title || a.code || 'Anomaly')}</b>: ${escapeHtml(a.detail || '')}</li>`)
+               .join('')}</ul>
+           </div>`
+        : '';
+      const degList = degs.length
+        ? `<div style="margin:8px 0;padding:8px 10px;border-radius:6px;background:rgba(249,115,22,0.12);border:1px solid rgba(249,115,22,0.4);font-size:12px">
+             <b style="color:#fdba74">Degraded Signals (${degs.length}):</b>
+             <ul style="margin:4px 0 0 16px;padding:0">${degs
+               .slice(0, 4)
+               .map((d) => `<li><b>${escapeHtml(d.source || d.key || 'signal')}</b>: ${escapeHtml(d.detail || '')}${d.hint ? ` <em>(${escapeHtml(d.hint)})</em>` : ''}</li>`)
+               .join('')}</ul>
+           </div>`
+        : '';
+      bakeScorecardHtml = `
+        <div class="card rc-report-banner">
+          <div class="card-title" style="color:#7dd3fc">
+            <span>📊 Live Bake Health Scorecard (Drain #${escapeHtml(String(bakeData.drain_count || 1))})</span>
+            ${vBadge}
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:8px;font-size:12px">
+            <div><span class="toolbar-hint">Bake Timer</span><div><b>${escapeHtml(String(bakeData.elapsed_business_days ?? 0))}/${escapeHtml(String(bakeData.required_business_days ?? 2))} biz days</b></div></div>
+            <div><span class="toolbar-hint">${adopt.mode === 'fleet_share' ? 'Beta Fleet Share' : 'Adoption'}</span><div><b>${adopt.status === 'ok' ? `${escapeHtml(String(adopt.adoption_pct))}%` : '—'}</b></div></div>
+            <div><span class="toolbar-hint">Play ANR / Crash</span><div><b>${play.status === 'ok' ? `${escapeHtml(String(play.user_perceived_anr_rate_pct ?? '—'))}% / ${escapeHtml(String(play.user_perceived_crash_rate_pct ?? '—'))}%` : 'Degraded'}</b></div></div>
+            <div><span class="toolbar-hint">Blocking IcMs</span><div><b>${icms.status === 'ok' ? escapeHtml(String((icms.blocking || []).length)) : 'Degraded'}</b></div></div>
+            <div><span class="toolbar-hint">Kusto Auth / Broker</span><div><b>${ks.auth_status === 'ok' ? `${ks.auth_anomalies || 0} anom` : 'Degraded'} / ${ks.broker_status === 'ok' ? `${ks.broker_anomalies || 0} anom` : 'Degraded'}</b></div></div>
+          </div>
+          ${anomList}${degList}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            <button type="button" class="btn btn-primary btn-sm" data-open-rollout-report="${escapeHtml(step.id)}">📊 Open Full Rollout Report</button>
+            ${
+              reportHref
+                ? `<a href="${escapeHtml(reportHref)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ Open HTML in Tab</a>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    }
+
     // Unified Action Required card (merges AI Diagnosis + 🛠 Remediation + inline 1-click actions)
     const diag = step.diagnosis;
     const hasRichDiag = Boolean(diag && diag.source !== 'ai_unavailable' && (diag.headline || diag.root_cause));
@@ -3801,6 +3895,7 @@ export class ReleasesController {
       </div>
 
       ${rcReportCardHtml}
+      ${bakeScorecardHtml}
       ${actionRequiredHtml}
       ${transitionHtml}
       ${evidenceCardHtml}
@@ -4429,6 +4524,109 @@ export class ReleasesController {
     if (frame) {
       frame.addEventListener('load', () => this._applyDarkThemeToReportFrame(frame));
     }
+  }
+
+  renderRolloutReportTab() {
+    const pane = this.els.rolloutReportPane;
+    if (!pane) return;
+    const reports = Array.isArray(this.snapshot?.bake_reports) ? this.snapshot.bake_reports : [];
+    if (reports.length === 0) {
+      const emptyKey = `empty:${this.activeReleaseId || ''}`;
+      if (this._lastRolloutReportRenderKey === emptyKey && pane.querySelector('[data-rollout-jump-step]')) {
+        return;
+      }
+      this._lastRolloutReportRenderKey = emptyKey;
+      pane.innerHTML = `
+        <div class="journal-pane">
+          <div class="card">
+            <div class="card-title"><span>📊 Phase 6 Rollout / Bake Health Report</span></div>
+            <p style="margin:0 0 12px;color:var(--text-secondary);font-size:13px">
+              No Phase 6 bake health report has been generated yet. Once <code>monitor.bake_beta</code>
+              (or a Production ring bake) runs its first drain, the unified report (Google Play Console,
+              all 13 Authenticator MVs, Host &amp; Fleet Broker MVs, IcM/Aria alerts, App Center, and
+              drain-over-drain history) will appear here and refresh automatically on every 2h drain.
+            </p>
+            <button type="button" class="btn btn-primary btn-sm" data-rollout-jump-step="monitor.bake_beta">
+              Go to Phase 6 · Beta Bake →
+            </button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const picked =
+      reports.find((r) => r.step_id === this.selectedRolloutStepId) ||
+      reports.find((r) => r.status === 'in_flight') ||
+      reports[0];
+    this.selectedRolloutStepId = picked.step_id;
+    const targetUrl = normalizeReportHref(picked.url) || picked.url || '';
+    const verToken = `${picked.checked_at || ''}:${picked.drain_count || 0}:${picked.ai_triage?.generated_at || ''}`;
+    const sep = targetUrl.includes('?') ? '&' : '?';
+    const iframeUrl = targetUrl
+      ? `${targetUrl}${sep}_v=${encodeURIComponent(verToken)}`
+      : '';
+
+    const renderKey = JSON.stringify({
+      release: this.activeReleaseId || '',
+      step: picked.step_id,
+      iframeUrl,
+      verdict: picked.verdict,
+      reports: reports.map((r) => [r.step_id, r.verdict, r.drain_count, r.checked_at]),
+    });
+    if (this._lastRolloutReportRenderKey === renderKey && document.getElementById('rolloutReportTabFrame')) {
+      return;
+    }
+    this._lastRolloutReportRenderKey = renderKey;
+
+    const selectHtml =
+      reports.length > 1
+        ? `<select id="rolloutReportTabSelect" class="input" style="width:auto;min-width:190px;padding:5px 10px;font-size:12.5px" aria-label="Select rollout ring report">
+            ${reports
+              .map((r) => {
+                const sel = r.step_id === picked.step_id ? 'selected' : '';
+                return `<option value="${escapeHtml(r.step_id)}" ${sel}>${escapeHtml(r.ring_label)} (${escapeHtml(r.verdict || 'healthy')})</option>`;
+              })
+              .join('')}
+          </select>`
+        : '';
+
+    const metaParts = [];
+    if (picked.app_version) metaParts.push(`v${picked.app_version}${picked.baseline_version ? ` vs ${picked.baseline_version}` : ''}`);
+    if (picked.elapsed_business_days != null) metaParts.push(`Bake ${picked.elapsed_business_days}/${picked.required_business_days ?? 2}d`);
+    if (picked.drain_count) metaParts.push(`Drain #${picked.drain_count}`);
+    if (picked.checked_at) metaParts.push(`Updated ${formatDateTime(picked.checked_at)}`);
+
+    pane.innerHTML = `
+      <div class="rc-report-toolbar">
+        <div class="rc-report-toolbar-meta">
+          <div class="rc-report-toolbar-title">📊 ${escapeHtml(picked.label || 'Rollout Health Report')}</div>
+          <div class="toolbar-hint">${escapeHtml(metaParts.join(' · ') || 'Updated automatically on every 2h drain')}</div>
+        </div>
+        <div class="rc-report-toolbar-actions">
+          ${selectHtml}
+          <button id="rolloutReportRefreshBtn" type="button" class="btn btn-sm" title="Run an immediate drain check to refresh all rollout signals">↻ Refresh Signals</button>
+          <button id="rolloutReportRunAiBtn" type="button" class="btn btn-ai btn-sm" data-bake-step="${escapeHtml(picked.step_id)}" title="Run Tier 2 AI Causal Deep-Dive &amp; PR Attribution">✨ Run AI Deep-Dive</button>
+          ${
+            targetUrl
+              ? `<a href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ Open in Tab</a>`
+              : ''
+          }
+          <button type="button" class="btn btn-sm" data-rollout-jump-step="monitor.${escapeHtml(picked.step_id)}">Inspect Step →</button>
+        </div>
+      </div>
+      <div id="rolloutReportAiBanner" class="hidden" style="display:flex;align-items:center;gap:8px;padding:10px 18px;background:rgba(99,102,241,0.14);border-bottom:1px solid rgba(99,102,241,0.35);color:#e2e8f0;font-size:12.5px">
+        <span class="btn-spinner" aria-hidden="true"></span>
+        <span>Running Tier 2 Copilot AI Causal Deep-Dive &amp; PR Attribution for ${escapeHtml(picked.ring_label)}…</span>
+      </div>
+      ${
+        iframeUrl
+          ? `<iframe id="rolloutReportTabFrame" class="rc-report-tab-frame" title="${escapeHtml(
+              picked.label || 'Rollout Health Report'
+            )}" src="${escapeHtml(iframeUrl)}"></iframe>`
+          : '<div class="journal-pane"><div class="card"><p class="toolbar-hint">Click <b>↻ Refresh Signals</b> to generate the unified HTML report for this ring.</p></div></div>'
+      }
+    `;
   }
 
   _applyDarkThemeToReportFrame(frame) {
@@ -6444,6 +6642,81 @@ export class ReleasesController {
             const row = this.els.boardPane?.querySelector(`[data-select-step="${CSS.escape(key)}"]`);
             if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           }
+        }
+      });
+    }
+
+    if (this.els.rolloutReportPane) {
+      this.els.rolloutReportPane.addEventListener('change', (e) => {
+        if (e.target && e.target.id === 'rolloutReportTabSelect') {
+          this.selectedRolloutStepId = e.target.value;
+          this.renderRolloutReportTab();
+        }
+      });
+      this.els.rolloutReportPane.addEventListener('click', async (e) => {
+        const refreshBtn = e.target.closest('#rolloutReportRefreshBtn');
+        if (refreshBtn && this.activeReleaseId && !this.actionBusy) {
+          this.setOutputConsoleOpen(true);
+          await this.runReleaseAction('drain', { deliver: true, trigger: 'interactive' });
+          this.renderRolloutReportTab();
+          return;
+        }
+        const aiBtn = e.target.closest('#rolloutReportRunAiBtn');
+        if (aiBtn && this.activeReleaseId && !this.actionBusy) {
+          const stepId = aiBtn.dataset.bakeStep || this.selectedRolloutStepId || '';
+          this.setOutputConsoleOpen(true);
+          this.actionBusy = true;
+          aiBtn.disabled = true;
+          aiBtn.textContent = '✨ Running AI Deep-Dive…';
+          const banner = document.getElementById('rolloutReportAiBanner');
+          if (banner) banner.classList.remove('hidden');
+          try {
+            const res = await this.fetchJson(
+              `/api/releases/${encodeURIComponent(this.activeReleaseId)}/triage-bake-report`,
+              { method: 'POST', body: JSON.stringify({ step: stepId }) }
+            );
+            if (res?.snapshot) {
+              this._applySnapshot(res.snapshot, { preserveSelection: true });
+            }
+            showToast('Tier 2 AI Rollout Deep-Dive updated the Rollout Health Report');
+          } catch (err) {
+            showToast(`AI Rollout Deep-Dive failed: ${err?.message || err}`, 'error');
+          } finally {
+            this.actionBusy = false;
+            const btn = document.getElementById('rolloutReportRunAiBtn');
+            if (btn) {
+              btn.disabled = false;
+              btn.textContent = '✨ Run AI Deep-Dive';
+            }
+            const b = document.getElementById('rolloutReportAiBanner');
+            if (b) b.classList.add('hidden');
+            this.renderRolloutReportTab();
+          }
+          return;
+        }
+        const jumpBtn = e.target.closest('[data-rollout-jump-step]');
+        if (jumpBtn && this.snapshot) {
+          const key = jumpBtn.dataset.rolloutJumpStep;
+          if (key) {
+            this.selectedKey = key;
+            const phaseId = key.split('.')[0];
+            if (phaseId) this._ensureExpandedSet(this.snapshot).add(phaseId);
+            this.setSubTab('board');
+            this.renderBoard();
+            this.renderInspector();
+            const row = this.els.boardPane?.querySelector(`[data-select-step="${CSS.escape(key)}"]`);
+            if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+        }
+      });
+    }
+
+    if (this.els.inspectorContent) {
+      this.els.inspectorContent.addEventListener('click', (e) => {
+        const openBakeBtn = e.target.closest('[data-open-rollout-report]');
+        if (openBakeBtn) {
+          this.selectedRolloutStepId = openBakeBtn.dataset.openRolloutReport || '';
+          this.setSubTab('rollout_report');
         }
       });
     }
