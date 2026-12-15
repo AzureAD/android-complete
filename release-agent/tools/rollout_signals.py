@@ -301,7 +301,7 @@ def resolve_auth_baseline_versions(
     ver = str(app_version or "").strip()
     if not ver or not _SAFE_VERSION_RE.match(ver):
         return {"status": "unavailable", "detail": f"invalid app version: {app_version!r}"}
-    win_days = max(1, int(days if days is not None else coords.monitoring("kusto_window_days")))
+    win_days = max(1, int(days if days is not None else coords.monitoring("auth_kusto_window_days")))
     cluster = cluster_uri or coords.monitoring("adx_cluster")
     db = database or coords.monitoring("adx_database")
     kql = (
@@ -340,63 +340,63 @@ def resolve_auth_baseline_versions(
     }
 
 
-# Canonical 9 single-MV Registration / Authentication scenarios (matching release-monitoring-report).
+# Canonical 9 single-MV Registration / Authentication scenarios (event-count basis matching ADX dashboard & release-monitoring-report).
 _AUTH_OUTCOME_SCENARIOS: tuple[tuple[str, str, str, str, str], ...] = (
-    ("Passkey WebAuthN Reg", "Passkey_WebAuthN_Registration_MV_V1", "InitiatedDCount", "SucceededDCount", "FailedDCount"),
-    ("Passkey InApp Reg", "Passkey_InApp_Registration_MV_V1", "InitiatedDCount", "SucceededDCount", "FailedDCount"),
-    ("Passkey WebAuthN Auth", "Passkey_WebAuthN_Authentication_MV_V1", "InitiatedDCount", "SucceededDCount", "FailedDCount"),
-    ("Entra MFA Reg (QR)", "Entra_MFA_Registration_QR_Code_Flow_MV_V1", "InitiatedDCount", "SucceededDCount", "FailedDCount"),
+    ("Passkey WebAuthN Reg", "Passkey_WebAuthN_Registration_MV_V1", "Initiated", "Succeeded", "Failed"),
+    ("Passkey InApp Reg", "Passkey_InApp_Registration_MV_V1", "Initiated", "Succeeded", "Failed"),
+    ("Passkey WebAuthN Auth", "Passkey_WebAuthN_Authentication_MV_V1", "Initiated", "Succeeded", "Failed"),
+    ("Entra MFA Reg (QR)", "Entra_MFA_Registration_QR_Code_Flow_MV_V1", "Initiated", "Succeeded", "Failed"),
     (
         "Entra MFA Reg (No-QR)",
         "(union Entra_MFA_Registration_Manual_Flow_MV_V1, Entra_MFA_Registration_Non_QR_Code_Flow_MV_V1)",
-        "InitiatedDCount",
-        "SucceededDCount",
-        "FailedDCount",
+        "Initiated",
+        "Succeeded",
+        "Failed",
     ),
-    ("Entra PSI Reg", "Entra_PSI_Registration_MV_V1", "InitiatedDCount", "SucceededDCount", "FailedDCount"),
+    ("Entra PSI Reg", "Entra_PSI_Registration_MV_V1", "Initiated", "Succeeded", "Failed"),
     (
         "Entra PSI PN-Reg",
         "Entra_PSI_Push_Notification_Registration_MV_V1",
-        "RegistrationStartedDCount",
-        "RegistrationSucceededDCount",
-        "RegistrationFailedDCount",
+        "RegistrationStarted",
+        "RegistrationSucceeded",
+        "RegistrationFailed",
     ),
-    ("MSA NGC Reg", "Entra_MSA_NGC_Registration_MV_V1", "InitiatedDCount", "SucceededDCount", "FailedDCount"),
-    ("MSA SA Reg", "Entra_MSA_SA_Registration_MV_V1", "InitiatedDCount", "SucceededDCount", "FailedDCount"),
+    ("MSA NGC Reg", "Entra_MSA_NGC_Registration_MV_V1", "Initiated", "Succeeded", "Failed"),
+    ("MSA SA Reg", "Entra_MSA_SA_Registration_MV_V1", "Initiated", "Succeeded", "Failed"),
 )
 
-# Canonical 4 Push-Notification + CheckForAuth families (two-table join + reacted split).
+# Canonical 4 Push-Notification + CheckForAuth families (two-table join + reacted split, event-count basis).
 _AUTH_PN_FAMILIES: tuple[tuple[str, str, str, str, str, str], ...] = (
     (
         "Entra MFA PN+CFA",
         "Entra_MFA_Push_Notification_And_CheckForAuth_MV_V1",
-        "NotificationInitiatedDCount",
+        "NotificationInitiated",
         "Entra_MFA_Push_Notification_And_CheckForAuth_Results_MV_V1",
-        "RequestTimeInitiatedDCount",
+        "RequestTimeInitiated",
         "",
     ),
     (
         "Entra PSI PN+CFA",
         "Entra_PSI_Push_Notification_And_CheckForAuth_MV_V1",
-        "NotificationInitiatedDCount",
+        "NotificationInitiated",
         "Entra_PSI_Push_Notification_And_CheckForAuth_Results_MV_V1",
-        "RequestTimeInitiatedDCount",
+        "RequestTimeInitiated",
         "",
     ),
     (
         "MSA NGC PN+CFA",
         "Entra_MSA_Push_Notification_And_CheckForAuth_MV_V1",
-        "NotificationReceivedInitiatedDCount",
+        "NotificationReceivedInitiated",
         "Entra_MSA_Push_Notification_And_CheckForAuth_Results_MV_V1",
-        "SessionTimeInitiatedDCount",
+        "SessionTimeInitiated",
         '| where IsNGC == "true"',
     ),
     (
         "MSA SA PN+CFA",
         "Entra_MSA_Push_Notification_And_CheckForAuth_MV_V1",
-        "NotificationReceivedInitiatedDCount",
+        "NotificationReceivedInitiated",
         "Entra_MSA_Push_Notification_And_CheckForAuth_Results_MV_V1",
-        "SessionTimeInitiatedDCount",
+        "SessionTimeInitiated",
         '| where IsNGC == "false"',
     ),
 )
@@ -479,7 +479,7 @@ def query_authenticator_health(
         return {"status": "unavailable", "detail": f"invalid app version: {app_version!r}"}
     if not base or not _SAFE_VERSION_RE.match(base):
         return {"status": "unavailable", "detail": "no baseline Authenticator version resolved"}
-    win_days = max(1, int(days if days is not None else coords.monitoring("kusto_window_days")))
+    win_days = max(1, int(days if days is not None else coords.monitoring("auth_kusto_window_days")))
     start_d, end_d = _kusto_window_dates(win_days, now_utc)
     cluster = cluster_uri or coords.monitoring("adx_cluster")
     db = database or coords.monitoring("adx_database")

@@ -58,6 +58,7 @@ monitoring:
   play_new_issue_min_users: 50
   play_new_issue_impact_pct: 0.05
   play_new_issue_abs_users: 5000
+  auth_kusto_window_days: 30
   kusto_window_days: 14
   kusto_volume_floor: 500
   kusto_watch_pp: 1.0
