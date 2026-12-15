@@ -16,6 +16,58 @@ import yaml
 
 _CONFIG_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "coordinates.yaml")
+_ENV_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "environment.yaml")
+_ENV_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+
+
+def _load_yaml_cached(path: str) -> dict:
+    if not path or not os.path.isfile(path):
+        return {}
+    st = os.stat(path)
+    stamp = (st.st_mtime_ns, st.st_size)
+    cached = _ENV_CACHE.get(path)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    with open(path, encoding="utf-8") as fh:
+        loaded = yaml.safe_load(fh) or {}
+    out = loaded if isinstance(loaded, dict) else {}
+    _ENV_CACHE[path] = (stamp, out)
+    return out
+
+
+def _active_env_pipeline_override(key: str) -> int | None:
+    """Read optional non-prod profile pipeline override (`profiles.<profile>.pipelines.<key>`).
+
+    `prod` is always locked to canonical `config/coordinates.yaml` and never overridden.
+    """
+    base_path = os.environ.get("RELEASE_AGENT_ENVIRONMENT_FILE") or _ENV_CONFIG_PATH
+    base = _load_yaml_cached(base_path)
+    local_override = os.environ.get("RELEASE_AGENT_LOCAL_ENVIRONMENT_FILE")
+    if local_override is not None:
+        local_path = local_override
+    else:
+        stem, ext = os.path.splitext(base_path)
+        local_path = f"{stem}.local{ext or '.yaml'}"
+    local = _load_yaml_cached(local_path) if local_path else {}
+
+    forced = (os.environ.get("RELEASE_AGENT_PROFILE") or "").strip()
+    profile = forced or str(local.get("active_profile") or base.get("active_profile") or "prod").strip()
+    if profile == "prod":
+        return None
+    for doc in (local, base):
+        prof = (doc.get("profiles") or {}).get(profile)
+        if not isinstance(prof, dict):
+            continue
+        pipes = prof.get("pipelines")
+        if isinstance(pipes, dict) and key in pipes and pipes[key] is not None:
+            raw = pipes[key]
+            if not isinstance(raw, bool) and str(raw).strip().isdigit() and int(str(raw).strip()) > 0:
+                return int(str(raw).strip())
+            raise ValueError(
+                f"environment.yaml: invalid pipeline override profiles.{profile}.pipelines.{key}={raw!r}"
+            )
+    return None
 
 
 class _Coords:
@@ -62,8 +114,13 @@ class _Coords:
 
     # -- pipelines --
     def pipeline_def(self, key) -> int:
-        """A pipeline's definition id (e.g. 'checker' -> 3155)."""
+        """A pipeline's canonical definition id (e.g. 'checker' -> 3155)."""
         return self._get("pipelines", key, "def")
+
+    def active_pipeline_def(self, key) -> int:
+        """Active pipeline definition id, honoring non-prod `environment(.local).yaml` overrides."""
+        ov = _active_env_pipeline_override(key)
+        return ov if ov is not None else self.pipeline_def(key)
 
     def pipeline(self, key) -> dict:
         """A pipeline resolved to {org, project, def} (org/project are the URL + name)."""

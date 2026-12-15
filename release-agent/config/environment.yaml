@@ -38,6 +38,10 @@ profiles:
       broker_plan_prefix: "[TEST] "
       auth_suite_prefix: "[TEST] "
       wiki_page_prefix: "[TEST] "
+    # Test-profile sandbox pipeline override (dry-run clone of AndroidRelease.yml in msazure/One;
+    # `prod` always ignores overrides and stays strictly locked to canonical 397224).
+    pipelines:
+      auth_signoff: 493858
     step_defaults: {}
 
   prod:

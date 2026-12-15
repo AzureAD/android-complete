@@ -365,6 +365,65 @@ def test_unstarted_manual_pending_stage_is_not_started_and_patch_sends_run(monke
     assert ok_s and sent == [("PATCH", {"state": "run"})]
 
 
+def test_auth_signoff_def_override_applies_only_in_test_profile(monkeypatch, tmp_path):
+    """`profiles.test.pipelines.auth_signoff` redirects Phase 5/6 to a cloned sandbox pipeline
+    in `test` profile while `prod` always stays locked to canonical 397224."""
+    from tools import pipelines as P
+
+    env_file = tmp_path / "environment.yaml"
+    env_file.write_text(
+        "active_profile: test\n"
+        "profiles:\n"
+        "  test:\n"
+        "    pipelines:\n"
+        "      auth_signoff: 999888\n"
+        "  prod:\n"
+        "    pipelines:\n"
+        "      auth_signoff: 777666\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RELEASE_AGENT_ENVIRONMENT_FILE", str(env_file))
+    monkeypatch.setenv("RELEASE_AGENT_LOCAL_ENVIRONMENT_FILE", "")
+
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "test")
+    assert P.auth_signoff_def() == 999888
+
+    seen_urls = []
+    monkeypatch.setattr(P, "_ado_rest_get", lambda url, timeout=60: (seen_urls.append(url) or True, {"value": []}, ""))
+    ok, info, detail = P.find_auth_signoff_run("release/2026/12/08")
+    assert ok and info is None and "999888" in detail
+    assert "definitions=999888" in seen_urls[0] and "branchName=" not in seen_urls[0]
+
+    # `prod` profile ignores any override, stays locked to canonical 397224, and enforces branchName
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "prod")
+    assert P.auth_signoff_def() == P.AUTH_SIGNOFF_DEF == 397224
+    ok_p, _, _ = P.find_auth_signoff_run("release/2026/12/08")
+    assert ok_p and "definitions=397224" in seen_urls[1] and "branchName=refs%2Fheads%2Frelease%2F2026%2F12%2F08" in seen_urls[1]
+
+
+def test_identify_auth_build_explicit_build_id_param_bypasses_open_freeze_pr():
+    """Passing `--param build_id=...` skips the Freeze PR check so owners can pin an existing build."""
+    state = _state()
+    ctx = _production_context(state)
+    pipelines = replace(
+        ctx.services.pipelines,
+        find_auth_freeze_pr=lambda *a, **k: pytest.fail("should skip Freeze PR when build_id is pinned"),
+        find_final_auth_build=lambda branch, **kw: (True, {
+            "build_id": 190967730, "version": "6.2611.7583", "commit": COMMIT,
+            "build_number": "20261112.10", "status": "completed", "result": "succeeded",
+        }, ""),
+        find_auth_signoff_run=lambda branch, **kw: (True, _signoff_run(build_id=49385801), ""),
+    )
+    pinned_ctx = replace(
+        context(state, parameters={"build_id": "190967730"}, model=identify_auth_build.PARAMETERS["build"]),
+        services=replace(ctx.services, pipelines=pipelines),
+    )
+    out = identify_auth_build.build(pinned_ctx)
+    assert isinstance(out, Done)
+    assert out.updates[0].values["final_auth"]["authenticator_build_id"] == "190967730"
+    assert out.updates[0].values["final_auth"]["release_pipeline_run_id"] == "49385801"
+
+
 def test_signoff_start_prepares_checked_stage_start():
     ctx = _production_context(_state())
     calls = []

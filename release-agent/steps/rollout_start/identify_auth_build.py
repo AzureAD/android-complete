@@ -15,7 +15,7 @@ from orchestrator.authority import PipelineScope, PipelineSlot
 from orchestrator.evidence import PipelineEvidence
 from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import MISSING, StepContext, thaw
-from tools.pipelines import AUTH_RELEASE_APP_DEF, AUTH_SIGNOFF_DEF, auth_build_url
+from tools.pipelines import AUTH_RELEASE_APP_DEF, auth_build_url, auth_signoff_def
 
 ID = "identify_auth_build"
 KIND = "auto_step"
@@ -139,28 +139,31 @@ def build(context: StepContext):
     links: list[dict[str, str]] = []
 
     # Artifact 1: Merged Authenticator Freeze PR (`working-release/* -> release/*`)
-    ok_pr, pr_info, pr_detail = _resolve_freeze_pr(context, branch, build_only_injected=build_only_injected)
-    if not ok_pr:
-        return Blocked(
-            f"identify_auth_build: could not inspect Authenticator Freeze PR ({pr_detail}). "
-            "Check Azure DevOps connectivity and retry."
-        )
+    # Skip when the release owner explicitly pinned `build_id` via step rerun parameters.
+    pr_info = None
     merge_commit = None
-    if isinstance(pr_info, Mapping):
-        pr_id = pr_info.get("pr_id")
-        pr_url = str(pr_info.get("url") or "").strip()
-        pr_status = str(pr_info.get("status") or "").lower()
-        if pr_url:
-            links.append({"name": f"Authenticator Freeze PR #{pr_id}" if pr_id else "Authenticator Freeze PR", "url": pr_url})
-        if pr_status and pr_status != "merged":
-            return InProgress(
-                f"identify_auth_build: [1/3] waiting for Authenticator Freeze PR #{pr_id} "
-                f"(status: {pr_status}) to merge into {branch or 'the release branch'} before "
-                f"AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) runs.",
-                poll_in_min=POLL_IN_MIN,
-                links=links,
+    if param_bid is None:
+        ok_pr, pr_info, pr_detail = _resolve_freeze_pr(context, branch, build_only_injected=build_only_injected)
+        if not ok_pr:
+            return Blocked(
+                f"identify_auth_build: could not inspect Authenticator Freeze PR ({pr_detail}). "
+                "Check Azure DevOps connectivity and retry."
             )
-        merge_commit = str(pr_info.get("merge_commit") or "").strip() or None
+        if isinstance(pr_info, Mapping):
+            pr_id = pr_info.get("pr_id")
+            pr_url = str(pr_info.get("url") or "").strip()
+            pr_status = str(pr_info.get("status") or "").lower()
+            if pr_url:
+                links.append({"name": f"Authenticator Freeze PR #{pr_id}" if pr_id else "Authenticator Freeze PR", "url": pr_url})
+            if pr_status and pr_status != "merged":
+                return InProgress(
+                    f"identify_auth_build: [1/3] waiting for Authenticator Freeze PR #{pr_id} "
+                    f"(status: {pr_status}) to merge into {branch or 'the release branch'} before "
+                    f"AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) runs.",
+                    poll_in_min=POLL_IN_MIN,
+                    links=links,
+                )
+            merge_commit = str(pr_info.get("merge_commit") or "").strip() or None
 
     # Artifact 2: Official `AndroidBuild-1ES` (def 355246) CI run for the merged Freeze commit
     ok_b, info, detail = _resolve_build_info(context, branch, merge_commit=merge_commit)
@@ -197,11 +200,12 @@ def build(context: StepContext):
         b_label = f"AndroidBuild-1ES #{bid}" + (f" ({ver})" if ver else (f" ({bnum})" if bnum else ""))
         links.append({"name": b_label, "url": auth_build_url(bid)})
 
+    signoff_def = auth_signoff_def()
     if str(info.get("status") or "").lower() != "completed":
         return InProgress(
             f"identify_auth_build: [2/3] AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) build #{bid} is "
             f"{info.get('status') or 'not completed'}; waiting for it to finish and trigger "
-            f"AndroidBuildRelease ({AUTH_SIGNOFF_DEF}).",
+            f"AndroidBuildRelease ({signoff_def}).",
             poll_in_min=POLL_IN_MIN,
             links=links,
         )
@@ -218,13 +222,13 @@ def build(context: StepContext):
             links=links,
         )
 
-    # Artifact 3: Auto-triggered `AndroidBuildRelease` (def 397224) linked to Artifact 2
+    # Artifact 3: Auto-triggered `AndroidBuildRelease` (def 397224, or test-profile sandbox) linked to Artifact 2
     ok_rel, rel_info, rel_detail = _resolve_release_run(
         context, branch, bid, build_only_injected=build_only_injected
     )
     if not ok_rel:
         return Blocked(
-            f"identify_auth_build: could not inspect AndroidBuildRelease ({AUTH_SIGNOFF_DEF}) "
+            f"identify_auth_build: could not inspect AndroidBuildRelease ({signoff_def}) "
             f"linked to build #{bid} ({rel_detail}).",
             links=links,
         )
@@ -232,7 +236,7 @@ def build(context: StepContext):
         return InProgress(
             f"identify_auth_build: [2/3] AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) build #{bid} "
             f"({ver}) succeeded; [3/3] waiting for auto-triggered AndroidBuildRelease "
-            f"({AUTH_SIGNOFF_DEF}) run linked to build #{bid}.",
+            f"({signoff_def}) run linked to build #{bid}.",
             poll_in_min=POLL_IN_MIN,
             links=links,
         )
@@ -248,7 +252,7 @@ def build(context: StepContext):
         rel_result = str(rel_info.get("result") or "").lower()
         if rel_status == "completed" and rel_result in ("failed", "canceled"):
             return Blocked(
-                f"identify_auth_build: linked AndroidBuildRelease ({AUTH_SIGNOFF_DEF}) run #{rel_id} "
+                f"identify_auth_build: linked AndroidBuildRelease ({signoff_def}) run #{rel_id} "
                 f"completed with result={rel_info.get('result')}; investigate before rollout.",
                 links=links,
             )

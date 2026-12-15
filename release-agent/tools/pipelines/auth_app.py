@@ -327,7 +327,8 @@ def find_final_auth_build(auth_branch, timeout=90, *, build_id=None, commit=None
         return (True, None, f"no final Authenticator build found on {ref or 'pinned build'}{suffix} in def {AUTH_RELEASE_APP_DEF}")
     non_canceled = [b for b in valid if str(b.get("result") or "").lower() != "canceled"]
     newest = max(non_canceled or valid, key=lambda item: int(item["id"]))
-    if ref and str(newest.get("sourceBranch") or ref) != ref:
+    sandbox_pin = build_id is not None and auth_signoff_def() != AUTH_SIGNOFF_DEF
+    if ref and not sandbox_pin and str(newest.get("sourceBranch") or ref) != ref:
         return (False, None, f"final Authenticator build {newest.get('id')} belongs to "
                 f"{newest.get('sourceBranch') or 'an unknown branch'}, not {ref}")
     version = _build_version_from_tags_or_number(newest)
@@ -444,13 +445,19 @@ def _stage_triggered(record, records) -> bool:
     return False
 
 
+def auth_signoff_def() -> int:
+    """Active `AndroidBuildRelease` definition ID (`397224` in prod; overridable in `test` profile)."""
+    return coords.active_pipeline_def("auth_signoff")
+
+
 def _signoff_info(build, records, *, match_basis, stage_name=AUTH_SIGNOFF_STAGE_ID,
-                  linked_build_ids=None):
+                  linked_build_ids=None, definition_id=None):
     record = _stage_record(records, stage_name)
     if record is None:
         return None
     ident = record.get("identifier")
     default_label = AUTH_STAGE_LABELS.get(str(ident or stage_name), str(stage_name))
+    def_id = definition_id if definition_id is not None else auth_signoff_def()
     return {
         "build_id": build.get("id"),
         "build_number": build.get("buildNumber"),
@@ -458,7 +465,7 @@ def _signoff_info(build, records, *, match_basis, stage_name=AUTH_SIGNOFF_STAGE_
         "source_version": build.get("sourceVersion"),
         "status": build.get("status"),
         "result": build.get("result"),
-        "definition_id": AUTH_SIGNOFF_DEF,
+        "definition_id": def_id,
         "stage_name": record.get("name") or default_label,
         "stage_ref": ident or record.get("name") or stage_name,
         "stage_id": record.get("id"),
@@ -492,21 +499,24 @@ def signoff_stage_failed(info):
 
 
 def read_auth_signoff_run(build_id, timeout=60, *, stage_name=AUTH_SIGNOFF_STAGE_ID):
-    """Read pipeline-397224 signoff run state for a known build/run id."""
+    """Read pipeline-397224 (or test-profile sandbox) signoff run state for a known build/run id."""
     if not _positive_build_id(build_id):
         return (False, None, f"invalid signoff build id: {build_id!r}")
+    signoff_def = auth_signoff_def()
     ok, build, detail = _pp._ado_rest_get(
         f"{AUTH_ORG.rstrip('/')}/{AUTH_PROJECT}/_apis/build/builds/{build_id}?api-version=7.1",
         timeout,
     )
     if not ok:
         return (False, None, detail)
-    if str(((build or {}).get("definition") or {}).get("id")) != str(AUTH_SIGNOFF_DEF):
-        return (False, None, f"build {build_id} is not signoff definition {AUTH_SIGNOFF_DEF}")
+    if str(((build or {}).get("definition") or {}).get("id")) != str(signoff_def):
+        return (False, None, f"build {build_id} is not signoff definition {signoff_def}")
     okt, records, timeline_detail = _pp.get_timeline(AUTH_ORG, AUTH_PROJECT, build_id, timeout)
     if not okt:
         return (False, None, timeline_detail)
-    info = _signoff_info(build or {}, records, match_basis="build_id", stage_name=stage_name)
+    info = _signoff_info(
+        build or {}, records, match_basis="build_id", stage_name=stage_name, definition_id=signoff_def
+    )
     if info is None:
         return (True, None, f"{stage_name} stage not found on build {build_id}")
     return (True, info, "")
@@ -522,15 +532,17 @@ def find_auth_signoff_run(
     stage_name=AUTH_SIGNOFF_STAGE_ID,
     require_resource_match=False,
 ):
-    """Find the pipeline-397224 (`AndroidBuildRelease`) run that owns the release's stages.
+    """Find the pipeline-397224 (`AndroidBuildRelease`, or test-profile sandbox) run that owns the release's stages.
 
     Matches `final_auth_build_id` (from `AndroidBuild-1ES`, def 355246) via the build's
     `resourcePipelineRunID=<id>` tag first, falling back to the pipeline resources API.
     When `require_resource_match=True` (used by `identify_auth_build`), returns `(True, None, ...)`
     instead of falling back to an unrelated branch run (e.g. a stale `individualCI` run).
     """
+    signoff_def = auth_signoff_def()
+    is_sandbox_override = signoff_def != AUTH_SIGNOFF_DEF
     ref = _auth_release_ref(auth_branch)
-    if not ref:
+    if not ref and not is_sandbox_override:
         return (False, None, "no authenticator release branch known (run orchestrator_health first)")
     if build_id is not None:
         if not _positive_build_id(build_id):
@@ -543,14 +555,15 @@ def find_auth_signoff_run(
             hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
             return (False, None, f"{detail}{hint}")
         definition_id = str(((build or {}).get("definition") or {}).get("id") or "")
-        if definition_id != str(AUTH_SIGNOFF_DEF):
-            return (False, None, f"pinned build {build_id} is not pipeline {AUTH_SIGNOFF_DEF}")
-        if str((build or {}).get("sourceBranch") or "") != ref:
+        if definition_id != str(signoff_def):
+            return (False, None, f"pinned build {build_id} is not pipeline {signoff_def}")
+        if not is_sandbox_override and str((build or {}).get("sourceBranch") or "") != ref:
             return (False, None, f"pinned build {build_id} is not on {ref}")
         builds = [build]
     else:
+        branch_q = "" if is_sandbox_override else f"&branchName={quote(ref, safe='')}"
         url = (f"{AUTH_ORG.rstrip('/')}/{AUTH_PROJECT}/_apis/build/builds"
-               f"?definitions={AUTH_SIGNOFF_DEF}&branchName={quote(ref, safe='')}"
+               f"?definitions={signoff_def}{branch_q}"
                f"&queryOrder=queueTimeDescending&$top={int(scan)}&api-version=7.1")
         ok, data, detail = _pp._ado_rest_get(url, timeout)
         if not ok:
@@ -559,7 +572,8 @@ def find_auth_signoff_run(
         builds = [b for b in ((data or {}).get("value") or [])
                   if _positive_build_id(b.get("id"))]
     if not builds:
-        return (True, None, f"no Android Build Release run (def {AUTH_SIGNOFF_DEF}) on {ref}")
+        where = "" if is_sandbox_override else f" on {ref}"
+        return (True, None, f"no Android Build Release run (def {signoff_def}){where}")
     ordered = sorted(builds, key=lambda item: int(item["id"]), reverse=True)
 
     resource_reads, resource_matches, resource_mismatches = 0, [], []
@@ -572,7 +586,7 @@ def find_auth_signoff_run(
         for build in ordered:
             linked_ids = _tag_resource_run_ids(build)
             if not linked_ids:
-                okr, linked_ids, resource_detail = _resource_build_ids(AUTH_SIGNOFF_DEF, build.get("id"), timeout)
+                okr, linked_ids, resource_detail = _resource_build_ids(signoff_def, build.get("id"), timeout)
                 if not okr:
                     return (False, None, f"could not read pipeline resources for signoff build "
                                          f"{build.get('id')} ({resource_detail})")
@@ -590,7 +604,8 @@ def find_auth_signoff_run(
                 return (False, None, timeline_detail)
             info = _signoff_info(build, records, match_basis="pipeline_resource",
                                  stage_name=stage_name,
-                                 linked_build_ids=linked_ids)
+                                 linked_build_ids=linked_ids,
+                                 definition_id=signoff_def)
             if info is None:
                 return (True, None, f"{stage_name} stage not found on signoff build {build.get('id')}")
             return (True, info, "")
@@ -606,7 +621,8 @@ def find_auth_signoff_run(
     info = _signoff_info(
         build, records,
         match_basis="pinned_prior_stage" if build_id is not None else "release_branch",
-        stage_name=stage_name)
+        stage_name=stage_name,
+        definition_id=signoff_def)
     if info is None:
         return (True, None, f"{stage_name} stage not found on latest signoff build {build.get('id')}")
     return (True, info, "")
@@ -1267,4 +1283,4 @@ def create_lightweight_tag(org, project, repo, tag_name, commit, timeout=60):
     why = entry.get("customMessage") or d or "tag ref create rejected"
     return (False, None, why)
 
-__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_ui_suite_rates', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'parse_ecs_flights', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']
+__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_signoff_def', 'auth_ui_suite_rates', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'parse_ecs_flights', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']

@@ -142,7 +142,7 @@ def _plan_stage_start(
             {
                 "org": P.AUTH_ORG,
                 "project": P.AUTH_PROJECT,
-                "definition_id": P.AUTH_SIGNOFF_DEF,
+                "definition_id": P.auth_signoff_def(),
                 "build_id": build_id,
                 "stage_ref": stage_ref,
             },
