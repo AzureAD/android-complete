@@ -34,11 +34,25 @@ resolve_target, manager_approval, build = make_prod_promote_step(
     allow_friday=ALLOW_FRIDAY,
 )
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    return release_stage.stage_remediation_hint(
+        STAGE_NAME, STAGE_ID, reason, connector_error=connector_error, owner_approved=True
+    )
+
+
 KNOWLEDGE = {
-    "summary": "Start `Progress_Prod_50` (50% Production - Play Store) with release-owner approval.",
+    "summary": "Promote to 50% Production (`Progress_Prod_50`) with release-owner approval.",
     "what": (
-        "Promotes the pinned pipeline-397224 release from 25% to 50% Production after `bake_prod_25` "
-        "clears 2 business days and >=15% eligible-pool adoption. Allowed on Fridays once at >=25%.\n"
+        "Promotes the pinned `AndroidBuildRelease` (397224) release from 25% to 50% Production after "
+        "`bake_prod_25` clears 2 business days and >=15% adoption. Allowed on Fridays once at >=25%.\n"
     ),
-    "who": "Requires release-owner approval (`--approved-by <state.owner_email>`).\n",
+    "who": "Release Owner — review the bake scorecard and stage preview, then click **Approve & Execute**.\n",
+    "where": [
+        "Pipeline: msazure/One AndroidBuildRelease (def 397224)",
+        "Stage: 50% Production - Play Store (`Progress_Prod_50`)",
+    ],
+    "how": (
+        "Optionally run `/release-monitoring-report` from AI Assistance. Click **Preview** to verify the "
+        "pinned `397224` build and bake scorecard, then click **Approve & Execute**.\n"
+    ),
 }

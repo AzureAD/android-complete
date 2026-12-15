@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from orchestrator.authority import OwnStepData
 from orchestrator.step_context import StepContext
-from steps.monitor._ring_bake import build_ring_bake
+from steps.monitor._ring_bake import bake_remediation_hint, build_ring_bake
 from tools import pipelines as P
 from tools.coordinates import coords
 
@@ -37,11 +37,26 @@ def build(context: StepContext):
     )
 
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    return bake_remediation_hint(STAGE_NAME, STAGE_ID, reason, connector_error=connector_error)
+
+
 KNOWLEDGE = {
     "summary": "Monitor 5% Production bake for 2 business days and >=20% eligible-pool adoption.",
     "what": (
-        "Verifies `Progress_Prod_5` completed on pipeline 397224, tracks 2 business days of bake time "
-        "and >=20% eligible-pool adoption in Kusto, checks active IcMs and Google Play vitals/review state, "
-        "and unlocks `prod_25_play_store` (skipping unused 10%).\n"
+        "Verifies `Progress_Prod_5` completed on `AndroidBuildRelease` (397224), tracks 2 business days "
+        "of bake time and >=20% eligible-pool adoption in Kusto, checks active Sev 0–2 / release-attributed "
+        "IcMs and Google Play vitals/review state, and unlocks `prod_25_play_store` (skipping unused 10%).\n"
+    ),
+    "who": "Automated by Release Console (Auto-Drain) — immediately holds on any blocking IcM, Play rejection, or ANR spike.\n",
+    "where": [
+        "Pipeline: msazure/One AndroidBuildRelease (def 397224, stage `Progress_Prod_5`)",
+        "Signals: Kusto adoption MV (>=20% of 5% eligible pool), IcM (team 78848), Google Play Console (`production` track; requires MSFT VPN)",
+    ],
+    "how": (
+        "No action needed while baking. If adoption is still below 20% after 2 business days, Auto-Drain "
+        "keeps polling (or you can override via **Mark Complete** if approved). If held on an IcM or Play "
+        "alert, run `/release-monitoring-report` from AI Assistance, halt in Play Console if customer-impacting, "
+        "and click **Retry Step** once cleared.\n"
     ),
 }

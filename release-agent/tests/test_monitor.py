@@ -145,7 +145,7 @@ def test_monitor_nine_step_dag_and_downstream_wiring():
 
 def test_bake_beta_waits_for_stage_then_two_business_days_then_clears():
     state = _state()
-    # Stage still running -> InProgress (30m poll)
+    # Stage still running -> InProgress (10m poll)
     running = bake_beta.build(context(
         state,
         inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store",
@@ -153,7 +153,7 @@ def test_bake_beta_waits_for_stage_then_two_business_days_then_clears():
                                             state="inProgress", result=None)),
         now=datetime(2026, 9, 14, 19, 0, tzinfo=timezone.utc),
     ))
-    assert isinstance(running, InProgress) and running.poll_in_min == 30
+    assert isinstance(running, InProgress) and running.poll_in_min == 10
 
     # 1 business day elapsed (Mon Sep 14 -> Tue Sep 15) -> InProgress (120m poll)
     day1 = bake_beta.build(context(
@@ -596,3 +596,47 @@ def test_rollout_signals_adoption_and_icm_filtering():
     assert icms["status"] == "ok"
     assert [c["id"] for c in icms["blocking"]] == ["101", "102"]
     assert icms["other_active_count"] == 1
+
+
+def test_bake_surfaces_play_error_and_attaches_blocking_icm_links():
+    state = _state()
+    # Play Console status='error' (e.g. KV 403 off-VPN) is surfaced in pulse summary, not silently dropped
+    waiting = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs(
+            "Progress_Beta_100", "100% Beta - Play Store",
+            play={"status": "error", "track": "beta", "detail": "HTTP 403"},
+        ),
+        now=datetime(2026, 9, 15, 18, 0, tzinfo=timezone.utc),
+    ))
+    assert isinstance(waiting, InProgress)
+    assert "Play: unavailable" in waiting.note
+
+    # Blocking IcM attaches direct clickable IcM URL in links + remediation_hint categorizes HOLD
+    icm_url = "https://portal.microsofticm.com/imp/v5/incidents/details/987654/summary"
+    hold = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs(
+            "Progress_Beta_100", "100% Beta - Play Store",
+            icms={
+                "status": "ok",
+                "team_id": 78848,
+                "blocking": [{"id": "987654", "severity": 2, "title": "Auth crash spike", "url": icm_url}],
+                "other_active_count": 0,
+            },
+        ),
+        now=datetime(2026, 9, 15, 18, 0, tzinfo=timezone.utc),
+    ))
+    assert isinstance(hold, Blocked)
+    assert any(l.get("url") == icm_url for l in hold.links)
+    hint = bake_beta.remediation_hint("2026-09", hold.reason)
+    assert hint is not None and "IcM" in hint.headline
+
+    # All 9 Phase-6 steps expose complete KNOWLEDGE (summary/what/who/where/how) + remediation_hint
+    for mod in (
+        bake_beta, bake_prod_5, bake_prod_25, bake_prod_50, bake_prod_100,
+        prod_5_play_store, prod_25_play_store, prod_50_play_store, prod_100_play_store,
+    ):
+        for key in ("summary", "what", "who", "where", "how"):
+            assert mod.KNOWLEDGE.get(key), f"{mod.ID} missing KNOWLEDGE[{key!r}]"
+        assert callable(getattr(mod, "remediation_hint", None)), f"{mod.ID} missing remediation_hint"

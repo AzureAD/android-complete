@@ -32,7 +32,7 @@ from tools import play_console as PC
 from tools import rollout_signals as RS
 from tools.coordinates import coords
 
-POLL_STAGE_RUNNING_MIN = 30
+POLL_STAGE_RUNNING_MIN = 10
 POLL_BAKE_MIN = 120
 
 
@@ -164,8 +164,8 @@ def _format_pulse_summary(
         anr = play.get("user_perceived_anr_rate_pct")
         anr_txt = f", ANR {anr}%" if anr is not None else ""
         parts.append(f"Play: {st}{anr_txt}")
-    elif p_status in ("not_configured", "permission_pending"):
-        parts.append("Play API unavailable (check Key Vault access)")
+    elif p_status in ("not_configured", "permission_pending", "error"):
+        parts.append("Play: unavailable (check VPN / Key Vault access)")
     return " · ".join(parts)
 
 
@@ -285,6 +285,11 @@ def build_ring_bake(
     # --- Early HOLD checks (fire immediately even before 2 business days elapse) ---
     blocking_icms = icms.get("blocking") or []
     if blocking_icms:
+        icm_links = [
+            {"name": f"IcM #{c.get('id')} (Sev{c.get('severity')})", "url": str(c["url"])}
+            for c in blocking_icms[:5]
+            if c.get("url")
+        ]
         sample = "; ".join(
             f"IcM #{c.get('id')} (Sev{c.get('severity')}): {c.get('title')}"
             for c in blocking_icms[:3]
@@ -293,7 +298,7 @@ def build_ring_bake(
             f"{step_id}: HOLD — {len(blocking_icms)} active blocking IcM(s) detected during "
             f"{stage_name} bake ({sample}). Evaluate halting the rollout in Google Play Console "
             "and run `/release-monitoring-report` before widening.",
-            links=links,
+            links=[*icm_links, *links],
             updates=(step_update,),
         )
 
@@ -332,7 +337,7 @@ def build_ring_bake(
             return InProgress(
                 f"{step_id}: 2-business-day bake met, waiting for eligible-pool adoption "
                 f"({cur_pct}% < {min_adoption_pct:.0f}% target; {pulse}). "
-                "You can keep waiting or override with `complete-manually`.",
+                "Keep waiting or override via **Mark Complete** if approved.",
                 poll_in_min=POLL_BAKE_MIN,
                 links=links,
                 updates=(step_update,),
@@ -343,4 +348,61 @@ def build_ring_bake(
         "full Kusto + App Center deep-dive before approving the next ring.",
         links=links,
         updates=(step_update,),
+    )
+
+
+def bake_remediation_hint(
+    stage_name: str,
+    stage_id: str,
+    reason: str,
+    *,
+    connector_error: bool = False,
+):
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "active blocking icm" in low:
+        return RemediationSpec(
+            category="domain_blocker",
+            system=f"Rollout Health HOLD — {stage_name}",
+            headline="Active Sev 0–2 or release-attributed IcM detected during bake.",
+            steps=(
+                "Open the linked IcM incident(s) and assess customer impact (run `/release-monitoring-report` from AI Assistance if needed).",
+                "Halt the rollout in Google Play Console if customer-impacting, or click **Retry Step** once the IcM is mitigated/resolved.",
+            ),
+            recommended_actions=("open_link", "diagnose_ai", "retry_step"),
+        )
+    if "not_approved" in low or "anr rate" in low:
+        return RemediationSpec(
+            category="domain_blocker",
+            system=f"Google Play Console HOLD — {stage_name}",
+            headline="Google Play Console flagged a store rejection or ANR spike during bake.",
+            steps=(
+                "Open **Google Play Console** via the link below to inspect the track review status or ANR vitals.",
+                "Run `/release-monitoring-report` from AI Assistance, halt rollout if customer-impacting, and click **Retry Step** once cleared.",
+            ),
+            recommended_actions=("open_link", "diagnose_ai", "retry_step"),
+        )
+    if "finished with result=" in low:
+        return RemediationSpec(
+            category="pipeline_stage_failed",
+            system=f"AndroidBuildRelease (397224) — {stage_name}",
+            headline=f"Stage `{stage_id}` failed on the pinned pipeline-397224 run.",
+            steps=(
+                f"Open the linked `AndroidBuildRelease` (397224) run and inspect `{stage_name}` logs.",
+                "Fix or retry the failed stage in Azure DevOps, then click **Retry Step**.",
+            ),
+            recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+        )
+    return RemediationSpec(
+        category="domain_blocker",
+        system=f"Rollout Monitoring — {stage_name}",
+        headline=f"Could not evaluate the {stage_name} bake gate.",
+        steps=(
+            "Check Azure DevOps (`msazure/One` pipeline 397224) and MSFT VPN connectivity.",
+            "Click **Retry Step** once resolved (or run **Diagnose with AI**).",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
     )

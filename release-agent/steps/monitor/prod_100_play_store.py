@@ -35,12 +35,26 @@ resolve_target, manager_approval, build = make_prod_promote_step(
     extra_notes="Completing Progress_Prod_100 automatically triggers Publish_To_nGMS in AndroidRelease.yml.",
 )
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    return release_stage.stage_remediation_hint(
+        STAGE_NAME, STAGE_ID, reason, connector_error=connector_error, owner_approved=True
+    )
+
+
 KNOWLEDGE = {
-    "summary": "Start `Progress_Prod_100` (100% Production - Play Store) with release-owner approval.",
+    "summary": "Promote to 100% Production (`Progress_Prod_100`) with release-owner approval.",
     "what": (
-        "Promotes the pinned pipeline-397224 release from 50% to 100% Production after `bake_prod_50` "
-        "clears 2 business days and >=15% eligible-pool adoption. In AndroidRelease.yml, completing "
-        "`Progress_Prod_100` automatically triggers `Publish_To_nGMS`. Allowed on Fridays.\n"
+        "Promotes the pinned `AndroidBuildRelease` (397224) release from 50% to 100% Production after "
+        "`bake_prod_50` clears 2 business days and >=15% adoption. Completing `Progress_Prod_100` "
+        "automatically triggers `Publish_To_nGMS` in `AndroidRelease.yml`. Allowed on Fridays.\n"
     ),
-    "who": "Requires release-owner approval (`--approved-by <state.owner_email>`).\n",
+    "who": "Release Owner — review the bake scorecard and stage preview, then click **Approve & Execute**.\n",
+    "where": [
+        "Pipeline: msazure/One AndroidBuildRelease (def 397224)",
+        "Stage: 100% Production - Play Store (`Progress_Prod_100` → auto-triggers `Publish_To_nGMS`)",
+    ],
+    "how": (
+        "Optionally run `/release-monitoring-report` from AI Assistance. Click **Preview** to verify the "
+        "pinned `397224` build and bake scorecard, then click **Approve & Execute**.\n"
+    ),
 }

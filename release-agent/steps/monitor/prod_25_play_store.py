@@ -35,14 +35,29 @@ resolve_target, manager_approval, build = make_prod_promote_step(
     extra_notes="Intentionally skips Progress_Prod_10 (10% stage is unused by team convention).",
 )
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    return release_stage.stage_remediation_hint(
+        STAGE_NAME, STAGE_ID, reason, connector_error=connector_error, owner_approved=True
+    )
+
+
 KNOWLEDGE = {
-    "summary": "Start `Progress_Prod_25` (25% Production - Play Store) with release-owner approval, skipping 10%.",
+    "summary": "Promote directly from 5% to 25% Production (`Progress_Prod_25`, skipping 10%) with release-owner approval.",
     "what": (
-        "Promotes the pinned pipeline-397224 release directly from 5% to 25% Production (skipping "
-        "`Progress_Prod_10`) after `bake_prod_5` clears 2 business days and >=20% eligible-pool adoption.\n"
+        "Promotes the pinned `AndroidBuildRelease` (397224) release directly from 5% to 25% Production "
+        "(intentionally skipping `Progress_Prod_10`) after `bake_prod_5` clears 2 business days and >=20% adoption.\n"
     ),
     "who": (
-        "Requires release-owner approval (`--approved-by <state.owner_email>`). Friday starts below "
-        "25% require manager approval via `--manager-approved-by`.\n"
+        "Release Owner — review the bake scorecard and stage preview, then click **Approve & Execute**. "
+        "Friday starts below 25% require manager approval.\n"
+    ),
+    "where": [
+        "Pipeline: msazure/One AndroidBuildRelease (def 397224)",
+        "Stage: 25% Production - Play Store (`Progress_Prod_25`)",
+    ],
+    "how": (
+        "Optionally run `/release-monitoring-report` from AI Assistance for a deep-dive report. "
+        "Click **Preview** to verify the pinned `397224` build and bake scorecard, then click **Approve & Execute** "
+        "(Monday–Thursday). On Friday, enter the approving manager's alias in **Manager Approval** before previewing.\n"
     ),
 }

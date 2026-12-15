@@ -34,14 +34,29 @@ resolve_target, manager_approval, build = make_prod_promote_step(
     allow_friday=ALLOW_FRIDAY,
 )
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    return release_stage.stage_remediation_hint(
+        STAGE_NAME, STAGE_ID, reason, connector_error=connector_error, owner_approved=True
+    )
+
+
 KNOWLEDGE = {
-    "summary": "Start `Progress_Prod_5` (5% Production - Play Store) with release-owner approval.",
+    "summary": "Promote to 5% Production (`Progress_Prod_5`) with release-owner approval.",
     "what": (
-        "Promotes the pinned pipeline-397224 release from Beta to 5% Production in Google Play Store "
+        "Promotes the pinned `AndroidBuildRelease` (397224) release from Beta to 5% Production in Google Play "
         "after `bake_beta` clears 2 business days with clean health signals.\n"
     ),
     "who": (
-        "Requires release-owner approval (`--approved-by <state.owner_email>`). Friday starts are "
-        "blocked by default unless the release owner attests manager approval via `--manager-approved-by`.\n"
+        "Release Owner — review the bake scorecard and stage preview, then click **Approve & Execute**. "
+        "Friday starts are blocked by default unless you record manager approval.\n"
+    ),
+    "where": [
+        "Pipeline: msazure/One AndroidBuildRelease (def 397224)",
+        "Stage: 5% Production - Play Store (`Progress_Prod_5`)",
+    ],
+    "how": (
+        "Optionally run `/release-monitoring-report` from AI Assistance for a deep-dive report. "
+        "Click **Preview** to verify the pinned `397224` build and bake scorecard, then click **Approve & Execute** "
+        "(Monday–Thursday). On Friday, enter the approving manager's alias in **Manager Approval** before previewing.\n"
     ),
 }
