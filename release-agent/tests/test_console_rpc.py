@@ -929,6 +929,7 @@ def test_four_archetype_step_classification_and_contract_write_rpc(monkeypatch):
         "monitor.prod_25_play_store",
         "monitor.prod_50_play_store",
         "monitor.prod_100_play_store",
+        "partner.china",
     }
     by_key_check = {s["key"]: s for p in snap["phases"] for s in p["steps"]}
     assert by_key_check["bug_bash.send_invite"]["step_type"] == "auto_notification"

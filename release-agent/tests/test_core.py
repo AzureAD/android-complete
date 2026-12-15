@@ -1631,7 +1631,7 @@ def test_step_knowledge_base_answers_step_questions():
     _, orch = _orch()
     for step_def in orch.workflow.phase("preflight").steps:
         assert kb.get_knowledge("preflight", step_def.id), step_def.id
-    for step_id in ("china", "samsung", "ngms", "teams_dev", "approvals", "review_times"):
+    for step_id in ("china", "samsung", "ngms", "teams_dev", "approvals", "final_notice"):
         entry = kb.get_knowledge("partner", step_id)
         assert entry and entry.get("summary") and entry.get("links"), step_id
     # a step with no entry → None (skill says "no knowledge yet", doesn't invent)

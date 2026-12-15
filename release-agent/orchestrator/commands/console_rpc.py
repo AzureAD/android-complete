@@ -803,6 +803,9 @@ def handle_rpc(
                 argv = [*base_flags, write_cmd, "--release", release]
                 if p.get("manager_approved_by"):
                     argv.extend(["--manager-approved-by", str(p["manager_approved_by"]).strip()])
+                share_url = str(p.get("share_url") or (p.get("params") or {}).get("share_url") or "").strip()
+                if share_url:
+                    argv.extend(["--share-url", share_url])
                 code, out = _invoke_cli_json(argv)
                 if code == 0 and isinstance(out, dict):
                     w_sum = _extract_write_summary(out)
@@ -895,6 +898,9 @@ def handle_rpc(
                     argv.extend(["--auto-approve", "--executor", "release-console"])
                 if p.get("manager_approved_by"):
                     argv.extend(["--manager-approved-by", str(p["manager_approved_by"]).strip()])
+                share_url = str(p.get("share_url") or (p.get("params") or {}).get("share_url") or "").strip()
+                if share_url:
+                    argv.extend(["--share-url", share_url])
             code, out = _invoke_cli_json(argv)
             if code == 0 and p.get("auto_drain", True):
                 _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)

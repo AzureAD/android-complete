@@ -30,6 +30,7 @@ AUTH_PROD_5_STAGE_ID = "Progress_Prod_5"
 AUTH_PROD_25_STAGE_ID = "Progress_Prod_25"
 AUTH_PROD_50_STAGE_ID = "Progress_Prod_50"
 AUTH_PROD_100_STAGE_ID = "Progress_Prod_100"
+AUTH_NGMS_STAGE_ID = "Publish_To_nGMS"
 
 AUTH_SIGNOFF_STAGE_NAME = "Release Sign Off"
 AUTH_ALPHA_STAGE_NAME = "Upload Alpha - Google Play"
@@ -39,6 +40,7 @@ AUTH_PROD_5_STAGE_NAME = "5% Production - Play Store"
 AUTH_PROD_25_STAGE_NAME = "25% Production - Play Store"
 AUTH_PROD_50_STAGE_NAME = "50% Production - Play Store"
 AUTH_PROD_100_STAGE_NAME = "100% Production - Play Store"
+AUTH_NGMS_STAGE_NAME = "Publish to nGMS"
 
 AUTH_STAGE_LABELS = {
     AUTH_SIGNOFF_STAGE_ID: AUTH_SIGNOFF_STAGE_NAME,
@@ -49,6 +51,7 @@ AUTH_STAGE_LABELS = {
     AUTH_PROD_25_STAGE_ID: AUTH_PROD_25_STAGE_NAME,
     AUTH_PROD_50_STAGE_ID: AUTH_PROD_50_STAGE_NAME,
     AUTH_PROD_100_STAGE_ID: AUTH_PROD_100_STAGE_NAME,
+    AUTH_NGMS_STAGE_ID: AUTH_NGMS_STAGE_NAME,
 }
 _AUTH_STAGE_ALIASES = {
     AUTH_SIGNOFF_STAGE_ID.casefold(): {AUTH_SIGNOFF_STAGE_NAME.casefold(), "releasesignoff"},
@@ -59,6 +62,7 @@ _AUTH_STAGE_ALIASES = {
     AUTH_PROD_25_STAGE_ID.casefold(): {AUTH_PROD_25_STAGE_NAME.casefold(), "prod 25%", "25% production"},
     AUTH_PROD_50_STAGE_ID.casefold(): {AUTH_PROD_50_STAGE_NAME.casefold(), "prod 50%", "50% production"},
     AUTH_PROD_100_STAGE_ID.casefold(): {AUTH_PROD_100_STAGE_NAME.casefold(), "prod 100%", "100% production"},
+    AUTH_NGMS_STAGE_ID.casefold(): {AUTH_NGMS_STAGE_NAME.casefold(), "publishngms", "publish to ngms"},
 }
 for _sid, _lbl in list(AUTH_STAGE_LABELS.items()):
     _AUTH_STAGE_ALIASES[_lbl.casefold()] = {_sid.casefold(), *_AUTH_STAGE_ALIASES[_sid.casefold()]}
@@ -1289,4 +1293,65 @@ def create_lightweight_tag(org, project, repo, tag_name, commit, timeout=60):
     why = entry.get("customMessage") or d or "tag ref create rejected"
     return (False, None, why)
 
-__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_signoff_def', 'auth_ui_suite_rates', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'parse_ecs_flights', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']
+def normalize_ngms_semver(version: str | None) -> str | None:
+    """Normalize an Authenticator version string to SemVer 2.0 (stripping leading zeros),
+    matching `authenticator/.pipelines/templates/publish-to-ngms-steps.yml`."""
+    raw = str(version or "").strip()
+    if not raw:
+        return None
+    parts = raw.split(".")
+    if len(parts) < 3 or not all(p.isdigit() for p in parts[:3]):
+        return raw
+    return f"{int(parts[0])}.{int(parts[1])}.{int(parts[2])}"
+
+
+def check_aosp_ngms_package(
+    version: str | None,
+    *,
+    feed_name: str = "AOSPManagement",
+    package_name: str = "com.azure.authenticator",
+    timeout: int = 30,
+    rest_get=None,
+) -> tuple[bool, dict | None, str]:
+    """Verify `package_name` at SemVer-normalized `version` exists in `msazure/One` `AOSPManagement` feed."""
+    semver = normalize_ngms_semver(version)
+    if not semver:
+        return (False, None, f"invalid Authenticator version: {version!r}")
+    auth_repo = coords.repo("authenticator")
+    proj_id = str(auth_repo.get("project_id") or AUTH_PROJECT)
+    url = (
+        f"https://feeds.dev.azure.com/msazure/{proj_id}/_apis/packaging/Feeds/{feed_name}/packages"
+        f"?packageNameQuery={package_name}&includeAllVersions=true&api-version=7.1"
+    )
+    getter = rest_get or _pp._ado_rest_get
+    ok, body, detail = getter(url, timeout)
+    if not ok or not isinstance(body, dict):
+        return (False, None, detail or "failed to query AOSPManagement feed")
+    packages = [p for p in (body.get("value") or ()) if isinstance(p, dict)]
+    matched_pkg = next(
+        (p for p in packages if str(p.get("name") or "").casefold() == package_name.casefold()),
+        None,
+    )
+    if not matched_pkg:
+        return (True, {"published": False, "semver": semver, "available_versions": []}, "")
+    versions = [
+        str(v.get("version") or "").strip()
+        for v in (matched_pkg.get("versions") or ())
+        if isinstance(v, dict) and v.get("version") and not v.get("isDeleted")
+    ]
+    published = any(v == semver for v in versions)
+    return (
+        True,
+        {
+            "published": published,
+            "package_name": package_name,
+            "feed_name": feed_name,
+            "semver": semver,
+            "available_versions": versions[:10],
+            "feed_url": coords.link("aosp_management_feed"),
+        },
+        "",
+    )
+
+
+__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_NGMS_STAGE_ID', 'AUTH_NGMS_STAGE_NAME', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_signoff_def', 'auth_ui_suite_rates', 'check_aosp_ngms_package', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'normalize_ngms_semver', 'parse_ecs_flights', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']

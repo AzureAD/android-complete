@@ -262,21 +262,22 @@ def resolve_teams_chat(
     return cid, lbl, is_self
 
 
-def resolve_general_announce(
+def resolve_teams_channel(
+    team_key: str,
     *,
     override_chat: Any = None,
     override_channel: Any = None,
     config_path: str | None = None,
     profile: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve target for `finalize.release_announcement`.
+    """Resolve channel/chat target for a named Teams channel (`general_announce`, `teams_devices`).
 
     Returns either:
-      `{"mode": "chat", "chat_id": ..., "label": ..., "intended": "General"}` (in `test` / `self`), or
-      `{"mode": "channel", "team_id": ..., "channel_id": ..., "label": ...}` (in `prod`).
+      `{"mode": "chat", "chat_id": ..., "label": ..., "intended": <name>, "is_redirect": True}` (in `test` / `self`), or
+      `{"mode": "channel", "team_id": ..., "channel_id": ..., "label": ..., "is_redirect": False}` (in `prod`).
     """
-    prod_info = prod_teams_entry("general_announce", config_path)
-    prod_name = prod_info.get("name", "General")
+    prod_info = prod_teams_entry(team_key, config_path)
+    prod_name = prod_info.get("name", team_key)
 
     if isinstance(override_channel, dict) and override_channel.get("channelId"):
         return {
@@ -297,7 +298,7 @@ def resolve_general_announce(
         }
 
     prof_name, prof = load_profile(config_path, profile)
-    entry = (prof.get("teams") or {}).get("general_announce")
+    entry = (prof.get("teams") or {}).get(team_key)
     if entry is None:
         entry = prod_info
     if isinstance(entry, dict) and entry.get("channel"):
@@ -316,6 +317,23 @@ def resolve_general_announce(
         "intended": prod_name,
         "is_redirect": True,
     }
+
+
+def resolve_general_announce(
+    *,
+    override_chat: Any = None,
+    override_channel: Any = None,
+    config_path: str | None = None,
+    profile: str | None = None,
+) -> dict[str, Any]:
+    """Resolve target for `finalize.release_announcement`."""
+    return resolve_teams_channel(
+        "general_announce",
+        override_chat=override_chat,
+        override_channel=override_channel,
+        config_path=config_path,
+        profile=profile,
+    )
 
 
 def announcement_cc_mode(

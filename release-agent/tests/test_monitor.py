@@ -207,9 +207,11 @@ def test_monitor_nine_step_dag_and_downstream_wiring():
         "bake_prod_100": ["prod_100_play_store"],
     }
     partner = next(p for p in wf["phases"] if p["id"] == "partner")
-    for sid in ("china", "samsung", "ngms", "teams_dev"):
+    for sid in ("china", "samsung", "ngms"):
         step = next(s for s in partner["steps"] if s["id"] == sid)
         assert step["depends_on"] == ["monitor.bake_prod_100"]
+    td = next(s for s in partner["steps"] if s["id"] == "teams_dev")
+    assert td["depends_on"] == ["ngms"]
     phase_ids = {p["id"] for p in wf["phases"]}
     assert "hotfix" not in phase_ids and "close" not in phase_ids
 

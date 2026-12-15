@@ -290,6 +290,8 @@ _PARTNER_EMAIL_STEPS = frozenset({
     "preflight.notice",
     "ccd.final_reminder",
     "finalize.final_status_email",
+    "partner.china",
+    "partner.final_notice",
 })
 
 _OWNER_ALERT_STEPS = frozenset({

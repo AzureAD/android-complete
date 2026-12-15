@@ -232,6 +232,11 @@ _SAFE_AGENTS = {
     "monitor.bake_prod_50": {"outcome": "done", "note": "Prod 50% bake cleared (test)"},
     "monitor.prod_100_play_store": {"outcome": "done", "note": "Prod 100% Play Store started (test)"},
     "monitor.bake_prod_100": {"outcome": "done", "note": "Prod 100% bake cleared (test)"},
+    # Phase-7 partner automated steps — keep broad flow tests offline.
+    "partner.china": {"outcome": "done", "note": "China APKs staged & CodeNGo emailed (test)"},
+    "partner.ngms": {"outcome": "done", "note": "nGMS verified in AOSPManagement (test)"},
+    "partner.teams_dev": {"outcome": "done", "note": "Teams Devices announcement posted (test)"},
+    "partner.final_notice": {"outcome": "done", "note": "Closing Authenticator email sent (test)"},
     # Phase-4 final_status_email — scout send (workiq). Short-circuit so flow tests never hit email.
     "finalize.final_status_email": {"outcome": "done", "note": "closing status email sent (test)"},
 

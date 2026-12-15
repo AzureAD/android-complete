@@ -103,18 +103,18 @@ phases:
     name: "Partner Stores"
     depends_on: [monitor]
     steps:
-      - { id: china, name: "China publish flow", kind: human_action, depends_on: [monitor.bake_prod_100] }
+      - { id: china, depends_on: [monitor.bake_prod_100] }
       - { id: samsung, name: "Samsung portal upload", kind: human_action, depends_on: [monitor.bake_prod_100] }
-      - { id: ngms, name: "Verify nGMS upload", kind: human_action, depends_on: [monitor.bake_prod_100] }
-      - { id: teams_dev, name: "Teams Devices announcement", kind: human_action, depends_on: [monitor.bake_prod_100] }
-      - { id: approvals, name: "Track partner approvals + final notice", kind: human_action, depends_on: [china, samsung, ngms] }
-      - { id: review_times, name: "Maintain review-times table", kind: human_action, depends_on: [approvals] }
+      - { id: ngms, depends_on: [monitor.bake_prod_100] }
+      - { id: teams_dev, depends_on: [ngms] }
+      - { id: approvals, name: "Confirm China & Samsung store approvals", kind: human_action, depends_on: [china, samsung, ngms, teams_dev] }
+      - { id: final_notice, depends_on: [approvals] }
 
   - id: cleanup
     name: "Machine Cleanup & Teardown"
     depends_on: [partner]
     steps:
-      - { id: remove_local_autostart, name: "Remove local auto-start & wake-drain tasks", kind: human_action, depends_on: [partner.review_times] }
+      - { id: remove_local_autostart, name: "Remove local auto-start & wake-drain tasks", kind: human_action, depends_on: [partner.final_notice] }
 
 
 

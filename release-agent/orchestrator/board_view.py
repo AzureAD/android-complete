@@ -941,7 +941,7 @@ def _build_drain_journal(
         partner_actual_to = list(ar_to) + ([f"CC: {', '.join(ar_cc)}"] if ar_cc else [])
         prod_partner_to = list(ar_prod_to) + ([f"CC: {', '.join(ar_prod_cc)}"] if ar_prod_cc else [])
         partner_tracker = dict(tracker.get("auth_rollout_status") or {})
-        partner_final_done = st.is_done("partner", "approvals")
+        partner_final_done = st.is_done("partner", "final_notice")
         partner_active = bool(orch.gate.signed) and not st.halt and not st.cancellation and not partner_final_done
         next_partner_eta: str | None = None
         if partner_final_done:

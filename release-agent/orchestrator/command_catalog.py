@@ -39,6 +39,7 @@ COMMAND_MODULES = (
     CommandModule("integ_prs_cmd", auto_writes=("create-integration-prs",)),
     CommandModule("oneauth_pr_cmd", auto_writes=("create-oneauth-common-pr",)),
     CommandModule("payload_wiki_cmd", auto_writes=("create-payload-wiki",)),
+    CommandModule("china_cmd", checked_writes=("send-china-store-email",)),
     CommandModule(
         "signoff_cmd",
         auto_writes=(

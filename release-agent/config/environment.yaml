@@ -28,12 +28,16 @@ profiles:
       auth_rollout:
         - "@owner"
       auth_rollout_cc: []
+      china_partners:
+        - "@owner"
+      china_partners_cc: []
       bug_bash_invite:
         - "@owner"
     teams:
       android_core: "self"
       code_reviews: "self"
       general_announce: "self"
+      teams_devices: "self"
       bug_bash_updates: "bound_meeting"   # posts directly into the [TEST] Bug Bash invite's meeting chat
       native_auth_dm: "self"
       announcement_cc_mode: "off"     # renders full partner/tester names as plain text (zero @-pings)
@@ -57,6 +61,12 @@ profiles:
         - "MAuthenticatorRel@microsoft.com"
       auth_rollout_cc:
         - "windevxeng@microsoft.com"
+      china_partners:
+        - "jason@codengo.com"
+        - "ray@codengo.com"
+        - "jt@codengo.com"
+      china_partners_cc:
+        - "msidappeng@microsoft.com"
       bug_bash_invite:
         - "androididentity@microsoft.com"
         - "idnadevexciamdublin@microsoft.com"
@@ -71,6 +81,10 @@ profiles:
         team: "be33b3e7-c501-4225-9413-3b88046f3eb3"
         channel: "19:715820c336d3454bbd75ef0bad68e460@thread.tacv2"
         name: "General"
+      teams_devices:
+        team: "7b7c97d7-b302-4261-9f40-db48a1be4bfc"
+        channel: "19:1c4033319ad246399756e4ea90a726ca@thread.tacv2"
+        name: "Authenticator Release"
       bug_bash_updates: "bound_meeting"
       native_auth_dm: "resolved_engineer"
       announcement_cc_mode: "mention"

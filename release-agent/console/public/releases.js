@@ -3599,6 +3599,10 @@ export class ReleasesController {
     const isFridayLocal = new Date().getDay() === 5;
     const previewNeedsFridayApproval = /friday|manager/i.test(String(cachedPreview?.error || step.note || ''));
     const showFridayInput = supportsManagerOverride && (isFridayLocal || previewNeedsFridayApproval);
+    const showShareUrlInput =
+      Boolean(step.write_command) &&
+      Array.isArray(step.parameter_fields) &&
+      step.parameter_fields.some((f) => f.name === 'share_url');
 
     const blockedAiCtaHtml =
       step.status === 'blocked' && !cardHasAiCta
@@ -3686,6 +3690,14 @@ export class ReleasesController {
                 ? `<div style="margin-top:8px">
                     <label class="field-label" for="writeManagerApprovedInput">Friday Deployment Guardrail — Approving Manager Email (<code>manager_approved_by</code>):</label>
                     <input id="writeManagerApprovedInput" class="input" placeholder="e.g. manager@microsoft.com" />
+                  </div>`
+                : ''
+            }
+            ${
+              showShareUrlInput
+                ? `<div style="margin-top:8px">
+                    <label class="field-label" for="writeShareUrlInput">OneDrive Sharing Link (<code>share_url</code>) — leave blank on first Preview to auto-stage &amp; verify signed APKs locally:</label>
+                    <input id="writeShareUrlInput" class="input" value="${escapeHtml(cachedPreview?.plan?.share_url || '')}" placeholder="https://1drv.ms/... (Anyone can view link)" />
                   </div>`
                 : ''
             }
@@ -6256,6 +6268,7 @@ export class ReleasesController {
         if (dState) dState.stalePreviewNotice = false;
         const oof = document.getElementById('writeOofInput')?.value?.trim() || undefined;
         const managerApprovedBy = document.getElementById('writeManagerApprovedInput')?.value?.trim() || undefined;
+        const shareUrl = document.getElementById('writeShareUrlInput')?.value?.trim() || undefined;
         this.setOutputConsoleOpen(true);
         const res = await this.runAction(
           'preview_write',
@@ -6265,6 +6278,7 @@ export class ReleasesController {
             ...(Array.isArray(oofUpns) ? { oof_upns: oofUpns } : { oof }),
             ...(dState?.oce_upn ? { oce: dState.oce_upn } : {}),
             manager_approved_by: managerApprovedBy,
+            ...(shareUrl ? { share_url: shareUrl } : {}),
           },
           isDist ? 'Computed Bug Bash test distribution preview' : 'Exact write preview prepared',
           {
@@ -6287,6 +6301,7 @@ export class ReleasesController {
         const dState = isDist ? this.distParticipantsByRelease.get(this.activeReleaseId) : null;
         const oof = document.getElementById('writeOofInput')?.value?.trim() || undefined;
         const managerApprovedBy = document.getElementById('writeManagerApprovedInput')?.value?.trim() || undefined;
+        const shareUrl = document.getElementById('writeShareUrlInput')?.value?.trim() || undefined;
         const reviewHash = execWriteBtn.dataset.reviewHash || undefined;
         const res = await this.runAction(
           'execute_write',
@@ -6297,6 +6312,7 @@ export class ReleasesController {
             ...(Array.isArray(oofUpns) ? { oof_upns: oofUpns } : { oof }),
             ...(dState?.oce_upn ? { oce: dState.oce_upn } : {}),
             manager_approved_by: managerApprovedBy,
+            ...(shareUrl ? { share_url: shareUrl } : {}),
           },
           isDist ? 'Approved participant list & distributed Bug Bash tests in ADO!' : `Executed ${stepKey}`,
           {

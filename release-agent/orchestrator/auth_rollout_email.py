@@ -277,12 +277,12 @@ def _build_progression_rows(state, tz, now_local: datetime) -> tuple[list[dict[s
         partner_notes = "nGMS publishing is pending; other partner-store statuses and user counts are not confirmed."
 
     # Final completion mail row
-    approvals_done = _is_done(state, "partner", "approvals")
+    final_notice_done = _is_done(state, "partner", "final_notice")
     final_row = {
         "id": "final_notice",
         "step": "Final release completion mail notification",
-        "status": "complete" if approvals_done else "not_started",
-        "date": _fmt_long_date(now_local.date()) if approvals_done else "To be scheduled",
+        "status": "complete" if final_notice_done else "not_started",
+        "date": _fmt_long_date(now_local.date()) if final_notice_done else "To be scheduled",
         "notes": "Sent after rollout and partner-store completion",
     }
 
@@ -516,12 +516,20 @@ def compose(
     tz=None,
     now_local: datetime | None = None,
     owner_note: str | None = None,
+    final_closing: bool = False,
 ) -> dict[str, Any]:
     """Compose the Authenticator rollout status email descriptor."""
     tz = tz or schedule.get_tz(getattr(state, "timezone", None))
     now_local = now_local or schedule.now_local(tz)
     month_year = schedule.target_month_label(state) or str(getattr(state, "release_id", ""))
     rows, meta = _build_progression_rows(state, tz, now_local)
+    if final_closing:
+        for row in rows:
+            if row.get("id") == "final_notice":
+                row["status"] = "complete"
+                row["date"] = _fmt_long_date(now_local.date())
+                row["notes"] = "All Google Play and Partner Store releases are live."
+        meta = {**meta, "reached_key": "partner_complete"}
     headline_plain, headline_html, tone = _banner_headline(meta)
 
     final_auth = (getattr(state, "pipeline_runs", None) or {}).get("final_auth") or {}
@@ -631,8 +639,11 @@ def evaluate_and_deliver_auth_rollout_status(
     # Automated partner rollout emails fire ONLY on clean ring promotions/completions.
     # Automated bake anomalies/blocks alert the release owner first (`bake_owner_alert` in drain.py);
     # partner-facing HOLD broadcasts stay manual / owner-confirmed from the Communications tab.
+    # Once `partner.approvals` is confirmed, `partner.final_notice` sends the closing email directly.
     if meta.get("active_hold"):
         return {"sent": False, "due": False, "reason": "hold_requires_owner_confirmation"}
+    if meta["reached_key"] == "partner_complete" and (_is_done(state, "partner", "approvals") or _is_done(state, "partner", "final_notice")):
+        return {"sent": False, "due": False, "reason": "handled_by_partner_final_notice"}
     if meta["reached_key"] == "pre_rollout":
         return {"sent": False, "due": False, "reason": "before_beta_start"}
 

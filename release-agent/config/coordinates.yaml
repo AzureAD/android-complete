@@ -42,6 +42,10 @@ links:
   adx_auth_dashboard: "https://dataexplorer.azure.com/dashboards/ab7abd7e-c36f-4ff0-88a7-aaa3ec014bd7"
   adx_broker_dashboard: "https://dataexplorer.azure.com/dashboards/3f6536b7-62e6-407d-8071-31575adb78bb"
   crash_parent_feature: "https://identitydivision.visualstudio.com/Engineering/_workitems/edit/3380391"
+  aosp_management_feed: "https://msazure.visualstudio.com/DefaultCollection/One/_artifacts/feed/AOSPManagement"
+  samsung_seller_portal: "https://seller.samsungapps.com/"
+  china_onedrive: "https://onedrive.live.com/?id=1616C78D65C5ED5B%21107&cid=1616C78D65C5ED5B&sb=name&sd=1&view=0"
+  teams_devices_channel: "https://teams.microsoft.com/l/channel/19%3A1c4033319ad246399756e4ea90a726ca%40thread.tacv2/Authenticator%20Release?groupId=7b7c97d7-b302-4261-9f40-db48a1be4bfc&tenantId=72f988bf-86f1-41af-91ab-2d7cd011db47"
 
 # Phase-6 rollout monitoring coordinates (Authenticator Google Play + ADX + IcM + App Center).
 monitoring:
@@ -121,6 +125,10 @@ teams:
     team: "be33b3e7-c501-4225-9413-3b88046f3eb3"
     channel: "19:715820c336d3454bbd75ef0bad68e460@thread.tacv2"
     name: "General"
+  teams_devices:
+    team: "7b7c97d7-b302-4261-9f40-db48a1be4bfc"
+    channel: "19:1c4033319ad246399756e4ea90a726ca@thread.tacv2"
+    name: "Authenticator Release"
   android_core:
     chat: "19:976a859f167f44e59c4ceca8b1d23581@thread.v2"
     name: "Android Core Team"

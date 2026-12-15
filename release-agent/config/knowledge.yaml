@@ -267,117 +267,45 @@ build_verify.rc_report_gate:
     a: Standard approval is blocked when any of the 3 UI legs is < 90%. If the team confirms lab/infra
       flakiness and telemetry is healthy, approve with the threshold-override option and include a
       short rationale; never skip a gate.
-partner.china:
-  summary: Upload the final Microsoft Authenticator APKs to the China Android app stores.
-  what: 'Human-owned Phase 7 partner-store submission unlocked once `monitor.bake_prod_100` finishes (Prod
-    100% in Google Play + 2 clean business days with zero active Sev 0-2 / version-attributed IcMs).
-
-    '
-  who: 'The release owner uploads the final Authenticator APKs to the China stores and records completion
-    in Release Console (`done --release <id> --phase partner --step china --note "..." --json`).
-
-    '
-  how: 'Follow the step-by-step China store upload guide linked below using the signed release APKs from
-    the final Authenticator release build (`state.pipeline_runs.final_auth`), then confirm completion
-    in Release Console.
-
-    '
-  links:
-  - name: Publish to China Store
-    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/publish-to-china-store
 partner.samsung:
   summary: Upload the final Microsoft Authenticator APKs to Samsung Galaxy Store.
   what: 'Human-owned Phase 7 partner-store submission unlocked once `monitor.bake_prod_100` finishes.
 
     '
-  who: 'The release owner uploads the final Authenticator APKs in the Samsung Seller Portal and records
-    completion (`done --release <id> --phase partner --step samsung --note "..." --json`).
+  who: 'The release owner signs in to the Samsung Galaxy Store Seller Portal, uploads the final signed
+    Authenticator APKs from `AndroidBuild-1ES` (`355246`), submits for review, and records completion.
 
     '
-  how: 'Sign in to the Samsung Galaxy Store Seller Portal per the runbook below, upload the final signed
-    Authenticator APKs, submit for review, and confirm submission in Release Console.
-
-    '
-  links:
-  - name: Publish to Samsung Galaxy Store
-    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/publish-to-samsung-galaxy-store
-partner.ngms:
-  summary: Verify the latest Microsoft Authenticator APKs published to the AOSP / nGMS feed.
-  what: 'Confirms the non-GMS (Intune AOSP) artifact feed received the latest Authenticator APKs. Completing
-    `Progress_Prod_100` in pipeline 397224 automatically triggers the `Publish_To_nGMS` stage; manual
-    intervention is only needed if that stage failed.
-
-    '
-  who: 'The release owner verifies the feed version and confirms completion (`done --release <id> --phase
-    partner --step ngms --note "..." --json`).
-
-    '
-  how: 'Open the AOSPManagement artifact feed in `msazure/One` and verify the new Authenticator version
-    from `state.pipeline_runs.final_auth` is published. If `Publish_To_nGMS` failed on pipeline 397224,
-    re-run or trigger manually following the nGMS instructions below.
+  how: 'Sign in to the Samsung Seller Portal (`SAMGRAuthenticator@microsoft.com`), upload the signed
+    `MicrosoftAuthenticatorAndroid` APKs from the pinned `355246` build, submit for review, and click
+    **Mark Complete** in Release Console.
 
     '
   links:
-  - name: AOSPManagement nGMS Artifact Feed
-    url: https://msazure.visualstudio.com/DefaultCollection/One/_artifacts/feed/AOSPManagement
-  - name: Publish to AOSP (nGMS) Instructions
-    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/publish-to-aosp-aka-ngms
-partner.teams_dev:
-  summary: Post the Authenticator release announcement in the Teams Devices Authenticator Release channel.
-  what: 'Notifies the Teams Devices partner group once Authenticator reaches 100% Production in Google
-    Play (`monitor.bake_prod_100` complete).
-
-    '
-  who: 'The release owner posts the announcement using the template below and records completion (`done
-    --release <id> --phase partner --step teams_dev --note "..." --json`).
-
-    '
-  how: 'Open the Teams Devices Authenticator Release channel, fill in the version and payload details
-    from the Announcement Template, publish the post, and confirm completion in Release Console.
-
-    '
-  links:
-  - name: Teams Devices — Authenticator Release Channel
-    url: https://teams.microsoft.com/l/channel/19%3A1c4033319ad246399756e4ea90a726ca%40thread.tacv2/Authenticator%20Release?groupId=7b7c97d7-b302-4261-9f40-db48a1be4bfc&tenantId=72f988bf-86f1-41af-91ab-2d7cd011db47
-  - name: Teams Devices Announcement Template
-    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/teams-devices-authenticator-release-channel-announcement-template
+  - name: Samsung Galaxy Store Seller Portal
+    url: https://seller.samsungapps.com/
+  - name: AndroidBuild-1ES (355246)
+    url: https://msazure.visualstudio.com/One/_build?definitionId=355246
 partner.approvals:
-  summary: Confirm third-party partner store approvals and send the final Authenticator release notice email.
-  what: 'Waits until China, Samsung Galaxy Store, and nGMS submissions are approved/live, then sends the
-    closing Authenticator release notice email (`To: MAuthenticatorRel@microsoft.com`, `Cc: windevxeng@microsoft.com`).
+  summary: Confirm China and Samsung partner store approvals are live (unlocks automated closing email).
+  what: 'Human confirmation gate after `china`, `samsung`, `ngms`, and `teams_dev` finish. Confirming
+    that third-party store reviews are approved automatically triggers `partner.final_notice` to send
+    the closing Authenticator release email (`To: MAuthenticatorRel@microsoft.com`, `Cc: windevxeng@microsoft.com`).
 
     '
-  who: 'The release owner tracks partner store review completion, sends the final notice email, and confirms
-    completion (`done --release <id> --phase partner --step approvals --note "..." --json`).
+  who: 'Release Owner — verify China and Samsung store approvals are live, then click **Mark Complete**.
 
     '
-  how: 'Check approval status across China stores, Samsung Galaxy Store, and nGMS (store reviews may take
-    several days). Once all three are live, send the final Authenticator release notice email to `MAuthenticatorRel@microsoft.com`
-    (CC `windevxeng@microsoft.com` for Intune AOSP) using the template below.
-
-    '
-  links:
-  - name: Release Notice Email Template
-    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/release-notice-email-template
-partner.review_times:
-  summary: Record this release's Google Play Console and partner store review durations.
-  what: 'Final step of the monthly release: updates the historical review-times tracking table so future
-    release managers and hotfix planners have accurate store review turnaround data.
-
-    '
-  who: 'The release owner updates the EngHub review-times table and marks the step done (`done --release
-    <id> --phase partner --step review_times --note "..." --json`), completing the release and retiring
-    `release-drainer`.
-
-    '
-  how: 'Open the Table of Google Play Console Review Times doc via EngHub source edit PR, add a row for
-    this release''s Alpha/Beta/Production and partner store review turnaround times, and confirm completion
-    in Release Console.
+  how: 'Check Samsung Seller Portal and China partner confirmation (store reviews may take a few days).
+    Once approved and live, click **Mark Complete** — Release Console will automatically deliver the
+    final closing partner email via `partner.final_notice`.
 
     '
   links:
-  - name: Table of Google Play Console Review Times
-    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/table-of-google-play-console-review-times
+  - name: Samsung Galaxy Store Seller Portal
+    url: https://seller.samsungapps.com/
+  - name: AOSPManagement nGMS Feed
+    url: https://msazure.visualstudio.com/DefaultCollection/One/_artifacts/feed/AOSPManagement
 cleanup.remove_local_autostart:
   summary: Unregister the local Release Console auto-start and wake-drain scheduled tasks from this machine.
   what: 'Removes the Windows Task Scheduler entries (`AndroidReleaseConsole-AutoStart` and
