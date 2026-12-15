@@ -1599,3 +1599,128 @@ def test_final_status_email_step_sends_and_closes():
     assert out.payload["to"] == ["me@microsoft.com"]
     assert "Final Status" in out.payload["subject"]
     assert "followup_command" not in out.payload
+
+
+def test_integ_prs_merged_posts_code_reviews_teams_message_once_and_redirects_in_test(tmp_path, monkeypatch):
+    """Once all PRs are created and `integ_prs_merged` detects open PRs, `drain_auto_notifications`
+    posts a one-time Teams message with all PR links:
+      - In `test` profile -> SendMessageToSelf (release owner) with `[TEST · intended: Code reviews]` banner
+      - In `prod` profile -> SendMessageToChat to the 'Code reviews' chat
+    Subsequent drains and `integ_prs_merged.build()` re-checks preserve `pr_review_announced_at`
+    and never double-post."""
+    from orchestrator import cli_common as C, delivery_runner as DR, write_review as W
+    from orchestrator.state import StepState
+    from steps.finalize import integ_prs_merged as M
+    from tests import _fixtures as mockctx
+    from tools.coordinates import coords
+
+    rid = "2026-12-07"
+
+    def _seed_state(profile_name: str, runs_dir):
+        monkeypatch.setenv("RELEASE_AGENT_PROFILE", profile_name)
+        st = ReleaseState(
+            release_id=rid,
+            ccd="2026-12-07",
+            timezone="America/Los_Angeles",
+            owner_email="pedroro@microsoft.com",
+            owner_name="Pedro",
+        )
+        _active_phase(st, "finalize")
+        st.versions = {"common": "0.045.3325", "msal": "0.045.3325", "broker": "0.045.3325", "authenticator": "release/2026/12/08"}
+        st.set_step("finalize", "remove_rc_tags_gate", StepState(status="done"))
+        st.gate_decisions.append({
+            "step": "finalize.remove_rc_tags_gate", "decision": "approved",
+            "at": "2026-12-12T00:00:00Z", "by": "human", "comment": "ok",
+        })
+        st.set_step("finalize", "orchestrator_finalization", StepState(status="done"))
+        st.set_step("finalize", "verify_pub", StepState(status="skipped", note="rehearsal"))
+        st.set_step("finalize", "integ_prs", StepState(status="done"))
+        oa_hash = W.digest({"step": "oneauth_common_pr"})
+        oa_op_desc = {
+            "kind": "oneauth.create",
+            "target": {"head": "android/common-ingestion", "base": "dev"},
+            "expected": W.digest({"pr": "59001"}),
+            "before": None,
+        }
+        st.set_step("finalize", "oneauth_common_pr", StepState(
+            status="done",
+            data={
+                "last_write_progress": W._sealed({
+                    "scope": W.digest({"repo": "OneAuth"}),
+                    "policy": {"automatic": True, "reviewer": "oneauth-common-automation"},
+                    "reviews": [{"hash": oa_hash, "approved_by": "oneauth-common-automation"}],
+                    "operations": [{
+                        "key": W.digest({"op": "oneauth.create"}),
+                        "descriptor": oa_op_desc,
+                        "receipt": {"id": "59001", "url": "https://office.visualstudio.com/OneAuth/_git/OneAuth/pullrequest/59001"},
+                        "candidate": "https://office.visualstudio.com/OneAuth/_git/OneAuth/pullrequest/59001",
+                        "resolutions": [],
+                    }],
+                    "finished": True,
+                    "manual_completion": None,
+                })
+            },
+        ))
+        st.set_step("finalize", "integ_prs_merged", StepState(
+            status="blocked",
+            note="integ_prs_merged: 2 of 8 release PR(s) not yet merged",
+            data={
+                "prs": [
+                    {"repo": "common", "kind": "freeze", "number": "3397", "url": "https://github.com/AzureAD/common/pull/3397", "state": "open", "head": "working/release/0.045.3325", "base": "release/0.045.3325"},
+                    {"repo": "authenticator", "kind": "integration", "number": "18334155", "url": "https://msazure.visualstudio.com/One/_git/auth/pullrequest/18334155", "state": "open", "head": "release-integration/2026/12/08", "base": "working"},
+                ],
+                "merged_prs": [],
+                "unmerged": ["common freeze PR #3397 (open)", "authenticator integration PR #18334155 (open)"],
+            },
+        ))
+        C.save_state(st, str(runs_dir), rid)
+        return st
+
+    # 1. TEST profile -> redirects to Release Owner (`SendMessageToSelf`) with [TEST] banner, and never double-posts.
+    test_dir = tmp_path / "test_prof"
+    test_dir.mkdir()
+    _seed_state("test", test_dir)
+    sent_test = []
+
+    def fake_mcp_test(server, tool_name, args):
+        sent_test.append((server, tool_name, dict(args)))
+        return {"id": "msg-test-1"}
+
+    res1 = DR.drain_auto_notifications(str(test_dir), rid, CONFIG, mcp_caller=fake_mcp_test)
+    assert len(sent_test) == 1
+    assert sent_test[0][0] == "teams" and sent_test[0][1] == "SendMessageToSelf"
+    body_test = sent_test[0][2]["content"]
+    assert "[TEST · intended: Code reviews]" in body_test
+    assert "https://github.com/AzureAD/common/pull/3397" in body_test
+    assert "https://msazure.visualstudio.com/One/_git/auth/pullrequest/18334155" in body_test
+    assert "https://office.visualstudio.com/OneAuth/_git/OneAuth/pullrequest/59001" in body_test
+    assert any(r.get("status") == "done" for r in res1)
+
+    st_after = C.load_state(str(test_dir), rid)
+    stamped = st_after.get_step("finalize", "integ_prs_merged").data.get("pr_review_announced_at")
+    assert stamped
+
+    # Re-running integ_prs_merged.build() preserves `pr_review_announced_at` and a 2nd drain sends nothing.
+    with mockctx.active({"prs": {k: "open" for k in ("common", "msal", "broker", "authenticator")}}):
+        _invoke(M.build, st_after)
+    assert st_after.get_step("finalize", "integ_prs_merged").data.get("pr_review_announced_at") == stamped
+    C.save_state(st_after, str(test_dir), rid)
+    DR.drain_auto_notifications(str(test_dir), rid, CONFIG, mcp_caller=fake_mcp_test)
+    assert len(sent_test) == 1
+
+    # 2. PROD profile -> posts directly to the 'Code reviews' Teams chat (`SendMessageToChat`).
+    prod_dir = tmp_path / "prod_prof"
+    prod_dir.mkdir()
+    _seed_state("prod", prod_dir)
+    sent_prod = []
+
+    def fake_mcp_prod(server, tool_name, args):
+        sent_prod.append((server, tool_name, dict(args)))
+        return {"id": "msg-prod-1"}
+
+    DR.drain_auto_notifications(str(prod_dir), rid, CONFIG, mcp_caller=fake_mcp_prod)
+    assert len(sent_prod) == 1
+    assert sent_prod[0][0] == "teams" and sent_prod[0][1] == "SendMessageToChat"
+    assert sent_prod[0][2]["chatId"] == coords.team("code_reviews")["chat"]
+    assert "[TEST" not in sent_prod[0][2]["content"]
+    assert "https://github.com/AzureAD/common/pull/3397" in sent_prod[0][2]["content"]

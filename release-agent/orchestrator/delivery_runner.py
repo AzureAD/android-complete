@@ -520,6 +520,67 @@ def drain_auto_notifications(
             delivered.append(res)
             if res.get("status") in ("done", "failed", "blocked"):
                 progressed = True
+
+        # Deliver any step-owned sidecar notifications declared via `pending_notifications(context)`
+        # (e.g. one-time Code Reviews Teams PR-review post on `finalize.integ_prs_merged`).
+        import steps as steps_pkg
+        st, orch = C.load_orch(runs_root, release, config)
+        selection = orch.scheduling()
+        if selection.frontier and selection.phase(selection.frontier.id).due:
+            for s_ready in selection.steps:
+                s_def = s_ready.definition
+                if (
+                    s_def.phase_id != selection.frontier.id
+                    or s_ready.complete
+                    or not s_ready.prerequisites_met
+                    or not s_ready.time_ready
+                ):
+                    continue
+                mod = steps_pkg.get_step(s_def.phase_id, s_def.id)
+                sidecar_fn = getattr(mod, "pending_notifications", None) if mod is not None else None
+                if not callable(sidecar_fn):
+                    continue
+                sidecar_key = f"sidecar:{s_def.key}"
+                if sidecar_key in attempted:
+                    continue
+                attempted.add(sidecar_key)
+                raw_specs = sidecar_fn(orch.context(s_def.phase_id, s_def.id)) or []
+                descriptors = []
+                for spec in raw_specs:
+                    if not isinstance(spec, dict) or not spec.get("id") or not spec.get("tool"):
+                        continue
+                    scope = {
+                        "kind": "step",
+                        "phase": s_def.phase_id,
+                        "step": s_def.id,
+                    }
+                    if spec.get("until_flag"):
+                        scope["until_flag"] = spec["until_flag"]
+                    completion = {"kind": "step_data"}
+                    if spec.get("stamp"):
+                        completion["stamp"] = list(spec["stamp"])
+                    desc = D.descriptor(
+                        st,
+                        str(spec["id"]),
+                        scope,
+                        str(spec["tool"]),
+                        dict(spec.get("payload") or {}),
+                        completion,
+                    )
+                    if D.available(orch, desc):
+                        descriptors.append(desc)
+                if descriptors:
+                    res_list = deliver_descriptor_items(
+                        runs_root,
+                        release,
+                        config,
+                        descriptors,
+                        executor=executor,
+                        mcp_caller=mcp_caller,
+                    )
+                    delivered.extend(res_list)
+                    if any(r.get("status") == "done" for r in res_list):
+                        progressed = True
         if not progressed:
             break
     return delivered

@@ -20,8 +20,11 @@ from orchestrator.evidence import StepData
 from orchestrator.outcomes import Blocked, Done
 from orchestrator.step_context import StepContext, thaw
 from steps.finalize import integ_prs as IP
+from steps.lib import templating as T
+from steps.lib.context import release_ctx, resolve_chat_target
 from orchestrator.step_context import MISSING
 from tools import prs as PR
+from tools.coordinates import coords
 
 ID = "integ_prs_merged"
 KIND = "auto_step"
@@ -30,6 +33,20 @@ REQUIRED_TOOLS = ("gh", "az")
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
 EVIDENCE = (OwnStepData(),)
+
+_CODE_REVIEWS_CHAT = coords.team("code_reviews")
+CONFIG = {
+    "live_chat_id": _CODE_REVIEWS_CHAT["chat"],
+    "live_chat_name": _CODE_REVIEWS_CHAT["name"],
+}
+
+_REPO_LABELS = {
+    "common": "Common",
+    "msal": "MSAL",
+    "broker": "Broker",
+    "authenticator": "Authenticator",
+    "oneauth": "OneAuth",
+}
 
 def _recorded_receipts(context: StepContext) -> dict[tuple[str, str, str], dict]:
     """Extract acknowledged PR receipts keyed by (repo_key, head, base) from `finalize.integ_prs`."""
@@ -151,14 +168,18 @@ def build(context: StepContext):
                     unmerged_links.append(link_obj)
 
     total_expected = len(repos) * 2
-    step_update = StepData({
+    prior_data = thaw(context.evidence.step("finalize", ID).data) or {}
+    next_data = {
         "checked_at": context.clock.iso(),
         "expected_count": total_expected,
         "merged_count": len(merged_items),
         "prs": all_prs,
         "merged_prs": merged_items,
         "unmerged": unmerged_labels,
-    })
+    }
+    if prior_data.get("pr_review_announced_at"):
+        next_data["pr_review_announced_at"] = prior_data["pr_review_announced_at"]
+    step_update = StepData(next_data)
 
     if errors:
         return Blocked(
@@ -186,6 +207,128 @@ def build(context: StepContext):
         links=done_links,
         updates=(step_update,),
     )
+
+
+def _oneauth_pr_entry(context: StepContext) -> dict | None:
+    """Return the opened OneAuth Common ingestion PR from `finalize.oneauth_common_pr` receipts if present."""
+    oa_step = context.evidence.step("finalize", "oneauth_common_pr")
+    if not oa_step or not oa_step.data:
+        return None
+    ops = (thaw(oa_step.data).get("last_write_progress") or {}).get("operations")
+    items = list(ops.values()) if isinstance(ops, Mapping) else (list(ops) if isinstance(ops, list) else [])
+    for op in items:
+        if not isinstance(op, Mapping):
+            continue
+        desc = op.get("descriptor") if isinstance(op.get("descriptor"), Mapping) else op
+        if desc.get("kind") not in ("oneauth.create", "oneauth.reuse"):
+            continue
+        target = desc.get("target") or {}
+        receipt = op.get("receipt") or {}
+        url = str(receipt.get("url") or op.get("candidate") or "").strip()
+        num = receipt.get("id")
+        if url.startswith("http") or num:
+            return {
+                "repo": "oneauth",
+                "kind": "Common Ingestion",
+                "number": num,
+                "url": url,
+                "head": str(target.get("head") or "android/common-ingestion"),
+                "base": str(target.get("base") or "dev"),
+                "state": "open",
+            }
+    return None
+
+
+def _render_pr_review_html(context: StepContext, prs: list[dict]) -> str:
+    """Render Teams-friendly HTML listing all opened release PRs for the Code Reviews chat."""
+    ctx = release_ctx(context) if context.release.ccd else {
+        "month": context.release.target_month or context.release.release_id,
+        "owner": context.release.owner_name or context.release.owner_email or "the release owner",
+    }
+    versions = dict(getattr(context.release, "versions", None) or {})
+    ver_bits = [
+        f"{label} <code>{T.esc(str(versions[k]))}</code>"
+        for k, label in (("common", "Common"), ("msal", "MSAL"), ("broker", "Broker"))
+        if versions.get(k)
+    ]
+    ver_line = f"<p>Release versions: {' · '.join(ver_bits)}</p>" if ver_bits else ""
+
+    rows: list[str] = []
+    for pr in prs:
+        repo_lbl = _REPO_LABELS.get(str(pr.get("repo") or "").lower(), str(pr.get("repo") or "").title())
+        raw_kind = str(pr.get("kind") or "")
+        kind_lbl = "Freeze" if raw_kind == "freeze" else ("Integration" if raw_kind == "integration" else raw_kind)
+        num = pr.get("number")
+        pr_label = f"#{num}" if num else "PR"
+        url = str(pr.get("url") or "").strip()
+        link_html = (
+            f'<a href="{T.esc(url)}">{T.esc(repo_lbl)} {T.esc(kind_lbl)} {T.esc(pr_label)}</a>'
+            if url.startswith("http")
+            else f"<b>{T.esc(repo_lbl)} {T.esc(kind_lbl)} {T.esc(pr_label)}</b>"
+        )
+        head, base = str(pr.get("head") or ""), str(pr.get("base") or "")
+        branch_txt = f" (<code>{T.esc(head)}</code> → <code>{T.esc(base)}</code>)" if head and base else ""
+        rows.append(f"  <li>{link_html}{branch_txt}</li>")
+
+    title_month = T.esc(str(ctx.get("month") or context.release.release_id))
+    rel_id = T.esc(str(context.release.release_id))
+    owner = T.esc(str(ctx.get("owner") or "the release owner"))
+    return (
+        f"<p><b>Android {title_month} Release ({rel_id}) — Release PRs Ready for Review</b></p>\n"
+        f"{ver_line}\n"
+        "<p>Hi team, all release PRs have been created and are ready for review and merge:</p>\n"
+        "<ul>\n"
+        + "\n".join(rows)
+        + "\n</ul>\n"
+        f"<p>Thanks,<br>{owner}</p>"
+    )
+
+
+def pending_notifications(context: StepContext) -> list[dict]:
+    """Return the one-time Code Reviews Teams notification spec once release PRs are created.
+
+    Routes to the 'Code reviews' Teams chat in `prod` and to the release owner (`self`) in `test`.
+    Idempotent via `pr_review_announced_at` + the `notification_deliveries` ledger.
+    """
+    integ = context.evidence.step("finalize", "integ_prs")
+    if integ.status != "done":
+        return []
+    rec = context.evidence.step("finalize", ID)
+    data = thaw(rec.data) if rec and rec.data else {}
+    if data.get("pr_review_announced_at"):
+        return []
+
+    prs = [dict(p) for p in (data.get("prs") or ()) if isinstance(p, Mapping)]
+    if not prs:
+        return []
+    if not any(str(p.get("state") or "").lower() != "merged" for p in prs):
+        return []
+
+    oa_pr = _oneauth_pr_entry(context)
+    if oa_pr:
+        prs.append(oa_pr)
+
+    logical_id = f"pr-review:{context.release.release_id}"
+    full_id = f"{logical_id}:teams"
+    existing_rec = (context.evidence.notification_deliveries or {}).get(full_id)
+    if isinstance(existing_rec, Mapping) and existing_rec.get("status") in ("sent", "uncertain"):
+        return []
+
+    chat_id, target_note, banner = resolve_chat_target(
+        context,
+        CONFIG["live_chat_id"],
+        CONFIG["live_chat_name"],
+        team_key="code_reviews",
+    )
+    html = _render_pr_review_html(context, prs)
+    return [{
+        "id": logical_id,
+        "tool": "workiq_send_chat_message",
+        "payload": {"chatId": chat_id, "content": banner + html, "contentType": "html"},
+        "until_flag": "pr_review_announced_at",
+        "stamp": ["pr_review_announced_at"],
+        "summary": f"Post release PR review links ({len(prs)} PRs) to {target_note}",
+    }]
 
 
 def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
@@ -224,13 +367,13 @@ def remediation_hint(release_id: str, reason: str, *, connector_error: bool = Fa
     )
 
 KNOWLEDGE = {
-    "summary": "Verify all 8 freeze and release-integration PRs are merged before publishing release notes.",
+    "summary": "Post release PR links to the 'Code reviews' Teams chat and verify all 8 PRs are merged.",
     "what": (
-        "Checks via `gh pr` and `az repos pr` that both the Freeze PR (`working/release/<v> -> release/<v>`) "
+        "Once `integ_prs` finishes creating the release PRs, Auto-Drain posts a one-time Teams message "
+        "listing all PR links to the 'Code reviews' chat (redirected to the Release Owner in Test Profile), "
+        "then polls `gh pr` and `az repos pr` until both the Freeze PR (`working/release/<v> -> release/<v>`) "
         "and the Release-Integration PR (`release-integration/<v> -> dev|working`) are merged across all "
-        "four release repositories (`common`, `msal`, `broker`, `authenticator`). The Release Orchestrator's "
-        "`Publish GitHub Release Notes` stage runs `git diff --quiet origin/working/release/<v> origin/release/<v>` "
-        "and fails if Freeze PRs are still open.\n"
+        "four release repositories (`common`, `msal`, `broker`, `authenticator`).\n"
     ),
     "who": (
         "Checked automatically by Release Console. While PRs remain open, this step blocks with "
