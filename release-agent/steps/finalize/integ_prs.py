@@ -383,36 +383,36 @@ KNOWLEDGE = {'summary': 'Auto-open the 8 release integration/freeze PRs across t
             'Orchestrator reached the GitHub release-notes gate and captured the final build '
             'outputs. It independently confirms every required source and target branch exists '
             'before offering the checked write preview.\n',
- 'who': 'Release Orchestrator does the work (an agent step). The release owner reviews the preview and '
-        'triggers the write. One shared PBI is created and referenced (AB#<id>) in every PR '
-        'body.\n',
+ 'who': 'Automated by Release Console (Auto-Drain) — creates one shared ADO PBI (referenced via '
+        '`AB#<id>` on GitHub/GHE PRs and `WIClose: <PBI URL>` on Authenticator ADO PRs), syncs '
+        'clean `release-integration/*` branches, and opens all 8 PRs hands-free.\n',
  'where': ['common: github.com/AzureAD/microsoft-authentication-library-common-for-android',
            'msal: github.com/AzureAD/microsoft-authentication-library-for-android',
            'broker: msft.ghe.com/security/ad-accounts-for-android',
            'authenticator: msazure/One AD-MFA-phonefactor-phoneApp-android (target = working)'],
- 'how': 'Preview first: `create-integration-prs --release <id>` prints the full plan (per '
-        'repo: branch existence, existing-vs-new PR, and the RI edit analysis — commits '
-        'behind, build.gradle files to revert, remaining human conflicts) and writes NOTHING. '
-        'When it looks right, run `create-integration-prs --release <id> --execute` to create '
-        'the PBI, edit the RI branches, and open the PRs. Idempotent: an existing open PR '
-        'head->base is reused (labels ensured), never duplicated. Labels: skip-coverage-check '
-        'and changelog:none on all github/GHE PRs; common also gets Skip-Consumers-Check. '
-        'Authenticator ADO PRs include `WIClose: <PBI URL>`. Rehearse safely with '
-        "`step_defaults` (`versions`/`branches`/`repos`/`pbi`).\n",
- 'consequences': '--execute is a WRITE: it creates a real PBI, PUSHES commits to the '
-                 'release-integration branches (fast-forward only, never force), and opens '
-                 'real PRs on github.com, GitHub Enterprise, and Azure DevOps. RI editing runs '
-                 'in an isolated git worktree so your local checkouts are untouched, and a PR '
-                 'is never opened when unresolved non-build.gradle conflicts remain.\n',
+ 'how': 'Runs automatically once `orchestrator_finalization` completes. Applies '
+        '`skip-coverage-check` and `changelog:none` on all GitHub/GHE PRs (plus '
+        '`Skip-Consumers-Check` on `common`), and includes `WIClose: <PBI URL>` on Authenticator '
+        'ADO PRs. Existing open `head -> base` PRs are reused idempotently (labels ensured). '
+        'If interrupted or blocked, click **Retry Step** (or **Resume & Reconcile Execution**) — '
+        'saved receipts prevent duplicating already-created PRs or PBIs.\n',
+ 'consequences': 'Creates one shared ADO PBI, pushes merged/Gradle-reverted commits to clean '
+                 '`release-integration/*` branches (CAS `--force-with-lease`, never overwriting '
+                 'concurrent edits), and opens real PRs on github.com, GHE, and Azure DevOps. '
+                 'All Git operations run in an isolated bare object database so local checkouts '
+                 'stay untouched. If an RI branch has a non-Gradle conflict, auto-push is skipped '
+                 'for that branch and the PR is still opened with a conflict warning banner.\n',
  'faqs': [{'q': 'Why does it revert build.gradle?',
            'a': 'The RI branch is cut from the working-release branch, so it carries the '
                 "release's PINNED build.gradle. dev/working must stay DYNAMIC, so the step "
                 "restores the target's build.gradle and transfers only the version bump + "
                 'changelog.'},
           {'q': 'What if there are real conflicts?',
-           'a': 'build.gradle conflicts are auto-resolved to the target. Any other conflict '
-                "HOLDS that one PR (it isn't opened) and is surfaced so a person can resolve "
-                'it, then rerun.'},
+           'a': 'Gradle, submodule, and standard `changelog.txt` conflicts are resolved '
+                'deterministically. For any other conflicting file, auto-push is skipped on that '
+                'branch (so no code is ever guessed or overwritten), all 8 PRs are still opened, '
+                'and the conflicted PR includes a warning banner listing the files to resolve '
+                'before merging.'},
           {'q': 'Will it duplicate a PR I already opened?',
            'a': 'No. It looks for an open PR with the same head->base first and reuses it '
                 '(just ensuring labels).'}]}

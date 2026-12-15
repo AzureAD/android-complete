@@ -60,7 +60,7 @@ phases:
       - { id: native_auth_signoff, depends_on: [notify_native_auth] }
 
   - id: finalize
-    name: "Finalize & Publish"
+    name: "Finalize & Publish SDKs (MSAL, Common, Broker)"
     depends_on: [bug_bash]
     steps:
       - { id: remove_rc_tags_gate, depends_on: [bug_bash.distribute_tests, bug_bash.bugbash_updates, bug_bash.native_auth_signoff] }
@@ -74,7 +74,7 @@ phases:
       - { id: final_status_email, depends_on: [release_announcement] }
 
   - id: rollout_start
-    name: "Rollout Start"
+    name: "Authenticator Rollout Start"
     depends_on: [finalize]
     steps:
       - { id: identify_auth_build, depends_on: [finalize.integ_prs_merged] }

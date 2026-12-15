@@ -116,7 +116,7 @@ def reconcile_approval(context: StepContext) -> tuple[bool, str]:
 
 KNOWLEDGE = {'summary': "Sign off Bug Bash & approve the Release Orchestrator's parked 'Remove RC Tags' gate — "
             'triggers final publish.',
- 'what': 'Single transition barrier from Phase 3 (`Test / Bug Bash`) into Phase 4 (`Finalize & Publish`). '
+ 'what': 'Single transition barrier from Phase 3 (`Test / Bug Bash`) into Phase 4 (`Finalize & Publish SDKs (MSAL, Common, Broker)`). '
          'Once manual Broker, Native Auth, and Authenticator test suites are executed or triaged, '
          'any Authenticator ECS automation failures are reviewed, and Native Auth has signed off, '
          "approving this gate signs off Bug Bash and submits the real ADO manual approval on the "
@@ -144,12 +144,11 @@ KNOWLEDGE = {'summary': "Sign off Bug Bash & approve the Release Orchestrator's 
                 'you have ruled on any failed automation triage cases, approving this gate '
                 'completes Bug Bash sign-off and unparks `Remove RC Tags` in one step.'},
           {'q': 'What exactly happens when I approve?',
-           'a': "Release Orchestrator submits the ADO approval on the orchestrator's 'Remove RC Tags' stage. "
+           'a': "Release Console submits the ADO approval on the orchestrator's 'Remove RC Tags' stage. "
                 'The orchestrator then removes RC tags and publishes: internal artifacts to '
-                'the ADO Maven feed, MSAL/Common to Maven Central, creates '
-                'release-integration/<version> branches, updates the pipeline variables '
-                '(MSAL-PROD-Version, MSAL-PROD-BRANCH, Broker-PROD-Version), and prints GitHub '
-                'PR compare links.'},
+                'the ADO Maven feed, MSAL/Common/Common4j to Maven Central, creates '
+                'release-integration/<version> branches, and updates the pipeline variables '
+                '(MSAL-PROD-Version, MSAL-PROD-BRANCH, Broker-PROD-Version).'},
           {'q': 'Is it reversible?',
            'a': 'No — it publishes to Maven Central and GitHub. Treat approval as the point of '
                 'no return; deny to hold if the RC verification or bug bash left anything '

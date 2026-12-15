@@ -175,27 +175,31 @@ KNOWLEDGE = {'summary': 'Ingest the published final Common version into OneAuth 
          '(com.microsoft.identity:common maven version in deps/cgmanifest.json), the '
          "deps/README.md 'MSAL Android Common' table row, and a new '(Android) Ingest "
          "AndroidCommon <ver>' CHANGELOG.md bullet — then opens a PR into `dev`.\n",
- 'who': 'Release Owner previews the exact 4-file OneAuth version-bump diff and clicks **Approve & Execute** '
-        'in Release Console to push the branch and open the PR into `dev`.\n',
+ 'who': 'Automated by Release Console (Auto-Drain) — computes the exact merge and 4-file bump '
+        'in an isolated Git object database, pushes `android/common-ingestion`, and opens the PR '
+        'into `dev` hands-free.\n',
  'where': ['repo: OneAuth — office.visualstudio.com/OneAuth/_git/OneAuth',
            'branch: android/common-ingestion -> dev'],
- 'how': 'Click **Preview** to inspect the exact 4-file version bump computed in an isolated Git workspace '
-        '(`libs.versions.toml`, `deps/cgmanifest.json`, `deps/README.md`, `CHANGELOG.md`), then click '
-        '**Approve & Execute** to push `android/common-ingestion` and open the PR into OneAuth `dev`. '
-        'If merge conflicts occur or push access is blocked, update those 4 files manually in OneAuth, '
-        'open the PR into `dev`, and mark this step completed manually.\n',
- 'consequences': 'A real WRITE to OneAuth: the reviewed merge/version-bump commit on '
-                 'android/common-ingestion and a PR into dev. Exact repository/tip/content '
-                 'checks protect the write; conflicts and uncertain results remain held for '
-                 'owner recovery, never a forced merge.\n',
+ 'how': 'Runs automatically once `orchestrator_finalization` completes, computing the merge and '
+        '4-file bump (`libs.versions.toml`, `deps/cgmanifest.json`, `deps/README.md`, '
+        '`CHANGELOG.md`) in an isolated Git workspace without touching your working tree. '
+        'Bump-only conflicts on those 4 managed files auto-resolve losslessly against `dev`. '
+        'If a non-bump conflict occurs or push access is blocked, resolve it in OneAuth and click '
+        '**Retry Step** (or open the PR manually and use **Mark Completed Manually**).\n',
+ 'consequences': 'A real WRITE to OneAuth: pushes the reviewed merge + version-bump commit to '
+                 '`android/common-ingestion` and opens/reuses the PR into `dev`. Exact repository, '
+                 'branch-tip, and content checks protect the write; non-bump conflicts hold for '
+                 'human resolution (never force-merged).\n',
  'faqs': [{'q': 'Why merge dev into the ingestion branch instead of fast-forwarding?',
            'a': 'android/common-ingestion is a long-lived staging branch that can diverge from '
-                'dev. The checked planner computes the exact merge in an isolated local Git '
-                'object database and preserves its history; it never requests an unreviewed '
-                'server-side merge.'},
+                'dev. The planner computes the exact merge in an isolated local Git object '
+                'database and preserves its history; it never requests an unreviewed server-side '
+                'merge.'},
           {'q': 'What version does it write?',
            'a': 'state.versions.common — the final non-RC Common version for this release. '
                 'The changelog line also references state.versions.msal.'},
           {'q': 'What if the merge conflicts?',
-           'a': 'The step holds (attention) and surfaces it — a human resolves the '
-                'dev->ingestion merge, then re-runs. Release Orchestrator never force-merges.'}]}
+           'a': 'If the conflict is only a prior AndroidCommon version bump on one of the 4 '
+                'managed files (such as `deps/README.md`), it resolves deterministically against '
+                '`dev` and re-applies the new version. Any non-bump edit or other conflicting '
+                'file holds for human resolution, then resumes cleanly on **Retry Step**.'}]}

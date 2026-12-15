@@ -269,15 +269,12 @@ KNOWLEDGE = {'summary': "Post the release-complete announcement to the 'General'
            'a': 'state.versions — populated at Phase 2 by build_verify.orchestrator_health '
                 'from the orchestrator run tags. The announcement shows Common/MSAL/Broker '
                 '(the authenticator branch is stored too but not shown in this SDK table).'},
-          {'q': 'Why not WorkIQ like the other Teams messages?',
-           'a': 'WorkIQ can only REPLY to an existing channel message; a brand-new channel '
-                'post requires the microsoft_teams MCP (SendMessageToChannel). The 1:1/group '
-                'chat reminders use WorkIQ; this channel announcement uses microsoft_teams.'},
+          {'q': 'How is the channel announcement delivered?',
+           'a': 'Release Console posts a root channel thread via Agency Teams MCP '
+                '(`SendMessageToChannel`) in Prod Profile, and redirects to your Notes to Self '
+                'chat (`SendMessageToSelf`) with plain-text CC names in Test Profile.'},
           {'q': 'Does the cc line @-tag CP/Intune, LTW, OneAuth, Native Auth?',
-           'a': "Those are Teams TAGS, and the microsoft_teams tool can't @-mention a tag (it "
-                "maps the id to an unknown user). So instead the step @-mentions the tags' "
-                'MEMBERS as individual users — maintained by hand in '
-                'config/announcement_cc.yaml ({name,email} per group). Controlled by '
-                '`teams.announcement_cc_mode` in `config/environment.yaml`: '
-                "'mention' (`prod` default), 'self' (ping only self_email), or "
-                "'off' (`test` default, plain text); `cc_members` overrides the registry."}]}
+           'a': 'Teams group tags cannot be @-mentioned directly via MCP, so the step @-mentions '
+                'their individual members listed in `config/announcement_cc.yaml`. In Test '
+                'Profile, names render as plain text (`announcement_cc_mode: off`) so nobody is '
+                'pinged; in Prod Profile, each member is @-mentioned.'}]}

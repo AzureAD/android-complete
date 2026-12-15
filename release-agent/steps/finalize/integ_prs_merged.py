@@ -376,13 +376,14 @@ KNOWLEDGE = {
         "four release repositories (`common`, `msal`, `broker`, `authenticator`).\n"
     ),
     "who": (
-        "Checked automatically by Release Console. While PRs remain open, this step blocks with "
-        "direct clickable links so the release owner can review/merge them, and re-checks "
-        "automatically on subsequent Auto-Drain ticks.\n"
+        "Automated by Release Console (Auto-Drain) — posts PR review links once to the 'Code reviews' "
+        "Teams chat (or your Notes to Self chat in Test Profile) and keeps polling merge status while "
+        "reviewers approve and merge.\n"
     ),
     "how": (
-        "Open each remaining Freeze or Release-Integration PR linked in the live evidence above "
-        "(across Common, MSAL, Broker, and Authenticator), get approvals and complete/merge them, "
-        "then click **Rerun Step** to unlock the Publish GitHub Release Notes gate.\n"
+        "Open each remaining Freeze or Release-Integration PR from **7. Release PRs** (top card) or "
+        "**Latest Activity** above, resolve any conflicts, get approvals, and merge them. Auto-Drain "
+        "re-checks automatically and unlocks automated GitHub release-notes publishing once all 8 PRs "
+        "are merged (or click **▶ Drain Ready Steps** to re-check immediately).\n"
     ),
 }

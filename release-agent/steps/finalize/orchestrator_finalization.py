@@ -182,10 +182,12 @@ KNOWLEDGE = {'summary': 'Monitor final orchestration until the Publish GitHub Re
             'immediately) and bind to the stable YAML stage identifier '
             "`PublishGitHubReleaseNotes`, whose display name is 'Publish GitHub Release "
             "Notes'.\n",
- 'who': 'The release-agent performs the read-only Azure Pipelines checks automatically.',
- 'how': 'While the target gate or required tags are not ready, the step remains in progress. '
-        'After 8 hours it escalates once to the release owner and continues polling. A failed '
-        'orchestrator stage or final MRWP blocks Phase 4 for investigation.\n',
+ 'who': 'Automated by Release Console (Auto-Drain) — read-only Azure Pipelines checks.',
+ 'how': 'While the target stage or Final1 build tag is not ready, the step stays in a waiting '
+        'state and polls every 2 hours during scheduled Auto-Drain (clicking **▶ Drain Ready '
+        'Steps** or **Retry Step** checks live ADO immediately). After 8 hours it alerts the '
+        'release owner once and keeps polling. A failed orchestrator stage or Final1 MRWP '
+        'blocks Phase 4 for investigation.\n',
  'consequences': 'It stores state.pipeline_runs.final with orchestrator_run_id, mrwp_run_id, '
                  'and resolved_at. Authenticator build/version capture happens later in Phase '
                  '5 (`rollout_start.identify_auth_build`). It cannot approve the pipeline, '

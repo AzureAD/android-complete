@@ -1,4 +1,4 @@
-# Reference — Phase 5 (Rollout Start)
+# Reference — Phase 5 (Authenticator Rollout Start)
 
 Use `task` for one requested operation and `next` only for explicit release
 progression. Release progression does not require background automations or unrelated

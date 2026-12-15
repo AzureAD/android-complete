@@ -88,7 +88,7 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 
 ---
 
-## Phase 4 — `finalize` (Finalize & Publish · 10 steps)
+## Phase 4 — `finalize` (Finalize & Publish SDKs (MSAL, Common, Broker) · 9 steps)
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|
@@ -104,7 +104,7 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 
 ---
 
-## Phase 5 — `rollout_start` (Rollout Start · 8 steps)
+## Phase 5 — `rollout_start` (Authenticator Rollout Start · 8 steps)
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|

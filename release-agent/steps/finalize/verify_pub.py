@@ -215,19 +215,19 @@ KNOWLEDGE = {'summary': 'Verify MSAL / Common / Common4j are live on Maven Centr
          "present -> done; missing while `PublishExternal` is running or succeeded -> in-progress "
          "(poll); missing after `PublishExternal` failed/canceled/skipped -> blocked immediately "
          'with a link to the Release Orchestrator run; Maven Central network error -> blocked.\n',
- 'who': 'Release Orchestrator (an agent step) — read-only anonymous HTTPS to Maven Central, plus '
-        'read-only ADO `PublishExternal` stage inspection when artifacts are still 404.',
+ 'who': 'Automated by Release Console (Auto-Drain) — anonymous HTTPS checks to Maven Central, '
+        'plus read-only ADO `PublishExternal` stage inspection when artifacts return 404.',
  'where': ['Common4j: https://repo1.maven.org/maven2/com/microsoft/identity/common4j/',
            'Common:   https://repo1.maven.org/maven2/com/microsoft/identity/common/',
            'MSAL:     https://repo1.maven.org/maven2/com/microsoft/identity/client/msal/'],
- 'how': "Runs automatically and re-checks on a poll. It HEADs each artifact's per-version .pom "
+ 'how': "Runs automatically and re-checks on a poll. It HEADs each artifact's per-version `.pom` "
         '(200 = live, 404 = not yet). When any artifact returns 404, it inspects the Release '
         "Orchestrator's `PublishExternal` ('Publish to Maven Central') stage: a failed, canceled, "
-        'or skipped stage blocks immediately so publishing failures are never hidden behind '
-        'endless 404 polling, while an in-progress or succeeded stage polls until Maven Central '
-        'propagates. The search.maven.org UI can lag ~a day — the repo1 direct links above update '
-        'within hours and are what this step checks. Rehearse via `step_defaults` (`results`, '
-        '`publish_stage`, and `versions`).\n',
+        'or skipped stage blocks immediately with a direct link to the ADO build, while an '
+        'in-progress or succeeded stage polls until Maven Central propagates (note: '
+        '`search.maven.org` can lag ~a day, whereas the direct `repo1.maven.org` links checked '
+        'here update within hours). If `PublishExternal` failed, fix and retry that stage in ADO '
+        'then click **Retry Step** (or **Skip Step** in a non-publishing rehearsal).\n',
  'links': [{'name': 'Publish to Maven Central (internal checklist)',
             'url': 'https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/internal-release-checklist/publish-to-maven-central'}],
  'faqs': [{'q': "Why does it stay 'waiting' for a while?",
