@@ -1016,6 +1016,132 @@ def test_four_archetype_step_classification_and_contract_write_rpc(monkeypatch):
         assert "record-bugbash-chat" in calls[2] and "--auto" in calls[2]
 
 
+def test_board_snapshot_aligns_structured_remediation_with_available_actions():
+    """Blocked Phase-4 steps expose structured co-located remediation specs whose inline
+    `actions` are strictly filtered by `available_actions` and never mislabel domain
+    failures (such as merge conflicts or failed ADO stages) as connector issues."""
+    st = _signed_state(release_id="2026-12-07", ccd="2026-12-07")
+    st.set_step("finalize", "verify_pub", StepState(
+        status="blocked",
+        note="verify_pub: Release Orchestrator stage 'Publish to Maven Central' (PublishExternal) completed with result='failed'",
+        links=[{"name": "Release Orchestrator #1737120 (Publish to Maven Central)",
+                "url": "https://identitydivision.visualstudio.com/Engineering/_build/results?buildId=1737120"}],
+    ))
+    st.set_step("finalize", "integ_prs", StepState(
+        status="blocked",
+        note="integ_prs: Merge conflicts require human resolution: .pipelines/app.yml",
+    ))
+    st.set_step("finalize", "oneauth_common_pr", StepState(
+        status="blocked",
+        note="oneauth_common_pr: Merge conflicts require separate human resolution: deps/README.md",
+    ))
+    st.set_step("finalize", "integ_prs_merged", StepState(
+        status="blocked",
+        note="integ_prs_merged: 2 of 8 release PR(s) not yet merged",
+        links=[{"name": "msal freeze PR #12 (open)", "url": "https://github.com/AzureAD/msal/pull/12"}],
+    ))
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 14))
+    snap = board_view.build_board_snapshot(orch)
+    p4 = next(p for p in snap["phases"] if p["id"] == "finalize")
+    by_p4 = {s["id"]: s for s in p4["steps"]}
+
+    vp_rem = by_p4["verify_pub"]["remediation"]
+    assert vp_rem["category"] == "pipeline_stage_failed"
+    assert "PublishExternal" in vp_rem["headline"]
+    assert len(vp_rem["steps"]) >= 2
+    vp_ids = [a["id"] for a in vp_rem["actions"]]
+    assert vp_ids == ["open_link", "retry_step", "diagnose_ai"]
+    assert "buildId=1737120" in vp_rem["actions"][0]["url"]
+    assert set(vp_ids).issubset(set(by_p4["verify_pub"]["available_actions"]))
+
+    ip_rem = by_p4["integ_prs"]["remediation"]
+    assert ip_rem["category"] == "merge_conflict"
+    assert "External dependency" not in ip_rem["system"]
+    assert [a["id"] for a in ip_rem["actions"]] == ["retry_step", "diagnose_ai"]
+    assert set(a["id"] for a in ip_rem["actions"]).issubset(set(by_p4["integ_prs"]["available_actions"]))
+
+    oa_rem = by_p4["oneauth_common_pr"]["remediation"]
+    assert oa_rem["category"] == "merge_conflict"
+    assert "External dependency" not in oa_rem["system"]
+    assert [a["id"] for a in oa_rem["actions"]] == ["retry_step", "diagnose_ai"]
+
+    im_rem = by_p4["integ_prs_merged"]["remediation"]
+    assert im_rem["category"] == "prs_unmerged"
+    assert [a["id"] for a in im_rem["actions"]] == ["open_link", "retry_step"]
+    assert im_rem["actions"][0]["url"] == "https://github.com/AzureAD/msal/pull/12"
+
+
+def test_board_snapshot_top_card_release_prs_tracks_open_and_merged():
+    """Top card #8 (`release_prs`) projects all PR receipts from `finalize.integ_prs` +
+    `finalize.oneauth_common_pr` and overlays live OPEN / MERGED states from `integ_prs_merged`."""
+    st = _signed_state(release_id="2026-12-07", ccd="2026-12-07")
+    st.set_step("finalize", "integ_prs", StepState(
+        status="done",
+        data={
+            "last_write_progress": {
+                "operations": [
+                    {
+                        "descriptor": {
+                            "kind": "integration.create",
+                            "target": {"key": "common", "head": "working/release/0.045.3325", "base": "release/0.045.3325"},
+                        },
+                        "receipt": {"id": "3397", "url": "https://github.com/AzureAD/common/pull/3397"},
+                    },
+                    {
+                        "descriptor": {
+                            "kind": "integration.create",
+                            "target": {"key": "common", "head": "release-integration/0.045.3325", "base": "dev"},
+                        },
+                        "receipt": {"id": "3398", "url": "https://github.com/AzureAD/common/pull/3398"},
+                    },
+                    {
+                        "descriptor": {
+                            "kind": "integration.create",
+                            "target": {"key": "authenticator", "head": "working-release/2026/12/08", "base": "release/2026/12/08"},
+                        },
+                        "receipt": {"id": "18333850", "url": "https://msazure.visualstudio.com/One/_git/auth/pullrequest/18333850"},
+                    },
+                ]
+            }
+        },
+    ))
+    st.set_step("finalize", "integ_prs_merged", StepState(
+        status="blocked",
+        data={
+            "prs": [
+                {"repo": "common", "kind": "freeze", "number": "3397", "url": "https://github.com/AzureAD/common/pull/3397", "state": "merged"},
+                {"repo": "common", "kind": "integration", "number": "3398", "url": "https://github.com/AzureAD/common/pull/3398", "state": "open"},
+                {"repo": "authenticator", "kind": "freeze", "number": "18333850", "url": "https://msazure.visualstudio.com/One/_git/auth/pullrequest/18333850", "state": "open"},
+            ]
+        },
+    ))
+    st.set_step("finalize", "oneauth_common_pr", StepState(
+        status="done",
+        data={
+            "last_write_progress": {
+                "operations": [
+                    {
+                        "descriptor": {
+                            "kind": "oneauth.create",
+                            "target": {"head": "android/common-ingestion", "base": "dev"},
+                        },
+                        "receipt": {"id": "59001", "url": "https://office.visualstudio.com/OneAuth/_git/OneAuth/pullrequest/59001"},
+                    }
+                ]
+            }
+        },
+    ))
+    snap = board_view.build_board_snapshot(Orchestrator(CONFIG, st, as_of=date(2026, 12, 14)))
+    card = snap["top_cards"]["release_prs"]
+    assert card["total"] == 4 and card["merged"] == 1 and card["open"] == 3
+    assert card["chip"] == {"text": "1/4 Merged · 3 Open", "tone": "warn"}
+    by_pair = {(i["repo"], i["kind"]): i for i in card["items"]}
+    assert by_pair[("common", "freeze")]["state"] == "MERGED" and by_pair[("common", "freeze")]["tone"] == "ok"
+    assert by_pair[("common", "integration")]["state"] == "OPEN" and by_pair[("common", "integration")]["tone"] == "warn"
+    assert by_pair[("authenticator", "freeze")]["url"].endswith("/18333850")
+    assert by_pair[("oneauth", "oneauth")]["state"] == "OPEN" and by_pair[("oneauth", "oneauth")]["label"] == "OneAuth · OPEN"
+
+
 
 
 

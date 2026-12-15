@@ -1037,6 +1037,7 @@ export class ReleasesController {
     const c5 = tc.bug_bash_suites || {};
     const c6 = tc.sdk_versions || { items: [] };
     const c7 = tc.play_rollout || { rings: [] };
+    const c8 = tc.release_prs || { items: [] };
 
     const renderPrimaryLink = (primary, url) => {
       const txt = escapeHtml(primary || '—');
@@ -1145,6 +1146,21 @@ export class ReleasesController {
           ${(c7.rings || [])
             .map((r) => `<span class="ring-pill ${escapeHtml(r.state || 'pending')}">${escapeHtml(r.label)}</span>`)
             .join('')}
+        </div>
+      </div>
+
+      <!-- 8. Release PRs -->
+      <div class="artifact-tile">
+        <div class="artifact-label">
+          <span>8. ${escapeHtml(c8.title || 'Release PRs')}</span>
+          <span class="mini-chip ${chipToneClass(c8.chip?.tone)}">${escapeHtml(c8.chip?.text || 'Pending')}</span>
+        </div>
+        <div class="artifact-sub pr-chips-grid" style="margin-top:5px;gap:4px">
+          ${
+            Array.isArray(c8.items) && c8.items.length > 0
+              ? c8.items.map((pr) => renderLaneChip(pr)).join('')
+              : `<span>${escapeHtml(c8.sub || 'Awaiting Phase 4')}</span>`
+          }
         </div>
       </div>
     `;
@@ -2586,25 +2602,109 @@ export class ReleasesController {
           `;
         }
         const tools = Array.isArray(msg.tools) ? msg.tools : [];
+        const fmtDur = (ms) => {
+          const secs = Math.max(0, Math.floor((ms || 0) / 1000));
+          if (secs < 60) return `${secs}s`;
+          const m = Math.floor(secs / 60);
+          const s = String(secs % 60).padStart(2, '0');
+          return `${m}:${s}`;
+        };
         let toolsHtml = '';
-        if (msg.streaming && tools.length) {
-          const latestTool = tools[tools.length - 1];
-          const fullTitle = String(latestTool.rawTitle || latestTool.title || 'Running tool…').trim();
-          const shortTitle = this._formatToolPillTitle(latestTool);
+        if (msg.streaming) {
+          const nowMs = Date.now();
+          const turnStart = Number(msg.startedAt) || nowMs;
+          const phaseLabel = msg.phaseLabel || (tools.length ? 'Running tool…' : 'Analyzing…');
+          const thoughtRaw = String(msg.thoughtText || '').trim();
+          const thoughtLines = thoughtRaw
+            ? thoughtRaw
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean)
+            : [];
+          const thoughtSnippet = thoughtLines.length
+            ? thoughtLines.slice(-2).join(' ').slice(-220)
+            : '';
+
+          const hiddenCount = Math.max(0, tools.length - 6);
+          const visibleTools = tools.slice(-6);
+          const toolRowsHtml = visibleTools
+            .map((t) => {
+              const isDone = t.status === 'completed';
+              const isFail = t.status === 'failed' || t.status === 'error';
+              const icon = isDone
+                ? '<span class="acp-act-ok">✔</span>'
+                : isFail
+                  ? '<span class="acp-act-err">✖</span>'
+                  : '<span class="btn-spinner" aria-hidden="true"></span>';
+              const fullTitle = String(t.rawTitle || t.title || 'Running tool…').trim();
+              const shortTitle = this._formatToolPillTitle(t);
+              const tStart = Number(t.startedAt) || turnStart;
+              const tElapsed = isDone || isFail
+                ? fmtDur((Number(t.finishedAt) || nowMs) - tStart)
+                : fmtDur(nowMs - tStart);
+              const durAttr = !isDone && !isFail ? ` data-acp-tool-start="${tStart}"` : '';
+              const outSnippet = t.outputSnippet
+                ? `<div class="acp-act-out">${escapeHtml(t.outputSnippet)}</div>`
+                : '';
+              return `
+                <div class="acp-act-row ${isDone ? 'done' : isFail ? 'fail' : 'running'}" title="${escapeHtml(fullTitle)}">
+                  <div class="acp-act-row-main">
+                    ${icon}
+                    <span class="acp-act-title">${escapeHtml(shortTitle)}</span>
+                    <span class="acp-act-dur"${durAttr}>${escapeHtml(tElapsed)}</span>
+                  </div>
+                  ${outSnippet}
+                </div>
+              `;
+            })
+            .join('');
+
           toolsHtml = `
-            <div class="acp-tools-live" title="${escapeHtml(fullTitle)}">
-              <span class="btn-spinner" aria-hidden="true"></span>
-              <span class="acp-tools-live-label">${escapeHtml(shortTitle)}</span>
-              <span class="acp-tools-live-count">(${tools.length})</span>
+            <div class="acp-activity-panel">
+              <div class="acp-activity-head">
+                <span class="btn-spinner" aria-hidden="true"></span>
+                <span class="acp-activity-phase">${escapeHtml(phaseLabel)}</span>
+                ${
+                  tools.length
+                    ? `<span class="acp-activity-meta">${tools.length} step${tools.length === 1 ? '' : 's'}</span>`
+                    : ''
+                }
+                <span class="acp-activity-timer" data-acp-turn-start="${turnStart}">${escapeHtml(
+                  fmtDur(nowMs - turnStart)
+                )}</span>
+              </div>
+              ${
+                thoughtSnippet
+                  ? `<div class="acp-thought-live">${escapeHtml(thoughtSnippet)}</div>`
+                  : ''
+              }
+              ${
+                visibleTools.length
+                  ? `<div class="acp-act-list">
+                      ${
+                        hiddenCount > 0
+                          ? `<div class="acp-act-earlier">… ${hiddenCount} earlier tool call${
+                              hiddenCount === 1 ? '' : 's'
+                            } completed</div>`
+                          : ''
+                      }
+                      ${toolRowsHtml}
+                    </div>`
+                  : ''
+              }
             </div>
           `;
-        } else if (!msg.streaming && tools.length) {
+        } else if (tools.length) {
           const chips = tools
             .map((t) => {
               const cls = t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'danger' : 'active';
               const fullTitle = String(t.rawTitle || t.title || 'tool').trim();
               const shortTitle = this._formatToolPillTitle(t);
-              return `<span class="mini-chip ${cls} acp-tool-chip" title="${escapeHtml(fullTitle)}">${escapeHtml(shortTitle)}</span>`;
+              const dur =
+                t.startedAt && t.finishedAt ? ` (${fmtDur(t.finishedAt - t.startedAt)})` : '';
+              return `<span class="mini-chip ${cls} acp-tool-chip" title="${escapeHtml(fullTitle)}">${escapeHtml(
+                shortTitle + dur
+              )}</span>`;
             })
             .join('');
           toolsHtml = `
@@ -2617,11 +2717,7 @@ export class ReleasesController {
         const extracted = !msg.streaming && msg.text
           ? this._extractConsoleActions(msg.text)
           : { cleanText: msg.text || '', actions: [] };
-        const bodyHtml = extracted.cleanText
-          ? renderMarkdown(extracted.cleanText)
-          : msg.streaming && !tools.length
-            ? '<div class="acp-tools-live"><span class="btn-spinner" aria-hidden="true"></span><span>Thinking…</span></div>'
-            : '';
+        const bodyHtml = extracted.cleanText ? renderMarkdown(extracted.cleanText) : '';
         const chatActionsHtml = extracted.actions.length
           ? `<div class="acp-action-cards">${extracted.actions
               .map((act, idx) => {
@@ -2678,7 +2774,7 @@ export class ReleasesController {
 
   _renderTaskGuideCard(
     know,
-    { keyLabel = '', fallbackWhat = '', fallbackHow = '', isManualOrGate = false } = {}
+    { keyLabel = '', fallbackWhat = '', fallbackHow = '', isManualOrGate = false, collapsed = false } = {}
   ) {
     const summary = know?.summary || '';
     const what = know?.what || fallbackWhat || '';
@@ -2722,13 +2818,7 @@ export class ReleasesController {
       : '';
 
     const howLabel = isManualOrGate ? 'How to complete this step' : 'If blocked — manual fallback';
-
-    return `
-      <div class="card guide-card">
-        <div class="card-title">
-          <span>📖 Task Guide &amp; Instructions</span>
-          ${keyLabel ? `<span style="font-family:var(--font-mono);font-size:10.5px">${escapeHtml(keyLabel)}</span>` : ''}
-        </div>
+    const bodyHtml = `
         ${summary ? `<div class="guide-summary">${escapeHtml(summary)}</div>` : ''}
         ${
           what && what.trim() !== summary.trim()
@@ -2760,6 +2850,27 @@ export class ReleasesController {
         ${linksHtml}
         ${faqsHtml}
         <div class="guide-footer">Stuck or seeing an unexpected result? Click <strong>✨ AI Assistance</strong> in the top bar.</div>
+    `;
+
+    if (collapsed) {
+      return `
+        <details class="card guide-card guide-card-collapsed">
+          <summary class="guide-card-summary">
+            <span>📖 Reference SOP &amp; Happy-Path Guide</span>
+            ${keyLabel ? `<span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted)">${escapeHtml(keyLabel)}</span>` : ''}
+          </summary>
+          <div style="margin-top:10px">${bodyHtml}</div>
+        </details>
+      `;
+    }
+
+    return `
+      <div class="card guide-card">
+        <div class="card-title">
+          <span>📖 Task Guide &amp; Instructions</span>
+          ${keyLabel ? `<span style="font-family:var(--font-mono);font-size:10.5px">${escapeHtml(keyLabel)}</span>` : ''}
+        </div>
+        ${bodyHtml}
       </div>
     `;
   }
@@ -3243,48 +3354,117 @@ export class ReleasesController {
         `
         : '';
 
-    // Diagnosis card (shown when blocked or when deterministic/AI diagnosis exists)
+    // Unified Action Required card (merges AI Diagnosis + 🛠 Remediation + inline 1-click actions)
     const diag = step.diagnosis;
-    const diagHtml = diag
-      ? `
-        <div class="card danger-card">
-          <div class="card-title" style="color:#fca5a5">
-            <span>🩺 Root-Cause Diagnosis (${escapeHtml(diag.source || 'deterministic')})</span>
-            <span class="mini-chip danger">${escapeHtml(diag.failure_nature || diag.confidence || 'blocker')}</span>
-          </div>
-          <div style="font-weight:650;margin-bottom:4px">${escapeHtml(diag.headline || '')}</div>
-          <div style="font-size:12.5px;color:#e2e8f0;margin-bottom:6px">${escapeHtml(diag.root_cause || '')}</div>
-          ${
-            Array.isArray(diag.evidence) && diag.evidence.length
-              ? `<div class="preview-box" style="margin-top:6px">${diag.evidence
-                  .map((b) => `• ${escapeHtml(b)}`)
-                  .join('\n')}</div>`
-              : ''
-          }
-          ${
-            Array.isArray(diag.recommended_actions) && diag.recommended_actions.length
-              ? `<div style="margin-top:8px;font-size:12px;color:#cbd5e1">
-                  <strong>Recommended:</strong> ${diag.recommended_actions.map((a) => escapeHtml(a)).join(' · ')}
-                </div>`
-              : ''
-          }
-        </div>
-      `
-      : '';
-
-    // Remediation card
+    const hasRichDiag = Boolean(diag && diag.source !== 'ai_unavailable' && (diag.headline || diag.root_cause));
     const remed = step.remediation;
-    const remedHtml =
-      remed && (remed.system || remed.how_to_fix)
-        ? `
+    const remedActions = Array.isArray(remed?.actions) ? remed.actions : [];
+    const aiDiagnosePrompt = `Diagnose why release ${this.activeReleaseId} step ${stepKey} (${step.name}) is blocked and provide the exact recovery action — read-only, do not mutate state.`;
+
+    const renderActionButton = (act) => {
+      if (!act || !act.id) return '';
+      if (act.id === 'open_link' && act.url) {
+        return `<a class="btn btn-sm" href="${escapeHtml(act.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(act.label || '↗ Open Link')}</a>`;
+      }
+      if (act.id === 'retry_step') {
+        return `<button type="button" class="btn btn-primary btn-sm" data-remed-retry-step="1">${escapeHtml(act.label || '↻ Retry Step')}</button>`;
+      }
+      if (act.id === 'preview_write') {
+        return `<button type="button" class="btn btn-primary btn-sm" data-step-preview-write="1">${escapeHtml(act.label || '👁 Preview Action Plan')}</button>`;
+      }
+      if (act.id === 'queue_auth_ui_tests') {
+        return `<button type="button" class="btn btn-primary btn-sm" data-queue-auth-ui="1">${escapeHtml(act.label || '🚀 Queue Auth UI Tests (444678)')}</button>`;
+      }
+      if (act.id === 'set_ccd') {
+        return `<button type="button" class="btn btn-primary btn-sm" data-open-set-ccd="1">${escapeHtml(act.label || '📅 Change CCD')}</button>`;
+      }
+      if (act.id === 'bind_chat') {
+        return `<button type="button" class="btn btn-primary btn-sm" data-bind-chat-auto="1">${escapeHtml(act.label || '🔗 Verify Live Chat & Bind')}</button>`;
+      }
+      if (act.id === 'diagnose_ai') {
+        return `<button type="button" class="btn btn-ai btn-sm" data-run-skill="release-orchestrator" data-skill-phase="${escapeHtml(phase.id)}" data-skill-step="${escapeHtml(step.id)}" data-skill-prompt="${escapeHtml(aiDiagnosePrompt)}">${escapeHtml(act.label || '🩺 Diagnose with AI')}</button>`;
+      }
+      return '';
+    };
+
+    const formatInlineText = (raw) =>
+      escapeHtml(String(raw || ''))
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+    const inlineActionsHtml = remedActions.length
+      ? `<div class="remed-actions">${remedActions.map(renderActionButton).filter(Boolean).join('')}</div>`
+      : '';
+    const cardHasAiCta = remedActions.some((a) => a && a.id === 'diagnose_ai');
+
+    const manualOverrideDetailsHtml = (topRule = false) => `
+      <details style="${
+        topRule
+          ? 'margin-top:10px;padding-top:8px;border-top:1px solid var(--border-subtle)'
+          : 'margin-top:4px'
+      }">
+        <summary style="cursor:pointer;font-size:11.5px;color:var(--text-muted);user-select:none">
+          Advanced: Manual Override / Skip Step
+        </summary>
+        <div class="form-row" style="margin-top:8px">
+          <input id="ownerOverrideNoteInput" class="input" placeholder="Audit note / skip reason..." />
+          <button type="button" class="btn btn-sm" data-step-complete-manual="1">✓ Mark Completed Manually</button>
+          <button type="button" class="btn btn-sm" data-step-skip="1">⏭ Skip Step</button>
+        </div>
+      </details>
+    `;
+
+    const buildActionRequiredCard = (embedOverride = false) => {
+      const overrideInside = embedOverride ? manualOverrideDetailsHtml(true) : '';
+      if (hasRichDiag) {
+        return `
+          <div class="card danger-card">
+            <div class="card-title" style="color:#fca5a5">
+              <span>🩺 Action Required · Diagnosis (${escapeHtml(diag.source || 'deterministic')})</span>
+              <span class="mini-chip danger">${escapeHtml(diag.failure_nature || diag.confidence || 'blocker')}</span>
+            </div>
+            <div style="font-weight:650;margin-bottom:4px">${formatInlineText(diag.headline || '')}</div>
+            <div style="font-size:12.5px;color:#e2e8f0;margin-bottom:6px">${formatInlineText(diag.root_cause || '')}</div>
+            ${
+              Array.isArray(diag.evidence) && diag.evidence.length
+                ? `<div class="preview-box" style="margin-top:6px">${diag.evidence
+                    .map((b) => `• ${escapeHtml(b)}`)
+                    .join('\n')}</div>`
+                : ''
+            }
+            ${
+              Array.isArray(diag.recommended_actions) && diag.recommended_actions.length
+                ? `<ol class="remed-steps">${diag.recommended_actions
+                    .map((a) => `<li>${formatInlineText(a)}</li>`)
+                    .join('')}</ol>`
+                : ''
+            }
+            ${inlineActionsHtml}
+            ${overrideInside}
+          </div>
+        `;
+      }
+      if (remed && (remed.headline || remed.how_to_fix || (Array.isArray(remed.steps) && remed.steps.length))) {
+        const remedSteps = Array.isArray(remed.steps) ? remed.steps.filter(Boolean) : [];
+        const headline = remed.headline || remed.how_to_fix || '';
+        return `
           <div class="card remed-card">
             <div class="card-title" style="color:var(--warning)">
-              <span>🛠 Remediation Hint${remed.system ? ` · ${escapeHtml(remed.system)}` : ''}</span>
+              <span>🛠 Action Required${remed.system ? ` · ${formatInlineText(remed.system)}` : ''}</span>
             </div>
-            <div style="font-size:12.5px;color:#fef3c7">${escapeHtml(remed.how_to_fix || '')}</div>
+            ${headline ? `<div class="remed-headline">${formatInlineText(headline)}</div>` : ''}
+            ${
+              remedSteps.length
+                ? `<ol class="remed-steps">${remedSteps.map((s) => `<li>${formatInlineText(s)}</li>`).join('')}</ol>`
+                : ''
+            }
+            ${inlineActionsHtml}
+            ${overrideInside}
           </div>
-        `
-        : '';
+        `;
+      }
+      return '';
+    };
 
     // Unified 4-Archetype Step Controls (approval_gate | checked_write | human_action | automated)
     const thresholdBlocked = Boolean(
@@ -3307,7 +3487,7 @@ export class ReleasesController {
     const showFridayInput = supportsManagerOverride && (isFridayLocal || previewNeedsFridayApproval);
 
     const blockedAiCtaHtml =
-      step.status === 'blocked'
+      step.status === 'blocked' && !cardHasAiCta
         ? `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 11px;margin-bottom:10px;border-radius:var(--radius-sm);border:1px solid rgba(129,140,248,0.42);background:rgba(49,46,129,0.24)">
             <div style="font-size:12px;color:#e0e7ff">
@@ -3319,9 +3499,7 @@ export class ReleasesController {
               data-run-skill="release-orchestrator"
               data-skill-phase="${escapeHtml(phase.id)}"
               data-skill-step="${escapeHtml(step.id)}"
-              data-skill-prompt="${escapeHtml(
-                `Diagnose why release ${this.activeReleaseId} step ${stepKey} (${step.name}) is blocked and provide the exact recovery action — read-only, do not mutate state.`
-              )}"
+              data-skill-prompt="${escapeHtml(aiDiagnosePrompt)}"
             >🩺 Diagnose &amp; Fix with AI Assistance</button>
           </div>
         `
@@ -3469,10 +3647,12 @@ export class ReleasesController {
       }
     }
 
-    // Upfront Task Guide & Instructions (`step.knowledge`)
+    // Context-aware Task Guide & Instructions (`step.knowledge`): collapsed when blocked so recovery flows directly into Step Actions
+    const isBlocked = step.status === 'blocked';
     const knowledgeHtml = this._renderTaskGuideCard(step.knowledge, {
       keyLabel: stepKey,
       isManualOrGate: Boolean(step.is_gate || step.is_human || !step.auto_drainable),
+      collapsed: isBlocked,
     });
     const transitionHtml = this._renderStepTransitionCard(phase, step);
 
@@ -3584,6 +3764,11 @@ export class ReleasesController {
         `
         : '';
 
+    const embedOverrideInActionCard = Boolean(
+      isBlocked && !isFinished && !specificControlsHtml && !blockedAiCtaHtml && (hasRichDiag || remed)
+    );
+    const actionRequiredHtml = buildActionRequiredCard(embedOverrideInActionCard);
+
     this.els.inspectorContent.innerHTML = `
       <div class="inspector-header">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
@@ -3596,14 +3781,13 @@ export class ReleasesController {
       </div>
 
       ${rcReportCardHtml}
-      ${diagHtml}
-      ${remedHtml}
+      ${actionRequiredHtml}
       ${transitionHtml}
       ${evidenceCardHtml}
-      ${knowledgeHtml}
+      ${isBlocked ? '' : knowledgeHtml}
 
       ${
-        isFinished
+        isFinished || embedOverrideInActionCard
           ? ''
           : `
             <div class="card">
@@ -3615,30 +3799,18 @@ export class ReleasesController {
               ${specificControlsHtml}
 
               ${
-                !specificControlsHtml && !blockedAiCtaHtml
+                !specificControlsHtml && !blockedAiCtaHtml && !isBlocked
                   ? `<div class="toolbar-hint" style="margin-bottom:6px">
                       This automated step runs hands-free via Auto-Drain (or <strong>▶ Drain Ready Steps</strong> once its prerequisites complete).
                     </div>`
                   : ''
               }
 
-              <details style="${
-                specificControlsHtml || blockedAiCtaHtml
-                  ? 'margin-top:10px;padding-top:8px;border-top:1px solid var(--border-subtle)'
-                  : 'margin-top:4px'
-              }">
-                <summary style="cursor:pointer;font-size:11.5px;color:var(--text-muted);user-select:none">
-                  Advanced: Manual Override / Skip Step
-                </summary>
-                <div class="form-row" style="margin-top:8px">
-                  <input id="ownerOverrideNoteInput" class="input" placeholder="Audit note / skip reason..." />
-                  <button type="button" class="btn btn-sm" data-step-complete-manual="1">✓ Mark Completed Manually</button>
-                  <button type="button" class="btn btn-sm" data-step-skip="1">⏭ Skip Step</button>
-                </div>
-              </details>
+              ${manualOverrideDetailsHtml(Boolean(specificControlsHtml || blockedAiCtaHtml))}
             </div>
           `
       }
+      ${isBlocked ? knowledgeHtml : ''}
     `;
   }
 
@@ -4447,7 +4619,7 @@ export class ReleasesController {
     if (existing) existing.remove();
 
     const actionSelector =
-      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-step-drain-now], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-dist-refresh], button[data-dist-select-all], button[data-bind-chat-auto], button[data-bind-chat-link], button[data-step-send-update-now], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip], input[data-dist-toggle-upn], .inspector-scroll input.input, .inspector-scroll select.input, .inspector-scroll textarea.input';
+      'button[data-gate-rerun], button[data-gate-attest], button[data-gate-resolve], button[data-open-set-ccd], button[data-remed-retry-step], button[data-step-drain-now], button[data-rc-recover-step], button[data-queue-auth-ui], button[data-dist-refresh], button[data-dist-select-all], button[data-bind-chat-auto], button[data-bind-chat-link], button[data-step-send-update-now], button[data-step-approve-gate], button[data-step-deny-gate], button[data-step-preview-write], button[data-step-execute-write], button[data-step-record-human], button[data-step-complete-manual], button[data-step-skip], input[data-dist-toggle-upn], .inspector-scroll input.input, .inspector-scroll select.input, .inspector-scroll textarea.input';
     for (const el of container.querySelectorAll(actionSelector)) {
       el.disabled = Boolean(busy);
     }
@@ -4677,10 +4849,38 @@ export class ReleasesController {
       tools: [],
       modelId: modelId || selectedModel || '',
       streaming: true,
+      startedAt: Date.now(),
+      phaseLabel: 'Starting session…',
+      thoughtText: '',
     };
     thread.messages.push(assistantMsg);
     this._persistCopilotThreads();
     this._renderCopilotThread();
+
+    const fmtElapsed = (ms) => {
+      const secs = Math.max(0, Math.floor((ms || 0) / 1000));
+      if (secs < 60) return `${secs}s`;
+      return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+    };
+    const tickTimer = setInterval(() => {
+      const nowMs = Date.now();
+      const logEl = this.els.acpLog;
+      if (logEl) {
+        for (const el of logEl.querySelectorAll('[data-acp-turn-start]')) {
+          const s = Number(el.getAttribute('data-acp-turn-start'));
+          if (Number.isFinite(s) && s > 0) el.textContent = fmtElapsed(nowMs - s);
+        }
+        for (const el of logEl.querySelectorAll('[data-acp-tool-start]')) {
+          const s = Number(el.getAttribute('data-acp-tool-start'));
+          if (Number.isFinite(s) && s > 0) el.textContent = fmtElapsed(nowMs - s);
+        }
+      }
+      if (this.els.acpActiveSkill) {
+        this.els.acpActiveSkill.textContent = `${assistantMsg.phaseLabel || 'Running…'} · ${fmtElapsed(
+          nowMs - assistantMsg.startedAt
+        )}`;
+      }
+    }, 1000);
 
     try {
       const res = await fetch(`/api/releases/${encodeURIComponent(this.activeReleaseId)}/skill-run`, {
@@ -4737,35 +4937,79 @@ export class ReleasesController {
             if (Array.isArray(payload.mcpIds)) {
               assistantMsg.mcpLabel = payload.mcpIds.length ? payload.mcpIds.join(', ') : 'none';
             }
+            assistantMsg.phaseLabel = 'Analyzing release context…';
             thread.lastContextKey = ctx.contextKey;
             this._renderCopilotThread();
           } else if (evtName === 'session_switched' && payload.sessionId) {
             thread.sessionId = payload.sessionId;
             this.activeSkillSessionId = payload.sessionId;
+            assistantMsg.phaseLabel = 'Switched to long-context session…';
             if (payload.modelId) {
               assistantMsg.modelId = payload.modelId;
               if (this.els.acpModelSelect) {
                 this.els.acpModelSelect.value = payload.modelId;
               }
             }
+            this._renderCopilotThread();
+          } else if (evtName === 'thought') {
+            assistantMsg.phaseLabel = 'Analyzing…';
+            assistantMsg.thoughtText = `${assistantMsg.thoughtText || ''}${payload.text || ''}`.slice(-1200);
+            this._renderCopilotThread();
           } else if (evtName === 'chunk') {
+            assistantMsg.phaseLabel = 'Writing response…';
             assistantMsg.text += payload.text || '';
             this._renderCopilotThread();
           } else if (evtName === 'tool_call') {
-            assistantMsg.tools.push({
-              id: payload.toolCallId,
-              title: payload.title || 'tool',
-              rawTitle: payload.rawTitle || payload.title || 'tool',
-              kind: payload.kind || 'other',
-              status: payload.status || 'running',
-            });
+            const nowMs = Date.now();
+            assistantMsg.phaseLabel = `Running ${this._formatToolPillTitle({
+              title: payload.title,
+              rawTitle: payload.rawTitle,
+            })}`;
+            const existing = payload.toolCallId
+              ? assistantMsg.tools.find((t) => t.id === payload.toolCallId)
+              : null;
+            if (existing) {
+              if (payload.title) existing.title = payload.title;
+              if (payload.rawTitle) existing.rawTitle = payload.rawTitle;
+              if (payload.status) existing.status = payload.status;
+            } else {
+              assistantMsg.tools.push({
+                id: payload.toolCallId || `tool-${nowMs}-${assistantMsg.tools.length}`,
+                title: payload.title || 'tool',
+                rawTitle: payload.rawTitle || payload.title || 'tool',
+                kind: payload.kind || 'other',
+                status: payload.status || 'running',
+                startedAt: nowMs,
+                finishedAt: null,
+                outputSnippet: '',
+              });
+            }
             this._renderCopilotThread();
           } else if (evtName === 'tool_call_update') {
             const found = assistantMsg.tools.find((t) => t.id === payload.toolCallId);
-            if (found && payload.status) found.status = payload.status;
+            if (found) {
+              if (payload.title && (!found.title || found.title === 'Tool execution')) {
+                found.title = payload.title;
+              }
+              if (payload.status) {
+                found.status = payload.status;
+                if (payload.status === 'completed' || payload.status === 'failed' || payload.status === 'error') {
+                  found.finishedAt = Date.now();
+                  assistantMsg.phaseLabel = 'Processing tool output…';
+                }
+              }
+              if (payload.output) {
+                const firstLine = String(payload.output)
+                  .split(/\r?\n/)
+                  .map((l) => l.trim())
+                  .find(Boolean);
+                if (firstLine) found.outputSnippet = firstLine.slice(0, 140);
+              }
+            }
             this._renderCopilotThread();
           } else if (evtName === 'done') {
             assistantMsg.streaming = false;
+            assistantMsg.thoughtText = '';
             if (payload.reportUrl) {
               assistantMsg.text += `\n\n**[📄 Open Generated HTML Report](${window.location.origin}${payload.reportUrl})**`;
             }
@@ -4777,6 +5021,7 @@ export class ReleasesController {
             this.els.acpActiveSkill.textContent = 'Idle';
           } else if (evtName === 'error') {
             assistantMsg.streaming = false;
+            assistantMsg.thoughtText = '';
             assistantMsg.text += `\n\n> **Error:** ${payload.message || 'Copilot request failed'}`;
             this._renderCopilotThread();
             this.els.acpActiveSkill.textContent = 'Error';
@@ -4785,6 +5030,7 @@ export class ReleasesController {
       }
     } catch (err) {
       assistantMsg.streaming = false;
+      assistantMsg.thoughtText = '';
       if (err?.name === 'AbortError' || abortController.signal.aborted) {
         assistantMsg.text = assistantMsg.text
           ? `${assistantMsg.text}\n\n*(⏹ Stopped by user)*`
@@ -4796,7 +5042,9 @@ export class ReleasesController {
       }
       this._renderCopilotThread();
     } finally {
+      clearInterval(tickTimer);
       assistantMsg.streaming = false;
+      assistantMsg.thoughtText = '';
       thread.updatedAt = new Date().toISOString();
       this._persistCopilotThreads();
       this.skillStreaming = false;
@@ -5624,6 +5872,33 @@ export class ReleasesController {
       const { phase, step } = sel;
       const stepKey = step.key || `${phase.id}.${step.id}`;
       const cacheKey = `${this.activeReleaseId}:${stepKey}`;
+
+      // Retry blocked step directly from unified Action Required card
+      const remedRetryBtn = e.target.closest('[data-remed-retry-step]');
+      if (remedRetryBtn) {
+        this.setOutputConsoleOpen(true);
+        if (step.write_command) {
+          await this.runAction(
+            'rerun_step',
+            {
+              phase: phase.id,
+              step: step.id,
+              reason: 'Retried from Release Console Action Required card',
+              auto_drain: true,
+            },
+            `Retried ${stepKey}`,
+            { triggerBtn: remedRetryBtn, busyLabel: `Retrying ${stepKey}…` }
+          );
+        } else {
+          await this.runAction(
+            'retry_step',
+            { phase: phase.id, step: step.id, auto_drain: true },
+            `Retried ${stepKey}`,
+            { triggerBtn: remedRetryBtn, busyLabel: `Retrying ${stepKey}…` }
+          );
+        }
+        return;
+      }
 
       // Drain Ready Steps directly from a ready step's transition card
       const drainNowBtn = e.target.closest('[data-step-drain-now]');

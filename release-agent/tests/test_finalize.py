@@ -742,6 +742,75 @@ def test_release_announcement_cc_grouped_by_team():
     assert {m["id"] for m in mentions} == {"nichbop@microsoft.com", "yuxin@microsoft.com"}
 
 
+def test_prs_decode_output_handles_utf8_and_windows_cp1252_em_dash(monkeypatch):
+    """Windows az.cmd emits cp1252 bytes (0x97 for '—'); _decode_output preserves UTF-8 and falls back cleanly."""
+    from tools import prs as PR
+    monkeypatch.setattr(PR.locale, "getpreferredencoding", lambda do_setlocale=False: "cp1252")
+    expected = '{"System.Title": "Android 2026-12-07 release \u2014 integration PRs"}'
+    assert PR._decode_output(expected.encode("utf-8")) == expected
+    assert PR._decode_output(expected.encode("cp1252")) == expected
+
+
+def test_az_create_pr_sends_multiline_utf8_body_via_json_file(monkeypatch):
+    """az_create_pr uses az rest --body @file so multiline descriptions are never truncated by Windows cmd.exe."""
+    import json as _json
+    from pathlib import Path
+    from tools import prs as PR
+    captured = {}
+
+    def fake_run(args, cwd=None, timeout=120):
+        body_arg = args[args.index("--body") + 1]
+        assert body_arg.startswith("@")
+        captured["payload"] = _json.loads(Path(body_arg[1:]).read_text(encoding="utf-8"))
+        return 0, '{"pullRequestId": 999}', ""
+
+    monkeypatch.setattr(PR, "_run", fake_run)
+    ok, url, detail = PR.az_create_pr(
+        "https://msazure.visualstudio.com/", "One", "AD-MFA",
+        "working-release/2026/12/08", "release/2026/12/08",
+        "Working/release/2026/12/08", "## authenticator \u2014 Freeze\n\nAB#3852055\n",
+    )
+    assert ok and url.endswith("/pullrequest/999") and detail == ""
+    assert captured["payload"]["description"] == "## authenticator \u2014 Freeze\n\nAB#3852055\n"
+    assert "workItemRefs" not in captured["payload"]
+
+
+def test_cross_org_ado_pbi_detection():
+    from steps.finalize import _git_write_plans as WP
+    assert WP._is_cross_org_ado_pbi("https://msazure.visualstudio.com/", "https://identitydivision.visualstudio.com") is True
+    assert WP._is_cross_org_ado_pbi("https://dev.azure.com/msazure/", "https://identitydivision.visualstudio.com") is True
+    assert WP._is_cross_org_ado_pbi("https://identitydivision.visualstudio.com/", "https://dev.azure.com/identitydivision") is False
+    assert WP._is_cross_org_ado_pbi("https://example.test/org/", "https://identitydivision.visualstudio.com") is False
+
+
+def test_canonical_pr_body_strips_ado_ai_description_footer():
+    from steps.finalize import _git_write_plans as WP
+    base = "## authenticator \u2014 Freeze\n\nAB#3852055\n\n### What this PR does\nMerge."
+    with_bot = base + "\n\n----\n#### AI description  (iteration 1)\n#### PR Classification\nCI/CD build configuration fix"
+    assert WP._canonical_pr_body(with_bot) == WP._canonical_pr_body(base)
+    assert WP._canonical_pr_title("Working/release/0.045.3325, Fixes AB#3852055") == "Working/release/0.045.3325"
+    assert WP._canonical_pr_title("Release integration/0.045.3325 [AB#3852055]") == "Release integration/0.045.3325"
+
+
+def test_az_find_open_pr_fetches_full_description_when_list_truncates_at_400_chars(monkeypatch):
+    """az repos pr list truncates description at 400 chars; az_find_open_pr hydrates full body via pr show."""
+    import json as _json
+    from tools import prs as PR
+    full_body = "x" * 650
+
+    def fake_run(args, cwd=None, timeout=60):
+        if "list" in args:
+            return 0, _json.dumps([{"pullRequestId": 123, "title": "T", "description": full_body[:400]}]), ""
+        if "show" in args:
+            return 0, _json.dumps({"pullRequestId": 123, "title": "T", "description": full_body}), ""
+        raise AssertionError(f"unexpected args: {args}")
+
+    monkeypatch.setattr(PR, "_run", fake_run)
+    ok, pr, detail = PR.az_find_open_pr("https://msazure.visualstudio.com/", "One", "AD-MFA", "h", "b")
+    assert ok and detail == "" and pr["body"] == full_body
+
+
+
 
 
 def test_release_announcement_cc_mode_self_pings_only_you():
@@ -1486,24 +1555,24 @@ def test_finalize_phase_dependency_graph_matches_approved_10_step_flow():
     assert list(deps.keys()) == [
         "remove_rc_tags_gate",
         "orchestrator_finalization",
+        "verify_pub",
         "integ_prs",
+        "oneauth_common_pr",
         "integ_prs_merged",
         "publish_notes_gate",
-        "verify_pub",
         "verify_release_notes",
-        "oneauth_common_pr",
         "release_announcement",
         "final_status_email",
     ]
     assert deps == {
         "remove_rc_tags_gate": ["bug_bash.distribute_tests", "bug_bash.bugbash_updates", "bug_bash.native_auth_signoff"],
         "orchestrator_finalization": ["remove_rc_tags_gate"],
+        "verify_pub": ["orchestrator_finalization"],
         "integ_prs": ["orchestrator_finalization"],
+        "oneauth_common_pr": ["orchestrator_finalization"],
         "integ_prs_merged": ["integ_prs"],
         "publish_notes_gate": ["integ_prs_merged"],
-        "verify_pub": ["orchestrator_finalization"],
         "verify_release_notes": ["publish_notes_gate"],
-        "oneauth_common_pr": ["orchestrator_finalization"],
         "release_announcement": ["verify_pub", "verify_release_notes", "oneauth_common_pr"],
         "final_status_email": ["release_announcement"],
     }

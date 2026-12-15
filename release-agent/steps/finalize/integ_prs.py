@@ -308,14 +308,69 @@ def render_preview(p) -> str:
         lines.append(f"\nNOT READY — missing: {', '.join(p['missing'])}")
     return "\n".join(lines)
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    import re as _re
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "merge conflict" in low or "human conflict" in low:
+        m = _re.search(
+            r"(?:Merge conflicts require human resolution|Human conflicts):\s*([^\[\n]+?)(?:\s*\[([^:\]]+):\s*([^\]]+)\])?\s*$",
+            reason or "",
+        )
+        files = m.group(1).strip() if m else ""
+        repo = m.group(2).strip() if (m and m.group(2)) else ""
+        branch_pair = m.group(3).strip() if (m and m.group(3)) else ""
+        head_branch = branch_pair.split("->", 1)[0].strip() if "->" in branch_pair else "release-integration/*"
+        file_ref = f"`{files}`" if files else "a non-Gradle file"
+        target_ref = (
+            f"**{repo}** (`{branch_pair.replace('->', '→')}`)"
+            if repo and branch_pair else "one of the `release-integration/*` branches"
+        )
+        return RemediationSpec(
+            category="merge_conflict",
+            system="Release-Integration Git Merge Conflict",
+            headline=f"{target_ref} has a non-Gradle merge conflict on {file_ref}.",
+            steps=(
+                f"Click **Retry Step** to open all 8 PRs now — clean repos auto-sync, and {repo or 'the conflicted repo'}'s PR opens with a conflict warning banner so you can resolve {file_ref} directly on the PR.",
+                f"Or resolve {file_ref} on `{head_branch}` first, push, and click **Retry Step**.",
+            ),
+            recommended_actions=("retry_step", "diagnose_ai"),
+        )
+    if "missing release version" in low or "no versions" in low:
+        return RemediationSpec(
+            category="missing_versions",
+            system="Release Version State",
+            headline="Release versions are missing from release state.",
+            steps=(
+                "Verify Phase 2 `orchestrator_health` populated `state.versions` for Common, MSAL, Broker, and Authenticator.",
+                "Click **Retry Step** once versions are present.",
+            ),
+            recommended_actions=("retry_step", "diagnose_ai"),
+        )
+    return RemediationSpec(
+        category="domain_blocker",
+        system="Release Integration PR Automation",
+        headline="Could not plan or create all 8 Freeze and Release-Integration PRs.",
+        steps=(
+            "Review the failure reason in **Latest Activity** below (or click **Diagnose with AI**).",
+            "Resolve the issue and click **Retry Step**.",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+    )
+
+
 KNOWLEDGE = {'summary': 'Auto-open the 8 release integration/freeze PRs across the 4 repos (2 per repo).',
  'what': 'Once `orchestrator_finalization` succeeds, this step opens 2 PRs per repo for '
          'common, msal, broker, and authenticator — (A) FREEZE working/release/<v> -> '
          "release/<v>, and (B) INTEGRATION release-integration/<v> -> dev (or 'working' for "
          'authenticator). For the integration PRs it also brings the RI branch up to date with '
          'the target and REVERTS build.gradle so the target stays dynamic (only version + '
-         'changelog transfer); if a non-build.gradle conflict remains it HOLDS that PR for a '
-         'human.\n',
+         'changelog transfer); if a non-build.gradle conflict remains on one repo, auto-sync '
+         'is skipped for that branch while all PRs are still opened with a conflict warning '
+         'banner for human resolution.\n',
  'trigger': 'Runs only after `orchestrator_finalization` verifies that the Release '
             'Orchestrator reached the GitHub release-notes gate and captured the final build '
             'outputs. It independently confirms every required source and target branch exists '

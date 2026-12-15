@@ -1,4 +1,4 @@
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
@@ -1714,6 +1714,15 @@ export class ReleaseBridge extends EventEmitter {
       try {
         proc.stdin.end();
       } catch {}
+      if (process.platform === 'win32' && Number.isInteger(proc.pid) && proc.pid > 0) {
+        try {
+          spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+            timeout: 5000,
+          });
+        } catch {}
+      }
       try {
         proc.kill();
       } catch {}

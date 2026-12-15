@@ -20,9 +20,11 @@ does not decide dry-run, the caller does.
 from __future__ import annotations
 
 import json
+import locale
 import os
 import shutil
 import subprocess
+import tempfile
 import re
 from pathlib import Path
 from urllib.parse import quote
@@ -37,6 +39,19 @@ _WIN_CLI_FALLBACKS = {
 }
 
 
+def _decode_output(data: bytes | str | None) -> str:
+    if not data:
+        return ""
+    if isinstance(data, str):
+        return data
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        # Windows az.cmd ignores PYTHONUTF8/PYTHONIOENCODING and emits the active ANSI
+        # code page (e.g. cp1252 where em-dash '—' is 0x97).
+        return data.decode(locale.getpreferredencoding(False) or "cp1252", errors="replace")
+
+
 def _run(args, cwd=None, timeout=120):
     """Run a command; return (returncode, stdout, stderr). Never raises."""
     try:
@@ -49,9 +64,8 @@ def _run(args, cwd=None, timeout=120):
                 fallback = _WIN_CLI_FALLBACKS.get(cmd[0].lower())
                 if fallback and os.path.isfile(fallback):
                     cmd[0] = fallback
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
-                           timeout=timeout, encoding="utf-8", errors="replace")
-        return p.returncode, (p.stdout or ""), (p.stderr or "")
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout)
+        return p.returncode, _decode_output(p.stdout), _decode_output(p.stderr)
     except Exception as e:  # noqa: BLE001 — surface as a failed command, not a crash
         return 1, "", f"{type(e).__name__}: {e}"
 
@@ -417,9 +431,23 @@ def az_find_open_pr(org, project, repo, head, base, timeout=60):
         return (False, None, "Ambiguous active PR lookup")
     p = arr[0]
     num = p.get("pullRequestId")
+    body = p.get("description") or ""
+    # Azure DevOps PR list API truncates `description` at 400 chars; fetch full PR via `show`.
+    if num and len(body) >= 399:
+        rc2, out2, _e2 = _run(
+            ["az", "repos", "pr", "show", "--org", org, "--id", str(num), "--output", "json"],
+            timeout=timeout,
+        )
+        if rc2 == 0 and out2:
+            try:
+                full = json.loads(out2)
+                if isinstance(full, dict) and isinstance(full.get("description"), str):
+                    body = full["description"]
+            except json.JSONDecodeError:
+                pass
     url = (f"{org.rstrip('/')}/{project}/_git/{repo}/pullrequest/{num}" if num else None)
     return (True, {"number": num, "url": url, "title": p.get("title"),
-                   "body": p.get("description", "")}, "")
+                   "body": body}, "")
 
 
 def az_pr_merge_state(org, project, repo, head, base, number=None, timeout=60):
@@ -527,16 +555,51 @@ def provider_branch_object_id(repository, name, timeout=60):
     return object_id(found[0])
 
 
+_ADO_RESOURCE_ID = "499b84ac-1321-427f-aa17-267ca6975798"
+
+
 def az_create_pr(org, project, repo, head, base, title, body, work_items=None, timeout=120):
-    """(ok, url, detail) — create an ADO PR. WRITE — only call when not dry-run."""
-    args = ["az", "repos", "pr", "create", "--org", org, "--project", project,
-            "--repository", repo, "--source-branch", head, "--target-branch", base,
-            "--title", title, "--description", body, "--output", "json"]
+    """(ok, url, detail) — create an ADO PR via REST JSON body (avoids Windows cmd.exe
+    newline truncation on multiline --description). WRITE — only call when not dry-run."""
+    src_ref = head if str(head).startswith("refs/") else f"refs/heads/{head}"
+    tgt_ref = base if str(base).startswith("refs/") else f"refs/heads/{base}"
+    payload = {
+        "sourceRefName": src_ref,
+        "targetRefName": tgt_ref,
+        "title": title,
+        "description": body or "",
+    }
     if work_items:
-        args += ["--work-items", str(work_items)]
-    rc, out, e = _run(args, timeout=timeout)
+        wi_list = work_items if isinstance(work_items, (list, tuple)) else [work_items]
+        payload["workItemRefs"] = [{"id": str(w)} for w in wi_list if str(w).strip()]
+    uri = (
+        f"{org.rstrip('/')}/{quote(str(project), safe='')}/_apis/git/repositories/"
+        f"{quote(str(repo), safe='')}/pullrequests?api-version=7.1"
+    )
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", encoding="utf-8", delete=False
+        ) as tf:
+            json.dump(payload, tf, ensure_ascii=False)
+            tmp_path = tf.name
+        args = [
+            "az", "rest", "--method", "post",
+            "--resource", _ADO_RESOURCE_ID,
+            "--uri", uri,
+            "--headers", "Content-Type=application/json; charset=utf-8",
+            "--body", f"@{tmp_path}",
+            "--output", "json",
+        ]
+        rc, out, e = _run(args, timeout=timeout)
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     if rc != 0:
-        return (False, "", e.strip() or "az repos pr create failed")
+        return (False, "", e.strip() or "az rest PR create failed")
     try:
         d = json.loads(out or "{}")
         num = d.get("pullRequestId")

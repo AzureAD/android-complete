@@ -38,18 +38,18 @@ def _recorded_receipts(context: StepContext) -> dict[tuple[str, str, str], dict]
         data = thaw(integ_step.data) if integ_step and integ_step.data else {}
     except Exception:  # noqa: BLE001
         data = {}
-    ops = ((data.get("last_write_progress") or {}).get("operations") or {})
-    if not isinstance(ops, Mapping):
-        return {}
+    ops = (data.get("last_write_progress") or {}).get("operations")
+    items = list(ops.values()) if isinstance(ops, Mapping) else (list(ops) if isinstance(ops, list) else [])
     receipts: dict[tuple[str, str, str], dict] = {}
-    for op in ops.values():
+    for op in items:
         if not isinstance(op, Mapping):
             continue
-        if op.get("kind") not in ("integration.create", "integration.reuse"):
+        desc = op.get("descriptor") if isinstance(op.get("descriptor"), Mapping) else op
+        if desc.get("kind") not in ("integration.create", "integration.reuse"):
             continue
-        target = op.get("target") or {}
+        target = desc.get("target") or {}
         receipt = op.get("receipt") or {}
-        repo_key = str(target.get("repo") or "")
+        repo_key = str(target.get("key") or target.get("repo") or "")
         head = str(target.get("head") or "")
         base = str(target.get("base") or "")
         if repo_key and head and base and isinstance(receipt, Mapping):
@@ -102,6 +102,7 @@ def build(context: StepContext):
             "(expected in state.versions from Phase 2).")
 
     receipts = _recorded_receipts(context)
+    all_prs: list[dict] = []
     merged_items: list[dict] = []
     unmerged_labels: list[str] = []
     unmerged_links: list[dict] = []
@@ -138,6 +139,7 @@ def build(context: StepContext):
                 "head": head,
                 "base": base,
             }
+            all_prs.append(entry)
             link_obj = {"name": f"{repo_key} {pr_kind} PR {pr_tag} ({state})", "url": url} if url else None
             if link_obj:
                 all_links.append(link_obj)
@@ -153,6 +155,7 @@ def build(context: StepContext):
         "checked_at": context.clock.iso(),
         "expected_count": total_expected,
         "merged_count": len(merged_items),
+        "prs": all_prs,
         "merged_prs": merged_items,
         "unmerged": unmerged_labels,
     })
@@ -182,6 +185,41 @@ def build(context: StepContext):
         f"({', '.join(repos)}).",
         links=done_links,
         updates=(step_update,),
+    )
+
+
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    import re as _re
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "not yet merged" in low:
+        m = _re.search(r"(\d+\s+of\s+\d+\s+release PR\(s\)\s+not yet merged)\s*—\s*([^.]+)", reason or "")
+        headline = (
+            f"**{m.group(1)}**: {m.group(2).strip()}."
+            if m else "One or more Freeze or Release-Integration PRs are still open and must merge before publishing GitHub release notes."
+        )
+        return RemediationSpec(
+            category="prs_unmerged",
+            system="Freeze & Release-Integration Pull Requests",
+            headline=headline,
+            steps=(
+                "Open each unmerged PR from the links below, resolve any conflicts, get approvals, and complete the merges.",
+                "Click **Retry Step** once all PRs are merged (Auto-Drain also re-checks automatically).",
+            ),
+            recommended_actions=("open_link", "retry_step"),
+        )
+    return RemediationSpec(
+        category="domain_blocker",
+        system="Pull Request Merge Verification",
+        headline="Could not verify merge state for all Freeze and Release-Integration PRs.",
+        steps=(
+            "Check the repository error in **Latest Activity** below and confirm `gh` / `az` access.",
+            "Click **Retry Step** to re-check PR merge status.",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
     )
 
 KNOWLEDGE = {

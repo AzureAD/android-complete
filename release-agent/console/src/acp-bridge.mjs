@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { resolveAgencyExecutable } from './mcp-inspector.mjs';
 
@@ -295,6 +295,15 @@ export class AgencyAcpBridge extends EventEmitter {
       try {
         proc.stdin.end();
       } catch {}
+      if (process.platform === 'win32' && Number.isInteger(proc.pid) && proc.pid > 0) {
+        try {
+          spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+            timeout: 5000,
+          });
+        } catch {}
+      }
       try {
         proc.kill();
       } catch {}

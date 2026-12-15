@@ -160,6 +160,52 @@ def build(context: StepContext):
     return Done(
         f"All three artifacts are live on Maven Central: {', '.join(published)}.", links=links)
 
+
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    import re as _re
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "publishexternal" in low or "publish to maven central" in low:
+        m_res = _re.search(r"result='([^']+)'", reason or "")
+        m_art = _re.search(r"not live:\s*([^.]+)", reason or "")
+        res_txt = f" (`result={m_res.group(1)}`)" if m_res else ""
+        art_txt = f" — missing: {m_art.group(1).strip()}" if m_art else ""
+        return RemediationSpec(
+            category="pipeline_stage_failed",
+            system="Release Orchestrator — Publish to Maven Central",
+            headline=f"ADO stage `PublishExternal` did not succeed{res_txt}{art_txt}.",
+            steps=(
+                "Click **Open Release Orchestrator** to inspect the failed job under `Publish to Maven Central` (Common4j / Common / MSAL).",
+                "Fix the publishing failure and retry `PublishExternal` in Azure DevOps (or publish via the fallback pipeline), then click **Retry Step**.",
+                "If this is a rehearsal that cannot publish externally, use **Skip Step** under **Manual Override** below.",
+            ),
+            recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+        )
+    if "missing release versions" in low:
+        return RemediationSpec(
+            category="missing_versions",
+            system="Release Version State",
+            headline="Common and MSAL release versions are missing from release state.",
+            steps=(
+                "Confirm Phase 2 `orchestrator_health` captured `state.versions.common` and `state.versions.msal`.",
+                "Click **Retry Step** once versions are populated.",
+            ),
+            recommended_actions=("retry_step", "diagnose_ai"),
+        )
+    return RemediationSpec(
+        category="maven_unreachable",
+        system="Maven Central (repo1.maven.org)",
+        headline="Could not reach Maven Central to verify the published `.pom` files.",
+        steps=(
+            "Check network connectivity to `repo1.maven.org` (or open the Maven Central links below).",
+            "Click **Retry Step** to re-check all three `.pom` URLs.",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+    )
+
 KNOWLEDGE = {'summary': 'Verify MSAL / Common / Common4j are live on Maven Central at the release '
             'versions.',
  'what': "After the orchestrator's publish stages, confirm the three externally-published "

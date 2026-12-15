@@ -110,6 +110,24 @@ def build(context: StepContext):
     return Done(
         f"All three GitHub release notes are published: {', '.join(published)}.", links=links)
 
+
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    return RemediationSpec(
+        category="github_release_check",
+        system="GitHub Release Notes (Broker + MSAL + Common)",
+        headline="Could not confirm published non-draft GitHub releases for all three repositories.",
+        steps=(
+            "Open the linked GitHub / GHE release URLs in Latest Activity to verify the tag exists and is published (not Draft).",
+            "Confirm `PublishGitHubReleaseNotes` succeeded in ADO and `gh auth status` is valid for both github.com and msft.ghe.com.",
+            "Click Retry Step to re-verify.",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+    )
+
 KNOWLEDGE = {'summary': 'Verify the GitHub release notes are published for Broker, MSAL, and Common.',
  'what': "After the 'Publish GitHub Release Notes' gate (publish_notes_gate), the orchestrator "
          'publishes a GitHub release for each library. This step confirms all three exist at '

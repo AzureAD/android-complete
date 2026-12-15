@@ -122,6 +122,50 @@ def build(context: StepContext):
         outbound=True,
     )
 
+
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    import re as _re
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "merge conflict" in low:
+        m = _re.search(r"Merge conflicts[^:]*:\s*(.+)$", reason or "")
+        files = m.group(1).strip() if m else ""
+        file_ref = f"`{files}`" if files else "the listed file(s)"
+        return RemediationSpec(
+            category="merge_conflict",
+            system="OneAuth Git Merge (`android/common-ingestion` ← `dev`)",
+            headline=f"OneAuth merge (`android/common-ingestion` ← `dev`) conflicted on {file_ref}.",
+            steps=(
+                f"Click **Retry Step** first — bump-only conflicts on OneAuth's 4 managed files (like `deps/README.md`) now auto-resolve cleanly against `dev`.",
+                f"If the conflict still holds (non-bump edits exist on `android/common-ingestion`), merge `origin/dev` into `android/common-ingestion`, resolve {file_ref}, push, and click **Retry Step**.",
+            ),
+            recommended_actions=("retry_step", "diagnose_ai"),
+        )
+    if "anchor" in low:
+        return RemediationSpec(
+            category="file_format_changed",
+            system="OneAuth Version-Bump Anchors",
+            headline="One of OneAuth's 4 version-bump files changed layout and no longer matches the expected anchor.",
+            steps=(
+                "Check which file failed in **Latest Activity** (`libs.versions.toml`, `deps/cgmanifest.json`, `deps/README.md`, or `CHANGELOG.md`).",
+                "Open the OneAuth bump PR manually (and record via **Manual Override**), or click **Diagnose with AI**.",
+            ),
+            recommended_actions=("diagnose_ai", "retry_step"),
+        )
+    return RemediationSpec(
+        category="domain_blocker",
+        system="OneAuth Common Ingestion PR",
+        headline="Could not prepare or create the OneAuth AndroidCommon ingestion PR.",
+        steps=(
+            "Review the failure reason in **Latest Activity** below (or click **Diagnose with AI**).",
+            "Resolve the issue in OneAuth and click **Retry Step**.",
+        ),
+        recommended_actions=("retry_step", "diagnose_ai"),
+    )
+
 KNOWLEDGE = {'summary': 'Ingest the published final Common version into OneAuth through an exact checked '
             'PR plan.',
  'what': 'After `orchestrator_finalization` completes, update OneAuth to consume the final '

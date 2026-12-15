@@ -437,6 +437,9 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         "rings": rings,
     }
 
+    # 8. Release PRs (Freeze + Integration PRs + OneAuth PR, with OPEN / MERGED status)
+    card_release_prs = _build_release_prs_card(st)
+
     return {
         "orchestrator_pipeline": card_orchestrator,
         "mrwp": card_mrwp,
@@ -445,6 +448,187 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         "bug_bash_suites": card_bug_bash,
         "sdk_versions": card_versions,
         "play_rollout": card_rollout,
+        "release_prs": card_release_prs,
+    }
+
+
+_PR_REPO_SHORT = {
+    "common": "Common",
+    "msal": "MSAL",
+    "broker": "Broker",
+    "authenticator": "Auth",
+    "oneauth": "OneAuth",
+}
+_PR_REPO_RANK = {"common": 0, "msal": 1, "broker": 2, "authenticator": 3, "oneauth": 4}
+_PR_KIND_RANK = {"freeze": 0, "integration": 1, "oneauth": 2}
+_PR_KIND_SHORT = {"freeze": "F", "integration": "RI", "oneauth": ""}
+
+
+def _build_release_prs_card(st) -> dict[str, Any]:
+    """Project Phase-4 Release PRs and their OPEN / MERGED / CLOSED status from persisted state."""
+    integ_rec = st.get_step("finalize", "integ_prs")
+    merged_rec = st.get_step("finalize", "integ_prs_merged")
+    oneauth_rec = st.get_step("finalize", "oneauth_common_pr")
+
+    by_slot: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _upsert(repo: str, kind: str, *, number: Any = None, url: str = "", state: str = "open", head: str = "", base: str = "") -> None:
+        r_key = str(repo or "").strip().lower()
+        k_key = str(kind or "").strip().lower()
+        if not r_key or not k_key:
+            return
+        slot = (r_key, k_key)
+        cur = by_slot.get(slot) or {
+            "repo": r_key,
+            "kind": k_key,
+            "number": None,
+            "url": "",
+            "state": "open",
+            "head": "",
+            "base": "",
+        }
+        if number is not None and str(number).strip():
+            cur["number"] = str(number).strip()
+        if url:
+            cur["url"] = str(url).strip()
+        if state:
+            cur["state"] = str(state).strip().lower()
+        if head:
+            cur["head"] = str(head).strip()
+        if base:
+            cur["base"] = str(base).strip()
+        by_slot[slot] = cur
+
+    # 1. Seed from `finalize.integ_prs` receipts (`last_write_progress.operations`)
+    integ_data = integ_rec.data if isinstance(integ_rec.data, dict) else {}
+    raw_ops = (integ_data.get("last_write_progress") or {}).get("operations")
+    op_items = list(raw_ops.values()) if isinstance(raw_ops, dict) else (list(raw_ops) if isinstance(raw_ops, list) else [])
+    for op in op_items:
+        if not isinstance(op, dict):
+            continue
+        desc = op.get("descriptor") if isinstance(op.get("descriptor"), dict) else op
+        if desc.get("kind") not in ("integration.create", "integration.reuse"):
+            continue
+        target = desc.get("target") if isinstance(desc.get("target"), dict) else {}
+        receipt = op.get("receipt") if isinstance(op.get("receipt"), dict) else {}
+        repo = str(target.get("key") or target.get("repo") or "").lower()
+        head = str(target.get("head") or "")
+        base = str(target.get("base") or "")
+        pr_kind = "integration" if head.startswith("release-integration/") else "freeze"
+        num = receipt.get("id")
+        url = str(receipt.get("url") or op.get("candidate") or "")
+        if not url.startswith("http"):
+            url = ""
+        if repo and (num or url):
+            _upsert(repo, pr_kind, number=num, url=url, state="open", head=head, base=base)
+
+    # 2. Overlay live states from `finalize.integ_prs_merged` (`prs`, `merged_prs`, and `links`)
+    merged_data = merged_rec.data if isinstance(merged_rec.data, dict) else {}
+    for entry in (merged_data.get("prs") or ()):
+        if isinstance(entry, dict) and entry.get("repo") and entry.get("kind"):
+            _upsert(
+                entry["repo"], entry["kind"],
+                number=entry.get("number"), url=str(entry.get("url") or ""),
+                state=str(entry.get("state") or "open"),
+                head=str(entry.get("head") or ""), base=str(entry.get("base") or ""),
+            )
+    for entry in (merged_data.get("merged_prs") or ()):
+        if isinstance(entry, dict) and entry.get("repo") and entry.get("kind"):
+            _upsert(
+                entry["repo"], entry["kind"],
+                number=entry.get("number"), url=str(entry.get("url") or ""),
+                state="merged",
+                head=str(entry.get("head") or ""), base=str(entry.get("base") or ""),
+            )
+    if merged_rec.status == "done":
+        for slot, entry in by_slot.items():
+            if slot[0] != "oneauth":
+                entry["state"] = "merged"
+
+    # 3. Include OneAuth Common ingestion PR if opened/recorded
+    oa_data = oneauth_rec.data if isinstance(oneauth_rec.data, dict) else {}
+    oa_ops = (oa_data.get("last_write_progress") or {}).get("operations")
+    oa_items = list(oa_ops.values()) if isinstance(oa_ops, dict) else (list(oa_ops) if isinstance(oa_ops, list) else [])
+    for op in oa_items:
+        if not isinstance(op, dict):
+            continue
+        desc = op.get("descriptor") if isinstance(op.get("descriptor"), dict) else op
+        if desc.get("kind") not in ("oneauth.create", "oneauth.reuse"):
+            continue
+        target = desc.get("target") if isinstance(desc.get("target"), dict) else {}
+        receipt = op.get("receipt") if isinstance(op.get("receipt"), dict) else {}
+        num = receipt.get("id")
+        url = str(receipt.get("url") or op.get("candidate") or "")
+        if not url.startswith("http"):
+            url = ""
+        if num or url:
+            _upsert(
+                "oneauth", "oneauth", number=num, url=url, state="open",
+                head=str(target.get("head") or "android/common-ingestion"),
+                base=str(target.get("base") or "dev"),
+            )
+
+    ordered = sorted(
+        by_slot.values(),
+        key=lambda e: (_PR_REPO_RANK.get(e["repo"], 99), _PR_KIND_RANK.get(e["kind"], 99)),
+    )
+
+    items_out: list[dict[str, Any]] = []
+    merged_cnt = 0
+    open_cnt = 0
+    closed_cnt = 0
+    for e in ordered:
+        st_low = e["state"]
+        if st_low == "merged":
+            status_text, tone = "MERGED", "ok"
+            merged_cnt += 1
+        elif st_low in ("closed", "abandoned"):
+            status_text, tone = "CLOSED", "danger"
+            closed_cnt += 1
+        else:
+            status_text, tone = "OPEN", "warn"
+            open_cnt += 1
+        repo_lbl = _PR_REPO_SHORT.get(e["repo"], e["repo"].title())
+        kind_short = _PR_KIND_SHORT.get(e["kind"], "")
+        short_name = f"{repo_lbl} {kind_short}".strip()
+        num_tag = f" #{e['number']}" if e.get("number") else ""
+        branch_tag = f" ({e['head']} → {e['base']})" if e.get("head") and e.get("base") else ""
+        kind_full = "Common Ingestion" if e["kind"] == "oneauth" else e["kind"].title()
+        items_out.append({
+            "repo": e["repo"],
+            "kind": e["kind"],
+            "label": f"{short_name} · {status_text}",
+            "state": status_text,
+            "tone": tone,
+            "number": e.get("number"),
+            "url": e.get("url") or None,
+            "title": f"{repo_lbl} {kind_full} PR{num_tag} — {status_text}{branch_tag}",
+        })
+
+    total = len(items_out)
+    if total == 0:
+        chip = {"text": "Pending", "tone": "muted"}
+        sub = "Awaiting Phase 4"
+    elif merged_cnt == total:
+        chip = {"text": f"{merged_cnt}/{total} Merged", "tone": "ok"}
+        sub = ""
+    elif closed_cnt > 0:
+        chip = {"text": f"{merged_cnt}/{total} Merged · {closed_cnt} Closed", "tone": "danger"}
+        sub = ""
+    else:
+        chip = {"text": f"{merged_cnt}/{total} Merged · {open_cnt} Open", "tone": "warn"}
+        sub = ""
+
+    return {
+        "id": "release_prs",
+        "title": "Release PRs",
+        "chip": chip,
+        "total": total,
+        "merged": merged_cnt,
+        "open": open_cnt,
+        "closed": closed_cnt,
+        "items": items_out,
+        "sub": sub,
     }
 
 
@@ -560,6 +744,29 @@ def _classify_step_type(s_def, handler) -> dict[str, Any]:
         "step_type_short": "Auto",
         "auto_drainable": True,
     }
+
+
+def _available_step_actions(pid: str, sid: str, s_def, rec, type_meta: dict[str, Any]) -> set[str]:
+    """Derive the exact Console action IDs legal for this step right now (shared with remediation.py)."""
+    actions: set[str] = set()
+    if any(isinstance(lnk, dict) and str(lnk.get("url") or "").strip() for lnk in (rec.links or ())):
+        actions.add("open_link")
+    if rec.status in ("done", "skipped"):
+        return actions
+    actions.update({"complete_manually", "skip_step"})
+    if type_meta["step_type"] == "checked_write":
+        actions.add("preview_write")
+    if rec.status == "blocked":
+        actions.add("diagnose_ai")
+        if type_meta["auto_drainable"]:
+            actions.add("retry_step")
+        if pid == "build_verify" and sid == "auth_ecs_ui":
+            actions.add("queue_auth_ui_tests")
+    if pid == "preflight" and sid == "lockdown":
+        actions.add("set_ccd")
+    if pid == "bug_bash" and sid == "activate_chat":
+        actions.add("bind_chat")
+    return actions
 
 
 def _build_drain_journal(
@@ -1179,9 +1386,17 @@ def build_board_snapshot(
                     diag = rec.data.get("ai_diagnosis") if isinstance(rec.data, dict) else None
 
             remed = None
+            avail_actions = _available_step_actions(pid, sid, s_def, rec, type_meta)
             if rec.status == "blocked":
                 try:
-                    remed = remed_mod.step_remediation(st.release_id, pid, sid, rec.note or "")
+                    remed = remed_mod.step_remediation(
+                        st.release_id,
+                        pid,
+                        sid,
+                        rec.note or "",
+                        available_actions=avail_actions,
+                        links=list(rec.links or []),
+                    )
                 except Exception:  # noqa: BLE001
                     remed = None
 
@@ -1230,6 +1445,7 @@ def build_board_snapshot(
                 "gate_view": gate_extra,
                 "diagnosis": diag,
                 "remediation": remed,
+                "available_actions": sorted(avail_actions),
                 "knowledge": step_know,
                 "parameter_fields": _step_parameter_fields(handler),
                 "recommended_skills": _recommended_skills(pid, sid, top_cards, rec),

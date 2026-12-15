@@ -139,6 +139,37 @@ def evict_evidence(state) -> None:
         pr.pop("final", None)
 
 
+def remediation_hint(release_id: str, reason: str, *, connector_error: bool = False):
+    from orchestrator.remediation import RemediationSpec
+
+    if connector_error:
+        return None
+    low = (reason or "").lower()
+    if "final mrwp" in low:
+        return RemediationSpec(
+            category="pipeline_stage_failed",
+            system="Final1 MRWP Validation Build",
+            headline="The orchestrator reached the release-notes gate, but the Final1 MRWP validation run failed.",
+            steps=(
+                "Open the linked Final1 MRWP build in Azure DevOps to inspect the failing stage or test suite.",
+                "Retry the failed stage in ADO (or run Diagnose with AI to check whether it is transient infra flake).",
+                "Click Retry Step once Final1 MRWP passes.",
+            ),
+            recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+        )
+    return RemediationSpec(
+        category="pipeline_stage_failed",
+        system="Release Orchestrator (Finalization)",
+        headline="The Release Orchestrator failed or skipped a stage before parking at 'Publish GitHub Release Notes'.",
+        steps=(
+            "Open the linked Release Orchestrator run in Azure DevOps and check `PublishInternal` / `CreateReleaseIntegrationBranches` / `PublishGitHubReleaseNotes`.",
+            "Fix and retry the failed stage in Azure DevOps.",
+            "Click Retry Step to re-poll live orchestrator state immediately.",
+        ),
+        recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+    )
+
+
 KNOWLEDGE = {'summary': 'Monitor final orchestration until the Publish GitHub Release Notes gate.',
  'what': "After 'Remove RC Tags', this read-only step follows the Release Orchestrator through "
          'final MRWP generation and release-integration branch creation until it parks at '
