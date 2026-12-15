@@ -177,6 +177,17 @@ export function createAppServer({
 
     // POST /api/bridge/restart
     if (req.method === 'POST' && pathname === '/api/bridge/restart') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const force = Boolean(body?.force) || url.searchParams.get('force') === '1';
+      if (!force && typeof releases.hasActiveWork === 'function' && releases.hasActiveWork()) {
+        const active = releases.activeAction;
+        return sendJson(res, 409, {
+          ok: false,
+          already_running: true,
+          active_action: active || null,
+          error: `Cannot restart Python worker while '${active?.method || 'an action'}' is actively running — wait for it to finish or pass force=true.`,
+        });
+      }
       await Promise.all([bridge.restart(), releases.restart()]);
       return sendJson(res, 200, bridge.getState());
     }

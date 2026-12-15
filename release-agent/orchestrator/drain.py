@@ -1199,6 +1199,18 @@ def _should_recheck_step(step, rec) -> bool:
     )
 
 
+def _can_resume_auto_write(rec) -> bool:
+    """True for a pending auto-write step or an interrupted in-flight compound write whose
+    `VerifiedProgress` can safely reconcile saved receipts and finish remaining work."""
+    if rec.status == "pending":
+        return True
+    if rec.status == "in_flight" and isinstance(rec.execution, dict):
+        wp = rec.execution.get("write_progress")
+        if isinstance(wp, dict) and wp.get("finished") is False:
+            return True
+    return False
+
+
 def _drain_auto_external_writes(
     runs_root: str,
     release: str,
@@ -1211,8 +1223,9 @@ def _drain_auto_external_writes(
     """Contract-driven execution for ready `requires_approval == False` external `write_command` steps.
 
     Dispatches each ready step in `AUTO_APPROVED_WRITE_COMMANDS` through its fenced
-    `--execute --auto-approve` CLI contract at most once per drain loop, with zero
-    step-specific special cases.
+    `--execute --auto-approve` CLI contract at most once per drain loop (including safely
+    reconciling & resuming interrupted `in_flight` executions via `VerifiedProgress`), with
+    zero step-specific special cases.
     """
     import contextlib
     import io
@@ -1239,11 +1252,12 @@ def _drain_auto_external_writes(
         ):
             continue
         rec = st.get_step(step.phase_id, step.id)
-        if rec.status != "pending":
+        if not _can_resume_auto_write(rec):
             continue
 
         attempted_keys.add(step.key)
-        emit_progress(f"Auto-executing {step.key} ({step.write_command})…")
+        verb = "Resuming & reconciling" if rec.status == "in_flight" else "Auto-executing"
+        emit_progress(f"{verb} {step.key} ({step.write_command})…")
         argv = [
             "--runs-root", str(runs_root),
             "--config", str(config_path),
@@ -1265,7 +1279,11 @@ def _drain_auto_external_writes(
         progressed = True
         st, orch = C.load_orch(runs_root, release, config_path)
         rec_after = st.get_step(step.phase_id, step.id)
-        if rc != 0 and rec_after.status == "pending" and not orch.step_execution(step.phase_id, step.id):
+        exec_after = orch.step_execution(step.phase_id, step.id)
+        if rc != 0 and (
+            (rec_after.status == "pending" and not exec_after)
+            or (rec_after.status == "in_flight" and exec_after)
+        ):
             raw_out = out_buf.getvalue().strip()
             err_msg = ""
             if raw_out:
@@ -1281,7 +1299,13 @@ def _drain_auto_external_writes(
                             pass
             if not err_msg:
                 err_msg = (err_buf.getvalue().strip() or raw_out or f"{step.write_command} exited with code {rc}")
-            act = orch.fail_step(step.phase_id, step.id, err_msg)
+            if rec_after.status == "in_flight" and exec_after:
+                act = orch.record_external_step(
+                    step.phase_id, step.id, "attention", err_msg,
+                    execution_id=exec_after.get("id"),
+                )
+            else:
+                act = orch.fail_step(step.phase_id, step.id, err_msg)
             C.save_state(st, runs_root, release)
             C.log_actions(C.elog(runs_root, release), [act], state=st)
             st, orch = C.load_orch(runs_root, release, config_path)

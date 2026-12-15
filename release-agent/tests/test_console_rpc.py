@@ -1142,6 +1142,33 @@ def test_board_snapshot_top_card_release_prs_tracks_open_and_merged():
     assert by_pair[("oneauth", "oneauth")]["state"] == "OPEN" and by_pair[("oneauth", "oneauth")]["label"] == "OneAuth · OPEN"
 
 
+def test_console_rpc_retry_step_dispatches_auto_write_without_task_error(monkeypatch):
+    """`retry_step` on an `auto_write` step (e.g. `finalize.oneauth_common_pr`) invokes its
+    fenced `--execute --auto-approve` write command directly instead of failing in `task --retry`."""
+    calls: list[list[str]] = []
+
+    def fake_invoke(argv):
+        calls.append(list(argv))
+        return 0, {"status": "done"}
+
+    monkeypatch.setattr(console_rpc, "_invoke_cli_json", fake_invoke)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        st = _signed_state(release_id="2026-12-07", ccd="2026-12-07")
+        C.save_state(st, tmp, "2026-12-07")
+        res = console_rpc.handle_rpc(
+            "retry_step",
+            {"release": "2026-12-07", "phase": "finalize", "step": "oneauth_common_pr", "auto_drain": False},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert res["ok"] is True
+        assert len(calls) == 1
+        assert "create-oneauth-common-pr" in calls[0]
+        assert "--execute" in calls[0] and "--auto-approve" in calls[0]
+        assert "task" not in calls[0]
+
+
 
 
 

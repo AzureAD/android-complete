@@ -925,13 +925,42 @@ def handle_rpc(
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "retry_step":
+        from orchestrator.step_runner import AUTO_APPROVED_WRITE_COMMANDS
+
         phase = str(p.get("phase") or "").strip()
         step = str(p.get("step") or "").strip()
-        argv = [
-            *base_flags, "task", "--release", release,
-            "--phase", phase, "--step", step, "--retry",
-        ]
+        _, orch_chk = C.load_orch(runs_root, release, config_path)
+        s_def = orch_chk.workflow.step(phase, step) if (phase and step) else None
+        if (
+            s_def is not None
+            and s_def.write_command
+            and not s_def.requires_approval
+            and s_def.write_command in AUTO_APPROVED_WRITE_COMMANDS
+        ):
+            argv = [
+                *base_flags, s_def.write_command, "--release", release,
+                "--execute", "--auto-approve", "--executor", "release-drainer",
+            ]
+        else:
+            argv = [
+                *base_flags, "task", "--release", release,
+                "--phase", phase, "--step", step, "--retry",
+            ]
         code, out = _invoke_cli_json(argv)
+        if code != 0 and s_def is not None and s_def.write_command in AUTO_APPROVED_WRITE_COMMANDS:
+            with C.state_lock(runs_root, release):
+                st_err, orch_err = C.load_orch(runs_root, release, config_path)
+                rec_err = st_err.get_step(phase, step)
+                exec_err = orch_err.step_execution(phase, step)
+                err_msg = str(out.get("error") or out.get("message") or f"{s_def.write_command} failed (exit {code})").strip()
+                if rec_err.status == "in_flight" and exec_err:
+                    act = orch_err.record_external_step(phase, step, "attention", err_msg, execution_id=exec_err.get("id"))
+                    C.save_state(st_err, runs_root, release)
+                    C.log_actions(C.elog(runs_root, release), [act], state=st_err)
+                elif rec_err.status == "pending" and not exec_err:
+                    act = orch_err.fail_step(phase, step, err_msg)
+                    C.save_state(st_err, runs_root, release)
+                    C.log_actions(C.elog(runs_root, release), [act], state=st_err)
         if code == 0 and p.get("auto_drain", True):
             _run_drain_with_finalize(base_flags, release, deliver=True, scheduled=False)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}

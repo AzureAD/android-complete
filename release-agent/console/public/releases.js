@@ -1136,23 +1136,10 @@ export class ReleasesController {
         </div>
       </div>
 
-      <!-- 7. Play Store Rollout -->
+      <!-- 7. Release PRs -->
       <div class="artifact-tile">
         <div class="artifact-label">
-          <span>7. Play Store Rollout</span>
-          <span class="mini-chip ${chipToneClass(c7.chip?.tone)}">${escapeHtml(c7.chip?.text || 'Pre-Rollout')}</span>
-        </div>
-        <div class="ring-dots">
-          ${(c7.rings || [])
-            .map((r) => `<span class="ring-pill ${escapeHtml(r.state || 'pending')}">${escapeHtml(r.label)}</span>`)
-            .join('')}
-        </div>
-      </div>
-
-      <!-- 8. Release PRs -->
-      <div class="artifact-tile">
-        <div class="artifact-label">
-          <span>8. ${escapeHtml(c8.title || 'Release PRs')}</span>
+          <span>7. ${escapeHtml(c8.title || 'Release PRs')}</span>
           <span class="mini-chip ${chipToneClass(c8.chip?.tone)}">${escapeHtml(c8.chip?.text || 'Pending')}</span>
         </div>
         <div class="artifact-sub pr-chips-grid" style="margin-top:5px;gap:4px">
@@ -1161,6 +1148,19 @@ export class ReleasesController {
               ? c8.items.map((pr) => renderLaneChip(pr)).join('')
               : `<span>${escapeHtml(c8.sub || 'Awaiting Phase 4')}</span>`
           }
+        </div>
+      </div>
+
+      <!-- 8. Play Store Rollout -->
+      <div class="artifact-tile">
+        <div class="artifact-label">
+          <span>8. Play Store Rollout</span>
+          <span class="mini-chip ${chipToneClass(c7.chip?.tone)}">${escapeHtml(c7.chip?.text || 'Pre-Rollout')}</span>
+        </div>
+        <div class="ring-dots">
+          ${(c7.rings || [])
+            .map((r) => `<span class="ring-pill ${escapeHtml(r.state || 'pending')}">${escapeHtml(r.label)}</span>`)
+            .join('')}
         </div>
       </div>
     `;
@@ -3229,23 +3229,36 @@ export class ReleasesController {
 
     if (step.status === 'in_flight') {
       const isActivelyRunning = step.raw_status === 'running';
+      const hasInterruptedExec = Boolean(
+        step.execution?.id && step.write_command && !this.isReleaseBusy()
+      );
       const pollMin = Number(step.data?.poll_in_min);
       const cadenceNote = Number.isFinite(pollMin) && pollMin > 0 ? ` · every ${pollMin}m` : '';
-      const heading = isActivelyRunning
-        ? '⟳ Running'
-        : `⏳ Waiting on External Status (Auto-Polling${cadenceNote})`;
-      const body = isActivelyRunning
-        ? 'This step is currently executing. Auto-Drain reconciles its status automatically on each pass.'
-        : 'Not currently executing — waiting on external completion. Auto-Drain re-checks automatically on schedule, or click <strong>▶ Drain Ready Steps</strong> to check status immediately.';
+      const heading = hasInterruptedExec
+        ? '⚠️ Interrupted Write Execution — Ready to Resume'
+        : isActivelyRunning
+          ? '⟳ Running'
+          : `⏳ Waiting on External Status (Auto-Polling${cadenceNote})`;
+      const body = hasInterruptedExec
+        ? 'An earlier write execution stopped before completing. Click below to safely reconcile any saved receipts and finish only the remaining work (no applied writes are replayed).'
+        : isActivelyRunning
+          ? 'This step is currently executing. Auto-Drain reconciles its status automatically on each pass.'
+          : 'Not currently executing — waiting on external completion. Auto-Drain re-checks automatically on schedule, or click <strong>▶ Drain Ready Steps</strong> to check status immediately.';
+      const resumeBtnHtml = hasInterruptedExec
+        ? `<div style="margin-top:9px">
+             <button type="button" class="btn btn-primary btn-sm" data-remed-retry-step="1">↻ Resume &amp; Reconcile Execution</button>
+           </div>`
+        : '';
       return `
-        <div class="card transition-card tone-sched">
-          <div class="card-title" style="color:var(--accent)">
+        <div class="card transition-card ${hasInterruptedExec ? 'tone-gate' : 'tone-sched'}">
+          <div class="card-title" style="color:${hasInterruptedExec ? 'var(--warning)' : 'var(--accent)'}">
             <span>${heading}</span>
-            <span class="mini-chip active">${escapeHtml(typeLabel)}</span>
+            <span class="mini-chip ${hasInterruptedExec ? 'warn' : 'active'}">${escapeHtml(typeLabel)}</span>
           </div>
           <div style="font-size:12.5px;color:#e2e8f0;line-height:1.45">
             ${body}
           </div>
+          ${resumeBtnHtml}
         </div>
       `;
     }
@@ -5873,11 +5886,11 @@ export class ReleasesController {
       const stepKey = step.key || `${phase.id}.${step.id}`;
       const cacheKey = `${this.activeReleaseId}:${stepKey}`;
 
-      // Retry blocked step directly from unified Action Required card
+      // Retry / resume step directly from unified Action Required or Interrupted Execution card
       const remedRetryBtn = e.target.closest('[data-remed-retry-step]');
       if (remedRetryBtn) {
         this.setOutputConsoleOpen(true);
-        if (step.write_command) {
+        if (step.write_command && !step.execution?.id) {
           await this.runAction(
             'rerun_step',
             {
@@ -5893,8 +5906,8 @@ export class ReleasesController {
           await this.runAction(
             'retry_step',
             { phase: phase.id, step: step.id, auto_drain: true },
-            `Retried ${stepKey}`,
-            { triggerBtn: remedRetryBtn, busyLabel: `Retrying ${stepKey}…` }
+            step.execution?.id ? `Resumed ${stepKey}` : `Retried ${stepKey}`,
+            { triggerBtn: remedRetryBtn, busyLabel: step.execution?.id ? `Resuming & reconciling ${stepKey}…` : `Retrying ${stepKey}…` }
           );
         }
         return;

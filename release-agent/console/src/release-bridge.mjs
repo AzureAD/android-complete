@@ -513,6 +513,14 @@ export class ReleaseBridge extends EventEmitter {
     };
   }
 
+  hasActiveWork() {
+    return Boolean(
+      this.activeUserActions > 0 ||
+        (this.pending && this.pending.size > 0) ||
+        (this.inFlightDrains && this.inFlightDrains.size > 0)
+    );
+  }
+
   getState() {
     return {
       status: this.status,

@@ -447,8 +447,8 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         "auth_ui_testing": card_auth_ui,
         "bug_bash_suites": card_bug_bash,
         "sdk_versions": card_versions,
-        "play_rollout": card_rollout,
         "release_prs": card_release_prs,
+        "play_rollout": card_rollout,
     }
 
 

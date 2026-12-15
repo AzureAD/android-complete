@@ -689,6 +689,13 @@ test('Server rejects duplicate concurrent mutating actions with HTTP 409 and sur
     assert.equal(dupJson.already_running, true);
     assert.equal(writeInvocations, 1);
 
+    // POST /api/bridge/restart must refuse with 409 while an action is actively executing
+    const restartBlocked = await fetch(`${baseUrl}/api/bridge/restart`, { method: 'POST' });
+    assert.equal(restartBlocked.status, 409);
+    const restartBlockedJson = await restartBlocked.json();
+    assert.equal(restartBlockedJson.ok, false);
+    assert.equal(restartBlockedJson.already_running, true);
+
     resolveWrite();
     const firstResp = await firstReq.then((r) => r.json());
     assert.equal(firstResp.ok, true);

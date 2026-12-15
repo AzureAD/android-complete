@@ -861,5 +861,71 @@ def test_phase2_fixes_ccd_filtering_inprogress_orchestrator_telemetry_and_html_r
     assert "Telemetry (Kusto): 42 row(s)" in prep["notifications"][0]["payload"]["body"]
 
 
+def test_drain_auto_external_writes_resumes_interrupted_in_flight_execution(tmp_path, monkeypatch):
+    """An interrupted `in_flight` auto-write step with an unfinished `write_progress` is
+    automatically resumed by `_drain_auto_external_writes`, and if resuming fails, the error
+    is surfaced visibly as `blocked` while preserving the saved `execution` receipts."""
+    from orchestrator import cli as cli_mod, cli_common as C, drain as D, write_review as W
+    from orchestrator.state import ReleaseState, StepState
+
+    rid = "2026-11"
+    st = ReleaseState(
+        release_id=rid,
+        ccd="2026-11-19",
+        timezone="UTC",
+        owner_email="owner@example.test",
+    )
+    _active_phase(st, "finalize")
+    st.set_step("finalize", "remove_rc_tags_gate", StepState(status="done"))
+    st.gate_decisions.append({
+        "step": "finalize.remove_rc_tags_gate",
+        "decision": "approved",
+        "at": "2026-11-20T00:00:00Z",
+        "by": "human",
+        "comment": "ok",
+    })
+    st.set_step("finalize", "orchestrator_finalization", StepState(status="done"))
+    st.set_step("finalize", "integ_prs", StepState(status="done"))
+    st.set_step("finalize", "verify_pub", StepState(status="skipped", note="rehearsal"))
+    review_hash = W.digest({"step": "oneauth_common_pr"})
+    st.set_step("finalize", "oneauth_common_pr", StepState(
+        status="in_flight",
+        note=None,
+        execution={
+            "id": "exec-interrupted-1",
+            "owner": "release-drainer",
+            "started_at": "2026-11-20T01:00:00Z",
+            "write_review": {"hash": review_hash, "approved_by": "oneauth-common-automation"},
+            "write_progress": W._sealed({
+                "scope": W.digest({"repo": "OneAuth"}),
+                "policy": {"automatic": True, "reviewer": "oneauth-common-automation"},
+                "reviews": [{"hash": review_hash, "approved_by": "oneauth-common-automation"}],
+                "operations": [],
+                "finished": False,
+                "manual_completion": None,
+            }),
+        },
+    ))
+    C.save_state(st, str(tmp_path), rid)
+
+    seen_argv = []
+
+    def fake_cli_main(argv):
+        seen_argv.append(list(argv))
+        print('{"error": "oneauth_common_pr: transient network timeout"}')
+        return 1
+
+    monkeypatch.setattr(cli_mod, "main", fake_cli_main)
+    st_cur, orch = C.load_orch(str(tmp_path), rid, CONFIG)
+    assert D._drain_auto_external_writes(str(tmp_path), rid, CONFIG, st_cur, orch, attempted_keys=set()) is True
+    assert len(seen_argv) == 1
+    assert "create-oneauth-common-pr" in seen_argv[0] and "--auto-approve" in seen_argv[0]
+
+    rec_after = C.load_state(str(tmp_path), rid).get_step("finalize", "oneauth_common_pr")
+    assert rec_after.status == "blocked"
+    assert "transient network timeout" in (rec_after.note or "")
+    assert rec_after.execution and rec_after.execution["id"] == "exec-interrupted-1"
+
+
 
 
