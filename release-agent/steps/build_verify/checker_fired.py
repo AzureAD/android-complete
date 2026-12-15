@@ -158,12 +158,13 @@ KNOWLEDGE = {'summary': 'Confirm the Code Complete Calendar Checker fired the re
          'ordinary days and only runs (succeeds) on the actual Code Complete Day, when it '
          "launches the Release Orchestrator. This step scans the month's checker runs for the "
          "one whose 'Trigger Monthly Release' job succeeded.\n",
+ 'who': 'Automated by Release Console (Auto-Drain) — read-only Azure Pipelines check.\n',
  'where': ['Code Complete Calendar Checker (def 3155): '
            'https://identitydivision.visualstudio.com/Engineering/_build?definitionId=3155'],
  'how': 'If it blocks: before Code Complete Day this is EXPECTED (nothing has triggered yet). '
         "After the CCD, a missing/failed 'Trigger Monthly Release' means the release wasn't "
-        "kicked off — check the checker's latest run and its schedule, fix, and rerun the "
-        'step.\n',
+        "kicked off — inspect the checker's latest run and its schedule in Azure DevOps, fix "
+        'it, and click **Retry Step**.\n',
  'faqs': [{'q': "It's blocked but the CCD hasn't arrived — is that a problem?",
            'a': "No. The trigger job only runs on Code Complete Day; before then there's "
                 'nothing to confirm. It clears once the checker fires the release.'}]}

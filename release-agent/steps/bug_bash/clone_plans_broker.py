@@ -214,7 +214,7 @@ KNOWLEDGE = {'summary': "Build this release's Broker test plan: manual suites pl
          'pairs reference originals. Collisions, Stress and no-ID failures get release-owned '
          'investigation cases with exact source links. Shared case fields are never edited; '
          "Testers belong to this release's test points.\n",
- 'who': 'Release Orchestrator runs it automatically during `next` (an agent step, via the ADO test-plan API).',
+ 'who': 'Automated by Release Console (Auto-Drain) via the Azure DevOps Test Plans API.',
  'how': 'Find/reuse before create. The release-owned resources.broker_test_plan record '
         'survives step reopen; step.data.plan_id remains the downstream reference. A recorded '
         'ID is verified, never replaced after an API/auth/404 error. Without an ID, complete '

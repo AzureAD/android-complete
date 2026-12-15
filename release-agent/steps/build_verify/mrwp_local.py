@@ -51,11 +51,12 @@ KNOWLEDGE = {'summary': 'Confirm the Local-flighting MRWP run ran to completion 
          "'ran to completion' (every stage executed; skipped/canceled/pending = block) and "
          'reports its Test-tab results. Red/yellow stages and failed tests do NOT block — '
          'triaged later.\n',
+ 'who': 'Automated by Release Console (Auto-Drain) — read-only Azure Pipelines check.\n',
  'where': ['Monthly Release Work Pipeline (def 2519): '
            'https://identitydivision.visualstudio.com/Engineering/_build?definitionId=2519'],
- 'how': 'Same as the ECS check: only a stage that never ran (aborted pipeline) blocks. Follow '
-        "the aborted stage's output + the recovery TSG, Retry, rerun the step. Failing tests "
-        'are triaged in the bug-bash phase.\n',
+ 'how': 'Same as the ECS check: only a stage that never ran (aborted pipeline) blocks. Open '
+        'the run in Azure DevOps (or click **Diagnose with AI**), retry the failed stage, then '
+        'click **Retry Step**. Failing tests are gated at `rc_report_gate` and triaged in Bug Bash.\n',
  'faqs': [{'q': "What's the difference between the ECS and Local runs?",
            'a': 'The orchestrator triggers MRWP twice with different flight providers — ECS '
                 '(server-driven flights) and Local (local flight overrides). Both must run to '

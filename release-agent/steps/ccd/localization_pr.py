@@ -260,7 +260,7 @@ KNOWLEDGE = {
     ],
     "how": (
         "Open the linked Localization PR in Azure DevOps, review and complete/merge it, then click "
-        "**Rerun Step** (or wait for the next Auto-Drain tick) to verify it is merged. If the PR was "
-        "created manually, you can enter its `pr_id` or `build_id` under Rerun Step."
+        "**Retry Step** (or wait for the next Auto-Drain tick) to verify it is merged. If the PR was "
+        "created manually, you can pass its `pr_id` or `build_id` when rerunning the step."
     ),
 }

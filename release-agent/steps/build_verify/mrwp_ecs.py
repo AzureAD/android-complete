@@ -54,11 +54,12 @@ KNOWLEDGE = {'summary': 'Confirm the ECS Monthly Release Work Pipeline run ran t
          "stages are acceptable — they're triaged later. The ONLY blocker is a stage that "
          'never ran (pending, skipped, or canceled — i.e. the pipeline aborted partway). Also '
          'reports the Test-tab results (unit / instrumented / UI-automation totals).\n',
+ 'who': 'Automated by Release Console (Auto-Drain) — read-only Azure Pipelines check.\n',
  'where': ['Monthly Release Work Pipeline (def 2519): '
            'https://identitydivision.visualstudio.com/Engineering/_build?definitionId=2519'],
- 'how': 'If it blocks, a stage never ran — the pipeline aborted. Open the run, find the stage '
-        "that didn't execute, follow its output + the recovery TSG, Retry, then rerun this "
-        "step. Failing tests do NOT block here; they're triaged in the bug-bash phase.\n",
+ 'how': 'If it blocks, a stage never ran — the pipeline aborted. Open the run in Azure DevOps '
+        '(or click **Diagnose with AI**), retry the failed stage, then click **Retry Step**. '
+        "Failing tests do NOT block here; they're gated at `rc_report_gate` and triaged in Bug Bash.\n",
  'faqs': [{'q': 'The run has red stages / failing tests — why did it still pass?',
            'a': 'By design. A run is valid as long as every stage EXECUTED. Red/yellow stages '
                 'and failed tests are expected at this checkpoint and triaged later. Only a '

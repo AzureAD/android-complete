@@ -939,7 +939,7 @@ KNOWLEDGE = {'summary': 'Fill both current release layouts, set failed-point Cur
          'never claimed as successful reassignment. Both source projections are validated '
          'before any external write; no alternate Phase-3 Authenticator refetch or best-effort '
          'evidence skip is allowed.\n',
- 'who': 'Release Orchestrator runs it automatically during `next` (an agent step) — before distribute_tests.',
+ 'who': 'Automated by Release Console (Auto-Drain) — runs right before `distribute_tests`.',
  'how': "New failure-only plans use the clone's frozen scenario bindings and typed "
         'plan-root/flight/category suite IDs, not a fake UI-suite ID. Singleton UI references '
         'and owned Stress/collision/no-ID cases preserve exact scenario identity and source '

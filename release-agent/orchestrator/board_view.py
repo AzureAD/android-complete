@@ -892,8 +892,8 @@ def _build_drain_journal(
         )
     else:
         partner_status_state = "upcoming"
-        next_partner_eta = f"{bv_opens} 17:00 local (when Phase 2 opens)" if bv_opens else "When Phase 2 (Build & Lib Verification) opens"
-        partner_when = "Starts automatically once the release enters Phase 2 (Build & Lib Verification) through Phase 4 (Finalize)."
+        next_partner_eta = f"{bv_opens} 17:00 local (when Phase 2 opens)" if bv_opens else "When Phase 2 (RC Builds & Quality Verification) opens"
+        partner_when = "Starts automatically once the release enters Phase 2 (RC Builds & Quality Verification) through Phase 4 (Finalize & Publish SDKs)."
 
     # 3. Upcoming notification steps in the workflow
     step_notifs: list[dict[str, Any]] = []

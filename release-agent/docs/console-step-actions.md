@@ -56,7 +56,7 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 
 ---
 
-## Phase 2 — `build_verify` (Build & Lib Verification · 9 steps)
+## Phase 2 — `build_verify` (RC Builds & Quality Verification · 10 steps)
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|
@@ -72,7 +72,7 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 
 ---
 
-## Phase 3 — `bug_bash` (Test / Bug Bash · 9 steps)
+## Phase 3 — `bug_bash` (Bug Bash & Manual Testing · 9 steps)
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|

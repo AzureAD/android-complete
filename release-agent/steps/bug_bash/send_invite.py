@@ -457,8 +457,8 @@ KNOWLEDGE = {'summary': 'Schedule the combined Bug Bash and send the Teams meeti
                 'a reviewed update, not rerunning create.'},
           {'q': 'Who gets invited?',
            'a': 'The Azure Identity Android SDK / Android Identity team '
-                '(androididentity@microsoft.com) and idnadevexciamdublin@microsoft.com. For a '
-                'test, the send_to knob redirects it to you.'},
+                '(androididentity@microsoft.com) and idnadevexciamdublin@microsoft.com. In Test '
+                'Profile, the invite is automatically redirected only to your own calendar.'},
           {'q': 'Where does the template live?',
            'a': 'templates/bug-bash-invite.html — edit it to restyle; the step always renders '
                 'from that file.'}]}

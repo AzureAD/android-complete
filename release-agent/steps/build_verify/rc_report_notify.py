@@ -93,9 +93,10 @@ KNOWLEDGE = {'summary': 'Email the full HTML RC verification report to the relea
          'links) to the release owner right after telemetry_verify completes.\n',
  'who': 'Sent automatically by Release Console to the release owner via email (personal summary, not a broad team post).\n',
  'where': ["The release owner's Outlook mailbox."],
- 'how': 'If delivery is blocked, review the MRWP ECS, MRWP Local, Authenticator ECS, and Telemetry '
-        'results directly from the Phase 2 cards in Release Console, then click **Rerun Step** or '
-        'mark this step completed manually to proceed to the RC Quality Gate.\n',
+ 'how': 'If delivery is blocked, review the RC Verification Report directly inside Release Console '
+        '(via **View RC Report**), then click **Retry Step** or mark this step completed manually — '
+        'the RC Quality Gate (`rc_report_gate`) depends only on report generation and is never blocked '
+        'by an email outage.\n',
  'faqs': [{'q': 'Who receives it?', 'a': 'The release owner on record, via Outlook email.'},
           {'q': 'Does sending the report approve the RC quality gate?',
            'a': 'No. It only confirms delivery of the RC report. The next step, '

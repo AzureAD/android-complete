@@ -369,7 +369,7 @@ KNOWLEDGE = {'summary': 'Create the Authenticator release folder with Manual Tes
          "and this step creates the suite structure without setting outcomes or testers.\n",
  'who': 'Created automatically by Release Console once Phase 2 Authenticator ECS verification completes.',
  'how': "If creation fails or blocks: open 'MSAuthenticator Test Passes' (plan 714514) in Azure DevOps, "
-        "verify permissions and whether the release folder already exists, then click **Rerun Step** "
+        "verify permissions and whether the release folder already exists, then click **Retry Step** "
         "or create the folder manually and mark this step completed.\n",
  'links': [{'name': 'MSAuthenticator Test Passes plan (#714514)',
             'url': 'https://identitydivision.visualstudio.com/Engineering/_testManagement?_a=tests&planId=714514&suiteId=714515'},

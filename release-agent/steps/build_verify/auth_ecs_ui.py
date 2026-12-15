@@ -229,19 +229,20 @@ KNOWLEDGE = {
             'every stage executed (`stage_completion`), and captures both Firebase device suites '
             '(`UIAutomator E2E Tests` and `Monthly UI Tests`) using `distinct_tests_pass_any` retry '
             'reconciliation across Flank/ADO attempts.\n',
+    'who': 'Automated by Release Console (Auto-Drain) — read-only Azure Pipelines check.\n',
     'where': [
         'Authenticator Post-Build UI Tests (def 444678): https://msazure.visualstudio.com/One/_build?definitionId=444678',
     ],
-    'how': 'Holds (`in_progress`) while def 444678 has not started or is still running. Blocks if any '
-           'pipeline stage never ran (aborted partway) or test results are malformed. Captures completed '
-           'suite results (`verdict="clean"` when both suites >=90%, else `verdict="attention"`) into '
-           '`rcs[rc].auth.test` for 3-leg gating at `rc_report_gate`.\n',
+    'how': 'Stays waiting while def 444678 has not started or is still running. Blocks if any '
+           'pipeline stage never ran (aborted partway) or test results are malformed. When blocked, '
+           'use **Queue Auth UI Tests (444678)** to launch a fresh run pinned to your RC APK, or '
+           'retry the failed stage in ADO and click **Retry Step**.\n',
     'faqs': [
         {
             'q': 'How do retries work when a Firebase suite has transient lab flakes?',
             'a': 'Retry the failed stage in ADO build 444678 (which produces `Attempt 2`, etc. test runs) '
-                 'or queue a fresh 444678 run against the same APK build, then run `rerun --phase build_verify '
-                 '--step auth_ecs_ui` (optionally `--param test_build_id=<id>`). Passing a test on any attempt '
+                 'or click **Queue Auth UI Tests (444678)** in Release Console to launch a fresh run '
+                 'pinned to the same RC APK, then click **Retry Step**. Passing a test on any attempt '
                  'credits it via `distinct_tests_pass_any`, matching `mrwp_local`.',
         },
     ],

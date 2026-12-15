@@ -231,17 +231,16 @@ KNOWLEDGE = {'summary': 'Confirm the Release Orchestrator is healthy and parked 
          "Branches, Trigger RC Testing — all succeeded, and that it is PAUSED at 'Remove RC "
          "Tags' (a manual approval the owner clears in a LATER phase). This step never "
          'approves that gate. Reports the RC versions (Common/MSAL/Broker).\n',
- 'who': 'Release Orchestrator verifies it automatically (read-only). If a pre-gate stage failed, the RELEASE '
-        "ENGINEER follows the failed stage's guidance + the recovery TSG, retries the stage, "
-        'then reruns this step. Approving Remove RC Tags is a separate, later step — not '
-        'here.\n',
+ 'who': 'Automated by Release Console (Auto-Drain) — read-only Azure Pipelines check. If a '
+        "pre-gate stage failed, the release engineer fixes and retries the stage in Azure "
+        'DevOps, then clicks **Retry Step**. Approving `Remove RC Tags` happens later in Phase 4.\n',
  'where': ['Release Orchestrator (def 2828): '
            'https://identitydivision.visualstudio.com/Engineering/_build?definitionId=2828',
            'Recovery TSG: '
            'https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/internal-release-checklist/release-orchestrator-recovery'],
  'how': "Each stage is descriptive — the failed stage's output explains the root cause and "
-        'suggested fix. Follow it, click Retry on the failed stage, then rerun this step. If '
-        'unresolved within 2h, escalate to the release Teams chat.\n',
+        'suggested fix. Follow it, retry the failed stage in Azure DevOps, then click **Retry Step** '
+        '(or run **Diagnose with AI**). If unresolved within 2h, escalate to the release Teams chat.\n',
  'faqs': [{'q': "It says 'parked at Remove RC Tags' — is that bad?",
            'a': "No — that's the healthy expected state. The orchestrator pauses at Remove RC "
                 'Tags for a human approval that happens in a later phase. Phase 2 only '

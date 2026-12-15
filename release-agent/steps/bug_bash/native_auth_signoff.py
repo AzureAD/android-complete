@@ -84,15 +84,14 @@ KNOWLEDGE = {'summary': "The release owner attests they received the Native Auth
          "the Native Auth team. The engineer's name is reused from notify_native_auth (where "
          'they were notified), so the prompt names who to expect the sign-off from; nothing is '
          're-collected here.\n',
- 'who': 'The release owner attests. Release Orchestrator takes no action — there is nothing to run.',
- 'how': 'The step holds with a confirmation prompt naming the Native Auth RE from '
-        'notify_native_auth. The owner does NOT touch the engine — once the sign-off has come '
-        'in, they tell Release Orchestrator and Release Orchestrator clears the step (`done --step native_auth_signoff`). If '
-        "it hasn't arrived yet, leave it holding.\n",
+ 'who': 'Release Owner — confirm once the Native Auth Release Engineer replies with sign-off.',
+ 'how': 'Wait for the Native Auth Release Engineer (notified in `notify_native_auth`) to confirm '
+        'their manual test pass is complete, then enter a brief confirmation note and click '
+        '**✓ Confirm Completed** in Release Console below. If sign-off has not arrived yet, leave '
+        'this step holding.\n',
  'faqs': [{'q': 'What is this confirming?',
            'a': "That the release owner received the Native Auth team's sign-off — the "
-                'confirmation the RE (named in notify_native_auth) was asked to send back.'},
-          {'q': "Why isn't Release Orchestrator doing this one?",
-           'a': "There's no outbound action or new data to capture — it's an attestation the "
-                "release owner makes, like the preflight vitals check. Release Orchestrator can't receive the "
-                "sign-off on the owner's behalf."}]}
+                'confirmation the RE (named in `notify_native_auth`) was asked to send back.'},
+          {'q': "Why isn't Release Console doing this one automatically?",
+           'a': "There's no outbound action or automated signal to read — it's an owner "
+                'attestation confirming the Native Auth team signed off.'}]}

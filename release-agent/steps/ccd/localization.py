@@ -577,7 +577,7 @@ KNOWLEDGE = {
     "how": (
         "If automatic queuing fails or times out: open the OneLoc-1ES pipeline (405133) linked below, "
         "run it manually with `isCreatePrSelected=true` (or follow the manual localization guide), "
-        "then click **Rerun Step** or mark this step completed manually with the build link."),
+        "then click **Retry Step** or mark this step completed manually with the build link."),
     "links": [
         {"name": "Localization instructions (manual steps)",
          "url": "https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/releases/combined-release-checklist/localization"},
@@ -585,13 +585,11 @@ KNOWLEDGE = {
          "url": "https://dev.azure.com/msazure/One/_build?definitionId=405133"},
     ],
     "faqs": [
-        {"q": "What happens if the pipeline hangs?",
-         "a": "After 3 hours Release Orchestrator emails the release engineer to check the run or do the manual localization steps (see the doc link)."},
-        {"q": "How does Release Orchestrator find the PR to post?",
-         "a": "After confirming the run succeeded, it reads the full OneLocBuild@3 task log (via az devops invoke against msazure/One) for the line \"Pull request created with ID '<n>'\" and uses the PR URL printed there. If the same complete log shows /createpr: True and no PR line, Release Orchestrator posts a no-strings notice to Code reviews and completes the step."},
-        {"q": "When does the localization step finish?",
-         "a": "Done requires positive run success plus a confirmed merged PR, a successful complete createPR=true run whose log generated no PR, or owner-reviewed no-change proof when the log does not expose createPR. Missing results/logs or unrecognized output escalate after 3 hours; failed/canceled or createPR=false runs block. A known unmerged PR warns Code reviews at 4 PM Los Angeles and is skipped/omitted at 6 PM. Confirmed merge takes precedence over omission."},
-        {"q": "Why not the ADO MCP?",
-         "a": "The ADO MCP is bound to identitydivision/Engineering; msazure/One returns TF200016 (project not found). The az CLI reaches msazure/One as the signed-in user, so the poller reads via az."},
+        {"q": "What happens after the pipeline is queued?",
+         "a": "This step finishes as soon as pipeline 405133 is queued and its build receipt is recorded. Downstream step `ccd.localization_pr` monitors the run, locates any generated translations PR, and verifies it is merged."},
+        {"q": "What if the pipeline hangs or produces no new strings?",
+         "a": "`ccd.localization_pr` handles both: if the completed OneLocBuild@3 log shows `createPR=true` with no new PR, it completes automatically; if the run stalls >3h or fails, it blocks and alerts the release owner."},
+        {"q": "Why does Release Console use `az` CLI instead of ADO MCP here?",
+         "a": "The ADO MCP is bound to `identitydivision/Engineering`; `msazure/One` returns `TF200016`. The `az` CLI reaches `msazure/One` directly as your signed-in identity."},
     ],
 }

@@ -248,7 +248,7 @@ def build(context: StepContext):
     return outcome_for_rows(target, rows, checked_at=context.clock.iso())
 
 KNOWLEDGE = {'summary': "Confirm the bug-bash APK version's telemetry is reaching the ADX/Kusto cluster.",
- 'what': 'Once the Authenticator release-app build (AndroidBuild-1ES) exists, its version IS '
+ 'what': 'Once the Authenticator RC app build (`AndroidBuildBroker1ES`, def 475778) exists, its version IS '
          "the bug-bash APK version. This step runs the checklist's telemetry query — "
          '`loadaccountsoperations | where AppInfo_Version == "<version>" | count` — against '
          "the ADX release cluster and passes only when the count is > 0 (proof the build's "
@@ -259,7 +259,7 @@ KNOWLEDGE = {'summary': "Confirm the bug-bash APK version's telemetry is reachin
  'where': ['ADX release-telemetry cluster + database (same as the adx_access readiness item).',
            'Table: loadaccountsoperations · version column: AppInfo_Version.'],
  'how': 'If zero telemetry rows appear: install and launch the RC Authenticator APK on a test device '
-        '(or ask a tester to do so) and click **Rerun Step** once events flow. If telemetry is still '
+        '(or ask a tester to do so) and click **Retry Step** once events flow. If telemetry is still '
         'missing, post a heads-up in the Android Core Team chat before approving the RC gate.\n',
  'faqs': [{'q': 'Why is a Phase-3 checklist step (3.3 S9) run in Phase 2?',
            'a': 'Because the check only needs the built APK version to exist, and running it '

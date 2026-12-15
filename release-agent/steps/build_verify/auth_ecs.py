@@ -261,19 +261,19 @@ KNOWLEDGE = {
             'Authenticator branch. This step discovers the current-RC ECS APK build (`adAccountsVersion` '
             'ending in `-RC<N>-ecs`, highest `N`) and captures `rcs[rc].auth.build` so `telemetry_verify` '
             'and `auth_ecs_ui` (post-build Firebase UI tests, def 444678) can proceed independently.\n',
+    'who': 'Automated by Release Console (Auto-Drain) — read-only Azure Pipelines check.\n',
     'where': [
         'Authenticator RC APK build (def 475778): https://msazure.visualstudio.com/One/_build?definitionId=475778',
     ],
-    'how': 'Holds (`in_progress`) while the APK build is running. Blocks if no ECS RC build exists on '
-           '`working-<release-branch>` or belongs to an older RC. Captures completed builds (including '
-           '`failed`/`canceled` with `verdict="attention"`) into `rcs[rc].auth.build`.\n',
+    'how': 'Stays waiting while the APK build is running. Blocks if no ECS RC build exists on '
+           '`working-<release-branch>` or only an older RC is found. Captures completed builds '
+           '(including `failed`/`canceled` with `verdict="attention"`) into `rcs[rc].auth.build`.\n',
     'faqs': [
         {
             'q': 'Why are APK build verification (`auth_ecs`) and UI test verification (`auth_ecs_ui`) separate steps?',
             'a': 'Splitting them lets Kusto telemetry verification (`telemetry_verify`) and Bug Bash plan '
                  'cloning (`clone_plans_auth`) proceed as soon as the APK build finishes, and lets UI-test '
-                 'retries (`rerun --step auth_ecs_ui`) re-read Firebase test runs without re-running APK '
-                 'build or Kusto checks.',
+                 'retries re-read Firebase test runs without re-running APK build or Kusto checks.',
         },
     ],
 }

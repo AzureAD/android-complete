@@ -116,7 +116,7 @@ def reconcile_approval(context: StepContext) -> tuple[bool, str]:
 
 KNOWLEDGE = {'summary': "Sign off Bug Bash & approve the Release Orchestrator's parked 'Remove RC Tags' gate — "
             'triggers final publish.',
- 'what': 'Single transition barrier from Phase 3 (`Test / Bug Bash`) into Phase 4 (`Finalize & Publish SDKs (MSAL, Common, Broker)`). '
+ 'what': 'Single transition barrier from Phase 3 (`Bug Bash & Manual Testing`) into Phase 4 (`Finalize & Publish SDKs (MSAL, Common, Broker)`). '
          'Once manual Broker, Native Auth, and Authenticator test suites are executed or triaged, '
          'any Authenticator ECS automation failures are reviewed, and Native Auth has signed off, '
          "approving this gate signs off Bug Bash and submits the real ADO manual approval on the "

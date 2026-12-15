@@ -251,15 +251,16 @@ readiness.yubikey:
     a: Studio A 1909, the Bldg 34/35 cafe, or order a DSR USB-C thumbdrive (linked).
 build_verify.rc_report_gate:
   summary: Release owner quality gate decision after reviewing the RC summary report and telemetry check.
-  what: 'Closes Phase 2 (`Build & Lib Verification`) once the consolidated MRWP (ECS + Local),
-    Authenticator ECS, and ADX telemetry report has been delivered. Approving this gate unlocks the
-    Phase 3 Bug Bash steps.
+  what: 'Closes Phase 2 (`RC Builds & Quality Verification`) once the consolidated MRWP (ECS + Local),
+    Authenticator ECS, and ADX telemetry report has been generated (`rc_report_generate`). Approving
+    this gate unlocks Phase 3 (`Bug Bash & Manual Testing`).
     '
-  who: 'Release Owner — review the RC report and click **Approve** or **Deny** below.'
-  how: 'Review the delivered RC summary email and telemetry results. Standard approval requires all 3 UI
-    legs (`MRWP ECS`, `MRWP Local`, and `Authenticator ECS UI`) to clear >= 90% independently. If a leg
-    is below 90%, either re-run flaky test builds / cherry-pick a fix and click **Rerun Step** on the
-    affected check, or use the **Override Threshold** approval option after team alignment.
+  who: 'Release Owner — click **View RC Report** to review the report and click **Approve** or **Deny** below.'
+  how: 'Click **View RC Report** in Release Console (or open the RC summary email) to review all 3 UI
+    legs (`MRWP ECS`, `MRWP Local`, and `Authenticator ECS UI`) and telemetry. Standard approval requires
+    every UI leg to clear >= 90% independently. If a leg is below 90%, either retry flaky test builds /
+    cherry-pick a fix and re-check the affected leg, or use the **Override Threshold** option with a
+    short rationale after team alignment.
     '
   faqs:
   - q: Can I approve the RC gate if a suite is below 90% due to known lab flake?

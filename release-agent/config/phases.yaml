@@ -29,7 +29,7 @@ phases:
       - { id: localization_pr, depends_on: [localization] }
 
   - id: build_verify
-    name: "Build & Lib Verification"
+    name: "RC Builds & Quality Verification"
     depends_on: [ccd]
     available: "CCD+1"
     show_pipeline_runs: true
@@ -46,7 +46,7 @@ phases:
       - { id: rc_report_gate, name: "Decide RC quality gate after reviewing report", kind: approval_gate, depends_on: [rc_report_generate] }
 
   - id: bug_bash
-    name: "Test / Bug Bash"
+    name: "Bug Bash & Manual Testing"
     depends_on: [build_verify]
     steps:
       - { id: clone_plans_broker, depends_on: [build_verify.mrwp_ecs, build_verify.mrwp_local] }
