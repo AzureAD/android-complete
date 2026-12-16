@@ -15,11 +15,14 @@ Each `bake_*` step is an automated read-only (`auto_step`, `LONG_RUNNING_IN_FLIG
      - Kusto Eligible-Pool Adoption % + Full Authenticator (13 MVs) & Broker (host-scoped
        `com.azure.authenticator` + fleet reliability/latency/error-movers) vs. baseline.
      - Optional App Center crash rate & net-new Java crash signatures (when local token exists).
-  3. Stays `InProgress` (`in_flight`) throughout the bake with a structured `verdict`
-     (`healthy | watch | degraded | anomaly`), `anomalies[]`, `warnings[]`, and `degraded[]`,
-     regenerating the owner's unified HTML Rollout Health Report on every drain.
-     Transitions to `Done` ONLY once bake time + adoption threshold are satisfied AND both
-     `anomalies` and `degraded` are empty (owner can always override via **Mark Complete**).
+  3. Stays `InProgress` (`in_flight`) while bake time or adoption threshold are still unmet,
+     with a structured `verdict` (`healthy | watch | degraded | anomaly`), `anomalies[]`,
+     `warnings[]`, and `degraded[]`, regenerating the owner's unified HTML Rollout Health
+     Report on every drain. Once bake time + adoption threshold are satisfied:
+     - Transitions to `Done` when both `anomalies` and `degraded` are empty.
+     - Transitions to `Blocked` when `anomalies` or `degraded` remain, surfacing the
+       decision point on the Release Board and via owner alerts while continuing to re-check
+       on subsequent drains (`RECHECK_WHEN_BLOCKED = True`; owner can override via **Mark Complete**).
 """
 from __future__ import annotations
 
@@ -992,7 +995,7 @@ def build_ring_bake(
         degraded=degraded,
     )
 
-    # --- Stay `InProgress` throughout bake while conditions are unmet OR anomalies/degraded exist ---
+    # --- Stay `InProgress` while bake window/adoption are unmet; return `Blocked` once met & held ---
     adoption_met = True
     if min_adoption_pct is not None:
         if adoption and adoption.get("status") == "ok":
@@ -1003,10 +1006,9 @@ def build_ring_bake(
     if anomalies:
         sample = "; ".join(f"{a.get('title') or a.get('code')}" for a in anomalies[:3])
         if elapsed_days >= req_days and adoption_met:
-            return InProgress(
+            return Blocked(
                 f"{step_id}: Bake window met, but auto-completion is HELD by {len(anomalies)} active "
                 f"anomaly(ies) ({sample}; {pulse}). Resolve or override via **Mark Complete**.",
-                poll_in_min=POLL_BAKE_MIN,
                 links=links,
                 updates=(step_update,),
             )
@@ -1021,11 +1023,10 @@ def build_ring_bake(
     if degraded:
         deg_names = ", ".join(str(d.get("source") or d.get("key") or "signal") for d in degraded[:4])
         if elapsed_days >= req_days and adoption_met:
-            return InProgress(
+            return Blocked(
                 f"{step_id}: Bake window met, but auto-completion is HELD because {len(degraded)} "
                 f"signal(s) are degraded ({deg_names}; {pulse}). Check MSFT VPN / `az login` and retry, "
                 "or override via **Mark Complete**.",
-                poll_in_min=POLL_BAKE_MIN,
                 links=links,
                 updates=(step_update,),
             )

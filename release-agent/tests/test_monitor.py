@@ -270,7 +270,7 @@ def test_bake_stays_in_flight_on_anomalies_and_blocks_day2_auto_complete():
     assert any("777001" in str(a.get("code")) for a in icm_data["anomalies"])
     assert icm_data["report_path"] and Path(icm_data["report_path"]).is_file()
 
-    # Day 2 (bake timer met) + Play rejection -> stays InProgress, refuses auto-completion to Done
+    # Day 2 (bake timer met) + Play rejection -> transitions to Blocked, refuses auto-completion to Done
     play_rej = bake_beta.build(context(
         state,
         inputs=_clean_inputs(
@@ -284,11 +284,11 @@ def test_bake_stays_in_flight_on_anomalies_and_blocks_day2_auto_complete():
         ),
         now=datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc),
     ))
-    assert isinstance(play_rej, InProgress)
-    assert "HELD" in play_rej.note
+    assert isinstance(play_rej, Blocked)
+    assert "HELD" in play_rej.reason
     assert play_rej.updates[0].values["verdict"] == "anomaly"
 
-    # Play Console ANR >= 0.47% OR Crash >= 1.09% -> flagged anomaly, stays InProgress
+    # Play Console ANR >= 0.47% OR Crash >= 1.09% -> flagged anomaly, blocks Day 2 Done
     anr_flag = bake_beta.build(context(
         state,
         inputs=_clean_inputs(
@@ -303,7 +303,7 @@ def test_bake_stays_in_flight_on_anomalies_and_blocks_day2_auto_complete():
         ),
         now=datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc),
     ))
-    assert isinstance(anr_flag, InProgress)
+    assert isinstance(anr_flag, Blocked)
     codes = {a["code"] for a in anr_flag.updates[0].values["anomalies"]}
     assert {"play_anr_high", "play_crash_high"}.issubset(codes)
 
@@ -332,7 +332,7 @@ def test_bake_stays_in_flight_on_anomalies_and_blocks_day2_auto_complete():
         ),
         now=datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc),
     ))
-    assert isinstance(kusto_flag, InProgress)
+    assert isinstance(kusto_flag, Blocked)
     assert any(a["code"] == "kusto_auth:Passkey WebAuthN Auth" for a in kusto_flag.updates[0].values["anomalies"])
 
 
@@ -716,8 +716,8 @@ def test_bake_surfaces_degraded_vpn_and_attaches_anomaly_links():
         ),
         now=datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc),
     ))
-    assert isinstance(waiting, InProgress)
-    assert "degraded" in waiting.note.lower() and "vpn" in waiting.note.lower()
+    assert isinstance(waiting, Blocked)
+    assert "degraded" in waiting.reason.lower() and "vpn" in waiting.reason.lower()
     wdata = waiting.updates[0].values
     assert wdata["verdict"] == "degraded"
     assert wdata["degraded"][0]["key"] == "play_console"
@@ -1182,7 +1182,7 @@ def test_bake_tiered_play_new_issue_impact_gating():
         ),
         now=day2,
     ))
-    assert isinstance(beta_res, InProgress)
+    assert isinstance(beta_res, Blocked)
     assert beta_res.updates[0].values["verdict"] == "anomaly"
     assert any(a["code"].startswith("play_new_issue:crash") for a in beta_res.updates[0].values["anomalies"])
 
@@ -1205,7 +1205,7 @@ def test_bake_tiered_play_new_issue_impact_gating():
         ),
         now=day2,
     ))
-    assert isinstance(abs_res, InProgress)
+    assert isinstance(abs_res, Blocked)
     assert any(a["code"].startswith("play_new_issue:anr") for a in abs_res.updates[0].values["anomalies"])
 
 
@@ -1273,7 +1273,7 @@ def test_play_console_and_kusto_partial_failures_fail_closed_and_block_day2(tmp_
     assert vitals_partial["status"] == "ok"
     assert "crashRateMetricSet" in vitals_partial["vitals_status"]
 
-    # 3. Day-2 bake MUST stay InProgress (`degraded`) when Play vitals_status != ok or error_issues_status != ok
+    # 3. Day-2 bake MUST transition to Blocked (`degraded`) when Play vitals_status != ok or error_issues_status != ok
     state = _state()
     day2 = datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc)
     res_vitals = bake_beta.build(context(
@@ -1281,7 +1281,7 @@ def test_play_console_and_kusto_partial_failures_fail_closed_and_block_day2(tmp_
         inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store", play=vitals_partial),
         now=day2,
     ))
-    assert isinstance(res_vitals, InProgress)
+    assert isinstance(res_vitals, Blocked)
     assert res_vitals.updates[0].values["verdict"] == "degraded"
     assert any(d["key"] == "play_console_vitals" for d in res_vitals.updates[0].values["degraded"])
 
@@ -1290,10 +1290,10 @@ def test_play_console_and_kusto_partial_failures_fail_closed_and_block_day2(tmp_
         inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store", play=mismatch),
         now=day2,
     ))
-    assert isinstance(res_mismatch, InProgress)
+    assert isinstance(res_mismatch, Blocked)
     assert res_mismatch.updates[0].values["verdict"] == "degraded"
 
-    # 4. Partial Kusto Authenticator MV failure (`partial_error`) holds Day-2 auto-complete
+    # 4. Partial Kusto Authenticator MV failure (`partial_error`) blocks Day-2 auto-complete
     auth_partial = RS.query_authenticator_health(
         "6.2609.6000",
         "6.2608.5000",
@@ -1309,11 +1309,11 @@ def test_play_console_and_kusto_partial_failures_fail_closed_and_block_day2(tmp_
         inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store", auth_health=auth_partial),
         now=day2,
     ))
-    assert isinstance(res_kusto, InProgress)
+    assert isinstance(res_kusto, Blocked)
     assert res_kusto.updates[0].values["verdict"] == "degraded"
     assert any(d["key"] == "kusto_auth_partial" for d in res_kusto.updates[0].values["degraded"])
 
-    # 5. Partial Kusto Broker error-movers failure sets `partial_error` and holds Day-2 auto-complete
+    # 5. Partial Kusto Broker error-movers failure sets `partial_error` and blocks Day-2 auto-complete
     broker_partial = RS.query_broker_health(
         "6.2609.6000",
         "6.2608.5000",
@@ -1334,7 +1334,7 @@ def test_play_console_and_kusto_partial_failures_fail_closed_and_block_day2(tmp_
         inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store", broker_health=broker_partial),
         now=day2,
     ))
-    assert isinstance(res_broker, InProgress)
+    assert isinstance(res_broker, Blocked)
     assert res_broker.updates[0].values["verdict"] == "degraded"
     assert any(d["key"] == "kusto_broker_partial" for d in res_broker.updates[0].values["degraded"])
 
