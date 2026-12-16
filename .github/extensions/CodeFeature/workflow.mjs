@@ -3483,8 +3483,8 @@ export function buildInspectedFilesContext(workspaceRoot, task, evidence) {
 }
 
 const REVIEW_VERDICT_LINE_RE = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?VERDICT(?:\*{1,2})?[ \t]*[:\-](?:\*{1,2})?[ \t]*(?:\*{1,2})?(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|NOGO|BLOCKED)(?:\*{1,2})?\b/i;
-const REVIEW_FINDINGS_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2})(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|problems?|gaps?|required\s+changes?)(?:\*{1,2})?[ \t]*:?[ \t]*$/i;
-const REVIEW_BLOCKING_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2})(?:blocking\s+unknowns?|blockers?)(?:\*{1,2})?[ \t]*:?[ \t]*$/i;
+const REVIEW_FINDINGS_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2})?)(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|problems?|gaps?|required\s+changes?)(?::\*{1,2}|\*{1,2}:?|:?)[ \t]*$/i;
+const REVIEW_BLOCKING_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2})?)(?:blocking\s+unknowns?|blockers?)(?::\*{1,2}|\*{1,2}:?|:?)[ \t]*$/i;
 const MARKDOWN_ANY_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2}[^*\n]+\*{1,2}[ \t]*:?[ \t]*$)/;
 const MARKDOWN_BULLET_RE = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+(.+)$/;
 const REVIEW_EXPLICIT_BLOCKING_BULLET_RE = /^(?:\*{1,2})?(?:\[(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)\](?:\*{1,2})?(?:\s*[:\-]|\s+)|(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)(?:\*{1,2})?\s*[:\-](?:\*{1,2})?)/i;

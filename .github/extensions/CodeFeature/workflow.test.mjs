@@ -3951,6 +3951,42 @@ test("review parsing fails closed when rejecting prose conflicts with fenced pas
     assert.equal(normalizedPass.criteria.every((c) => c.pass), true);
     assert.equal(normalizedPass.findings.length, 0);
 
+    // 3b. Bare section labels (Findings:, Blocking Unknowns:, **Findings:**) fail closed on non-trivial bullets and pass on None.
+    const bareFindingsReview = normalizeReviewResponse(
+        "VERDICT: GO\nFindings:\n- Missing empty-cache handling\n",
+        t,
+    );
+    assert.equal(validateReview(bareFindingsReview, t), true);
+    assert.equal(bareFindingsReview.criteria.every((c) => c.pass), false);
+    assert.equal(bareFindingsReview.findings.length, 1);
+    assert.match(bareFindingsReview.findings[0].evidence, /Missing empty-cache handling/);
+
+    const boldColonFindingsReview = normalizeReviewResponse(
+        "VERDICT: GO\n**Findings:**\n- Missing null check in retry handler\n",
+        t,
+    );
+    assert.equal(validateReview(boldColonFindingsReview, t), true);
+    assert.equal(boldColonFindingsReview.criteria.every((c) => c.pass), false);
+    assert.equal(boldColonFindingsReview.findings.length, 1);
+    assert.match(boldColonFindingsReview.findings[0].evidence, /Missing null check in retry handler/);
+
+    const bareBlockingReview = normalizeReviewResponse(
+        "VERDICT: GO\nBlocking Unknowns:\n- Need confirmation on retry cap\n",
+        t,
+    );
+    assert.equal(validateReview(bareBlockingReview, t), true);
+    assert.equal(bareBlockingReview.criteria.every((c) => c.pass), false);
+    assert.deepEqual(bareBlockingReview.blockingUnknowns, ["Need confirmation on retry cap"]);
+
+    const bareNoneReview = normalizeReviewResponse(
+        "VERDICT: GO\nFindings:\n- None\nBlocking Unknowns:\n- None\n",
+        t,
+    );
+    assert.equal(validateReview(bareNoneReview, t), true);
+    assert.equal(bareNoneReview.criteria.every((c) => c.pass), true);
+    assert.deepEqual(bareNoneReview.findings, []);
+    assert.deepEqual(bareNoneReview.blockingUnknowns, []);
+
     // 4. End-to-end prepareCodeFeature must not publish when reviewer prose rejects despite tilde-fenced passing JSON.
     const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-review-conflict-"));
     try {
