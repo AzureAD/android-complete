@@ -282,7 +282,10 @@ This cuts both ways — never claim "safe" *or* "exploitable" about a boundary y
 16. **PRESENT REMEDIATION OPTIONS BEFORE WRITING ANY FIX.** Never jump from "this is a real finding" to
     editing code. When remediation planning is requested for a kept finding, present **2–3 candidate approaches** with tradeoffs
     (blast radius · regression risk · flightability · effort · what each does and does not close), name a
-    **recommended** one and say why, and **wait for the engineer to choose.** An engineer who has not seen
+    **recommended** one and say why, and **wait for the engineer to choose.** (One-go mode exception: the
+    pre-declared fix policy in [references/remediation-execution.md](references/remediation-execution.md)
+    applies only when a single smallest flighted option exists; otherwise the run ends Blocked and the
+    options go to the engineer.) An engineer who has not seen
     the alternatives cannot trust the fix — and did not, when this was skipped. See Step 4.5 and
     [references/remediation-spec.md](references/remediation-spec.md).
 17. **Every run WRITES ITS ARTIFACTS — a chat answer is not a deliverable.** Findings that end in
@@ -593,6 +596,25 @@ The intake **also** covers two entry points the rest of this workflow does not:
 The **default is assessment, not remediation**. Options/planning require the corresponding intake
 choice; implementation requires the engineer-selected approach and execution approval. Echo this
 stop point in the plan and preserve it when new evidence or candidate fix work appears.
+
+### One-go mode (opt-in, one MSRC IcM end to end)
+
+When the engineer asks for **one-go** on a single MSRC IcM, the run replaces the chat stops with
+machine-checked gates and ends in exactly one terminal state: **fix**, **no-fix**, **duplicate** or
+**blocked**.
+
+1. Build the case packet and run `scripts/check_case_packet.py`. BLOCKED = stop with its asks, in one
+   message ([references/case-packet.md](references/case-packet.md)).
+2. Run Steps 1.5 → 4 as usual, recording the outcome per claim. Similarity to a past case is a lead;
+   a duplicate needs the same root cause proven on current code.
+3. For **fix**, follow Step 4.6/4.7 under the pre-declared fix policy in
+   [references/remediation-execution.md](references/remediation-execution.md), which authorizes up to
+   a draft PR only.
+4. Run `check_case_packet.py --closure`, then write the closure package
+   ([references/closure-package.md](references/closure-package.md)). The run never resolves the IcM.
+
+The intake confirmation ("Go?") is still required once at the start. Uncertainty at any gate means
+Blocked, not a guess.
 
 ### On-call mode — pick an entry point first
 This skill runs during an **on-call rotation** (primary is **Wednesday → Wednesday**). The mode falls out
@@ -1029,6 +1051,10 @@ an engineer or the Copilot coding agent / `pbi-creator` without further investig
 
 #### 🛑 Gate: present OPTIONS before any code (Non-Negotiable #16)
 
+> In one-go mode the options table is still written into the report, and the pre-declared fix policy
+> selects the option only under the conditions in
+> [references/remediation-execution.md](references/remediation-execution.md); otherwise Blocked.
+
 **Reported failure:** asked to help with a fix, the skill went **straight to writing one**. The engineer
 had to interrupt to ask *how* it planned to fix it — and did not trust the result. A fix the engineer
 didn't get to choose is a fix they can't defend in review.
@@ -1074,7 +1100,8 @@ Rules for the gate:
 When the user wants the skill to **implement** a kept finding (not just dispatch it), follow
 [references/remediation-execution.md](references/remediation-execution.md).
 
-> 🛑 **Entry condition: the engineer has picked an option from the Step 4.5 Fix Options table.** If they
+> 🛑 **Entry condition: the engineer has picked an option from the Step 4.5 Fix Options table** (or, in
+> one-go mode, the pre-declared fix policy applies). If they
 > have not, you are not in Step 4.6 yet — go back and present the options. "Fix it" is a request to start
 > the remediation *conversation*, not permission to skip it.
 
@@ -1091,7 +1118,8 @@ citations and follow the repo's custom instructions (`Logger`, multi-repo bounda
 file language, flag `OneAuthSharedFunctions` changes to OneAuth). Because three of the four target repos are
 **public**, the **branch name, commit message, code comments, and test fixtures must not reveal the
 vulnerability** — only a corp-gated work-item link points to the sensitive context. **Present the diff and
-get explicit go/no-go before any push or PR**, and run the public-token sweep first.
+get explicit go/no-go before any push or PR** (in one-go mode, the pre-declared fix policy is that approval,
+for a draft PR only), and run the public-token sweep first.
 
 > **Per-repo PR platform & identity (critical):** common/msal → **public GitHub, non-EMU** (open the PR with
 > the **local** Git Credential Manager token; the MCP GitHub tool is EMU and **403s** on these public repos —
@@ -1342,7 +1370,8 @@ the engineer which follow-ups to run** (offer as a short menu — do **not** sil
    "yes, fix it" straight to a diff (Non-Negotiable #16). The spec's `blocked_on` /
    "do-not-proceed-until" gates (the external-validation ⚗ items) must be
    honored — a finding gated on an unverified server/runtime condition is **not** auto-dispatched; surface
-   it for the engineer to confirm first.
+   it for the engineer to confirm first. (One-go mode follows the pre-declared fix policy instead, with
+   the same gates honored.)
 4. **Weekly status report?** *(opt-in — Step 7)* — offer to (re)generate the manager email table.
 5. **Post-shift skill feedback?** *(opt-in)* — follow
    [references/feedback-loop.md](references/feedback-loop.md) to report adoption/usefulness and prioritize
@@ -1350,7 +1379,8 @@ the engineer which follow-ups to run** (offer as a short menu — do **not** sil
 
 > **Order of trust:** manifest record (auto) → propose PBIs (approve) → dispatch fixes (approve, per
 > finding, gates honored) → status email (on request). The agent never creates work items or opens PRs
-> without an explicit yes.
+> without an explicit yes. The one exception is an engineer-started one-go run, where that opt-in plus the
+> pre-declared fix policy is the yes, and only for a draft PR.
 
 ---
 

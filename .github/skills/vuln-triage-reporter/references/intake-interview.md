@@ -48,6 +48,9 @@ Before I start — 4 quick questions (reply with the letters/numbers, or "defaul
    3) The above + remediation OPTIONS for anything we keep (I will NOT write code)
    4) The above + implement the fix and open a PR (I'll still show you options first,
       and get your go/no-go before any push)
+   5) One-go on a single MSRC IcM: decide fix / no-fix / duplicate / blocked, and for a
+      fix open a DRAFT PR under the pre-declared fix policy (no per-case approach or push
+      approval; anything outside the policy ends Blocked). A human resolves the IcM.
 
 **4. Anything I should know?**
    Prior/related IcMs, a suspected root cause, a deadline, "this one's already covered by X",
@@ -79,6 +82,7 @@ Before I start — 4 quick questions (reply with the letters/numbers, or "defaul
 | **2** | Full artifact set (default) |
 | **3** | Artifacts + a **Fix Options** table per kept finding — no code |
 | **4** | Options → engineer picks → implement → diff review → go/no-go → PR |
+| **5** | One-go mode ([case-packet.md](case-packet.md)): packet gate → triage → terminal state → closure package; fix path stops at a draft PR under the pre-declared fix policy ([remediation-execution.md](remediation-execution.md)) |
 
 **Preserve the stop point.** Default intake ends at risk assessment + written reports, not remediation
 planning. Record Must fix / Optional hardening / No fix / Needs review before discussing a solution;

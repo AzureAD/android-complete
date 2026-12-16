@@ -1,0 +1,138 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+"""Synthetic regression tests for the one-go case packet readiness and closure gates."""
+
+import copy
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_case_packet.py")
+
+READY_PACKET = {
+    "schema_version": 1,
+    "case": {"icm_id": "100001", "severity": 3, "filed_tier": "Important",
+             "created": "2026-01-05", "owning_team": "team-placeholder"},
+    "submission": {"claims": [{"id": "C1"}, {"id": "C2"}], "affected_version": "1.0.0",
+                   "poc_source_available": True},
+    "product": {"track": "authenticator", "components": ["authenticator"],
+                "repos": [{"name": "authenticator", "branch": "main"}]},
+    "code_state": {"preflight": "PASS",
+                   "repos": [{"name": "authenticator", "head_sha": "abc1234",
+                              "remote_ok": True, "pins_consistent": True}]},
+    "shipping": {"in_current_release": True},
+    "history": {"searched": True,
+                "candidates": [{"icm_id": "100000", "proven_same_root_cause": False}]},
+    "closure_rules": {"documented": True},
+    "tracking": {"work_item": "WI-placeholder"},
+    "ownership": {"escalation_contact": "track-owner-placeholder"},
+}
+
+
+class CasePacketTests(unittest.TestCase):
+    def run_check(self, packet, *flags):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "packet.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(packet, f)
+            proc = subprocess.run([sys.executable, SCRIPT, path, "--json", *flags],
+                                  capture_output=True, text=True, encoding="utf-8")
+        return proc.returncode, json.loads(proc.stdout)
+
+    def packet(self, **disposition):
+        p = copy.deepcopy(READY_PACKET)
+        if disposition:
+            p["disposition"] = disposition
+        return p
+
+    def test_complete_packet_is_ready(self):
+        code, out = self.run_check(self.packet())
+        self.assertEqual((code, out["status"], out["asks"]), (0, "READY", []))
+
+    def test_missing_fields_block_with_precise_asks(self):
+        p = self.packet()
+        del p["submission"]["claims"]
+        p["product"]["track"] = "server"
+        code, out = self.run_check(p)
+        self.assertEqual((code, out["status"]), (2, "BLOCKED"))
+        self.assertTrue(any(a.startswith("submission.claims") for a in out["asks"]))
+        self.assertTrue(any("not one of" in a for a in out["asks"]))
+
+    def test_stale_environment_blocks(self):
+        p = self.packet()
+        p["code_state"]["preflight"] = "FAIL"
+        p["code_state"]["repos"][0]["pins_consistent"] = False
+        _, out = self.run_check(p)
+        self.assertTrue(any("must PASS" in a for a in out["asks"]))
+        self.assertTrue(any("pin mismatch" in a for a in out["asks"]))
+
+    def test_unknown_shipping_and_closure_rules_warn_not_block(self):
+        p = self.packet()
+        p["shipping"]["in_current_release"] = None
+        p["closure_rules"]["documented"] = False
+        code, out = self.run_check(p)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out["warnings"]), 2)
+
+    def test_fix_requires_verified_prs_and_all_claims(self):
+        p = self.packet(state="fix", claims={"C1": "fix"}, evidence_refs=["ref"],
+                        prs=[{"url": "pr-1", "tests_passed": True, "flight_on_off_verified": False,
+                              "safety_sweep_passed": True}])
+        code, out = self.run_check(p, "--closure")
+        self.assertEqual((code, out["status"]), (2, "INCOMPLETE"))
+        self.assertTrue(any("claims[C2]" in a for a in out["asks"]))
+        self.assertTrue(any("flight_on_off_verified" in a for a in out["asks"]))
+
+        p["disposition"]["claims"]["C2"] = "no-fix"
+        p["disposition"]["prs"][0]["flight_on_off_verified"] = True
+        self.assertEqual(self.run_check(p, "--closure")[0], 0)
+
+    def test_duplicate_needs_proof_not_similarity(self):
+        p = self.packet(state="duplicate", canonical_icm="100000", verified_at_sha="abc1234",
+                        claims={"C1": "duplicate", "C2": "duplicate"}, evidence_refs=["ref"])
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any("similarity is not proof" in a for a in out["asks"]))
+
+        p["history"]["candidates"][0]["proven_same_root_cause"] = True
+        self.assertEqual(self.run_check(p, "--closure")[0], 0)
+
+    def test_no_fix_needs_rationale(self):
+        p = self.packet(state="no-fix", claims={"C1": "no-fix", "C2": "out-of-scope"}, evidence_refs=["ref"])
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any("rationale_ref" in a for a in out["asks"]))
+
+    def test_claim_needing_fix_cannot_close_without_pr(self):
+        p = self.packet(state="no-fix", claims={"C1": "fix", "C2": "no-fix"},
+                        evidence_refs=["ref"], rationale_ref="ref")
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any("cannot close the case" in a for a in out["asks"]))
+
+    def test_fix_claim_must_be_a_submitted_claim(self):
+        p = self.packet(state="fix", claims={"C1": "no-fix", "C2": "no-fix", "X": "fix"},
+                        evidence_refs=["ref"], prs=[{"url": "pr-1", "tests_passed": True,
+                                                     "flight_on_off_verified": True,
+                                                     "safety_sweep_passed": True}])
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any("outcome 'fix'" in a for a in out["asks"]))
+
+    def test_blocked_is_never_a_resolution(self):
+        p = self.packet(state="blocked", missing_input="x", owner="y", partial_evidence_ref="z")
+        code, out = self.run_check(p, "--closure")
+        self.assertEqual(code, 0)
+        self.assertTrue(any("not a resolution" in w for w in out["warnings"]))
+        del p["disposition"]["owner"]
+        self.assertEqual(self.run_check(p, "--closure")[0], 2)
+
+    def test_unreadable_packet_is_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[1, 2]")
+            proc = subprocess.run([sys.executable, SCRIPT, path], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
