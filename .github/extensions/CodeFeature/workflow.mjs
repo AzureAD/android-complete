@@ -3600,7 +3600,7 @@ const BUILDER_TRACEABILITY_INSTRUCTION = "Traceability must contain exactly one 
  * cites, and say so in its verification. Rows without valid targets or a verification, and rows that cite files or
  * tests that do not exist, are left untouched so validateImplementation still rejects them.
  */
-const PROCESS_REQUIREMENT = /\b(named human|human (?:review|approv)\w*|retirement note|authorship|sign-?off|provenance|\d+-day (?:git )?history|process (?:requirement|obligation))\b/i;
+const PROCESS_REQUIREMENT = /\b(named human|human (?:review|approv)\w*|retirement note (?:review|approv)\w*|(?:review|approv)\w* of the retirement note|authorship|sign-?off|provenance|\d+-day (?:git )?history|process (?:requirement|obligation))\b/i;
 
 function defaultEmptyTraceabilityLocations(implementation, task) {
     const requirementText = new Map((Array.isArray(task?.requirements) ? task.requirements : []).filter(record).map((r) => [r.id, `${r.text ?? ""} ${r.title ?? ""} ${r.description ?? ""}`]));
@@ -4117,7 +4117,14 @@ export function validateReview(review, task, { ignoreCriterionText = false } = {
         return false;
     }
     const targetIds = new Set(task.targets.map((t) => t.id));
-    for (const target of ignoreCriterionText ? [] : task.targets) {
+    for (const target of task.targets) {
+        if (ignoreCriterionText) {
+            // Text-only correction: every criterion must already carry its own complete judgment.
+            const entries = review.acceptanceCriteria.filter((entry) => record(entry) && entry.targetId === target.id);
+            if (entries.length !== target.acceptanceCriteria.length ||
+                !entries.every((entry) => typeof entry.passed === "boolean" && nonempty(entry.evidence))) return false;
+            continue;
+        }
         for (let idx = 0; idx < target.acceptanceCriteria.length; idx++) {
             if (!matchedAcceptanceCriterion(review, task, target, idx)) return false;
         }

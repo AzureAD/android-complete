@@ -360,6 +360,31 @@ test("only an unsuccessful design that authored nothing counts as an evidence-on
 test("a note cannot be replaced once remote work or a run exists for it", () => {
     const { f, feature } = readyFeature();
     try {
+        // Work created from a note of an earlier requirements revision still locks replacement.
+        f.store.change(feature.id, (state) => {
+            state.artifacts.push({ id: "earlier-note", kind: "retirement", requirementsRevision: "earlier-revision" } as never);
+            state.operations.push({ id: randomUUID(), planId: "earlier-note", itemId: RETIREMENT_ITEM_ID, kind: "work_item", status: "completed" } as never);
+        });
+        assert.throws(() => f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note()), rejects("retirement_note_locked"));
+    } finally { f.cleanup(); }
+});
+
+test("a stale-configuration note still drives the displayed retirement status", () => {
+    const { f, feature } = readyFeature();
+    try {
+        f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note());
+        const before = f.store.view(feature.id);
+        assert.ok(before.currentArtifacts.retirement);
+        f.app.lifecycle.configure(config("release"), actor);
+        const stale = f.store.view(feature.id);
+        assert.equal(stale.lifecycleStatus, before.lifecycleStatus, "status does not regress to a design status");
+        assert.equal(stale.currentArtifacts.retirement, undefined, "currentArtifacts stays strict");
+    } finally { f.cleanup(); }
+});
+
+test("a note with created work cannot be replaced", () => {
+    const { f, feature } = readyFeature();
+    try {
         const saved = f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note());
         f.store.change(feature.id, (state) => {
             state.operations.push({ id: randomUUID(), planId: saved.id, itemId: RETIREMENT_ITEM_ID, kind: "work_item", status: "completed" } as never);

@@ -123,7 +123,7 @@ export class Lifecycle {
         }
         const active = state.executions.find((item) => ["starting", "running", "paused"].includes(item.status));
         if (active) throw new FactoryError("execution_exists", `Use or finish the existing ${active.status} execution ${active.id} before saving a retirement note.`, 409);
-        const noteIds = new Set(state.artifacts.filter((item) => item.kind === "retirement" && item.requirementsRevision === feature.current.id).map((item) => item.id));
+        const noteIds = new Set(state.artifacts.filter((item) => item.kind === "retirement").map((item) => item.id));
         if (state.operations.some((item) => noteIds.has(item.planId))) {
             throw new FactoryError("retirement_note_locked", "Remote work was already created from an earlier note. Reconcile it instead of replacing the note.", 409);
         }
@@ -673,7 +673,7 @@ export class Lifecycle {
             decisionId: decision.id, approvedAt: decision.createdAt, actor,
             approvedBy: actor.ado ? { id: actor.ado.id, displayName: actor.ado.displayName } : null,
             noteId: artifact.id, noteHash: artifact.hash, scopeHash: gate.scopeHash,
-            configurationId: config.id, requirementsRevision: feature.current.id, note: jsonValue(scope.note),
+            configurationId: config.id, requirementsRevision: feature.current.id, note: jsonValue(artifact.content),
         };
     }
 

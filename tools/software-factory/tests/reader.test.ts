@@ -731,7 +731,7 @@ test("on the flight-retirement route the approval evidence also verifies the exa
         assert.equal(result.retirementNote.scopeHash, decision.scopeHash);
         assert.equal(result.retirementNote.configurationId, f.store.configuration()!.id);
         assert.equal(result.retirementNote.requirementsRevision, feature.current.id);
-        assert.deepEqual(result.retirementNote.note.flights, ["compat_v1_enabled"]);
+        assert.deepEqual(result.retirementNote.note, artifact.content, "the complete saved note is returned, not a reduced review");
 
         // An approver without an ADO identity is reported as unnamed, never invented.
         const anonymous = retirementEvidence(fixture());

@@ -494,7 +494,10 @@ export class LifecycleStore {
         // even if local repository connections changed analysisHash; currentArtifacts stays strictly current-config.
         const displayDesign = design ?? this.latestSavedDisplay(featureId, "design", null);
         const displayPlan = plan ?? (displayDesign ? this.latestSavedDisplay(featureId, "plan", displayDesign.id) : null);
-        const retirement = this.onRetirementRoute(featureId) ? this.latest(featureId, "retirement") : null;
+        const currentRetirement = this.onRetirementRoute(featureId) ? this.latest(featureId, "retirement") : null;
+        const retirement = currentRetirement ?? (this.onRetirementRoute(featureId)
+            ? factory.artifacts.filter((item) => item.kind === "retirement" && item.requirementsRevision === feature.current.id).at(-1) ?? null
+            : null);
         const latestDecision = (stage: string, targetId: string) => factory.decisions.filter((item) => item.stage === stage && item.targetId === targetId).at(-1);
         let lifecycleStatus: string = feature.status;
         if (displayDesign) lifecycleStatus = latestDecision("design", displayDesign.id)?.approved ? "ready_for_planning" : "design_review";
@@ -511,7 +514,7 @@ export class LifecycleStore {
             sessionOwnerOnline: factory.sessionBinding?.kind === "chat" ? this.ownerOnline(factory.sessionBinding.sessionId) : null,
             activity: featureActivity(feature, factory), currentProgress: currentChatProgress(feature, factory), currentArtifacts: {
             intake: this.latest(featureId, "intake")?.id || null, design: design?.id || null, plan: plan?.id || null, monitor: this.latest(featureId, "monitor")?.id || null,
-            ...(retirement ? { retirement: retirement.id } : {}),
+            ...(currentRetirement ? { retirement: currentRetirement.id } : {}),
         } };
     }
 

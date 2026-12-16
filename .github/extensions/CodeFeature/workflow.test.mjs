@@ -2750,6 +2750,20 @@ test("a format correction that swaps a finding for another of the same count is 
     assert.deepEqual(packet.reasons, MALFORMED_REVIEW);
 });
 
+test("a review without per-criterion judgments is not re-asked for criterion text", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const original = paraphrasedReview(normalized);
+    original.acceptanceCriteria = [];
+    const ctx = context([evidence(), implementation(), original], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "NO-GO");
+    assert.equal(ctx.calls.filter((call) => call.options.agent === REVIEWER_AGENT).length, 1);
+    const noEvidence = paraphrasedReview(normalized);
+    delete noEvidence.acceptanceCriteria[0].evidence;
+    assert.equal(validateReview(noEvidence, normalized, { ignoreCriterionText: true }), false);
+    assert.equal(validateReview(paraphrasedReview(normalized), normalized, { ignoreCriterionText: true }), true);
+});
+
 test("a review missing a rubric verdict is not re-asked for criterion text", async () => {
     const normalized = normalizeTask({ task: structuredTask() });
     const original = paraphrasedReview(normalized);
@@ -2928,6 +2942,8 @@ test("process requirements with empty file or test locations default to the cite
 test("a behavioral requirement with empty locations is never defaulted", () => {
     const { errors } = normalizeStructuredImplementation(processTraceabilityImplementation(), {}, null);
     assert.match(errors[0], /Traceability row for R2/);
+    const mentioningNote = normalizeStructuredImplementation(processTraceabilityImplementation(), {}, "Preserve the fallback listed in the retirement note.");
+    assert.match(mentioningNote.errors[0], /Traceability row for R2/);
 });
 
 test("traceability defaulting never invents a missing row, target, verification, file or test", () => {
