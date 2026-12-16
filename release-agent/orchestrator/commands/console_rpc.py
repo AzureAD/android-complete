@@ -1148,6 +1148,8 @@ def handle_rpc(
             st, orch = C.load_orch(runs_root, release, config_path)
             rec = st.get_step(phase, step)
             reports = list((rec.data or {}).get("skill_reports") or [])
+            if report_url:
+                reports = [r for r in reports if not (isinstance(r, dict) and str(r.get("url") or "").strip() == report_url)]
             reports.append({
                 "skill": skill_name,
                 "summary": summary[:2000],

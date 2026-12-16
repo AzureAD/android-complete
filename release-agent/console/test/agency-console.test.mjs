@@ -120,5 +120,15 @@ test('extractGeneratedReportPath finds Windows, URL, and relative HTML paths', (
     extractGeneratedReportPath('Available at https://example.com/reports/rollout-25.html now.'),
     'https://example.com/reports/rollout-25.html'
   );
+  assert.equal(
+    extractGeneratedReportPath('Updated C:\\repos\\android-complete\\release-agent\\console\\public\\index.html cleanly.'),
+    null
+  );
+  assert.equal(
+    extractGeneratedReportPath(
+      'Edited C:\\repos\\android-complete\\release-agent\\console\\public\\index.html and wrote C:\\Users\\pedroro\\android-release-reports\\2026-12-07-rollout-bake_prod_5.html'
+    ),
+    'C:\\Users\\pedroro\\android-release-reports\\2026-12-07-rollout-bake_prod_5.html'
+  );
   assert.equal(extractGeneratedReportPath('No HTML report generated in this summary.'), null);
 });

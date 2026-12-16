@@ -215,6 +215,25 @@ def test_console_rpc_actions_and_skill_report_persistence():
         assert ring_step["data"]["skill_reports"][0]["skill"] == "release-monitoring-report"
         assert any(lnk["url"] == "https://example.com/dec-2026-health.html" for lnk in ring_step["links"])
 
+        # Re-recording the exact same report URL deduplicates instead of piling up duplicate chips
+        recorded_dup = console_rpc.handle_rpc(
+            "record_skill_report",
+            {
+                "release": "2026-12",
+                "phase": "monitor",
+                "step": "prod_25_play_store",
+                "skill": "copilot",
+                "summary": "Re-referenced same HTML report",
+                "url": "https://example.com/dec-2026-health.html",
+            },
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        p6_dup = next(p for p in recorded_dup["snapshot"]["phases"] if p["id"] == "monitor")
+        ring_step_dup = next(s for s in p6_dup["steps"] if s["id"] == "prod_25_play_store")
+        urls = [r["url"] for r in ring_step_dup["data"]["skill_reports"] if r.get("url")]
+        assert urls == ["https://example.com/dec-2026-health.html"]
+
 
 def test_console_rpc_init_uses_ccd_as_id_and_lists_two_candidates(monkeypatch):
     from orchestrator import schedule

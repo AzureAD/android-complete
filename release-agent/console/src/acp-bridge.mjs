@@ -189,24 +189,49 @@ export function buildScopedSkillRunPrompt({
   return body;
 }
 
+function isAllowedLocalReportPath(rawPath = '') {
+  const cleaned = String(rawPath || '')
+    .replace(/^file:\/\/\/?/i, '')
+    .replace(/\\/g, '/')
+    .toLowerCase();
+  if (!cleaned.endsWith('.html')) return false;
+  if (/(?:^|\/)(?:android-release-reports|android-oce-reports)\//.test(cleaned)) return true;
+  const customDir = String(process.env.RELEASE_AGENT_REPORTS_DIR || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  if (customDir && cleaned.startsWith(`${customDir}/`)) return true;
+  return false;
+}
+
 /**
- * Extract a generated `.html` report path or HTTP(S)/file URL from assistant output if produced.
+ * Extract a generated `.html` report path or HTTP(S) URL from assistant output if produced.
+ * Local/file paths are restricted to `android-release-reports` / `android-oce-reports` (or
+ * `RELEASE_AGENT_REPORTS_DIR`) so repo source files like `console/public/index.html` are ignored.
  */
 export function extractGeneratedReportPath(text = '') {
   const src = String(text || '');
   if (!src) return null;
 
-  // 1. Explicit file:// or https?:// URL ending in .html
-  const urlMatch = src.match(/(?:https?:\/\/|file:\/\/\/?)[^\s"'`<>()]+?\.html\b/i);
-  if (urlMatch) return urlMatch[0];
+  // 1. Explicit https?:// URL ending in .html
+  const httpMatch = src.match(/https?:\/\/[^\s"'`<>()]+?\.html\b/i);
+  if (httpMatch) return httpMatch[0];
 
-  // 2. Windows path ending in .html (e.g. C:\Users\...\android-release-reports\foo.html)
-  const winMatch = src.match(/[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n`']+\\)*[^\\/:*?"<>|\r\n`']+?\.html\b/i);
-  if (winMatch) return winMatch[0];
+  // 2. Explicit file:// URL ending in .html inside a report directory
+  for (const m of src.matchAll(/file:\/\/\/?[^\s"'`<>()]+?\.html\b/gi)) {
+    if (isAllowedLocalReportPath(m[0])) return m[0];
+  }
 
-  // 3. Relative or POSIX path ending in .html
-  const relMatch = src.match(/(?:~\/|\.{0,2}\/|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./\\-]+?\.html\b/i);
-  if (relMatch) return relMatch[0];
+  // 3. Windows path ending in .html inside a report directory (e.g. C:\Users\...\android-release-reports\foo.html)
+  for (const m of src.matchAll(/[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n`']+\\)*[^\\/:*?"<>|\r\n`']+?\.html\b/gi)) {
+    if (isAllowedLocalReportPath(m[0])) return m[0];
+  }
+
+  // 4. Relative or POSIX path ending in .html inside a report directory
+  for (const m of src.matchAll(/(?:~\/|\.{0,2}\/|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./\\-]+?\.html\b/gi)) {
+    if (isAllowedLocalReportPath(m[0])) return m[0];
+  }
 
   return null;
 }

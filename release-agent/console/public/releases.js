@@ -2802,16 +2802,6 @@ export class ReleasesController {
         prompt: `Diagnose why release ${this.activeReleaseId} step ${stepKey} (${step.name}) is blocked and explain the exact next step — read-only, do not execute, drain, or send anything.`,
       };
     }
-    if (phase.id === 'monitor' || String(step.id || '').startsWith('prod_') || String(step.id || '').startsWith('bake_')) {
-      return {
-        label: '📊 Generate Release Health Report',
-        sub: 'Run Kusto & crash stability comparisons before widening this rollout ring.',
-        skill: 'release-monitoring-report',
-        phase: phase.id,
-        step: step.id,
-        prompt: `Generate a version-over-version release health report for release ${this.activeReleaseId} step ${stepKey} (${step.name}) — read-only.`,
-      };
-    }
     return {
       label: `🔍 Explain ${step.id}`,
       sub: `Summarize ${step.name} status, inputs, and what happens next.`,
@@ -2824,12 +2814,36 @@ export class ReleasesController {
 
   _renderCopilotQuickBar(sel = this._findSelection()) {
     if (!this.els.acpQuickBar) return;
-    const savedReports =
+    const rawReports =
       sel?.kind === 'step' && Array.isArray(sel.step?.data?.skill_reports)
         ? sel.step.data.skill_reports
         : [];
 
-    if (savedReports.length === 0) {
+    // Keep unique, valid report links (newest first) and skip stray repo source paths like index.html
+    const seenUrls = new Set();
+    const validReports = [];
+    for (let i = rawReports.length - 1; i >= 0 && validReports.length < 3; i -= 1) {
+      const rep = rawReports[i];
+      const href = normalizeReportHref(rep?.url);
+      if (!href || seenUrls.has(href)) continue;
+      let filename = '';
+      if (href.startsWith('/api/releases/report?')) {
+        try {
+          const decoded = new URL(href, window.location.origin).searchParams.get('path') || '';
+          const normPath = decoded.replace(/\\/g, '/').toLowerCase();
+          if (normPath && !/(?:^|\/)(?:android-release-reports|android-oce-reports)\//.test(normPath)) {
+            continue;
+          }
+          filename = decoded.replace(/\\/g, '/').split('/').pop() || '';
+        } catch {}
+      } else {
+        filename = href.split('?')[0].split('/').pop() || '';
+      }
+      seenUrls.add(href);
+      validReports.push({ rep, href, filename });
+    }
+
+    if (validReports.length === 0) {
       this.els.acpQuickBar.innerHTML = '';
       if (this.els.acpLog && !this._getCopilotThread().messages.length) {
         this._renderCopilotThread();
@@ -2838,17 +2852,13 @@ export class ReleasesController {
     }
 
     this.els.acpQuickBar.innerHTML = `<div class="acp-saved-reports">
-      ${savedReports
-        .slice(-3)
-        .reverse()
-        .map((rep) => {
-          const href = normalizeReportHref(rep.url);
-          const label = rep.skill ? `/${rep.skill} report` : 'Saved AI Report';
-          return href
-            ? `<a class="mini-chip" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(
-                rep.at || ''
-              )}">📄 ${escapeHtml(label)} ↗</a>`
-            : '';
+      ${validReports
+        .map(({ rep, href, filename }) => {
+          const label = filename || (rep.skill ? `/${rep.skill} report` : 'Saved AI Report');
+          const tip = [rep.skill ? `/${rep.skill}` : null, rep.at || null].filter(Boolean).join(' · ');
+          return `<a class="mini-chip" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(
+            tip
+          )}">📄 ${escapeHtml(label)} ↗</a>`;
         })
         .join('')}
     </div>`;
