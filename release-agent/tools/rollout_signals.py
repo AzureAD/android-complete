@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -81,6 +82,64 @@ def classify_delta(
     return "ok"
 
 
+_TRANSIENT_KUSTO_RE = re.compile(
+    r"(?:serverbusy|@permanent\"?\s*:\s*false|partial query failure|kustodatastreamexception|"
+    r"internal service error|too many requests|service unavailable|temporarily unavailable|"
+    r"throttl|http\s*(?:429|502|503|504|520)|\brest\(\s*(?:429|502|503|504)\b|@failurecode\"?\s*:\s*(?:503|520))",
+    re.IGNORECASE,
+)
+
+
+def is_transient_kusto_error(detail: str) -> bool:
+    """Return True when a Kusto failure string reflects transient cluster/storage throttling."""
+    return bool(_TRANSIENT_KUSTO_RE.search(str(detail or "")))
+
+
+def summarize_kusto_error(detail: str, *, max_len: int = 220) -> str:
+    """Compress verbose Kusto JSON error payloads into a concise, readable summary."""
+    txt = str(detail or "").strip()
+    if not txt:
+        return "Kusto query unavailable"
+    low = txt.lower()
+    if "serverbusy" in low or "rest(503" in low:
+        cluster_m = re.search(r'"serviceAlias"\s*:\s*"([^"]+)"', txt)
+        alias = f" on {cluster_m.group(1)}" if cluster_m else ""
+        return f"Kusto transient 503 ServerBusy{alias} (Azure storage throttling)"
+    msg_m = re.search(r'"@message"\s*:\s*"((?:\\.|[^"\\])+)"', txt)
+    if msg_m:
+        cleaned = msg_m.group(1).replace('\\"', '"').replace("\\n", " ").strip()
+        return cleaned[:max_len]
+    return txt[:max_len]
+
+
+def kusto_error_hint(detail: str) -> str:
+    """Return an accurate remediation hint distinguishing transient Kusto 503s from auth issues."""
+    if is_transient_kusto_error(detail):
+        return "Transient Azure Kusto server/storage throttling (503 ServerBusy) — retry refresh; no action needed on `az login` or MCP."
+    return "Check Copilot Agency `kusto` MCP or run `az login`."
+
+
+def run_kusto_with_retry(
+    attempt_fn: Callable[[], tuple[bool, list[dict[str, Any]], str]],
+    *,
+    max_attempts: int = 3,
+    base_delay: float = 1.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """Retry a Kusto query helper briefly only on transient server/storage errors."""
+    attempts = max(1, int(max_attempts))
+    last: tuple[bool, list[dict[str, Any]], str] = (False, [], "Kusto query failed")
+    for idx in range(attempts):
+        ok, rows, detail = attempt_fn()
+        last = (ok, rows, detail)
+        if ok or idx + 1 >= attempts or not is_transient_kusto_error(detail):
+            return last
+        delay = float(base_delay) * (2 ** idx)
+        if delay > 0:
+            sleep_fn(delay)
+    return last
+
+
 def _kusto_rest_query(
     cluster_uri: str,
     database: str,
@@ -107,39 +166,50 @@ def _kusto_rest_query(
     if tok.returncode != 0 or not token:
         return (False, [], "AUTH: could not acquire Kusto token (run `az login`)")
 
-    req = urllib.request.Request(
-        f"{cluster}/v2/rest/query",
-        data=json.dumps({"db": database, "csl": kql}).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            frames = json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as exc:
-        return (False, [], f"Kusto HTTP {exc.code}")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        return (False, [], f"Kusto query failed: {exc}")
+    payload = json.dumps({"db": database, "csl": kql}).encode("utf-8")
 
-    primary = next(
-        (
-            f for f in (frames if isinstance(frames, list) else [])
-            if isinstance(f, dict) and f.get("FrameType") == "DataTable" and f.get("TableKind") == "PrimaryResult"
-        ),
-        None,
-    )
-    if not primary:
-        return (False, [], "Kusto response contained no PrimaryResult table")
-    cols = [c.get("ColumnName") for c in (primary.get("Columns") or []) if isinstance(c, dict)]
-    rows = [
-        {cols[i]: row[i] for i in range(min(len(cols), len(row)))}
-        for row in (primary.get("Rows") or [])
-        if isinstance(row, list)
-    ]
-    return (True, rows, "")
+    def _once() -> tuple[bool, list[dict[str, Any]], str]:
+        req = urllib.request.Request(
+            f"{cluster}/v2/rest/query",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                frames = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            body_snippet = ""
+            try:
+                body_snippet = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:  # noqa: BLE001
+                pass
+            suffix = f": {body_snippet}" if body_snippet else ""
+            return (False, [], f"Kusto HTTP {exc.code}{suffix}")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            return (False, [], f"Kusto query failed: {exc}")
+
+        primary = next(
+            (
+                f for f in (frames if isinstance(frames, list) else [])
+                if isinstance(f, dict) and f.get("FrameType") == "DataTable" and f.get("TableKind") == "PrimaryResult"
+            ),
+            None,
+        )
+        if not primary:
+            return (False, [], "Kusto response contained no PrimaryResult table")
+        cols = [c.get("ColumnName") for c in (primary.get("Columns") or []) if isinstance(c, dict)]
+        rows = [
+            {cols[i]: row[i] for i in range(min(len(cols), len(row)))}
+            for row in (primary.get("Rows") or [])
+            if isinstance(row, list)
+        ]
+        return (True, rows, "")
+
+    return run_kusto_with_retry(_once)
 
 
 def query_adoption_ratio(

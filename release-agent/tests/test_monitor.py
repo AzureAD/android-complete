@@ -1445,6 +1445,72 @@ def test_appcenter_rejects_untrusted_nextlink_and_broker_kql_guards_zero_divisio
     assert "case(totalDev > 0" in fleet_kql and "case(sAllDev > 0" in fleet_kql
 
 
+def test_kusto_transient_503_retry_cached_baseline_fallback_and_accurate_hints():
+    """Verify transient Kusto 503 ServerBusy retries, cached prior-drain baseline fallback,
+    and accurate transient hints (instead of masking 503 as 'run az login')."""
+    kusto_503 = (
+        'Agency MCP \'kusto.kusto_query\' failed: [{"error":{"@context":{"serviceAlias":"IDSHAREDEUS2"},'
+        '"@failureCode":520,"@message":"Rest(503, \\"HEAD ... x-ms-error-code: ServerBusy\\")",'
+        '"@permanent":false,"@type":"Kusto.Data.Exceptions.KustoDataStreamException"}}]'
+    )
+
+    # 1. Transient 503 retries and recovers; permanent auth error does NOT retry
+    slept = []
+    calls = {"n": 0}
+    def flaky_503():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return (False, [], kusto_503)
+        return (True, [{"AppVersion": "6.2611.7348"}], "")
+
+    ok, rows, err = RS.run_kusto_with_retry(flaky_503, sleep_fn=slept.append)
+    assert ok is True and len(rows) == 1 and err == ""
+    assert calls["n"] == 3 and slept == [1.5, 3.0]
+
+    auth_calls = {"n": 0}
+    def perm_auth():
+        auth_calls["n"] += 1
+        return (False, [], "AUTH: could not acquire Kusto token (run `az login`)")
+
+    ok2, _, _ = RS.run_kusto_with_retry(perm_auth, sleep_fn=slept.append)
+    assert ok2 is False and auth_calls["n"] == 1
+
+    # 2. Cached prior-drain baseline rescues Broker/Play when Kusto baseline lookup fails transiently
+    state = _state()
+    state.set_step("monitor", "bake_beta", StepState(
+        status="in_flight",
+        data={"app_version": "6.2609.6000", "baseline_version": "6.2608.5000", "baseline_source": "auto_kusto"},
+    ))
+    inputs = _clean_inputs(
+        "Progress_Beta_100", "100% Beta - Play Store",
+        baseline={"status": "unavailable", "detail": kusto_503},
+    )
+    res_cached = bake_beta.build(context(
+        state, inputs=inputs, now=datetime(2026, 9, 15, 19, 0, tzinfo=timezone.utc),
+    ))
+    assert isinstance(res_cached, InProgress)
+    vals = res_cached.updates[0].values
+    assert vals["baseline_version"] == "6.2608.5000"
+    assert vals["baseline_source"] == "cached_prior_drain"
+    assert vals["degraded"] == []
+
+    # 3. Fresh drain (no cached baseline) propagates summarized 503 + transient hint instead of 'az login'
+    fresh_state = _state()
+    inputs_fresh = _clean_inputs(
+        "Progress_Beta_100", "100% Beta - Play Store",
+        baseline={"status": "unavailable", "detail": kusto_503},
+        auth_health={"status": "unavailable", "detail": "no baseline Authenticator version resolved"},
+        broker_health={"status": "unavailable", "detail": "no baseline app version resolved for host-scoped Broker check"},
+    )
+    res_fresh = bake_beta.build(context(
+        fresh_state, inputs=inputs_fresh, now=datetime(2026, 9, 15, 19, 0, tzinfo=timezone.utc),
+    ))
+    deg = res_fresh.updates[0].values["degraded"]
+    assert len(deg) == 2
+    assert all("503 ServerBusy on IDSHAREDEUS2" in d["detail"] for d in deg)
+    assert all("no action needed on `az login`" in d["hint"] for d in deg)
+
+
 
 
 

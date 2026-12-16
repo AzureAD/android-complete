@@ -268,11 +268,12 @@ export function isReadOnlyToolPermission(params) {
  * subsequent prompts stream immediately without cold-starting MCP proxies every turn.
  */
 export class AgencyAcpBridge extends EventEmitter {
-  constructor({ getWorkspaceRoot, mockRunner = null, rpcTimeoutMs = 900_000 }) {
+  constructor({ getWorkspaceRoot, mockRunner = null, controlRpcTimeoutMs = 120_000, rpcTimeoutMs = null }) {
     super();
     this.getWorkspaceRoot = getWorkspaceRoot;
     this.mockRunner = mockRunner;
-    this.rpcTimeoutMs = Number.isFinite(rpcTimeoutMs) && rpcTimeoutMs > 0 ? rpcTimeoutMs : 900_000;
+    const rawTimeout = rpcTimeoutMs !== null ? rpcTimeoutMs : controlRpcTimeoutMs;
+    this.controlRpcTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 120_000;
     this.autoApprove = true;
     this.child = null;
     this.nextRpcId = 1;
@@ -683,10 +684,16 @@ export class AgencyAcpBridge extends EventEmitter {
     this.sessionListeners.get(activeSessionId).add(listener);
 
     try {
-      const result = await this._rpcRequest('session/prompt', {
-        sessionId: activeSessionId,
-        prompt: [{ type: 'text', text: finalPrompt }],
-      });
+      // Never enforce a hard wall-clock timeout on streaming `session/prompt` turns;
+      // multi-repo MCP/Kusto/reasoning turns can run 15-30+ min and support explicit Cancel.
+      const result = await this._rpcRequest(
+        'session/prompt',
+        {
+          sessionId: activeSessionId,
+          prompt: [{ type: 'text', text: finalPrompt }],
+        },
+        0
+      );
       return { sessionId: activeSessionId, ...result };
     } finally {
       const set = this.sessionListeners.get(activeSessionId);
@@ -697,14 +704,20 @@ export class AgencyAcpBridge extends EventEmitter {
     }
   }
 
-  _rpcRequest(method, params, timeoutMs = this.rpcTimeoutMs) {
+  _rpcRequest(method, params, timeoutMs = undefined) {
     if (!this.child || !this.child.stdin.writable) {
       return Promise.reject(new Error('ACP bridge process is not running'));
     }
     const id = this.nextRpcId++;
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+    const resolvedTimeout =
+      timeoutMs !== undefined
+        ? timeoutMs
+        : method === 'session/prompt'
+          ? 0
+          : this.controlRpcTimeoutMs;
     return new Promise((resolve, reject) => {
-      const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
+      const effectiveTimeout = Number.isFinite(resolvedTimeout) && resolvedTimeout > 0 ? resolvedTimeout : 0;
       const timer = effectiveTimeout
         ? setTimeout(() => {
             if (!this.pendingRpc.has(id)) return;

@@ -656,7 +656,7 @@ export class ReleaseBridge extends EventEmitter {
     acpBridge = null,
     aiDiagnoser = null,
     aiDiagnosisTimeoutMs = 300_000,
-    bakeAiTimeoutMs = Number(process.env.RELEASE_CONSOLE_BAKE_AI_TIMEOUT_MS || 600_000),
+    bakeAiTimeoutMs = Number(process.env.RELEASE_CONSOLE_BAKE_AI_TIMEOUT_MS || 0),
     spawnImpl = spawn,
     schedulerIntervalMs = 60_000,
     watchDebounceMs = 180,

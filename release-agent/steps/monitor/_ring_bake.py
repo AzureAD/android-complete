@@ -136,13 +136,17 @@ def _agency_or_rest_kusto_query(
 ) -> tuple[bool, list[dict[str, Any]], str]:
     """Execute one read-only KQL query via Copilot Agency primary, falling back to `az` REST."""
     from orchestrator import agency_mcp
-    try:
-        rows = agency_mcp.query_kusto(cluster_uri, database, kql, timeout=timeout)
-        return (True, rows, "")
-    except agency_mcp.AgencyTransportUnavailableError:
-        return RS._kusto_rest_query(cluster_uri, database, kql, timeout=timeout)
-    except Exception as exc:  # noqa: BLE001
-        return (False, [], str(exc))
+
+    def _attempt() -> tuple[bool, list[dict[str, Any]], str]:
+        try:
+            rows = agency_mcp.query_kusto(cluster_uri, database, kql, timeout=timeout)
+            return (True, rows, "")
+        except agency_mcp.AgencyTransportUnavailableError:
+            return RS._kusto_rest_query(cluster_uri, database, kql, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            return (False, [], str(exc))
+
+    return RS.run_kusto_with_retry(_attempt)
 
 
 def _eval_icms(context: StepContext, app_ver: str | None, broker_ver: str | None) -> dict[str, Any]:
@@ -288,6 +292,7 @@ def _evaluate_signals(
     auth_health: dict[str, Any],
     broker_health: dict[str, Any],
     appcenter: dict[str, Any],
+    baseline_info: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Classify all unified signals into `(verdict, anomalies, warnings, degraded)`."""
     anomalies: list[dict[str, Any]] = []
@@ -475,13 +480,20 @@ def _evaluate_signals(
             "error_kind": err_kind or "unavailable",
         })
 
+    baseline_err = (
+        str(baseline_info.get("detail") or "").strip()
+        if isinstance(baseline_info, dict) and baseline_info.get("status") != "ok"
+        else ""
+    )
+
     # 3. Kusto Eligible-Pool Adoption % (required on Prod rings with adoption gate)
     if min_adoption_pct is not None and adoption is not None and adoption.get("status") != "ok":
+        raw_adopt_err = str(adoption.get("detail") or "Kusto adoption MV unavailable")
         degraded.append({
             "key": "kusto_adoption",
             "source": "kusto",
-            "detail": str(adoption.get("detail") or "Kusto adoption MV unavailable"),
-            "hint": "Check Copilot Agency `kusto` MCP or run `az login`.",
+            "detail": RS.summarize_kusto_error(raw_adopt_err),
+            "hint": RS.kusto_error_hint(raw_adopt_err),
         })
 
     # 4. Kusto Authenticator 13-Scenario Health
@@ -509,18 +521,26 @@ def _evaluate_signals(
                     "detail": f"Authenticator {name}: {sc.get('current_pct')}% vs {sc.get('baseline_pct')}% ({sc.get('delta_pp')} pp).",
                 })
         if auth_health.get("partial_error"):
+            raw_part = str(auth_health["partial_error"])
             degraded.append({
                 "key": "kusto_auth_partial",
                 "source": "kusto",
-                "detail": f"Authenticator Kusto MV query partially failed ({auth_health['partial_error']})",
-                "hint": "Retry Kusto signals so all 13 Authenticator scenarios report cleanly before Day-2 completion.",
+                "detail": f"Authenticator Kusto MV query partially failed ({RS.summarize_kusto_error(raw_part)})",
+                "hint": RS.kusto_error_hint(raw_part),
             })
     else:
+        raw_auth_err = str(auth_health.get("detail") or "Authenticator Kusto MVs unavailable")
+        if "no baseline" in raw_auth_err.lower() and baseline_err:
+            detail_txt = f"Baseline lookup failed: {RS.summarize_kusto_error(baseline_err)}"
+            hint_src = baseline_err
+        else:
+            detail_txt = RS.summarize_kusto_error(raw_auth_err)
+            hint_src = raw_auth_err
         degraded.append({
             "key": "kusto_auth_health",
             "source": "kusto",
-            "detail": str(auth_health.get("detail") or "Authenticator Kusto MVs unavailable"),
-            "hint": "Check Copilot Agency `kusto` MCP or run `az login`.",
+            "detail": detail_txt,
+            "hint": RS.kusto_error_hint(hint_src),
         })
 
     # 5. Kusto Broker Health (host-scoped to com.azure.authenticator)
@@ -549,18 +569,26 @@ def _evaluate_signals(
                     "detail": f"Broker {lbl}: {kpi.get('current_pct')}% vs {kpi.get('baseline_pct')}% ({kpi.get('delta_pp')} pp).",
                 })
         if broker_health.get("partial_error"):
+            raw_bpart = str(broker_health["partial_error"])
             degraded.append({
                 "key": "kusto_broker_partial",
                 "source": "kusto",
-                "detail": f"Broker Kusto MV query partially failed ({broker_health['partial_error']})",
-                "hint": "Retry Kusto signals so Broker error movers and fleet metrics report cleanly.",
+                "detail": f"Broker Kusto MV query partially failed ({RS.summarize_kusto_error(raw_bpart)})",
+                "hint": RS.kusto_error_hint(raw_bpart),
             })
     else:
+        raw_broker_err = str(broker_health.get("detail") or "Broker Kusto MVs unavailable")
+        if "no baseline" in raw_broker_err.lower() and baseline_err:
+            detail_txt = f"Broker host check skipped (baseline lookup failed: {RS.summarize_kusto_error(baseline_err)})"
+            hint_src = baseline_err
+        else:
+            detail_txt = RS.summarize_kusto_error(raw_broker_err)
+            hint_src = raw_broker_err
         degraded.append({
             "key": "kusto_broker_health",
             "source": "kusto",
-            "detail": str(broker_health.get("detail") or "Broker Kusto MVs unavailable"),
-            "hint": "Check Copilot Agency `kusto` MCP or run `az login`.",
+            "detail": detail_txt,
+            "hint": RS.kusto_error_hint(hint_src),
         })
 
     # 6. Optional App Center Crashes (never degrades if `not_configured`)
@@ -799,10 +827,34 @@ def build_ring_bake(
     if pinned_base and not RS._SAFE_VERSION_RE.match(pinned_base):
         return Blocked(f"{step_id}: invalid baseline_version parameter {pinned_base!r}.")
 
-    # Resolve baseline version (fast single MV query, or injected in tests; manual override wins)
+    # Resolve baseline version (fast single MV query, or injected in tests; manual override wins).
+    # On transient Kusto failure (e.g. 503 ServerBusy), fall back to the previously resolved
+    # baseline for this same app_version so Broker Kusto and Play baseline deltas stay intact.
+    prev_base_raw = str(prev_data.get("baseline_version") or "").strip()
+    cached_base = (
+        prev_base_raw
+        if (
+            app_ver
+            and prev_data.get("app_version") == app_ver
+            and prev_base_raw
+            and RS._SAFE_VERSION_RE.match(prev_base_raw)
+        )
+        else None
+    )
     baseline_info = _eval_baseline(context, app_ver)
-    baseline_ver = pinned_base or (str(baseline_info.get("baseline_version") or "").strip() or None)
-    baseline_source = "manual_override" if pinned_base else "auto_kusto"
+    resolved_base = str(baseline_info.get("baseline_version") or "").strip() or None
+    if pinned_base:
+        baseline_ver = pinned_base
+        baseline_source = "manual_override"
+    elif resolved_base:
+        baseline_ver = resolved_base
+        baseline_source = "auto_kusto"
+    elif cached_base:
+        baseline_ver = cached_base
+        baseline_source = "cached_prior_drain"
+    else:
+        baseline_ver = None
+        baseline_source = "auto_kusto"
 
     # Collect independent monitoring sources concurrently
     with ThreadPoolExecutor(max_workers=5) as pool:
@@ -830,6 +882,7 @@ def build_ring_bake(
         auth_health=auth_health,
         broker_health=broker_health,
         appcenter=appcenter,
+        baseline_info=baseline_info,
     )
     alert_sig = _alert_signature(step_id, anomalies, degraded)
 

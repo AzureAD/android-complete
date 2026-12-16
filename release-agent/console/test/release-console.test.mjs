@@ -1369,7 +1369,7 @@ test('ReleaseBridge auto-runs Tier 2 AI Rollout Deep-Dive on bake_ai_triage drai
   );
   assert.equal(emittedEvents.length, 1);
   assert.equal(emittedEvents[0].release_id, '2026-12-07');
-  assert.ok(bridge.bakeAiTimeoutMs > 0);
+  assert.equal(bridge.bakeAiTimeoutMs, 0);
   await bridge.shutdown();
 });
 
@@ -1488,6 +1488,23 @@ test('Console security & resilience: CSRF checks, report CSP, read-only ACP perm
       '{"verdict":"SAFE","summary":"Day-1 rollout wave decay only.","causal_findings":["P1"],"code_attributions":[],"recommended_actions":["Continue bake"]}\n```';
     const parsedBake = parseBakeAiTriageResponse(bakeText);
     assert.equal(parsedBake?.verdict, 'SAFE');
+
+    // 8. ACP RPC timeout applies to fast control RPCs (`session/new`) but NEVER to streaming `session/prompt`
+    const { AgencyAcpBridge } = await import('../src/acp-bridge.mjs');
+    const timeoutBridge = new AgencyAcpBridge({
+      getWorkspaceRoot: () => runsRoot,
+      controlRpcTimeoutMs: 40,
+    });
+    timeoutBridge.child = { stdin: { writable: true, write: () => true } };
+    const promptPromise = timeoutBridge._rpcRequest('session/prompt', { sessionId: 's1', prompt: [] });
+    const promptEntry = [...timeoutBridge.pendingRpc.values()].find((e) => e.method === 'session/prompt');
+    assert.equal(promptEntry?.timer, null);
+    await assert.rejects(
+      timeoutBridge._rpcRequest('session/new', { cwd: runsRoot, mcpServers: [] }),
+      /ACP RPC 'session\/new' timed out after 40ms/
+    );
+    timeoutBridge._handleJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } }));
+    assert.deepEqual(await promptPromise, { stopReason: 'end_turn' });
   } finally {
     if (prevReportsEnv === undefined) delete process.env.RELEASE_AGENT_REPORTS_DIR;
     else process.env.RELEASE_AGENT_REPORTS_DIR = prevReportsEnv;
