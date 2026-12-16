@@ -170,9 +170,15 @@ def _pill(verdict: str, label: str | None = None) -> str:
     )
 
 
+def _safe_http_url(url: Any) -> str:
+    """Allow only `https://` or `http://` URLs in rendered report href attributes."""
+    s = str(url or "").strip()
+    return s if s.lower().startswith(("https://", "http://")) else ""
+
+
 def _safe_link(key: str) -> str:
     try:
-        return str(coords.link(key) or "")
+        return _safe_http_url(coords.link(key))
     except KeyError:
         return ""
 
@@ -205,8 +211,8 @@ def _render_code_attribution_cards(attrs: list[dict[str, Any]]) -> str:
         for pr in prs[:6]:
             ref = escape(str(pr.get("ref") or pr.get("id") or "PR"))
             title = escape(str(pr.get("title") or ""))
-            url = str(pr.get("url") or "")
-            ref_html = f'<a href="{escape(url, quote=True)}" target="_blank"><b>{ref}</b> ↗</a>' if url else f"<b>{ref}</b>"
+            url = _safe_http_url(pr.get("url"))
+            ref_html = f'<a href="{escape(url, quote=True)}" target="_blank" rel="noopener noreferrer"><b>{ref}</b> ↗</a>' if url else f"<b>{ref}</b>"
             meta_bits = [x for x in (pr.get("sha"), pr.get("author"), pr.get("files")) if x]
             meta_line = f'<div class="small-muted"><code>{escape(" · ".join(str(b) for b in meta_bits))}</code></div>' if meta_bits else ""
             analysis = escape(str(pr.get("analysis") or pr.get("reason") or ""))
@@ -268,9 +274,9 @@ def _render_ai_section(ai_triage: dict[str, Any] | None) -> str:
         for pr in suspects[:6]:
             title = escape(str(pr.get("title") or pr.get("id") or "Suspect PR"))
             repo = escape(str(pr.get("repo") or ""))
-            url = str(pr.get("url") or "")
+            url = _safe_http_url(pr.get("url"))
             reason = escape(str(pr.get("reason") or ""))
-            ref = f'<a href="{escape(url, quote=True)}" target="_blank">{title}</a>' if url else f"<b>{title}</b>"
+            ref = f'<a href="{escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">{title}</a>' if url else f"<b>{title}</b>"
             rows.append(f"<li>{ref}" + (f" <code>{repo}</code>" if repo else "") + (f" — {reason}" if reason else "") + "</li>")
         suspects_html = f'<div class="subhead">Suspect PRs / Commits</div><ul>{"".join(rows)}</ul>'
     actions_html = (
@@ -343,9 +349,11 @@ def render_bake_report_html(
         ("Crash Parent AB#3380391", _safe_link("crash_parent_feature")),
     ]
     if snapshot.get("stage_run_url"):
-        portal_links.insert(0, (f"ADO 397224 ({ring_label})", str(snapshot["stage_run_url"])))
+        stage_url = _safe_http_url(snapshot["stage_run_url"])
+        if stage_url:
+            portal_links.insert(0, (f"ADO 397224 ({ring_label})", stage_url))
     links_html = "".join(
-        f'<a class="qlink" href="{escape(url, quote=True)}" target="_blank">{escape(lbl)} ↗</a>'
+        f'<a class="qlink" href="{escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">{escape(lbl)} ↗</a>'
         for lbl, url in portal_links if url
     )
 
@@ -355,7 +363,11 @@ def render_bake_report_html(
         items = "".join(
             f'<li><b>[{escape(str(a.get("source") or "signal").upper())}] {escape(str(a.get("title") or a.get("code") or "Anomaly"))}:</b> '
             f'{escape(str(a.get("detail") or ""))}'
-            + (f' — <a href="{escape(str(a["url"]), quote=True)}" target="_blank">Open ↗</a>' if a.get("url") else "")
+            + (
+                f' — <a href="{escape(_safe_http_url(a.get("url")), quote=True)}" target="_blank" rel="noopener noreferrer">Open ↗</a>'
+                if _safe_http_url(a.get("url"))
+                else ""
+            )
             + "</li>"
             for a in anomalies
         )
@@ -442,8 +454,8 @@ def render_bake_report_html(
             short_type = "ANR" if ("ANR" in raw_type or "NOT_RESPONDING" in raw_type) else ("CRASH" if "CRASH" in raw_type else raw_type)
             loc = escape(str(iss.get("location") or iss.get("cause") or "—"))
             cause = escape(str(iss.get("cause") or ""))
-            uri = str(iss.get("issue_uri") or "")
-            loc_cell = f'<a href="{escape(uri, quote=True)}" target="_blank">{loc}</a>' if uri else loc
+            uri = _safe_http_url(iss.get("issue_uri"))
+            loc_cell = f'<a href="{escape(uri, quote=True)}" target="_blank" rel="noopener noreferrer">{loc}</a>' if uri else loc
             imp = iss.get("impact_pct")
             users_cell = _fmt_int(iss.get("distinct_users")) + (f'<div class="small-muted">{imp:.3f}%</div>' if imp is not None else "")
             issues_rows += (
@@ -625,8 +637,8 @@ def render_bake_report_html(
                 f"<li>{_pill('anomaly', 'Sev' + str(c.get('severity')))} "
                 + (_pill("watch", "Aria") + " " if c.get("is_aria_alert") else "")
                 + (
-                    f'<a href="{escape(str(c["url"]), quote=True)}" target="_blank"><b>IcM #{escape(str(c.get("id") or ""))}</b></a>'
-                    if c.get("url")
+                    f'<a href="{escape(_safe_http_url(c.get("url")), quote=True)}" target="_blank" rel="noopener noreferrer"><b>IcM #{escape(str(c.get("id") or ""))}</b></a>'
+                    if _safe_http_url(c.get("url"))
                     else f'<b>IcM #{escape(str(c.get("id") or ""))}</b>'
                 )
                 + f': {escape(str(c.get("title") or ""))} <span class="small-muted">({escape(str(c.get("state") or ""))})</span></li>'

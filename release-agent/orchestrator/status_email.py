@@ -788,7 +788,9 @@ def render_html(model) -> str:
     owner = model.get("owner_name") or "the release team"
     show_versions = bool(model.get("show_versions", stage in ("daily", "final")))
 
-    if stage == "final":
+    if model.get("halted"):
+        banner_bg, banner_border, banner_fg, banner_label = "#fef3f2", "#fecdca", "#b42318", "RELEASE HALTED:"
+    elif stage == "final":
         banner_bg, banner_border, banner_fg, banner_label = "#ecfdf3", "#abefc6", "#027a48", "Release Published:"
     elif any(m.get("status") == "blocked" for m in (model.get("milestones") or [])):
         banner_bg, banner_border, banner_fg, banner_label = "#fef3f2", "#fecdca", "#b42318", "Attention:"
@@ -921,6 +923,22 @@ def compose(
         ccd_today=ccd_today,
         stalled_phase=stalled_phase,
     )
+    halt_obj = getattr(state, "halt", None)
+    halt_reason = (
+        str(halt_obj.get("reason") or "Release halted by release owner.").strip()
+        if isinstance(halt_obj, dict)
+        else (str(halt_obj).strip() if halt_obj else "")
+    )
+    halted = bool(halt_reason)
+    if halted and not subject.startswith("[HALTED]"):
+        subject = f"[HALTED] {subject}"
+    status_line = (
+        f"Release HALTED — {halt_reason}"
+        if halted
+        else current_status_line(
+            state, phase_order, ms, stage=stage, ccd_long=ccd_long, ccd_today=ccd_today
+        )
+    )
     show_versions = stage in ("daily", "final")
     model = {
         "stage": stage,
@@ -928,9 +946,9 @@ def compose(
         "ccd_date": ccd_date,
         "ccd_today": bool(ccd_today),
         "show_versions": show_versions,
-        "status_line": current_status_line(
-            state, phase_order, ms, stage=stage, ccd_long=ccd_long, ccd_today=ccd_today
-        ),
+        "halted": halted,
+        "halt_reason": halt_reason or None,
+        "status_line": status_line,
         "versions": (getattr(state, "versions", None) or {}) if show_versions else {},
         "milestones": ms,
         "changes": changes or [],
@@ -1333,6 +1351,7 @@ def send_partner_update_now(
         "kind": "release",
         "date": orch.now_local.date().isoformat(),
         "release_matches": {"ccd": state.ccd},
+        **({"allow_when_halted": True} if state.halt else {}),
     }
     payload = {
         "to": recipients,

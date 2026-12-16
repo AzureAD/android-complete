@@ -211,21 +211,74 @@ export function extractGeneratedReportPath(text = '') {
   return null;
 }
 
+const READ_ONLY_MCP_TOOL_PATTERNS = [
+  /^(?:agency-)?kusto[_-](?:kusto_)?(?:query|describe|list|sample|known_services|show_queryplan)/i,
+  /^(?:agency-)?icm[_-](?:get_|search_|is_)/i,
+  /^(?:agency-)?ado[_-](?:core_list|pipelines_build|pipelines_definition|pipelines_artifact|repo_branch|repo_file|repo_repository|repo_search_commits|repo_pull_request$|repo_pull_request_thread$|search_|wit_query|wit_work_item$)/i,
+  /^(?:agency-)?(?:workiq|m365-user)[_-](?:fetch|get_|list_|search_|discover|retrieve|ask)/i,
+];
+
+const MUTATING_TOOL_PATTERN =
+  /(?:^|[_.\-\s])(write|edit|delete|remove|create|update|upsert|send|post|reply|submit|approve|merge|push|commit|queue|trigger|halt|upload|patch|put|set|cancel|resolve|mitigate|acknowledge|transfer|declare|rename|archive|install|uninstall)(?:$|[_.\-\s])/i;
+
+const SAFE_READ_ONLY_SHELL_RE =
+  /^\s*(?:git\s+(?:-C\s+[^\s;&|><`$()]+\s+)?(?:log|show|diff|tag|status|rev-parse|branch\s+-a|describe)\b|(?:\.\\)?\.github[\\/]skills[\\/]release-monitoring-report[\\/]assets[\\/]scripts[\\/](?:find-suspect-prs|run-kql)\.ps1\b)/i;
+
+const UNSAFE_SHELL_META_RE = /[;&|><`]|(?:\$\()/;
+
+/**
+ * Determine whether an ACP `session/request_permission` request is strictly read-only.
+ * Used to enforce read-only execution for unattended background AI triage sessions so
+ * prompt-injected logs/crash strings cannot invoke write tools or arbitrary shell commands.
+ */
+export function isReadOnlyToolPermission(params) {
+  const toolCall = params?.toolCall && typeof params.toolCall === 'object' ? params.toolCall : {};
+  const kind = String(toolCall.kind || '').trim().toLowerCase();
+  const title = String(toolCall.title || '').trim();
+  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput : {};
+
+  if (['edit', 'write', 'delete', 'move'].includes(kind)) {
+    return false;
+  }
+
+  if (kind === 'execute' || /\b(?:powershell|bash|shell|terminal|exec|run_command)\b/i.test(title)) {
+    const cmd = String(rawInput.command || rawInput.cmd || title || '').trim();
+    if (!cmd || UNSAFE_SHELL_META_RE.test(cmd)) return false;
+    return SAFE_READ_ONLY_SHELL_RE.test(cmd);
+  }
+
+  if (kind === 'read' || kind === 'search' || kind === 'fetch') {
+    return !MUTATING_TOOL_PATTERN.test(title);
+  }
+
+  if (READ_ONLY_MCP_TOOL_PATTERNS.some((re) => re.test(title))) {
+    return !MUTATING_TOOL_PATTERN.test(title);
+  }
+
+  if (/^(?:view|read_file|grep|glob|list_dir|find_files)$/i.test(title)) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Persistent warm bridge to `agency copilot --acp`.
  * Keeps Agency's local HTTP MCP proxies and Copilot CLI warm across turns so
  * subsequent prompts stream immediately without cold-starting MCP proxies every turn.
  */
 export class AgencyAcpBridge extends EventEmitter {
-  constructor({ getWorkspaceRoot, mockRunner = null }) {
+  constructor({ getWorkspaceRoot, mockRunner = null, rpcTimeoutMs = 900_000 }) {
     super();
     this.getWorkspaceRoot = getWorkspaceRoot;
     this.mockRunner = mockRunner;
+    this.rpcTimeoutMs = Number.isFinite(rpcTimeoutMs) && rpcTimeoutMs > 0 ? rpcTimeoutMs : 900_000;
     this.autoApprove = true;
     this.child = null;
     this.nextRpcId = 1;
     this.pendingRpc = new Map();
     this.loadedSessions = new Set();
+    this.readOnlySessions = new Set();
     this.sessionMcpSignatures = new Map();
     this.sessionListeners = new Map();
     this.liveMcpProxies = {};
@@ -288,6 +341,7 @@ export class AgencyAcpBridge extends EventEmitter {
   async shutdown() {
     this.warmSessionPromise = null;
     this.loadedSessions.clear();
+    this.readOnlySessions.clear();
     this.sessionMcpSignatures.clear();
     if (this.child) {
       const proc = this.child;
@@ -309,6 +363,7 @@ export class AgencyAcpBridge extends EventEmitter {
       } catch {}
     }
     for (const [, pending] of this.pendingRpc) {
+      if (pending.timer) clearTimeout(pending.timer);
       pending.reject(new Error('ACP bridge restarted'));
     }
     this.pendingRpc.clear();
@@ -327,7 +382,6 @@ export class AgencyAcpBridge extends EventEmitter {
       'copilot',
       '--no-config-plugins',
       '--acp',
-      '--allow-all',
       '--no-auto-update',
       '--context',
       'long_context',
@@ -341,7 +395,6 @@ export class AgencyAcpBridge extends EventEmitter {
       windowsHide: true,
       env: {
         ...process.env,
-        COPILOT_ALLOW_ALL: 'true',
       },
     });
     this.child = child;
@@ -389,9 +442,11 @@ export class AgencyAcpBridge extends EventEmitter {
         this.child = null;
         this.status = 'stopped';
         this.loadedSessions.clear();
+        this.readOnlySessions.clear();
         this.sessionMcpSignatures.clear();
         this.warmSessionPromise = null;
         for (const [, pending] of this.pendingRpc) {
+          if (pending.timer) clearTimeout(pending.timer);
           pending.reject(new Error(`agency copilot --acp exited (code ${code})`));
         }
         this.pendingRpc.clear();
@@ -493,9 +548,14 @@ export class AgencyAcpBridge extends EventEmitter {
 
   /**
    * Create a clean, isolated ACP session scoped to the requested MCP server IDs.
+   * When `readOnly: true`, `session/request_permission` strictly enforces read-only tools.
    */
-  async createIsolatedSession(mcpIds = ['ado', 'icm']) {
-    return this._createRawSession(mcpIds);
+  async createIsolatedSession(mcpIds = ['ado', 'icm'], { readOnly = false } = {}) {
+    const session = await this._createRawSession(mcpIds);
+    if (readOnly && session?.sessionId) {
+      this.readOnlySessions.add(session.sessionId);
+    }
+    return session;
   }
 
   async createSession(mcpIds = ['ado', 'kusto', 'icm', 'workiq']) {
@@ -583,8 +643,11 @@ export class AgencyAcpBridge extends EventEmitter {
   /**
    * Stream a prompt turn on `sessionId`, calling `onEvent(evt)` for every incremental chunk/tool update.
    */
-  async streamPrompt({ sessionId, text, skill, agent, modelId, mcpIds = null, onEvent }) {
+  async streamPrompt({ sessionId, text, skill, agent, modelId, mcpIds = null, readOnly = false, onEvent }) {
     const activeSessionId = await this.ensureSessionLoaded(sessionId, mcpIds);
+    if (readOnly && activeSessionId) {
+      this.readOnlySessions.add(activeSessionId);
+    }
     if (activeSessionId !== sessionId) {
       onEvent({ type: 'session_switched', sessionId: activeSessionId });
     }
@@ -634,14 +697,26 @@ export class AgencyAcpBridge extends EventEmitter {
     }
   }
 
-  _rpcRequest(method, params) {
+  _rpcRequest(method, params, timeoutMs = this.rpcTimeoutMs) {
     if (!this.child || !this.child.stdin.writable) {
       return Promise.reject(new Error('ACP bridge process is not running'));
     }
     const id = this.nextRpcId++;
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
     return new Promise((resolve, reject) => {
-      this.pendingRpc.set(id, { resolve, reject, method });
+      const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
+      const timer = effectiveTimeout
+        ? setTimeout(() => {
+            if (!this.pendingRpc.has(id)) return;
+            this.pendingRpc.delete(id);
+            if (params?.sessionId) {
+              this.cancelPrompt(params.sessionId).catch(() => {});
+            }
+            reject(new Error(`ACP RPC '${method}' timed out after ${effectiveTimeout}ms`));
+          }, effectiveTimeout)
+        : null;
+      timer?.unref?.();
+      this.pendingRpc.set(id, { resolve, reject, method, timer });
       this.child.stdin.write(payload);
     });
   }
@@ -668,6 +743,7 @@ export class AgencyAcpBridge extends EventEmitter {
       const pending = this.pendingRpc.get(msg.id);
       if (!pending) return;
       this.pendingRpc.delete(msg.id);
+      if (pending.timer) clearTimeout(pending.timer);
       if (msg.error) {
         pending.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
       } else {
@@ -678,12 +754,16 @@ export class AgencyAcpBridge extends EventEmitter {
 
     if (msg.id !== undefined && msg.method) {
       if (msg.method === 'session/request_permission') {
+        const sid = msg.params?.sessionId;
+        const isReadOnly = Boolean(sid && this.readOnlySessions.has(sid));
         const options = msg.params?.options || [];
-        const allowOpt =
-          options.find((o) => o.kind === 'allow_always') ||
-          options.find((o) => o.kind === 'allow_once') ||
-          options[0];
-        if (this.autoApprove && allowOpt) {
+        const allowOpt = isReadOnly
+          ? options.find((o) => o.kind === 'allow_once') || options.find((o) => o.kind === 'allow_always') || options[0]
+          : options.find((o) => o.kind === 'allow_always') || options.find((o) => o.kind === 'allow_once') || options[0];
+        const permitted = isReadOnly
+          ? isReadOnlyToolPermission(msg.params)
+          : Boolean(this.autoApprove);
+        if (permitted && allowOpt) {
           this._sendResponse(msg.id, {
             outcome: { outcome: 'selected', optionId: allowOpt.optionId },
           });

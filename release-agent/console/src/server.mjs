@@ -81,18 +81,86 @@ async function readJsonBody(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function parseHostHeader(rawHost) {
+  const txt = String(rawHost || '').trim();
+  if (!txt) return { hostname: '', port: '' };
+  try {
+    const parsed = new URL(`http://${txt}`);
+    return { hostname: parsed.hostname.toLowerCase(), port: parsed.port || '80' };
+  } catch {
+    return { hostname: '', port: '' };
+  }
+}
+
+function validateApiRequestOrigin(req) {
+  const hostInfo = parseHostHeader(req.headers.host);
+  if (hostInfo.hostname && !LOOPBACK_HOSTS.has(hostInfo.hostname)) {
+    return { ok: false, status: 403, error: 'Rejected non-loopback Host header' };
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      return { ok: false, status: 403, error: `Cross-origin request blocked (Sec-Fetch-Site: ${secFetchSite})` };
+    }
+    const originHeader = String(req.headers.origin || '').trim();
+    if (originHeader) {
+      let originUrl;
+      try {
+        originUrl = new URL(originHeader);
+      } catch {
+        return { ok: false, status: 403, error: 'Invalid Origin header' };
+      }
+      const originHost = originUrl.hostname.toLowerCase();
+      const originPort = originUrl.port || (originUrl.protocol === 'https:' ? '443' : '80');
+      if (!LOOPBACK_HOSTS.has(originHost) || (hostInfo.port && originPort !== hostInfo.port)) {
+        return { ok: false, status: 403, error: `Cross-origin request blocked (Origin: ${originHeader})` };
+      }
+    }
+    const contentLength = Number(req.headers['content-length'] || 0);
+    const hasBody = contentLength > 0 || Boolean(req.headers['transfer-encoding']);
+    if (hasBody) {
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        return {
+          ok: false,
+          status: 415,
+          error: 'Mutating JSON requests must specify Content-Type: application/json',
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
 function isAllowedLocalReportHtml(targetPath, runsRoot) {
   if (!targetPath || path.extname(targetPath).toLowerCase() !== '.html') return false;
-  const resolved = path.resolve(targetPath);
+  if (!fsSync.existsSync(targetPath)) return false;
+  let resolved;
+  try {
+    resolved = fsSync.realpathSync(targetPath);
+  } catch {
+    return false;
+  }
   const home = os.homedir();
-  const allowedRoots = [
+  const envReportsDir = String(process.env.RELEASE_AGENT_REPORTS_DIR || '').trim();
+  const candidateRoots = [
     path.resolve(runsRoot),
+    ...(envReportsDir ? [path.resolve(envReportsDir)] : []),
     path.resolve(home, 'android-release-reports'),
     path.resolve(home, 'android-oce-reports'),
   ];
   const normResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-  return allowedRoots.some((root) => {
-    const normRoot = (process.platform === 'win32' ? root.toLowerCase() : root) + path.sep;
+  return candidateRoots.some((root) => {
+    let realRoot = root;
+    try {
+      if (fsSync.existsSync(root)) realRoot = fsSync.realpathSync(root);
+    } catch {
+      realRoot = root;
+    }
+    const normRoot = (process.platform === 'win32' ? realRoot.toLowerCase() : realRoot) + path.sep;
     return normResolved.startsWith(normRoot);
   });
 }
@@ -155,6 +223,10 @@ export function createAppServer({
 
   async function handleApi(req, res, url) {
     const { pathname } = url;
+    const originCheck = validateApiRequestOrigin(req);
+    if (!originCheck.ok) {
+      return sendJson(res, originCheck.status, { ok: false, error: originCheck.error });
+    }
 
     // GET /api/status
     if (req.method === 'GET' && pathname === '/api/status') {
@@ -339,13 +411,16 @@ export function createAppServer({
     if (req.method === 'GET' && pathname === '/api/releases/report') {
       const rawPath = url.searchParams.get('path') || '';
       const cleaned = rawPath.replace(/^file:\/\/\/?/i, '');
-      if (!isAllowedLocalReportHtml(cleaned, releases.getRunsRoot()) || !fsSync.existsSync(cleaned)) {
+      if (!isAllowedLocalReportHtml(cleaned, releases.getRunsRoot())) {
         return sendJson(res, 404, { error: 'Report HTML file not found or outside allowed report directories' });
       }
       const html = await fs.readFile(cleaned);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy':
+          "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'",
       });
       res.end(html);
       return;
@@ -848,7 +923,7 @@ export function createAppServer({
     if (relPath === '/' || relPath === '') relPath = '/index.html';
 
     const safePath = path.normalize(path.join(PUBLIC_DIR, relPath));
-    if (!safePath.startsWith(PUBLIC_DIR)) {
+    if (safePath !== PUBLIC_DIR && !safePath.startsWith(PUBLIC_DIR + path.sep)) {
       res.writeHead(403);
       res.end('Forbidden');
       return;

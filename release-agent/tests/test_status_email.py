@@ -438,3 +438,37 @@ def test_stage_aware_manual_and_finalize_milestone_details():
     assert "Final SDK integration PRs open; awaiting review and merge." in r_fin["html"]
 
 
+def test_send_partner_update_now_allows_phase0_to_4_halted_update_with_banner(tmp_path, monkeypatch):
+    """During Phases 0-4, an active `state.halt` still permits explicit owner-triggered
+    `send_partner_update_now` (`allow_when_halted=True`) with red `[HALTED]` subject and banner."""
+    from orchestrator import cli_common as C, status_email as SE
+    from tests._context import fresh_orchestrator
+
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "test")
+    runs_root = str(tmp_path / "runs")
+    st = _status_state("build_verify")
+    st.owner_email = "pedroro@microsoft.com"
+    st.timezone = "America/Los_Angeles"
+    _active_phase(st, "build_verify")
+    st.halt = {"reason": "Critical regression discovered in RC1", "at": "2026-08-14T18:00:00+00:00"}
+    C.save_state(st, runs_root, st.release_id)
+
+    sent = []
+    t = datetime.fromisoformat("2026-08-14T12:00:00-07:00")
+    orch = fresh_orchestrator(CONFIG, st, step_defaults={}, now=t)
+    res = SE.send_partner_update_now(
+        orch,
+        runs_root=runs_root,
+        config_path=CONFIG,
+        owner_note="Investigating fix for RC2.",
+        preview_only=False,
+        mcp_caller=lambda s, tool, args: (sent.append((s, tool, args)) or {"id": "halt-sdk-1"}),
+    )
+    assert res["ok"] is True and res["sent"] is True
+    assert len(sent) == 1
+    assert "[HALTED]" in sent[0][2]["subject"]
+    assert "RELEASE HALTED:" in sent[0][2]["body"]
+    assert "Critical regression discovered in RC1" in sent[0][2]["body"]
+
+
+

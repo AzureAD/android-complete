@@ -1339,5 +1339,47 @@ def test_play_console_and_kusto_partial_failures_fail_closed_and_block_day2(tmp_
     assert any(d["key"] == "kusto_broker_partial" for d in res_broker.updates[0].values["degraded"])
 
 
+def test_bake_report_strips_javascript_urls_from_ai_and_external_links():
+    """Verify `_bake_report.render_bake_report_html` refuses `javascript:` URLs in href attributes."""
+    from steps.monitor import _bake_report as BR
+
+    html = BR.render_bake_report_html(
+        {
+            "release_id": "2026-12",
+            "step_id": "bake_beta",
+            "verdict": "anomaly",
+            "anomalies": [{"source": "play_console", "title": "Bad", "detail": "x", "url": "javascript:alert(1)"}],
+            "play_console": {
+                "status": "ok",
+                "top_crash_issues": [{
+                    "type": "CRASH",
+                    "cause": "NPE",
+                    "location": "Main",
+                    "distinct_users": 10,
+                    "error_report_count": 12,
+                    "issue_uri": "javascript:alert(2)",
+                }],
+            },
+            "icms": {
+                "status": "ok",
+                "blocking": [{"id": "123", "severity": 2, "title": "Inc", "url": "javascript:alert(3)"}],
+            },
+            "ai_triage": {
+                "verdict": "HOLD",
+                "summary": "Review",
+                "code_attributions": [{
+                    "target": "Crash",
+                    "originator": "Auth",
+                    "mechanism": "NPE",
+                    "likely_prs": [{"ref": "PR#1", "url": "javascript:alert(4)", "confidence": "HIGH"}],
+                }],
+            },
+        },
+        [],
+    )
+    assert "javascript:" not in html.lower()
+
+
+
 
 

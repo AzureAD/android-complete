@@ -88,7 +88,15 @@ function uid(prefix = 'id') {
 }
 
 async function fetchJson(url, options) {
-  const res = await fetch(url, options);
+  let reqOpts = options;
+  if (reqOpts && typeof reqOpts.body === 'string') {
+    const hdrs = new Headers(reqOpts.headers || {});
+    if (!hdrs.has('Content-Type')) {
+      hdrs.set('Content-Type', 'application/json');
+    }
+    reqOpts = { ...reqOpts, headers: hdrs };
+  }
+  const res = await fetch(url, reqOpts);
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
     const err = new Error(errBody.error || `HTTP ${res.status}`);

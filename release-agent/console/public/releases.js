@@ -1047,9 +1047,12 @@ export class ReleasesController {
     if (snap?.halted) {
       this.els.haltResumeBtn.className = 'btn btn-success';
       this.els.haltResumeBtn.textContent = '▶ Resume';
+      this.els.haltResumeBtn.title = 'Resume Release Console automation for this release';
     } else {
       this.els.haltResumeBtn.className = 'btn btn-danger';
       this.els.haltResumeBtn.textContent = '⏸ Halt';
+      this.els.haltResumeBtn.title =
+        'Pause Release Console automation ONLY (does NOT halt Google Play Console — halt in Play Console first for rollout emergencies)';
     }
   }
 
@@ -4547,7 +4550,7 @@ export class ReleasesController {
         <span class="btn-spinner" aria-hidden="true"></span>
         <span>Running Copilot AI Failure Triage across MRWP Local, MRWP ECS, and Authenticator ECS (typically 15–30s)…</span>
       </div>
-      <iframe id="rcReportTabFrame" class="rc-report-tab-frame" title="${escapeHtml(
+      <iframe id="rcReportTabFrame" class="rc-report-tab-frame" sandbox="allow-same-origin allow-popups allow-modals" title="${escapeHtml(
         picked.label || 'RC Verification Report'
       )}" src="${escapeHtml(iframeUrl)}"></iframe>
     `;
@@ -4652,7 +4655,7 @@ export class ReleasesController {
       </div>
       ${
         iframeUrl
-          ? `<iframe id="rolloutReportTabFrame" class="rc-report-tab-frame" title="${escapeHtml(
+          ? `<iframe id="rolloutReportTabFrame" class="rc-report-tab-frame" sandbox="allow-same-origin allow-popups allow-modals" title="${escapeHtml(
               picked.label || 'Rollout Health Report'
             )}" src="${escapeHtml(iframeUrl)}"></iframe>`
           : '<div class="journal-pane"><div class="card"><p class="toolbar-hint">Click <b>↻ Refresh Signals</b> to generate the unified HTML report for this ring.</p></div></div>'
@@ -5772,8 +5775,11 @@ export class ReleasesController {
       if (!this.snapshot) return;
       const isHalted = Boolean(this.snapshot.halted);
       const verb = isHalted ? 'resume' : 'halt';
+      const promptMsg = isHalted
+        ? 'Reason for resuming Release Console automation:'
+        : 'NOTE: Halting here pauses Release Console automation ONLY — it does NOT halt Google Play Console.\nFor a live Play Store rollout emergency, halt in Google Play Console first.\n\nReason for halting release:';
       const reason = window.prompt(
-        isHalted ? 'Reason for resuming release:' : 'Reason for halting release:',
+        promptMsg,
         isHalted ? 'Resumed by release owner in Release Console' : 'Paused by release owner in Release Console'
       );
       if (reason === null) return;
@@ -6692,7 +6698,12 @@ export class ReleasesController {
         const refreshBtn = e.target.closest('#rolloutReportRefreshBtn');
         if (refreshBtn && this.activeReleaseId && !this.actionBusy) {
           this.setOutputConsoleOpen(true);
-          await this.runReleaseAction('drain', { deliver: true, trigger: 'interactive' });
+          await this.runAction(
+            'drain',
+            { deliver: true, trigger: 'interactive' },
+            'Refreshed rollout health signals',
+            { triggerBtn: refreshBtn, busyLabel: 'Refreshing rollout signals…' }
+          );
           this.renderRolloutReportTab();
           return;
         }
