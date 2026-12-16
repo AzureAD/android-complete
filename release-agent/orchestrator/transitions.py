@@ -2214,15 +2214,31 @@ class TransitionKernel:
         self._evict_step_evidence(affected_keys)
 
     def _evict_step_evidence(self, keys: set[str]) -> None:
-        """Delegate cached evidence eviction to each invalidated step's optional hook."""
+        """Delegate cached evidence eviction to each invalidated step's declarative/optional hooks."""
         for key in keys:
             if "." not in key:
                 continue
             phase_id, step_id = key.split(".", 1)
             handler = self._get_handler(phase_id, step_id)
-            evict = getattr(handler, "evict_evidence", None) if handler is not None else None
+            if handler is None:
+                continue
+            evict_keys = getattr(handler, "evict_data_keys", ()) or ()
+            if evict_keys:
+                rec = self.state.get_step(phase_id, step_id)
+                if isinstance(rec.data, dict):
+                    changed = False
+                    for field in evict_keys:
+                        if field in rec.data:
+                            rec.data.pop(field, None)
+                            changed = True
+                    if changed:
+                        self.state.set_step(phase_id, step_id, rec)
+            evict = getattr(handler, "evict_evidence", None)
             if evict is not None:
                 evict(self.state)
+            evict_art = getattr(handler, "evict_artifacts", None)
+            if evict_art is not None:
+                evict_art(self.state.release_id)
 
     def _close_write_review(self, data: dict, execution: Optional[dict]) -> None:
         if execution and execution.get("write_progress"):

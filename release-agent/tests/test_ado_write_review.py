@@ -894,9 +894,9 @@ def test_localization_plan_normalizes_args_and_reconstructs_receipt(launch_provi
     assert plan.operations[0].content["sourceVersion"] == "a" * 40
     assert plan.operations[0].content["definition"]["revision"] == 3
     receipt = build_receipt(plan)
-    assert provider.receipt_plan(orch, L.CONFIG, receipt) == plan
+    assert provider.receipt_plan(orch, L.CONFIG, receipt, plan_factory=localization._make_write_plan) == plan
     receipt["url"] = "https://msazure.visualstudio.com/DefaultCollection/project-guid/_apis/build/builds/123"
-    assert provider.receipt_plan(orch, L.CONFIG, receipt) == plan
+    assert provider.receipt_plan(orch, L.CONFIG, receipt, plan_factory=localization._make_write_plan) == plan
 
 
 @pytest.mark.parametrize("values", [None, {}, [None], ["not a ref"]])
@@ -965,7 +965,7 @@ def test_localization_receipt_identity_drift_rejected_or_changes_hash(launch_pro
     else:
         build["url"] = build["url"].replace("msazure", "other")
     try:
-        observed = provider.receipt_plan(orch, L.CONFIG, build)
+        observed = provider.receipt_plan(orch, L.CONFIG, build, plan_factory=localization._make_write_plan)
     except ValueError:
         return
     assert W.review_hash(orch, "ccd", L.ID, observed) != W.review_hash(orch, "ccd", L.ID, plan)

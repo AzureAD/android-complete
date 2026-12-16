@@ -43,38 +43,6 @@ def _link_urls_html(text: str) -> str:
     return "".join(parts)
 
 
-def _next_detail(model):
-    from steps.build_verify import rc_report as R
-    return R.rc_next_action_detail(model)
-
-
-def _next_html(model):
-    detail = _next_detail(model)
-    intro = (f"<p style='margin:6px 0;color:#475467;'>{_link_urls_html(detail.get('intro', ''))}</p>"
-             if detail.get("intro") else "")
-    sections = []
-    for section in detail.get("sections", []):
-        items = "".join(
-            f"<li style='margin:4px 0;'>{_link_urls_html(item)}</li>"
-            for item in section.get("items", []))
-        sections.append(
-            f"<div style='margin-top:10px;'><div style='font-weight:700;color:#1d2939;'>"
-            f"{T.esc(section['title'])}</div>"
-            f"<ol style='margin:4px 0 0 20px;padding:0;color:#475467;'>{items}</ol></div>")
-    return f"<strong>Next:</strong> {T.esc(detail['headline'])}{intro}{''.join(sections)}"
-
-
-def _next_plain(model):
-    detail = _next_detail(model)
-    lines = ["NEXT: " + detail["headline"]]
-    if detail.get("intro"):
-        lines.append(detail["intro"])
-    for section in detail.get("sections", []):
-        lines.append(section["title"] + ":")
-        lines.extend(f"  {index}. {item}" for index, item in enumerate(section.get("items", []), 1))
-    return lines
-
-
 _NEXT_SECTION_TITLES = (
     "Evidence action",
     "MRWP UI action",
@@ -155,7 +123,7 @@ def _next_html(next_action: str):
         f"border-left:4px solid {accent};'>"
         f"<tr><td style='padding:14px 16px;'>"
         f"<div style='font-size:14px;font-weight:800;color:{title_col};'>"
-        f"{icon} Next: {T.esc(detail['headline'])}</div>"
+        f"{icon} <strong>Next:</strong> {T.esc(detail['headline'])}</div>"
         f"{intro}{''.join(sections)}"
         f"</td></tr></table>"
     )

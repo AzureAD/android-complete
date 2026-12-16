@@ -562,6 +562,24 @@ class WorkflowDefinition:
         return tuple(dep if "." in dep else f"{step.phase_id}.{dep}"
                      for dep in step.depends_on)
 
+    def all_dependency_keys(self, step: StepDefinition) -> tuple[str, ...]:
+        """Return direct and transitive prerequisite step keys in dependency order."""
+        seen: set[str] = set()
+        ordered: list[str] = []
+        stack = list(reversed(self.dependency_keys(step)))
+        while stack:
+            key = stack.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.append(key)
+            dep_step = self.step_by_key.get(key)
+            if dep_step is not None:
+                for parent in reversed(self.dependency_keys(dep_step)):
+                    if parent not in seen:
+                        stack.append(parent)
+        return tuple(ordered)
+
     def invalidation_closure(
         self, phase_id: str, step_id: str
     ) -> tuple[StepDefinition, ...]:

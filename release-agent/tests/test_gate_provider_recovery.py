@@ -283,7 +283,7 @@ def test_prepare_freezes_default_comment(module):
         "approval_id": APPROVAL, "build_id": 12, "stage": module.STAGE,
     }})
     request = module.prepare_approval(replace(context, parameters=module.ApprovalParameters()))
-    assert request.comment == f"Approved via Scout (release-agent {module.ID})."
+    assert request.comment == f"Approved via Release Orchestrator (release-agent {module.ID})."
 
 
 @pytest.mark.parametrize("module", GATES)

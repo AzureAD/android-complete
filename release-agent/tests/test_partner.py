@@ -382,5 +382,38 @@ def test_send_partner_update_now_routes_to_auth_halted_email_when_halted(tmp_pat
     assert "6.2611.7583" in sent[0][2]["subject"]
 
 
+def test_china_drop_sanitizes_traversal_rejects_empty_apks_and_cleans_staging(tmp_path):
+    from tools import china_drop as CD
+
+    root = tmp_path / "drops"
+
+    # 1. Path traversal in release_date/version stays contained inside `root`
+    def ok_dl(bid, dest_dir):
+        for name in CD.EXPECTED_CHINA_APKS:
+            (dest_dir / name).write_bytes(f"apk-{bid}-{name}".encode("utf-8"))
+        return (True, "")
+
+    res = CD.stage_china_apks(
+        "190967730", "../../evil", release_date="../../2026-12-15", dest_root=root, downloader=ok_dl
+    )
+    assert res["ok"] is True
+    assert Path(res["drop_dir"]).resolve().is_relative_to(root.resolve())
+    assert ".." not in Path(res["drop_dir"]).name
+
+    # 2. Zero-byte APK is rejected and temp staging directory is cleaned up without creating drop_dir
+    def zero_byte_dl(_bid, dest_dir):
+        for i, name in enumerate(CD.EXPECTED_CHINA_APKS):
+            (dest_dir / name).write_bytes(b"" if i == 0 else b"signed-ok")
+        return (True, "")
+
+    bad = CD.stage_china_apks(
+        "190967731", "6.2611.9999", release_date="2026-12-16", dest_root=root, downloader=zero_byte_dl
+    )
+    assert bad["ok"] is False
+    assert CD.EXPECTED_CHINA_APKS[0] in bad["missing"]
+    assert not Path(bad["drop_dir"]).exists()
+    assert not list(root.glob(".staging_*"))
+
+
 
 

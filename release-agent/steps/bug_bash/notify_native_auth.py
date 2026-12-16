@@ -207,20 +207,14 @@ def build(context: StepContext[BuildParameters]):
         outbound=False,
     )
 
-def evict_evidence(state) -> None:
-    """Clear stale recipient/delivery fields when an upstream step invalidates `notify_native_auth`."""
-    rec = state.get_step("bug_bash", ID)
-    if rec.status == "pending" and isinstance(rec.data, dict):
-        for field in (
-            "engineer",
-            "engineer_source",
-            "redirected_to",
-            "gate_preconditions",
-            "notification_id",
-            "notification_execution_id",
-        ):
-            rec.data.pop(field, None)
-        state.set_step("bug_bash", ID, rec)
+EVICT_DATA_KEYS = (
+    "engineer",
+    "engineer_source",
+    "redirected_to",
+    "gate_preconditions",
+    "notification_id",
+    "notification_execution_id",
+)
 
 
 def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, str | None]:

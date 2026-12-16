@@ -1380,6 +1380,71 @@ def test_bake_report_strips_javascript_urls_from_ai_and_external_links():
     assert "javascript:" not in html.lower()
 
 
+def test_bake_rerun_evicts_cached_data_and_persisted_artifacts(tmp_path, monkeypatch):
+    """Verify `monitor.bake_*` rerun evicts cached step data AND persisted snapshot/history/HTML files."""
+    from orchestrator.engine import Orchestrator
+    from steps.monitor import _bake_report as BR
+
+    reports_dir = tmp_path / "reports"
+    monkeypatch.setenv("RELEASE_AGENT_REPORTS_DIR", str(reports_dir))
+
+    st = _active_step(
+        ReleaseState(release_id="evict-bake", owner_email="owner@microsoft.com", ccd="2026-09-09"),
+        "monitor", "bake_beta",
+    )
+    st.set_step("monitor", "bake_beta", StepState(
+        status="done",
+        data={"verdict": "healthy", "baseline_version": "6.2608.5000", "drain_count": 3},
+    ))
+    BR.write_snapshot("evict-bake", "bake_beta", {"verdict": "healthy"})
+    BR.append_history_entry("evict-bake", "bake_beta", {"verdict": "healthy"})
+    BR.html_report_path("evict-bake", "bake_beta").write_text("<html>stale</html>", encoding="utf-8")
+    assert BR.snapshot_file_path("evict-bake", "bake_beta").is_file()
+    assert BR.history_file_path("evict-bake", "bake_beta").is_file()
+    assert BR.html_report_path("evict-bake", "bake_beta").is_file()
+
+    orch = Orchestrator(CONFIG, st, step_defaults={})
+    res = orch.reopen("monitor", "bake_beta", "Rerun against updated baseline")
+    assert res.changed is True
+    rec = st.get_step("monitor", "bake_beta")
+    assert rec.status == "pending"
+    assert "verdict" not in rec.data and "baseline_version" not in rec.data
+    assert not BR.snapshot_file_path("evict-bake", "bake_beta").exists()
+    assert not BR.history_file_path("evict-bake", "bake_beta").exists()
+    assert not BR.html_report_path("evict-bake", "bake_beta").exists()
+
+
+def test_appcenter_rejects_untrusted_nextlink_and_broker_kql_guards_zero_division(tmp_path):
+    """Verify App Center never sends X-API-Token to untrusted `nextLink` hosts and Broker KQL guards zero denominators."""
+    tok_file = tmp_path / "ac.token"
+    tok_file.write_text("secret-ac-token", encoding="utf-8")
+    seen_urls = []
+
+    def evil_nextlink_http(url, _tok):
+        seen_urls.append(url)
+        return (200, {"errorGroups": [], "nextLink": "https://evil.example.com/steal-token"}, "")
+
+    res = RS.query_appcenter_crashes(
+        "6.2609.6000", "6.2608.5000", token_path=str(tok_file), http_fn=evil_nextlink_http
+    )
+    assert res["status"] == "error" and "untrusted App Center nextLink host" in res["detail"]
+    assert len(seen_urls) == 1 and "evil.example.com" not in seen_urls[0]
+
+    captured_kqls = []
+    def capture_kql(_c, _d, kql, **_kw):
+        captured_kqls.append(kql)
+        return (True, [], "")
+
+    RS.query_broker_health(
+        "6.2609.6000", "6.2608.5000", broker_version="16.6.0", baseline_broker_version="16.5.0",
+        query_fn=capture_kql,
+    )
+    host_kql = next(q for q in captured_kqls if "SilentReqReliability" in q)
+    fleet_kql = next(q for q in captured_kqls if "broker_version in (vers)" in q and "SilentDevReliability" in q)
+    assert "case(totalDev > 0" in host_kql and "case(sAllReq > 0" in host_kql
+    assert "case(totalDev > 0" in fleet_kql and "case(sAllDev > 0" in fleet_kql
+
+
 
 
 

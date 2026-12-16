@@ -6,6 +6,7 @@ targets without routing through interactive LLM `workiq_send_*` tools.
 """
 from __future__ import annotations
 
+from collections import deque
 from html import escape
 import atexit
 import json
@@ -55,6 +56,32 @@ def resolve_agency_exe(explicit: str | None = None) -> str:
     return exe
 
 
+def _start_stderr_drain(stream, tail: deque[str]) -> None:
+    """Continuously drain child `stderr` in a daemon thread so Windows' 4 KB pipe buffer never deadlocks."""
+    if stream is None:
+        return
+
+    def _drain() -> None:
+        try:
+            for raw in stream:
+                txt = str(raw).strip()
+                if txt:
+                    tail.append(txt)
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=_drain, daemon=True).start()
+
+
+def _close_proc_handles(proc) -> None:
+    for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def call_mcp_tool(
     server: str,
     tool_name: str,
@@ -77,6 +104,7 @@ def call_mcp_tool(
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     lines: queue.Queue[str | None] = queue.Queue()
+    stderr_tail: deque[str] = deque(maxlen=40)
 
     def _reader() -> None:
         assert proc.stdout is not None
@@ -87,6 +115,7 @@ def call_mcp_tool(
             lines.put(None)
 
     threading.Thread(target=_reader, daemon=True).start()
+    _start_stderr_drain(proc.stderr, stderr_tail)
     deadline = time.monotonic() + timeout
 
     def _send(payload: dict[str, Any]) -> None:
@@ -104,7 +133,7 @@ def call_mcp_tool(
             except queue.Empty as exc:
                 raise RuntimeError(f"Timed out waiting for Agency MCP '{server}.{tool_name}' response") from exc
             if raw is None:
-                stderr = proc.stderr.read().strip() if proc.stderr else ""
+                stderr = " | ".join(stderr_tail)
                 raise RuntimeError(
                     f"Agency MCP '{server}' exited unexpectedly before replying"
                     + (f": {stderr[:300]}" if stderr else "")
@@ -112,8 +141,11 @@ def call_mcp_tool(
             text = raw.strip()
             if not text.startswith("{"):
                 continue
-            msg = json.loads(text)
-            if msg.get("id") == expected_id:
+            try:
+                msg = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == expected_id:
                 return msg
 
     try:
@@ -147,7 +179,11 @@ def call_mcp_tool(
             proc.terminate()
             proc.wait(timeout=3)
         except Exception:
-            proc.kill()
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        _close_proc_handles(proc)
 
 
 def _unwrap_mcp_result(server: str, tool_name: str, call_resp: dict[str, Any]) -> dict[str, Any]:
@@ -201,6 +237,7 @@ class AgencyMcpSession:
         self._next_id = 1
         self.verified_owner: str | None = None
         self._lines: queue.Queue[str | None] = queue.Queue()
+        self._stderr_tail: deque[str] = deque(maxlen=40)
         self._proc = subprocess.Popen(
             [self.exe, "mcp", server],
             stdin=subprocess.PIPE,
@@ -213,6 +250,7 @@ class AgencyMcpSession:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         threading.Thread(target=self._reader, daemon=True).start()
+        _start_stderr_drain(self._proc.stderr, self._stderr_tail)
         try:
             init_id = self._alloc_id()
             self._send({
@@ -265,7 +303,7 @@ class AgencyMcpSession:
             except queue.Empty as exc:
                 raise RuntimeError(f"Timed out waiting for Agency MCP '{self.server}.{tool_name}' response") from exc
             if raw is None:
-                stderr = self._proc.stderr.read().strip() if self._proc.stderr else ""
+                stderr = " | ".join(self._stderr_tail)
                 raise RuntimeError(
                     f"Agency MCP '{self.server}' exited unexpectedly before replying"
                     + (f": {stderr[:300]}" if stderr else "")
@@ -273,8 +311,11 @@ class AgencyMcpSession:
             text = raw.strip()
             if not text.startswith("{"):
                 continue
-            msg = json.loads(text)
-            if msg.get("id") == expected_id:
+            try:
+                msg = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == expected_id:
                 return msg
 
     @property
@@ -283,33 +324,45 @@ class AgencyMcpSession:
 
     def call(self, tool_name: str, arguments: dict[str, Any], *, timeout: float = 300.0) -> dict[str, Any]:
         with self._lock:
+            if not self.alive:
+                raise AgencyTransportUnavailableError(
+                    f"Agency MCP '{self.server}' session is closed"
+                )
             req_id = self._alloc_id()
-            self._send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": arguments},
-            })
+            try:
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                })
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                self.close()
+                raise AgencyTransportUnavailableError(
+                    f"Agency MCP '{self.server}' pipe closed while sending '{tool_name}': {exc}"
+                ) from exc
             try:
                 resp = self._recv(req_id, tool_name, time.monotonic() + timeout)
             except RuntimeError as exc:
-                if "Timed out" in str(exc):
+                if "Timed out" in str(exc) or "exited unexpectedly" in str(exc):
                     # Recycle poisoned stdio session so the next call starts clean.
                     self.close()
                 raise
             return _unwrap_mcp_result(self.server, tool_name, resp)
 
     def close(self) -> None:
-        if self._proc.poll() is not None:
-            return
         try:
-            self._proc.terminate()
-            self._proc.wait(timeout=3)
-        except Exception:
-            try:
-                self._proc.kill()
-            except Exception:
-                pass
+            if self._proc.poll() is None:
+                try:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        self._proc.kill()
+                    except Exception:
+                        pass
+        finally:
+            _close_proc_handles(self._proc)
 
 
 _SHARED_SESSIONS_LOCK = threading.Lock()
@@ -339,6 +392,25 @@ def get_shared_session(server: str, *, agency_exe: str | None = None) -> AgencyM
         sess = AgencyMcpSession(server, agency_exe=exe)
         _SHARED_SESSIONS[key] = sess
         return sess
+
+
+def _call_shared_session(
+    server: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    timeout: float = 300.0,
+    agency_exe: str | None = None,
+) -> dict[str, Any]:
+    """Call a tool on a shared `AgencyMcpSession`, recycling once if a concurrent timeout closed it."""
+    sess = get_shared_session(server, agency_exe=agency_exe)
+    try:
+        return sess.call(tool_name, arguments, timeout=timeout)
+    except AgencyTransportUnavailableError:
+        if sess.alive:
+            raise
+        fresh = get_shared_session(server, agency_exe=agency_exe)
+        return fresh.call(tool_name, arguments, timeout=timeout)
 
 
 def _extract_workiq_fetch_data(raw: dict[str, Any], path: str) -> Any:
@@ -451,7 +523,7 @@ def query_kusto(
     if mcp_caller is not None:
         raw = mcp_caller("kusto", "kusto_query", args)
     else:
-        raw = get_shared_session("kusto", agency_exe=agency_exe).call("kusto_query", args, timeout=timeout)
+        raw = _call_shared_session("kusto", "kusto_query", args, timeout=timeout, agency_exe=agency_exe)
     return _extract_kusto_rows(raw)
 
 
@@ -493,7 +565,7 @@ def inspect_icm_oncall(
     def _call(tool_name: str, payload: dict[str, Any]) -> Any:
         if mcp_caller is not None:
             return mcp_caller("icm", tool_name, payload)
-        return get_shared_session("icm", agency_exe=agency_exe).call(tool_name, payload, timeout=timeout)
+        return _call_shared_session("icm", tool_name, payload, timeout=timeout, agency_exe=agency_exe)
 
     sched_raw = _call("get_on_call_schedule_by_team_id", {"teamIds": [int(team_id)]})
     if isinstance(sched_raw, str):

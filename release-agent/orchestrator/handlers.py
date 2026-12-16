@@ -47,6 +47,8 @@ class StepHandler:
     validate_gate_approval: Callable | None = None
     gate_prompt: Callable | None = None
     evict_evidence: Callable | None = None
+    evict_data_keys: tuple[str, ...] = ()
+    evict_artifacts: Callable | None = None
 
     @property
     def task_parameter_role(self):
@@ -67,6 +69,7 @@ _HANDLER_CACHE_ATTRS = (
     "submit_approval", "prepare_approval", "reconcile_approval",
     "PARAMETERS", "EVIDENCE", "WRITES", "FIRE_AT_LOCAL", "NOTIFICATION", "STATUS_EMAIL",
     "gate_hold_view", "validate_gate_approval", "gate_prompt", "evict_evidence",
+    "EVICT_DATA_KEYS", "evict_artifacts",
 )
 
 
@@ -234,6 +237,8 @@ def _compile_handler(step: StepDefinition, module: object | None) -> StepHandler
         validate_gate_approval=_optional_hook("validate_gate_approval"),
         gate_prompt=_optional_hook("gate_prompt"),
         evict_evidence=_optional_hook("evict_evidence"),
+        evict_data_keys=tuple(str(k) for k in (getattr(module, "EVICT_DATA_KEYS", ()) or ())),
+        evict_artifacts=_optional_hook("evict_artifacts"),
     )
 
 

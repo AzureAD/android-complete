@@ -533,7 +533,7 @@ def test_handler_contracts_validate_kind_and_approval_capability():
         def build(_state):
             return None
 
-    with pytest.raises(WorkflowConfigError, match="requires module KIND 'external'"):
+    with pytest.raises(WorkflowConfigError, match="requires module KIND 'auto_write'"):
         HandlerCatalog.compile(workflow, lambda *_: WrongHandler)
 
     gate_config = {

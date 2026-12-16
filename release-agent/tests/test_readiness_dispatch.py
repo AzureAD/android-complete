@@ -132,8 +132,6 @@ def test_persisted_host_dispatch_exhausts_every_probe_before_handoff(
         elif iid == "silent_perms":
             assert probe == {"tool": "m_get_settings", "arguments": {}}
             assert "workiq" in item["required_servers"]
-        elif iid == "teams_notify":
-            assert probe == {"tool": "m_relay_status", "arguments": {}}
         elif iid == "adx_access":
             assert probe["arguments"]["query"] == "print 1"
             assert probe["arguments"]["cluster_uri"].startswith("https://")

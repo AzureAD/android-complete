@@ -965,7 +965,7 @@ def test_every_implemented_auto_handler_declares_effect_policy():
     handlers = {
         key: module
         for key, module in steps.discover().items()
-        if getattr(module, "KIND", None) == "agent"
+        if getattr(module, "KIND", None) in ("auto_step", "agent")
     }
     declared = {
         key: workflow.step(*key.split(".", 1)).effect_mode.value

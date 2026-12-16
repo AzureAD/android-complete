@@ -400,25 +400,19 @@ def build(context: StepContext[BuildParameters]):
         },
     )
 
-def evict_evidence(state) -> None:
-    """Clear stale progress-post state when an upstream step invalidates `bugbash_updates`."""
-    rec = state.get_step("bug_bash", ID)
-    if rec.status == "pending" and isinstance(rec.data, dict):
-        for field in (
-            "cached_people",
-            "posts_sent",
-            "last_posted_at",
-            "in_flight_since",
-            "poll_in_min",
-            "done",
-            "total",
-            "remaining",
-            "poll_complete",
-            "notification_id",
-            "notification_execution_id",
-        ):
-            rec.data.pop(field, None)
-        state.set_step("bug_bash", ID, rec)
+EVICT_DATA_KEYS = (
+    "cached_people",
+    "posts_sent",
+    "last_posted_at",
+    "in_flight_since",
+    "poll_in_min",
+    "done",
+    "total",
+    "remaining",
+    "poll_complete",
+    "notification_id",
+    "notification_execution_id",
+)
 
 
 def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, str | None]:

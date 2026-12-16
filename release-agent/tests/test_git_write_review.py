@@ -540,7 +540,7 @@ def test_ado_integration_uses_exact_repository_and_work_item(integration, monkey
 
     def create(org, project, repo, head, base, title, body, work_items):
         assert (org, project, repo) == tuple(target.values()) and work_items == "42"
-        assert "AB#42" in body
+        assert "WIClose:" in body and "/_workitems/edit/42" in body
         s.calls.append(("ado", head, base))
         created[(head, base)] = {"number": len(created) + 1, "title": title, "body": body,
                                  "url": "https://example.test/ado/pr"}

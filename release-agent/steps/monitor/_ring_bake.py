@@ -50,6 +50,24 @@ class BakeParameters:
 
 BAKE_PARAMETERS = {"build": BakeParameters}
 
+BAKE_EVICT_DATA_KEYS: tuple[str, ...] = (
+    "checked_at", "build_id", "stage_id", "stage_name", "stage_state", "stage_result",
+    "app_version", "baseline_version", "baseline_source", "baseline_override", "broker_version",
+    "bake_started_at", "bake_start_date", "elapsed_business_days", "required_business_days",
+    "ring_pct", "min_adoption_pct", "verdict", "alert_signature",
+    "anomalies", "warnings", "degraded", "adoption", "icms", "play_console",
+    "kusto_summary", "appcenter_summary", "report_path", "report_url", "snapshot_path",
+    "drain_count", "ai_triage", "in_flight_since", "poll_in_min",
+)
+
+
+def make_bake_evict_artifacts(step_id: str):
+    """Return an `evict_artifacts(release_id)` hook clearing persisted bake files on rerun/invalidation."""
+    def _evict(release_id: str) -> None:
+        if release_id:
+            BR.clear_bake_artifacts(release_id, step_id)
+    return _evict
+
 
 def _monitoring_links(
     run_url: str | None,
@@ -130,7 +148,7 @@ def _agency_or_rest_kusto_query(
 def _eval_icms(context: StepContext, app_ver: str | None, broker_ver: str | None) -> dict[str, Any]:
     injected = context.input("icms", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
-        return dict(injected)
+        return thaw(injected)
     from orchestrator import agency_mcp
     return RS.query_active_release_icms(
         app_ver, broker_version=broker_ver, mcp_caller=agency_mcp.call_mcp_tool
@@ -159,7 +177,7 @@ def _eval_adoption(
 ) -> dict[str, Any] | None:
     injected = context.input("adoption", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
-        return dict(injected)
+        return thaw(injected)
     if ring_pct is None:
         # Beta is an opt-in channel (no Prod eligible-pool % gate): show informational 7d fleet share.
         if context.input("baseline", MISSING) is not MISSING and isinstance(baseline_info, dict):
@@ -194,7 +212,7 @@ def _eval_adoption(
 def _eval_baseline(context: StepContext, app_ver: str | None) -> dict[str, Any]:
     injected = context.input("baseline", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
-        return dict(injected)
+        return thaw(injected)
     if not app_ver:
         return {"status": "unavailable", "detail": "Authenticator version not recorded"}
     return RS.resolve_auth_baseline_versions(app_ver, query_fn=_agency_or_rest_kusto_query)
@@ -207,7 +225,7 @@ def _eval_auth_health(
 ) -> dict[str, Any]:
     injected = context.input("auth_health", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
-        return dict(injected)
+        return thaw(injected)
     if not app_ver:
         return {"status": "unavailable", "detail": "Authenticator version not recorded"}
     return RS.query_authenticator_health(
@@ -226,7 +244,7 @@ def _eval_broker_health(
 ) -> dict[str, Any]:
     injected = context.input("broker_health", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
-        return dict(injected)
+        return thaw(injected)
     if not app_ver:
         return {"status": "unavailable", "detail": "Authenticator version not recorded"}
     return RS.query_broker_health(
@@ -246,7 +264,7 @@ def _eval_appcenter(
 ) -> dict[str, Any]:
     injected = context.input("appcenter", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
-        return dict(injected)
+        return thaw(injected)
     if not app_ver:
         return {"status": "not_configured", "detail": "Authenticator version not recorded"}
     return RS.query_appcenter_crashes(

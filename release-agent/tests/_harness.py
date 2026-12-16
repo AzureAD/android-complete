@@ -645,10 +645,9 @@ _NO_PR_CREATE_FALSE_LOG = (
 
 
 
-# ---- local step mocks (personal mocks.local.yaml, injected as step_defaults=) --------
+# ---- local step mocks (test fixtures injected via step_defaults=) --------
 def _mock_orch(mocks, as_of="2026-07-02"):
-    """Signed, Phase-0-open orchestrator with an explicit mocks map (isolated from
-    any developer's mocks.local.yaml)."""
+    """Signed, Phase-0-open orchestrator with an explicit mocks map."""
     from datetime import date
     _stub_build_defs("pass")
     st = _enable_memory_checkpoints(

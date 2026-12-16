@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import quote
+import uuid
 
 from tools.coordinates import coords
 
@@ -68,23 +69,50 @@ def html_report_path(release_id: str, step_id: str) -> Path:
     return (root / f"{_safe_slug(release_id)}-rollout-{_safe_slug(step_id)}.html").resolve()
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def clear_bake_artifacts(release_id: str, step_id: str) -> None:
+    """Remove persisted bake snapshot, drain history JSONL, and HTML report on step invalidation/rerun."""
+    for target in (
+        snapshot_file_path(release_id, step_id),
+        history_file_path(release_id, step_id),
+        html_report_path(release_id, step_id),
+    ):
+        try:
+            if target.is_file():
+                target.unlink()
+        except OSError:
+            pass
+
+
 def read_history(release_id: str, step_id: str, *, limit: int = 60) -> list[dict[str, Any]]:
     path = history_file_path(release_id, step_id)
     if not path.is_file():
         return []
     rows: list[dict[str, Any]] = []
     try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                txt = line.strip()
-                if not txt:
-                    continue
-                try:
-                    obj = json.loads(txt)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict):
-                    rows.append(obj)
+        for line in path.read_text(encoding="utf-8").splitlines():
+            txt = line.strip()
+            if not txt:
+                continue
+            try:
+                obj = json.loads(txt)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
     except OSError:
         return []
     return rows[-limit:] if limit > 0 else rows
@@ -92,19 +120,19 @@ def read_history(release_id: str, step_id: str, *, limit: int = 60) -> list[dict
 
 def append_history_entry(release_id: str, step_id: str, entry: dict[str, Any]) -> list[dict[str, Any]]:
     path = history_file_path(release_id, step_id)
+    existing = read_history(release_id, step_id, limit=0)
+    existing.append(entry)
     try:
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in existing) + "\n"
+        _atomic_write_text(path, payload)
     except OSError:
         pass
-    return read_history(release_id, step_id)
+    return existing[-60:]
 
 
 def write_snapshot(release_id: str, step_id: str, snapshot: dict[str, Any]) -> str:
     path = snapshot_file_path(release_id, step_id)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _atomic_write_text(path, json.dumps(snapshot, ensure_ascii=False, indent=2))
     return str(path.resolve())
 
 
@@ -853,7 +881,7 @@ def persist_bake_report(
     snap_path = write_snapshot(release_id, step_id, full_snap)
     html_doc = render_bake_report_html(full_snap, history, ai_triage=merged_ai)
     out_path = html_report_path(release_id, step_id)
-    out_path.write_text(html_doc, encoding="utf-8")
+    _atomic_write_text(out_path, html_doc)
     abs_str = str(out_path)
     return {
         "report_path": abs_str,

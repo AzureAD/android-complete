@@ -218,7 +218,7 @@ class StateProjection:
             return False
         if any(
             not self.step_complete(self.workflow.step_by_key[dependency])
-            for dependency in self.workflow.dependency_keys(step)
+            for dependency in self.workflow.all_dependency_keys(step)
         ):
             return False
         if phase.execution == "parallel":

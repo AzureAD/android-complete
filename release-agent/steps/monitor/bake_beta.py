@@ -5,9 +5,11 @@ from __future__ import annotations
 from orchestrator.authority import OwnStepData
 from orchestrator.step_context import StepContext
 from steps.monitor._ring_bake import (
+    BAKE_EVICT_DATA_KEYS,
     BAKE_PARAMETERS,
     bake_remediation_hint,
     build_ring_bake,
+    make_bake_evict_artifacts,
     make_bake_knowledge,
 )
 from tools import pipelines as P
@@ -21,6 +23,8 @@ LONG_RUNNING_IN_FLIGHT = True
 RECHECK_WHEN_BLOCKED = True
 EVIDENCE = (OwnStepData(),)
 PARAMETERS = BAKE_PARAMETERS
+EVICT_DATA_KEYS = BAKE_EVICT_DATA_KEYS
+evict_artifacts = make_bake_evict_artifacts(ID)
 
 STAGE_ID = P.AUTH_BETA_STAGE_ID
 STAGE_NAME = P.AUTH_BETA_STAGE_NAME

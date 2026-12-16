@@ -86,10 +86,15 @@ def _stage_for_state(state, orch) -> tuple[str, str, dict[str, Any]]:
     app_ver = str(final_auth.get("authenticator_version") or "").strip()
     if not build_id or not app_ver:
         raise ValueError("Missing final Authenticator build/version in `pipeline_runs.final_auth`.")
+    stable_date = (
+        str(getattr(state, "ccd", None) or "").strip()
+        or str(getattr(state, "created_at", None) or "")[:10].strip()
+        or orch.now_local.date().isoformat()
+    )
     staged = CD.stage_china_apks(
         build_id,
         app_ver,
-        release_date=orch.now_local.date().isoformat(),
+        release_date=stable_date,
     )
     if not staged.get("ok"):
         raise ValueError(

@@ -40,14 +40,15 @@ def cmd_create_oneauth_common_pr(args):
                 summary = execute_oneauth(authorization)
                 break
             except ValueError as drift_exc:
-                # If OneAuth `dev` moved during auto-approved planning/push before any operation
-                # wrote externally, cleanly re-plan once against the new tip.
+                # If OneAuth `dev` moved during auto-approved planning BEFORE `W.authorize`
+                # checkpointed a live execution, cleanly re-plan once against the new tip.
+                has_ops = bool(progress and isinstance(progress.value, dict) and progress.value.get("operations"))
                 if (
                     attempt + 1 < max_attempts
+                    and authorization is None
                     and "branch changed after review" in str(drift_exc).lower()
-                    and not (progress and progress.operations)
+                    and not has_ops
                 ):
-                    authorization = None
                     continue
                 raise
     except Exception as exc:

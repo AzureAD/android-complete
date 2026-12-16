@@ -139,9 +139,9 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|
-| `partner.china` (China publish flow) | `human_action` | `is_human` | Record Completed | — | — |
-| `partner.samsung` (Samsung portal upload) | `human_action` | `is_human` | Record Completed | — | — |
-| `partner.ngms` (Verify nGMS upload) | `human_action` | `is_human` | Record Completed | — | — |
-| `partner.teams_dev` (Teams Devices announcement) | `human_action` | `is_human` | Record Completed | — | — |
-| `partner.approvals` (Track partner approvals + final notice) | `human_action` | `is_human` | Record Completed | — | — |
-| `partner.review_times` (Maintain review-times table) | `human_action` | `is_human` | Record Completed | — | — |
+| `partner.china` (China publish flow) | `approval_write` | `send-china-store-email` | Stage APKs / Preview & Send Email | — | — |
+| `partner.samsung` (Samsung portal upload) | `human_attest` | `is_attest` | Record Attestation | — | — |
+| `partner.ngms` (Verify nGMS upload) | `auto_step` | — | Run Now | — | — |
+| `partner.teams_dev` (Teams Devices announcement) | `auto_notify` | `outbound` | Run Now | — | — |
+| `partner.approvals` (Track partner approvals) | `human_attest` | `is_attest` | Record Attestation | — | — |
+| `partner.final_notice` (Send release closing email) | `auto_notify` | `outbound` | Run Now | — | — |

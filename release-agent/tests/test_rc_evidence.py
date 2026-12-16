@@ -97,23 +97,21 @@ def test_report_prominent_consolidated_recommendation(
     assert html.count("<strong>Next:</strong>") == 1 and plain.count("NEXT:") == 1
     assert html.index("<strong>Next:</strong>") > html.index("Authenticator ECS")
     if auth_failed:
-        assert "did not clear the quality gate" in action
+        assert "blocked the quality gate" in action
         assert not gate["blocking"] and auth["blocking"]
-        assert "Open the Authenticator ECS UI-test run" in action
+        assert "Authenticator UI Tests #" in action
         assert "https://msazure.visualstudio.com/One/_build/results?buildId=" in action
-        assert "Monthly UI failures are not mapped to ADO test-plan cases" in action
-        assert "rerun --release" in action and "--step auth_ecs" in action
-        assert "--step auth_ecs_ui" in action
+        assert "auth_ecs" in action and "auth_ecs_ui" in action
         assert "Cherry%252DPick-to-Android-Release-Instructions.md" in action
         assert "href='https://msazure.visualstudio.com/One/_build/results?buildId=" in html
     if mrwp_failed >= 20:
         assert "MRWP UI action" in action
-        assert "rerun --release" in action and "--step orchestrator_health" in action
-        assert "broker release process" in action
+        assert "orchestrator_health" in action
+        assert "Broker Cherry-Pick Guide" in action
     if auth_failed or mrwp_failed >= 20:
-        assert "approve or deny" in action
-    assert "HUMAN rc_report_gate" in action or recommendation == "WAIT"
-    assert "telemetry verification" in action or recommendation == "WAIT"
+        assert "Override Threshold" in action
+    assert "rc_report_gate" in action or recommendation == "WAIT"
+    assert "Release Console" in action or recommendation == "WAIT"
     assert "skip --release" not in action
     assert "No separate RC approval is needed" not in action
 
@@ -387,6 +385,8 @@ def test_capture_dependencies_hold_both_independent_children(ready):
     orch.skip_step("build_verify", "mrwp_local", "Verified externally")
     assert [c.step.id for c in orch.scheduling().runnable] == ["telemetry_verify"]
     orch.skip_step("build_verify", "telemetry_verify", "Owner override")
+    assert [c.step.id for c in orch.scheduling().runnable] == ["rc_report_generate"]
+    orch.skip_step("build_verify", "rc_report_generate", "Owner override")
     assert orch.external_pending_steps() == ["rc_report_notify"]
 
 

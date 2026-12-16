@@ -215,4 +215,5 @@ def test_distribution_help_names_current_tester_and_independent_workloads():
     assert "Current Tester" in help_text["what"]
     assert "System.AssignedTo" in help_text["what"]
     assert "including after their points are resolved" in help_text["what"]
-    assert "B:<id>:triage" in help_text["how"]
+    assert "Preview Assignment Plan" in help_text["how"]
+    assert "Approve List & Distribute Tests" in help_text["how"]

@@ -507,18 +507,17 @@ def test_ssot_eviction_and_readonly_rerun_prevent_state_drift():
     assert vers["authenticator_version"] == "6.2612.8206-rc195385195"
     assert vers["authenticator_branch"] == "release/2026/12/08"
 
-    st.set_step("build_verify", "rc_report_gate", StepState(status="pending", data={"ai_diagnosis": {"headline": "Old OOM"}}))
+    st.set_step("build_verify", "rc_report_gate", StepState(status="done", data={"ai_diagnosis": {"headline": "Old OOM"}}))
     st.set_step("build_verify", "telemetry_verify", StepState(status="done", data={"version": "6.2612.8206", "rows": 391}))
-    rc_report_gate.evict_evidence(st)
-    telemetry_verify.evict_evidence(st)
+    cfg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "phases.yaml")
+    orch = Orchestrator(cfg, st)
+    assert orch.reopen("build_verify", "telemetry_verify", "Re-verify telemetry").changed
     assert "ai_diagnosis" not in st.get_step("build_verify", "rc_report_gate").data
     assert "version" not in st.get_step("build_verify", "telemetry_verify").data
     assert "rows" not in st.get_step("build_verify", "telemetry_verify").data
 
     # Read-only discovery step rerun without parameters clears stale prior pinned test_build_id
-    cfg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "phases.yaml")
     st.set_step("build_verify", "auth_ecs_ui", StepState(status="blocked", note="wrong build"))
-    orch = Orchestrator(cfg, st)
     r1 = orch.rerun_task(
         "build_verify", "auth_ecs_ui",
         reason="Pin wrong id", confirmed_by="owner@microsoft.com",

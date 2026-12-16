@@ -90,13 +90,7 @@ def _adx_target(context):
     return _walk(data) or (None, None)
 
 
-def evict_evidence(state) -> None:
-    """Clear cached Kusto telemetry counts when upstream `auth_ecs` invalidates `telemetry_verify`."""
-    rec = state.get_step("build_verify", ID)
-    if isinstance(rec.data, dict):
-        for field in ("version", "rows", "source", "query", "checked_at"):
-            rec.data.pop(field, None)
-        state.set_step("build_verify", ID, rec)
+EVICT_DATA_KEYS = ("version", "rows", "source", "query", "checked_at")
 
 def _query(version: str) -> str:
     return (f"{TABLE}\n"

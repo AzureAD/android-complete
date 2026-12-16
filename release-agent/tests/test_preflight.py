@@ -1448,7 +1448,7 @@ def test_create_payload_wiki_dry_run_and_execute(capsys):
             assert PW.cmd_create_payload_wiki(A) == 0        # dry-run
             out = capsys.readouterr().out
             preview = __import__("json").loads(out)
-            assert "#App Version" in preview["plan"]["operations"][0]["content"]["content"]
+            assert "# App Version" in preview["plan"]["operations"][0]["content"]["content"]
             assert preview["permission_to_execute"] is False
             assert not created                                # nothing written on dry-run
 

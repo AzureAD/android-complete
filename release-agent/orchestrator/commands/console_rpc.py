@@ -1013,15 +1013,6 @@ def handle_rpc(
             k: v for k, v in (p.get("params") or {}).items()
             if v is not None and str(v).strip() != ""
         }
-        # When the owner clicks Rerun with no parameter overrides, clear any stale pinned
-        # parameters in task_attempts so a previously mistyped build ID doesn't stick forever.
-        if not explicit_params and phase and step:
-            with C.state_lock(runs_root, release):
-                st_cur, _ = C.load_orch(runs_root, release, config_path)
-                ta = (st_cur.task_attempts or {}).get(f"{phase}.{step}")
-                if isinstance(ta, dict) and ta.get("parameters"):
-                    ta["parameters"] = {}
-                    C.save_state(st_cur, runs_root, release)
         argv = [
             *base_flags, "rerun", "--release", release,
             "--phase", phase, "--step", step, "--reason", reason,

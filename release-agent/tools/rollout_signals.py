@@ -684,13 +684,16 @@ def query_broker_health(
         "| join kind=leftouter errored on AppInfo_Version\n"
         "| join kind=leftouter s_all on AppInfo_Version | join kind=leftouter s_ok on AppInfo_Version\n"
         "| join kind=leftouter i_all on AppInfo_Version | join kind=leftouter i_ok on AppInfo_Version\n"
-        "| extend errDev = coalesce(errDev, 0)\n"
+        "| extend errDev = coalesce(errDev, 0), sAllReq = coalesce(sAllReq, 0), sOkReq = coalesce(sOkReq, 0),\n"
+        "         sAllDev = coalesce(sAllDev, 0), sOkDev = coalesce(sOkDev, 0),\n"
+        "         iAllReq = coalesce(iAllReq, 0), iOkReq = coalesce(iOkReq, 0),\n"
+        "         iAllDev = coalesce(iAllDev, 0), iOkDev = coalesce(iOkDev, 0)\n"
         "| project AppInfo_Version, TotalDevices = totalDev, DevicesWithError = errDev,\n"
-        "    DeviceErrorRate = round(100.0 * errDev / totalDev, 3),\n"
-        "    SilentReqReliability = round(100.0 * sOkReq / sAllReq, 3),\n"
-        "    SilentDevReliability = round(100.0 * sOkDev / sAllDev, 3),\n"
-        "    InteractiveReqReliability = round(100.0 * iOkReq / iAllReq, 3),\n"
-        "    InteractiveDevReliability = round(100.0 * iOkDev / iAllDev, 3)\n"
+        "    DeviceErrorRate = case(totalDev > 0, round(100.0 * todouble(errDev) / todouble(totalDev), 3), real(null)),\n"
+        "    SilentReqReliability = case(sAllReq > 0, round(100.0 * todouble(sOkReq) / todouble(sAllReq), 3), real(null)),\n"
+        "    SilentDevReliability = case(sAllDev > 0, round(100.0 * todouble(sOkDev) / todouble(sAllDev), 3), real(null)),\n"
+        "    InteractiveReqReliability = case(iAllReq > 0, round(100.0 * todouble(iOkReq) / todouble(iAllReq), 3), real(null)),\n"
+        "    InteractiveDevReliability = case(iAllDev > 0, round(100.0 * todouble(iOkDev) / todouble(iAllDev), 3), real(null))\n"
     )
     ok_host, host_rows, err_host = query_fn(cluster, db, host_kql, timeout=timeout)
     if not ok_host:
@@ -805,11 +808,12 @@ def query_broker_health(
             "| join kind=leftouter errored on broker_version\n"
             "| join kind=leftouter s_all on broker_version | join kind=leftouter s_ok on broker_version\n"
             "| join kind=leftouter i_all on broker_version | join kind=leftouter i_ok on broker_version\n"
-            "| extend errDev = coalesce(errDev, 0)\n"
+            "| extend errDev = coalesce(errDev, 0), sAllDev = coalesce(sAllDev, 0), sOkDev = coalesce(sOkDev, 0),\n"
+            "         iAllDev = coalesce(iAllDev, 0), iOkDev = coalesce(iOkDev, 0)\n"
             "| project broker_version, TotalDevices = totalDev,\n"
-            "    DeviceErrorRate = round(100.0 * errDev / totalDev, 3),\n"
-            "    SilentDevReliability = round(100.0 * sOkDev / sAllDev, 3),\n"
-            "    InteractiveDevReliability = round(100.0 * iOkDev / iAllDev, 3)\n"
+            "    DeviceErrorRate = case(totalDev > 0, round(100.0 * todouble(errDev) / todouble(totalDev), 3), real(null)),\n"
+            "    SilentDevReliability = case(sAllDev > 0, round(100.0 * todouble(sOkDev) / todouble(sAllDev), 3), real(null)),\n"
+            "    InteractiveDevReliability = case(iAllDev > 0, round(100.0 * todouble(iOkDev) / todouble(iAllDev), 3), real(null))\n"
         )
         lat_kql = (
             f'let vers = dynamic(["{bver}", "{bbase}"]);\n'
@@ -906,7 +910,8 @@ def resolve_appcenter_token(token_path: str | None = None) -> str | None:
     """Resolve optional local App Center read-only API token without ever echoing it."""
     if token_path and os.path.isfile(os.path.expanduser(token_path)):
         try:
-            tok = open(os.path.expanduser(token_path), "r", encoding="utf-8").read().strip()
+            with open(os.path.expanduser(token_path), "r", encoding="utf-8") as fh:
+                tok = fh.read().strip()
             return tok or None
         except OSError:
             return None
@@ -916,7 +921,8 @@ def resolve_appcenter_token(token_path: str | None = None) -> str | None:
     default_p = os.path.join(os.path.expanduser("~"), DEFAULT_APPCENTER_TOKEN_REL)
     if os.path.isfile(default_p):
         try:
-            tok = open(default_p, "r", encoding="utf-8").read().strip()
+            with open(default_p, "r", encoding="utf-8") as fh:
+                tok = fh.read().strip()
             return tok or None
         except OSError:
             return None
@@ -995,7 +1001,15 @@ def query_appcenter_crashes(
                 groups.append(g)
             nxt = body.get("nextLink")
             if nxt:
-                url = nxt if str(nxt).startswith("http") else f"https://api.appcenter.ms{nxt}"
+                nxt_str = str(nxt).strip()
+                if nxt_str.startswith("/"):
+                    url = f"https://api.appcenter.ms{nxt_str}"
+                else:
+                    parsed = urllib.parse.urlparse(nxt_str)
+                    if parsed.scheme == "https" and parsed.netloc.lower() == "api.appcenter.ms":
+                        url = nxt_str
+                    else:
+                        return (False, [], f"Refusing untrusted App Center nextLink host: {parsed.netloc or nxt_str[:80]}")
             else:
                 url = ""
             pages += 1
