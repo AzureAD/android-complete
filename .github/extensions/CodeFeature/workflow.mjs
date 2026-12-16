@@ -3712,18 +3712,24 @@ function parseFlexibleBuilderOutput(raw) {
     if (record(extracted)) {
         const merged = { ...extracted };
         const md = prose ? parseBuilderMarkdown(prose) : null;
+        if (md && !nonempty(merged.summary)) {
+            const fallbackSummary = md.summary || prose;
+            if (fallbackSummary) merged.summary = fallbackSummary;
+        }
+        const jsonBlocking = Array.isArray(merged.blockingUnknowns)
+            ? merged.blockingUnknowns
+            : (nonempty(merged.blockingUnknowns) && !isTrivialMarkdownValue(merged.blockingUnknowns)
+                ? [merged.blockingUnknowns.trim()]
+                : []);
+        const mergedBlocking = mergeUniqueStrings([jsonBlocking, md?.blockingUnknowns]);
+        if (mergedBlocking.length > 0) {
+            merged.blockingUnknowns = mergedBlocking;
+            if (!Array.isArray(merged.targets)) merged.verdict = "blocked";
+        } else if (md?.verdict === "blocked") {
+            merged.blockingUnknowns = [md.summary || (nonempty(merged.summary) ? merged.summary.trim() : "") || prose];
+            if (!Array.isArray(merged.targets)) merged.verdict = "blocked";
+        }
         if (md) {
-            if (!nonempty(merged.summary)) {
-                const fallbackSummary = md.summary || prose;
-                if (fallbackSummary) merged.summary = fallbackSummary;
-            }
-            const mergedBlocking = mergeUniqueStrings([merged.blockingUnknowns, md.blockingUnknowns]);
-            if (mergedBlocking.length > 0) {
-                merged.blockingUnknowns = mergedBlocking;
-                if (!Array.isArray(merged.targets)) merged.verdict = "blocked";
-            } else if (md.verdict === "blocked" && !Array.isArray(merged.targets) && merged.verdict === undefined) {
-                merged.verdict = "blocked";
-            }
             if (md.testsAddedOrUpdated.length > 0 && (!Array.isArray(merged.testsAddedOrUpdated) || merged.testsAddedOrUpdated.length === 0)) {
                 merged.testsAddedOrUpdated = md.testsAddedOrUpdated;
             }
@@ -3831,13 +3837,18 @@ function parseReviewProse(markdownText) {
 
 function isReviewJsonPassing(rec) {
     if (!record(rec)) return false;
-    if (Array.isArray(rec.blockingUnknowns) && rec.blockingUnknowns.some(nonempty)) return false;
+    if (rec.blockingUnknowns !== undefined && rec.blockingUnknowns !== null) {
+        if (!Array.isArray(rec.blockingUnknowns) || rec.blockingUnknowns.length > 0) return false;
+    }
+    if (rec.findings !== undefined && rec.findings !== null && !Array.isArray(rec.findings)) return false;
     if (Array.isArray(rec.criteria) && Array.isArray(rec.acceptanceCriteria)) {
         const hasFindings = Array.isArray(rec.findings) && rec.findings.length > 0;
         return !hasFindings &&
             rec.criteria.every((c) => record(c) && c.pass === true) &&
             rec.acceptanceCriteria.every((a) => record(a) && a.passed === true);
     }
+    if (rec.pass === false) return false;
+    if (rec.pass !== undefined && rec.pass !== null && typeof rec.pass !== "boolean") return false;
     const verdict = typeof rec.verdict === "string"
         ? normalizeVerdictToken(rec.verdict)
         : typeof rec.pass === "boolean"
@@ -3845,9 +3856,7 @@ function isReviewJsonPassing(rec) {
             : null;
     if (verdict !== "pass") return false;
     if (rec.findings === undefined || rec.findings === null) return true;
-    if (Array.isArray(rec.findings)) return rec.findings.length === 0;
-    if (typeof rec.findings === "string") return isTrivialMarkdownValue(rec.findings);
-    return false;
+    return rec.findings.length === 0;
 }
 
 function parseFlexibleReviewOutput(raw, task = null) {
@@ -3873,6 +3882,15 @@ function parseFlexibleReviewOutput(raw, task = null) {
             ),
         );
         if (!proseHasConflict) return extracted;
+
+        if (extracted.findings !== undefined && extracted.findings !== null && !Array.isArray(extracted.findings)) {
+            return null;
+        }
+        if (extracted.blockingUnknowns !== undefined && extracted.blockingUnknowns !== null) {
+            if (!Array.isArray(extracted.blockingUnknowns) || !extracted.blockingUnknowns.every(nonempty)) {
+                return null;
+            }
+        }
 
         const mergedBlocking = mergeUniqueStrings([extracted.blockingUnknowns, proseReview.blockingUnknowns]);
         if (proseReview.verdict === "blocked" && mergedBlocking.length === 0) {
@@ -3925,14 +3943,21 @@ function parseFlexibleReviewOutput(raw, task = null) {
             };
         }
 
-        const jsonVerdict = typeof extracted.verdict === "string"
-            ? normalizeVerdictToken(extracted.verdict)
-            : typeof extracted.pass === "boolean"
-                ? (extracted.pass ? "pass" : "revise")
-                : null;
-        const existingFindings = Array.isArray(extracted.findings)
-            ? [...extracted.findings]
-            : (nonempty(extracted.findings) && !isTrivialMarkdownValue(extracted.findings) ? [extracted.findings.trim()] : []);
+        if (extracted.pass !== undefined && extracted.pass !== null && typeof extracted.pass !== "boolean") {
+            return null;
+        }
+        let jsonVerdict = null;
+        if (extracted.verdict !== undefined && extracted.verdict !== null) {
+            if (typeof extracted.verdict !== "string") return null;
+            jsonVerdict = normalizeVerdictToken(extracted.verdict);
+            if (!jsonVerdict) return null;
+        }
+        if (extracted.pass === false && jsonVerdict !== "blocked") {
+            jsonVerdict = "revise";
+        } else if (jsonVerdict === null && extracted.pass === true) {
+            jsonVerdict = "pass";
+        }
+        const existingFindings = Array.isArray(extracted.findings) ? [...extracted.findings] : [];
         const seenFindingText = new Set(
             existingFindings.map((f) => (record(f) ? [f.evidence, f.issue, f.message, f.requiredChange].find(nonempty) : (nonempty(f) ? f : ""))?.trim() || ""),
         );
@@ -4230,53 +4255,75 @@ export function normalizeReviewResponse(rawReview, task) {
             assessmentScope: "source-review; execution verification is tracked separately",
         };
     }
-    const rawVerdict = typeof rawReview.verdict === "string"
-        ? rawReview.verdict.trim().toLowerCase()
-        : typeof rawReview.pass === "boolean"
-            ? (rawReview.pass ? "pass" : "revise")
-            : null;
-    if (!rawVerdict) return rawReview;
+    if (rawReview.pass !== undefined && rawReview.pass !== null && typeof rawReview.pass !== "boolean") {
+        return null;
+    }
+    let normalizedVerdict = null;
+    if (rawReview.verdict !== undefined && rawReview.verdict !== null) {
+        if (typeof rawReview.verdict !== "string") return null;
+        normalizedVerdict = normalizeVerdictToken(rawReview.verdict);
+        if (!normalizedVerdict) return null;
+    }
+    if (rawReview.pass === false) {
+        normalizedVerdict = normalizedVerdict === "blocked" ? "blocked" : "revise";
+    } else if (normalizedVerdict === null && rawReview.pass === true) {
+        normalizedVerdict = "pass";
+    }
+    if (!normalizedVerdict) return rawReview;
+
+    if (rawReview.blockingUnknowns !== undefined && rawReview.blockingUnknowns !== null) {
+        if (!Array.isArray(rawReview.blockingUnknowns) || !rawReview.blockingUnknowns.every(nonempty)) {
+            return null;
+        }
+    }
+    if (rawReview.findings !== undefined && rawReview.findings !== null && !Array.isArray(rawReview.findings)) {
+        return null;
+    }
 
     const primaryTargetId = task.targets?.[0]?.id || "target-1";
-    const rawBlocking = Array.isArray(rawReview.blockingUnknowns) ? rawReview.blockingUnknowns.filter(nonempty) : [];
+    const rawBlocking = Array.isArray(rawReview.blockingUnknowns)
+        ? rawReview.blockingUnknowns.map((item) => item.trim())
+        : [];
     const rawFindingsInput = Array.isArray(rawReview.findings) ? rawReview.findings : [];
-    const findings = rawFindingsInput
-        .map((entry, idx) => {
-            if (nonempty(entry)) {
-                const textItem = entry.trim();
-                return {
-                    id: `F${idx + 1}`,
-                    rubricId: "correctnessAndEdgeCases",
-                    severity: "major",
-                    targetId: primaryTargetId,
-                    file: textItem.split(":")[0]?.trim() || primaryTargetId,
-                    location: "diff",
-                    evidence: textItem,
-                    requiredChange: textItem,
-                };
-            }
-            if (!record(entry)) return null;
-            const issueText = [entry.issue, entry.evidence, entry.description, entry.message].find(nonempty)?.trim();
-            const reqChange = [entry.requiredChange, entry.recommendation, entry.fix, issueText].find(nonempty)?.trim();
-            if (!issueText && !reqChange) return null;
-            const severity = ["blocker", "major", "minor"].includes(entry.severity)
-                ? entry.severity
-                : (entry.severity === "blocking" ? "blocker" : "major");
-            return {
-                id: nonempty(entry.id) ? entry.id.trim() : `F${idx + 1}`,
-                rubricId: rubric.includes(entry.rubricId) ? entry.rubricId : "correctnessAndEdgeCases",
-                severity,
-                targetId: nonempty(entry.targetId) ? entry.targetId.trim() : primaryTargetId,
-                file: nonempty(entry.file) ? entry.file.trim() : primaryTargetId,
-                location: nonempty(entry.location) ? entry.location.trim() : "diff",
-                evidence: issueText || reqChange,
-                requiredChange: reqChange || issueText,
-            };
-        })
-        .filter(Boolean);
+    const findings = [];
+    for (let idx = 0; idx < rawFindingsInput.length; idx += 1) {
+        const entry = rawFindingsInput[idx];
+        if (typeof entry === "string") {
+            const textItem = entry.trim();
+            if (!textItem) return null;
+            findings.push({
+                id: `F${idx + 1}`,
+                rubricId: "correctnessAndEdgeCases",
+                severity: "major",
+                targetId: primaryTargetId,
+                file: textItem.split(":")[0]?.trim() || primaryTargetId,
+                location: "diff",
+                evidence: textItem,
+                requiredChange: textItem,
+            });
+            continue;
+        }
+        if (!record(entry)) return null;
+        const issueText = [entry.issue, entry.evidence, entry.description, entry.message].find(nonempty)?.trim();
+        const reqChange = [entry.requiredChange, entry.recommendation, entry.fix, issueText].find(nonempty)?.trim();
+        if (!issueText && !reqChange) return null;
+        const severity = ["blocker", "major", "minor"].includes(entry.severity)
+            ? entry.severity
+            : (entry.severity === "blocking" ? "blocker" : "major");
+        findings.push({
+            id: nonempty(entry.id) ? entry.id.trim() : `F${idx + 1}`,
+            rubricId: rubric.includes(entry.rubricId) ? entry.rubricId : "correctnessAndEdgeCases",
+            severity,
+            targetId: nonempty(entry.targetId) ? entry.targetId.trim() : primaryTargetId,
+            file: nonempty(entry.file) ? entry.file.trim() : primaryTargetId,
+            location: nonempty(entry.location) ? entry.location.trim() : "diff",
+            evidence: issueText || reqChange,
+            requiredChange: reqChange || issueText,
+        });
+    }
 
-    const isPassVerdict = rawVerdict === "pass" || rawVerdict === "go";
-    const isBlockedVerdict = rawVerdict === "blocked";
+    const isPassVerdict = normalizedVerdict === "pass";
+    const isBlockedVerdict = normalizedVerdict === "blocked";
     const blockingUnknowns = isBlockedVerdict && rawBlocking.length === 0
         ? [rawReview.summary || "Review blocked."]
         : rawBlocking;

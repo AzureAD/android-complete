@@ -4031,6 +4031,53 @@ test("review parsing fails closed when rejecting prose conflicts with fenced pas
     const normalizedShadowedBuilder = normalizeImplementationResponse(shadowedBuilder, t);
     assert.deepEqual(normalizedShadowedBuilder.blockingUnknowns, ["Missing API spec"]);
 
+    // 3f. Prose VERDICT: BLOCKED with fenced builder JSON containing empty blockingUnknowns (with or without verdict: "pass") still populates blockingUnknowns.
+    for (const jsonPayload of [
+        { summary: "Need key", blockingUnknowns: [] },
+        { verdict: "pass", summary: "Need key", blockingUnknowns: [] },
+    ]) {
+        const blockedWithFencedJson = `VERDICT: BLOCKED\n\n\`\`\`json\n${JSON.stringify(jsonPayload)}\n\`\`\``;
+        const normalizedBlocked = normalizeImplementationResponse(blockedWithFencedJson, t);
+        assert.ok(
+            Array.isArray(normalizedBlocked.blockingUnknowns) && normalizedBlocked.blockingUnknowns.length > 0,
+            `Expected non-empty blockingUnknowns for payload ${JSON.stringify(jsonPayload)}`,
+        );
+        assert.match(normalizedBlocked.blockingUnknowns[0], /Need key/);
+    }
+
+    // 3g. Unsupported findings / blockingUnknowns shapes fail closed (direct objects and fenced JSON strings); pass: false never passes.
+    for (const invalidPayload of [
+        { verdict: "pass", findings: "Missing empty-cache check" },
+        { verdict: "pass", findings: { issue: "Missing empty-cache check" } },
+        { verdict: "pass", findings: [{ detail: "Broken import" }] },
+        { verdict: "pass", findings: [{}] },
+        { verdict: "pass", findings: [null] },
+        { verdict: "pass", findings: [42] },
+        { verdict: "pass", findings: true },
+        { verdict: "pass", blockingUnknowns: "Need approval" },
+    ]) {
+        assert.equal(
+            validateReview(normalizeReviewResponse(invalidPayload, t), t),
+            false,
+            `Expected direct object payload to fail closed: ${JSON.stringify(invalidPayload)}`,
+        );
+        const fenced = `VERDICT: GO\n\n\`\`\`json\n${JSON.stringify(invalidPayload)}\n\`\`\``;
+        assert.equal(
+            validateReview(normalizeReviewResponse(fenced, t), t),
+            false,
+            `Expected fenced JSON payload to fail closed: ${JSON.stringify(invalidPayload)}`,
+        );
+    }
+    for (const input of [
+        { verdict: "pass", pass: false, findings: [] },
+        "VERDICT: GO\n\n```json\n{\"verdict\":\"pass\",\"pass\":false,\"findings\":[]}\n```",
+    ]) {
+        const downgraded = normalizeReviewResponse(input, t);
+        assert.equal(validateReview(downgraded, t), true);
+        assert.equal(downgraded.criteria.every((c) => c.pass), false);
+        assert.equal(downgraded.acceptanceCriteria.every((a) => a.passed), false);
+    }
+
     // 4. End-to-end prepareCodeFeature must not publish when reviewer prose rejects despite tilde-fenced passing JSON.
     const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-review-conflict-"));
     try {
