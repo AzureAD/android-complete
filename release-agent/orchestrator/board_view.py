@@ -880,13 +880,22 @@ def _build_drain_journal(
         for s in (p.get("steps") or [])
         if s.get("status") == "gate"
     ]
+    bake_alert_tracker = tracker.get("bake_owner_alert") if isinstance(tracker.get("bake_owner_alert"), dict) else {}
+    active_bake_issues = [
+        f"{p['id']}.{s['id']} ({(s.get('data') or {}).get('verdict')})"
+        for p in phases_out
+        if p["id"] == "monitor"
+        for s in (p.get("steps") or [])
+        if s.get("status") == "in_flight"
+        and str((s.get("data") or {}).get("verdict") or "").lower() in ("anomaly", "degraded")
+    ]
     next_owner_eta: str | None = None
     if st.halt or st.cancellation:
         owner_status = "paused"
         owner_when = "Paused while release is halted or cancelled."
-    elif not orch.gate.signed or blocked_steps or gate_steps:
+    elif not orch.gate.signed or blocked_steps or gate_steps or active_bake_issues:
         owner_status = "active_hold"
-        if not last_cta_at:
+        if not last_cta_at and not bake_alert_tracker.get("last_sent_at"):
             next_owner_eta = "Next 2-hour Auto-Drain slot (or immediately on Drain Ready Steps)"
         elif risk_level in ("stalled", "cutoff_at_risk"):
             from datetime import timedelta as _td
@@ -904,11 +913,13 @@ def _build_drain_journal(
             owner_when = "Entry Gate is open — owner alert sends on unresolved blockers/attestations."
         elif blocked_steps:
             owner_when = f"Blocked on {', '.join(blocked_steps[:3])} — notifies owner on next drain, then paced reminders."
+        elif active_bake_issues:
+            owner_when = f"Phase 6 bake alert on {', '.join(active_bake_issues[:2])} — owner emailed immediately on new anomalies or degraded VPN."
         else:
             owner_when = f"Awaiting owner action on {', '.join(gate_steps[:3])} — notifies owner when attention is needed."
     else:
         owner_status = "standby"
-        owner_when = "No active holds — owner is only notified if a step blocks or reaches an approval gate."
+        owner_when = "No active holds — owner is only notified if a step blocks, flags a bake anomaly/VPN issue, or reaches an approval gate."
 
     # 2. Partner Progress Email (24h heartbeat) forecast
     try:
@@ -1008,32 +1019,87 @@ def _build_drain_journal(
             next_partner_eta = f"{bv_opens} 17:00 local (when Phase 2 opens)" if bv_opens else "When Phase 2 (RC Builds & Quality Verification) opens"
             partner_when = "Starts automatically once the release enters Phase 2 (RC Builds & Quality Verification) through Phase 4 (Finalize & Publish SDKs)."
 
-    # 3. Upcoming notification steps in the workflow
+    # 3. Upcoming notification / outbound-communication steps in the workflow (declarative spec)
+    raw_env = env_mod.load_raw_environment(orch.config_path)
+    prod_emails_cfg = ((raw_env.get("profiles") or {}).get("prod") or {}).get("emails") or {}
+    _, active_prof_cfg = env_mod.load_profile(orch.config_path)
+    active_emails_cfg = active_prof_cfg.get("emails") or {}
+
+    def _resolve_email_preview(key: str, cc_key: str | None = None, fallback: list[str] | None = None) -> tuple[list[str], list[str]]:
+        p_to = list(prod_emails_cfg.get(key) or fallback or [])
+        p_cc = list(prod_emails_cfg.get(cc_key) or []) if cc_key else []
+        intended = p_to + ([f"CC: {', '.join(p_cc)}"] if p_cc else [])
+        if active_profile != "prod":
+            a_raw = active_emails_cfg.get(key) or ["@owner"]
+            a_cc_raw = active_emails_cfg.get(cc_key) or [] if cc_key else []
+            try:
+                a_to = env_mod.normalize_email_list(a_raw, owner_email=st.owner_email) if st.owner_email else list(a_raw)
+                a_cc = env_mod.normalize_email_list(a_cc_raw, owner_email=st.owner_email) if (st.owner_email and a_cc_raw) else list(a_cc_raw)
+            except ValueError:
+                a_to, a_cc = list(owner_to), []
+            actual = a_to + ([f"CC: {', '.join(a_cc)}"] if a_cc else [])
+        else:
+            actual = list(intended)
+        return actual, intended
+
+    def _resolve_team_preview(team_key: str) -> tuple[list[str], list[str]]:
+        prod_t = env_mod.prod_teams_entry(team_key, orch.config_path)
+        t_name = str(prod_t.get("name") or team_key)
+        intended = [f"Teams: {t_name}"]
+        actual = [f"self-chat (test profile · intended: {t_name})"] if active_profile == "test" else intended
+        return actual, intended
+
+    # Declarative map keyed by `<phase>.<step>` — adding new communication steps takes 1 line.
+    _COMM_STEP_SPECS: dict[str, tuple[str, str, str]] = {
+        "preflight.notice": ("Email", "Partner SDK Release DL", "email:partner_status"),
+        "preflight.flight_reminder": ("Teams", "Android Core Team", "teams:android_core"),
+        "ccd.final_reminder": ("Email", "Partner SDK Release DL", "email:partner_status"),
+        "ccd.pr_reminder": ("Teams", "Code Reviews Chat", "teams:code_reviews"),
+        "build_verify.rc_report_notify": ("Email", "Release Owner", "owner"),
+        "bug_bash.send_invite": ("Calendar", "Bug Bash Testers", "email:bug_bash_invite"),
+        "bug_bash.bugbash_updates": ("Teams", "Bug Bash Meeting Chat", "meeting"),
+        "bug_bash.notify_native_auth": ("Teams", "Native Auth Engineer", "native_auth"),
+        "finalize.release_announcement": ("Teams", "General Channel", "teams:general_announce"),
+        "finalize.final_status_email": ("Email", "Partner SDK Release DL", "email:partner_status"),
+        "partner.china": ("Email", "China Store Partners (CodeNGo)", "email:china_partners:china_partners_cc"),
+        "partner.teams_dev": ("Teams", "Teams Devices Channel", "teams:teams_devices"),
+        "partner.final_notice": ("Email", "Authenticator Rollout DL", "email:auth_rollout:auth_rollout_cc"),
+    }
+
     step_notifs: list[dict[str, Any]] = []
     for p in phases_out:
         for s in p.get("steps") or []:
-            if not s.get("is_notification"):
+            skey = s.get("key") or f"{p['id']}.{s['id']}"
+            spec = _COMM_STEP_SPECS.get(skey)
+            if not s.get("is_notification") and spec is None:
                 continue
             if s.get("status") in ("done", "skipped"):
                 continue
             sid = s["id"]
-            if sid in ("notice", "final_reminder", "final_status_email"):
-                audience = "Partner SDK Release DL"
-                channel = "Email"
-                actual_to = partner_actual_to
-                intended_to = prod_partner_to
-            elif sid == "rc_report_notify":
-                audience = "Release Owner"
-                channel = "Email + Teams"
-                actual_to = owner_to
-                intended_to = owner_to
+            if spec:
+                channel, audience, route = spec
+                if route.startswith("email:"):
+                    parts = route.split(":")
+                    actual_to, intended_to = _resolve_email_preview(
+                        parts[1], parts[2] if len(parts) > 2 else None
+                    )
+                elif route.startswith("teams:"):
+                    actual_to, intended_to = _resolve_team_preview(route.split(":", 1)[1])
+                elif route == "owner":
+                    actual_to, intended_to = list(owner_to), list(owner_to)
+                elif route == "meeting":
+                    intended_to = ["Bound Bug Bash meeting chat"]
+                    actual_to = list(intended_to)
+                else:
+                    intended_to = ["Resolved Native Auth engineer"]
+                    actual_to = ["self-chat (test profile)"] if active_profile == "test" else intended_to
             else:
-                audience = "Team / Bug Bash Channel"
                 channel = "Teams"
-                actual_to = ["self-chat (test profile)"] if active_profile == "test" else ["Configured Teams chat/channel"]
+                audience = "Team / Channel"
                 intended_to = ["Configured Teams chat/channel"]
+                actual_to = ["self-chat (test profile)"] if active_profile == "test" else intended_to
             step_notifs.append({
-                "key": s["key"],
+                "key": skey,
                 "phase": p["id"],
                 "phase_num": p["num"],
                 "step": sid,
@@ -1061,9 +1127,11 @@ def _build_drain_journal(
     last_cta_subject = None
     for row in reversed(raw_runs):
         notif_info = row.get("notification") if isinstance(row.get("notification"), dict) else {}
+        bake_alert_info = row.get("bake_owner_alert") if isinstance(row.get("bake_owner_alert"), dict) else {}
         partner_info = row.get("partner_status") if isinstance(row.get("partner_status"), dict) else {}
-        if not last_cta_subject and notif_info.get("subject"):
-            last_cta_subject = notif_info.get("subject")
+        auth_roll_info = row.get("auth_rollout_status") if isinstance(row.get("auth_rollout_status"), dict) else {}
+        if not last_cta_subject and (notif_info.get("subject") or bake_alert_info.get("subject")):
+            last_cta_subject = notif_info.get("subject") or bake_alert_info.get("subject")
         entered = row.get("entered") if isinstance(row.get("entered"), dict) else {}
         exited = row.get("exited") if isinstance(row.get("exited"), dict) else {}
         waiting = row.get("waiting") if isinstance(row.get("waiting"), dict) else {}
@@ -1124,17 +1192,38 @@ def _build_drain_journal(
             "waiting_human": int(waiting.get("human_input_count") or 0),
             "risk_level": risk.get("level") or "normal",
             "notification": {
-                "sent": bool(notif_info.get("sent")),
-                "due": bool(notif_info.get("due")),
-                "reason": notif_info.get("reason") or "",
-                "subject": notif_info.get("subject") or "",
-                "channels": list(notif_info.get("channels") or []),
+                "sent": bool(notif_info.get("sent") or bake_alert_info.get("sent")),
+                "due": bool(notif_info.get("due") or bake_alert_info.get("due")),
+                "reason": (
+                    bake_alert_info.get("reason")
+                    if bake_alert_info.get("sent")
+                    else (notif_info.get("reason") or bake_alert_info.get("reason") or "")
+                ),
+                "subject": notif_info.get("subject") or bake_alert_info.get("subject") or "",
+                "channels": list(notif_info.get("channels") or (["email"] if bake_alert_info.get("sent") else [])),
+            },
+            "bake_owner_alert": {
+                "sent": bool(bake_alert_info.get("sent")),
+                "due": bool(bake_alert_info.get("due")),
+                "kind": bake_alert_info.get("kind") or "",
+                "reason": bake_alert_info.get("reason") or "",
+                "subject": bake_alert_info.get("subject") or "",
             },
             "partner_status": {
-                "sent": bool(partner_info.get("sent")),
-                "due": bool(partner_info.get("due")),
-                "reason": partner_info.get("reason") or "",
-                "subject": partner_info.get("subject") or "",
+                "sent": bool(partner_info.get("sent") or auth_roll_info.get("sent")),
+                "due": bool(partner_info.get("due") or auth_roll_info.get("due")),
+                "reason": (
+                    auth_roll_info.get("reason")
+                    if auth_roll_info.get("sent")
+                    else (partner_info.get("reason") or auth_roll_info.get("reason") or "")
+                ),
+                "subject": partner_info.get("subject") or auth_roll_info.get("subject") or "",
+            },
+            "auth_rollout_status": {
+                "sent": bool(auth_roll_info.get("sent")),
+                "due": bool(auth_roll_info.get("due")),
+                "reason": auth_roll_info.get("reason") or "",
+                "subject": auth_roll_info.get("subject") or "",
             },
         })
 
@@ -1167,6 +1256,10 @@ def _build_drain_journal(
         )
         raw_to = payload.get("to") or ([payload.get("chatId")] if payload.get("chatId") else [])
         to_list = [raw_to] if isinstance(raw_to, str) else list(raw_to or [])
+        raw_cc = payload.get("cc") or []
+        cc_list = [raw_cc] if isinstance(raw_cc, str) else list(raw_cc or [])
+        if cc_list:
+            to_list = [*to_list, f"CC: {', '.join(cc_list)}"]
         deliveries_out.append({
             "id": nid,
             "step_key": step_key,

@@ -707,9 +707,13 @@ def send_notification(
         if raw_partner and owner_email:
             redirect_emails = env.normalize_email_list(raw_partner, owner_email=owner_email)
         teams_cfg = prof.get("teams") or {}
+        from tools.coordinates import coords as _coords
+        coord_team_keys = tuple((_coords._d.get("teams") or {}).keys()) or (
+            "android_core", "code_reviews", "general_announce", "teams_devices",
+        )
         if all(
             str(teams_cfg.get(k) or "self").strip().lower() in ("self", "me", env.SELF_CHAT_ID)
-            for k in ("android_core", "code_reviews", "general_announce")
+            for k in coord_team_keys
         ):
             redirect_teams = env.SELF_CHAT_ID
 

@@ -254,3 +254,34 @@ def test_partner_attestation_steps_emit_needs_human_attest():
         assert mod.KNOWLEDGE.get("links") and mod.KNOWLEDGE.get("how")
 
 
+def test_communications_audit_fixes_audience_halted_and_upcoming_projection(monkeypatch):
+    from orchestrator import auth_rollout_email as ARE, board_view as BV, delivery as D
+    from orchestrator.engine import Orchestrator
+
+    # 1. classify_audience accurately categorizes auth-rollout, china, and bake-owner-alert
+    assert D.classify_audience("auth-rollout:beta_100:abc:email", {"descriptor": {"channel": "email", "tool": "workiq_send_email"}}) == "partner_email"
+    assert D.classify_audience("partner-china-email:2026-12:abc:email", {"descriptor": {"channel": "email", "tool": "workiq_send_email"}}) == "partner_email"
+    assert D.classify_audience("bake-owner-alert:2026-12:bake_beta:sig:ep1:email", {"descriptor": {"channel": "email", "tool": "workiq_send_email"}}) == "owner_alert"
+
+    # 2. state.halt produces a red [HALTED] banner & subject in auth_rollout_email.compose()
+    st = _state()
+    st.halt = {"reason": "Sev2 crash regression on 6.2611.7583", "at": "2026-12-16T00:00:00+00:00"}
+    composed = ARE.compose(st, to=["MAuthenticatorRel@microsoft.com"], cc=["windevxeng@microsoft.com"])
+    assert composed["subject"].startswith("[HALTED] Microsoft Authenticator Android")
+    assert composed["model"]["tone"] == "hold"
+    assert "HALTED" in composed["html"]
+
+    # 3. board_view upcoming_step_notifications maps channels & audiences accurately
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "prod")
+    st2 = ReleaseState(release_id="2026-12", owner_email="owner@microsoft.com", ccd="2026-12-09")
+    snap = BV.build_board_snapshot(Orchestrator(CONFIG, st2))
+    by_key = {n["key"]: n for n in snap["drain_journal"]["upcoming_step_notifications"]}
+    assert by_key["build_verify.rc_report_notify"]["channel"] == "Email"
+    assert by_key["bug_bash.send_invite"]["channel"] == "Calendar"
+    assert by_key["partner.final_notice"]["channel"] == "Email"
+    assert by_key["partner.final_notice"]["audience"] == "Authenticator Rollout DL"
+    assert by_key["partner.china"]["channel"] == "Email"
+    assert by_key["partner.teams_dev"]["channel"] == "Teams"
+
+
+

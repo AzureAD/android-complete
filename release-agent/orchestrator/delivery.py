@@ -294,9 +294,20 @@ _PARTNER_EMAIL_STEPS = frozenset({
     "partner.final_notice",
 })
 
+_PARTNER_EMAIL_PREFIXES = (
+    "partner-status:",
+    "auth-rollout:",
+    "partner-china-email:",
+)
+
 _OWNER_ALERT_STEPS = frozenset({
     "build_verify.rc_report_notify",
 })
+
+_OWNER_ALERT_PREFIXES = (
+    "drain-cta:",
+    "bake-owner-alert:",
+)
 
 
 def classify_audience(nid: str, record: dict) -> str:
@@ -324,9 +335,9 @@ def classify_audience(nid: str, record: dict) -> str:
         return "calendar"
     if channel == "teams" or "chat" in tool or "channel" in tool or "teams" in tool:
         return "team_chat"
-    if nid_str.startswith("partner-status:") or step_key in _PARTNER_EMAIL_STEPS:
+    if nid_str.startswith(_PARTNER_EMAIL_PREFIXES) or step_key in _PARTNER_EMAIL_STEPS:
         return "partner_email"
-    if nid_str.startswith("drain-cta:") or step_key in _OWNER_ALERT_STEPS:
+    if nid_str.startswith(_OWNER_ALERT_PREFIXES) or step_key in _OWNER_ALERT_STEPS:
         return "owner_alert"
     return "owner_alert" if channel == "email" else "team_chat"
 

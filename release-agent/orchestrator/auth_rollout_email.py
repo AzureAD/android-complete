@@ -307,10 +307,25 @@ def _build_progression_rows(state, tz, now_local: datetime) -> tuple[list[dict[s
         final_row,
     ]
 
+    halt_obj = getattr(state, "halt", None)
+    halted_reason = (
+        str(halt_obj.get("reason") or "Release halted by release owner.").strip()
+        if isinstance(halt_obj, dict)
+        else (str(halt_obj).strip() if halt_obj else "")
+    )
+    if halted_reason and active_hold is None:
+        active_hold = {
+            "key": reached_key,
+            "label": reached_label or "Rollout",
+            "reason": halted_reason,
+            "halted": True,
+        }
+
     meta = {
         "reached_key": reached_key,
         "reached_label": reached_label,
         "active_hold": active_hold,
+        "halted": bool(halted_reason),
     }
     return rows, meta
 
@@ -320,8 +335,9 @@ def _banner_headline(meta: dict[str, Any]) -> tuple[str, str, str]:
     hold = meta.get("active_hold")
     if hold:
         lbl = hold["label"]
-        plain = f"Rollout ON HOLD during {lbl} bake — {hold['reason']}"
-        html = f"Rollout <strong>ON HOLD</strong> during <strong>{T.esc(lbl)}</strong> bake — {T.esc(hold['reason'])}"
+        verb = "HALTED" if (hold.get("halted") or meta.get("halted")) else "ON HOLD"
+        plain = f"Rollout {verb} during {lbl} — {hold['reason']}"
+        html = f"Rollout <strong>{verb}</strong> during <strong>{T.esc(lbl)}</strong> — {T.esc(hold['reason'])}"
         return plain, html, "hold"
 
     key = meta.get("reached_key")
@@ -547,19 +563,22 @@ def compose(
         "prod_100": "100% Production",
     }
     ver_tag = f" ({app_ver})" if app_ver else ""
-    if meta.get("active_hold"):
-        hold_lbl = ring_subject_labels.get(meta["active_hold"].get("key"), meta["active_hold"]["label"])
-        stage_tag = f"HOLD ({hold_lbl})"
-    elif meta.get("reached_key") == "partner_complete":
-        stage_tag = "Rollout & Partner Stores Complete"
-    elif meta.get("reached_key") == "prod_100_baked":
-        stage_tag = "100% Production Complete"
-    elif meta.get("reached_key") in ring_subject_labels:
-        stage_tag = ring_subject_labels[meta["reached_key"]]
+    if meta.get("halted"):
+        hold_lbl = ring_subject_labels.get((meta.get("active_hold") or {}).get("key"), meta.get("reached_label") or "Rollout")
+        base_subject = f"[HALTED] Microsoft Authenticator Android {month_year} Release{ver_tag} — {hold_lbl}"
     else:
-        stage_tag = "Rollout Status"
-
-    base_subject = f"Microsoft Authenticator Android {month_year} Release{ver_tag} — {stage_tag}"
+        if meta.get("active_hold"):
+            hold_lbl = ring_subject_labels.get(meta["active_hold"].get("key"), meta["active_hold"]["label"])
+            stage_tag = f"HOLD ({hold_lbl})"
+        elif meta.get("reached_key") == "partner_complete":
+            stage_tag = "Rollout & Partner Stores Complete"
+        elif meta.get("reached_key") == "prod_100_baked":
+            stage_tag = "100% Production Complete"
+        elif meta.get("reached_key") in ring_subject_labels:
+            stage_tag = ring_subject_labels[meta["reached_key"]]
+        else:
+            stage_tag = "Rollout Status"
+        base_subject = f"Microsoft Authenticator Android {month_year} Release{ver_tag} — {stage_tag}"
     full_subject = (
         f"{subject_prefix}{base_subject}"
         if subject_prefix and not base_subject.startswith("[TEST")
