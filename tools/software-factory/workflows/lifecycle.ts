@@ -1507,15 +1507,18 @@ export async function monitorRun(ctx: Context, dependencies?: { provider: Provid
             if (!pr) continue;
             const cached = previous?.validation.filter((entry) => entry.itemId === item.id) || [];
             const cachedReview = previous?.reviews?.find((entry) => entry.itemId === item.id && entry.head === pr.head);
-            if (previous?.prs.some((entry) => sameSource(entry, pr)) &&
+            const previousHasSameSource = Boolean(previous?.prs.some((entry) => sameSource(entry, pr)));
+            if (previousHasSameSource &&
                 cached.length === item.acceptanceCriteria.length && cached.every((entry) => entry.status === "addressed") &&
                 (!cachedReview || cachedReview.pass)) {
                 report.validation.push(...cached);
                 if (cachedReview) reviews.push(cachedReview);
                 continue;
             }
+            const hasPriorStage6Failure = cachedReview?.pass === false ||
+                (previousHasSameSource && cached.some((entry) => entry.status !== "addressed"));
             const repo = config.repositories[item.repository]!;
-            const stage5Reused = reusableStage5Validation({
+            const stage5Reused = hasPriorStage6Failure ? null : reusableStage5Validation({
                 state,
                 planId: artifact.id,
                 requirementsRevision: execution.requirementsRevision,

@@ -4503,3 +4503,173 @@ test("monitorRun reuses verified remote Stage 5 review_passed receipt and invali
         app.close(); f.cleanup();
     }
 });
+
+test("monitorRun does not overwrite a prior Stage 6 failing review with an older passing Stage 5 receipt for the same PR head", async () => {
+    for (const reviewStatus of ["changes_requested", "max_rounds_exceeded"] as const) {
+        const f = fixture();
+        const provider = new FakeProvider();
+        let diffCalls = 0;
+        const baseDiff = provider.diff.bind(provider);
+        provider.diff = async () => { diffCalls++; return baseDiff(); };
+        const app = new Application({ ...f.options, provider });
+        const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+        const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+        process.env.SOFTWARE_FACTORY_HOME = f.directory;
+        process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+        try {
+            const { feature } = await approvedDispatchWave(app, "remote", { ...plan(), items: [plan().items[0]!] });
+            const implExec = app.lifecycle.begin(feature.id, "implement", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const ih = harness(app, implExec);
+            ih.context.agent = async (_prompt, options) => {
+                if (options?.label === "Factory:code-reviewer:A:round-1") {
+                    return {
+                        pass: true, summary: "Verified remote PR A.", findings: [],
+                        criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "Stage 5 verified A.kt" }],
+                    };
+                }
+                throw new Error(`Unexpected agent ${options?.label}`);
+            };
+            await finished(app, feature.id, implExec, () => implementRun(ih.context, { provider }));
+
+            const planArtifact = app.lifecycle.plan(feature.id).artifact;
+            const livePr = provider.prs.get("A")!;
+            const liveWi = [...provider.items.values()].find((entry) => entry.key === "A")!;
+            const failingFinding = {
+                id: "F-1",
+                severity: "major" as const,
+                category: "correctness" as const,
+                file: "A.kt",
+                location: "line 1",
+                evidence: "Stage 6 found regression.",
+                requiredChange: "Fix regression in A.kt.",
+            };
+            app.lifecycle.store.artifact(feature.id, "monitor", feature.current.id, {
+                observedAt: new Date().toISOString(),
+                items: [{ ...liveWi, status: "Active" }],
+                prs: [{ ...livePr }],
+                validation: [{ itemId: "A", criterion: "A preserves the response contract.", status: "addressed", evidence: "Checked A.kt." }],
+                reviews: [{
+                    itemId: "A",
+                    head: livePr.head,
+                    round: reviewStatus === "max_rounds_exceeded" ? 3 : 1,
+                    maxRounds: 3,
+                    pass: false,
+                    status: reviewStatus,
+                    findings: [failingFinding],
+                    suggestedFeedback: reviewStatus === "changes_requested" ? "Fix F-1" : null,
+                }],
+                errors: reviewStatus === "max_rounds_exceeded" ? ["A: Independent code review still has unresolved findings after 3/3 rounds."] : [],
+                delivered: false,
+            }, planArtifact.id);
+
+            diffCalls = 0;
+            const monitorExec = app.lifecycle.begin(feature.id, "monitor", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const mh = harness(app, monitorExec);
+            await finished(app, feature.id, monitorExec, () => monitorRun(mh.context, { provider }));
+            assert.equal(mh.labels.filter((l) => l.includes(`:validate:A:${livePr.head}`)).length, 1,
+                `prior Stage 6 ${reviewStatus} failure must trigger fresh Factory:validate instead of reusing Stage 5`);
+            assert.equal(diffCalls, 1);
+
+            // Once a new reviewed Stage 5 head H2 is pushed, reuse works again for H2 despite the old H1 Stage 6 failure.
+            const newHead = "sha-A-h2";
+            provider.prs.get("A")!.head = newHead;
+            app.lifecycle.store.artifact(feature.id, "monitor", feature.current.id, {
+                observedAt: new Date().toISOString(),
+                items: [{ ...liveWi, status: "Active" }],
+                prs: [{ ...livePr, head: "sha-A" }],
+                validation: [{ itemId: "A", criterion: "A preserves the response contract.", status: "partial", evidence: "Incomplete on H1." }],
+                reviews: [{
+                    itemId: "A",
+                    head: "sha-A",
+                    round: 1,
+                    maxRounds: 3,
+                    pass: false,
+                    status: reviewStatus,
+                    findings: [failingFinding],
+                    suggestedFeedback: null,
+                }],
+                errors: [],
+                delivered: false,
+            }, planArtifact.id);
+            const implExec2 = app.lifecycle.begin(feature.id, "implement", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const ih2 = harness(app, implExec2);
+            ih2.context.agent = async (_prompt, options) => {
+                if (options?.label?.startsWith("Factory:code-reviewer:A:round-")) {
+                    return {
+                        pass: true, summary: "Verified remote PR A on H2.", findings: [],
+                        criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "Stage 5 verified H2 A.kt" }],
+                    };
+                }
+                throw new Error(`Unexpected agent ${options?.label}`);
+            };
+            await finished(app, feature.id, implExec2, () => implementRun(ih2.context, { provider }));
+
+            diffCalls = 0;
+            const monitorExec2 = app.lifecycle.begin(feature.id, "monitor", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const mh2 = harness(app, monitorExec2);
+            await finished(app, feature.id, monitorExec2, () => monitorRun(mh2.context, { provider }));
+            assert.equal(mh2.labels.filter((l) => l.includes(":validate:")).length, 0,
+                "new verified Stage 5 head H2 should still reuse Stage 5 after an older Stage 6 failure on H1");
+            assert.equal(diffCalls, 0);
+            assert.equal(app.lifecycle.monitor(feature.id)!.reviews?.[0]?.head, newHead);
+        } finally {
+            if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+            if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+            app.close(); f.cleanup();
+        }
+    }
+});
+
+test("monitorRun does not reuse Stage 5 receipt when prior Stage 6 monitor recorded an unaddressed criterion for the same PR", async () => {
+    for (const status of ["partial", "missing", "unknown"] as const) {
+        const f = fixture();
+        const provider = new FakeProvider();
+        let diffCalls = 0;
+        const baseDiff = provider.diff.bind(provider);
+        provider.diff = async () => { diffCalls++; return baseDiff(); };
+        const app = new Application({ ...f.options, provider });
+        const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+        const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+        process.env.SOFTWARE_FACTORY_HOME = f.directory;
+        process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+        try {
+            const { feature } = await approvedDispatchWave(app, "remote", { ...plan(), items: [plan().items[0]!] });
+            const implExec = app.lifecycle.begin(feature.id, "implement", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const ih = harness(app, implExec);
+            ih.context.agent = async (_prompt, options) => {
+                if (options?.label === "Factory:code-reviewer:A:round-1") {
+                    return {
+                        pass: true, summary: "Verified remote PR A.", findings: [],
+                        criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "Stage 5 verified A.kt" }],
+                    };
+                }
+                throw new Error(`Unexpected agent ${options?.label}`);
+            };
+            await finished(app, feature.id, implExec, () => implementRun(ih.context, { provider }));
+
+            const planArtifact = app.lifecycle.plan(feature.id).artifact;
+            const livePr = provider.prs.get("A")!;
+            const liveWi = [...provider.items.values()].find((entry) => entry.key === "A")!;
+            app.lifecycle.store.artifact(feature.id, "monitor", feature.current.id, {
+                observedAt: new Date().toISOString(),
+                items: [{ ...liveWi, status: "Active" }],
+                prs: [{ ...livePr }],
+                validation: [{ itemId: "A", criterion: "A preserves the response contract.", status, evidence: `Stage 6 marked criterion ${status}.` }],
+                errors: [],
+                delivered: false,
+            }, planArtifact.id);
+
+            diffCalls = 0;
+            const monitorExec = app.lifecycle.begin(feature.id, "monitor", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const mh = harness(app, monitorExec);
+            await finished(app, feature.id, monitorExec, () => monitorRun(mh.context, { provider }));
+            assert.equal(mh.labels.filter((l) => l.includes(`:validate:A:${livePr.head}`)).length, 1,
+                `prior Stage 6 unaddressed criterion (${status}) must trigger fresh Factory:validate instead of reusing Stage 5`);
+            assert.equal(diffCalls, 1);
+        } finally {
+            if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+            if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+            app.close(); f.cleanup();
+        }
+    }
+});
