@@ -1809,6 +1809,18 @@ def _collect_bake_reports(st: ReleaseState) -> list[dict[str, Any]]:
     for sid, ring_label in _BAKE_RING_SPECS:
         rec = st.get_step("monitor", sid)
         data = rec.data if isinstance(rec.data, dict) else {}
+        if not (data.get("adoption") or data.get("play_console") or data.get("checked_at")):
+            attempt = (st.task_attempts or {}).get(f"monitor.{sid}") if isinstance(st.task_attempts, dict) else None
+            history = attempt.get("history") if isinstance(attempt, dict) else None
+            if isinstance(history, list):
+                for entry in reversed(history):
+                    step_snap = entry.get("step") if isinstance(entry, dict) else None
+                    hist_data = step_snap.get("data") if isinstance(step_snap, dict) else None
+                    if isinstance(hist_data, dict) and (
+                        hist_data.get("adoption") or hist_data.get("play_console") or hist_data.get("checked_at")
+                    ):
+                        data = hist_data
+                        break
         report_url = str(data.get("report_url") or "").strip()
         report_path = str(data.get("report_path") or "").strip()
         if not report_url and safe_rid and reports_root.exists():

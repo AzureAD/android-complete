@@ -1527,6 +1527,96 @@ def test_bake_remediation_hint_omits_retry_for_anomaly_and_invalid_param_holds()
     assert "retry_step" in stage_fail_hint.recommended_actions
 
 
+def test_auth_rollout_email_preserves_user_count_and_publish_date_after_manual_bake_override():
+    """Manual override (`complete_manually`) clears `bake_beta.data` and archives it in `task_attempts.history`;
+    `auth_rollout_email` and `board_view` must still recover the observed user count & Play vitals."""
+    from orchestrator import auth_rollout_email as ARE, board_view as BV
+    from orchestrator.engine import Orchestrator
+
+    state = _active_step(
+        ReleaseState(release_id="2026-12-07", owner_email="owner@microsoft.com", ccd="2026-12-07", timezone="America/Los_Angeles"),
+        "monitor", "bake_beta",
+    )
+    state.versions = {"authenticator": "release/2026/12/08", "broker": "16.8.1"}
+    state.pipeline_runs = {"final_auth": {"authenticator_version": "6.2611.7583", "build_id": "190967730"}}
+    state.set_step("rollout_start", "beta_play_store", StepState(
+        status="done",
+        completed_at="2026-12-15T06:50:00+00:00",
+    ))
+    state.set_step("monitor", "bake_beta", StepState(
+        status="blocked",
+        note="bake_beta: Bake window met, held by anomaly",
+        data={
+            "checked_at": "2026-12-16T20:15:00+00:00",
+            "app_version": "6.2611.7583",
+            "adoption": {
+                "status": "ok",
+                "mode": "fleet_share",
+                "version_devices": 85987364,
+                "adoption_pct": 88.2,
+            },
+            "play_console": {
+                "status": "ok",
+                "lifecycle_state": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+                "user_perceived_anr_rate_pct": 0.05,
+                "user_perceived_crash_rate_pct": 0.04,
+            },
+            "icms": {"status": "ok", "blocking": []},
+        },
+    ))
+
+    orch = Orchestrator(CONFIG, state, step_defaults={})
+    tr = orch.complete_manually("monitor", "bake_beta", note="Known ANR; approved to advance", confirmed_by="owner@microsoft.com")
+    assert tr.changed is True
+    assert state.get_step("monitor", "bake_beta").data == {}
+
+    # Promote to Prod 5% while bake_prod_5 hasn't fetched adoption yet
+    state.set_step("monitor", "prod_5_play_store", StepState(
+        status="done",
+        completed_at="2026-12-16T20:55:00+00:00",
+    ))
+    state.set_step("monitor", "bake_prod_5", StepState(
+        status="in_flight",
+        data={"checked_at": "2026-12-16T20:56:00+00:00", "stage_state": "pending"},
+    ))
+
+    composed = ARE.compose(state, to=["owner@microsoft.com"], cc=[], subject_prefix="[TEST] ")
+    rows_by_id = {r["id"]: r for r in composed["model"]["rows"]}
+    beta_row = rows_by_id["beta_100"]
+    prod5_row = rows_by_id["prod_5"]
+
+    # Beta 100% keeps its archived user count, Play vitals, and Dec 14 publish timestamp
+    assert "Number of users: 85,987,364 (88.2% of 7d fleet)." in beta_row["notes"]
+    assert "ANR 0.05%" in beta_row["notes"]
+    assert "December 14, 2026" in beta_row["date"]
+
+    # Prod 5% clearly indicates rollout initiated while Play propagation is pending
+    assert "Rollout initiated — user count pending Play Store propagation." in prod5_row["notes"]
+
+    # Once bake_prod_5 observes adoption, Prod 5% shows the eligible-pool user count
+    state.set_step("monitor", "bake_prod_5", StepState(
+        status="in_flight",
+        data={
+            "checked_at": "2026-12-17T16:00:00+00:00",
+            "adoption": {
+                "status": "ok",
+                "mode": "eligible_pool",
+                "version_devices": 1250000,
+                "adoption_pct": 25.6,
+            },
+        },
+    ))
+    composed2 = ARE.compose(state, to=["owner@microsoft.com"], cc=[], subject_prefix="[TEST] ")
+    prod5_row2 = {r["id"]: r for r in composed2["model"]["rows"]}["prod_5"]
+    assert "Number of users: 1,250,000 (25.6% of eligible pool)." in prod5_row2["notes"]
+
+    # board_view._collect_bake_reports also retains beta_100 metrics after manual override
+    reports = {r["step_id"]: r for r in BV._collect_bake_reports(state)}
+    assert "bake_beta" in reports
+    assert reports["bake_beta"]["adoption_pct"] == 88.2
+    assert reports["bake_beta"]["play_anr_pct"] == 0.05
+
+
 def test_appcenter_rejects_untrusted_nextlink_and_broker_kql_guards_zero_division(tmp_path):
     """Verify App Center never sends X-API-Token to untrusted `nextLink` hosts and Broker KQL guards zero denominators."""
     tok_file = tmp_path / "ac.token"

@@ -97,15 +97,43 @@ def _step_local_date(rec, tz) -> tuple[date | None, str]:
     return local.date(), _fmt_local_timestamp(raw, tz)
 
 
-def _format_adoption_note(bake_rec, *, ring_label: str, fallback: str) -> str:
+def _bake_telemetry_data(state, bake_step_id: str, bake_rec) -> dict[str, Any]:
+    """Return observed telemetry dict for `monitor.<bake_step_id>`, falling back to the
+    most recent archived attempt in `task_attempts.history` when the step was completed manually."""
     data = (bake_rec.data if (bake_rec and isinstance(bake_rec.data, dict)) else {}) or {}
+    if data.get("adoption") or data.get("play_console") or data.get("checked_at"):
+        return data
+    attempts = getattr(state, "task_attempts", None)
+    attempt = attempts.get(f"monitor.{bake_step_id}") if isinstance(attempts, dict) else None
+    history = attempt.get("history") if isinstance(attempt, dict) else None
+    if isinstance(history, list):
+        for entry in reversed(history):
+            step_snap = entry.get("step") if isinstance(entry, dict) else None
+            hist_data = step_snap.get("data") if isinstance(step_snap, dict) else None
+            if isinstance(hist_data, dict) and (
+                hist_data.get("adoption") or hist_data.get("play_console") or hist_data.get("checked_at")
+            ):
+                return hist_data
+    return data
+
+
+def _format_adoption_note(
+    state,
+    bake_step_id: str,
+    bake_rec,
+    *,
+    ring_label: str,
+    fallback: str,
+) -> str:
+    data = _bake_telemetry_data(state, bake_step_id, bake_rec)
     parts: list[str] = []
     adoption = data.get("adoption")
     if isinstance(adoption, dict) and adoption.get("status") == "ok":
         ver_devs = adoption.get("version_devices")
         pct = adoption.get("adoption_pct")
         if ver_devs is not None and pct is not None:
-            parts.append(f"Adoption: {pct}% of eligible pool ({int(ver_devs):,} devices).")
+            pool_lbl = "7d fleet" if adoption.get("mode") == "fleet_share" else "eligible pool"
+            parts.append(f"Number of users: {int(ver_devs):,} ({pct}% of {pool_lbl}).")
     elif fallback:
         parts.append(fallback)
     elapsed = data.get("elapsed_business_days")
@@ -188,9 +216,9 @@ def _build_progression_rows(state, tz, now_local: datetime) -> tuple[list[dict[s
         b_status = b_rec.status if b_rec else "pending"
         p_status = p_rec.status if p_rec else "pending"
 
-        r_date, r_ts = _step_local_date(b_rec, tz)
+        r_date, r_ts = _step_local_date(p_rec, tz)
         if not r_ts:
-            r_date, r_ts = _step_local_date(p_rec, tz)
+            r_date, r_ts = _step_local_date(b_rec, tz)
 
         if b_status == "blocked" or p_status == "blocked":
             row_status = "blocked"
@@ -228,13 +256,20 @@ def _build_progression_rows(state, tz, now_local: datetime) -> tuple[list[dict[s
                     if prod_started
                     else "100% Beta Publishing succeeded. Prod rollout has not started."
                 )
-                extra = _format_adoption_note(b_rec, ring_label="Beta 100%", fallback="Number of users: TBD.")
+                extra = _format_adoption_note(
+                    state, bake_ref[1], b_rec,
+                    ring_label="Beta 100%",
+                    fallback="Rollout initiated — user count pending Play Store propagation.",
+                )
                 note = f"{base_note} {extra}".strip()
             else:
                 note = "Number of users: TBD."
         elif p_done:
-            fallback = "Number of users: TBD."
-            note = _format_adoption_note(b_rec, ring_label=label, fallback=fallback)
+            note = _format_adoption_note(
+                state, bake_ref[1], b_rec,
+                ring_label=label,
+                fallback="Rollout initiated — user count pending Play Store propagation.",
+            )
             if key == "prod_100":
                 note = f"{note} Triggers nGMS publishing."
         else:
