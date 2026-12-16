@@ -1232,7 +1232,11 @@ def send_partner_update_now(
     selection = orch.scheduling()
     phase_order = [p.id for p in orch.workflow.phases]
     frontier_id = selection.frontier.id if selection.frontier else "release"
-    if frontier_id in ARE.AUTH_ROLLOUT_PHASES:
+    if (
+        frontier_id in ARE.AUTH_ROLLOUT_PHASES
+        or frontier_id == "cleanup"
+        or state.is_done("finalize", "final_status_email")
+    ):
         return ARE.send_auth_rollout_update_now(
             orch,
             runs_root=runs_root,

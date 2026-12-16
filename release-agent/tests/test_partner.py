@@ -284,4 +284,38 @@ def test_communications_audit_fixes_audience_halted_and_upcoming_projection(monk
     assert by_key["partner.teams_dev"]["channel"] == "Teams"
 
 
+def test_send_partner_update_now_routes_to_auth_halted_email_when_halted(tmp_path, monkeypatch):
+    from orchestrator import cli_common as C, status_email as SE
+    from tests._harness import _active_step
+
+    runs_root = str(tmp_path / "runs")
+    monkeypatch.setenv("RELEASE_AGENT_PROFILE", "test")
+    st = _active_step(
+        ReleaseState(release_id="halt-mail", owner_email="owner@microsoft.com", ccd="2026-12-07"),
+        "monitor", "bake_beta",
+    )
+    st.pipeline_runs = {"final_auth": {"authenticator_build_id": "190967730", "authenticator_version": "6.2611.7583"}}
+    st.halt = {"reason": "Halted in Play Console due to crash spike", "at": "2026-12-16T00:00:00+00:00"}
+    C.save_state(st, runs_root, "halt-mail")
+
+    sent = []
+    def fake_mcp(server, tool, args):
+        sent.append((server, tool, args))
+        return {"ok": True, "id": "halt-msg-1"}
+
+    _, orch = C.load_orch(runs_root, "halt-mail", CONFIG, datetime(2026, 12, 16, 18, 0, tzinfo=timezone.utc))
+    res = SE.send_partner_update_now(
+        orch,
+        runs_root=runs_root,
+        config_path=CONFIG,
+        owner_note="Investigating crash cluster",
+        preview_only=False,
+        mcp_caller=fake_mcp,
+    )
+    assert res["ok"] is True and len(sent) == 1
+    assert "[HALTED]" in sent[0][2]["subject"]
+    assert "6.2611.7583" in sent[0][2]["subject"]
+
+
+
 

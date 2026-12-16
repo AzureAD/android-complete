@@ -111,7 +111,8 @@ def scope_reason(orch, scope, *, acknowledgement=False):
     if projected_status == "complete" and not owner_task:
         return "release complete"
     if not owner_task and projected_status in ("halted", "blocked", "readiness_gate", "cancelled"):
-        return "release suspended or unsigned"
+        if not (projected_status == "halted" and scope.get("allow_when_halted") is True):
+            return "release suspended or unsigned"
     if orch.tz is None:
         return "owner timezone unavailable; repair configuration or tzdata"
     phases = scope.get("phases") if kind == "window" else [scope.get("phase")]

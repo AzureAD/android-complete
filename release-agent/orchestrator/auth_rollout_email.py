@@ -825,6 +825,7 @@ def send_auth_rollout_update_now(
         "kind": "release",
         "date": orch.now_local.date().isoformat(),
         "release_matches": {"ccd": state.ccd},
+        **({"allow_when_halted": True} if state.halt else {}),
     }
     payload: dict[str, Any] = {
         "to": composed["to"],

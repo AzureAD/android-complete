@@ -936,7 +936,10 @@ def _build_drain_journal(
         partner_actual_to = [st.owner_email] if (active_profile == "test" and st.owner_email) else list(prod_partner_to)
     frontier_id = selection.frontier.id if selection.frontier else None
     frontier_due = bool(frontier_id and selection.phase(frontier_id).due)
-    in_auth_rollout_window = frontier_id in ("rollout_start", "monitor", "partner")
+    in_auth_rollout_window = (
+        frontier_id in ("rollout_start", "monitor", "partner", "cleanup")
+        or st.is_done("finalize", "final_status_email")
+    )
 
     if in_auth_rollout_window:
         from orchestrator import auth_rollout_email as ARE
