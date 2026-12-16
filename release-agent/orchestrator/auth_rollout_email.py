@@ -656,7 +656,7 @@ def evaluate_and_deliver_auth_rollout_status(
 
     rows, meta = _build_progression_rows(state, orch.tz, orch.now_local)
     # Automated partner rollout emails fire ONLY on clean ring promotions/completions.
-    # Automated bake anomalies/blocks alert the release owner first (`bake_owner_alert` in drain.py);
+    # Automated bake anomalies/blocks alert the release owner first (unified into `[🔵 Action Needed]` CTA in drain.py);
     # partner-facing HOLD broadcasts stay manual / owner-confirmed from the Communications tab.
     # Once `partner.approvals` is confirmed, `partner.final_notice` sends the closing email directly.
     if meta.get("active_hold"):

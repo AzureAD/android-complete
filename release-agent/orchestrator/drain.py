@@ -494,6 +494,7 @@ def classify_waiting(
                         diag = DIAG.effective_diagnosis_for_step(
                             orch, runs_root, config_path, step.phase_id, step.id, fetch_live_logs=False
                         )
+                    bake_alert = _extract_bake_alert(step, rec)
                     items.append({
                         "step": step.key,
                         "name": step.name,
@@ -504,6 +505,7 @@ def classify_waiting(
                         "available_at": None,
                         "links": links,
                         **({"diagnosis": diag} if diag else {}),
+                        **({"bake_alert": bake_alert} if bake_alert else {}),
                     })
                 elif not s_ready.time_ready:
                     items.append({
@@ -517,6 +519,7 @@ def classify_waiting(
                         "links": links,
                     })
                 elif rec.status == "in_flight":
+                    bake_alert = _extract_bake_alert(step, rec)
                     items.append({
                         "step": step.key,
                         "name": step.name,
@@ -526,6 +529,7 @@ def classify_waiting(
                         "waiting_minutes": _waiting_minutes(since, now_utc),
                         "available_at": None,
                         "links": links,
+                        **({"bake_alert": bake_alert} if bake_alert else {}),
                     })
                 elif step.is_gate or step.is_human_action or (step.kind == StepKind.EXTERNAL and step.requires_approval):
                     default_reason = (
@@ -597,6 +601,40 @@ def detect_external_cutoff(orch) -> Optional[str]:
     return None
 
 
+def _extract_bake_alert(step, rec) -> Optional[dict[str, Any]]:
+    """Return structured Phase-6 bake anomaly/degraded alert payload when present on a `monitor.bake_*` step."""
+    if step.phase_id != "monitor" or not step.id.startswith("bake_"):
+        return None
+    data = rec.data if isinstance(rec.data, dict) else None
+    if not data or not data.get("checked_at"):
+        return None
+    anomalies = [a for a in (data.get("anomalies") or ()) if isinstance(a, dict)]
+    degraded = [d for d in (data.get("degraded") or ()) if isinstance(d, dict)]
+    if not anomalies and not degraded:
+        return None
+    alert_sig = str(data.get("alert_signature") or "").strip()
+    if not alert_sig:
+        sig_payload = {
+            "anomalies": sorted(str(a.get("code") or a.get("title") or "") for a in anomalies),
+            "degraded": sorted(str(d.get("key") or d.get("source") or "") for d in degraded),
+        }
+        alert_sig = "sha256:" + hashlib.sha256(
+            json.dumps(sig_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+    return {
+        "step_id": step.id,
+        "stage_name": str(data.get("stage_name") or step.name),
+        "app_version": str(data.get("app_version") or "TBD"),
+        "elapsed_business_days": data.get("elapsed_business_days"),
+        "required_business_days": data.get("required_business_days"),
+        "verdict": str(data.get("verdict") or ("anomaly" if anomalies else "degraded")),
+        "alert_signature": alert_sig,
+        "anomalies": anomalies,
+        "degraded": degraded,
+        "ai_triage": data.get("ai_triage") if isinstance(data.get("ai_triage"), dict) else None,
+    }
+
+
 def _is_long_running_in_flight(step_key: str) -> bool:
     if not isinstance(step_key, str) or "." not in step_key:
         return False
@@ -611,6 +649,11 @@ def _actionable_waiting_items(waiting: dict[str, Any]) -> list[dict[str, Any]]:
     for item in waiting.get("items") or []:
         if item["category"] in ("blocked", "human_input"):
             out.append(item)
+        elif item["category"] == "in_flight" and item.get("bake_alert"):
+            out.append({
+                **item,
+                "category": "bake_alert",
+            })
         elif (
             item["category"] == "in_flight"
             and (item.get("waiting_minutes") or 0) >= 240
@@ -625,7 +668,14 @@ def _actionable_waiting_items(waiting: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _hold_signature(actionable: list[dict[str, Any]]) -> str:
-    canonical = sorted((item["step"], item["category"]) for item in actionable)
+    canonical = sorted(
+        (
+            item["step"],
+            item["category"],
+            str((item.get("bake_alert") or {}).get("alert_signature") or ""),
+        )
+        for item in actionable
+    )
     digest = hashlib.sha256(
         json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     ).hexdigest()
@@ -701,10 +751,13 @@ def render_cta_messages(
     p_done = snapshot.get("phase_done", snapshot.get("done", 0))
     p_total = snapshot.get("phase_total", snapshot.get("total", 0))
     phase_progress = f"{p_done} of {p_total} phase steps complete"
-    subject = f"[{badge}] Release {state.release_id} — {phase_label} ({p_done}/{p_total} done · {len(actionable)} pending)"
+    # Keep the subject stable per release + phase (without volatile step counters) so Outlook
+    # groups owner alerts and rollout anomalies into a single thread.
+    subject = f"[{badge}] Release {state.release_id} — {phase_label}"
 
     blocked_items = [i for i in actionable if i["category"] == "blocked"]
     human_items = [i for i in actionable if i["category"] == "human_input"]
+    bake_alert_items = [i for i in actionable if i.get("bake_alert")]
     completed_this_run = [
         s for s in executed_steps
         if s.get("to_status") in ("done", "skipped", "pass", "attested")
@@ -731,6 +784,42 @@ def render_cta_messages(
         md_lines.append(
             f"⏱️ **Unattended business time:** {risk['unattended_business_hours']:.1f}h without owner progress"
         )
+
+    if bake_alert_items:
+        for item in bake_alert_items:
+            ba = item["bake_alert"]
+            anomalies = ba.get("anomalies") or []
+            degraded = ba.get("degraded") or []
+            stage_name = ba.get("stage_name") or item.get("name") or item["step"]
+            app_ver = ba.get("app_version") or "TBD"
+            elapsed = ba.get("elapsed_business_days")
+            req_days = ba.get("required_business_days")
+            state_lbl = "Blocked at Day 2" if item["category"] == "blocked" else "Baking (In Progress)"
+            if anomalies:
+                md_lines.append(
+                    f"\n🚨 **Rollout Anomalies Detected — {stage_name} (`{app_ver}`, bake {elapsed}/{req_days} biz day(s), {state_lbl}):**"
+                )
+                for a in anomalies:
+                    src = str(a.get("source") or "signal").upper()
+                    title = str(a.get("title") or a.get("code") or "Anomaly")
+                    detail = str(a.get("detail") or "")
+                    url = str(a.get("url") or "")
+                    link_md = f" — [Open]({url})" if url.startswith("http") else ""
+                    md_lines.append(f"- **[{src}] {title}:** {detail}{link_md}")
+            if degraded:
+                md_lines.append(
+                    f"\n🔌 **Degraded Monitoring Signals — {stage_name} (`{app_ver}`, bake {elapsed}/{req_days} biz day(s)):**"
+                )
+                for d in degraded:
+                    src = str(d.get("source") or "signal").upper()
+                    detail = str(d.get("detail") or "Unavailable")
+                    hint = f" — _{d['hint']}_" if d.get("hint") else ""
+                    md_lines.append(f"- **[{src}]** {detail}{hint}")
+            ai_triage = ba.get("ai_triage")
+            if isinstance(ai_triage, dict) and ai_triage.get("source") not in (None, "ai_unavailable") and ai_triage.get("summary"):
+                md_lines.append(
+                    f"  - ✨ **AI Causal Triage ({str(ai_triage.get('verdict') or 'WATCH').upper()}):** {ai_triage['summary']}"
+                )
 
     if completed_this_run:
         done_names = ", ".join(f"**{s.get('name') or s['step']}**" for s in completed_this_run[:6])
@@ -857,6 +946,91 @@ def render_cta_messages(
         if human_items else ""
     )
 
+    bake_alerts_html = ""
+    if bake_alert_items:
+        cards = []
+        for item in bake_alert_items:
+            ba = item["bake_alert"]
+            anomalies = ba.get("anomalies") or []
+            degraded = ba.get("degraded") or []
+            stage_name = str(ba.get("stage_name") or item.get("name") or item["step"])
+            app_ver = str(ba.get("app_version") or "TBD")
+            elapsed = ba.get("elapsed_business_days")
+            req_days = ba.get("required_business_days")
+            state_lbl = "Blocked at Day 2" if item["category"] == "blocked" else "In Progress (Baking)"
+            has_vpn = any(
+                d.get("error_kind") == "vpn_or_auth"
+                or "vpn" in str(d.get("hint") or d.get("detail") or "").lower()
+                for d in degraded
+            )
+            c_bg = "#FEF3F2" if anomalies else "#FFF7ED"
+            c_border = "#F04438" if anomalies else "#F97316"
+            c_title = (
+                f"🚨 Rollout Anomalies Detected ({len(anomalies)})"
+                if anomalies else (
+                    "🔌 Bake Signal Degraded — Check VPN" if has_vpn else "🔌 Bake Signal Degraded"
+                )
+            )
+            anom_html = ""
+            if anomalies:
+                a_rows = "".join(
+                    f'<li style="margin-bottom:6px;"><b>[{escape(str(a.get("source") or "signal").upper())}] '
+                    f'{escape(str(a.get("title") or a.get("code") or "Anomaly"))}:</b> '
+                    f'{escape(str(a.get("detail") or ""))}'
+                    + (
+                        f' &mdash; <a href="{escape(str(a["url"]), quote=True)}">Open</a>'
+                        if a.get("url") and str(a["url"]).startswith("http")
+                        else ""
+                    )
+                    + "</li>"
+                    for a in anomalies
+                )
+                anom_html = f'<ul style="margin:8px 0 4px 18px;">{a_rows}</ul>'
+            deg_html = ""
+            if degraded:
+                d_rows = "".join(
+                    f'<li style="margin-bottom:6px;"><b>[{escape(str(d.get("source") or "signal").upper())}]</b> '
+                    f'{escape(str(d.get("detail") or "Unavailable"))}'
+                    + (f' &mdash; <i>{escape(str(d.get("hint")))}</i>' if d.get("hint") else "")
+                    + "</li>"
+                    for d in degraded
+                )
+                vpn_note = (
+                    '<div style="background:#FFFAEB;border:1px solid #FDE68A;border-radius:6px;'
+                    'padding:8px 10px;margin-top:8px;"><b>VPN Action Needed:</b> Google Play Console Key Vault '
+                    'signing requires <b>MSFT VPN</b> (corpnet) and an active <code>az login</code>.</div>'
+                    if has_vpn else ""
+                )
+                deg_html = f'<p style="margin:8px 0 4px;"><b>Degraded Signals ({len(degraded)}):</b></p><ul style="margin:4px 0 4px 18px;">{d_rows}</ul>{vpn_note}'
+            ai_html = ""
+            ai_triage = ba.get("ai_triage")
+            if isinstance(ai_triage, dict) and ai_triage.get("source") not in (None, "ai_unavailable") and ai_triage.get("summary"):
+                ai_verdict = escape(str(ai_triage.get("verdict") or "WATCH").upper())
+                ai_sum = escape(str(ai_triage.get("summary") or ""))
+                ai_actions = "".join(
+                    f"<li>{escape(str(act))}</li>"
+                    for act in (ai_triage.get("recommended_actions") or ())[:4]
+                )
+                ai_html = (
+                    '<div style="background:#EEF2FF;border-left:4px solid #6366F1;padding:8px 10px;margin-top:10px;">'
+                    f'<b>✨ AI Causal Triage ({ai_verdict}):</b> {ai_sum}'
+                    + (f"<ul style='margin:6px 0 0 18px;'>{ai_actions}</ul>" if ai_actions else "")
+                    + "</div>"
+                )
+            halt_note = (
+                '<p style="color:#B42318;margin:10px 0 0;"><b>Emergency Halt:</b> If customer-impacting, halt '
+                'immediately in Google Play Console. Partner-facing HOLD emails are <b>not</b> auto-sent — '
+                'send from Release Console &rarr; <b>📣 Communications</b> once confirmed.</p>'
+                if anomalies else ""
+            )
+            cards.append(
+                f'<div style="background:{c_bg};border-left:4px solid {c_border};padding:12px 14px;margin:12px 0;">'
+                f'<div><b>{escape(c_title)}</b> &middot; {escape(stage_name)} (<code>{escape(app_ver)}</code>) '
+                f'&middot; Bake {elapsed}/{req_days} biz day(s) &middot; {escape(state_lbl)}</div>'
+                f'{anom_html}{deg_html}{ai_html}{halt_note}</div>'
+            )
+        bake_alerts_html = "".join(cards)
+
     email_html = (
         "<div style=\"font-family:-apple-system,Segoe UI,sans-serif;font-size:14px;color:#101828;\">"
         f"<div style=\"background:{banner_bg};border-left:4px solid {banner_border};padding:12px 14px;margin-bottom:14px;\">"
@@ -864,7 +1038,7 @@ def render_cta_messages(
         f"<div style=\"margin-top:4px;\">Current Phase: <b>{escape(str(phase_label))}</b> "
         f"(<b>{escape(phase_progress)}</b>)</div>"
         f"{risk_html}</div>"
-        f"{drained_html}{checklist_html}{blocked_html}{human_html}"
+        f"{bake_alerts_html}{drained_html}{checklist_html}{blocked_html}{human_html}"
         "<p style=\"margin-top:16px;\"><b>Call to Action:</b> Open "
         "<a href=\"http://localhost:4317\"><b>Release Console</b> (http://localhost:4317)</a> "
         f"to resolve the pending step(s) for release <code>{escape(str(state.release_id))}</code>.</p></div>"
@@ -973,18 +1147,32 @@ def evaluate_risk_and_cta(
         day_end_hour=19,
     )
 
+    only_baking_alerts = all(item["category"] == "bake_alert" for item in actionable)
+    has_bake_anomalies = any(
+        bool((item.get("bake_alert") or {}).get("anomalies")) for item in actionable
+    )
+    has_bake_degraded = any(
+        bool((item.get("bake_alert") or {}).get("degraded")) for item in actionable
+    )
+
     if external_cutoff:
         level = "cutoff_at_risk"
         risk_reason = f"External cutoff approaching: {external_cutoff}"
-    elif unattended_bh >= 24.0:
+    elif not only_baking_alerts and unattended_bh >= 24.0:
         level = "stalled"
         risk_reason = f"Holding {unattended_bh:.1f} business hours without owner progress (>24h threshold)"
-    elif unattended_bh >= 8.0:
+    elif not only_baking_alerts and unattended_bh >= 8.0:
         level = "attention"
         risk_reason = f"Holding {unattended_bh:.1f} business hours without owner progress (8-24h threshold)"
     else:
         level = "normal"
-        risk_reason = "Actionable step waiting on release owner"
+        risk_reason = (
+            "Rollout bake anomaly detected — owner notified immediately"
+            if has_bake_anomalies else (
+                "Rollout bake signal degraded — owner notified immediately"
+                if has_bake_degraded else "Actionable step waiting on release owner"
+            )
+        )
 
     risk = {
         "level": level,
@@ -1010,7 +1198,12 @@ def evaluate_risk_and_cta(
     cta_reason = f"paced_{level}_cooldown"
     if last_sent_dt is None:
         due = True
-        cta_reason = "immediate_new_hold"
+        if has_bake_anomalies:
+            cta_reason = "immediate_new_bake_anomaly"
+        elif has_bake_degraded:
+            cta_reason = "immediate_new_bake_degraded"
+        else:
+            cta_reason = "immediate_new_hold"
     elif level in ("stalled", "cutoff_at_risk"):
         if (hours_since_last or 0.0) >= 3.5 and 7 <= hour_local <= 20:
             due = True
@@ -1229,274 +1422,6 @@ def _pending_bake_ai_targets(orch) -> list[dict[str, Any]]:
                 "requires_approval": False,
             })
     return targets
-
-
-def _render_bake_owner_alert_email(
-    state,
-    step_id: str,
-    step_name: str,
-    data: dict[str, Any],
-    *,
-    kind: str,
-) -> tuple[str, str]:
-    """Render `(subject, html_body)` for owner-only Phase-6 bake anomaly / degraded / cleared alerts."""
-    stage_name = str(data.get("stage_name") or step_name)
-    app_ver = str(data.get("app_version") or "TBD")
-    anomalies = [a for a in (data.get("anomalies") or ()) if isinstance(a, dict)]
-    degraded = [d for d in (data.get("degraded") or ()) if isinstance(d, dict)]
-    ai_triage = data.get("ai_triage") if isinstance(data.get("ai_triage"), dict) else None
-    elapsed = data.get("elapsed_business_days")
-    req_days = data.get("required_business_days")
-
-    if kind == "cleared":
-        subject = f"[✅ Bake Signals Cleared] Release {state.release_id} — {stage_name} ({app_ver})"
-        body = (
-            '<div style="font-family:-apple-system,Segoe UI,sans-serif;font-size:14px;color:#101828;">'
-            '<div style="background:#ECFDF3;border-left:4px solid #12B76A;padding:12px 14px;margin-bottom:14px;">'
-            f'<b>✅ Bake Signals Healthy Again &middot; Release {escape(str(state.release_id))}</b>'
-            f'<div style="margin-top:4px;">{escape(stage_name)} (<code>{escape(app_ver)}</code>) '
-            f'— bake {elapsed}/{req_days} business day(s). Previously flagged anomalies/degraded signals have cleared.</div></div>'
-            '<p>Open <a href="http://localhost:4317"><b>Release Console</b> (http://localhost:4317)</a> '
-            '→ <b>📊 Rollout Report</b> to review the latest drain.</p></div>'
-        )
-        return subject, body
-
-    has_vpn = any(
-        d.get("error_kind") == "vpn_or_auth" or "vpn" in str(d.get("hint") or d.get("detail") or "").lower()
-        for d in degraded
-    )
-    if anomalies:
-        badge = "🚨 Bake Anomaly"
-        b_bg, b_border = "#FEF3F2", "#F04438"
-        subject = (
-            f"[{badge}] Release {state.release_id} — {stage_name} ({app_ver}): "
-            f"{len(anomalies)} anomaly(ies) detected"
-        )
-    else:
-        badge = "🔌 Bake Signal Degraded — Check VPN" if has_vpn else "🔌 Bake Signal Degraded"
-        b_bg, b_border = "#FFF7ED", "#F97316"
-        subject = (
-            f"[{badge}] Release {state.release_id} — {stage_name} ({app_ver}): "
-            f"{len(degraded)} signal(s) unavailable"
-        )
-
-    anom_html = ""
-    if anomalies:
-        rows = "".join(
-            f'<li style="margin-bottom:8px;"><b>[{escape(str(a.get("source") or "signal").upper())}] '
-            f'{escape(str(a.get("title") or a.get("code") or "Anomaly"))}:</b> '
-            f'{escape(str(a.get("detail") or ""))}'
-            + (
-                f' &mdash; <a href="{escape(str(a["url"]), quote=True)}">Open</a>'
-                if a.get("url") and str(a["url"]).startswith("http")
-                else ""
-            )
-            + "</li>"
-            for a in anomalies
-        )
-        anom_html = f"<p><b>Active Anomalies ({len(anomalies)}):</b></p><ul>{rows}</ul>"
-
-    deg_html = ""
-    if degraded:
-        rows = "".join(
-            f'<li style="margin-bottom:8px;"><b>[{escape(str(d.get("source") or "signal").upper())}]</b> '
-            f'{escape(str(d.get("detail") or "Unavailable"))}'
-            + (f' &mdash; <i>{escape(str(d.get("hint")))}</i>' if d.get("hint") else "")
-            + "</li>"
-            for d in degraded
-        )
-        vpn_callout = (
-            '<div style="background:#FFFAEB;border:1px solid #FDE68A;border-radius:6px;padding:10px 12px;margin:10px 0;">'
-            '<b>VPN Action Needed:</b> Google Play Console Key Vault signing requires <b>MSFT VPN</b> '
-            '(corpnet) and an active <code>az login</code>. Connect to VPN so subsequent drains can verify '
-            'Play vitals — auto-completion at Day 2 is held until all required signals report cleanly.</div>'
-            if has_vpn else ""
-        )
-        deg_html = f"<p><b>Degraded / Unavailable Signals ({len(degraded)}):</b></p><ul>{rows}</ul>{vpn_callout}"
-
-    ai_html = ""
-    if ai_triage and ai_triage.get("source") not in (None, "ai_unavailable") and ai_triage.get("summary"):
-        ai_verdict = escape(str(ai_triage.get("verdict") or "WATCH").upper())
-        ai_sum = escape(str(ai_triage.get("summary") or ""))
-        ai_actions = "".join(
-            f"<li>{escape(str(act))}</li>"
-            for act in (ai_triage.get("recommended_actions") or ())[:4]
-        )
-        ai_html = (
-            '<div style="background:#EEF2FF;border-left:4px solid #6366F1;padding:10px 12px;margin:12px 0;">'
-            f'<b>✨ AI Causal Triage ({ai_verdict}):</b> {ai_sum}'
-            + (f"<ul style='margin:6px 0 0 18px;'>{ai_actions}</ul>" if ai_actions else "")
-            + "</div>"
-        )
-
-    halt_hint = (
-        '<p style="color:#B42318;"><b>Emergency Halt:</b> If customer-impacting, halt immediately in '
-        'Google Play Console (Production → Releases → Halt rollout). Partner-facing HOLD emails are '
-        '<b>not</b> auto-sent — send from Release Console → <b>📣 Communications</b> once confirmed.</p>'
-        if anomalies else ""
-    )
-
-    body = (
-        '<div style="font-family:-apple-system,Segoe UI,sans-serif;font-size:14px;color:#101828;">'
-        f'<div style="background:{b_bg};border-left:4px solid {b_border};padding:12px 14px;margin-bottom:14px;">'
-        f'<div><b>{escape(badge)} &middot; Android Release {escape(str(state.release_id))}</b></div>'
-        f'<div style="margin-top:4px;">Ring: <b>{escape(stage_name)}</b> (<code>{escape(app_ver)}</code>) '
-        f'&middot; Bake {elapsed}/{req_days} business day(s) &middot; Step remains <b>In Progress</b></div></div>'
-        f"{anom_html}{deg_html}{ai_html}{halt_hint}"
-        '<p style="margin-top:14px;"><b>Next step:</b> Open '
-        '<a href="http://localhost:4317"><b>Release Console</b> (http://localhost:4317)</a> '
-        f'→ <b>📊 Rollout Report</b> for the live drain-by-drain report (or run <code>/release-monitoring-report</code> '
-        'from AI Assistance).</p></div>'
-    )
-    return subject, body
-
-
-def evaluate_and_deliver_bake_owner_alert(
-    orch,
-    *,
-    runs_root: str,
-    config_path: str,
-    now_utc: datetime,
-    deliver: bool = False,
-    trigger: str = "scheduled",
-    mcp_caller: MCPCaller | None = None,
-) -> dict[str, Any]:
-    """Send deduplicated owner-only emails when an `in_flight` `monitor.bake_*` step flags
-    an anomaly or degraded signal (e.g. off-VPN Key Vault 401), and a cleared note on recovery."""
-    state = orch.state
-    selection = orch.scheduling()
-    if (
-        not orch.gate.signed
-        or state.halt
-        or state.cancellation
-        or not state.owner_email
-        or not selection.frontier
-        or selection.frontier.id != "monitor"
-    ):
-        return {"sent": False, "due": False, "reason": "outside_monitor_phase"}
-
-    active_bake = None
-    for s_ready in selection.steps:
-        step = s_ready.definition
-        if step.phase_id != "monitor" or not step.id.startswith("bake_") or s_ready.complete:
-            continue
-        rec = state.get_step("monitor", step.id)
-        if rec.status == "in_flight" and isinstance(rec.data, dict) and rec.data.get("checked_at"):
-            active_bake = (step.id, step.name, rec.data)
-            break
-
-    tracker_all = dict(state.drain_tracker or {})
-    b_tracker = dict(tracker_all.get("bake_owner_alert") or {})
-
-    if active_bake is None:
-        return {"sent": False, "due": False, "reason": "no_active_bake"}
-
-    step_id, step_name, data = active_bake
-    anomalies = [a for a in (data.get("anomalies") or ()) if isinstance(a, dict)]
-    degraded = [d for d in (data.get("degraded") or ()) if isinstance(d, dict)]
-    sig = data.get("alert_signature")
-    prev_sig = b_tracker.get("last_alert_sig") if b_tracker.get("step_id") == step_id else None
-    last_sent_dt = schedule.parse_iso_utc(b_tracker.get("last_sent_at"))
-    hours_since = (
-        (now_utc - last_sent_dt.astimezone(timezone.utc)).total_seconds() / 3600.0
-        if last_sent_dt is not None else None
-    )
-    last_sent_local_date = (
-        last_sent_dt.astimezone(orch.tz).date()
-        if (last_sent_dt is not None and orch.tz is not None)
-        else (last_sent_dt.date() if last_sent_dt is not None else None)
-    )
-
-    kind = None
-    reason = "bake_healthy"
-    if sig and (anomalies or degraded):
-        if prev_sig != sig:
-            kind = "anomaly" if anomalies else "degraded"
-            reason = f"immediate_{kind}"
-        elif (
-            7 <= orch.now_local.hour < 11
-            and last_sent_local_date != orch.now_local.date()
-            and (hours_since or 0.0) >= 12.0
-        ):
-            kind = "anomaly" if anomalies else "degraded"
-            reason = f"daily_reminder_{kind}"
-        else:
-            return {"sent": False, "due": False, "reason": "already_alerted", "alert_signature": sig}
-    elif prev_sig:
-        kind = "cleared"
-        reason = "bake_signals_cleared"
-    else:
-        return {"sent": False, "due": False, "reason": "bake_healthy"}
-
-    subject, html_body = _render_bake_owner_alert_email(
-        state, step_id, step_name, data, kind=kind
-    )
-    if trigger == "interactive":
-        return {"sent": False, "due": False, "reason": "interactive_session", "alert_signature": sig}
-    if not deliver:
-        return {"sent": False, "due": True, "reason": f"dry_run:{reason}", "subject": subject, "alert_signature": sig}
-
-    ep = int(b_tracker.get("send_count") or 0) + 1
-    sig_tok = (sig or "cleared").split(":")[-1]
-    logical_id = f"bake-owner-alert:{state.release_id}:{step_id}:{sig_tok}:ep{ep}"
-    scope = {
-        "kind": "phase",
-        "phase": "monitor",
-        "date": orch.now_local.date().isoformat(),
-        "release_matches": {"owner_email": state.owner_email},
-    }
-    desc = D.descriptor(
-        state,
-        logical_id,
-        scope,
-        "workiq_send_email",
-        {"to": [state.owner_email], "subject": subject, "body": html_body, "isHtml": True},
-    )
-    if not D.available(orch, desc):
-        return {"sent": False, "due": False, "reason": "already_delivered", "alert_signature": sig}
-
-    from orchestrator.delivery_runner import deliver_descriptor_items
-    C.save_state(state, runs_root, state.release_id)
-    results = deliver_descriptor_items(
-        runs_root,
-        state.release_id,
-        config_path,
-        [desc],
-        executor="release-drainer-bake-alert",
-        mcp_caller=mcp_caller,
-        as_of=orch.now_local,
-    )
-    res0 = results[0] if results else {}
-    if res0.get("status") != "done":
-        return {
-            "sent": False,
-            "due": True,
-            "reason": f"delivery_failed:{res0.get('error') or res0.get('status', 'unknown')}",
-            "alert_signature": sig,
-        }
-
-    reloaded = C.load_state(runs_root, state.release_id)
-    state.notification_deliveries = reloaded.notification_deliveries
-    tracker_all = dict(reloaded.drain_tracker or {})
-    tracker_all["bake_owner_alert"] = {
-        "step_id": step_id,
-        "last_alert_sig": sig if kind != "cleared" else None,
-        "last_sent_at": now_utc.isoformat(),
-        "last_kind": kind,
-        "last_subject": subject,
-        "send_count": ep,
-    }
-    state.drain_tracker = tracker_all
-    C.save_state(state, runs_root, state.release_id)
-    return {
-        "sent": True,
-        "due": True,
-        "reason": reason,
-        "kind": kind,
-        "to": [state.owner_email],
-        "subject": subject,
-        "alert_signature": sig,
-    }
 
 
 def _should_recheck_step(step, rec) -> bool:
@@ -1910,15 +1835,11 @@ def run_drain(
         trigger=trigger,
         mcp_caller=mcp_caller,
     )
-    bake_owner_alert = evaluate_and_deliver_bake_owner_alert(
-        orch,
-        runs_root=runs_root,
-        config_path=config_path,
-        now_utc=now_utc,
-        deliver=deliver,
-        trigger=trigger,
-        mcp_caller=mcp_caller,
-    )
+    bake_owner_alert = {
+        "sent": False,
+        "due": False,
+        "reason": "unified_into_owner_cta",
+    }
     from orchestrator import auth_rollout_email as ARE, status_email as SE
     partner_status = SE.evaluate_and_deliver_partner_status(
         orch,

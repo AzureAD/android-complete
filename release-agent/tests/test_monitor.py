@@ -1005,23 +1005,79 @@ def test_bake_owner_only_alerts_partner_decoupling_and_ai_triggers(tmp_path, mon
     now_tue = datetime(2026, 9, 15, 18, 0, tzinfo=timezone.utc)
     _, orch = C.load_orch(runs_root, "mon-alert", CONFIG, now_tue)
 
-    # 1. Degraded VPN signal emails ONLY release owner immediately
-    res1 = DR.evaluate_and_deliver_bake_owner_alert(
-        orch, runs_root=runs_root, config_path=CONFIG, now_utc=now_tue,
+    # 1. Degraded VPN signal sends owner-only unified `[🔵 Action Needed]` CTA email immediately
+    snap1 = DR.capture_snapshot(orch)
+    waiting1 = DR.classify_waiting(orch, now_tue, runs_root=runs_root, config_path=CONFIG)
+    _, res1 = DR.evaluate_risk_and_cta(
+        orch, snap1, [], waiting1,
+        runs_root=runs_root, config_path=CONFIG, now_utc=now_tue,
         deliver=True, trigger="scheduled", mcp_caller=fake_mcp,
     )
-    assert res1["sent"] is True and res1["kind"] == "degraded" and res1["to"] == ["owner@microsoft.com"]
-    assert "VPN" in res1["subject"]
+    assert res1["sent"] is True and res1["reason"] == "immediate_new_bake_degraded"
+    assert "[🔵 Action Needed] Release mon-alert — " in res1["subject"]
+    assert sent_emails[-1][2]["to"] == ["owner@microsoft.com"]
+    assert "VPN" in sent_emails[-1][2]["body"]
 
-    # 2. Same signature on next drain -> deduplicated (no duplicate email)
-    res2 = DR.evaluate_and_deliver_bake_owner_alert(
-        orch, runs_root=runs_root, config_path=CONFIG,
-        now_utc=datetime(2026, 9, 15, 20, 0, tzinfo=timezone.utc),
+    # 2. Same signature 2h later -> deduplicated (no duplicate email)
+    t2 = datetime(2026, 9, 15, 20, 0, tzinfo=timezone.utc)
+    _, orch2 = C.load_orch(runs_root, "mon-alert", CONFIG, t2)
+    _, res2 = DR.evaluate_risk_and_cta(
+        orch2, DR.capture_snapshot(orch2), [], DR.classify_waiting(orch2, t2, runs_root=runs_root, config_path=CONFIG),
+        runs_root=runs_root, config_path=CONFIG, now_utc=t2,
         deliver=True, trigger="scheduled", mcp_caller=fake_mcp,
     )
-    assert res2["sent"] is False and res2["reason"] == "already_alerted"
+    assert res2["sent"] is False
+    assert len(sent_emails) == 1
 
-    # 3. Tier 2 AI triggers daily on business day AND on new anomaly
+    # 3. New anomaly detected 2h later (<24h!) -> sends IMMEDIATELY on the exact same email thread
+    t3 = datetime(2026, 9, 15, 22, 0, tzinfo=timezone.utc)
+    st3, orch3 = C.load_orch(runs_root, "mon-alert", CONFIG, t3)
+    d3 = dict(st3.get_step("monitor", "bake_beta").data)
+    d3["verdict"] = "anomaly"
+    d3["alert_signature"] = "sha256:anom222222222222"
+    d3["anomalies"] = [{
+        "source": "play_console",
+        "code": "play_new_anr",
+        "title": "New Play ANR: mainProcessInit",
+        "detail": "15,453 users affected",
+        "url": "https://play.google.com/console/anr",
+    }]
+    st3.set_step("monitor", "bake_beta", StepState(status="in_flight", note="bake_beta: anomaly", data=d3))
+    C.save_state(st3, runs_root, "mon-alert")
+    _, res3 = DR.evaluate_risk_and_cta(
+        orch3, DR.capture_snapshot(orch3), [], DR.classify_waiting(orch3, t3, runs_root=runs_root, config_path=CONFIG),
+        runs_root=runs_root, config_path=CONFIG, now_utc=t3,
+        deliver=True, trigger="scheduled", mcp_caller=fake_mcp,
+    )
+    assert res3["sent"] is True and res3["reason"] == "immediate_new_bake_anomaly"
+    assert res3["subject"] == res1["subject"]  # Same Outlook thread!
+    assert "New Play ANR: mainProcessInit" in sent_emails[-1][2]["body"]
+    assert len(sent_emails) == 2
+
+    # 4. Second distinct anomaly detected 1h later (still <24h!) -> sends IMMEDIATELY again on same thread
+    t4 = datetime(2026, 9, 15, 23, 0, tzinfo=timezone.utc)
+    st4, orch4 = C.load_orch(runs_root, "mon-alert", CONFIG, t4)
+    d4 = dict(st4.get_step("monitor", "bake_beta").data)
+    d4["alert_signature"] = "sha256:anom333333333333"
+    d4["anomalies"] = list(d4["anomalies"]) + [{
+        "source": "kusto_auth",
+        "code": "passkey_drop",
+        "title": "Passkey reliability -4.2 pp",
+        "detail": "Regressed vs baseline",
+    }]
+    st4.set_step("monitor", "bake_beta", StepState(status="in_flight", note="bake_beta: 2 anomalies", data=d4))
+    C.save_state(st4, runs_root, "mon-alert")
+    _, res4 = DR.evaluate_risk_and_cta(
+        orch4, DR.capture_snapshot(orch4), [], DR.classify_waiting(orch4, t4, runs_root=runs_root, config_path=CONFIG),
+        runs_root=runs_root, config_path=CONFIG, now_utc=t4,
+        deliver=True, trigger="scheduled", mcp_caller=fake_mcp,
+    )
+    assert res4["sent"] is True and res4["reason"] == "immediate_new_bake_anomaly"
+    assert res4["subject"] == res1["subject"]
+    assert "Passkey reliability -4.2 pp" in sent_emails[-1][2]["body"]
+    assert len(sent_emails) == 3
+
+    # 5. Tier 2 AI triggers daily on business day AND on new anomaly
     ai_daily = DR._pending_bake_ai_targets(orch)
     assert len(ai_daily) == 1 and ai_daily[0]["trigger_reason"] == "daily"
 
