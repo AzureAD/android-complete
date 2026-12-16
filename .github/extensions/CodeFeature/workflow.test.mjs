@@ -4234,6 +4234,48 @@ test("review prose headings tolerate whitespace before colon and around bold mar
         assert.equal(res.criteria.every((c) => c.pass), false, `Expected failing criteria for ${heading}`);
         assert.deepEqual(res.blockingUnknowns, ["Need retry limit"]);
     }
+
+    // Bold file subheadings and deeper ATX subheadings inside ## Findings preserve findings section;
+    // explicit non-finding sections (e.g. ## Suggestions) still cleanly end findings.
+    for (const subheading of ["**Feature.kt:42**", "### Feature.kt:42"]) {
+        const res = normalizeReviewResponse(`VERDICT: GO\n## Findings\n${subheading}\n- Missing null guard\n`, t);
+        assert.equal(validateReview(res, t), true, `Expected valid review for subheading ${subheading}`);
+        assert.equal(res.criteria.every((c) => c.pass), false, `Expected failing criteria for subheading ${subheading}`);
+        assert.equal(res.findings.length, 1);
+        assert.match(res.findings[0].evidence, /Missing null guard/);
+    }
+    const withSuggestions = normalizeReviewResponse(
+        "VERDICT: GO\n## Findings\n- None\n## Suggestions\n- Consider renaming helper\n",
+        t,
+    );
+    assert.equal(validateReview(withSuggestions, t), true);
+    assert.equal(withSuggestions.criteria.every((c) => c.pass), true);
+    assert.deepEqual(withSuggestions.findings, []);
+
+    // Contradictory full-schema review objects (all criteria passing + verdict: "repair" or pass: false)
+    // fail closed both standalone and when followed by a passing compact JSON block.
+    for (const contradictoryFlag of [{ verdict: "repair" }, { pass: false }]) {
+        const contradictoryFull = { ...review(t), ...contradictoryFlag };
+        assert.equal(
+            validateReview(normalizeReviewResponse(contradictoryFull, t), t),
+            false,
+            `Single contradictory full-schema review must fail closed (${JSON.stringify(contradictoryFlag)})`,
+        );
+        const multiBlock = [
+            "```json",
+            JSON.stringify(contradictoryFull),
+            "```",
+            "",
+            "```json",
+            "{\"verdict\":\"pass\",\"findings\":[]}",
+            "```",
+        ].join("\n");
+        assert.equal(
+            validateReview(normalizeReviewResponse(multiBlock, t), t),
+            false,
+            `Multi-block contradictory full-schema review followed by passing compact JSON must fail closed (${JSON.stringify(contradictoryFlag)})`,
+        );
+    }
 });
 
 test("multi-target standalone non-slim prepareCodeFeature prompts for compact per-target metadata and scopes flat fallback per repo", async () => {

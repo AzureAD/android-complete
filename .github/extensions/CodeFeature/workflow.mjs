@@ -3496,7 +3496,7 @@ export function buildInspectedFilesContext(workspaceRoot, task, evidence) {
 const REVIEW_VERDICT_LINE_RE = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?VERDICT(?:\*{1,2})?[ \t]*[:\-](?:\*{1,2})?[ \t]*(?:\*{1,2})?(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|NOGO|BLOCKED)(?:\*{1,2})?\b/i;
 const REVIEW_FINDINGS_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2}[ \t]*)?)(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|problems?|gaps?|required\s+changes?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:?|[ \t]*:?)[ \t]*$/i;
 const REVIEW_BLOCKING_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2}[ \t]*)?)(?:blocking\s+unknowns?|blockers?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:?|[ \t]*:?)[ \t]*$/i;
-const MARKDOWN_ANY_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2}[^*\n]+\*{1,2}[ \t]*:?[ \t]*$)/;
+const REVIEW_NON_FINDING_SECTION_RE = /^(?:summary|overview|suggestions?|non[- ]?blocking(?:\s+(?:comments?|notes?|suggestions?))?|minor(?:\s+(?:comments?|notes?|suggestions?))?|nits?|notes?|evidence|verification|tests?|test\s+plan|acceptance\s+criteria|rubric|conclusion)$/i;
 const MARKDOWN_BULLET_RE = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+(.+)$/;
 const REVIEW_EXPLICIT_BLOCKING_BULLET_RE = /^(?:\*{1,2})?(?:\[(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)\](?:\*{1,2})?(?:\s*[:\-]|\s+)|(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)(?:\*{1,2})?\s*[:\-](?:\*{1,2})?)/i;
 
@@ -3775,6 +3775,7 @@ function parseReviewProse(markdownText) {
     const findings = [];
     const blockingUnknowns = [];
     let section = "";
+    let sectionLevel = 0;
 
     for (const line of lines) {
         const verdictMatch = line.match(REVIEW_VERDICT_LINE_RE);
@@ -3787,18 +3788,37 @@ function parseReviewProse(markdownText) {
         }
         const isBullet = MARKDOWN_BULLET_RE.test(line);
         if (!isBullet && REVIEW_BLOCKING_HEADING_RE.test(line)) {
+            const atx = line.match(/^[ \t]*(#{1,6})[ \t]+/);
             section = "blocking";
+            sectionLevel = atx ? atx[1].length : 0;
             continue;
         }
         if (!isBullet && REVIEW_FINDINGS_HEADING_RE.test(line)) {
+            const atx = line.match(/^[ \t]*(#{1,6})[ \t]+/);
             section = "findings";
-            continue;
-        }
-        if (!isBullet && MARKDOWN_ANY_HEADING_RE.test(line)) {
-            section = "";
+            sectionLevel = atx ? atx[1].length : 0;
             continue;
         }
         if (!isBullet) {
+            const atxMatch = line.match(/^[ \t]*(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/);
+            if (atxMatch) {
+                const level = atxMatch[1].length;
+                const title = atxMatch[2].replace(/^\*{1,2}|\*{1,2}$/g, "").replace(/:[ \t]*$/, "").trim();
+                if (sectionLevel === 0 || level <= sectionLevel || REVIEW_NON_FINDING_SECTION_RE.test(title)) {
+                    section = "";
+                    sectionLevel = 0;
+                }
+                continue;
+            }
+            const boldMatch = line.match(/^[ \t]*\*{1,2}([^*\n]+?)\*{1,2}[ \t]*:?[ \t]*$/);
+            if (boldMatch) {
+                const title = boldMatch[1].replace(/:[ \t]*$/, "").trim();
+                if (sectionLevel === 0 && REVIEW_NON_FINDING_SECTION_RE.test(title)) {
+                    section = "";
+                    sectionLevel = 0;
+                    continue;
+                }
+            }
             const inlineBlocking = line.match(/^[ \t]*(?:\*{1,2}[ \t]*)?(?:blocking\s+unknowns?|blockers?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:|[ \t]*:)[ \t]*(.+)$/i);
             if (inlineBlocking && !isTrivialMarkdownValue(inlineBlocking[1])) {
                 blockingUnknowns.push(inlineBlocking[1].trim());
@@ -3841,14 +3861,19 @@ function isReviewJsonPassing(rec) {
         if (!Array.isArray(rec.blockingUnknowns) || rec.blockingUnknowns.length > 0) return false;
     }
     if (rec.findings !== undefined && rec.findings !== null && !Array.isArray(rec.findings)) return false;
+    if (rec.pass !== undefined && rec.pass !== null) {
+        if (typeof rec.pass !== "boolean" || rec.pass === false) return false;
+    }
+    if (rec.verdict !== undefined && rec.verdict !== null) {
+        if (typeof rec.verdict !== "string" || normalizeVerdictToken(rec.verdict) !== "pass") return false;
+    }
     if (Array.isArray(rec.criteria) && Array.isArray(rec.acceptanceCriteria)) {
         const hasFindings = Array.isArray(rec.findings) && rec.findings.length > 0;
         return !hasFindings &&
+            rec.criteria.length > 0 &&
             rec.criteria.every((c) => record(c) && c.pass === true) &&
             rec.acceptanceCriteria.every((a) => record(a) && a.passed === true);
     }
-    if (rec.pass === false) return false;
-    if (rec.pass !== undefined && rec.pass !== null && typeof rec.pass !== "boolean") return false;
     const verdict = typeof rec.verdict === "string"
         ? normalizeVerdictToken(rec.verdict)
         : typeof rec.pass === "boolean"
@@ -4275,10 +4300,29 @@ export function normalizeReviewResponse(rawReview, task) {
     rawReview = parseFlexibleReviewOutput(rawReview, task);
     if (!record(rawReview) || !record(task)) return rawReview;
     if (Array.isArray(rawReview.criteria) && Array.isArray(rawReview.acceptanceCriteria)) {
+        if (rawReview.pass !== undefined && rawReview.pass !== null && typeof rawReview.pass !== "boolean") {
+            return null;
+        }
+        let fullSchemaVerdict = null;
+        if (rawReview.verdict !== undefined && rawReview.verdict !== null) {
+            if (typeof rawReview.verdict !== "string") return null;
+            fullSchemaVerdict = normalizeVerdictToken(rawReview.verdict);
+            if (!fullSchemaVerdict) return null;
+        }
+        const findings = rawReview.findings === undefined ? [] : rawReview.findings;
+        const blockingUnknowns = rawReview.blockingUnknowns === undefined ? [] : rawReview.blockingUnknowns;
+        if (rawReview.pass === false || (fullSchemaVerdict !== null && fullSchemaVerdict !== "pass")) {
+            const allCriteriaPass = rawReview.criteria.every((c) => record(c) && c.pass === true);
+            const noFindings = Array.isArray(findings) && findings.length === 0;
+            const noBlocking = Array.isArray(blockingUnknowns) && blockingUnknowns.length === 0;
+            if (allCriteriaPass && noFindings && noBlocking) {
+                return null;
+            }
+        }
         return {
             ...rawReview,
-            findings: rawReview.findings === undefined ? [] : rawReview.findings,
-            blockingUnknowns: rawReview.blockingUnknowns === undefined ? [] : rawReview.blockingUnknowns,
+            findings,
+            blockingUnknowns,
             assessmentScope: "source-review; execution verification is tracked separately",
         };
     }
