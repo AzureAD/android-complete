@@ -29,6 +29,7 @@ asking piecemeal.
 | `closure_rules` | `documented`, `form_fields_ref` | warn if not documented | MSRC guidance (open) |
 | `tracking` | `parent_feature`, `work_item`, `existing_prs[]` | `work_item` | ADO |
 | `ownership` | `pr_reviewers[]`, `escalation_contact` | `escalation_contact` | Team config |
+| `summary` | `reported` (plain, no repro steps), `answer`, `actions[]` (`action`, `owner`) | closure check only | The run; feeds the case page |
 | `disposition` | see below | closure check only | The run |
 
 A **multi-component** case is one packet with several `components`; roll-ups count it once.
@@ -50,6 +51,8 @@ Rules the checker enforces:
   `fix`, `no-fix`, `duplicate`, `out-of-scope`); the case state is the run's overall decision. If any
   claim needs a fix, the case can only end `fix` or `blocked`.
 - No-fix and duplicate resolutions are never counted toward PR targets.
+- Every closure needs `summary.reported`; non-blocked closures also need `summary.answer`, and every
+  `summary.actions[]` entry needs an owner. These feed the case page ([closure-package.md](closure-package.md)).
 
 ## Running the gate
 

@@ -28,6 +28,9 @@ READY_PACKET = {
     "closure_rules": {"documented": True},
     "tracking": {"work_item": "WI-placeholder"},
     "ownership": {"escalation_contact": "track-owner-placeholder"},
+    "summary": {"reported": "A local app could reach an internal screen.",
+                "answer": "Fix it; the gap is confirmed in source.",
+                "actions": [{"action": "Review the PR", "owner": "reviewers"}]},
 }
 
 
@@ -116,6 +119,16 @@ class CasePacketTests(unittest.TestCase):
                                                      "safety_sweep_passed": True}])
         _, out = self.run_check(p, "--closure")
         self.assertTrue(any("outcome 'fix'" in a for a in out["asks"]))
+
+    def test_case_page_needs_summary_and_action_owners(self):
+        p = self.packet(state="no-fix", claims={"C1": "no-fix", "C2": "no-fix"},
+                        evidence_refs=["ref"], rationale_ref="ref")
+        self.assertEqual(self.run_check(p, "--closure")[0], 0)
+        del p["summary"]["reported"]
+        p["summary"]["actions"].append({"action": "Set a release date"})
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any(a.startswith("summary.reported") for a in out["asks"]))
+        self.assertTrue(any("summary.actions[1]" in a for a in out["asks"]))
 
     def test_blocked_is_never_a_resolution(self):
         p = self.packet(state="blocked", missing_input="x", owner="y", partial_evidence_ref="z")

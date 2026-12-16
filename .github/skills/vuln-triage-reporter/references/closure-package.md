@@ -1,55 +1,67 @@
 # Closure Package (one-go mode)
 
-The closure package is the **last deliverable of a one-go run**: one short, private page a human can
-act on in minutes. The run **does not** update or resolve the IcM, and does not submit MSRC forms; a
-human reviews the package and closes the case. Write it to
-`$VULN_TRIAGE_WORKSPACE/msrc/<window>/closure/<icm>.md`, never to the repo.
+The closure package is the **case page**: the last deliverable of a one-go run, and the page a human
+acts on. It fits on about one screen. Detail lives behind links, never repeated on the page. The run
+**does not** update or resolve the IcM, and does not submit MSRC forms; a human reviews the package and
+closes the case. Write it to `$VULN_TRIAGE_WORKSPACE/msrc/<window>/closure/<icm>.md` (or `.html`),
+never to the repo.
 
 Produce it only after `check_case_packet.py <packet> --closure` reports COMPLETE. A `blocked` run
 produces the **Blocked hand-off** section only.
 
-## Template
+## Three layers, one reader each
+
+| Layer | Reader | Holds |
+|---|---|---|
+| Case page (this template) | Engineer acting on the case | What's reported, decision, actions, claims, Plan of Action draft |
+| Agent spec (`agent-specs/<icm>.agent.md`) | Coding agent | Files to change, acceptance criteria, gates, constraints, test plan |
+| Evidence appendix (finding report) | Reviewer, auditor | Code citations, exploit narrative, both passes, search log, scope contract |
+
+The case page links to the other two and never copies from them. Timing and effort go to the run record,
+not the page.
+
+## Template (in this order)
 
 ```markdown
-# Closure package — IcM <id>
+# <Short title, 2–5 words>
+IcM <id> | <component> | MSRC filed <tier>, Sev <n> | Prior case <id, if any>
 
-**Decision:** <Fix | No fix | Duplicate of IcM <id> | Blocked>
-**Track / components:** <Authenticator | Broker track> / <components>
-**Confidence:** <High | Medium | Low> — <one line why>
-**Analyzed at:** <repo>@<sha> (one line per repo)
-**Shipping state:** <in current release | not shipped | unverified>
+**What's reported:** <one or two plain sentences: who could do what to whom, through which entry point>
 
-## Why (3–5 bullets)
-- <decision driver, each with an evidence link>
+| Decision | Severity | Confidence | Release |
+|---|---|---|---|
+| <Fix / No fix / Duplicate / Blocked> — <state, e.g. PR in review> | <ours> — <kept as filed / raised / lowered> | <level> — <where it is high or low> | <version or "no date"> — <shipped / not shipped / unverified> |
+
+**Our answer:** <2–3 sentences: the decision and the one reason that drives it>
+
+## Needs action
+| Action | Detail | Owner |
+|---|---|---|
+| <verb first> | <one line> | <role or person> |
 
 ## Claims
-| Claim | Outcome | Evidence |
+| # | Claim (short, plain) | Result |
 |---|---|---|
-| C1 | <fix / no-fix / duplicate / out-of-scope> | <link> |
+| 1 | <≤12 words> | <Confirmed / Partly true / Overstated / Not true / Not run / Not traced> |
 
-## Deliverables
-- Fix PR(s): <link per repo, draft, flag ON/OFF verified>   (Fix only)
-- Duplicate proof: canonical IcM <id>, same root cause verified at <sha>   (Duplicate only)
-- Full report: <path to finding report>
+## Plan of Action draft   (collapsed by default)
+One block per MSRC tab field, each ready to paste: Ownership, Fix Plan, Fix Tracking, Affected Software.
+A field whose meaning isn't documented says **needs human confirmation**.
 
-## Suggested MSRC/IcM updates (human submits)
-| Field | Suggested value | Basis |
-|---|---|---|
-| <form field> | <value> | <evidence or "needs human confirmation"> |
+## Open questions   (collapsed)
+- <question> — owner <role>; <effect if answered>
 
-## Unverified / for the reviewer
-- <anything the checker warned about, stated plainly>
+## Why we decided this   (collapsed, at most 3 bullets)
+- <reachability, existing controls, severity driver>
 
-## Human actions
-1. Review and merge the PR(s) (Fix), or confirm the rationale (No fix / Duplicate).
-2. Submit the suggested MSRC/IcM updates.
-3. Resolve the IcM.
+Links: Fix spec for agents | Full evidence
 ```
 
 ## Blocked hand-off
 
 ```markdown
 # Blocked — IcM <id>
+**What's reported:** <same rule as above>
 **Missing:** <exact input>   **Who can supply it:** <owner>
 **Done so far:** <link to partial evidence>
 **Resume with:** <the single command or step to re-run once the input exists>
@@ -57,8 +69,14 @@ produces the **Blocked hand-off** section only.
 
 ## Writing rules
 
-- Lead with the decision. No narrative of how the run went.
-- One evidence link per claim; do not paste vulnerability details from the submission.
+- **What's reported** comes first and is plain language: the capability claimed, the actor, and the
+  entry point, for example "a locally installed app can crash the sign-in screen by launching one of its
+  activities directly". No repro steps, payloads, PoC code, parameter values or file:line citations;
+  those stay in the evidence appendix.
+- Lead every section with its conclusion. No narrative of how the run went.
+- Confidence is one level plus where it is high or low, never a paragraph.
+- Every action and open question names an owner. Unknown owner is itself an action.
+- Claims use the fixed result tags above; one evidence link per claim lives in the appendix.
 - If MSRC form semantics are not documented for a field, write **needs human confirmation**. Never guess
   impact or affected-software values.
 - A status shown elsewhere (for example "Fixed" on a portal) is not evidence of a shipped fix; cite the

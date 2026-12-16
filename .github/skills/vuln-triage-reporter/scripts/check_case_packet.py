@@ -102,6 +102,9 @@ def check_closure(packet):
     if state not in TERMINAL_STATES:
         return [f"disposition.state must be one of {sorted(TERMINAL_STATES)}"], warnings
 
+    if missing(get(packet, "summary.reported")):
+        asks.append("summary.reported: one or two plain sentences on what is reported (no repro steps)")
+
     if state == "blocked":
         for field, ask in (("missing_input", "the exact input that is missing"),
                            ("owner", "who can supply it"),
@@ -110,6 +113,12 @@ def check_closure(packet):
                 asks.append(f"disposition.{field}: {ask}")
         warnings.append("blocked is not a resolution: the case stays open and is not counted as closed")
         return asks, warnings
+
+    if missing(get(packet, "summary.answer")):
+        asks.append("summary.answer: 2-3 sentences with the decision and the reason that drives it")
+    for i, action in enumerate(get(packet, "summary.actions") or []):
+        if not isinstance(action, dict) or missing(action.get("action")) or missing(action.get("owner")):
+            asks.append(f"summary.actions[{i}]: every action needs an action and an owner")
 
     claims = get(packet, "submission.claims") or []
     outcomes = disp.get("claims") or {}
