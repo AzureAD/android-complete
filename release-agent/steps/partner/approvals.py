@@ -21,9 +21,10 @@ _SAMSUNG_2FA_KV = (
     "https://ms.portal.azure.com/?l=en.en-us#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/"
     "https://androidauthenticator-kv.vault.azure.net/secrets/samgrauthenticator2fa/82447e33e84d4e87be725ae8fd5e0d93"
 )
-_AME_JIT_URL = (
+_JIT_PORTAL_URL = "https://aka.ms/jitaccess"
+_KV_ACCESS_GUIDE_URL = (
     "https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/"
-    "auth-client/microsoft-authenticator/microsoft-authenticator/common/ame-subscription,-key-vault-and-secrets"
+    "auth-client/authn-sdk-msal-android/android-auth-libraries/how-tos/how-to-access-secrets-in-keyvault"
 )
 
 
@@ -51,13 +52,15 @@ KNOWLEDGE = {
     "who": "Release Owner — verify Samsung & China approvals are live, then click **Mark Complete**.\n",
     "how": (
         f"1. Sign in to [Samsung Seller Portal]({_SAMSUNG_PORTAL}) as **`SAMGRAuthenticator@microsoft.com`** "
-        f"([Password]({_SAMSUNG_PWD_KV}) · [2FA Seed]({_SAMSUNG_2FA_KV}) · [AME JIT Guide]({_AME_JIT_URL})) "
+        f"([JIT Portal]({_JIT_PORTAL_URL}) · [Key Vault Guide]({_KV_ACCESS_GUIDE_URL}) · [Password]({_SAMSUNG_PWD_KV}) · [2FA Seed]({_SAMSUNG_2FA_KV})) "
         "and confirm Authenticator status is **For Sale**.\n"
         "2. Confirm CodeNGo replied with China store publishing confirmation (`jason@codengo.com` / `ray@codengo.com` / `jt@codengo.com`).\n"
         "3. Click **Mark Complete** — Release Console automatically sends the closing partner email via `partner.final_notice`.\n"
     ),
     "links": [
         {"name": "Samsung Galaxy Store Seller Portal", "url": _SAMSUNG_PORTAL},
+        {"name": "JIT Access (aka.ms/jitaccess)", "url": _JIT_PORTAL_URL},
+        {"name": "How to Access AndroidAuthenticator-KV", "url": _KV_ACCESS_GUIDE_URL},
         {"name": "AOSPManagement nGMS Feed", "url": _NGMS_FEED},
     ],
 }

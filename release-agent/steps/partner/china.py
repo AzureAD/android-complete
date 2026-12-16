@@ -162,10 +162,11 @@ def remediation_hint(release_id: str, reason: str, *, connector_error: bool = Fa
 
 
 _CHINA_ONEDRIVE_URL = coords.link("china_onedrive")
-_CHINA_AME_JIT_URL = (
+_JIT_PORTAL_URL = "https://aka.ms/jitaccess"
+_AZURE_PORTAL_URL = "https://portal.azure.com"
+_KV_ACCESS_GUIDE_URL = (
     "https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/"
-    "auth-client/microsoft-authenticator/microsoft-authenticator/"
-    "ame-account-instructions-key-vault-jit-request-prod-subscription"
+    "auth-client/authn-sdk-msal-android/android-auth-libraries/how-tos/how-to-access-secrets-in-keyvault"
 )
 _CHINA_PWD_KV_URL = (
     "https://ms.portal.azure.com/#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/"
@@ -185,26 +186,35 @@ KNOWLEDGE = {
         "Release Console downloads/verifies the APKs and sends the partner email; you only upload the "
         "staged folder to OneDrive and paste the view-only link.\n"
     ),
-    "who": "Release Owner (Preview → OneDrive upload → Approve & Execute).\n",
+    "who": "Release Owner (Get credentials on SAW → Stage & upload to OneDrive → Approve & Execute).\n",
     "where": [
         f"Artifacts: `~/android-release-drops/<date>_Microsoft_Authenticator_<version>/` (auto-staged from [AndroidBuild-1ES #355246]({_AUTH_BUILD_URL}))",
         "CodeNGo Email (Prod): `jason@codengo.com`, `ray@codengo.com`, `jt@codengo.com` (CC `msidappeng@microsoft.com`)",
     ],
     "how": (
+        "**Part 1 — Get Credentials (`authapp@outlook.com`)**\n"
+        f"1. On your **SAW** with your **AME account**, request JIT at [aka.ms/jitaccess]({_JIT_PORTAL_URL}) "
+        f"([Key Vault Access Guide]({_KV_ACCESS_GUIDE_URL})): `WorkItem Source` = **Other**, "
+        "`ResourceType` = **Azure Key Vault (Preview)**, `Subscription Id` = `41eefecb-9a82-4da0-a696-ac270dafb467`, "
+        "`Vault Name` = **`AndroidAuthenticator-KV`**, `Permissions` = **Control Plane + Secret / Select All** → "
+        "**Validate & Add Resource** → **Submit** → get peer approval.\n"
+        f"2. Sign in to [Azure Portal]({_AZURE_PORTAL_URL}) with your **AME account**, open **`AndroidAuthenticator-KV`**, "
+        f"and copy secret [**`ChinaMarketOutlookPassword`**]({_CHINA_PWD_KV_URL}).\n"
+        f"3. *(If prompted for 2FA)*: use `authapp@microsoft.com` or copy the recovery code from corp Key Vault "
+        f"[**`authenticatorkeyvault` / `authapp-at-outlook-dot-com-2farecovery`**]({_CHINA_2FA_KV_URL}).\n\n"
+        "**Part 2 — Stage APKs, Upload & Email CodeNGo**\n"
         "1. Leave `share_url` blank and click **👁 Preview Action Plan** — downloads & SHA-256-verifies all 5 signed APKs locally.\n"
-        f"2. Sign in to [China OneDrive (`My files > APK Drops`)]({_CHINA_ONEDRIVE_URL}) as **`authapp@outlook.com`**: "
-        f"get the [Password (`AndroidAuthenticator-KV` / `ChinaMarketOutlookPassword`)]({_CHINA_PWD_KV_URL}) "
-        f"via [AME Key Vault JIT instructions]({_CHINA_AME_JIT_URL}) *(request `AndroidAuthenticator-KV`, not the iOS vault)*; "
-        f"if prompted for 2FA, use `authapp@microsoft.com` or the [2FA Recovery Code (`authenticatorkeyvault`)]({_CHINA_2FA_KV_URL}). "
-        "Delete older dated folders first if storage is full.\n"
-        "3. Upload the staged folder, click **Share**, set **Anyone with the link can ONLY VIEW**, and copy the URL.\n"
+        f"2. Sign in to [China OneDrive (`My files > APK Drops`)]({_CHINA_ONEDRIVE_URL}) as **`authapp@outlook.com`** "
+        "(delete older dated folders first if storage is full).\n"
+        "3. Upload the staged folder, click **Share** → **Anyone with the link can ONLY VIEW**, and copy the URL.\n"
         "4. Paste the URL into `share_url`, click **👁 Preview Action Plan**, then click **🚀 Approve & Execute**.\n"
     ),
     "links": [
-        {"name": "China OneDrive (APK Drops)", "url": _CHINA_ONEDRIVE_URL},
-        {"name": "Password Secret (AndroidAuthenticator-KV)", "url": _CHINA_PWD_KV_URL},
+        {"name": "JIT Access (aka.ms/jitaccess)", "url": _JIT_PORTAL_URL},
+        {"name": "How to Access AndroidAuthenticator-KV", "url": _KV_ACCESS_GUIDE_URL},
+        {"name": "Password Secret (ChinaMarketOutlookPassword)", "url": _CHINA_PWD_KV_URL},
         {"name": "2FA Recovery Secret (authenticatorkeyvault)", "url": _CHINA_2FA_KV_URL},
-        {"name": "AME Key Vault JIT Instructions", "url": _CHINA_AME_JIT_URL},
+        {"name": "China OneDrive (APK Drops)", "url": _CHINA_ONEDRIVE_URL},
         {"name": "AndroidBuild-1ES (355246)", "url": _AUTH_BUILD_URL},
     ],
     "faqs": [

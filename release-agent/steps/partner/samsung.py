@@ -12,6 +12,8 @@ NAME = "Samsung portal upload (`arm64-v8a`)"
 REQUIRED_TOOLS = ()
 
 _SAMSUNG_PORTAL = coords.link("samsung_seller_portal")
+_JIT_PORTAL_URL = "https://aka.ms/jitaccess"
+_AZURE_PORTAL_URL = "https://portal.azure.com"
 _AUTH_BUILD_URL = "https://msazure.visualstudio.com/One/_build?definitionId=355246"
 _SAMSUNG_PWD_KV = (
     "https://ms.portal.azure.com/#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/"
@@ -21,9 +23,9 @@ _SAMSUNG_2FA_KV = (
     "https://ms.portal.azure.com/?l=en.en-us#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/"
     "https://androidauthenticator-kv.vault.azure.net/secrets/samgrauthenticator2fa/82447e33e84d4e87be725ae8fd5e0d93"
 )
-_AME_JIT_URL = (
+_KV_ACCESS_GUIDE_URL = (
     "https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/"
-    "auth-client/microsoft-authenticator/microsoft-authenticator/common/ame-subscription,-key-vault-and-secrets"
+    "auth-client/authn-sdk-msal-android/android-auth-libraries/how-tos/how-to-access-secrets-in-keyvault"
 )
 
 
@@ -46,27 +48,34 @@ KNOWLEDGE = {
         "Manual upload to Samsung Galaxy Store (64-bit ARM only). Reuses the signed `arm64-v8a` APK "
         "already staged by `partner.china` from `AndroidBuild-1ES` (`355246`).\n"
     ),
-    "who": "Release Owner — upload in Samsung Seller Portal, submit for review, then click **Mark Complete**.\n",
+    "who": "Release Owner (Get credentials on SAW → Upload in Samsung Seller Portal → Mark Complete).\n",
     "where": [
         f"APK (64-bit only): `app-production-arm64-v8a-release-signed.apk` in `~/android-release-drops/<date>_Microsoft_Authenticator_<version>/` (or download `MicrosoftAuthenticatorAndroid` from [AndroidBuild-1ES #355246]({_AUTH_BUILD_URL}))",
     ],
     "how": (
-        f"1. Sign in at [Samsung Seller Portal]({_SAMSUNG_PORTAL}) as **`SAMGRAuthenticator@microsoft.com`**: "
-        f"get the [Password (`AndroidAuthenticator-KV` / `samgrauthenticator`)]({_SAMSUNG_PWD_KV}) and "
-        f"[2FA TOTP Seed (`samgrauthenticator2fa`)]({_SAMSUNG_2FA_KV}) *(add as a 3rd-party account in Authenticator app)* "
-        f"via [AME Key Vault JIT instructions]({_AME_JIT_URL}) *(request **`AndroidAuthenticator-KV`**, not the iOS vault)*. "
-        "Switch the top-right org to **Microsoft Corporation**.\n"
+        "**Part 1 — Get Credentials (`SAMGRAuthenticator@microsoft.com`)**\n"
+        f"1. On your **SAW** with your **AME account**, request JIT at [aka.ms/jitaccess]({_JIT_PORTAL_URL}) "
+        f"([Key Vault Access Guide]({_KV_ACCESS_GUIDE_URL})): `WorkItem Source` = **Other**, "
+        "`ResourceType` = **Azure Key Vault (Preview)**, `Subscription Id` = `41eefecb-9a82-4da0-a696-ac270dafb467`, "
+        "`Vault Name` = **`AndroidAuthenticator-KV`**, `Permissions` = **Control Plane + Secret / Select All** → "
+        "**Validate & Add Resource** → **Submit** → get peer approval.\n"
+        f"2. Sign in to [Azure Portal]({_AZURE_PORTAL_URL}) with your **AME account**, open **`AndroidAuthenticator-KV`**, and copy:\n"
+        f"   - Password: [**`samgrauthenticator`**]({_SAMSUNG_PWD_KV})\n"
+        f"   - 2FA TOTP seed: [**`samgrauthenticator2fa`**]({_SAMSUNG_2FA_KV}) *(add as a 3rd-party account in Microsoft Authenticator app)*\n\n"
+        "**Part 2 — Upload `arm64-v8a` APK & Submit**\n"
+        f"1. Sign in at [Samsung Seller Portal]({_SAMSUNG_PORTAL}) as **`SAMGRAuthenticator@microsoft.com`** and switch top-right org to **Microsoft Corporation**.\n"
         "2. Open **Applications → Authenticator → For Sale → Update** (red button, top right).\n"
         "3. Go to **Binary → Modify (pencil) → Binary Upload**, upload **`app-production-arm64-v8a-release-signed.apk` ONLY**, and click **Save**.\n"
         "4. Open **Publication** and click **Save**.\n"
-        "5. Check **Data Safety** (if empty: Collect user data = **Yes** → select **Location** & **App info and performance** only; Share data = **No**; Server location = **USA**).\n"
-        "6. Click red **Submit** — confirm status changes to **Ready for Review**, then click **Mark Complete** in Release Console.\n"
+        "5. Check **Data Safety** (if empty: Collect user data = **Yes** → **Location** & **App info and performance** only; Share data = **No**; Server = **USA**).\n"
+        "6. Click red **Submit** (status → **Ready for Review**), then click **Mark Complete** in Release Console.\n"
     ),
     "links": [
+        {"name": "JIT Access (aka.ms/jitaccess)", "url": _JIT_PORTAL_URL},
+        {"name": "How to Access AndroidAuthenticator-KV", "url": _KV_ACCESS_GUIDE_URL},
+        {"name": "Password Secret (samgrauthenticator)", "url": _SAMSUNG_PWD_KV},
+        {"name": "2FA Seed Secret (samgrauthenticator2fa)", "url": _SAMSUNG_2FA_KV},
         {"name": "Samsung Galaxy Store Seller Portal", "url": _SAMSUNG_PORTAL},
-        {"name": "Password Secret (AndroidAuthenticator-KV / samgrauthenticator)", "url": _SAMSUNG_PWD_KV},
-        {"name": "2FA Seed Secret (AndroidAuthenticator-KV / samgrauthenticator2fa)", "url": _SAMSUNG_2FA_KV},
-        {"name": "AME Key Vault JIT Instructions", "url": _AME_JIT_URL},
         {"name": "AndroidBuild-1ES (355246)", "url": _AUTH_BUILD_URL},
     ],
     "faqs": [
