@@ -240,3 +240,17 @@ def test_partner_china_stage_apks_preview_and_owner_approved_email(tmp_path, mon
     assert args_auto.func(args_auto) == 1
     assert "auto-approval is forbidden" in json.loads(capsys.readouterr().out)["error"]
 
+
+def test_partner_attestation_steps_emit_needs_human_attest():
+    from orchestrator.outcomes import NeedsHuman
+    from steps.partner import approvals, samsung
+
+    st = _state()
+    for mod in (samsung, approvals):
+        assert mod.KIND == "human_attest"
+        out = mod.build(context(st))
+        assert isinstance(out, NeedsHuman) and out.attest is True
+        assert "6.2611.7583" in out.prompt
+        assert mod.KNOWLEDGE.get("links") and mod.KNOWLEDGE.get("how")
+
+
