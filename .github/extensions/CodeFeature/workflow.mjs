@@ -3600,12 +3600,15 @@ const BUILDER_TRACEABILITY_INSTRUCTION = "Traceability must contain exactly one 
  * cites, and say so in its verification. Rows without valid targets or a verification, and rows that cite files or
  * tests that do not exist, are left untouched so validateImplementation still rejects them.
  */
-function defaultEmptyTraceabilityLocations(implementation) {
+const PROCESS_REQUIREMENT = /\b(approv\w*|histor\w*|authorship|process|review\w*|sign-?off|provenance)\b/i;
+
+function defaultEmptyTraceabilityLocations(implementation, task) {
+    const requirementText = new Map((Array.isArray(task?.requirements) ? task.requirements : []).filter(record).map((r) => [r.id, `${r.text ?? ""} ${r.title ?? ""} ${r.description ?? ""}`]));
     if (!Array.isArray(implementation.traceability) || !Array.isArray(implementation.targets)) return;
     const targetMap = new Map(implementation.targets.filter(record).map((t) => [t.targetId, t]));
     const isEmpty = (value) => value === undefined || (Array.isArray(value) && value.length === 0);
     for (const row of implementation.traceability) {
-        if (!record(row) || !nonempty(row.verification) || !strings(row.targetIds) || !row.targetIds.length ||
+        if (!record(row) || !PROCESS_REQUIREMENT.test(requirementText.get(row.requirementId) ?? "") || !nonempty(row.verification) || !strings(row.targetIds) || !row.targetIds.length ||
             row.targetIds.some((id) => !targetMap.has(id))) {
             continue;
         }
@@ -3721,7 +3724,7 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
                 actual.testsAddedOrUpdated = mergedTests;
             }
         }
-        defaultEmptyTraceabilityLocations(rawImpl);
+        defaultEmptyTraceabilityLocations(rawImpl, task);
         return reconcileImplementationWithTask(rawImpl, task);
     }
 
@@ -3823,6 +3826,22 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
         openDecisions: Array.isArray(rawImpl.openDecisions) ? rawImpl.openDecisions.filter(nonempty) : [],
         blockingUnknowns,
     }, task);
+}
+
+/**
+ * A format-only correction may reshape a review but must never soften it: no failed rubric pass becomes a pass,
+ * no finding or blocking unknown is dropped, and failed acceptance entries are not reduced.
+ */
+function preservesJudgments(original, corrected) {
+    if (!record(original) || !record(corrected)) return false;
+    const failedRubric = (review) => new Set((Array.isArray(review.criteria) ? review.criteria : []).filter((c) => record(c) && c.pass === false).map((c) => c.id));
+    const corrections = new Map((Array.isArray(corrected.criteria) ? corrected.criteria : []).filter(record).map((c) => [c.id, c.pass]));
+    for (const id of failedRubric(original)) if (corrections.get(id) !== false) return false;
+    const count = (value) => (Array.isArray(value) ? value.length : 0);
+    const failedAcceptance = (review) => (Array.isArray(review.acceptanceCriteria) ? review.acceptanceCriteria : []).filter((c) => record(c) && c.passed === false).length;
+    return count(corrected.findings) >= count(original.findings) &&
+        count(corrected.blockingUnknowns) >= count(original.blockingUnknowns) &&
+        failedAcceptance(corrected) >= failedAcceptance(original);
 }
 
 export function normalizeReviewResponse(rawReview, task) {
@@ -6055,7 +6074,7 @@ DATA.unmatchedCriteria lists the criteria without a valid entry. Map each of you
                             restoreAll();
                             return packet("NO-GO", correctionDrift);
                         }
-                        review = correctedReview;
+                        review = preservesJudgments(review, correctedReview) ? correctedReview : review;
                     }
 
                     if (!validateReview(review, task)) {

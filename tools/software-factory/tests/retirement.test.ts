@@ -348,6 +348,7 @@ test("only an unsuccessful design that authored nothing counts as an evidence-on
     assert.equal(attempt("design", evidenceOnlyDesign({ recommendation: "Ready for human review" })), false);
     assert.equal(attempt("design", evidenceOnlyDesign({ recommendation: "GO to Planning" })), false);
     assert.equal(attempt("design", evidenceOnlyDesign({ planningReady: true })), false);
+    assert.equal(attempt("design", (() => { const d = evidenceOnlyDesign(); delete (d as Record<string, unknown>).reviewReady; return d; })()), true);
     assert.equal(attempt("design", evidenceOnlyDesign({ design: undefined })), false);
     assert.equal(attempt("design", evidenceOnlyDesign({ design: {} })), false);
     assert.equal(attempt("design", "needs clarification"), false);
@@ -365,6 +366,28 @@ test("a note cannot be replaced once remote work or a run exists for it", () => 
         });
         assert.throws(() => f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note({ exposureUncertainty: "Changed after work was created." })), rejects("retirement_note_locked"));
     } finally { f.cleanup(); }
+});
+
+test("re-saving an earlier note makes it current again", async () => {
+    const { f, feature } = readyFeature();
+    try {
+        const a = f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note());
+        f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note({ deletionBoundaries: ["Flight definition compat_v1_enabled"] }));
+        const again = f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note());
+        assert.equal(f.store.basis(feature.id)?.id, again.id);
+        assert.notEqual(again.id, a.id, "an earlier identical note must not be reused while it is not the latest");
+    } finally { f.cleanup(); }
+});
+
+test("a call-site item carries repo-scoped criteria while the single-repository item is unchanged", () => {
+    const withRepos = config();
+    withRepos.repositories.msal = { ...withRepos.repositories.common!, slug: "example/msal" };
+    const callSites = [{ repository: "msal", deletionBoundaries: ["The OFF branch in M.call"], focusedTests: ["An MSAL test"] }];
+    const items = deriveRetirementPlan(parseRetirementNote(note({ callSites }), withRepos), withRepos, requirementList).items;
+    const single = deriveRetirementPlan(parseRetirementNote(note(), config()), config(), requirementList).items[0]!;
+    assert.notDeepEqual(items[0]!.acceptanceCriteria, items[1]!.acceptanceCriteria);
+    assert.match(items[0]!.acceptanceCriteria[0]!, /flight definition is untouched/);
+    assert.deepEqual(items[1]!.acceptanceCriteria, single.acceptanceCriteria);
 });
 
 test("saving a note is a shared command that a local draft cannot advance", async () => {

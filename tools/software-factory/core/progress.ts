@@ -220,8 +220,9 @@ export function nextStep(feature: FactoryFeature, gates: AvailableGate[]): NextS
     if (!onRetirementRoute && !feature.currentArtifacts.plan) return { stage: 2, title: "Turn the design into a plan", description: "Factory will propose repository-specific work items and end for human review. No backlog is created.", action: start("plan", "Create implementation plan") };
     const backlog = gates.find((entry) => entry.stage === "backlog" && entry.approved && entry.ready);
     const plan = state.artifacts.find((entry) => entry.id === basisId);
-    // The retirement route has exactly one derived execution item.
-    const planned = onRetirementRoute ? [null] : plan?.content && typeof plan.content === "object" && !Array.isArray(plan.content) ? plan.content.items : null;
+    // The retirement route derives one item for the definition plus one per declared call-site repository.
+    const retiredNote = onRetirementRoute ? record(plan?.content) : null;
+    const planned = retiredNote ? new Array(1 + (Array.isArray(retiredNote.callSites) ? retiredNote.callSites.length : 0)).fill(null) : plan?.content && typeof plan.content === "object" && !Array.isArray(plan.content) ? plan.content.items : null;
     if (backlog && Array.isArray(planned) && state.operations.filter((op) => op.planId === plan!.id && op.kind === "links" && op.status === "completed").length < planned.length) {
         return { stage: 3, title: "Create the approved backlog", description: "Create and verify the approved ADO items and dependency links. No agent or coding task starts.",
             action: { label: "Create approved backlog", command: command("create_backlog") } };

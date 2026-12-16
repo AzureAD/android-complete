@@ -6,7 +6,7 @@ import path from "node:path";
 import { FactoryError, object, text, validateActor, type Actor } from "./contracts.ts";
 import {
     deliverySettings, isDesignReadyRecommendation, jsonValue, parseCodeReview, parseConfiguration, parsePlan, parseMonitor, sharedConfiguration, type Artifact, type Configuration, type DeliverySettings, type Execution, type ExecutionLimits,
-    type GatePreview, type Json, type LocalPublicationBinding, type MonitorReport, type Operation, type Plan,
+    type GatePreview, type FactoryState, type Json, type LocalPublicationBinding, type MonitorReport, type Operation, type Plan,
     type PlannedItem, type PullRequest, type SessionBinding, type Stage, type WorkflowAdmission, type WorkflowKind, type WorkItem,
 } from "./lifecycle-contracts.ts";
 import { hash, LifecycleStore, now } from "./lifecycle-store.ts";
@@ -94,27 +94,40 @@ export class Lifecycle {
         const feature = this.store.registry.get(featureId);
         if (feature.current.id !== expectedRevision) throw new FactoryError("stale_revision", "The feature changed. Read the current scope before saving a retirement note.", 409);
         if (feature.status !== "ready_for_design") throw new FactoryError("requirements_approval_required", "Review and approve the success criteria before saving a retirement note.", 409);
+        const note = this.validRetirementNote(feature, input);
+        return this.store.artifact(featureId, "retirement", feature.current.id, note, null, undefined, (state) => this.assertNoteSavable(feature, state));
+    }
+
+    /** Read-only preflight with the same checks as saving, so nothing is written to a shared Feature for a note that cannot be stored. */
+    checkRetirementNote(featureId: string, input: unknown): void {
+        const feature = this.store.registry.get(featureId);
+        this.validRetirementNote(feature, input);
+        this.assertNoteSavable(feature, this.store.state(featureId));
+    }
+
+    private validRetirementNote(feature: ReturnType<Registry["get"]>, input: unknown) {
         const config = this.configuration();
         const note = parseRetirementNote(input, config);
         assertMechanical(note);
         deriveRetirementPlan(note, config, feature.current.requirements);
-        return this.store.artifact(featureId, "retirement", feature.current.id, note, null, undefined, (state) => {
-            if (state.cancelled || state.completed?.revision === feature.current.id) throw new FactoryError("feature_terminal", "This feature is terminal; a retirement note cannot restart it.", 409);
-            const current = state.artifacts.filter((item) => item.requirementsRevision === feature.current.id && (item.kind === "design" || item.kind === "plan"));
-            const standardIds = new Set(current.map((item) => item.id));
-            if (current.some((item) => !isEvidenceOnlyDesignAttempt(item)) ||
-                state.decisions.some((item) => item.approved && (item.stage === "design" || item.stage === "plan") && standardIds.has(item.targetId))) {
-                throw new FactoryError("standard_route_active", "This feature already has a design or plan. Use the standard route, or create a successor for the retirement route.", 409);
-            }
-            const active = state.executions.find((item) => ["starting", "running", "paused"].includes(item.status));
-            if (active) throw new FactoryError("execution_exists", `Use or finish the existing ${active.status} execution ${active.id} before saving a retirement note.`, 409);
-            const noteIds = new Set(state.artifacts.filter((item) => item.kind === "retirement" && item.requirementsRevision === feature.current.id).map((item) => item.id));
-            if (state.operations.some((item) => noteIds.has(item.planId))) {
-                throw new FactoryError("retirement_note_locked", "Remote work was already created from an earlier note. Reconcile it instead of replacing the note.", 409);
-            }
-        });
+        return note;
     }
 
+    private assertNoteSavable(feature: ReturnType<Registry["get"]>, state: FactoryState): void {
+        if (state.cancelled || state.completed?.revision === feature.current.id) throw new FactoryError("feature_terminal", "This feature is terminal; a retirement note cannot restart it.", 409);
+        const current = state.artifacts.filter((item) => item.requirementsRevision === feature.current.id && (item.kind === "design" || item.kind === "plan"));
+        const standardIds = new Set(current.map((item) => item.id));
+        if (current.some((item) => !isEvidenceOnlyDesignAttempt(item)) ||
+            state.decisions.some((item) => item.approved && (item.stage === "design" || item.stage === "plan") && standardIds.has(item.targetId))) {
+            throw new FactoryError("standard_route_active", "This feature already has a design or plan. Use the standard route, or create a successor for the retirement route.", 409);
+        }
+        const active = state.executions.find((item) => ["starting", "running", "paused"].includes(item.status));
+        if (active) throw new FactoryError("execution_exists", `Use or finish the existing ${active.status} execution ${active.id} before saving a retirement note.`, 409);
+        const noteIds = new Set(state.artifacts.filter((item) => item.kind === "retirement" && item.requirementsRevision === feature.current.id).map((item) => item.id));
+        if (state.operations.some((item) => noteIds.has(item.planId))) {
+            throw new FactoryError("retirement_note_locked", "Remote work was already created from an earlier note. Reconcile it instead of replacing the note.", 409);
+        }
+    }
     /** True while the approval that authorizes the work set is current: the note on the retirement route, the reviewed plan otherwise. */
     private basisApproved(featureId: string): boolean {
         return this.gate(featureId, this.store.onRetirementRoute(featureId) ? "retirement" : "plan").approved;
@@ -1092,6 +1105,9 @@ export class Lifecycle {
         const { gate, decision } = this.requireGate(featureId, "dispatch");
         if (object(object(gate.scope, "Dispatch scope").delivery, "Approved delivery settings").mode !== "remote") {
             throw new FactoryError("dispatch_scope_changed", "A local delivery approval cannot authorize remote dispatch.", 409);
+        }
+        if (this.store.onRetirementRoute(featureId)) {
+            throw new FactoryError("retirement_remote_dispatch_unsupported", "The retirement route runs locally so workers can verify the approved note. Use local delivery.", 409);
         }
         const { value: plan } = this.plan(featureId);
         const eligible = object(gate.scope, "Dispatch scope").eligible;

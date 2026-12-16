@@ -255,7 +255,9 @@ export function createChatTools(
         if (preview.consentKey) {
             if (invocation.agentId) throw new FactoryError("worker_approval_forbidden", "Background workers cannot authorize Software Factory actions. Return control to the top-level chat and invoke software_factory_* tools directly instead of delegating software-factory via task.", 403);
             const sessionMode = await resolveHostMode(host());
-            if (sessionMode === "autopilot" && AUTOPILOT_ELIGIBLE_COMMANDS.has(String(preview.command.kind))) {
+            // The retirement note replaces design and plan review, so a human must read and approve it even in autopilot.
+            const retirementApproval = preview.command.kind === "approve_stage" && preview.command.stage === "retirement";
+            if (sessionMode === "autopilot" && !retirementApproval && AUTOPILOT_ELIGIBLE_COMMANDS.has(String(preview.command.kind))) {
                 const autopilotActor: Actor = { ...provenance, reference: `autopilot:${provenance.reference}` };
                 let submitted: Record<string, Json>;
                 try {

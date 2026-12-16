@@ -139,7 +139,7 @@ export function prepare(app: Application, input: unknown): PreparedCommand {
             if (feature.current.id !== text(command.expectedRevision, "Expected revision")) throw new FactoryError("stale_revision", "Read the current feature before saving a retirement note.", 409);
             if (feature.status !== "ready_for_design") throw new FactoryError("requirements_approval_required", "Review and approve the success criteria before saving a retirement note.", 409);
             // Mechanical eligibility is decided here so an exception is rejected before anything is stored.
-            assertMechanical(parseRetirementNote(command.note, app.lifecycle.configuration()));
+            app.lifecycle.checkRetirementNote(feature.id, command.note);
             scope = {
                 command: jsonValue(command),
                 effect: "Record this note as the current retirement scope. It authorizes nothing until a human approves it. Replaces any earlier note and invalidates its approval.",
@@ -320,7 +320,7 @@ export function prepare(app: Application, input: unknown): PreparedCommand {
             scope = {
                 ...jsonValue(command) as Record<string, Json>,
                 requirementsRevision: app.registry.get(text(command.featureId, "Feature ID")).current.id,
-                planId: app.lifecycle.store.latest(text(command.featureId, "Feature ID"), "plan")?.id || null,
+                planId: app.lifecycle.store.basis(text(command.featureId, "Feature ID"))?.id || null,
                 configurationId: app.lifecycle.store.configuration()?.id || null, runtimeFingerprint: runtimeFingerprint(),
                 effect: "Opt in to local monitor runs at this cadence, including their AI usage; only while a host is online.",
             };

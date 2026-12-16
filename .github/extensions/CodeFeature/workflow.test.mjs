@@ -2718,6 +2718,16 @@ test("a structured review that stays malformed after the format correction is th
     assert.equal(packet.pullRequests.length, 0);
 });
 
+test("a format correction that drops a finding is discarded, so the invalid original stands", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const original = paraphrasedReview(normalized);
+    original.findings = [{ severity: "major", title: "Dead branch remains", detail: "x", file: "a.kt", recommendation: "remove" }];
+    const ctx = context([evidence(), implementation(), original, review(normalized)], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "NO-GO");
+    assert.deepEqual(packet.reasons, MALFORMED_REVIEW);
+});
+
 test("an unrecognizable review object is not re-asked", async () => {
     const ctx = context([evidence(), implementation(), null], structuredTask());
     const packet = await runCodeFeature(ctx);
@@ -2845,8 +2855,10 @@ const processTraceabilityImplementation = (row = {}) => {
     };
     return impl;
 };
-const normalizeStructuredImplementation = (impl, options = {}) => {
-    const normalizedTask = normalizeTask({ task: structuredTask() });
+const normalizeStructuredImplementation = (impl, options = {}, requirementText = "A named human approves the retirement note before implementation.") => {
+    const rawTask = structuredTask();
+    if (requirementText) rawTask.requirements = rawTask.requirements.map((r) => (r.id === "R2" ? { ...r, text: requirementText } : r));
+    const normalizedTask = normalizeTask({ task: rawTask });
     const normalized = normalizeImplementationResponse(impl, normalizedTask, options);
     return { normalizedTask, normalized, errors: validateImplementation(normalized, normalizedTask) };
 };
@@ -2874,6 +2886,11 @@ test("process requirements with empty file or test locations default to the cite
     assert.deepEqual(untouched.normalized.traceability, implementation().traceability);
 });
 
+test("a behavioral requirement with empty locations is never defaulted", () => {
+    const { errors } = normalizeStructuredImplementation(processTraceabilityImplementation(), {}, null);
+    assert.match(errors[0], /Traceability row for R2/);
+});
+
 test("traceability defaulting never invents a missing row, target, verification, file or test", () => {
     const rejected = (mutate) => {
         const impl = processTraceabilityImplementation();
@@ -2890,8 +2907,13 @@ test("traceability defaulting never invents a missing row, target, verification,
 });
 
 test("a builder round whose only defect was empty process-requirement locations goes straight to review", async () => {
-    const normalized = normalizeTask({ task: structuredTask() });
-    const ctx = context([evidence(), processTraceabilityImplementation(), review(normalized)], structuredTask());
+    const processTask = () => {
+        const raw = structuredTask();
+        raw.requirements = raw.requirements.map((r) => (r.id === "R2" ? { ...r, text: "A named human approves the retirement note." } : r));
+        return raw;
+    };
+    const normalized = normalizeTask({ task: processTask() });
+    const ctx = context([evidence(), processTraceabilityImplementation(), review(normalized)], processTask());
     const packet = await runCodeFeature(ctx);
     assert.equal(packet.recommendation, "GO to PR Review");
     assert.equal(packet.fixIterations, 0);

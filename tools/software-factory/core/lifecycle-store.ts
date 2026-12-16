@@ -384,7 +384,9 @@ export class LifecycleStore {
             const existing = state.artifacts.find((item) => item.kind === kind && item.requirementsRevision === revision &&
                 item.configurationId === configurationId && item.parentId === parentId && item.generation === generation &&
                 (kind !== "implementation_attempt" || item.executionId === (executionId || null)) && item.hash === hash(body));
-            if (existing) return existing;
+            // Re-saving an earlier note must make it current again, so a retirement note is only reused while it is the latest.
+            const latestRetirement = kind === "retirement" ? state.artifacts.filter((item) => item.kind === kind && item.requirementsRevision === revision).at(-1) : null;
+            if (existing && (kind !== "retirement" || existing === latestRetirement)) return existing;
             const item: Artifact = { id: randomUUID(), kind, requirementsRevision: revision, configurationId, analysisHash,
                 executionId: executionId || null, parentId, generation, content: body, hash: hash(body), createdAt: now() };
             state.artifacts.push(item);

@@ -299,6 +299,7 @@ function retirementApprovalReview(gate: Record<string, unknown>, scoped: Record<
         `Repository: ${String(note.repository)}${Array.isArray(note.callSites) && note.callSites.length ? " (definition; retired last)" : ""}`,
         ...(Array.isArray(note.callSites) ? ["Call-site repositories (retired first, in parallel):", ...note.callSites.map(record).flatMap((site) => [
             `- ${String(site.repository)}`, ...list(site.deletionBoundaries).map((entry) => `    delete: ${entry}`),
+            ...list(site.focusedTests).map((entry) => `    test: ${entry}`), ...list(site.files).map((entry) => `    file: ${entry}`),
         ])] : []),
         `Note artifact: ${String(scoped.noteId)}`,
         `Requirements revision: ${String(scoped.requirementsRevision)}`,

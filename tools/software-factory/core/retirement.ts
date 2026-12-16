@@ -101,12 +101,12 @@ export function assertMechanical(note: RetirementNote): void {
 /**
  * A design run that stopped at an evidence gate authored no design and is not review-ready. It is retained
  * history, not a design, so it does not keep a feature off the retirement route. Anything that authored a
- * design (even a not-ready one) or is missing these exact markers is conservatively treated as a design.
+ * design (even a not-ready one) or explicitly reports readiness is conservatively treated as a design.
  */
 export function isEvidenceOnlyDesignAttempt(artifact: Pick<Artifact, "kind" | "content">): boolean {
     if (artifact.kind !== "design" || artifact.content === null || typeof artifact.content !== "object" || Array.isArray(artifact.content)) return false;
     const packet = artifact.content;
-    return packet.design === null && packet.reviewReady === false && packet.planningReady !== true && !isDesignReadyRecommendation(packet.recommendation);
+    return packet.design === null && packet.reviewReady !== true && packet.planningReady !== true && !isDesignReadyRecommendation(packet.recommendation);
 }
 
 function parseCallSites(value: unknown, definitionRepository: string, config: Configuration): RetirementCallSite[] {
@@ -186,6 +186,12 @@ export function deriveRetirementPlan(note: RetirementNote, config: Configuration
         "Every retained fallback and contract listed in the approved retirement note is unchanged.",
         "No replacement flight, kill switch, or API/IPC contract change is introduced.",
     ];
+    // Call-site items only remove their own repository's readers; the definition outcome is verified by the last item.
+    const callSiteCriteria = [
+        `Every read of ${flights} in this repository and the code reachable only when it is OFF are removed exactly within the approved deletion boundaries; the flight definition is untouched.`,
+        criteria[criteria.length - 2]!,
+        criteria[criteria.length - 1]!,
+    ];
     const requirementIds = requirements.map((entry) => entry.id);
     const callSites = note.callSites ?? [];
     const callSiteIds = callSites.map((site) => `${RETIREMENT_ITEM_ID}-${site.repository}`);
@@ -195,7 +201,7 @@ export function deriveRetirementPlan(note: RetirementNote, config: Configuration
         ...callSites.map((site, index) => ({
             id: callSiteIds[index]!, title: `${title} (call sites in ${site.repository})`, repository: site.repository,
             description: common(site.deletionBoundaries, `This is a call-site removal. Leave the flight definition in ${note.repository} untouched; it is removed by a later item once every call site is gone.`),
-            requirementIds, acceptanceCriteria: criteria, dependsOn: [], files: site.files, tests: site.focusedTests,
+            requirementIds, acceptanceCriteria: callSiteCriteria, dependsOn: [], files: site.files, tests: site.focusedTests,
         })),
         {
             id: RETIREMENT_ITEM_ID, title: callSites.length ? `${title} (definition in ${note.repository})` : title,
