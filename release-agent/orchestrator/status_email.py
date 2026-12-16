@@ -949,6 +949,34 @@ def compose(
     }
 
 
+def _resolve_prod_partner_recipients(
+    owner_email: str | None,
+    config_path: str | None,
+) -> tuple[list[str], str]:
+    """Resolve `prod` partner_status recipients, preferring `config/environment.yaml` while
+    honoring isolated custom-config `notifications.yaml` overrides in tests."""
+    import os
+    from orchestrator import cli_common as C, environment as env, notifications as notif
+
+    has_custom_notif = bool(
+        config_path
+        and os.path.abspath(config_path) != os.path.abspath(C.DEFAULT_CONFIG)
+        and os.path.isfile(notif.notifications_path(config_path))
+    )
+    if has_custom_notif:
+        return notif.partner_recipients(config_path), env.email_subject_prefix(config_path)
+    try:
+        recips, pfx, _ = env.resolve_email_targets(
+            "partner_status",
+            owner_email=owner_email,
+            config_path=config_path,
+            profile="prod",
+        )
+        return recips, pfx
+    except ValueError:
+        return notif.partner_recipients(config_path), env.email_subject_prefix(config_path)
+
+
 def milestone_signature(ms: list[dict[str, Any]]) -> str:
     canonical = [(m.get("id") or m.get("label"), m.get("status")) for m in (ms or [])]
     digest = hashlib.sha256(
@@ -1073,8 +1101,9 @@ def evaluate_and_deliver_partner_status(
                 config_path=config_path,
             )
         else:
-            recipients = notif.partner_recipients(config_path)
-            subject_prefix = env.email_subject_prefix(config_path)
+            recipients, subject_prefix = _resolve_prod_partner_recipients(
+                state.owner_email, config_path
+            )
     except ValueError:
         return {"sent": False, "due": False, "reason": "no_partner_recipients_configured"}
 
@@ -1248,9 +1277,12 @@ def send_partner_update_now(
     profile = env.active_profile_name(config_path)
 
     try:
-        prod_recipients = notif.partner_recipients(config_path)
+        prod_recipients, prod_prefix = _resolve_prod_partner_recipients(
+            state.owner_email, config_path
+        )
     except Exception:  # noqa: BLE001
         prod_recipients = ["authsdkrelease@microsoft.com", "androididentity@microsoft.com"]
+        prod_prefix = ""
 
     if profile != "prod":
         recipients, subject_prefix, _ = env.resolve_email_targets(
@@ -1260,7 +1292,7 @@ def send_partner_update_now(
         )
     else:
         recipients = list(prod_recipients)
-        subject_prefix = env.email_subject_prefix(config_path)
+        subject_prefix = prod_prefix
 
     if not recipients:
         return {"ok": False, "error": "No partner or owner email recipients configured."}

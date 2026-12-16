@@ -688,49 +688,88 @@ def send_notification(
     *,
     owner_email: str | None = None,
     mcp_caller: MCPCaller = call_mcp_tool,
+    blocked_meeting_chat_ids: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch a canonical notification descriptor payload through Agency MCP.
 
     Also enforces the active `config/environment.yaml` profile at the wire boundary:
-    when `active_profile != 'prod'` and profile targets route to `@owner` / `self`,
-    no external email, calendar invite, group chat, channel post, or 1:1 DM can escape
-    to production targets.
+    when `active_profile != 'prod'`, fails closed if safe email redirect targets cannot be
+    resolved, and enforces per-target Teams redirection so no external email, calendar invite,
+    group chat, channel post, or 1:1 DM can escape to production targets.
     """
     from orchestrator import environment as env
 
     prof_name, prof = env.load_profile()
+    is_non_prod = prof_name != "prod"
     redirect_emails: list[str] = []
     redirect_teams: str | None = None
+    prod_static_chats: set[str] = set()
+    prod_static_channels: set[str] = set()
+    allowed_test_chats: set[str] = set()
+    allowed_test_channels: set[str] = set()
+    allowed_test_dm: str | None = None
     subj_prefix = str((prof.get("emails") or {}).get("subject_prefix") or "[TEST] ")
-    if prof_name != "prod":
+    if is_non_prod:
         raw_partner = (prof.get("emails") or {}).get("partner_status") or []
-        if raw_partner and owner_email:
-            redirect_emails = env.normalize_email_list(raw_partner, owner_email=owner_email)
+        if raw_partner:
+            try:
+                redirect_emails = env.normalize_email_list(raw_partner, owner_email=owner_email)
+            except ValueError:
+                redirect_emails = []
+        elif owner_email and "@" in str(owner_email):
+            redirect_emails = [str(owner_email).strip()]
+
         teams_cfg = prof.get("teams") or {}
         from tools.coordinates import coords as _coords
-        coord_team_keys = tuple((_coords._d.get("teams") or {}).keys()) or (
+        coord_team_keys = _coords.team_keys() or (
             "android_core", "code_reviews", "general_announce", "teams_devices",
         )
-        if all(
-            str(teams_cfg.get(k) or "self").strip().lower() in ("self", "me", env.SELF_CHAT_ID)
-            for k in coord_team_keys
-        ):
-            redirect_teams = env.SELF_CHAT_ID
+        for k in coord_team_keys:
+            prod_entry = env.prod_teams_entry(k) or {}
+            if prod_entry.get("chat"):
+                prod_static_chats.add(str(prod_entry["chat"]).strip())
+            if prod_entry.get("channel"):
+                prod_static_channels.add(str(prod_entry["channel"]).strip())
+        for k, v in teams_cfg.items():
+            if k in ("bug_bash_updates", "announcement_cc_mode"):
+                continue
+            if k == "native_auth_dm":
+                dm_val = str(v or "").strip()
+                if dm_val and dm_val.lower() not in ("self", "me", "@owner", "resolved_engineer", "engineer", env.SELF_CHAT_ID):
+                    allowed_test_dm = dm_val
+                continue
+            if isinstance(v, dict):
+                c_val = str(v.get("chat") or "").strip()
+                ch_val = str(v.get("channel") or "").strip()
+                if c_val and c_val not in prod_static_chats:
+                    allowed_test_chats.add(c_val)
+                if ch_val and ch_val not in prod_static_channels:
+                    allowed_test_channels.add(ch_val)
+            elif isinstance(v, str):
+                s_val = v.strip()
+                if s_val.startswith("19:") and s_val not in prod_static_chats and s_val not in prod_static_channels:
+                    allowed_test_chats.add(s_val)
+        redirect_teams = env.SELF_CHAT_ID
 
     if tool == "workiq_send_email":
         to_list = list(payload["to"])
         cc_list = list(payload.get("cc") or [])
         bcc_list = list(payload.get("bcc") or [])
         subject = str(payload["subject"])
-        if redirect_emails:
+        if is_non_prod:
             allowed = {addr.casefold() for addr in redirect_emails}
-            if owner_email:
+            if owner_email and "@" in str(owner_email):
                 allowed.add(owner_email.strip().casefold())
             has_external = any(
                 str(addr).strip().casefold() not in allowed
                 for addr in (*to_list, *cc_list, *bcc_list)
             )
             if has_external:
+                if not redirect_emails:
+                    raise ValueError(
+                        f"Refusing to send outbound email in '{prof_name}' profile without a valid "
+                        "safe redirect target (set release owner_email)."
+                    )
                 to_list = list(redirect_emails)
                 cc_list = []
                 bcc_list = []
@@ -755,21 +794,20 @@ def send_notification(
             raise ValueError("workiq_send_chat_message requires chatId")
         raw_content = str(payload.get("content") or "")
         raw_mentions = payload.get("mentions")
-        prod_static_chats = {
-            str((env.prod_teams_entry(k) or {}).get("chat") or "").strip()
-            for k in ("android_core", "code_reviews")
-        }
         bb_mode = str((prof.get("teams") or {}).get("bug_bash_updates") or "bound_meeting").strip().lower()
+        blocked_meetings = {str(x).strip() for x in (blocked_meeting_chat_ids or ()) if x}
         is_bound_test_meeting_chat = (
             bb_mode in ("bound_meeting", "meeting")
             and chat_id.startswith("19:meeting_")
             and chat_id.endswith("@thread.v2")
             and chat_id not in prod_static_chats
+            and chat_id not in blocked_meetings
         )
         if (
             redirect_teams
             and not _is_self_target(chat_id, owner_email)
             and chat_id != redirect_teams
+            and chat_id not in allowed_test_chats
             and not is_bound_test_meeting_chat
         ):
             orig_chat = chat_id
@@ -806,7 +844,8 @@ def send_notification(
         else:
             ctype = "html"
             content = _markdown_to_teams_html(raw_text)
-        if redirect_teams and not _is_self_target(recipient, owner_email):
+        dm_allowed = bool(allowed_test_dm and recipient.casefold() == allowed_test_dm.casefold())
+        if redirect_teams and not _is_self_target(recipient, owner_email) and not dm_allowed:
             orig_recipient = recipient
             recipient = redirect_teams
             if "[TEST" not in content:
@@ -824,7 +863,8 @@ def send_notification(
 
     if tool == "microsoft_teams-SendMessageToChannel":
         raw_content = str(payload.get("content") or "")
-        if redirect_teams:
+        chan_id = str(payload.get("channelId") or "").strip()
+        if redirect_teams and (chan_id in prod_static_channels or chan_id not in allowed_test_channels):
             subj = str(payload.get("subject") or "").strip()
             banner = f"<p><b>[TEST → me (intended channel: {escape(str(payload.get('channelId')))}){' · ' + escape(subj) if subj else ''}]</b></p>"
             ctype = str(payload.get("contentType") or "html").lower()
@@ -854,11 +894,16 @@ def send_notification(
                 if addr not in attendees:
                     attendees.append(addr)
         subject = str(payload["subject"])
-        if redirect_emails:
+        if is_non_prod:
             allowed = {addr.casefold() for addr in redirect_emails}
-            if owner_email:
+            if owner_email and "@" in str(owner_email):
                 allowed.add(owner_email.strip().casefold())
             if any(str(addr).strip().casefold() not in allowed for addr in attendees):
+                if not redirect_emails:
+                    raise ValueError(
+                        f"Refusing to create calendar invite in '{prof_name}' profile without a valid "
+                        "safe redirect target (set release owner_email)."
+                    )
                 attendees = list(redirect_emails)
                 if not subject.startswith("[TEST"):
                     subject = f"{subj_prefix}{subject}"

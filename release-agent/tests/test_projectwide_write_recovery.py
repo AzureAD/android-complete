@@ -59,6 +59,7 @@ def test_every_real_writer_adapter_reaches_shared_authority(writer, monkeypatch,
         "distribute": "plan_distribution", "integ_prs_cmd": "integration_plan",
         "oneauth_pr_cmd": "oneauth_plan", "payload_wiki_cmd": "plan_payload_wiki",
         "signoff_cmd": "_plan_stage_start",
+        "china_cmd": "plan_china_store_email",
     }
     assert owner.name in planners, "A new adapter must exercise the shared lifecycle"
     monkeypatch.setattr(module, planners[owner.name], lambda *a, **kw: plan)

@@ -111,6 +111,15 @@ def execute(context: StepContext):
                 f"publish_notes_gate: pending approval for '{STAGE}' has no valid build/approval identity.",
                 links=_links(info),
             )
+        from orchestrator import environment as env_mod
+        if not env_mod.allow_prod_writes_in_test():
+            prof_name = env_mod.active_profile_name()
+            return Blocked(
+                f"publish_notes_gate: active_profile is '{prof_name}' — refusing to auto-approve "
+                f"production Release Orchestrator stage '{STAGE}' (build {build_id}). Switch to "
+                "`prod` profile (or set `allow_prod_writes_in_test: true` in `environment.local.yaml`).",
+                links=_links(info),
+            )
         sub_ok, sub_detail = context.effect.services.submit_pipeline_approval(
             target["org"], target["project"], approval_id, target["comment"],
         )

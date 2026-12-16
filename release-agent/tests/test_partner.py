@@ -240,6 +240,71 @@ def test_partner_china_stage_apks_preview_and_owner_approved_email(tmp_path, mon
     assert args_auto.func(args_auto) == 1
     assert "auto-approval is forbidden" in json.loads(capsys.readouterr().out)["error"]
 
+    # 4. Non-owner reviewer is rejected before authorization
+    args_non_owner = parser.parse_args([
+        "--runs-root", runs_root, "send-china-store-email", "--release", "china-test",
+        "--share-url", "https://1drv.ms/f/c/example-link", "--execute",
+        "--review-hash", out_prev["review_hash"], "--approved-by", "someone-else@microsoft.com",
+    ])
+    assert args_non_owner.func(args_non_owner) == 1
+    assert "release owner" in json.loads(capsys.readouterr().out)["error"]
+
+    # 5. Owner-approved --execute delivers email, persists valid schema (reloadable), and records done
+    from orchestrator import delivery_runner as DR
+    sent_calls = []
+    monkeypatch.setattr(
+        DR,
+        "call_mcp_tool",
+        lambda server, tool, payload, **_kw: (sent_calls.append((server, tool, payload)) or {"id": "mail-1"}),
+    )
+    args_exec = parser.parse_args([
+        "--runs-root", runs_root, "send-china-store-email", "--release", "china-test",
+        "--share-url", "https://1drv.ms/f/c/example-link", "--execute",
+        "--review-hash", out_prev["review_hash"], "--approved-by", "owner@microsoft.com",
+    ])
+    assert args_exec.func(args_exec) == 0
+    out_exec = json.loads(capsys.readouterr().out)
+    assert out_exec["ok"] is True and out_exec["review_hash"] == out_prev["review_hash"]
+    assert len(sent_calls) == 1 and sent_calls[0][0:2] == ("mail", "SendEmailWithAttachments")
+    assert sent_calls[0][2]["to"] == ["owner@microsoft.com"]
+
+    reloaded = C.load_state(runs_root, "china-test")
+    rec = reloaded.get_step("partner", "china")
+    assert rec.status == "done"
+    assert rec.execution is None
+    assert rec.data["share_url"] == "https://1drv.ms/f/c/example-link"
+    assert rec.data["last_write_review"]["hash"] == out_prev["review_hash"]
+    assert rec.data["last_write_review"]["approved_by"] == "owner@microsoft.com"
+    assert rec.data["last_write_review"]["approved_at"]
+
+    # 6. Transport failure settles execution as blocked (not stuck running)
+    st_fail = _active_step(
+        ReleaseState(release_id="china-fail", owner_email="owner@microsoft.com", ccd="2026-12-07"),
+        "partner", "china",
+    )
+    st_fail.pipeline_runs = {"final_auth": {"authenticator_build_id": "190967730", "authenticator_version": "6.2611.7583"}}
+    C.save_state(st_fail, runs_root, "china-fail")
+    args_prev2 = parser.parse_args([
+        "--runs-root", runs_root, "send-china-store-email", "--release", "china-fail",
+        "--share-url", "https://1drv.ms/f/c/example-link",
+    ])
+    assert args_prev2.func(args_prev2) == 0
+    prev2 = json.loads(capsys.readouterr().out)
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("SMTP transport error")
+
+    monkeypatch.setattr(DR, "call_mcp_tool", _boom)
+    args_fail = parser.parse_args([
+        "--runs-root", runs_root, "send-china-store-email", "--release", "china-fail",
+        "--share-url", "https://1drv.ms/f/c/example-link", "--execute",
+        "--review-hash", prev2["review_hash"], "--approved-by", "owner@microsoft.com",
+    ])
+    assert args_fail.func(args_fail) == 1
+    assert "Failed to send CodeNGo email" in json.loads(capsys.readouterr().out)["error"]
+    reloaded_fail = C.load_state(runs_root, "china-fail")
+    assert reloaded_fail.get_step("partner", "china").status == "blocked"
+
 
 def test_partner_attestation_steps_emit_needs_human_attest():
     from orchestrator.outcomes import NeedsHuman

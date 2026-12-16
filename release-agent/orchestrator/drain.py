@@ -1557,7 +1557,7 @@ def _drain_auto_external_writes(
     """
     import contextlib
     import io
-    from orchestrator import cli as cli_mod
+    from orchestrator import cli as cli_mod, environment as env_mod
     from orchestrator.step_runner import AUTO_APPROVED_WRITE_COMMANDS
     from tools.progress_log import emit_progress
 
@@ -1584,6 +1584,22 @@ def _drain_auto_external_writes(
             continue
 
         attempted_keys.add(step.key)
+        if (
+            step.write_command in env_mod.UNSANDBOXED_PROD_AUTO_WRITES
+            and not env_mod.allow_prod_writes_in_test(config_path)
+        ):
+            prof_name = env_mod.active_profile_name(config_path)
+            msg = (
+                f"{step.id}: active_profile is '{prof_name}' — refusing unattended auto-execution of "
+                f"production writer '{step.write_command}'. Switch to `prod` profile (or set "
+                "`allow_prod_writes_in_test: true` in `environment.local.yaml`) to execute."
+            )
+            act = orch.fail_step(step.phase_id, step.id, msg)
+            C.save_state(st, runs_root, release)
+            C.log_actions(C.elog(runs_root, release), [act], state=st)
+            st, orch = C.load_orch(runs_root, release, config_path)
+            progressed = True
+            continue
         verb = "Resuming & reconciling" if rec.status == "in_flight" else "Auto-executing"
         emit_progress(f"{verb} {step.key} ({step.write_command})…")
         argv = [

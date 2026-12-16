@@ -337,6 +337,33 @@ def test_test_profile_wire_guard_redirects_all_channels(monkeypatch):
     )
     assert calls[-1][0:2] == ("teams", "SendMessageToSelf")
 
+    # Fail-closed: under test profile, missing owner_email MUST refuse external email/calendar instead of leaking
+    import pytest
+    with pytest.raises(ValueError, match="without a valid safe redirect target"):
+        agency_mcp.send_notification(
+            "workiq_send_email",
+            {"to": ["authsdkrelease@microsoft.com"], "subject": "Leak", "body": "<p>x</p>", "isHtml": True},
+            owner_email=None,
+            mcp_caller=caller,
+        )
+    with pytest.raises(ValueError, match="without a valid safe redirect target"):
+        agency_mcp.send_notification(
+            "workiq_create_event",
+            {"subject": "Leak", "attendees": ["androididentity@microsoft.com"], "start": "2026-11-26T10:00:00", "end": "2026-11-26T11:00:00"},
+            owner_email=None,
+            mcp_caller=caller,
+        )
+
+    # Blocked prod-originated meeting chat MUST redirect to self-chat under test profile
+    agency_mcp.send_notification(
+        "workiq_send_chat_message",
+        {"chatId": "19:meeting_PROD_BUGBASH@thread.v2", "content": "<p>Update</p>", "contentType": "html"},
+        owner_email="pedroro@microsoft.com",
+        mcp_caller=caller,
+        blocked_meeting_chat_ids={"19:meeting_PROD_BUGBASH@thread.v2"},
+    )
+    assert calls[-1][0:2] == ("teams", "SendMessageToSelf")
+
 
 def test_agency_kusto_and_icm_direct_python_helpers():
     """Verify `query_kusto` and `inspect_icm_oncall` normalize real Agency MCP JSON payloads."""

@@ -750,7 +750,10 @@ def query_broker_health(
         "| order by shareDeltaPp desc\n"
         "| take 10\n"
     )
-    ok_mov, mov_rows, _ = query_fn(cluster, db, movers_kql, timeout=timeout)
+    ok_mov, mov_rows, err_mov = query_fn(cluster, db, movers_kql, timeout=timeout)
+    partial_errors: list[str] = []
+    if not ok_mov:
+        partial_errors.append(f"error movers ({err_mov or 'query failed'})")
     top_movers = [
         {
             "error_code": str(r.get("error_code") or ""),
@@ -818,8 +821,12 @@ def query_broker_health(
             "| mv-expand LatencyLabels to typeof(string), LatencyMs = LatencyValues to typeof(long)\n"
             "| project broker_version, Percentile = LatencyLabels, LatencyMs\n"
         )
-        ok_fl, fl_rows, _ = query_fn(cluster, db, fleet_kql, timeout=timeout)
-        ok_lt, lt_rows, _ = query_fn(cluster, db, lat_kql, timeout=timeout)
+        ok_fl, fl_rows, err_fl = query_fn(cluster, db, fleet_kql, timeout=timeout)
+        ok_lt, lt_rows, err_lt = query_fn(cluster, db, lat_kql, timeout=timeout)
+        if not ok_fl:
+            partial_errors.append(f"fleet reliability ({err_fl or 'query failed'})")
+        if not ok_lt:
+            partial_errors.append(f"fleet latency ({err_lt or 'query failed'})")
         if ok_fl or ok_lt:
             fl_by = {str(r.get("broker_version") or "").strip(): r for r in (fl_rows if ok_fl else [])}
             cf = fl_by.get(bver) or {}
@@ -875,6 +882,7 @@ def query_broker_health(
 
     anomalies = [k for k in host_kpis if k["verdict"] == "anomaly"]
     watches = [k for k in host_kpis if k["verdict"] == "watch"]
+    partial_err = "; ".join(partial_errors)
     return {
         "status": "ok",
         "package_name": pkg,
@@ -890,6 +898,7 @@ def query_broker_health(
         "fleet": fleet_out,
         "anomaly_count": len(anomalies),
         "watch_count": len(watches),
+        **({"partial_error": partial_err} if partial_err else {}),
     }
 
 

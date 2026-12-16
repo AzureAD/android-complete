@@ -80,6 +80,76 @@ def _build_plan(
     return plan, email_desc
 
 
+def _stage_for_state(state, orch) -> tuple[str, str, dict[str, Any]]:
+    final_auth = (state.pipeline_runs or {}).get("final_auth") or {}
+    build_id = str(final_auth.get("authenticator_build_id") or "").strip()
+    app_ver = str(final_auth.get("authenticator_version") or "").strip()
+    if not build_id or not app_ver:
+        raise ValueError("Missing final Authenticator build/version in `pipeline_runs.final_auth`.")
+    staged = CD.stage_china_apks(
+        build_id,
+        app_ver,
+        release_date=orch.now_local.date().isoformat(),
+    )
+    if not staged.get("ok"):
+        raise ValueError(
+            f"Could not stage signed APKs for build #{build_id}: {staged.get('detail')}"
+        )
+    return build_id, app_ver, staged
+
+
+def plan_china_store_email(orch, args, *, config_path: str | None = None) -> W.WritePlan:
+    """Build the deterministic reviewed `WritePlan` for `send-china-store-email`."""
+    share_url = str(getattr(args, "share_url", None) or "").strip()
+    if not share_url:
+        raise ValueError(
+            "Pass `--share-url <https://...>` (OneDrive 'Anyone can view' link) to preview and send the CodeNGo email."
+        )
+    if not share_url.lower().startswith("https://"):
+        raise ValueError("`--share-url` must start with `https://`.")
+    _build_id, _app_ver, staged = _stage_for_state(orch.state, orch)
+    eff_cfg = config_path or getattr(args, "config", None) or C.DEFAULT_CONFIG
+    plan, _ = _build_plan(
+        orch.state,
+        share_url=share_url,
+        staged=staged,
+        config_path=eff_cfg,
+    )
+    return plan
+
+
+def _email_from_plan(state, plan: W.WritePlan) -> dict[str, Any]:
+    """Reconstruct the exact outbound email payload from the reviewed `WritePlan`."""
+    op = plan.operations[0]
+    params = dict(plan.parameters)
+    target = dict(op.target)
+    content = dict(op.content)
+    month_year = schedule.target_month_label(state) or str(state.release_id)
+    app_ver = str(params.get("app_version") or "").strip()
+    share_url = str(params.get("share_url") or content.get("share_url") or "").strip()
+    apks = [dict(a) for a in (content.get("apks") or ()) if isinstance(a, dict)]
+    subject = str(content.get("subject") or "").strip()
+    default_subj, html_body = china_step.compose_china_email(
+        month_year=month_year,
+        app_version=app_ver,
+        share_url=share_url,
+        apks=apks,
+        owner_name=state.owner_name or state.owner_email,
+        subject_prefix="",
+    )
+    return {
+        "to": list(target.get("to") or ()),
+        "cc": list(target.get("cc") or ()),
+        "subject": subject or default_subj,
+        "html": html_body,
+        "share_url": share_url,
+        "app_version": app_ver,
+        "build_id": str(params.get("build_id") or "").strip(),
+        "drop_dir": str(params.get("drop_dir") or "").strip(),
+        "apk_count": len(apks),
+    }
+
+
 def cmd_send_china_store_email(args) -> int:
     def _emit(payload: dict[str, Any], code: int = 0) -> int:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -91,43 +161,13 @@ def cmd_send_china_store_email(args) -> int:
 
     with C.state_lock(args.runs_root, args.release):
         st, orch = C.load_orch(args.runs_root, args.release, args.config)
-        final_auth = (st.pipeline_runs or {}).get("final_auth") or {}
-        build_id = str(final_auth.get("authenticator_build_id") or "").strip()
-        app_ver = str(final_auth.get("authenticator_version") or "").strip()
-        if not build_id or not app_ver:
-            return _emit(
-                {"error": "Missing final Authenticator build/version in `pipeline_runs.final_auth`."},
-                1,
-            )
 
-        staged = CD.stage_china_apks(
-            build_id,
-            app_ver,
-            release_date=orch.now_local.date().isoformat(),
-        )
-        if not staged.get("ok"):
-            return _emit(
-                {
-                    "error": f"Could not stage signed APKs for build #{build_id}: {staged.get('detail')}",
-                    "staged_drop": staged,
-                },
-                1,
-            )
-
-        # Stage-only preview when share_url hasn't been pasted yet.
-        if not share_url:
-            if args.execute:
-                return _emit(
-                    {
-                        "error": (
-                            f"Signed APKs are staged at `{staged['drop_dir']}`. Upload that folder to "
-                            "OneDrive (authapp@outlook.com -> APK Drops) and pass `--share-url <https://...>` "
-                            "to preview and send the CodeNGo email."
-                        ),
-                        "staged_drop": staged,
-                    },
-                    1,
-                )
+        # Stage-only preview when share_url hasn't been pasted yet and --execute is not requested.
+        if not args.execute and not share_url:
+            try:
+                _build_id, _app_ver, staged = _stage_for_state(st, orch)
+            except ValueError as exc:
+                return _emit({"error": str(exc)}, 1)
             return _emit(
                 {
                     "command": "send-china-store-email",
@@ -148,14 +188,17 @@ def cmd_send_china_store_email(args) -> int:
                 0,
             )
 
-        plan, email_desc = _build_plan(
-            st,
-            share_url=share_url,
-            staged=staged,
-            config_path=args.config,
-        )
-
         if not args.execute:
+            try:
+                _build_id, _app_ver, staged = _stage_for_state(st, orch)
+                plan, email_desc = _build_plan(
+                    st,
+                    share_url=share_url,
+                    staged=staged,
+                    config_path=args.config,
+                )
+            except ValueError as exc:
+                return _emit({"error": str(exc)}, 1)
             prev = W.preview(orch, PHASE, STEP, plan)
             return _emit(
                 {
@@ -174,19 +217,34 @@ def cmd_send_china_store_email(args) -> int:
                 0,
             )
 
-        if args.auto_approve:
+        if getattr(args, "auto_approve", False):
             return _emit(
                 {"error": "send-china-store-email: auto-approval is forbidden; owner confirmation required."},
                 1,
             )
 
-        try:
-            auth = W.authorize(args, orch, PHASE, STEP, lambda: plan)
-        except Exception as exc:  # noqa: BLE001
-            return _emit({"error": str(exc)}, 1)
-        review_hash = auth.review_hash
+        owner = str(st.owner_email or "").strip().casefold()
+        reviewer = str(getattr(args, "approved_by", None) or "").strip().casefold()
+        if not owner or reviewer != owner:
+            return _emit(
+                {"error": f"send-china-store-email must be approved by the release owner ({st.owner_email})."},
+                1,
+            )
 
-        logical_id = f"partner-china-email:{st.release_id}:{review_hash.split(':')[-1][:12]}"
+        try:
+            auth = W.authorize(
+                args,
+                orch,
+                PHASE,
+                STEP,
+                lambda: plan_china_store_email(orch, args, config_path=args.config),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _emit({"error": str(exc), "permission_to_execute": False}, 1)
+
+        approved_hash = str(args.review_hash or "")
+        email_desc = _email_from_plan(st, auth.plan)
+        logical_id = f"partner-china-email:{st.release_id}:{approved_hash.split(':')[-1][:12]}"
         scope = {
             "kind": "phase",
             "phase": PHASE,
@@ -204,60 +262,78 @@ def cmd_send_china_store_email(args) -> int:
         desc = D.descriptor(st, logical_id, scope, "workiq_send_email", mail_payload)
         C.save_state(st, args.runs_root, args.release)
 
-    from orchestrator.delivery_runner import deliver_descriptor_items
+        from orchestrator.delivery_runner import deliver_descriptor_items
 
-    results = deliver_descriptor_items(
-        args.runs_root,
-        args.release,
-        args.config,
-        [desc],
-        executor=args.executor or "release-owner",
-        as_of=orch.now_local,
-    )
-    res0 = results[0] if results else {}
-    if res0.get("status") != "done":
-        return _emit(
-            {
-                "error": f"Failed to send CodeNGo email: {res0.get('error') or res0.get('status', 'unknown')}",
-                "delivery": res0,
-            },
-            1,
+        results = deliver_descriptor_items(
+            args.runs_root,
+            args.release,
+            args.config,
+            [desc],
+            executor=getattr(args, "executor", None) or str(args.approved_by or "release-owner"),
+            as_of=orch.now_local,
         )
-
-    with C.state_lock(args.runs_root, args.release):
+        res0 = results[0] if results else {}
+        status_delivery = res0.get("status")
         st2, orch2 = C.load_orch(args.runs_root, args.release, args.config)
+        if status_delivery not in ("done", "already_sent"):
+            err_msg = (
+                f"Failed to send CodeNGo email: {res0.get('error') or res0.get('reason') or status_delivery or 'unknown'}"
+            )
+            orch2.record_external_step(
+                PHASE,
+                STEP,
+                "attention",
+                err_msg,
+                execution_id=auth.execution_id,
+            )
+            C.save_state(st2, args.runs_root, args.release)
+            return _emit(
+                {
+                    "error": err_msg,
+                    "delivery": res0,
+                    "permission_to_execute": False,
+                },
+                2 if status_delivery == "uncertain" else 1,
+            )
+
+        eff_share_url = email_desc["share_url"]
+        app_ver = email_desc["app_version"]
+        build_id = email_desc["build_id"]
         note = (
-            f"Staged {len(staged['apks'])} signed APKs ({app_ver}) and emailed CodeNGo "
+            f"Staged {email_desc['apk_count']} signed APKs ({app_ver}) and emailed CodeNGo "
             f"({', '.join(email_desc['to'])}) with share link."
         )
-        act = orch2.record_external_step(
+        orch2.record_external_step(
             PHASE,
             STEP,
-            "done",
+            "pass",
             note,
             execution_id=auth.execution_id,
             links=[
-                {"name": "China Share Link", "url": share_url},
+                {"name": "China Share Link", "url": eff_share_url},
                 {"name": "China OneDrive", "url": coords.link("china_onedrive")},
             ],
             data={
-                "drop_dir": staged["drop_dir"],
-                "share_url": share_url,
+                "drop_dir": email_desc["drop_dir"],
+                "share_url": eff_share_url,
                 "app_version": app_ver,
                 "build_id": build_id,
                 "to": email_desc["to"],
                 "cc": email_desc["cc"],
                 "subject": email_desc["subject"],
-                "apk_count": len(staged["apks"]),
-                "last_write_review": {
-                    "execution_id": auth.execution_id,
-                    "hash": review_hash,
-                    "approved_by": auth.approved_by,
-                },
+                "apk_count": email_desc["apk_count"],
             },
         )
         C.save_state(st2, args.runs_root, args.release)
-        C.elog(args.runs_root, args.release).log("china_store_email_sent", **act)
+        C.elog(args.runs_root, args.release).log(
+            "china_store_email_sent",
+            phase=PHASE,
+            step=STEP,
+            review_hash=approved_hash,
+            share_url=eff_share_url,
+            to=email_desc["to"],
+            cc=email_desc["cc"],
+        )
 
     return _emit(
         {
@@ -266,9 +342,9 @@ def cmd_send_china_store_email(args) -> int:
             "release": args.release,
             "phase": PHASE,
             "step": STEP,
-            "review_hash": review_hash,
-            "drop_dir": staged["drop_dir"],
-            "share_url": share_url,
+            "review_hash": approved_hash,
+            "drop_dir": email_desc["drop_dir"],
+            "share_url": eff_share_url,
             "to": email_desc["to"],
             "cc": email_desc["cc"],
             "subject": email_desc["subject"],

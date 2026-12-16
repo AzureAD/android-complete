@@ -183,7 +183,7 @@ def cmd_retrigger_rc(args):
     calls ADO `PATCH .../stages/TriggerRC` (`forceRetryAllJobs=true`), and starts a fresh audited
     `orchestrator_health` attempt so downstream MRWP/Authenticator steps automatically track `RC<N+1>`.
     """
-    from orchestrator import diagnosis as DIAG
+    from orchestrator import diagnosis as DIAG, write_review as W
     from tools import pipelines as P
 
     as_json = bool(getattr(args, "json", False))
@@ -244,16 +244,26 @@ def cmd_retrigger_rc(args):
         if det_legs else None
     )
 
+    expected_hash = W.digest({
+        "command": "retrigger-rc",
+        "release": rid,
+        "orchestrator_build_id": str(info["build_id"]),
+        "stage_id": str(info["stage_id"]),
+        "current_rc": cur_rc,
+        "next_rc": next_rc,
+    })
+
     if not getattr(args, "confirm", False):
         ack_flag = " --acknowledge-sibling-blockers" if det_legs else ""
         reason_hint = (getattr(args, "reason", "") or "").strip() or f"Trigger RC{next_rc} across ECS and Local"
         confirm_cmd = (
             f"python -m orchestrator.cli retrigger-rc --release {rid} "
-            f"--reason \"{reason_hint}\"{ack_flag} --confirm"
+            f"--reason \"{reason_hint}\" --review-hash {expected_hash}{ack_flag} --confirm"
         )
         payload = {
             "preview": True,
             "permission_to_execute": False,
+            "review_hash": expected_hash,
             "release": rid,
             "orchestrator_build_id": info["build_id"],
             "orchestrator_url": info["build_url"],
@@ -274,6 +284,14 @@ def cmd_retrigger_rc(args):
             f"  Re-run to execute: {confirm_cmd}"
         )
         return _out(payload, txt, 0)
+
+    if st.halt or st.cancellation:
+        err = "Release is halted or cancelled; resume before re-triggering RC testing."
+        return _out({"error": err, "permission_to_execute": False}, f"⛔ {err}", 1)
+    provided_hash = str(getattr(args, "review_hash", None) or "").strip()
+    if provided_hash and provided_hash != expected_hash:
+        err = "retrigger-rc review hash is stale; re-run preview before confirming."
+        return _out({"error": err, "permission_to_execute": False}, f"⛔ {err}", 1)
 
     reason = (getattr(args, "reason", "") or "").strip()
     if not reason:
@@ -383,6 +401,7 @@ def register(sub):
         action="store_true",
         help="Confirm any previously diagnosed deterministic sibling blockers have been resolved externally",
     )
+    rr.add_argument("--review-hash", default=None, help="Optional exact sha256 digest from retrigger-rc preview")
     rr.add_argument("--confirm", action="store_true", help="Execute the stage retry in ADO (omit for read-only preview)")
     rr.add_argument("--json", action="store_true", help="Emit structured JSON output")
     rr.set_defaults(func=cmd_retrigger_rc)

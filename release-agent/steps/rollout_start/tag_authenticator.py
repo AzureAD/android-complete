@@ -141,6 +141,16 @@ def _apply_target(context, target):
         return Done(f"[dry-run] Would tag {repository['name']} commit {commit[:8]} as '{tag}' "
                     f"(no write).", links=links)
 
+    from orchestrator import environment as env_mod
+    if not env_mod.allow_prod_writes_in_test():
+        prof_name = env_mod.active_profile_name()
+        return Blocked(
+            f"tag_authenticator: active_profile is '{prof_name}' — refusing to push lightweight "
+            f"git tag '{tag}' to production repo {repository['name']}. Switch to `prod` profile, "
+            "set step `dry_run: true`, or set `allow_prod_writes_in_test: true` in `environment.local.yaml`.",
+            links=links,
+        )
+
     # 3) create the lightweight tag (idempotent)
     ok, res, detail = context.effect.services.create_lightweight_tag(
         repository["org"],

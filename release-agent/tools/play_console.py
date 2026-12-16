@@ -410,9 +410,11 @@ def _match_release_summary(releases: list[dict[str, Any]], version_name: str | N
         return None
     if version_name:
         needle = str(version_name).strip()
-        for rel in releases:
-            if needle and needle in str(rel.get("releaseName") or ""):
-                return rel
+        if needle:
+            for rel in releases:
+                if needle in str(rel.get("releaseName") or ""):
+                    return rel
+            return None
     return releases[0]
 
 
@@ -455,9 +457,13 @@ def fetch_track_release_status(
                 "lifecycle_state": None,
                 "release_name": None,
                 "version_codes": [],
-                "user_fraction": None,
+                "user_fraction_pct": None,
                 "baseline_release_name": None,
                 "baseline_version_codes": [],
+                "version_matched": not bool(str(version_name or "").strip()),
+                "available_releases": [
+                    str(r.get("releaseName") or "") for r in releases[:5] if r.get("releaseName")
+                ],
             },
             "",
         )
@@ -489,6 +495,7 @@ def fetch_track_release_status(
             "user_fraction_pct": user_frac_val,
             "baseline_release_name": base_rel.get("releaseName") if isinstance(base_rel, dict) else None,
             "baseline_version_codes": _extract_version_codes(base_rel),
+            "version_matched": True,
         },
         "",
     )
@@ -585,9 +592,11 @@ def fetch_vitals_rates(
     if anr_code != 200 or not isinstance(anr_body, dict):
         return (anr_code, None, anr_detail)
 
-    crash_code, crash_body, _ = _query_metric(
+    crash_code, crash_body, crash_detail = _query_metric(
         "crashRateMetricSet", ["crashRate", "userPerceivedCrashRate"], end_d
     )
+    if crash_code != 200 or not isinstance(crash_body, dict):
+        return (crash_code, None, f"crashRateMetricSet failed ({crash_detail or f'HTTP {crash_code}'})")
 
     def _latest_metrics(resp: dict[str, Any] | None) -> dict[str, Any]:
         rows = (resp or {}).get("rows") or []
@@ -898,6 +907,20 @@ def collect_play_signals(
             "ticket_url": OSGS_TICKET_URL,
         }
 
+    if t_code == 200 and isinstance(t_data, dict) and t_data.get("version_matched") is False:
+        avail = ", ".join(t_data.get("available_releases") or ()) or "none"
+        return {
+            "status": "version_not_found",
+            "error_kind": "track_mismatch",
+            "track": track,
+            "version_matched": False,
+            "available_releases": list(t_data.get("available_releases") or ()),
+            "detail": (
+                f"Release '{version_name}' was not found on Google Play '{track}' track "
+                f"(visible releases: {avail}). Refusing to monitor a prior release as a substitute."
+            ),
+        }
+
     v_codes = (t_data or {}).get("version_codes") or None
     v_code, v_data, v_detail = fetch_vitals_rates(
         pkg,
@@ -927,6 +950,8 @@ def collect_play_signals(
     out: dict[str, Any] = {
         "status": "ok",
         "track": track,
+        "track_status": "ok" if t_code == 200 else (t_detail or f"HTTP {t_code}"),
+        "version_matched": bool((t_data or {}).get("version_matched", True)),
         "release_name": (t_data or {}).get("release_name"),
         "lifecycle_state": (t_data or {}).get("lifecycle_state"),
         "user_fraction_pct": (t_data or {}).get("user_fraction_pct"),
@@ -968,7 +993,7 @@ def collect_play_signals(
                 if set(prod_codes) != set(v_codes or ()):
                     base_codes = prod_codes
                     base_rel_name = p_data.get("release_name")
-        anr_iss_code, anr_issues, _ = fetch_error_issues(
+        anr_iss_code, anr_issues, anr_iss_detail = fetch_error_issues(
             pkg,
             token,
             issue_type="ANR",
@@ -978,7 +1003,7 @@ def collect_play_signals(
             timeout=timeout,
             http_fn=http_fn,
         )
-        crash_iss_code, crash_issues, _ = fetch_error_issues(
+        crash_iss_code, crash_issues, crash_iss_detail = fetch_error_issues(
             pkg,
             token,
             issue_type="CRASH",
@@ -988,6 +1013,12 @@ def collect_play_signals(
             timeout=timeout,
             http_fn=http_fn,
         )
+        iss_errs = [
+            f"{lbl}: {det or f'HTTP {code_i}'}"
+            for lbl, code_i, det in (("ANR", anr_iss_code, anr_iss_detail), ("CRASH", crash_iss_code, crash_iss_detail))
+            if code_i != 200
+        ]
+        out["error_issues_status"] = "ok" if not iss_errs else "; ".join(iss_errs)
         out["top_anr_issues"] = anr_issues if anr_iss_code == 200 else []
         out["top_crash_issues"] = crash_issues if crash_iss_code == 200 else []
         out["new_issue_count"] = sum(

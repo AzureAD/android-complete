@@ -3639,6 +3639,19 @@ export class ReleasesController {
             ? `<div class="inline-error" style="margin-bottom:8px">Gate threshold blocked — explicit override + comment required.</div>`
             : '';
 
+        const isExternalAdoGate = step.approval_command === 'approve-orchestrator-gate';
+        const gatePreviewHtml = isExternalAdoGate && cachedPreview
+          ? `<div class="preview-box" style="margin-top:8px">
+              <div><strong>ADO Gate Target Preview</strong></div>
+              <div style="font-size:12px;color:var(--text-secondary);margin-top:4px">
+                Build <code>#${escapeHtml(String(cachedPreview.request?.build_id || cachedPreview.build_id || '—'))}</code> ·
+                Stage <code>${escapeHtml(String(cachedPreview.request?.stage || cachedPreview.stage || step.id))}</code> ·
+                Approval ID <code>${escapeHtml(String(cachedPreview.request?.approval_id || '—'))}</code>
+              </div>
+              ${reviewHash ? `<div style="font-size:11px;color:var(--text-muted);margin-top:4px">Review hash: <code>${escapeHtml(reviewHash.slice(0, 24))}…</code></div>` : ''}
+            </div>`
+          : '';
+
         specificControlsHtml = `
           <div>
             <div class="field-label">Approval Gate Decision</div>
@@ -3652,10 +3665,16 @@ export class ReleasesController {
                   </label>`
                 : ''
             }
+            ${gatePreviewHtml}
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+              ${
+                isExternalAdoGate
+                  ? `<button type="button" class="btn btn-primary" data-step-preview-gate="1">👁 Preview ADO Gate</button>`
+                  : ''
+              }
               <button type="button" class="btn btn-success" data-step-approve-gate="1" data-review-hash="${escapeHtml(
                 reviewHash
-              )}">
+              )}"${isExternalAdoGate && !reviewHash ? ' disabled title="Click Preview ADO Gate first to lock exact build & approval hash"' : ''}>
                 ✓ Approve Gate
               </button>
               <button type="button" class="btn btn-danger" data-step-deny-gate="1">✖ Deny Gate</button>
@@ -6203,7 +6222,7 @@ export class ReleasesController {
           showToast(prev?.error || 'Could not prepare pipeline 444678 queue parameters', 'danger', 5000);
           return;
         }
-        const { pipeline_def, branch, apk_build_id, apk_build_number } = prev.preview;
+        const { pipeline_def, branch, apk_build_id, apk_build_number, review_hash } = prev.preview;
         const confirmed = window.confirm(
           `Queue Authenticator Post-Build UI Tests (pipeline ${pipeline_def})?\n\n` +
             `Branch: ${branch}\n` +
@@ -6213,7 +6232,7 @@ export class ReleasesController {
         if (!confirmed) return;
         await this.runAction(
           'queue_auth_ui_tests',
-          { confirm: true },
+          { confirm: true, review_hash },
           `Queued Authenticator UI Tests (444678) for RC APK ${apk_build_number}`,
           { triggerBtn: queueAuthUiBtn, busyLabel: 'Queueing pipeline 444678…' }
         );

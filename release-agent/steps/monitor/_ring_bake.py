@@ -406,6 +406,42 @@ def _evaluate_signals(
                 "source": "play_console",
                 "detail": f"{revs.get('low_star_count')} recent 1–2★ Play Store reviews matched this version.",
             })
+        # Fail closed on partial Play Console sub-API failures so Day-2 never auto-completes unverified.
+        vitals_st = play.get("vitals_status")
+        if vitals_st not in (None, "ok"):
+            degraded.append({
+                "key": "play_console_vitals",
+                "source": "play_console",
+                "detail": f"Play Developer Reporting Vitals failed ({vitals_st})",
+                "hint": "Verify Play Developer Reporting API access & MSFT VPN before advancing.",
+                "error_kind": "vpn_or_auth" if "permission" in str(vitals_st).lower() or "403" in str(vitals_st) else "unavailable",
+            })
+        track_st = play.get("track_status")
+        if track_st not in (None, "ok"):
+            degraded.append({
+                "key": "play_console_track",
+                "source": "play_console",
+                "detail": f"Play Publisher track status failed ({track_st})",
+                "hint": "Verify Play Publisher API access & MSFT VPN before advancing.",
+                "error_kind": "unavailable",
+            })
+        if play.get("version_matched") is False:
+            degraded.append({
+                "key": "play_console_version_mismatch",
+                "source": "play_console",
+                "detail": f"Release '{app_ver}' was not matched on Google Play '{play_track}' track.",
+                "hint": "Confirm the release has published to this Play track before relying on vitals.",
+                "error_kind": "track_mismatch",
+            })
+        err_iss_st = play.get("error_issues_status")
+        if err_iss_st not in (None, "ok"):
+            degraded.append({
+                "key": "play_console_error_issues",
+                "source": "play_console",
+                "detail": f"Play errorIssues:search partially failed ({err_iss_st})",
+                "hint": "Retry signal refresh so net-new ANR/Crash clusters are checked.",
+                "error_kind": "unavailable",
+            })
     else:
         err_kind = str(play.get("error_kind") or "")
         hint = (
@@ -454,6 +490,13 @@ def _evaluate_signals(
                     "source": "kusto_auth",
                     "detail": f"Authenticator {name}: {sc.get('current_pct')}% vs {sc.get('baseline_pct')}% ({sc.get('delta_pp')} pp).",
                 })
+        if auth_health.get("partial_error"):
+            degraded.append({
+                "key": "kusto_auth_partial",
+                "source": "kusto",
+                "detail": f"Authenticator Kusto MV query partially failed ({auth_health['partial_error']})",
+                "hint": "Retry Kusto signals so all 13 Authenticator scenarios report cleanly before Day-2 completion.",
+            })
     else:
         degraded.append({
             "key": "kusto_auth_health",
@@ -487,6 +530,13 @@ def _evaluate_signals(
                     "source": "kusto_broker",
                     "detail": f"Broker {lbl}: {kpi.get('current_pct')}% vs {kpi.get('baseline_pct')}% ({kpi.get('delta_pp')} pp).",
                 })
+        if broker_health.get("partial_error"):
+            degraded.append({
+                "key": "kusto_broker_partial",
+                "source": "kusto",
+                "detail": f"Broker Kusto MV query partially failed ({broker_health['partial_error']})",
+                "hint": "Retry Kusto signals so Broker error movers and fleet metrics report cleanly.",
+            })
     else:
         degraded.append({
             "key": "kusto_broker_health",
@@ -595,11 +645,12 @@ def _format_pulse_summary(
 def _compact_play_summary(play: dict[str, Any]) -> dict[str, Any]:
     """Compact Play summary for `release-state.json` (full lists live in the snapshot/HTML)."""
     keys = (
-        "status", "error_kind", "track", "release_name", "lifecycle_state",
+        "status", "error_kind", "track", "track_status", "version_matched",
+        "release_name", "lifecycle_state",
         "user_fraction_pct", "freshness_end_date", "anr_rate_pct",
         "user_perceived_anr_rate_pct", "crash_rate_pct", "user_perceived_crash_rate_pct",
         "baseline_anr_rate_pct", "baseline_crash_rate_pct", "slow_start_rate_pct",
-        "new_issue_count", "vitals_status", "detail",
+        "new_issue_count", "vitals_status", "error_issues_status", "detail",
     )
     out = {k: play[k] for k in keys if k in play}
     revs = play.get("reviews")

@@ -1170,6 +1170,104 @@ def test_console_rpc_retry_step_dispatches_auto_write_without_task_error(monkeyp
         assert "task" not in calls[0]
 
 
+def test_console_rpc_approve_gate_and_queue_auth_ui_enforce_review_hash_and_halt(monkeypatch):
+    """Checked-write enforcement:
+      1. `approve_gate` for `approve-orchestrator-gate` refuses missing `review_hash` (never auto-forges).
+      2. `queue_auth_ui_tests` refuses halted releases and missing/mismatched `review_hash`.
+      3. `deliver_one_step` refuses `requires_approval=True` notification step when `approved=False`.
+    """
+    from types import SimpleNamespace
+    from orchestrator import delivery_runner as DR
+    from tools import pipelines as P
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(console_rpc, "_invoke_cli_json", lambda argv: (calls.append(list(argv)) or (0, {"ok": True})))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        st = _signed_state(release_id="2026-12-07", ccd="2026-12-07")
+        st.versions = {"authenticator": "release/2026/12/08"}
+        st.pipeline_runs = {
+            "rcs": [{
+                "rc": 1,
+                "auth": {"build": {"run_id": "190123", "build_number": "6.2612.8000"}},
+            }]
+        }
+        C.save_state(st, tmp, "2026-12-07")
+
+        # 1. Orchestrator gate without review_hash MUST be rejected (no auto-preview-and-execute)
+        no_hash = console_rpc.handle_rpc(
+            "approve_gate",
+            {"release": "2026-12-07", "phase": "finalize", "step": "remove_rc_tags_gate"},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert no_hash["ok"] is False
+        assert "review_hash" in no_hash["error"]
+        assert calls == []
+
+        # 2. queue_auth_ui_tests preview returns review_hash; confirm without matching hash fails before ADO write
+        queued = []
+        monkeypatch.setattr(P, "queue_auth_ui_tests", lambda *a, **kw: (queued.append(a) or (True, {"run_id": 999, "url": "https://x", "branch": "refs/heads/working-release/2026/12/08", "apk_build_number": "6.2612.8000"}, "")))
+        prev = console_rpc.handle_rpc(
+            "queue_auth_ui_tests",
+            {"release": "2026-12-07", "confirm": False},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert prev["ok"] is True and prev["preview"]["review_hash"].startswith("sha256:")
+
+        bad_confirm = console_rpc.handle_rpc(
+            "queue_auth_ui_tests",
+            {"release": "2026-12-07", "confirm": True},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert bad_confirm["ok"] is False and "review_hash" in bad_confirm["error"]
+        assert queued == []
+
+        # Halted release refuses queue_auth_ui_tests even with valid review_hash
+        st.halt = {"reason": "Emergency halt", "at": "2026-12-10T00:00:00+00:00"}
+        C.save_state(st, tmp, "2026-12-07")
+        halted_res = console_rpc.handle_rpc(
+            "queue_auth_ui_tests",
+            {"release": "2026-12-07", "confirm": True, "review_hash": prev["preview"]["review_hash"]},
+            runs_root=tmp,
+            config_path=CONFIG,
+        )
+        assert halted_res["ok"] is False and "halted" in halted_res["error"].lower()
+        assert queued == []
+
+        # 3. deliver_one_step enforces `approved=True` when `definition.requires_approval` is True
+        import pytest
+        st.halt = None
+        C.save_state(st, tmp, "2026-12-07")
+        orig_load = DR.C.load_orch
+
+        def fake_load(*a, **kw):
+            s, o = orig_load(*a, **kw)
+            real_wf = o.workflow
+
+            class _WrappedWf:
+                def step(self, p, sid):
+                    if (p, sid) == ("preflight", "notice"):
+                        return SimpleNamespace(requires_approval=True)
+                    return real_wf.step(p, sid)
+
+                def __getattr__(self, name):
+                    return getattr(real_wf, name)
+
+            monkeypatch.setattr(o, "workflow", _WrappedWf())
+            return s, o
+
+        monkeypatch.setattr(DR.C, "load_orch", fake_load)
+        with pytest.raises(ValueError, match="requires explicit owner approval"):
+            DR.deliver_one_step(
+                tmp, "2026-12-07", CONFIG, "preflight", "notice",
+                approved=False, mcp_caller=lambda *_a: {"id": "unused"},
+            )
+
+
+
 
 
 

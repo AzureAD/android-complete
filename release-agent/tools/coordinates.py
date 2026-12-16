@@ -147,6 +147,11 @@ class _Coords:
         """A Teams target block ({team,channel,name} or {chat,name})."""
         return dict(self._get("teams", key))
 
+    def team_keys(self) -> tuple[str, ...]:
+        """All declared Teams target keys in `coordinates.yaml`."""
+        raw = self._get("teams")
+        return tuple(raw.keys()) if isinstance(raw, dict) else ()
+
     # -- quality gates --
     def gate(self, key):
         """A quality-gate value (threshold float or the auth suite-name list)."""

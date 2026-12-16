@@ -216,3 +216,48 @@ def test_prod_profile_ignores_local_step_defaults_and_status_surfaces_active_ove
     assert E.load_step_defaults() == {}
     assert E.environment_summary()["step_defaults_keys"] == []
 
+
+def test_test_profile_fences_unsandboxed_prod_writers_and_syncs_local_profile(tmp_path, monkeypatch):
+    """Under `active_profile: test`, un-sandboxed prod ADO/Git auto-writers are fenced by default,
+    `set_active_profile` keeps `environment.local.yaml` in sync, and `environment_summary` exposes all targets."""
+    from types import SimpleNamespace
+    from steps.rollout_start import tag_authenticator
+    from orchestrator.outcomes import Blocked
+
+    env_copy = tmp_path / "environment.yaml"
+    copyfile(E.environment_path(), env_copy)
+    local_copy = tmp_path / "environment.local.yaml"
+    local_copy.write_text("active_profile: test\n", encoding="utf-8")
+    monkeypatch.setenv("RELEASE_AGENT_ENVIRONMENT_FILE", str(env_copy))
+    monkeypatch.setenv("RELEASE_AGENT_LOCAL_ENVIRONMENT_FILE", str(local_copy))
+    monkeypatch.delenv("RELEASE_AGENT_PROFILE", raising=False)
+
+    assert E.active_profile_name() == "test"
+    assert E.allow_prod_writes_in_test() is False
+    summ = E.environment_summary(owner_email="pedroro@microsoft.com")
+    assert summ["emails"]["auth_rollout"] == ["pedroro@microsoft.com"]
+    assert summ["emails"]["china_partners"] == ["pedroro@microsoft.com"]
+    assert summ["pipelines"].get("auth_signoff") == 493858
+
+    # tag_authenticator refuses to push a real prod git tag under test profile unless dry_run or opted in
+    called = []
+    fake_ctx = SimpleNamespace(
+        effect=SimpleNamespace(
+            services=SimpleNamespace(
+                create_lightweight_tag=lambda *a, **kw: (called.append(a) or (True, {"created": True}, ""))
+            )
+        )
+    )
+    res_block = tag_authenticator._apply_target(
+        fake_ctx,
+        {"tag": "6.2612.8000", "commit": "a" * 40, "dry_run": False},
+    )
+    assert isinstance(res_block, Blocked) and "active_profile is 'test'" in res_block.reason
+    assert called == []
+
+    # set_active_profile updates both environment.yaml AND environment.local.yaml so local overlay doesn't shadow it
+    E.set_active_profile("prod")
+    assert E.active_profile_name() == "prod"
+    assert E.allow_prod_writes_in_test() is True
+
+

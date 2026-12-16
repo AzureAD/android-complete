@@ -121,20 +121,9 @@ def load_profile(config_path: str | None = None, profile: str | None = None) -> 
     return name, selected
 
 
-def set_active_profile(new_profile: str, config_path: str | None = None) -> str:
-    """Update `active_profile:` in `config/environment.yaml` while preserving comments & formatting."""
-    target_name = str(new_profile or "").strip()
-    path = environment_path(config_path)
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"Environment file not found: {path}")
+def _rewrite_active_profile_file(path: str, target_name: str) -> None:
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    parsed = yaml.safe_load(text) or {}
-    profiles = (parsed.get("profiles") if isinstance(parsed, dict) else None) or {}
-    if target_name not in profiles:
-        raise ValueError(
-            f"Unknown profile {target_name!r}; available profiles: {', '.join(sorted(profiles))}"
-        )
     updated, count = re.subn(
         r"(?m)^(\s*active_profile\s*:\s*)([^\s#]+)(.*)$",
         rf"\g<1>{target_name}\g<3>",
@@ -145,7 +134,52 @@ def set_active_profile(new_profile: str, config_path: str | None = None) -> str:
         updated = f"active_profile: {target_name}\n" + text
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(updated)
+
+
+def set_active_profile(new_profile: str, config_path: str | None = None) -> str:
+    """Update `active_profile:` in `config/environment.yaml` while preserving comments & formatting.
+
+    If `config/environment.local.yaml` exists and also defines `active_profile:`, updates it too
+    so local overlays cannot silently shadow a `set-profile` switch.
+    """
+    target_name = str(new_profile or "").strip()
+    path = environment_path(config_path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Environment file not found: {path}")
+    raw = load_raw_environment(config_path)
+    profiles = (raw.get("profiles") if isinstance(raw, dict) else None) or {}
+    if target_name not in profiles:
+        raise ValueError(
+            f"Unknown profile {target_name!r}; available profiles: {', '.join(sorted(profiles))}"
+        )
+    _rewrite_active_profile_file(path, target_name)
+    local_path = local_environment_path(path)
+    if local_path and os.path.isfile(local_path):
+        local_doc = _load_yaml_cached(local_path)
+        if "active_profile" in local_doc:
+            _rewrite_active_profile_file(local_path, target_name)
     return path
+
+
+def allow_prod_writes_in_test(config_path: str | None = None, profile: str | None = None) -> bool:
+    """Return True when live production ADO/Git mutations are allowed.
+
+    Always True under `prod`. Under non-`prod` profiles (e.g. `test`), defaults to False so
+    un-sandboxed production pipeline/repo writes (tagging, release-note publishing, OneLocBuild,
+    live PR creation) cannot execute unintentionally during rehearsals unless explicitly opted in
+    via `profiles.<profile>.allow_prod_writes_in_test: true` in `environment.local.yaml`.
+    """
+    prof_name, prof = load_profile(config_path, profile)
+    if prof_name == "prod":
+        return True
+    return bool(prof.get("allow_prod_writes_in_test", False))
+
+
+UNSANDBOXED_PROD_AUTO_WRITES = frozenset({
+    "launch-localization",
+    "create-integration-prs",
+    "create-oneauth-common-pr",
+})
 
 
 def normalize_email_list(val: Any, owner_email: str | None = None) -> list[str]:
@@ -488,6 +522,7 @@ def environment_summary(owner_email: str | None = None, config_path: str | None 
     return {
         "active_profile": prof_name,
         "is_production": prof_name == "prod",
+        "allow_prod_writes_in_test": allow_prod_writes_in_test(config_path, prof_name),
         "environment_file": environment_path(config_path),
         "local_override_file": (
             local_environment_path(environment_path(config_path))
@@ -497,9 +532,14 @@ def environment_summary(owner_email: str | None = None, config_path: str | None 
         "emails": {
             "subject_prefix": str(emails.get("subject_prefix") or ""),
             "partner_status": _preview_emails("partner_status"),
+            "auth_rollout": _preview_emails("auth_rollout"),
+            "auth_rollout_cc": _preview_emails("auth_rollout_cc"),
+            "china_partners": _preview_emails("china_partners"),
+            "china_partners_cc": _preview_emails("china_partners_cc"),
             "bug_bash_invite": _preview_emails("bug_bash_invite"),
         },
         "teams": deepcopy(teams),
         "artifacts": deepcopy(artifacts),
+        "pipelines": deepcopy(prof.get("pipelines") or {}) if prof_name != "prod" else {},
         "step_defaults_keys": sorted(step_defs.keys()) if isinstance(step_defs, dict) else [],
     }

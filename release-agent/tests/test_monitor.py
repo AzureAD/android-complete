@@ -1209,4 +1209,135 @@ def test_bake_tiered_play_new_issue_impact_gating():
     assert any(a["code"].startswith("play_new_issue:anr") for a in abs_res.updates[0].values["anomalies"])
 
 
+def test_play_console_and_kusto_partial_failures_fail_closed_and_block_day2(tmp_path):
+    """Verify Play track version mismatch, crashRateMetricSet failure, partial Play Vitals/errorIssues
+    errors, and partial Kusto MV errors all fail closed into `degraded` and hold Day-2 auto-complete."""
+    sa_file = tmp_path / "sa.json"
+    sa_file.write_text(json.dumps({
+        "client_email": "monitor@example.iam.gserviceaccount.com",
+        "private_key": "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n",
+    }), encoding="utf-8")
+
+    # 1. Version not found on track -> never falls back to monitoring last month's release
+    def fake_old_release_only(url, **_kw):
+        if "oauth2.googleapis.com" in url:
+            return (200, {"access_token": "tok"}, "")
+        if "tracks/production/releases" in url:
+            return (200, {
+                "releases": [{
+                    "releaseName": "6.2608.5000",
+                    "track": "production",
+                    "releaseLifecycleState": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+                    "activeArtifacts": [{"versionCode": 202650001}],
+                }]
+            }, "")
+        return (500, {}, "HTTP 500")
+
+    mismatch = PC.collect_play_signals(
+        "production",
+        version_name="6.2609.6000",
+        sa_path=str(sa_file),
+        http_fn=fake_old_release_only,
+        signer=lambda _b, _k: "sig",
+    )
+    assert mismatch["status"] == "version_not_found"
+    assert mismatch["version_matched"] is False
+    assert mismatch["available_releases"] == ["6.2608.5000"]
+
+    # 2. crashRateMetricSet failure fails fetch_vitals_rates instead of silently returning crash_rate=None
+    def fake_crash_500(url, **_kw):
+        if "oauth2.googleapis.com" in url:
+            return (200, {"access_token": "tok"}, "")
+        if "tracks/production/releases" in url:
+            return (200, {
+                "releases": [{
+                    "releaseName": "6.2609.6000",
+                    "track": "production",
+                    "releaseLifecycleState": "RELEASE_LIFECYCLE_STATE_PUBLISHED",
+                    "activeArtifacts": [{"versionCode": 202660004}],
+                }]
+            }, "")
+        if "anrRateMetricSet:query" in url:
+            return (200, {"rows": [{"metrics": [{"metric": "userPerceivedAnrRate", "decimalValue": {"value": "0.001"}}]}]}, "")
+        if "crashRateMetricSet:query" in url:
+            return (500, {}, "HTTP 500")
+        return (500, {}, "HTTP 500")
+
+    vitals_partial = PC.collect_play_signals(
+        "production",
+        version_name="6.2609.6000",
+        sa_path=str(sa_file),
+        http_fn=fake_crash_500,
+        signer=lambda _b, _k: "sig",
+    )
+    assert vitals_partial["status"] == "ok"
+    assert "crashRateMetricSet" in vitals_partial["vitals_status"]
+
+    # 3. Day-2 bake MUST stay InProgress (`degraded`) when Play vitals_status != ok or error_issues_status != ok
+    state = _state()
+    day2 = datetime(2026, 9, 16, 19, 0, tzinfo=timezone.utc)
+    res_vitals = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store", play=vitals_partial),
+        now=day2,
+    ))
+    assert isinstance(res_vitals, InProgress)
+    assert res_vitals.updates[0].values["verdict"] == "degraded"
+    assert any(d["key"] == "play_console_vitals" for d in res_vitals.updates[0].values["degraded"])
+
+    res_mismatch = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store", play=mismatch),
+        now=day2,
+    ))
+    assert isinstance(res_mismatch, InProgress)
+    assert res_mismatch.updates[0].values["verdict"] == "degraded"
+
+    # 4. Partial Kusto Authenticator MV failure (`partial_error`) holds Day-2 auto-complete
+    auth_partial = RS.query_authenticator_health(
+        "6.2609.6000",
+        "6.2608.5000",
+        query_fn=lambda _c, _d, kql, **_kw: (
+            (False, [], "Kusto timeout on Reg MVs")
+            if "Passkey_WebAuthN_Registration_MV_V1" in kql
+            else (True, [], "")
+        ),
+    )
+    assert auth_partial["status"] == "ok" and "Kusto timeout" in auth_partial["partial_error"]
+    res_kusto = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store", auth_health=auth_partial),
+        now=day2,
+    ))
+    assert isinstance(res_kusto, InProgress)
+    assert res_kusto.updates[0].values["verdict"] == "degraded"
+    assert any(d["key"] == "kusto_auth_partial" for d in res_kusto.updates[0].values["degraded"])
+
+    # 5. Partial Kusto Broker error-movers failure sets `partial_error` and holds Day-2 auto-complete
+    broker_partial = RS.query_broker_health(
+        "6.2609.6000",
+        "6.2608.5000",
+        query_fn=lambda _c, _d, kql, **_kw: (
+            (False, [], "ErrorStatsMetrics timeout")
+            if "shareDeltaPp" in kql
+            else (True, [
+                {"AppInfo_Version": "6.2609.6000", "TotalDevices": 4000, "DevicesWithError": 40, "DeviceErrorRate": 1.0,
+                 "SilentReqReliability": 99.0, "SilentDevReliability": 99.0, "InteractiveReqReliability": 99.0, "InteractiveDevReliability": 99.0},
+                {"AppInfo_Version": "6.2608.5000", "TotalDevices": 50000, "DevicesWithError": 500, "DeviceErrorRate": 1.0,
+                 "SilentReqReliability": 99.0, "SilentDevReliability": 99.0, "InteractiveReqReliability": 99.0, "InteractiveDevReliability": 99.0},
+            ], "")
+        ),
+    )
+    assert broker_partial["status"] == "ok" and "error movers" in broker_partial["partial_error"]
+    res_broker = bake_beta.build(context(
+        state,
+        inputs=_clean_inputs("Progress_Beta_100", "100% Beta - Play Store", broker_health=broker_partial),
+        now=day2,
+    ))
+    assert isinstance(res_broker, InProgress)
+    assert res_broker.updates[0].values["verdict"] == "degraded"
+    assert any(d["key"] == "kusto_broker_partial" for d in res_broker.updates[0].values["degraded"])
+
+
+
 

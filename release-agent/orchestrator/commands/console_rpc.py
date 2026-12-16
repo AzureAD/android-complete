@@ -623,13 +623,14 @@ def handle_rpc(
                 return {"ok": code == 0, "preview": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
             r_hash = str(p.get("review_hash") or "").strip()
             if not r_hash:
-                code_p, prev = _invoke_cli_json([
-                    *base_flags, "approve-orchestrator-gate", "--release", release,
-                    "--phase", phase, "--step", step, "--comment", comment, "--preview",
-                ])
-                if code_p != 0 or not prev.get("review_hash"):
-                    return {"ok": False, "error": prev.get("error") or "Could not preview orchestrator gate", "preview": prev}
-                r_hash = str(prev["review_hash"])
+                return {
+                    "ok": False,
+                    "error": (
+                        "Orchestrator gate approval requires a previewed review_hash. "
+                        "Preview the ADO gate first, verify the target build and stage, then approve."
+                    ),
+                    "snapshot": _load_snapshot(runs_root, config_path, release),
+                }
             gate_argv = [
                 *base_flags, "approve-orchestrator-gate", "--release", release,
                 "--phase", phase, "--step", step, "--comment", comment, "--review-hash", r_hash,
@@ -898,10 +899,21 @@ def handle_rpc(
         return {"ok": False, "error": f"Step {phase}.{step} has no executable write command."}
 
     if method == "queue_auth_ui_tests":
+        from orchestrator import write_review as W
         from tools import pipelines as P
 
         with C.state_lock(runs_root, release):
             st, orch = C.load_orch(runs_root, release, config_path)
+            if st.halt or st.cancellation:
+                return {
+                    "ok": False,
+                    "error": "Release is halted or cancelled; resume before queueing pipeline 444678.",
+                }
+            if not orch.gate.signed:
+                return {
+                    "ok": False,
+                    "error": "Entry Gate is not signed; cannot queue pipeline 444678.",
+                }
             rcs = (st.pipeline_runs or {}).get("rcs") or []
             cur = rcs[-1] if rcs and isinstance(rcs[-1], dict) else {}
             auth_build = ((cur.get("auth") or {}).get("build") or {}) if isinstance(cur.get("auth"), dict) else {}
@@ -918,6 +930,14 @@ def handle_rpc(
                         f"build_number={apk_build_number or 'missing'}). Run auth_ecs first."
                     ),
                 }
+            expected_hash = W.digest({
+                "command": "queue_auth_ui_tests",
+                "release": release,
+                "pipeline_def": P.AUTH_TEST_DEF,
+                "branch": ref,
+                "apk_build_id": apk_build_id,
+                "apk_build_number": apk_build_number,
+            })
             if not p.get("confirm", False):
                 return {
                     "ok": True,
@@ -926,7 +946,24 @@ def handle_rpc(
                         "branch": ref,
                         "apk_build_id": apk_build_id,
                         "apk_build_number": apk_build_number,
+                        "review_hash": expected_hash,
                     },
+                }
+            provided_hash = str(p.get("review_hash") or "").strip()
+            if not provided_hash or provided_hash != expected_hash:
+                return {
+                    "ok": False,
+                    "error": (
+                        "Queueing pipeline 444678 requires the exact previewed review_hash. "
+                        "Preview the RC branch and APK build again before confirming."
+                    ),
+                }
+            selection = orch.scheduling()
+            ui_ready = selection.step("build_verify", "auth_ecs_ui")
+            if not ui_ready.prerequisites_met:
+                return {
+                    "ok": False,
+                    "error": "Cannot queue pipeline 444678: waiting on prerequisites (build_verify.auth_ecs must complete first).",
                 }
             ok, info, detail = P.queue_auth_ui_tests(
                 auth_branch, apk_build_number, apk_build_id=apk_build_id
@@ -946,13 +983,19 @@ def handle_rpc(
             ]
             # Reset any stale pinned test_build_id / downstream RC report through the lifecycle facade
             # and record the newly queued 444678 run as in_flight.
-            orch.rerun_task(
+            rerun_res = orch.rerun_task(
                 "build_verify",
                 "auth_ecs_ui",
                 reason=note,
                 confirmed_by=st.owner_email or "release-console",
                 parameters={},
             )
+            if not rerun_res.changed:
+                return {
+                    "ok": False,
+                    "error": f"Queued #{info['run_id']} but failed to reset auth_ecs_ui state: {rerun_res.message}",
+                    "result": info,
+                }
             permit = orch.authorize_outcome(TransitionIntent.EXECUTE, "build_verify", "auth_ecs_ui")
             orch.apply_outcome(permit, InProgress(note, links=links))
             C.save_state(st, runs_root, release)

@@ -85,6 +85,37 @@ def finish(orch, notification_id):
     return True
 
 
+def _prod_created_meeting_chat_ids(st, config_path: str | None = None) -> set[str]:
+    """Identify bound Bug Bash meeting chat IDs whose invite included production DLs,
+    so a `prod`-originated meeting chat is never posted to under `test` profile."""
+    from orchestrator import environment as env
+
+    raw = env.load_raw_environment(config_path)
+    prod_invite_dls = {
+        str(a).strip().casefold()
+        for a in (((raw.get("profiles") or {}).get("prod") or {}).get("emails") or {}).get("bug_bash_invite") or ()
+        if a
+    }
+    if not prod_invite_dls:
+        return set()
+    has_prod_invite = False
+    for rec in (st.notification_deliveries or {}).values():
+        if not isinstance(rec, dict):
+            continue
+        desc = rec.get("descriptor") if isinstance(rec.get("descriptor"), dict) else {}
+        if desc.get("tool") != "workiq_create_event":
+            continue
+        attendees = ((desc.get("payload") or {}).get("attendees") or ())
+        if any(str(a).strip().casefold() in prod_invite_dls for a in attendees):
+            has_prod_invite = True
+            break
+    if not has_prod_invite:
+        return set()
+    chat_data = st.get_step("bug_bash", "activate_chat").data or {}
+    cid = str(chat_data.get("chat_id") or "").strip()
+    return {cid} if cid else set()
+
+
 def deliver_descriptor_items(
     runs_root: str,
     release: str,
@@ -102,6 +133,7 @@ def deliver_descriptor_items(
     if not items:
         return results
     st, orch = C.load_orch(runs_root, release, config, as_of)
+    blocked_meetings = _prod_created_meeting_chat_ids(st, config)
     for item in items:
         D.offer(orch, item)
         try:
@@ -124,6 +156,7 @@ def deliver_descriptor_items(
                 claimed["payload"],
                 owner_email=st.owner_email,
                 mcp_caller=mcp_caller,
+                blocked_meeting_chat_ids=blocked_meetings,
             )
         except AgencyAmbiguousDeliveryError as exc:
             err_text = str(exc).strip() or exc.__class__.__name__
@@ -223,6 +256,10 @@ def deliver_one_step(
     handler = orch.handler(phase, step)
     if not handler.notification:
         raise ValueError(f"Step {phase}.{step} is not a notification step")
+    if definition.requires_approval and not approved:
+        raise ValueError(
+            f"Step {phase}.{step} requires explicit owner approval; preview first and pass --approved."
+        )
 
     record_before = st.get_step(phase, step)
     if record_before.status in ("done", "skipped"):
@@ -352,12 +389,14 @@ def deliver_one_step(
 
     tool_name = claimed["tool"]
     connector = "agency_mcp"
+    blocked_meetings = _prod_created_meeting_chat_ids(st, config)
     try:
         sent_info = send_notification(
             tool_name,
             claimed["payload"],
             owner_email=st.owner_email,
             mcp_caller=mcp_caller,
+            blocked_meeting_chat_ids=blocked_meetings,
         )
     except AgencyAmbiguousDeliveryError as exc:
         err_text = str(exc).strip() or exc.__class__.__name__
