@@ -613,6 +613,9 @@ export class Lifecycle {
             Number(approvedDelivery.maxReviewRounds) < 1 || Number(approvedDelivery.maxReviewRounds) > 10) {
             throw new FactoryError("invalid_scope", "The approved dispatch is missing valid delivery settings.", 409);
         }
+        if (approvedDelivery.mode === "remote" && this.store.onRetirementRoute(featureId)) {
+            throw new FactoryError("retirement_remote_dispatch_unsupported", "The retirement route runs locally so workers can verify the approved note. Use local delivery.", 409);
+        }
         if (effectiveDelivery && (effectiveDelivery.mode !== approvedDelivery.mode ||
             effectiveDelivery.maxReviewRounds !== approvedDelivery.maxReviewRounds)) {
             throw new FactoryError("dispatch_scope_changed", "Coding mode or review-round limit differs from the approved dispatch scope. Review and approve the changed configuration first.", 409);
@@ -1106,9 +1109,7 @@ export class Lifecycle {
         if (object(object(gate.scope, "Dispatch scope").delivery, "Approved delivery settings").mode !== "remote") {
             throw new FactoryError("dispatch_scope_changed", "A local delivery approval cannot authorize remote dispatch.", 409);
         }
-        if (this.store.onRetirementRoute(featureId)) {
-            throw new FactoryError("retirement_remote_dispatch_unsupported", "The retirement route runs locally so workers can verify the approved note. Use local delivery.", 409);
-        }
+        this.requireDispatchDecision(featureId);
         const { value: plan } = this.plan(featureId);
         const eligible = object(gate.scope, "Dispatch scope").eligible;
         if (!Array.isArray(eligible)) throw new FactoryError("invalid_scope", "Dispatch scope is missing its exact work set.");

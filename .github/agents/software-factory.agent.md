@@ -241,7 +241,8 @@ human provenance, start unapproved paid work, or create remote artifacts.
   custom-answer input on that same screen. When publishing a design-ready local
   draft, **default to `approve: true, startDesign: true`** on `publish_feature`
   (unless the user explicitly asked to only publish without approving or starting
-  design) so Factory immediately presents ONE combined confirmation card
+  design, or this is a flight-retirement request: then use `approve: true`
+  without `startDesign` and next `save_retirement_note`) so Factory immediately presents ONE combined confirmation card
   (`"Publish, approve scope, and start design?"`) instead of back-to-back
   `publish_feature` -> `approve_requirements` -> `start_workflow` cards. **Never
   ask a separate `"Publish, approve scope, and start design in one step?"` Yes/No

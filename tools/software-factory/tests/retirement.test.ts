@@ -376,6 +376,20 @@ test("re-saving an earlier note makes it current again", async () => {
         const again = f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note());
         assert.equal(f.store.basis(feature.id)?.id, again.id);
         assert.notEqual(again.id, a.id, "an earlier identical note must not be reused while it is not the latest");
+        assert.equal(f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note()).id, again.id, "an identical re-save of the current note is unchanged");
+    } finally { f.cleanup(); }
+});
+
+test("restoring an earlier configuration does not reactivate a superseded note or its approval", () => {
+    const { f, feature } = readyFeature();
+    try {
+        f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note());
+        approve(f.app, feature.id, "retirement");
+        f.app.lifecycle.configure(config("release"), actor);
+        f.app.lifecycle.saveRetirementNote(feature.id, feature.current.id, note());
+        f.app.lifecycle.configure(config(), actor);
+        assert.equal(f.store.latest(feature.id, "retirement"), null);
+        assert.throws(() => f.app.lifecycle.gate(feature.id, "retirement"), rejects("retirement_note_required"));
     } finally { f.cleanup(); }
 });
 

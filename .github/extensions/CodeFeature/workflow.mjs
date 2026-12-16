@@ -3600,7 +3600,7 @@ const BUILDER_TRACEABILITY_INSTRUCTION = "Traceability must contain exactly one 
  * cites, and say so in its verification. Rows without valid targets or a verification, and rows that cite files or
  * tests that do not exist, are left untouched so validateImplementation still rejects them.
  */
-const PROCESS_REQUIREMENT = /\b(approv\w*|histor\w*|authorship|process|review\w*|sign-?off|provenance)\b/i;
+const PROCESS_REQUIREMENT = /\b(named human|human (?:review|approv)\w*|retirement note|authorship|sign-?off|provenance|\d+-day (?:git )?history|process (?:requirement|obligation))\b/i;
 
 function defaultEmptyTraceabilityLocations(implementation, task) {
     const requirementText = new Map((Array.isArray(task?.requirements) ? task.requirements : []).filter(record).map((r) => [r.id, `${r.text ?? ""} ${r.title ?? ""} ${r.description ?? ""}`]));
@@ -3837,10 +3837,14 @@ function preservesJudgments(original, corrected) {
     const failedRubric = (review) => new Set((Array.isArray(review.criteria) ? review.criteria : []).filter((c) => record(c) && c.pass === false).map((c) => c.id));
     const corrections = new Map((Array.isArray(corrected.criteria) ? corrected.criteria : []).filter(record).map((c) => [c.id, c.pass]));
     for (const id of failedRubric(original)) if (corrections.get(id) !== false) return false;
-    const count = (value) => (Array.isArray(value) ? value.length : 0);
-    const failedAcceptance = (review) => (Array.isArray(review.acceptanceCriteria) ? review.acceptanceCriteria : []).filter((c) => record(c) && c.passed === false).length;
-    return count(corrected.findings) >= count(original.findings) &&
-        count(corrected.blockingUnknowns) >= count(original.blockingUnknowns) &&
+    const list = (value) => (Array.isArray(value) ? value : []);
+    const keep = (before, after) => {
+        const present = new Set(list(after).map((item) => JSON.stringify(item)));
+        return list(before).every((item) => present.has(JSON.stringify(item)));
+    };
+    const failedAcceptance = (review) => list(review.acceptanceCriteria).filter((c) => record(c) && c.passed === false).length;
+    return keep(original.findings, corrected.findings) &&
+        keep(original.blockingUnknowns, corrected.blockingUnknowns) &&
         failedAcceptance(corrected) >= failedAcceptance(original);
 }
 
@@ -4104,7 +4108,7 @@ export function unmatchedAcceptanceCriteria(review, task) {
         .map((criterion) => ({ targetId: target.id, criterion })));
 }
 
-export function validateReview(review, task) {
+export function validateReview(review, task, { ignoreCriterionText = false } = {}) {
     if (!record(review) || !Array.isArray(review.criteria) || review.criteria.length !== rubric.length ||
         !unique(review.criteria.map((c) => c?.id)) ||
         rubric.some((id) => !review.criteria.some((c) => c?.id === id && typeof c.pass === "boolean")) ||
@@ -4113,7 +4117,7 @@ export function validateReview(review, task) {
         return false;
     }
     const targetIds = new Set(task.targets.map((t) => t.id));
-    for (const target of task.targets) {
+    for (const target of ignoreCriterionText ? [] : task.targets) {
         for (let idx = 0; idx < target.acceptanceCriteria.length; idx++) {
             if (!matchedAcceptanceCriterion(review, task, target, idx)) return false;
         }
@@ -6050,7 +6054,8 @@ Do not edit code or waive code-level defects. Return VERDICT: GO (with Findings:
 
                     // A complete review that only mis-shapes its criteria is re-asked once; the same fixed source is re-verified before the correction is used.
                     if (!validateReview(review, task) && !useSlimSchemas && record(review) &&
-                        Array.isArray(review.criteria) && Array.isArray(review.acceptanceCriteria)) {
+                        Array.isArray(review.criteria) && Array.isArray(review.acceptanceCriteria) &&
+                        validateReview(review, task, { ignoreCriterionText: true })) {
                         log(`${reviewLabel} returned an invalid review shape; requesting one format-only correction.`);
                         const beforeCorrectionSnaps = captureTargetSnapshots();
                         const correctedReview = normalizeReviewResponse(await step(`independent-review-v2-${round}-${reviewFingerprint}-format`, () => ask(

@@ -2718,14 +2718,53 @@ test("a structured review that stays malformed after the format correction is th
     assert.equal(packet.pullRequests.length, 0);
 });
 
+const validFinding = (id, title) => ({
+    id,
+    rubricId: "concurrencyAndThreadSafety",
+    severity: "major",
+    targetId: "common-throttle",
+    file: "a.kt",
+    location: title,
+    evidence: "x",
+    requiredChange: "y",
+});
+
 test("a format correction that drops a finding is discarded, so the invalid original stands", async () => {
     const normalized = normalizeTask({ task: structuredTask() });
     const original = paraphrasedReview(normalized);
-    original.findings = [{ severity: "major", title: "Dead branch remains", detail: "x", file: "a.kt", recommendation: "remove" }];
+    original.findings = [validFinding("F-1", "Dead branch remains")];
     const ctx = context([evidence(), implementation(), original, review(normalized)], structuredTask());
     const packet = await runCodeFeature(ctx);
     assert.equal(packet.recommendation, "NO-GO");
     assert.deepEqual(packet.reasons, MALFORMED_REVIEW);
+    assert.equal(ctx.calls.filter((call) => call.options.agent === REVIEWER_AGENT).length, 2);
+});
+
+test("a format correction that swaps a finding for another of the same count is discarded", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const original = paraphrasedReview(normalized);
+    original.findings = [validFinding("F-1", "Dead branch remains")];
+    const corrected = { ...review(normalized), findings: [validFinding("F-2", "Something else")] };
+    const packet = await runCodeFeature(context([evidence(), implementation(), original, corrected], structuredTask()));
+    assert.equal(packet.recommendation, "NO-GO");
+    assert.deepEqual(packet.reasons, MALFORMED_REVIEW);
+});
+
+test("a review missing a rubric verdict is not re-asked for criterion text", async () => {
+    const normalized = normalizeTask({ task: structuredTask() });
+    const original = paraphrasedReview(normalized);
+    original.criteria = original.criteria.slice(1);
+    const ctx = context([evidence(), implementation(), original], structuredTask());
+    const packet = await runCodeFeature(ctx);
+    assert.equal(packet.recommendation, "NO-GO");
+    assert.deepEqual(packet.reasons, MALFORMED_REVIEW);
+    assert.equal(ctx.calls.filter((call) => call.options.agent === REVIEWER_AGENT).length, 1);
+});
+
+test("a behavioral requirement that merely says approved or reviewed is not a process requirement", () => {
+    const { errors } = normalizeStructuredImplementation(
+        processTraceabilityImplementation(), {}, "Return the approved response shape for cached tokens, reviewed history included.");
+    assert.match(errors[0], /Traceability row for R2/);
 });
 
 test("an unrecognizable review object is not re-asked", async () => {
