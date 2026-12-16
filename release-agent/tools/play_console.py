@@ -229,6 +229,9 @@ def _sign_rs256(signing_input: bytes, private_key_pem: str) -> str:
     return out.stdout.strip()
 
 
+_TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+
+
 def _http_json(
     url: str,
     *,
@@ -236,27 +239,39 @@ def _http_json(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: int = 30,
+    retries: int = 2,
+    backoff_sec: float = 0.75,
 ) -> tuple[int, Any, str]:
-    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-            return (resp.status, json.loads(raw) if raw.strip() else {}, "")
-    except urllib.error.HTTPError as exc:
-        raw = ""
+    max_attempts = max(1, 1 + int(retries))
+    last: tuple[int, Any, str] = (0, None, "Network error: no attempts")
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
         try:
-            raw = exc.read().decode("utf-8", "replace")
-        except Exception:
-            pass
-        parsed = None
-        if raw.strip():
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                return (resp.status, json.loads(raw) if raw.strip() else {}, "")
+        except urllib.error.HTTPError as exc:
+            raw = ""
             try:
-                parsed = json.loads(raw)
-            except ValueError:
-                parsed = None
-        return (exc.code, parsed, f"HTTP {exc.code}")
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return (0, None, f"Network error: {exc}")
+                raw = exc.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            parsed = None
+            if raw.strip():
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = None
+            last = (exc.code, parsed, f"HTTP {exc.code}")
+            if exc.code not in _TRANSIENT_HTTP_CODES or attempt + 1 >= max_attempts:
+                return last
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last = (0, None, f"Network error: {exc}")
+            if attempt + 1 >= max_attempts:
+                return last
+        if backoff_sec > 0:
+            time.sleep(backoff_sec * (2 ** attempt))
+    return last
 
 
 def _az_kv_token(timeout: int = 20) -> str:

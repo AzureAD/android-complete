@@ -646,6 +646,54 @@ def test_play_console_vitals_clamps_end_date_on_freshness_400(monkeypatch):
     ]
 
 
+def test_play_console_http_json_retries_transient_503_and_skips_403(monkeypatch):
+    """`_http_json` retries transient 503 responses with backoff, but does not retry 403."""
+    import io
+    import urllib.error
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(PC.time, "sleep", lambda s: sleeps.append(s))
+
+    attempts = {"n": 0}
+
+    class _FakeResp:
+        status = 200
+        def read(self):
+            return b'{"ok": true}'
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b'{"error":{"code":503}}')
+            )
+        return _FakeResp()
+
+    monkeypatch.setattr(PC.urllib.request, "urlopen", fake_urlopen)
+    code, body, detail = PC._http_json("https://example.test/vitals", backoff_sec=0.5)
+    assert (code, body, detail) == (200, {"ok": True}, "")
+    assert attempts["n"] == 2
+    assert sleeps == [0.5]
+
+    # Non-transient 403 must not retry
+    attempts["n"] = 0
+    sleeps.clear()
+
+    def fake_urlopen_403(req, timeout=30):
+        attempts["n"] += 1
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(PC.urllib.request, "urlopen", fake_urlopen_403)
+    code, body, detail = PC._http_json("https://example.test/vitals", backoff_sec=0.5)
+    assert (code, detail) == (403, "HTTP 403")
+    assert attempts["n"] == 1
+    assert sleeps == []
+
+
 def test_verify_play_console_api_readiness_verifier(monkeypatch):
     """Entry Gate `play_console_api` verifier validates both Publisher and Vitals health."""
     from phases.readiness_verifiers import verify_play_console_api
