@@ -2017,6 +2017,50 @@ def record_bake_ai_triage(
     return ai_record
 
 
+def record_rc_report_artifact(
+    runs_root: str,
+    release_id: str,
+    config_path: str,
+    *,
+    rc_num: int | None,
+    subject: str,
+    report_path: str,
+    report_url: str,
+    lineage: dict[str, Any],
+) -> None:
+    """Persist refreshed RC HTML report metadata onto `build_verify.rc_report_generate` without invalidating downstream gates."""
+    st, _ = C.load_orch(runs_root, release_id, config_path)
+    gen_rec = st.get_step("build_verify", "rc_report_generate")
+    if gen_rec.status != "done":
+        return
+    rc_label = f"RC{rc_num}" if rc_num is not None else "RC"
+    generated_at = datetime.now(timezone.utc).isoformat()
+    prev_list = list(((gen_rec.data or {}).get("rc_reports") or []))
+    entry = {
+        "rc": rc_num,
+        "label": f"{rc_label} Verification Report",
+        "subject": subject,
+        "path": report_path,
+        "url": report_url,
+        "generated_at": generated_at,
+        "content_sha256": lineage["content_sha256"],
+    }
+    rc_reports = [r for r in prev_list if isinstance(r, dict) and r.get("rc") != rc_num]
+    rc_reports.insert(0, entry)
+    gen_rec.data = {
+        **(gen_rec.data or {}),
+        "rc": rc_num,
+        "subject": subject,
+        "report_path": report_path,
+        "report_url": report_url,
+        "generated_at": generated_at,
+        "report_lineage": lineage,
+        "rc_reports": rc_reports,
+    }
+    st.set_step("build_verify", "rc_report_generate", gen_rec)
+    C.save_state(st, runs_root, release_id)
+
+
 def format_diagnosis_markdown(diag: dict[str, Any], *, indent: str = "  ") -> list[str]:
     """Render a compact Markdown triage sub-block for Release Console / `/release-agent status`."""
     if not isinstance(diag, dict) or not diag.get("headline"):

@@ -176,7 +176,7 @@ def _gate_is_signed(runs_root: str, config_path: str, release: str) -> bool:
 
 def _refresh_rc_report_html_in_place(runs_root: str, release: str, config_path: str) -> None:
     """Re-render and persist the RC HTML report in-place after AI triage without invalidating rc_report_gate."""
-    from datetime import datetime, timezone
+    from orchestrator import diagnosis as diag_mod
     from steps.build_verify import rc_report as R
 
     try:
@@ -191,32 +191,16 @@ def _refresh_rc_report_html_in_place(runs_root: str, release: str, config_path: 
             abs_path, report_url = R.write_rc_report_file(
                 st.release_id, rc_num, composed["standalone_html"]
             )
-            rc_label = f"RC{rc_num}" if rc_num is not None else "RC"
-            generated_at = datetime.now(timezone.utc).isoformat()
-            prev_list = list(((gen_rec.data or {}).get("rc_reports") or []))
-            entry = {
-                "rc": rc_num,
-                "label": f"{rc_label} Verification Report",
-                "subject": composed["subject"],
-                "path": abs_path,
-                "url": report_url,
-                "generated_at": generated_at,
-                "content_sha256": composed["lineage"]["content_sha256"],
-            }
-            rc_reports = [r for r in prev_list if isinstance(r, dict) and r.get("rc") != rc_num]
-            rc_reports.insert(0, entry)
-            gen_rec.data = {
-                **(gen_rec.data or {}),
-                "rc": rc_num,
-                "subject": composed["subject"],
-                "report_path": abs_path,
-                "report_url": report_url,
-                "generated_at": generated_at,
-                "report_lineage": composed["lineage"],
-                "rc_reports": rc_reports,
-            }
-            st.set_step("build_verify", "rc_report_generate", gen_rec)
-            C.save_state(st, runs_root, release)
+            diag_mod.record_rc_report_artifact(
+                runs_root,
+                release,
+                config_path,
+                rc_num=rc_num,
+                subject=composed["subject"],
+                report_path=abs_path,
+                report_url=report_url,
+                lineage=composed["lineage"],
+            )
     except Exception:
         pass
 
@@ -949,24 +933,28 @@ def handle_rpc(
             )
             if not ok:
                 return {"ok": False, "error": f"Could not queue pipeline {P.AUTH_TEST_DEF}: {detail}"}
-            rec = st.get_step("build_verify", "auth_ecs_ui")
-            rec.status = "in_flight"
-            # Clear any stale manual execution parameters (e.g. a previously pinned wrong test_build_id
-            # in task_attempts) so subsequent reconciles/drains auto-discover the newly queued 444678 run.
-            rec.execution = None
-            rec.completed_at = None
-            ta = (st.task_attempts or {}).get("build_verify.auth_ecs_ui")
-            if isinstance(ta, dict):
-                ta["parameters"] = {}
-            rec.note = (
+            from orchestrator.outcomes import InProgress
+            from orchestrator.transitions import TransitionIntent
+
+            note = (
                 f"Queued Authenticator Post-Build UI Tests #{info['run_id']} on {info['branch']} "
                 f"for RC APK {info['apk_build_number']} (#{apk_build_id})."
             )
-            rec.links = [
+            links = [
                 {"name": "Authenticator ECS build", "url": f"{P.AUTH_ORG.rstrip('/')}/{P.AUTH_PROJECT}/_build/results?buildId={apk_build_id}"},
                 {"name": f"Authenticator ECS UI tests #{info['run_id']}", "url": info["url"]},
             ]
-            st.set_step("build_verify", "auth_ecs_ui", rec)
+            # Reset any stale pinned test_build_id / downstream RC report through the lifecycle facade
+            # and record the newly queued 444678 run as in_flight.
+            orch.rerun_task(
+                "build_verify",
+                "auth_ecs_ui",
+                reason=note,
+                confirmed_by=st.owner_email or "release-console",
+                parameters={},
+            )
+            permit = orch.authorize_outcome(TransitionIntent.EXECUTE, "build_verify", "auth_ecs_ui")
+            orch.apply_outcome(permit, InProgress(note, links=links))
             C.save_state(st, runs_root, release)
         return {
             "ok": True,

@@ -6,17 +6,19 @@
 
 ## 1. Current Project Status & Live Integrations
 
-- **Production-Ready v2 Engine + Co-located Release Console PWA (`9 phases P0–P8`, `65 steps`, `100%` `config/knowledge.yaml` SOP coverage, zero Scout dependencies):**
-  - Phases `0`–`6` (`preflight`, `ccd`, `build_verify`, `bug_bash`, `finalize`, `rollout_start`, `monitor`) have full provider-backed automation, owner-approved checked writes, and `rerun` / `skip` / `complete-manually` controls. Phase `7` (`partner`) has curated EngHub runbook coverage (`config/knowledge.yaml` + `docs/phases/partner.md`), and Phase `8` (`cleanup`) tears down local Windows scheduled tasks (`setup/uninstall-autostart.ps1`).
-  - **Local-First Release Console PWA (`release-agent/console/`, `start-console.cmd`, `:4317`):** Zero-npm-dependency Node 22 server + IndexedDB PWA connected to a warm Python `console-rpc --stdio` worker (`orchestrator/commands/console_rpc.py` + `orchestrator/board_view.py`), organized into **3 purpose-built tabs** with a context-aware top header:
-    1. **`📋 Release Board`:** Top 6 telemetry/pipeline/version/rollout cards, Octagonal `⬡ Entry Gate`, sticky quick-jump phase bar (`⬡ Gate`, `P0–P8`), full-height Step Inspector (human-first Task Guide + Completion Details with clickable `Depends On` chips + plain-language `Readiness Actions` / `Step Actions`), header **`📅 Change CCD`** & inline `ccd_confirmed` **`📅 Reconcile / Set CCD (Pipeline 3155)`** modal, streamlined 2-candidate **Initialize Monthly Android Release** modal (CCD-as-Release-ID `YYYY-MM-DD` text + `📅` picker, auto-detected owner & timezone, loading spinner), and a full-height slide-over **`✨ AI Assistance`** drawer (multi-turn per-release IndexedDB sessions, model picker, automatic full release-run context injection, `/release-orchestrator` on Entry Gate + all 8 core repo skills).
-    2. **`📣 Communications`:** On-demand **Send Partner Update & Owner Note** composer (`save_partner_note` / `send_partner_update` RPCs, preview-before-send in `PROD`, unified `status_email.compose(owner_note=...)` card), Partner Progress & Owner Alert forecasts projected from the single `state.notification_deliveries` ledger (`delivery.classify_audience`), Audience-filtered Sent Messages (`Partner`, `Owner`, `Team`, `Calendar`), and Upcoming Workflow Notifications.
-    3. **`📜 Activity Log`:** 2-Hour Auto-Drain schedule & today's slots, `drain-runs.jsonl` history (with automatic Copilot/Agency **AI Root-Cause Triage** in `release-bridge.mjs` via `drain(auto_finalize=false)` → `diagnose_step` → `acp-bridge.mjs` read-only synthesis → `record_diagnosis` → `finalize_drain`; AI failures explicitly record `source: "ai_unavailable"` with the error reason rather than silently substituting a deterministic brief), and Completed Steps Ledger (`Release Console (automated)` vs `Release Owner`).
+- **Production-Ready v2 Engine + Co-located Release Console PWA (`9 phases P0–P8`, `64 steps`, `100%` SOP coverage across `config/knowledge.yaml` + co-located step-module `KNOWLEDGE`, zero Scout dependencies):**
+  - Phases `0`–`7` (`preflight`, `ccd`, `build_verify`, `bug_bash`, `finalize`, `rollout_start`, `monitor`, `partner`) have provider-backed automation, owner-approved checked writes, co-located 2-part Task Guides, and `rerun` / `skip` / `complete-manually` controls. Phase `7` (`partner`) automates `ngms` (`auto_step`), `teams_dev` (`auto_notify`), `final_notice` (`auto_notify`), and `china` (`approval_write` + local APK staging via `tools/china_drop.py`), with `samsung` and `approvals` as co-located `human_attest` steps (`review_times` retired). Phase `8` (`cleanup`) tears down local Windows scheduled tasks (`setup/uninstall-autostart.ps1`).
+  - **Local-First Release Console PWA (`release-agent/console/`, `start-console.cmd`, `:4317`):** Zero-npm-dependency Node 22 server + IndexedDB PWA connected to a warm Python `console-rpc --stdio` worker (`orchestrator/commands/console_rpc.py` + `orchestrator/board_view.py`), organized into **4 purpose-built tabs** with a context-aware top header:
+    1. **`📋 Release Board`:** Top 6 telemetry/pipeline/version/rollout cards, Octagonal `⬡ Entry Gate`, sticky quick-jump phase bar (`⬡ Gate`, `P0–P8`), full-height Step Inspector (human-first Task Guide + inline `monitor.bake_*` health scorecard + Completion Details with clickable `Depends On` chips + plain-language `Readiness Actions` / `Step Actions`), header **`📅 Change CCD`** & inline `ccd_confirmed` **`📅 Reconcile / Set CCD (Pipeline 3155)`** modal, streamlined 2-candidate **Initialize Monthly Android Release** modal (CCD-as-Release-ID `YYYY-MM-DD` text + `📅` picker, auto-detected owner & timezone, loading spinner), and a full-height slide-over **`✨ AI Assistance`** drawer (multi-turn per-release IndexedDB sessions, model picker, automatic full release-run context injection, `/release-orchestrator` on Entry Gate + all 8 core repo skills).
+    2. **`📊 Rollout Report`:** Live per-drain self-contained HTML Rollout Health Report (`steps/monitor/_bake_report.py`, persisted under `~/android-release-reports/`) with ring switcher (`Beta`, `5%`, `25%`, `50%`, `100%`), version/baseline header, Play vitals & `errorIssues` tables, 30-day 13-MV Authenticator scorecard, 14-day Host/Fleet Broker MVs & error movers, IcM/Aria list, and **🔬 CODE ATTRIBUTION** cards populated automatically (daily + on new anomaly) or on demand via **`✨ Run AI Deep-Dive`** (`POST /api/releases/:id/triage-bake-report`).
+    3. **`📣 Communications`:** Phase-aware on-demand **Send Partner Update & Owner Note** composer (`save_partner_note` / `send_partner_update` RPCs — automatically selects SDK `status_email.py` for Phases 0–4 vs. Authenticator `auth_rollout_email.py` for Phases 5–8 and post-P4 `[HALTED]` runs, preview-before-send in `PROD`), Partner Progress & Owner Alert forecasts projected from `state.notification_deliveries` via declarative prefix classification (`delivery.classify_audience`), Audience-filtered Sent Messages (`Partner`, `Owner`, `Team`, `Calendar`) with `CC:` display, and Upcoming Workflow Notifications (`_COMM_STEP_SPECS` in `board_view.py`).
+    4. **`📜 Activity Log`:** 2-Hour Auto-Drain schedule & today's slots, `drain-runs.jsonl` history (with automatic Copilot/Agency **AI Root-Cause Triage** in `release-bridge.mjs` via `drain(auto_finalize=false)` → `diagnose_step` → `acp-bridge.mjs` read-only synthesis → `record_diagnosis` → `finalize_drain`; AI failures explicitly record `source: "ai_unavailable"` with the error reason rather than silently substituting a deterministic brief), and Completed Steps Ledger (`Release Console (automated)` vs `Release Owner`).
   - **Live Watchers & Locked-PC Auto-Start (`setup/verify-env.ps1`, `setup/install-autostart.ps1`, `setup/wake-drain.ps1`, `setup/keep-awake-ac.ps1`, `setup/uninstall-autostart.ps1`):** `release-bridge.mjs` watches `.release-runs/`, `config/`, `steps/`, `orchestrator/`, and `console/public/` over SSE for live UI updates. One-time setup registers `AndroidReleaseConsole-AutoStart` (At Logon) and `AndroidReleaseConsole-WakeDrain` (`07:00–19:00/2h` -> `POST /api/releases/scheduler/tick`). While Auto-Drain is enabled on Windows, `release-bridge.mjs` runs `setup/keep-awake-ac.ps1` (`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` on AC power only; released on battery/pause) so Modern Standby (`S0`) does not suspend the scheduler while the screen is locked.
   - **Hermetic Native Packaging & CI:** Pinned in `release-agent/.python-version` (`3.12`), `requirements.lock` / `requirements-dev.lock`, `setup/verify-env.ps1`, and `release-agent/pyproject.toml`, gated in CI via `.github/workflows/release-agent-ci.yml` (both `pytest --validation-suite=full` and `node --test`).
 - **Google Play Console Read-Only API is LIVE (`OSGS #65536890` Completed):**
   - `tools/play_console.py` signs short-lived Google OAuth2 JWTs remotely inside Azure Key Vault (`mobilebuildvault` / `GooglePlay-ReleaseMonitor-ReadOnly-SA`, non-secret coordinates in `config/coordinates.yaml` → `monitoring.play_console_kv`) via `az login` with **zero private keys on disk**. **Requires MSFT VPN / corporate network** (`mobilebuildvault` is network-restricted and returns `HTTP 401` when off-VPN).
-  - Verified live `200 OK` against both `androidpublisher/v3` (`tracks/{alpha,beta,production}/releases`) and `playdeveloperreporting/v1beta1` (`anrRateMetricSet` & `crashRateMetricSet`).
+  - Verified live `200 OK` against `androidpublisher/v3` (`tracks/{alpha,beta,production}/releases`, best-effort `reviews`) and `playdeveloperreporting/v1beta1` (`anrRateMetricSet`, `crashRateMetricSet`, `slowStartRateMetricSet`, `slowRenderingRateMetricSet`, `errorIssues:search`).
+  - **Cross-track baseline & true historical `NEW` detection:** Beta vitals fall back to the `production` track for baseline comparison (overridable via `rerun --param baseline_version=...`). Because Google scopes `errorIssues:search` `firstAppVersion` to the requested `versionCode` filter, `fetch_error_issues` cross-references an unfiltered historical `errorIssues:search` query (plus baseline version codes) so perennial issues are never falsely tagged `NEW`.
   - **Freshness boundary invariant:** Google Play Developer Reporting evaluates `DAILY` `timelineSpec.endTime` in `America/Los_Angeles` (`freshnessInfo.latestEndTime`); `fetch_vitals_rates` defaults to Pacific date and auto-clamps to Google's reported freshness date on `HTTP 400` lag.
 - **Host-Agnostic Entry Gate (`config/readiness.yaml` — `8 [auto]` + `4 [attest]` = `12` mandatory items):**
   - **8 Python `[auto]` verifiers (`verify`):** `build_access` (`az`), `ccd_confirmed` (reconciles release CCD vs pipeline `3155` override and temporal viability), `mcp_servers` (`agency.exe --version`, zero `~/.scout` file dependency), `m365_access` (`agency mcp workiq`), `teams_notify` (`agency mcp teams` `GetUserPresence`, `opt_out: true` email-only fallback), `adx_access` (`agency mcp kusto`), `oncall_now` (`agency mcp icm` team `78848`), and `play_console_api` (Key Vault RS256 sign + live Play Publisher & Vitals check).
@@ -45,34 +47,34 @@ The following legacy mechanisms were **permanently removed** in clean-slate refa
 ```mermaid
 flowchart TB
     subgraph UI["Release Console PWA (release-agent/console/, :4317)"]
-        PWA["public/ (index.html, releases.js, app.js, styles.css, db.js)<br/>Top 6 Cards · ⬡ Entry Gate · P0–P8 Board · Upfront Task Guides · SSE"]
-        NODE["src/server.mjs (Node 22, zero npm deps)<br/>HTTP/SSE API · Native 07:00–19:00/2h Scheduler · fs.watch"]
-        BRIDGE["src/release-bridge.mjs & src/acp-bridge.mjs<br/>Warm stdio JSON-RPC pipe + Scoped ACP /skill co-processors"]
+        PWA["public/ (index.html, releases.js, app.js, styles.css, db.js)<br/>4 Tabs: Board · Rollout Report · Communications · Activity Log"]
+        NODE["src/server.mjs (Node 22, zero npm deps)<br/>HTTP/SSE API · /triage-bake-report · 07:00–19:00/2h Scheduler · fs.watch"]
+        BRIDGE["src/release-bridge.mjs & src/acp-bridge.mjs<br/>Warm stdio JSON-RPC pipe + Tier 2 Bake AI Code Attribution + ACP /skills"]
         PWA <--> NODE
         NODE <--> BRIDGE
     end
 
     subgraph CMD["CLI & RPC Entrypoints (orchestrator/cli.py + orchestrator/commands/)"]
         RPC["console_rpc.py (console-rpc --stdio)"]
-        CLICMD["32 CLI subcommands<br/>(drain, status, rerun, approve, distribute, set-ccd, ...)"]
+        CLICMD["CLI subcommands (command_catalog.py)<br/>(drain, status, rerun, approve, send-china-store-email, set-ccd, ...)"]
     end
 
     subgraph CORE["Deterministic Engine (orchestrator/)"]
         ENGINE["engine.py (Orchestrator) · workflow.py · handlers.py<br/>CSafeLoader + SHA-256/stat workflow & handler caches"]
         PROJ["projection.py (StateProjection, zero-deepcopy step_complete)<br/>transitions.py · authority.py · effects.py · invariants.py"]
         GATE["readiness.py (ReadinessGate) · ccd_check.py · m365_capabilities.py"]
-        BOARD["board_view.py (build_board_snapshot)<br/>Pure read-only UI projection + get_knowledge() hydration"]
+        BOARD["board_view.py (build_board_snapshot)<br/>Pure read-only UI projection + _COMM_STEP_SPECS + bake_reports"]
         KNOW["knowledge.py (get_knowledge) · environment.py · schedule.py"]
-        SAFE["write_review.py · delivery.py · locking.py · state.py<br/>drain.py · diagnosis.py · status_email.py · agency_mcp.py"]
+        SAFE["write_review.py · delivery.py · locking.py · state.py<br/>drain.py · diagnosis.py · status_email.py · auth_rollout_email.py · agency_mcp.py"]
     end
 
     subgraph DOMAIN["Step Modules & Verifiers"]
-        STEPS["steps/&lt;phase&gt;/&lt;step&gt;.py (65 steps across P0–P8)<br/>Co-located ID/KIND/PARAMETERS/WRITES/KNOWLEDGE"]
+        STEPS["steps/&lt;phase&gt;/&lt;step&gt;.py (64 steps across P0–P8)<br/>monitor/_ring_bake.py + _bake_report.py · steps/partner/*"]
         PHASES["phases/readiness_verifiers.py<br/>8 Python [auto] Entry Gate verifiers"]
     end
 
     subgraph TOOLS["Pure Provider & Domain Tools (tools/ & tools/pipelines/)"]
-        TMOD["pipelines/* · play_console.py · distribution.py · git_review.py<br/>oneauth.py · prs.py · testplans.py · rollout_signals.py · coordinates.py"]
+        TMOD["pipelines/* · play_console.py · rollout_signals.py · china_drop.py<br/>distribution.py · git_review.py · oneauth.py · prs.py · testplans.py · coordinates.py"]
     end
 
     subgraph DATA["Config & Persisted State"]
@@ -119,7 +121,7 @@ Before writing new helpers or loaders, reuse these existing canonical entrypoint
 
 | Need | Canonical API / Source | Important Notes / Gotchas |
 |---|---|---|
-| **Step & Readiness Runbooks / Instructions / FAQs** | `orchestrator.knowledge.get_knowledge(phase_id, step_id)` + `config/knowledge.yaml` | Covers **all 12 `readiness.<id>` items** and **all 66 `<phase>.<step>` steps** (YAML base + step-module `KNOWLEDGE` overlay). **There is NO `load_knowledge()` function** — always call `get_knowledge(phase_id, step_id)`. |
+| **Step & Readiness Runbooks / Instructions / FAQs** | `orchestrator.knowledge.get_knowledge(phase_id, step_id)` + `config/knowledge.yaml` | Covers **all 12 `readiness.<id>` items** and **all 64 `<phase>.<step>` steps** (YAML base + co-located step-module `KNOWLEDGE` overlay; `monitor.*` and `partner.*` guides live on their Python modules). **There is NO `load_knowledge()` function** — always call `get_knowledge(phase_id, step_id)`. |
 | **CCD Validation & Pipeline 3155 Reconciliation** | `orchestrator.ccd_check.evaluate_ccd(state)` + `cmd_set_ccd` / `set_ccd` RPC | Shared by `check-ccd` CLI and `verify_ccd_confirmed`. `set-ccd --confirm` updates pipeline `3155`, clears `ccd_conflict`, re-binds `m365_access`, and marks `ccd_confirmed` as `pass`. `init` accepts `YYYY-MM-DD` (CCD as Release ID) as well as `YYYY-MM`. |
 | **Console Board Snapshot** | `orchestrator.board_view.build_board_snapshot(orch, runs_root=..., config_path=...)` | Hydrates top 6 cards, `entry_gate` (`auto_done/total`, `attest_done/total`, `verified_at`, `required_tools`, `window`, merged `links`, `knowledge`; maps `fail`/`blocked`/`declined`/`unable`/`needs_input` → `blocked`), and all `phases[].steps[]` (`knowledge`, `diagnosis`, `remediation`, `parameter_fields`, `recommended_skills`). Full button matrix in `docs/console-step-actions.md`. |
 | **Static Coordinates (ADO orgs, defs, Teams chats, Key Vault)** | `tools.coordinates.coords` + `config/coordinates.yaml` | Single source for pipeline IDs (`3155`, `2828`, `2519`, `475778`, `444678`, `397224`, `405133`), Teams chats, and `monitoring.play_console_kv`. See `docs/pipeline-interconnection.md` for the full SDK-libs ↔ Authenticator pipeline flow diagram and handshake contracts. |
@@ -152,12 +154,15 @@ Before writing new helpers or loaders, reuse these existing canonical entrypoint
   - `python -m orchestrator.cli set-profile --profile test|prod`
 - Precedence: `RELEASE_AGENT_PROFILE` env var → optional gitignored `config/environment.local.yaml` → `config/environment.yaml`.
 
-### Unified Release Drainer & Failure Triage (`orchestrator/drain.py` & `orchestrator/diagnosis.py`)
-- **`drain` / `drain-log` / `ack-hold`:** Runs every 2 hours (`07:00-19:00/2h` via `release-drainer` in `config/automations.yaml`) or on demand, executing ready steps, reconciling in-flight pipelines, logging structured records to `drain-runs.jsonl`, and sending paced Scout-bot + email CTAs when human attention is needed.
+### Unified Release Drainer, Bake Monitoring & AI Triage (`orchestrator/drain.py`, `orchestrator/diagnosis.py`, `steps/monitor/`)
+- **`drain` / `drain-log` / `ack-hold`:** Runs every 2 hours (`07:00-19:00/2h` via `release-drainer` in `config/automations.yaml`) or on demand, executing ready steps, reconciling in-flight pipelines, logging structured records to `drain-runs.jsonl`, and sending paced email CTAs + Console Web Notifications when human attention is needed.
+- **Unified Phase 6 Rollout Monitoring (`steps/monitor/_ring_bake.py` & `_bake_report.py`):** Every drain refreshes all signals in parallel (Play Console track review/vitals/historically cross-referenced `errorIssues`/reviews, 30-day 13-MV Authenticator scorecard, 14-day Host-Scoped & Fleet Broker MVs/latency/error movers, IcM/Aria 78848, optional App Center), persists a per-ring HTML Rollout Health Report + JSONL history under `~/android-release-reports/`, keeps `bake_*` `in_flight` on anomalies or degraded signals (refusing Day-2 auto-complete), and sends **owner-only** anomaly / degraded-VPN / cleared email alerts (`evaluate_and_deliver_bake_owner_alert`; partner HOLD emails stay manual).
+- **Tier 2 Bake AI Code Attribution (`console/src/release-bridge.mjs` → `diagnosis.record_bake_ai_triage`):** Runs automatically once per business day + immediately on new anomalies (`_pending_bake_ai_targets`) and on demand via `POST /api/releases/:id/triage-bake-report` (`bakeAiTimeoutMs = 0`, `server.requestTimeout = 0`). Applies `/release-monitoring-report` P1–P10 Kusto drills + `find-suspect-prs.ps1` / `git log` over `authenticator/`, `broker/`, and `common/` to render structured **🔬 CODE ATTRIBUTION** cards (`ORIGINATOR`, `MECHANISM`, `RELEASE RANGE`, confidence-badged `LIKELY PRS`, `NEXT STEP`).
 - **`diagnose` / `record-diagnosis` / `retrigger-rc`:** Extracts deterministic ADO timeline/log + child-build failure evidence, classifies `transient_infra` vs `deterministic_blocker`, synthesizes cross-leg **RC-parity-safe** recovery guidance (resolve deterministic sibling blockers first; never queue standalone single-leg MRWP runs that cause RC-number disparity), and supports 1-command checked `retrigger-rc --release <id> [--confirm]` (`PATCH .../stages/TriggerRC` with `forceRetryAllJobs=true` so both `RC<N+1>-ECS` and `RC<N+1>-Local` advance in lockstep).
 
-### Unified Partner Status Emails (`config/notifications.yaml` + `orchestrator/status_email.py`)
-- One unified template/channel config drives all 5 partner SDK email touchpoints: Phase 0 `preflight.notice`, Phase 1 `ccd.final_reminder`, 24h status heartbeats across `build_verify` / `bug_bash` / `finalize`, and `finalize.final_status_email`.
+### Unified Communications Architecture (`status_email.py`, `auth_rollout_email.py`, `delivery.py`, `agency_mcp.py`, `board_view.py`)
+- **Two phase-scoped partner email engines:** `status_email.py` (`config/notifications.yaml`) covers Phases 0–4 SDK touchpoints (`preflight.notice`, `ccd.final_reminder`, 24h heartbeats, `finalize.final_status_email`), while `auth_rollout_email.py` covers Phases 5–8 Authenticator rollout progression (`MAuthenticatorRel@` / CC `windevxeng@`), including `final_closing=True` (`partner.final_notice`) and automatic red `[HALTED]` banner/subject when `state.halt` is active. On-demand **Send Partner Update Now** (`status_email.send_partner_update_now`) automatically routes to `auth_rollout_email` for Phases 5–8 and post-P4 halted runs (using `allow_when_halted=True` in `delivery.scope_reason`).
+- **Declarative audience & routing fences:** `delivery.classify_audience` uses `_PARTNER_EMAIL_PREFIXES` (`partner-status:`, `auth-rollout:`, `partner-china-email:`) and `_OWNER_ALERT_PREFIXES` (`drain-cta:`, `bake-owner-alert:`); `agency_mcp.send_notification` dynamically reads all `teams:` keys from `config/coordinates.yaml` for `test`-profile `"self"` redirection; and `board_view.py` projects all upcoming workflow notifications from a single declarative `_COMM_STEP_SPECS` map.
 
 ### Layer & Output Contracts
 - `tests/test_architecture.py` enforces strict zero-leak layer direction (`orchestrator` never imports `orchestrator.commands` or `steps.<submodule>`; `tools` never imports `steps` or `orchestrator`; zero cross-layer cycles).
@@ -175,36 +180,35 @@ Before writing new helpers or loaders, reuse these existing canonical entrypoint
 | **3. `bug_bash`** | after P2 | `clone_plans_broker`, `clone_plans_auth` → `ui_test_status` → `distribute_tests` → `send_invite` → `activate_chat` → `bugbash_updates` & `notify_native_auth` → `native_auth_signoff` (consolidates directly into `finalize.remove_rc_tags_gate`). |
 | **4. `finalize`** | after P3 | `remove_rc_tags_gate` → `orchestrator_finalization` → `verify_pub`, `integ_prs`, `oneauth_common_pr` → `integ_prs_merged` → `publish_notes_gate` *(auto)* → `release_announcement` → `final_status_email`. |
 | **5. `rollout_start`** | after P4 | `identify_auth_build` (def `475778`, depends on `finalize.integ_prs_merged`) → `tag_authenticator`, `wiki_payload`, `signoff_start` (def `397224`) → `upload_alpha` → `verify_alpha_uploaded` → `upload_whats_new` → `beta_play_store` (owner-approved; Friday requires `--manager-approved-by`). |
-| **6. `monitor`** | after P5 | Alternating 2-business-day automated ring bakes and owner-approved Play Store promotions (`397224`): `bake_beta` → `prod_5_play_store` → `bake_prod_5` (`>=20%` adoption) → `prod_25_play_store` → `bake_prod_25` (`>=15%`) → `prod_50_play_store` → `bake_prod_50` (`>=15%`) → `prod_100_play_store` → `bake_prod_100`.<br>• **Bake signals (`steps/monitor/_ring_bake.py`):** (1) ADO stage finish time + 2-business-day clock, (2) IcM team `78848` Sev 0–2 / version-attributed incident check, (3) Live Google Play Console API (`tools/play_console.py` via `mobilebuildvault` remote RS256 signing) for review status + ANR `< 0.47%`, (4) Kusto MV adoption % (`tools/rollout_signals.py`).<br>• **Friday rule (`_ring_promote.py`):** Promotions below 25% (`prod_5`, `prod_25`) require `--manager-approved-by` on Fridays; `prod_50` and `prod_100` are allowed on Fridays. |
-| **7. `partner`** | after P6 | `china`, `samsung`, `ngms`, `teams_dev` → `approvals` → `review_times` (human actions today). |
-| **8. `cleanup`** | after P7 | Local Windows scheduled-task teardown (`setup/uninstall-autostart.ps1`; final phase of the release). |
+| **6. `monitor`** | after P5 | Alternating 2-business-day automated ring bakes and owner-approved Play Store promotions (`397224`): `bake_beta` (informational 7d Beta Fleet Share) → `prod_5_play_store` → `bake_prod_5` (`>=20%` adoption) → `prod_25_play_store` → `bake_prod_25` (`>=15%`) → `prod_50_play_store` → `bake_prod_50` (`>=15%`) → `prod_100_play_store` → `bake_prod_100`.<br>• **Bake signals (`steps/monitor/_ring_bake.py` & `_bake_report.py`):** (1) ADO stage finish time + 2-business-day clock, (2) Live Google Play Console API (`tools/play_console.py` via `mobilebuildvault` RS256) for review status, ANR `< 0.47%`, Crash `< 1.09%`, slow start, slow rendering, historically cross-referenced `errorIssues` with tiered `NEW` impact gating (`>=50` users + `>=0.05%` or `>=5,000` users), and reviews, (3) 30-day event-count 13-MV Authenticator scorecard + 14-day Host-Scoped & Fleet Broker MVs/latency/error movers + adoption (`tools/rollout_signals.py`), (4) IcM/Aria team `78848` check, (5) optional App Center `newcrashes`, plus `BakeParameters(baseline_version)` override and stay-`in_flight` verdict gating with owner-only alerts + Tier 2 AI Code Attribution.<br>• **Friday rule (`_ring_promote.py`):** Promotions below 25% (`prod_5`, `prod_25`) require `--manager-approved-by` on Fridays; `prod_50` and `prod_100` are allowed on Fridays. |
+| **7. `partner`** | after P6 | `china` (`approval_write` — stages/verifies 5 signed APKs from `355246` via `tools/china_drop.py` + `send-china-store-email` checked write to CodeNGo), `samsung` (`human_attest` — 64-bit `arm64-v8a` manual upload with 2-part SAW/AME guide), `ngms` (`auto_step` — verifies `Publish_To_nGMS` + `AOSPManagement` SemVer package) → `teams_dev` (`auto_notify` — posts `[AOSP] Authenticator App Release` to Teams Devices channel) → `approvals` (`human_attest` — confirms Samsung `For Sale` & CodeNGo reply) → `final_notice` (`auto_notify` — closing 8-row `auth_rollout_email` to `MAuthenticatorRel@`, CC `windevxeng@`). (`review_times` removed.) |
+| **8. `cleanup`** | after P7 | Local Windows scheduled-task teardown (`setup/uninstall-autostart.ps1`; depends on `partner.final_notice`). |
 
 ---
 
-## 7. Phase 7 (`partner`) Next-Wave Automation Roadmap
+## 7. Phase 7 (`partner`) Automation Status & Remaining Upgrades
 
-All 6 Phase 7 SOPs have been audited against `authenticator/.pipelines/AndroidRelease.yml` (`397224`) for future automation:
-- **Tier 1 (No new external infra needed):**
-  - `partner.ngms`: Auto-verify `Publish_To_nGMS` stage on `397224` + SemVer-normalized `com.azure.authenticator` package in `msazure/One` `AOSPManagement` feed via `az` REST.
-  - `partner.teams_dev`: Auto-compose & post `[AOSP] Authenticator App Release` + `N+1` build link to Teams Devices channel (`19:1c4033319ad246399756e4ea90a726ca@thread.tacv2`) via `agency.exe mcp teams`.
-  - `partner.approvals` *(email)*: Auto-render the final Release Progression HTML email (`To: MAuthenticatorRel@microsoft.com`, `Cc: windevxeng@microsoft.com`) from `release-state.json` timestamps + `agency.exe mcp mail`.
-  - `partner.review_times`: Auto-measure Alpha Play review duration (`play_approved_at - Upload_To_Alpha_GPS finish_time`) via `tools/play_console.py` and open a PR updating `table-of-google-play-console-review-times.md` in `IdentityWiki`.
-- **Tier 2 (Requires small pipeline/cloud additions in `AndroidRelease.yml`):**
-  - `partner.samsung`: Add `Publish_To_Samsung` stage using Samsung Galaxy Store Developer API (`devapi.samsungapps.com`) with Key Vault RS256 service-account JWT (eliminates shared `SAMGRAuthenticator@microsoft.com` 2FA login) + `release-agent` `FOR_SALE` poller.
-  - `partner.china`: Add `Stage_China_Drop` stage uploading `MicrosoftAuthenticatorAndroid` zip to Azure Blob Storage (90-day lifecycle rule) and minting a 14-day read-only User-Delegation SAS URL for CodeNGo (`jason@codengo.com`, `ray@codengo.com`, `jt@codengo.com`), retiring the manual `authapp@outlook.com` consumer OneDrive flow.
+- **Shipped (`steps/partner/` + `tools/china_drop.py` + `orchestrator/commands/china_cmd.py`):**
+  - `partner.ngms` (`auto_step`): Auto-verifies `Publish_To_nGMS` stage on `397224` + SemVer-normalized `com.azure.authenticator` package in `msazure/One` `AOSPManagement` feed (`tools/pipelines/auth_app.py`).
+  - `partner.teams_dev` (`auto_notify`): Auto-posts `[AOSP] Authenticator App Release` + `N+1` build link to the Teams Devices channel via `agency.exe mcp teams` (`test` → `"self"`).
+  - `partner.final_notice` (`auto_notify`): Auto-sends the closing 8-row Release Progression email (`auth_rollout_email.py`, `final_closing=True`, To `MAuthenticatorRel@microsoft.com`, CC `windevxeng@microsoft.com`).
+  - `partner.china` (`approval_write` — Option A): Downloads & SHA-256-verifies all 5 signed APKs from `AndroidBuild-1ES` (`355246`) into `~/android-release-drops/`, provides a 2-part SAW/AME OneDrive upload guide, accepts `share_url`, and executes checked-write `send-china-store-email` to CodeNGo.
+  - `partner.samsung` & `partner.approvals` (`human_attest`): Co-located modules with 2-part SAW/AME/JIT (`aka.ms/jitaccess` + verified `how-to-access-secrets-in-keyvault`) credential & execution guides.
+  - `partner.review_times`: Removed from `config/phases.yaml`.
+- **Remaining Tier 2 Upgrades (Require external org/pipeline support):**
+  - `partner.samsung`: Live read-only probe proved a Service Account under Manager Account `SAMGRAuthenticator@microsoft.com` (`Microsoft Authenticator`) receives `403` on `Microsoft Corporation`'s app (`contentId=000004494165`). Requested central Microsoft publishing pipeline / org-level Galaxy Store API guidance from MAP Support in **`OSGS #66319936`**.
+  - `partner.china` (Option B): Add `Stage_China_Drop` stage in `AndroidRelease.yml` uploading the signed APK zip to Azure Blob Storage (90-day lifecycle) and minting a 14-day read-only User-Delegation SAS URL, retiring manual consumer OneDrive (`authapp@outlook.com`) uploads.
 
 ---
 
 ## 8. Active Rehearsal Snapshot (`2026-12-07` on Disk)
 
-- **State location:** `C:\repos\android-complete\.release-runs\2026-12-07\release-state.json` (`active_profile: test`, owner `pedroro@microsoft.com`, `ccd: 2026-12-07` manual, `ccd_conflict: null`).
-- **Current position:** **`21/66` steps done (`32%`)**, `lifecycle_status: holding_gate`:
-  - **Entry Gate:** `12/12 signed off` (all 8 Python auto verifiers including `ccd_confirmed` + 4 human attestations).
-  - **Phase 0 (`preflight`):** `8/8` completed.
-  - **Phase 1 (`ccd`):** `4/4` completed.
-  - **Phase 2 (`build_verify`):** `9/10` done, holding at **`build_verify.rc_report_gate`** (RC versions: `Broker`/`MSAL`/`Common` `0.045.3325`, `Auth App` `0.045.3325-rc2-ecs`).
-  - **Phase 3 (`bug_bash`)** is `next` (`0/10`) and unlocks once `build_verify.rc_report_gate` is approved.
-- **Next options in new chat:** Review the RC verification report in the Console (`#rcReportModal`) and approve `build_verify.rc_report_gate` (or test `--override-threshold` if needed) to advance into Phase 3 (`bug_bash`).
+- **State location:** `C:\repos\android-complete\.release-runs\2026-12-07\release-state.json` (`active_profile: test`, owner `pedroro@microsoft.com`, `ccd: 2026-12-07`, `ccd_conflict: null`).
+- **Current position:** **`48/64` steps done (`75%`)**, `lifecycle_status: running`:
+  - **Entry Gate:** `12/12 signed off` (all 8 Python auto verifiers + 4 human attestations).
+  - **Phases 0–5 (`preflight`, `ccd`, `build_verify`, `bug_bash`, `finalize`, `rollout_start`):** All complete (`48/48` steps; pinned live production Authenticator `6.2611.7583` / `AndroidBuild-1ES #190967730` / `AndroidBuildRelease #196562345` for live Phase 6 monitoring verification).
+  - **Phase 6 (`monitor`):** Holding `in_flight` on **`monitor.bake_beta`** (`verdict: anomaly`), generating the live HTML Rollout Health Report in the `📊 Rollout Report` tab with Tier 2 AI Code Attribution cards.
+  - **Phases 7–8 (`partner`, `cleanup`):** Pending (`0/6`, `0/1`) behind Phase 6 completion.
 
 ---
 
@@ -216,14 +220,15 @@ python -m orchestrator.cli environment
 
 # Fast targeted run (~5–15s):
 python -m pytest tests/test_contract.py tests/test_architecture.py tests/test_console_rpc.py -q --tb=short
+python -m pytest tests/test_monitor.py tests/test_partner.py tests/test_core.py -q --tb=short
 
-# Core suite in parallel via pytest-xdist (~55s for 2,356 tests; down from ~7m serial):
+# Core suite in parallel via pytest-xdist:
 python -m pytest tests --validation-suite=core -n auto -q
 
-# Full CI suite (3,540 tests in parallel):
+# Full CI suite in parallel:
 python -m pytest --validation-suite=full -n auto -q
 
-# Zero-dependency Node 22 Console tests (~3.3s for 14 tests):
+# Zero-dependency Node 22 Console tests (~4s for 22 tests):
 Set-Location C:\repos\android-complete\release-agent\console
 node --test test/*.test.mjs
 ```
@@ -237,5 +242,6 @@ node --test test/*.test.mjs
 
 ## 10. Deferred Enhancements / Backlog Notes
 
-- **Phase 7 (`partner`) Automation:** Implement Tier 1 (`ngms`, `teams_dev`, `approvals`, `review_times`) and Tier 2 (`samsung`, `china`) items detailed in Section 7.
+- **`partner.samsung` API / Central Pipeline (`OSGS #66319936`):** Follow up on MAP Support's reply regarding central Microsoft Samsung Galaxy Store publishing or `Microsoft Corporation` Developer API access (or add local `arm64-v8a` APK staging helper if Samsung stays portal-manual).
+- **`partner.china` Blob SAS Automation:** Add `Stage_China_Drop` in `AndroidRelease.yml` to replace manual consumer OneDrive (`authapp@outlook.com`) link generation.
 - **Console Step Actions Audit:** Review `docs/console-step-actions.md` against real rehearsal runs to confirm every step's primary buttons, dynamic rerun parameters, and recommended AI skills match owner expectations.
