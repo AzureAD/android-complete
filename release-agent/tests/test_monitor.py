@@ -1414,6 +1414,63 @@ def test_bake_rerun_evicts_cached_data_and_persisted_artifacts(tmp_path, monkeyp
     assert not BR.html_report_path("evict-bake", "bake_beta").exists()
 
 
+def test_bake_remediation_hint_omits_retry_for_anomaly_and_invalid_param_holds():
+    """Active anomaly, Play ANR spike, and invalid-param holds must not suggest a useless Retry Step."""
+    from orchestrator.remediation import step_remediation
+
+    anomaly_reason = (
+        "bake_beta: Bake window met, but auto-completion is HELD by 1 active anomaly(ies) "
+        "(New Play ANR: com.azure.authenticator.PhoneFactorApplication.mainProcessInit (15,453 users); "
+        "bake 2/2 biz day(s)). Resolve or override via **Mark Complete**."
+    )
+    rem_anomaly = step_remediation(
+        "2026-12-07",
+        "monitor",
+        "bake_beta",
+        anomaly_reason,
+        available_actions={"open_link", "retry_step", "complete_manually", "diagnose_ai"},
+        links=[{"name": "New Play ANR", "url": "https://play.google.com/console/anr"}],
+    )
+    assert "Could not evaluate" not in rem_anomaly["headline"]
+    assert "anomaly" in rem_anomaly["headline"].lower()
+    action_ids = [a["id"] for a in rem_anomaly["actions"]]
+    assert "retry_step" not in action_ids
+    assert "complete_manually" in action_ids
+    assert "diagnose_ai" in action_ids
+
+    degraded_reason = (
+        "bake_beta: Bake window met, but auto-completion is HELD because 1 signal(s) are degraded "
+        "(kusto_auth; bake 2/2 biz day(s)). Check MSFT VPN / `az login` and retry, or override via **Mark Complete**."
+    )
+    rem_degraded = step_remediation(
+        "2026-12-07",
+        "monitor",
+        "bake_beta",
+        degraded_reason,
+        available_actions={"open_link", "retry_step", "complete_manually", "diagnose_ai"},
+    )
+    assert "Could not evaluate" not in rem_degraded["headline"]
+    assert "degraded" in rem_degraded["headline"].lower()
+    deg_ids = [a["id"] for a in rem_degraded["actions"]]
+    assert "retry_step" in deg_ids
+    assert "complete_manually" in deg_ids
+
+    anr_hint = bake_beta.remediation_hint("2026-12-07", "Play ANR rate exceeded threshold")
+    assert anr_hint is not None
+    assert "retry_step" not in anr_hint.recommended_actions
+    assert "complete_manually" in anr_hint.recommended_actions
+
+    invalid_param_hint = bake_beta.remediation_hint("2026-12-07", "bake_beta: invalid baseline_version parameter 'bad'.")
+    assert invalid_param_hint is not None
+    assert "retry_step" not in invalid_param_hint.recommended_actions
+
+    stage_fail_hint = bake_beta.remediation_hint(
+        "2026-12-07", "bake_beta: '100% Beta - Play Store' finished with result='failed'"
+    )
+    assert stage_fail_hint is not None
+    assert "retry_step" in stage_fail_hint.recommended_actions
+
+
 def test_appcenter_rejects_untrusted_nextlink_and_broker_kql_guards_zero_division(tmp_path):
     """Verify App Center never sends X-API-Token to untrusted `nextLink` hosts and Broker KQL guards zero denominators."""
     tok_file = tmp_path / "ac.token"

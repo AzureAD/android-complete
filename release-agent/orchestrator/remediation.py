@@ -228,6 +228,12 @@ def _step_module_remediation(
                 ),
             )
         if kind == "ring_bake":
+            low_reason = (reason or "").lower()
+            is_anomaly_hold = (
+                "active anomaly" in low_reason
+                or "auto-completion is held by" in low_reason
+                or "anr rate" in low_reason
+            )
             return RemediationSpec(
                 category="rollout_signal_hold",
                 system="Authenticator Rollout Monitoring",
@@ -235,9 +241,17 @@ def _step_module_remediation(
                 steps=(
                     "Run `/release-monitoring-report` in AI Assistance for a Kusto + App Center + Play Vitals breakdown.",
                     "If this is a genuine regression, halt the rollout in Google Play Console immediately.",
-                    "If confirmed safe or mitigated, Auto-Drain will re-check automatically (or click Retry Step).",
+                    (
+                        "If confirmed safe, known, or unrelated, click **✓ Mark Completed Manually** below with an audit note to advance."
+                        if is_anomaly_hold else
+                        "If confirmed safe or mitigated, Auto-Drain will re-check automatically (or click Retry Step)."
+                    ),
                 ),
-                recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+                recommended_actions=(
+                    ("open_link", "complete_manually", "diagnose_ai")
+                    if is_anomaly_hold else
+                    ("open_link", "retry_step", "diagnose_ai")
+                ),
                 external_url=PLAY_CONSOLE_URL,
                 external_label="Google Play Console",
                 cli_hint=(
@@ -298,9 +312,9 @@ def _classify_structured_remediation(
                 steps=(
                     "Open the CCOA schedule to confirm the exact freeze dates and scope.",
                     "Click Change CCD to shift the release outside the freeze window and re-check.",
-                    "If rollout dates avoid the freeze (or you have an approved exception), record that via Manual Override / Skip.",
+                    "If rollout dates avoid the freeze (or you have an approved exception), click **✓ Mark Completed Manually** or waive via Skip below.",
                 ),
-                recommended_actions=("open_link", "set_ccd", "retry_step", "diagnose_ai"),
+                recommended_actions=("open_link", "set_ccd", "complete_manually", "diagnose_ai"),
                 external_url=CCOA_URL,
                 external_label="CCOA Schedule",
                 cli_hint=(
@@ -400,6 +414,11 @@ def _classify_structured_remediation(
         if step_id in (
             "bake_beta", "bake_prod_5", "bake_prod_25", "bake_prod_50", "bake_prod_100",
         ):
+            is_anomaly_hold = (
+                "active anomaly" in low
+                or "auto-completion is held by" in low
+                or "anr rate" in low
+            )
             return RemediationSpec(
                 category="rollout_signal_hold",
                 system="Authenticator Rollout Monitoring",
@@ -407,9 +426,17 @@ def _classify_structured_remediation(
                 steps=(
                     "Run `/release-monitoring-report` in AI Assistance for full Kusto + App Center + Play Vitals analysis.",
                     "If a regression is confirmed, halt the rollout immediately in Google Play Console.",
-                    "Once cleared or mitigated, click Retry Step (or let Auto-Drain re-verify).",
+                    (
+                        "If confirmed safe, known, or unrelated, click **✓ Mark Completed Manually** below with an audit note to advance."
+                        if is_anomaly_hold else
+                        "Once cleared or mitigated, click Retry Step (or let Auto-Drain re-verify)."
+                    ),
                 ),
-                recommended_actions=("open_link", "retry_step", "diagnose_ai"),
+                recommended_actions=(
+                    ("open_link", "complete_manually", "diagnose_ai")
+                    if is_anomaly_hold else
+                    ("open_link", "retry_step", "diagnose_ai")
+                ),
                 external_url=PLAY_CONSOLE_URL,
                 external_label="Google Play Console",
                 cli_hint=(

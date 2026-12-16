@@ -17,32 +17,56 @@ export function showToast(message, tone = 'ok', durationMs = null) {
   if (!container) return;
   const isDanger = tone === 'danger' || tone === 'error';
   const isWarn = tone === 'warn' || tone === 'warning';
-  const effectiveMs =
-    typeof durationMs === 'number' && durationMs > 0
-      ? Math.max(durationMs, isDanger || isWarn ? 10000 : durationMs)
-      : isDanger || isWarn
-        ? 12000
-        : 5000;
   const div = document.createElement('div');
   div.className = `toast-item ${isDanger ? 'danger' : isWarn ? 'warn' : ''}`.trim();
-  div.style.cursor = 'pointer';
-  div.title = 'Click to dismiss (hover to pause)';
-  div.textContent = message;
+  div.setAttribute('role', isDanger ? 'alert' : 'status');
+  div.title = isDanger ? 'Click × to dismiss' : 'Click to dismiss (hover to pause)';
+
+  const textSpan = document.createElement('span');
+  textSpan.className = 'toast-message';
+  textSpan.textContent = message;
+  div.appendChild(textSpan);
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close';
+  closeBtn.setAttribute('aria-label', 'Dismiss notification');
+  closeBtn.textContent = '×';
+  div.appendChild(closeBtn);
+
   container.appendChild(div);
 
   let timer = null;
+  const dismiss = () => {
+    if (timer) clearTimeout(timer);
+    div.remove();
+  };
+  closeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    dismiss();
+  });
+
+  // Error/danger toasts stay sticky until explicitly dismissed so users never miss failure reasons.
+  if (isDanger) {
+    return;
+  }
+
+  div.style.cursor = 'pointer';
+  const effectiveMs =
+    typeof durationMs === 'number' && durationMs > 0
+      ? Math.max(durationMs, isWarn ? 10000 : durationMs)
+      : isWarn
+        ? 12000
+        : 5000;
   const scheduleRemove = (ms) => {
     if (timer) clearTimeout(timer);
-    timer = setTimeout(() => div.remove(), ms);
+    timer = setTimeout(dismiss, ms);
   };
   div.addEventListener('mouseenter', () => {
     if (timer) clearTimeout(timer);
   });
-  div.addEventListener('mouseleave', () => scheduleRemove(4000));
-  div.addEventListener('click', () => {
-    if (timer) clearTimeout(timer);
-    div.remove();
-  });
+  div.addEventListener('mouseleave', () => scheduleRemove(isWarn ? 6000 : 4000));
+  div.addEventListener('click', dismiss);
   scheduleRemove(effectiveMs);
 }
 
@@ -3496,6 +3520,9 @@ export class ReleasesController {
       if (act.id === 'bind_chat') {
         return `<button type="button" class="btn btn-primary btn-sm" data-bind-chat-auto="1">${escapeHtml(act.label || '🔗 Verify Live Chat & Bind')}</button>`;
       }
+      if (act.id === 'complete_manually') {
+        return `<button type="button" class="btn btn-primary btn-sm" data-step-complete-manual="1">${escapeHtml(act.label || '✓ Mark Completed Manually')}</button>`;
+      }
       if (act.id === 'diagnose_ai') {
         return `<button type="button" class="btn btn-ai btn-sm" data-run-skill="release-orchestrator" data-skill-phase="${escapeHtml(phase.id)}" data-skill-step="${escapeHtml(step.id)}" data-skill-prompt="${escapeHtml(aiDiagnosePrompt)}">${escapeHtml(act.label || '🩺 Diagnose with AI')}</button>`;
       }
@@ -5008,8 +5035,14 @@ export class ReleasesController {
       }
 
       if (res.ok === false) {
-        const msg = res.error || res.result?.error || res.preview?.error || `${method} reported an issue`;
-        showToast(msg, 'danger', 5000);
+        const msg =
+          res.error ||
+          res.result?.error ||
+          res.result?.summary ||
+          res.result?.message ||
+          res.preview?.error ||
+          `${method} reported an issue`;
+        showToast(msg, 'danger');
       } else if (successToast) {
         showToast(successToast, 'ok');
       }
@@ -5018,7 +5051,7 @@ export class ReleasesController {
       if (err?.status === 409) {
         showToast(err.message || 'Another action is already running in the console — please wait.', 'warn', 4500);
       } else {
-        showToast(`${method} failed: ${err.message}`, 'danger', 5000);
+        showToast(`${method} failed: ${err.message}`, 'danger');
       }
       return null;
     } finally {

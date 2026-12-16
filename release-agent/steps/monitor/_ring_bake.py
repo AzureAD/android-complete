@@ -1074,9 +1074,45 @@ def bake_remediation_hint(
 ):
     from orchestrator.remediation import RemediationSpec
 
+    low = (reason or "").lower()
+    # Match explicit `build_ring_bake` hold envelopes before `connector_error` so anomaly titles
+    # (e.g. HTTP 401/403 spikes) or degraded-signal advice mentioning `az login` are not misclassified
+    # as local CLI authentication failures.
+    if "active anomaly" in low or "auto-completion is held by" in low:
+        return RemediationSpec(
+            category="rollout_signal_hold",
+            system=f"Rollout Health HOLD — {stage_name}",
+            headline=f"{stage_name} bake window met, but auto-completion is held by active rollout anomaly(ies).",
+            steps=(
+                "Open the Rollout Health Report or linked anomaly below (or click **Diagnose with AI**) to assess customer impact.",
+                "If customer-impacting, halt the rollout in Google Play Console immediately.",
+                "If confirmed safe, known, or unrelated, click **✓ Mark Completed Manually** below with an audit note to advance (retrying will re-block while the anomaly remains active).",
+            ),
+            recommended_actions=("open_link", "complete_manually", "diagnose_ai"),
+        )
+    if "signal(s) are degraded" in low or "signals are degraded" in low:
+        return RemediationSpec(
+            category="rollout_signal_hold",
+            system=f"Rollout Monitoring Degraded — {stage_name}",
+            headline=f"{stage_name} bake window met, but one or more monitoring signals are degraded.",
+            steps=(
+                "Check MSFT VPN, `az login`, and Agency MCP sign-in (`kusto`, `icm`, Google Play Console).",
+                "Click **Retry Step** to re-poll live signals once connectivity is restored, or click **✓ Mark Completed Manually** if rollout health was verified externally.",
+            ),
+            recommended_actions=("open_link", "retry_step", "complete_manually", "diagnose_ai"),
+        )
     if connector_error:
         return None
-    low = (reason or "").lower()
+    if "invalid baseline_version" in low:
+        return RemediationSpec(
+            category="domain_blocker",
+            system=f"Rollout Monitoring — {stage_name}",
+            headline="Invalid `baseline_version` parameter provided.",
+            steps=(
+                "Re-run this step with a valid dotted version (e.g. `6.2608.5000`), or leave `baseline_version` empty to auto-detect.",
+            ),
+            recommended_actions=("diagnose_ai",),
+        )
     if "active blocking icm" in low:
         return RemediationSpec(
             category="domain_blocker",
@@ -1084,18 +1120,29 @@ def bake_remediation_hint(
             headline="Active Sev 0–2 or release-attributed IcM detected during bake.",
             steps=(
                 "Open the linked IcM incident(s) and assess customer impact (run `/release-monitoring-report` from AI Assistance if needed).",
-                "Halt the rollout in Google Play Console if customer-impacting, or click **Retry Step** once the IcM is mitigated/resolved.",
+                "Halt the rollout in Google Play Console if customer-impacting, click **Retry Step** once the IcM is mitigated/resolved, or click **✓ Mark Completed Manually** if confirmed unrelated.",
             ),
-            recommended_actions=("open_link", "diagnose_ai", "retry_step"),
+            recommended_actions=("open_link", "diagnose_ai", "retry_step", "complete_manually"),
         )
-    if "not_approved" in low or "anr rate" in low:
+    if "anr rate" in low:
+        return RemediationSpec(
+            category="rollout_signal_hold",
+            system=f"Google Play Console HOLD — {stage_name}",
+            headline="Google Play Console flagged an ANR spike during bake.",
+            steps=(
+                "Open **Google Play Console** via the link below to inspect ANR vitals (or run `/release-monitoring-report` from AI Assistance).",
+                "Halt the rollout in Google Play Console if customer-impacting, or click **✓ Mark Completed Manually** with an audit note if confirmed safe/unrelated.",
+            ),
+            recommended_actions=("open_link", "complete_manually", "diagnose_ai"),
+        )
+    if "not_approved" in low:
         return RemediationSpec(
             category="domain_blocker",
             system=f"Google Play Console HOLD — {stage_name}",
-            headline="Google Play Console flagged a store rejection or ANR spike during bake.",
+            headline="Google Play Console flagged a store rejection during bake.",
             steps=(
-                "Open **Google Play Console** via the link below to inspect the track review status or ANR vitals.",
-                "Run `/release-monitoring-report` from AI Assistance, halt rollout if customer-impacting, and click **Retry Step** once cleared.",
+                "Open **Google Play Console** via the link below to inspect the track review status and resolve the rejection.",
+                "Click **Retry Step** once the release is approved in Play Console.",
             ),
             recommended_actions=("open_link", "diagnose_ai", "retry_step"),
         )

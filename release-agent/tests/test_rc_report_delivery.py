@@ -209,6 +209,10 @@ def test_remediation_distinguishes_ccoa_overlap_finding_from_playwright_failure(
     assert "Playwright" not in overlap["how_to_fix"]
     assert "Black Friday" in overlap["how_to_fix"]
     assert "set-ccd --release 2026-11" in overlap["how_to_fix"]
+    overlap_action_ids = [a["id"] for a in overlap["actions"]]
+    assert "retry_step" not in overlap_action_ids
+    assert "set_ccd" in overlap_action_ids
+    assert "complete_manually" in overlap_action_ids
 
     pw_err = step_remediation(
         "2026-11",
