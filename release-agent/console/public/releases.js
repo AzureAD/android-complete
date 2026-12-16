@@ -12,62 +12,20 @@ const ALL_CO_PROCESSOR_SKILLS = [
   { skill: 'pbi-creator', short: '/pbi-creator' },
 ];
 
-export function showToast(message, tone = 'ok', durationMs = null) {
-  const container = document.getElementById('toastContainer');
-  if (!container) return;
-  const isDanger = tone === 'danger' || tone === 'error';
-  const isWarn = tone === 'warn' || tone === 'warning';
-  const div = document.createElement('div');
-  div.className = `toast-item ${isDanger ? 'danger' : isWarn ? 'warn' : ''}`.trim();
-  div.setAttribute('role', isDanger ? 'alert' : 'status');
-  div.title = isDanger ? 'Click × to dismiss' : 'Click to dismiss (hover to pause)';
+let _outputConsoleSink = null;
 
-  const textSpan = document.createElement('span');
-  textSpan.className = 'toast-message';
-  textSpan.textContent = message;
-  div.appendChild(textSpan);
-
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'toast-close';
-  closeBtn.setAttribute('aria-label', 'Dismiss notification');
-  closeBtn.textContent = '×';
-  div.appendChild(closeBtn);
-
-  container.appendChild(div);
-
-  let timer = null;
-  const dismiss = () => {
-    if (timer) clearTimeout(timer);
-    div.remove();
-  };
-  closeBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    dismiss();
-  });
-
-  // Error/danger toasts stay sticky until explicitly dismissed so users never miss failure reasons.
-  if (isDanger) {
-    return;
+export function showToast(message, tone = 'ok', _durationMs = null) {
+  const level =
+    tone === 'danger' || tone === 'error'
+      ? 'error'
+      : tone === 'warn' || tone === 'warning'
+        ? 'warn'
+        : tone === 'info'
+          ? 'info'
+          : 'ok';
+  if (typeof _outputConsoleSink === 'function') {
+    _outputConsoleSink(level, 'console', String(message || ''));
   }
-
-  div.style.cursor = 'pointer';
-  const effectiveMs =
-    typeof durationMs === 'number' && durationMs > 0
-      ? Math.max(durationMs, isWarn ? 10000 : durationMs)
-      : isWarn
-        ? 12000
-        : 5000;
-  const scheduleRemove = (ms) => {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(dismiss, ms);
-  };
-  div.addEventListener('mouseenter', () => {
-    if (timer) clearTimeout(timer);
-  });
-  div.addEventListener('mouseleave', () => scheduleRemove(isWarn ? 6000 : 4000));
-  div.addEventListener('click', dismiss);
-  scheduleRemove(effectiveMs);
 }
 
 function statusIconHtml(status, rawStatus = null) {
@@ -221,11 +179,12 @@ export class ReleasesController {
     // UI expansion & transient preview caches
     this.expandedPhasesByRelease = new Map(); // releaseId -> Set<phaseId | 'readiness'>
     this.previewByStepKey = new Map(); // `${releaseId}:${stepKey}` -> preview object
-    this.alertsEnabled = localStorage.getItem('releaseConsoleAlertsEnabled') !== 'false';
     this.eventSource = null;
     this.actionBusy = false;
     this.actionBusyLabel = '';
     this.serverActiveActionByRelease = new Map(); // releaseId -> { method, phase, step, mutating, startedAt }
+    this.activeBakeAiTriageByRelease = new Map(); // releaseId -> { step_id, trigger, startedAt }
+    this._bakeAiElapsedTimer = null;
     this._pendingAssetReloadFile = null;
     this.skillStreaming = false;
     this.skillAbortController = null;
@@ -252,7 +211,6 @@ export class ReleasesController {
       releaseCcdLabel: document.getElementById('releaseCcdLabel'),
       profileBadgeBtn: document.getElementById('profileBadgeBtn'),
       schedulerToggleBtn: document.getElementById('schedulerToggleBtn'),
-      browserAlertsBtn: document.getElementById('browserAlertsBtn'),
       commsFocusComposerBtn: document.getElementById('commsFocusComposerBtn'),
       changeCcdBtn: document.getElementById('changeCcdBtn'),
       drainReadyBtn: document.getElementById('drainReadyBtn'),
@@ -270,6 +228,8 @@ export class ReleasesController {
       commsCountBadge: document.getElementById('commsCountBadge'),
       subTabJournalBtn: document.getElementById('subTabJournalBtn'),
       journalRunCountBadge: document.getElementById('journalRunCountBadge'),
+      bakeAiRunningPill: document.getElementById('bakeAiRunningPill'),
+      bakeAiRunningPillText: document.getElementById('bakeAiRunningPillText'),
       releasesEmptyState: document.getElementById('releasesEmptyState'),
       releaseSplitWorkspace: document.getElementById('releaseSplitWorkspace'),
       rcReportPane: document.getElementById('rcReportPane'),
@@ -284,6 +244,7 @@ export class ReleasesController {
       outputConsoleToggleBtn: document.getElementById('outputConsoleToggleBtn'),
       boardPane: document.getElementById('boardPane'),
       inspectorContent: document.getElementById('inspectorContent'),
+      assetsUpdatedBtn: document.getElementById('assetsUpdatedBtn'),
       openAiDrawerBtn: document.getElementById('openAiDrawerBtn'),
       acpSlideDrawer: document.getElementById('acpSlideDrawer'),
       acpCloseBtn: document.getElementById('acpCloseBtn'),
@@ -334,6 +295,7 @@ export class ReleasesController {
     this._refreshInFlight = false;
     this._lastFocusRefreshAt = 0;
     this._reloadScheduled = false;
+    this._persistCopilotTimer = null;
     this.unblockBusyId = null;
     this.distParticipantsByRelease = new Map();
     this.distLoadingByRelease = new Set();
@@ -364,9 +326,11 @@ export class ReleasesController {
   }
 
   async init() {
+    _outputConsoleSink = (level, source, message, detail = '') => {
+      this.appendOutputLog(level, source, message, detail);
+    };
     this._wireEvents();
     this._wireLiveRefresh();
-    this.renderAlertsPill();
 
     // 1. Hydrate cached release list, snapshot, and saved AI Assistance sessions from IndexedDB immediately
     const [cachedIndex, lastReleaseId, savedCopilot] = await Promise.all([
@@ -382,7 +346,17 @@ export class ReleasesController {
             threads: bucket.threads.map((t) => ({
               ...t,
               messages: Array.isArray(t.messages)
-                ? t.messages.map((m) => ({ ...m, streaming: false }))
+                ? t.messages.map((m) => {
+                    const wasStreaming = m.status === 'streaming' || m.streaming === true;
+                    const hasContent = Boolean(String(m.text || '').trim()) || (Array.isArray(m.tools) && m.tools.length > 0);
+                    const hydratedStatus =
+                      m.role === 'assistant'
+                        ? wasStreaming
+                          ? 'interrupted'
+                          : m.status || (hasContent ? 'done' : 'interrupted')
+                        : m.status || 'done';
+                    return { ...m, streaming: false, status: hydratedStatus };
+                  })
                 : [],
             })),
           });
@@ -408,6 +382,13 @@ export class ReleasesController {
     // 2. Sync live from backend & connect SSE
     await this.refreshIndex();
     this.connectSse();
+
+    try {
+      if (sessionStorage.getItem('releaseConsoleReopenAiDrawer') === '1') {
+        sessionStorage.removeItem('releaseConsoleReopenAiDrawer');
+        this.openAiDrawer({ focusInput: false });
+      }
+    } catch {}
   }
 
   _isConnectionError(err) {
@@ -422,6 +403,67 @@ export class ReleasesController {
     if (this.actionBusy || this.unblockBusyId) return true;
     if (!releaseId) return false;
     return Boolean(this.serverActiveActionByRelease.get(releaseId));
+  }
+
+  _hasActiveAiContext() {
+    return Boolean(
+      this.skillStreaming ||
+        this.aiDrawerOpen ||
+        (this.els.acpDrawerInput && this.els.acpDrawerInput.value.trim())
+    );
+  }
+
+  _setPendingAssetReload(file) {
+    const nextFile = file || this._pendingAssetReloadFile || 'assets';
+    const isNew = this._pendingAssetReloadFile !== nextFile;
+    this._pendingAssetReloadFile = nextFile;
+    const btn = this.els.assetsUpdatedBtn;
+    if (btn) {
+      btn.classList.remove('hidden');
+      btn.title = `Console UI updated (${this._pendingAssetReloadFile}) — click to reload when ready`;
+    }
+    if (isNew) {
+      this.appendOutputLog(
+        'info',
+        'ui',
+        `Console UI updated (${nextFile}) — auto-reload deferred while AI/action is active`,
+        'Click "🔄 UI Updated · Reload" in the header when ready'
+      );
+    }
+  }
+
+  _triggerControlledReload() {
+    if (this.skillStreaming) {
+      showToast('AI Assistant is still running — wait for it to finish or click Stop before reloading.', 'warn', 6000);
+      return;
+    }
+    this._pendingAssetReloadFile = null;
+    this._reloadScheduled = true;
+    try {
+      sessionStorage.setItem('releaseConsoleReopenAiDrawer', this.aiDrawerOpen ? '1' : '0');
+    } catch {}
+    window.location.reload();
+  }
+
+  _syncAiDrawerButton() {
+    const btn = this.els.openAiDrawerBtn;
+    if (!btn) return;
+    if (this.skillStreaming) {
+      btn.classList.add('streaming');
+      btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span> AI Running…';
+      btn.title = 'AI Assistance is actively streaming — click to view conversation';
+    } else {
+      btn.classList.remove('streaming');
+      btn.textContent = '✨ AI Assistance';
+      btn.title = 'Open AI Assistance slide-over panel';
+    }
+  }
+
+  _setAcpActiveStatus(text, { active = false } = {}) {
+    const el = this.els.acpActiveSkill;
+    if (!el) return;
+    el.textContent = text || 'Idle';
+    el.classList.toggle('hidden', !active);
   }
 
   _effectiveBusyLabel(releaseId = this.activeReleaseId) {
@@ -459,13 +501,95 @@ export class ReleasesController {
       this.renderInspector();
     }
     if (!this.isReleaseBusy() && this._pendingAssetReloadFile && !this._reloadScheduled) {
-      const file = this._pendingAssetReloadFile;
-      this._pendingAssetReloadFile = null;
-      this._reloadScheduled = true;
-      showToast(`Console UI updated${file ? ` (${file})` : ''} — reloading…`, 'ok', 1500);
-      setTimeout(() => {
-        window.location.reload();
-      }, 300);
+      this._setPendingAssetReload(this._pendingAssetReloadFile);
+    }
+  }
+
+  _formatBakeAiElapsed(startedAt) {
+    if (!startedAt) return '';
+    const ms = Date.now() - Date.parse(startedAt);
+    if (!Number.isFinite(ms) || ms < 0) return '';
+    const mins = Math.floor(ms / 60000);
+    if (mins < 1) return `${Math.max(1, Math.floor(ms / 1000))}s`;
+    if (mins < 60) return `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${mins % 60}m`;
+  }
+
+  _syncBakeAiTriageState(releaseId, triageState) {
+    if (!releaseId) return;
+    const prev = this.activeBakeAiTriageByRelease.get(releaseId) || null;
+    if (triageState && typeof triageState === 'object' && triageState.step_id) {
+      this.activeBakeAiTriageByRelease.set(releaseId, triageState);
+    } else {
+      this.activeBakeAiTriageByRelease.delete(releaseId);
+    }
+    const next = this.activeBakeAiTriageByRelease.get(releaseId) || null;
+    if (releaseId === this.activeReleaseId) {
+      this._renderBakeAiRunningIndicator();
+      if (prev && !next) {
+        showToast(`Tier 2 AI Rollout Deep-Dive finished for ${prev.step_id}`, 'ok');
+        this.renderRolloutReportTab();
+      }
+    }
+  }
+
+  _renderBakeAiRunningIndicator() {
+    const active = this.activeReleaseId
+      ? this.activeBakeAiTriageByRelease.get(this.activeReleaseId) || null
+      : null;
+    const pill = this.els.bakeAiRunningPill;
+    const pillText = this.els.bakeAiRunningPillText;
+    if (pill) {
+      if (active) {
+        const reports = Array.isArray(this.snapshot?.bake_reports) ? this.snapshot.bake_reports : [];
+        const match = reports.find((r) => r.step_id === active.step_id);
+        const label = match?.ring_label || active.step_id;
+        const elapsed = this._formatBakeAiElapsed(active.startedAt);
+        const suffix = elapsed ? ` · ${elapsed}` : '';
+        if (pillText) {
+          pillText.textContent = `AI Deep-Dive running (${label}${suffix})`;
+        }
+        pill.title = `Tier 2 AI Rollout Deep-Dive is already running for monitor.${active.step_id} (${active.trigger || 'auto'}) — click to open Rollout Report`;
+        pill.classList.remove('hidden');
+      } else {
+        pill.classList.add('hidden');
+      }
+    }
+    const banner = document.getElementById('rolloutReportAiBanner');
+    const bannerText = document.getElementById('rolloutReportAiBannerText');
+    const aiBtn = document.getElementById('rolloutReportRunAiBtn');
+    if (banner) {
+      if (active) {
+        const reports = Array.isArray(this.snapshot?.bake_reports) ? this.snapshot.bake_reports : [];
+        const match = reports.find((r) => r.step_id === active.step_id);
+        const label = match?.ring_label || active.step_id;
+        const elapsed = this._formatBakeAiElapsed(active.startedAt);
+        const suffix = elapsed ? ` (${elapsed} elapsed)` : '';
+        if (bannerText) {
+          bannerText.textContent = `Tier 2 Copilot AI Causal Deep-Dive & PR Attribution is already running for ${label}${suffix}… You can keep using the console while it finishes.`;
+        }
+        banner.classList.remove('hidden');
+      } else {
+        banner.classList.add('hidden');
+      }
+    }
+    if (aiBtn) {
+      if (active) {
+        aiBtn.disabled = true;
+        aiBtn.textContent = '✨ AI Deep-Dive Running…';
+        aiBtn.title = `Already running for monitor.${active.step_id} — wait for it to finish before launching another run`;
+      } else {
+        aiBtn.disabled = false;
+        aiBtn.textContent = '✨ Run AI Deep-Dive';
+        aiBtn.title = 'Run Tier 2 AI Causal Deep-Dive & PR Attribution';
+      }
+    }
+    if (active && !this._bakeAiElapsedTimer) {
+      this._bakeAiElapsedTimer = setInterval(() => this._renderBakeAiRunningIndicator(), 15000);
+    } else if (!active && this._bakeAiElapsedTimer) {
+      clearInterval(this._bakeAiElapsedTimer);
+      this._bakeAiElapsedTimer = null;
     }
   }
 
@@ -500,7 +624,7 @@ export class ReleasesController {
     let sseOpenedOnce = false;
     es.onopen = () => {
       this.els.releasesOfflineBanner.classList.add('hidden');
-      if (sseOpenedOnce && !this.isReleaseBusy() && !this.initInProgress && !this._refreshInFlight) {
+      if (sseOpenedOnce && !this.isReleaseBusy() && !this.skillStreaming && !this.initInProgress && !this._refreshInFlight) {
         this.refreshIndex().catch(() => {});
       }
       sseOpenedOnce = true;
@@ -512,15 +636,9 @@ export class ReleasesController {
       try {
         file = JSON.parse(e.data)?.file || '';
       } catch {}
-      if (this.isReleaseBusy()) {
-        this._pendingAssetReloadFile = file || 'assets';
-        return;
-      }
-      this._reloadScheduled = true;
-      showToast(`Console UI updated${file ? ` (${file})` : ''} — reloading…`, 'ok', 1500);
-      setTimeout(() => {
-        window.location.reload();
-      }, 300);
+      // Never force-reload unsolicited; surface a non-blocking Reload pill + Output Console log
+      // so active AI conversations, open drawers, and report reading are never interrupted.
+      this._setPendingAssetReload(file || 'assets');
     });
 
     es.addEventListener('action_state', (e) => {
@@ -532,6 +650,15 @@ export class ReleasesController {
       } catch {}
     });
 
+    es.addEventListener('bake_ai_triage_state', (e) => {
+      try {
+        const payload = JSON.parse(e.data);
+        if (payload?.release_id) {
+          this._syncBakeAiTriageState(payload.release_id, payload.active_bake_ai_triage || null);
+        }
+      } catch {}
+    });
+
     es.addEventListener('snapshot', (e) => {
       try {
         this.els.releasesOfflineBanner.classList.add('hidden');
@@ -539,6 +666,9 @@ export class ReleasesController {
         if (payload.scheduler) this.scheduler = payload.scheduler;
         if (payload.release_id && 'active_action' in payload) {
           this._syncServerActiveAction(payload.release_id, payload.active_action || null);
+        }
+        if (payload.release_id && 'active_bake_ai_triage' in payload) {
+          this._syncBakeAiTriageState(payload.release_id, payload.active_bake_ai_triage || null);
         }
         if (payload.snapshot && payload.snapshot.release_id === this.activeReleaseId) {
           // Do not overwrite freshly mutating local state with a stale pre-action snapshot while runAction awaits completion
@@ -583,13 +713,16 @@ export class ReleasesController {
         if (payload.release_id && 'active_action' in payload) {
           this._syncServerActiveAction(payload.release_id, payload.active_action || null);
         }
+        if (payload.release_id && 'active_bake_ai_triage' in payload) {
+          this._syncBakeAiTriageState(payload.release_id, payload.active_bake_ai_triage || null);
+        }
         if (payload.snapshot) {
           this._upsertSidebarSummaryFromSnapshot(payload.snapshot);
           saveCachedSnapshot(payload.snapshot).catch(() => {});
           if (payload.release_id === this.activeReleaseId) {
             this._applySnapshot(payload.snapshot, { preserveSelection: true });
           }
-        } else if (!this.isReleaseBusy()) {
+        } else if (!this.isReleaseBusy() && !this.skillStreaming) {
           this.refreshIndex().catch(() => {});
         }
       } catch {}
@@ -625,30 +758,11 @@ export class ReleasesController {
   }
 
   _handleOwnerAlert(alert) {
-    const tone = alert.kind === 'blocked' ? 'danger' : 'warn';
-    showToast(`${alert.title} — ${alert.body}`, tone, 6000);
-
-    if (
-      this.alertsEnabled &&
-      typeof window.Notification !== 'undefined' &&
-      Notification.permission === 'granted'
-    ) {
-      try {
-        const notif = new Notification(alert.title, {
-          body: alert.body,
-          icon: '/icons/icon-192.png',
-          tag: `${alert.release_id}:${alert.key}:${alert.status}`,
-        });
-        notif.onclick = () => {
-          window.focus();
-          this.onSelectReleaseView?.();
-          this.selectRelease(alert.release_id, alert.key).catch(() => {});
-          notif.close();
-        };
-      } catch {
-        // Ignore desktop notification failure
-      }
-    }
+    if (!alert) return;
+    const level = alert.kind === 'blocked' ? 'error' : 'warn';
+    const title = String(alert.title || 'Owner Alert');
+    const body = String(alert.body || '');
+    this.appendOutputLog(level, 'alert', title, body);
   }
 
   async refreshIndex() {
@@ -703,6 +817,11 @@ export class ReleasesController {
       if (res.scheduler) this.scheduler = res.scheduler;
       if ('active_action' in res) {
         this._syncServerActiveAction(releaseId, res.active_action || null);
+      }
+      if ('active_bake_ai_triage' in res) {
+        this._syncBakeAiTriageState(releaseId, res.active_bake_ai_triage || null);
+      } else {
+        this._renderBakeAiRunningIndicator();
       }
       if (res.snapshot && (!this.actionBusy || switchedRelease)) {
         await saveCachedSnapshot(res.snapshot);
@@ -974,22 +1093,6 @@ export class ReleasesController {
 
   /* ---------------- Header & Top 6 Strip ---------------- */
 
-  renderAlertsPill() {
-    const perm = typeof window.Notification !== 'undefined' ? Notification.permission : 'unsupported';
-    let label = '🔕 Alerts: Off';
-    let active = false;
-    if (perm === 'denied') {
-      label = '🔕 Alerts: Blocked';
-    } else if (this.alertsEnabled && perm === 'granted') {
-      label = '🔔 Browser Alerts: On';
-      active = true;
-    } else if (this.alertsEnabled && perm === 'default') {
-      label = '🔔 Enable Browser Alerts';
-    }
-    this.els.browserAlertsBtn.textContent = label;
-    this.els.browserAlertsBtn.classList.toggle('active-pill', active);
-  }
-
   renderHeader() {
     const snap = this.snapshot;
     this.els.releaseHeaderId.textContent = snap ? snap.release_id : 'Releases';
@@ -1006,7 +1109,7 @@ export class ReleasesController {
     this.els.profileBadgeBtn.className = `badge ${isProd ? 'prod' : 'test'}`;
     this.els.profileBadgeBtn.textContent = isProd
       ? '🟢 PROD PROFILE (Live Team Channels & DLs)'
-      : '🧪 TEST PROFILE (Owner Emails + PWA Alerts Only)';
+      : '🧪 TEST PROFILE (Owner Emails + Output Console)';
 
     const sched = this.scheduler || {};
     if (sched.enabled) {
@@ -1026,8 +1129,8 @@ export class ReleasesController {
     const isActivityTab = tab === 'activity';
 
     if (this.els.openAiDrawerBtn) {
-      this.els.openAiDrawerBtn.classList.toggle('hidden', !snap || !isBoardTab);
-      if (!isBoardTab && this.aiDrawerOpen) this.closeAiDrawer();
+      this.els.openAiDrawerBtn.classList.toggle('hidden', !snap);
+      this._syncAiDrawerButton();
     }
     const releaseBusy = this.isReleaseBusy();
     if (this.els.commsFocusComposerBtn) {
@@ -2223,6 +2326,7 @@ export class ReleasesController {
           messages: (t.messages || []).slice(-40).map((m) => ({
             role: m.role,
             text: String(m.text || '').slice(0, 12000),
+            status: m.streaming ? 'streaming' : m.status || 'done',
             contextLabel: m.contextLabel || '',
             modelId: m.modelId || '',
             mcpLabel: m.mcpLabel || '',
@@ -2232,6 +2336,14 @@ export class ReleasesController {
       out[rid] = { activeId: bucket.activeId, threads: nonEmptyOrActive };
     }
     kvSet('copilotSessionsByRelease', out).catch(() => {});
+  }
+
+  _persistCopilotThreadsThrottled() {
+    if (this._persistCopilotTimer) return;
+    this._persistCopilotTimer = setTimeout(() => {
+      this._persistCopilotTimer = null;
+      this._persistCopilotThreads();
+    }, 1500);
   }
 
   _renderCopilotHistorySelect() {
@@ -2814,9 +2926,18 @@ export class ReleasesController {
               })
               .join('')}</div>`
           : '';
+        const isInterrupted =
+          !msg.streaming &&
+          (msg.status === 'interrupted' || (!bodyHtml && !tools.length && msg.status !== 'done'));
+        const interruptedHtml = isInterrupted
+          ? `<div class="acp-interrupted-banner">⚠ Turn interrupted before completion (page reloaded or stream closed) — <strong>not running</strong>. Send a follow-up to continue.</div>`
+          : '';
         const footParts = [];
         if (msg.modelId) footParts.push(escapeHtml(msg.modelId));
         if (msg.mcpLabel && msg.mcpLabel !== 'none') footParts.push(`mcp: ${escapeHtml(msg.mcpLabel)}`);
+        if (!msg.streaming && msg.status === 'interrupted') footParts.push('interrupted');
+        else if (!msg.streaming && msg.status === 'stopped') footParts.push('stopped');
+        else if (!msg.streaming && msg.status === 'error') footParts.push('error');
         const footHtml =
           !msg.streaming && footParts.length
             ? `<div class="acp-assistant-foot">${footParts.join(' · ')}</div>`
@@ -2825,6 +2946,7 @@ export class ReleasesController {
           <div class="acp-turn acp-turn-assistant">
             ${toolsHtml}
             <div>${bodyHtml}</div>
+            ${interruptedHtml}
             ${chatActionsHtml}
             ${footHtml}
           </div>
@@ -4678,7 +4800,7 @@ export class ReleasesController {
       </div>
       <div id="rolloutReportAiBanner" class="hidden" style="display:flex;align-items:center;gap:8px;padding:10px 18px;background:rgba(99,102,241,0.14);border-bottom:1px solid rgba(99,102,241,0.35);color:#e2e8f0;font-size:12.5px">
         <span class="btn-spinner" aria-hidden="true"></span>
-        <span>Running Tier 2 Copilot AI Causal Deep-Dive &amp; PR Attribution for ${escapeHtml(picked.ring_label)}…</span>
+        <span id="rolloutReportAiBannerText">Running Tier 2 Copilot AI Causal Deep-Dive &amp; PR Attribution for ${escapeHtml(picked.ring_label)}…</span>
       </div>
       ${
         iframeUrl
@@ -4688,6 +4810,7 @@ export class ReleasesController {
           : '<div class="journal-pane"><div class="card"><p class="toolbar-hint">Click <b>↻ Refresh Signals</b> to generate the unified HTML report for this ring.</p></div></div>'
       }
     `;
+    this._renderBakeAiRunningIndicator();
   }
 
   _applyDarkThemeToReportFrame(frame) {
@@ -4949,6 +5072,22 @@ export class ReleasesController {
     }
   }
 
+  appendOutputLog(level, source, message, detail = '') {
+    if (!message) return;
+    const normalized = ['ok', 'warn', 'error', 'info'].includes(level) ? level : 'info';
+    this.operationLogs.push({
+      at: new Date().toISOString(),
+      level: normalized,
+      source: source || 'console',
+      message: String(message),
+      detail: detail ? String(detail) : '',
+    });
+    if (this.operationLogs.length > 150) {
+      this.operationLogs.splice(0, this.operationLogs.length - 150);
+    }
+    this.renderOutputConsole();
+  }
+
   renderOutputConsole() {
     const logs = this.operationLogs || [];
     if (this.els.outputConsoleCount) {
@@ -5092,6 +5231,7 @@ export class ReleasesController {
     this.openAiDrawer();
     if (!this.activeReleaseId || this.skillStreaming) return;
     this.skillStreaming = true;
+    this._syncAiDrawerButton();
     const abortController = new AbortController();
     this.skillAbortController = abortController;
     this.els.acpDrawerSendBtn.classList.add('hidden');
@@ -5117,7 +5257,8 @@ export class ReleasesController {
       String(displayLabel || '').trim() ||
       (skill ? `/${skill}${prompt ? ` ${prompt}` : ''}` : prompt);
     const label = effectiveSkill ? `/${effectiveSkill}` : 'Copilot';
-    this.els.acpActiveSkill.textContent = `Running ${label}…`;
+    this._setAcpActiveStatus(`Running ${label}…`, { active: true });
+    this.appendOutputLog('info', 'ai', `AI Assistant started (${label})`, displayPrompt.slice(0, 120));
 
     if (!thread.messages.length) {
       thread.title = (displayPrompt || prompt || 'Session').replace(/\s+/g, ' ').trim().slice(0, 48);
@@ -5131,6 +5272,7 @@ export class ReleasesController {
     const assistantMsg = {
       role: 'assistant',
       text: '',
+      status: 'streaming',
       tools: [],
       modelId: modelId || selectedModel || '',
       streaming: true,
@@ -5160,11 +5302,10 @@ export class ReleasesController {
           if (Number.isFinite(s) && s > 0) el.textContent = fmtElapsed(nowMs - s);
         }
       }
-      if (this.els.acpActiveSkill) {
-        this.els.acpActiveSkill.textContent = `${assistantMsg.phaseLabel || 'Running…'} · ${fmtElapsed(
-          nowMs - assistantMsg.startedAt
-        )}`;
-      }
+      this._setAcpActiveStatus(
+        `${assistantMsg.phaseLabel || 'Running…'} · ${fmtElapsed(nowMs - assistantMsg.startedAt)}`,
+        { active: true }
+      );
     }, 1000);
 
     try {
@@ -5224,6 +5365,7 @@ export class ReleasesController {
             }
             assistantMsg.phaseLabel = 'Analyzing release context…';
             thread.lastContextKey = ctx.contextKey;
+            this._persistCopilotThreadsThrottled();
             this._renderCopilotThread();
           } else if (evtName === 'session_switched' && payload.sessionId) {
             thread.sessionId = payload.sessionId;
@@ -5235,6 +5377,7 @@ export class ReleasesController {
                 this.els.acpModelSelect.value = payload.modelId;
               }
             }
+            this._persistCopilotThreadsThrottled();
             this._renderCopilotThread();
           } else if (evtName === 'thought') {
             assistantMsg.phaseLabel = 'Analyzing…';
@@ -5243,6 +5386,7 @@ export class ReleasesController {
           } else if (evtName === 'chunk') {
             assistantMsg.phaseLabel = 'Writing response…';
             assistantMsg.text += payload.text || '';
+            this._persistCopilotThreadsThrottled();
             this._renderCopilotThread();
           } else if (evtName === 'tool_call') {
             const nowMs = Date.now();
@@ -5269,6 +5413,7 @@ export class ReleasesController {
                 outputSnippet: '',
               });
             }
+            this._persistCopilotThreadsThrottled();
             this._renderCopilotThread();
           } else if (evtName === 'tool_call_update') {
             const found = assistantMsg.tools.find((t) => t.id === payload.toolCallId);
@@ -5291,9 +5436,11 @@ export class ReleasesController {
                 if (firstLine) found.outputSnippet = firstLine.slice(0, 140);
               }
             }
+            this._persistCopilotThreadsThrottled();
             this._renderCopilotThread();
           } else if (evtName === 'done') {
             assistantMsg.streaming = false;
+            assistantMsg.status = 'done';
             assistantMsg.thoughtText = '';
             if (payload.reportUrl) {
               assistantMsg.text += `\n\n**[📄 Open Generated HTML Report](${window.location.origin}${payload.reportUrl})**`;
@@ -5303,36 +5450,58 @@ export class ReleasesController {
               await saveCachedSnapshot(payload.snapshot);
               this._applySnapshot(payload.snapshot, { preserveSelection: true });
             }
-            this.els.acpActiveSkill.textContent = 'Idle';
+            this._setAcpActiveStatus('Idle', { active: false });
+            this.appendOutputLog('ok', 'ai', `AI Assistant finished (${label})`, fmtElapsed(Date.now() - assistantMsg.startedAt));
           } else if (evtName === 'error') {
             assistantMsg.streaming = false;
+            assistantMsg.status = 'error';
             assistantMsg.thoughtText = '';
             assistantMsg.text += `\n\n> **Error:** ${payload.message || 'Copilot request failed'}`;
             this._renderCopilotThread();
-            this.els.acpActiveSkill.textContent = 'Error';
+            this._setAcpActiveStatus('Error', { active: true });
+            this.appendOutputLog('error', 'ai', `AI Assistant failed (${label})`, payload.message || 'Copilot request failed');
           }
         }
+      }
+      // If the HTTP stream closed without emitting `done` or `error`, surface it explicitly.
+      if (assistantMsg.status === 'streaming') {
+        assistantMsg.streaming = false;
+        assistantMsg.status = 'interrupted';
+        assistantMsg.thoughtText = '';
+        this._renderCopilotThread();
+        this._setAcpActiveStatus('Interrupted', { active: true });
+        this.appendOutputLog('warn', 'ai', `AI Assistant stream closed unexpectedly (${label})`);
       }
     } catch (err) {
       assistantMsg.streaming = false;
       assistantMsg.thoughtText = '';
       if (err?.name === 'AbortError' || abortController.signal.aborted) {
+        assistantMsg.status = 'stopped';
         assistantMsg.text = assistantMsg.text
           ? `${assistantMsg.text}\n\n*(⏹ Stopped by user)*`
           : '*(⏹ Request stopped by user)*';
-        this.els.acpActiveSkill.textContent = 'Stopped';
+        this._setAcpActiveStatus('Stopped', { active: false });
+        this.appendOutputLog('warn', 'ai', `AI Assistant stopped (${label})`);
       } else {
-        assistantMsg.text = `> **Error:** ${err.message}`;
-        this.els.acpActiveSkill.textContent = 'Error';
+        assistantMsg.status = 'error';
+        assistantMsg.text = `${assistantMsg.text ? `${assistantMsg.text}\n\n` : ''}> **Error:** ${err.message}`;
+        this._setAcpActiveStatus('Error', { active: true });
+        this.appendOutputLog('error', 'ai', `AI Assistant error (${label})`, err.message);
       }
       this._renderCopilotThread();
     } finally {
       clearInterval(tickTimer);
+      if (this._persistCopilotTimer) {
+        clearTimeout(this._persistCopilotTimer);
+        this._persistCopilotTimer = null;
+      }
       assistantMsg.streaming = false;
+      if (assistantMsg.status === 'streaming') assistantMsg.status = 'interrupted';
       assistantMsg.thoughtText = '';
       thread.updatedAt = new Date().toISOString();
       this._persistCopilotThreads();
       this.skillStreaming = false;
+      this._syncAiDrawerButton();
       if (this.skillAbortController === abortController) {
         this.skillAbortController = null;
       }
@@ -5711,71 +5880,6 @@ export class ReleasesController {
       }
     });
 
-    // Browser Web Notifications permission toggle
-    const showNotificationsBlockedGuide = () => {
-      const origin = window.location.origin;
-      const bodyHtml = `
-        <div class="md-body">
-          <p>Notifications are currently blocked for <code>${escapeHtml(origin)}</code>. Follow the steps for your browser to unblock them:</p>
-          <h4>Microsoft Edge</h4>
-          <ol>
-            <li>Click the <strong>site info icon</strong> (lock / tune / info) on the left of the address bar.</li>
-            <li>Open <strong>Permissions for this site</strong> and change <strong>Notifications</strong> from <em>Block</em> to <strong>Allow</strong>.</li>
-            <li>Or open <code>edge://settings/content/notifications</code>, remove <code>${escapeHtml(origin)}</code> from <em>Block</em>, and add it to <em>Allow</em>.</li>
-          </ol>
-          <h4>Google Chrome</h4>
-          <ol>
-            <li>Click the <strong>site info icon</strong> (tune icon) on the left of the address bar.</li>
-            <li>Toggle <strong>Notifications</strong> on (or click <strong>Site settings</strong> → set <strong>Notifications</strong> to <strong>Allow</strong>).</li>
-            <li>Or open <code>chrome://settings/content/notifications</code> and remove <code>${escapeHtml(origin)}</code> from <em>Not allowed</em>.</li>
-          </ol>
-          <h4>Windows Settings (if alerts still don't appear)</h4>
-          <p>Open <strong>Settings → System → Notifications</strong>, ensure <strong>Notifications</strong> is On, your browser is allowed, and <strong>Do not disturb</strong> is off.</p>
-          <p>After allowing notifications, reload this page and click <strong>🔔 Alerts</strong> again.</p>
-        </div>
-      `;
-      if (typeof this.onOpenModal === 'function') {
-        this.onOpenModal({
-          subtitle: `SITE PERMISSIONS · ${origin}`,
-          title: '🔕 Unblock Browser Notifications',
-          bodyHtml,
-          actionLabel: 'Reload Page',
-          onAction: () => window.location.reload(),
-        });
-      } else {
-        showToast(
-          `Notifications blocked for ${origin}: click the site info icon in the address bar → Permissions → set Notifications to Allow, then reload.`,
-          'warn',
-          10000
-        );
-      }
-    };
-
-    this.els.browserAlertsBtn.addEventListener('click', async () => {
-      if (typeof window.Notification === 'undefined') {
-        showToast('Browser Web Notifications are not supported in this browser.', 'warn');
-        return;
-      }
-      if (Notification.permission === 'default') {
-        const perm = await Notification.requestPermission();
-        this.alertsEnabled = perm === 'granted';
-        if (perm === 'denied') {
-          localStorage.setItem('releaseConsoleAlertsEnabled', 'false');
-          this.renderAlertsPill();
-          showNotificationsBlockedGuide();
-          return;
-        }
-      } else if (Notification.permission === 'granted') {
-        this.alertsEnabled = !this.alertsEnabled;
-      } else {
-        showNotificationsBlockedGuide();
-        return;
-      }
-      localStorage.setItem('releaseConsoleAlertsEnabled', String(this.alertsEnabled));
-      this.renderAlertsPill();
-      showToast(this.alertsEnabled ? '🔔 Browser Owner Alerts enabled' : '🔕 Browser Owner Alerts muted');
-    });
-
     // Drain Ready Steps
     this.els.drainReadyBtn.addEventListener('click', async () => {
       await this.runAction('drain', { deliver: true, trigger: 'interactive' }, 'Completed Python drain pass', {
@@ -5824,6 +5928,18 @@ export class ReleasesController {
       const btn = e.target.closest('[data-release-subtab]');
       if (btn) {
         this.setSubTab(btn.dataset.releaseSubtab);
+        return;
+      }
+      const aiPill = e.target.closest('#bakeAiRunningPill');
+      if (aiPill) {
+        const active = this.activeReleaseId
+          ? this.activeBakeAiTriageByRelease.get(this.activeReleaseId)
+          : null;
+        if (active?.step_id) {
+          this.selectedRolloutStepId = active.step_id;
+        }
+        this.setSubTab('rollout_report');
+        this.setOutputConsoleOpen(true);
       }
     });
 
@@ -6559,6 +6675,19 @@ export class ReleasesController {
       });
     }
 
+    if (this.els.assetsUpdatedBtn) {
+      this.els.assetsUpdatedBtn.addEventListener('click', () => {
+        this._triggerControlledReload();
+      });
+    }
+
+    window.addEventListener('beforeunload', (e) => {
+      if (this.skillStreaming) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+
     if (this.els.openAiDrawerBtn) {
       this.els.openAiDrawerBtn.addEventListener('click', () => {
         if (this.aiDrawerOpen) this.closeAiDrawer();
@@ -6657,7 +6786,7 @@ export class ReleasesController {
           cur.sessionId = null;
           cur.lastContextKey = null;
         }
-        if (this.els.acpActiveSkill) this.els.acpActiveSkill.textContent = 'Idle';
+        this._setAcpActiveStatus('Idle', { active: false });
         this._persistCopilotThreads();
         this._renderCopilotThread();
       });
@@ -6741,34 +6870,42 @@ export class ReleasesController {
           return;
         }
         const aiBtn = e.target.closest('#rolloutReportRunAiBtn');
-        if (aiBtn && this.activeReleaseId && !this.actionBusy) {
+        if (aiBtn && this.activeReleaseId) {
+          const existing = this.activeBakeAiTriageByRelease.get(this.activeReleaseId);
+          if (existing) {
+            showToast(
+              `Tier 2 AI Rollout Deep-Dive is already running for monitor.${existing.step_id}`,
+              'info'
+            );
+            this._renderBakeAiRunningIndicator();
+            return;
+          }
           const stepId = aiBtn.dataset.bakeStep || this.selectedRolloutStepId || '';
+          const rid = this.activeReleaseId;
           this.setOutputConsoleOpen(true);
-          this.actionBusy = true;
-          aiBtn.disabled = true;
-          aiBtn.textContent = '✨ Running AI Deep-Dive…';
-          const banner = document.getElementById('rolloutReportAiBanner');
-          if (banner) banner.classList.remove('hidden');
+          this._syncBakeAiTriageState(rid, {
+            step_id: stepId || 'bake_beta',
+            trigger: 'manual',
+            startedAt: new Date().toISOString(),
+          });
           try {
             const res = await this.fetchJson(
-              `/api/releases/${encodeURIComponent(this.activeReleaseId)}/triage-bake-report`,
+              `/api/releases/${encodeURIComponent(rid)}/triage-bake-report`,
               { method: 'POST', body: JSON.stringify({ step: stepId }) }
             );
-            if (res?.snapshot) {
+            if (res?.snapshot && rid === this.activeReleaseId) {
               this._applySnapshot(res.snapshot, { preserveSelection: true });
             }
             showToast('Tier 2 AI Rollout Deep-Dive updated the Rollout Health Report');
           } catch (err) {
-            showToast(`AI Rollout Deep-Dive failed: ${err?.message || err}`, 'error');
-          } finally {
-            this.actionBusy = false;
-            const btn = document.getElementById('rolloutReportRunAiBtn');
-            if (btn) {
-              btn.disabled = false;
-              btn.textContent = '✨ Run AI Deep-Dive';
+            if (err?.status === 409) {
+              showToast(err?.message || 'Tier 2 AI Rollout Deep-Dive is already running', 'info');
+            } else {
+              showToast(`AI Rollout Deep-Dive failed: ${err?.message || err}`, 'error');
+              this._syncBakeAiTriageState(rid, null);
             }
-            const b = document.getElementById('rolloutReportAiBanner');
-            if (b) b.classList.add('hidden');
+          } finally {
+            this._renderBakeAiRunningIndicator();
             this.renderRolloutReportTab();
           }
           return;

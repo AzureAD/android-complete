@@ -672,6 +672,7 @@ export class ReleaseBridge extends EventEmitter {
     this.bakeAiTimeoutMs = Number.isFinite(bakeAiTimeoutMs) && bakeAiTimeoutMs > 0 ? bakeAiTimeoutMs : 0;
     this.activeUserActions = 0;
     this.activeActionsByRelease = new Map();
+    this.activeBakeAiTriageByRelease = new Map();
     this.operationLogs = [];
     this._logSeq = 1;
     this.spawnImpl = spawnImpl;
@@ -1277,6 +1278,11 @@ export class ReleaseBridge extends EventEmitter {
     return parseBakeAiTriageResponse(collected);
   }
 
+  getActiveBakeAiTriage(releaseId) {
+    if (!releaseId) return null;
+    return this.activeBakeAiTriageByRelease.get(releaseId) || null;
+  }
+
   async _resolveBakeAiTriageHostWork(release, pendingHostWork = []) {
     const items = (Array.isArray(pendingHostWork) ? pendingHostWork : [])
       .filter((w) => w && w.scope === 'bake_ai_triage' && (w.step_id || w.step))
@@ -1284,6 +1290,25 @@ export class ReleaseBridge extends EventEmitter {
     for (const item of items) {
       const stepId = String(item.step_id || item.step || '').replace(/^monitor\./, '');
       if (!stepId) continue;
+      const existing = this.activeBakeAiTriageByRelease.get(release);
+      if (existing) {
+        this.emitLog(
+          'info',
+          'ai',
+          `Tier 2 AI Rollout Deep-Dive already running for monitor.${existing.step_id} — skipping duplicate launch for monitor.${stepId}`
+        );
+        continue;
+      }
+      const triageEntry = {
+        step_id: stepId,
+        trigger: item.trigger_reason || 'auto',
+        startedAt: new Date().toISOString(),
+      };
+      this.activeBakeAiTriageByRelease.set(release, triageEntry);
+      this.emit('bake_ai_triage_state', {
+        release_id: release,
+        active_bake_ai_triage: triageEntry,
+      });
       let failureReason = null;
       let alertSig = item.alert_signature || null;
       try {
@@ -1329,6 +1354,14 @@ export class ReleaseBridge extends EventEmitter {
         }
       } catch (err) {
         failureReason = err?.message || String(err);
+      } finally {
+        if (this.activeBakeAiTriageByRelease.get(release) === triageEntry) {
+          this.activeBakeAiTriageByRelease.delete(release);
+          this.emit('bake_ai_triage_state', {
+            release_id: release,
+            active_bake_ai_triage: null,
+          });
+        }
       }
       if (failureReason) {
         this.emitLog('error', 'ai', `Tier 2 AI Rollout Deep-Dive unavailable for monitor.${stepId}`, failureReason);
@@ -1354,6 +1387,15 @@ export class ReleaseBridge extends EventEmitter {
    * On-demand Tier 2 AI Rollout Deep-Dive for a Phase-6 `monitor.bake_*` step.
    */
   async triageBakeReport(release, stepId = '') {
+    const existing = this.activeBakeAiTriageByRelease.get(release);
+    if (existing) {
+      return {
+        ok: false,
+        already_running: true,
+        active_bake_ai_triage: existing,
+        error: `Tier 2 AI Rollout Deep-Dive is already running for monitor.${existing.step_id} — wait for it to complete before launching another run.`,
+      };
+    }
     this.activeUserActions += 1;
     try {
       let targetStep = String(stepId || '').replace(/^monitor\./, '').trim();

@@ -1360,7 +1360,9 @@ test('ReleaseBridge auto-runs Tier 2 AI Rollout Deep-Dive on bake_ai_triage drai
 
   calls.length = 0;
   const emittedEvents = [];
+  const triageStateEvents = [];
   bridge.on('release_updated', (evt) => emittedEvents.push(evt));
+  bridge.on('bake_ai_triage_state', (evt) => triageStateEvents.push(evt));
   const manualRes = await bridge.triageBakeReport('2026-12-07', 'bake_beta');
   assert.equal(manualRes.ok, true);
   assert.deepEqual(
@@ -1369,7 +1371,24 @@ test('ReleaseBridge auto-runs Tier 2 AI Rollout Deep-Dive on bake_ai_triage drai
   );
   assert.equal(emittedEvents.length, 1);
   assert.equal(emittedEvents[0].release_id, '2026-12-07');
+  assert.equal(triageStateEvents.length, 2);
+  assert.equal(triageStateEvents[0].active_bake_ai_triage.step_id, 'bake_beta');
+  assert.equal(triageStateEvents[1].active_bake_ai_triage, null);
+  assert.equal(bridge.getActiveBakeAiTriage('2026-12-07'), null);
   assert.equal(bridge.bakeAiTimeoutMs, 0);
+
+  // Duplicate launch while a Tier 2 AI Deep-Dive is already running must be rejected
+  bridge.activeBakeAiTriageByRelease.set('2026-12-07', {
+    step_id: 'bake_prod_5',
+    trigger: 'daily',
+    startedAt: '2026-12-16T21:01:28.000Z',
+  });
+  const dupRes = await bridge.triageBakeReport('2026-12-07', 'bake_prod_5');
+  assert.equal(dupRes.ok, false);
+  assert.equal(dupRes.already_running, true);
+  assert.equal(dupRes.active_bake_ai_triage.step_id, 'bake_prod_5');
+  bridge.activeBakeAiTriageByRelease.delete('2026-12-07');
+
   await bridge.shutdown();
 });
 

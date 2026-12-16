@@ -74,7 +74,7 @@
               class="badge test"
               title="Click to switch between TEST and PROD delivery profile"
             >
-              🧪 TEST PROFILE (Owner Emails + PWA Alerts Only)
+              🧪 TEST PROFILE (Owner Emails + Output Console)
             </button>
             <button
               id="schedulerToggleBtn"
@@ -84,17 +84,17 @@
             >
               ⏱ Auto-Drain: 07:00–19:00/2h
             </button>
-            <button
-              id="browserAlertsBtn"
-              type="button"
-              class="badge sched clickable"
-              title="Enable browser Web Notifications when a step blocks or hits an approval gate"
-            >
-              🔔 Alerts
-            </button>
           </div>
 
           <div class="header-actions">
+            <button
+              id="assetsUpdatedBtn"
+              type="button"
+              class="btn btn-reload-pending hidden"
+              title="Console UI files changed — click to reload when you're ready"
+            >
+              🔄 UI Updated · Reload
+            </button>
             <button id="openAiDrawerBtn" type="button" class="btn btn-ai" title="Open AI Assistance slide-over panel">
               ✨ AI Assistance
             </button>
@@ -147,6 +147,10 @@
           </button>
           <button id="subTabJournalBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="activity">
             📜 Activity Log <span id="journalRunCountBadge" class="subtab-count">0</span>
+          </button>
+          <button id="bakeAiRunningPill" type="button" class="ai-running-pill hidden" title="Tier 2 AI Rollout Deep-Dive is currently running — click to view Rollout Report">
+            <span class="btn-spinner" aria-hidden="true"></span>
+            <span id="bakeAiRunningPillText">AI Deep-Dive running…</span>
           </button>
         </div>
 
@@ -487,8 +491,6 @@
         </div>
       </div>
     </div>
-
-    <div id="toastContainer" class="toast-stack" aria-live="polite"></div>
 
     <script type="module" src="/app.js"></script>
   </body>

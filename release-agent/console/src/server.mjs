@@ -201,12 +201,17 @@ export function createAppServer({
     broadcastReleaseSse('release_updated', {
       ...payload,
       active_action: releases.getActiveAction?.(payload?.release_id) || null,
+      active_bake_ai_triage: releases.getActiveBakeAiTriage?.(payload?.release_id) || null,
       scheduler: releases.getSchedulerState(),
     });
   });
 
   releases.on('action_state', (payload) => {
     broadcastReleaseSse('action_state', payload);
+  });
+
+  releases.on('bake_ai_triage_state', (payload) => {
+    broadcastReleaseSse('bake_ai_triage_state', payload);
   });
   releases.on('owner_alert', (payload) => {
     broadcastReleaseSse('owner_alert', payload);
@@ -334,10 +339,17 @@ export function createAppServer({
       const requestedRelease = url.searchParams.get('release');
       if (requestedRelease) {
         const activeAction = releases.getActiveAction?.(requestedRelease) || null;
+        const activeBakeAiTriage = releases.getActiveBakeAiTriage?.(requestedRelease) || null;
         if (activeAction) {
           writeEvent('action_state', {
             release_id: requestedRelease,
             active_action: activeAction,
+          });
+        }
+        if (activeBakeAiTriage) {
+          writeEvent('bake_ai_triage_state', {
+            release_id: requestedRelease,
+            active_bake_ai_triage: activeBakeAiTriage,
           });
         }
         const cachedDuringBusy =
@@ -347,6 +359,7 @@ export function createAppServer({
             release_id: requestedRelease,
             snapshot: cachedDuringBusy,
             active_action: activeAction,
+            active_bake_ai_triage: activeBakeAiTriage,
             scheduler: releases.getSchedulerState(),
           });
         } else {
@@ -358,6 +371,7 @@ export function createAppServer({
                   release_id: requestedRelease,
                   snapshot: snapRes.snapshot,
                   active_action: releases.getActiveAction?.(requestedRelease) || null,
+                  active_bake_ai_triage: releases.getActiveBakeAiTriage?.(requestedRelease) || null,
                   scheduler: releases.getSchedulerState(),
                 });
               }
@@ -431,6 +445,7 @@ export function createAppServer({
     if (req.method === 'GET' && releaseGetMatch) {
       const releaseId = decodeURIComponent(releaseGetMatch[1]);
       const activeAction = releases.getActiveAction?.(releaseId) || null;
+      const activeBakeAiTriage = releases.getActiveBakeAiTriage?.(releaseId) || null;
       if (releases.activeUserActions > 0) {
         const cached = releases.getCachedSnapshot?.(releaseId);
         if (cached) {
@@ -439,6 +454,7 @@ export function createAppServer({
             snapshot: cached,
             busy: true,
             active_action: activeAction,
+            active_bake_ai_triage: activeBakeAiTriage,
             scheduler: releases.getSchedulerState(),
           });
         }
@@ -450,6 +466,7 @@ export function createAppServer({
       return sendJson(res, 200, {
         ...data,
         active_action: releases.getActiveAction?.(releaseId) || null,
+        active_bake_ai_triage: releases.getActiveBakeAiTriage?.(releaseId) || null,
         scheduler: releases.getSchedulerState(),
       });
     }
@@ -484,7 +501,7 @@ export function createAppServer({
       const releaseId = decodeURIComponent(bakeTriageMatch[1]);
       const body = await readJsonBody(req);
       const data = await releases.triageBakeReport(releaseId, body?.step || '');
-      return sendJson(res, data?.ok === false ? 400 : 200, data);
+      return sendJson(res, data?.already_running ? 409 : data?.ok === false ? 400 : 200, data);
     }
 
     // POST /api/releases/:id/unblock (Execute an allowlisted AI Assistance console-action)

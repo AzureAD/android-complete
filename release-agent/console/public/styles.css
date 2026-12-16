@@ -712,6 +712,30 @@ body {
   color: var(--text-secondary);
 }
 
+.ai-running-pill {
+  margin-left: auto;
+  margin-bottom: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px;
+  border-radius: 99px;
+  border: 1px solid rgba(129, 140, 248, 0.5);
+  background: rgba(99, 102, 241, 0.16);
+  color: #c7d2fe;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.ai-running-pill:hover {
+  background: rgba(99, 102, 241, 0.28);
+  border-color: rgba(165, 180, 252, 0.75);
+  color: #eef2ff;
+}
+
 /* Drain Journal & Email Forecast Pane */
 .journal-pane {
   flex: 1;
@@ -965,6 +989,23 @@ body {
 
 .btn-ai:hover {
   background: linear-gradient(135deg, rgba(129, 140, 248, 0.34), rgba(56, 189, 248, 0.26));
+}
+
+.btn-ai.streaming {
+  border-color: #818cf8;
+  box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.45), 0 0 12px rgba(99, 102, 241, 0.28);
+}
+
+.btn-reload-pending {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.btn-reload-pending:hover {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(251, 191, 36, 0.85);
 }
 
 .btn-ghost {
@@ -2701,9 +2742,31 @@ a.mini-chip:hover {
 }
 
 .acp-active-skill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: rgba(129, 140, 248, 0.16);
+  border: 1px solid rgba(129, 140, 248, 0.4);
   font-family: var(--font-mono);
   font-size: 10.5px;
-  color: var(--accent-purple);
+  color: #c7d2fe;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acp-interrupted-banner {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .acp-log {
