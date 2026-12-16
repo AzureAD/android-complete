@@ -1854,6 +1854,7 @@ def _collect_bake_reports(st: ReleaseState) -> list[dict[str, Any]]:
             "drain_count": int(data.get("drain_count") or 0),
             "checked_at": data.get("checked_at") or rec.completed_at or "",
             "path": report_path,
+            "snapshot_path": str(data.get("snapshot_path") or "").strip(),
             "url": report_url,
             "ai_triage": data.get("ai_triage") if isinstance(data.get("ai_triage"), dict) else None,
         })

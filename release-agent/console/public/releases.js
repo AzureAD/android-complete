@@ -953,6 +953,7 @@ export class ReleasesController {
     } else if (this.activeSubTab === 'activity') {
       this.renderActivityLog();
     }
+    this._syncCopilotContextForActiveView();
   }
 
   renderEmptyVsBoard() {
@@ -2371,6 +2372,65 @@ export class ReleasesController {
     selEl.value = bucket.activeId;
   }
 
+  _activeReportContext(sel = this._findSelection()) {
+    const snap = this.snapshot;
+    if (!snap) return null;
+    const tab = this.activeSubTab || 'board';
+
+    const bakeReports = Array.isArray(snap.bake_reports) ? snap.bake_reports : [];
+    const selBakeStepId =
+      sel?.kind === 'step' && sel.phase?.id === 'monitor' && String(sel.step?.id || '').startsWith('bake_')
+        ? sel.step.id
+        : null;
+    if ((tab === 'rollout_report' && bakeReports.length) || selBakeStepId) {
+      const targetStepId = tab === 'rollout_report' ? this.selectedRolloutStepId || selBakeStepId : selBakeStepId;
+      const report =
+        bakeReports.find((r) => r.step_id === targetStepId) ||
+        (tab === 'rollout_report' ? bakeReports[0] : null);
+      if (report) {
+        const monPhase = (snap.phases || []).find((p) => p.id === 'monitor');
+        const stepObj = (monPhase?.steps || []).find((s) => s.id === report.step_id) || null;
+        return { kind: 'rollout', report, step: stepObj };
+      }
+    }
+
+    const rcReports = Array.isArray(snap.rc_reports) ? snap.rc_reports : [];
+    const selRcStep =
+      sel?.kind === 'step' &&
+      sel.phase?.id === 'build_verify' &&
+      ['rc_report_generate', 'rc_report_notify', 'rc_report_gate'].includes(sel.step?.id);
+    if ((tab === 'rc_report' || selRcStep) && rcReports.length) {
+      const report =
+        rcReports.find((r) => normalizeReportHref(r.url) === normalizeReportHref(this.selectedRcReportUrl)) ||
+        rcReports[0];
+      if (report) {
+        const bvPhase = (snap.phases || []).find((p) => p.id === 'build_verify');
+        const gateStep = (bvPhase?.steps || []).find((s) => s.id === 'rc_report_gate') || null;
+        return { kind: 'rc', report, gateStep };
+      }
+    }
+
+    return null;
+  }
+
+  _syncCopilotContextForActiveView(sel = this._findSelection()) {
+    this._updateCopilotContextBadge(sel);
+    if (this.els.acpDrawerInput) {
+      const repCtx = this._activeReportContext(sel);
+      if (repCtx?.kind === 'rollout') {
+        this.els.acpDrawerInput.placeholder = `Ask about ${repCtx.report.ring_label} Rollout Report (anomalies, Play Vitals, Kusto, PRs)…`;
+      } else if (repCtx?.kind === 'rc') {
+        this.els.acpDrawerInput.placeholder = `Ask about ${repCtx.report.label || 'RC Verification Report'} (failures, owners, gate)…`;
+      } else {
+        this.els.acpDrawerInput.placeholder =
+          'Ask anything about this release or step… (Enter to send, Shift+Enter for newline)';
+      }
+    }
+    if (this.els.acpLog && !this._getCopilotThread().messages.length) {
+      this._renderCopilotThread();
+    }
+  }
+
   _buildCopilotContext(sel = this._findSelection()) {
     const snap = this.snapshot;
     const lines = [];
@@ -2495,6 +2555,96 @@ export class ReleasesController {
       }
     }
 
+    const repCtx = this._activeReportContext(sel);
+    if (repCtx?.kind === 'rollout' && repCtx.report) {
+      const r = repCtx.report;
+      const d = repCtx.step?.data && typeof repCtx.step.data === 'object' ? repCtx.step.data : {};
+      badgeText = `📊 ${r.ring_label} (${r.verdict || 'healthy'}) · monitor.${r.step_id}`;
+      contextKey += `|rollout:${r.step_id}|${r.verdict || ''}|${r.checked_at || ''}|${r.ai_triage?.generated_at || ''}`;
+      lines.push('');
+      lines.push(`Active Rollout Health Report: ${r.label || r.ring_label} (step monitor.${r.step_id})`);
+      lines.push(
+        `Ring Verdict: ${r.verdict || 'healthy'} | App: ${r.app_version || 'n/a'} vs Baseline: ${
+          r.baseline_version || 'n/a'
+        }${d.broker_version ? ` | Broker: ${d.broker_version}` : ''} | Bake: ${
+          r.elapsed_business_days ?? '?'
+        }/${r.required_business_days ?? 2} biz days${
+          r.adoption_pct != null ? ` | Adoption: ${r.adoption_pct}%` : ''
+        }${r.play_anr_pct != null ? ` | Play ANR: ${r.play_anr_pct}%` : ''}${
+          r.play_crash_pct != null ? ` | Play Crash: ${r.play_crash_pct}%` : ''
+        }`
+      );
+      const snapPath = r.snapshot_path || d.snapshot_path || '';
+      const htmlPath = r.path || d.report_path || '';
+      if (snapPath) {
+        lines.push(
+          `Full Rollout Snapshot JSON (read this file for full Play crash/ANR clusters, Kusto 13-MV & Broker tables, IcMs, and PR attributions): ${snapPath}`
+        );
+      }
+      if (htmlPath) lines.push(`Rollout HTML Report: ${htmlPath}`);
+      const anomalies = Array.isArray(d.anomalies) ? d.anomalies : [];
+      if (anomalies.length) {
+        lines.push(
+          `Active Anomalies (${anomalies.length}): ${anomalies
+            .slice(0, 6)
+            .map((a) => `[${a.source || 'signal'}] ${a.title || a.code || ''}: ${String(a.detail || '').slice(0, 160)}`)
+            .join(' ; ')}`
+        );
+      }
+      const degraded = Array.isArray(d.degraded) ? d.degraded : [];
+      if (degraded.length) {
+        lines.push(
+          `Degraded Signals (${degraded.length}): ${degraded
+            .slice(0, 6)
+            .map((g) => `[${g.source || g.key || 'signal'}] ${String(g.detail || '').slice(0, 140)}`)
+            .join(' ; ')}`
+        );
+      }
+      const warnings = Array.isArray(d.warnings) ? d.warnings : [];
+      if (warnings.length) {
+        lines.push(
+          `Warnings (${warnings.length}): ${warnings
+            .slice(0, 5)
+            .map((w) => `[${w.source || 'signal'}] ${String(w.detail || '').slice(0, 140)}`)
+            .join(' ; ')}`
+        );
+      }
+      if (d.kusto_summary && typeof d.kusto_summary === 'object') {
+        lines.push(`Kusto Summary: ${JSON.stringify(d.kusto_summary).slice(0, 400)}`);
+      }
+      const ai = r.ai_triage || d.ai_triage;
+      if (ai && typeof ai === 'object') {
+        lines.push(
+          `Tier 2 AI Deep-Dive (${ai.verdict || 'n/a'} · ${ai.generated_at || ''}): ${String(ai.summary || '').slice(
+            0,
+            500
+          )}`
+        );
+        if (Array.isArray(ai.recommended_actions) && ai.recommended_actions.length) {
+          lines.push(
+            `AI Recommended Actions: ${ai.recommended_actions
+              .slice(0, 4)
+              .map((x) => String(x).slice(0, 160))
+              .join(' ; ')}`
+          );
+        }
+      }
+    } else if (repCtx?.kind === 'rc' && repCtx.report) {
+      const r = repCtx.report;
+      badgeText = `📄 ${r.label || `RC${r.rc ?? ''} Report`}`;
+      contextKey += `|rc:${r.rc ?? ''}|${r.generated_at || ''}|${r.content_sha256 || ''}`;
+      lines.push('');
+      lines.push(`Active RC Verification Report: ${r.label || 'RC Verification Report'}`);
+      if (r.subject) lines.push(`Subject: ${r.subject}`);
+      if (r.path) lines.push(`RC HTML Report Path (read this file for full test-suite tables & failures): ${r.path}`);
+      const diag = repCtx.gateStep?.data?.ai_diagnosis;
+      if (diag && typeof diag === 'object' && diag.headline) {
+        lines.push(
+          `RC AI Failure Triage: ${diag.headline}${diag.summary ? ` — ${String(diag.summary).slice(0, 400)}` : ''}`
+        );
+      }
+    }
+
     return {
       badgeText,
       contextKey,
@@ -2504,7 +2654,16 @@ export class ReleasesController {
 
   _computeAutoMcpsForSelection(sel = this._findSelection()) {
     const chosen = new Set();
-    if (!sel) {
+    const repCtx = this._activeReportContext(sel);
+    if (repCtx?.kind === 'rollout') {
+      chosen.add('kusto');
+      chosen.add('icm');
+      chosen.add('ado');
+    } else if (repCtx?.kind === 'rc') {
+      chosen.add('ado');
+      chosen.add('kusto');
+    }
+    if (!sel && chosen.size === 0) {
       return ['ado', 'icm'];
     }
     if (sel.kind === 'readiness') {
@@ -2717,12 +2876,85 @@ export class ReleasesController {
     const thread = this._getCopilotThread();
     if (!thread.messages.length) {
       const sel = this._findSelection();
+      const repCtx = this._activeReportContext(sel);
       const qa = this._defaultQuickAction(sel);
       const auditPrompt = this.activeReleaseId
         ? `Audit the health of release ${this.activeReleaseId} across all phases, recent drains, checkpoints, and active/blocked/running steps. Flag only genuine blockers, stuck steps, or anomalies backed by live state/ADO evidence, and include 1-click console-action button(s) only when confident an allowlisted action resolves the root cause — read-only, do not execute or mutate state.`
         : '';
       const starterCards = [];
-      if (qa) {
+      if (repCtx?.kind === 'rollout' && repCtx.report) {
+        const r = repCtx.report;
+        const ring = r.ring_label || r.step_id;
+        const cards = [
+          {
+            label: `🔍 Explain ${ring} Anomalies & Findings`,
+            sub: 'Break down the report’s anomalies, warnings, and AI Deep-Dive findings (new vs pre-existing).',
+            skill: 'release-monitoring-report',
+            prompt: `Read the full ${ring} Rollout Report snapshot JSON in the attached context and explain every anomaly, warning, degraded signal, and Tier 2 AI finding clearly — separating net-new regressions from pre-existing issues — read-only.`,
+          },
+          {
+            label: `🚦 Is ${ring} Safe to Promote or Should We Hold?`,
+            sub: 'Weigh Play Vitals, Kusto 13-MV & Broker health, IcMs, and adoption for a go/no-go recommendation.',
+            skill: 'release-monitoring-report',
+            prompt: `Based on the ${ring} Rollout Report snapshot JSON in the attached context, give a concrete Promote vs Hold recommendation citing Play ANR/Crash rates, new error clusters, Kusto Authenticator/Broker deltas, active IcMs, and adoption — read-only.`,
+          },
+          {
+            label: `📈 Deep-Dive Crash Clusters & Suspect PRs`,
+            sub: 'Inspect the top Play crash/ANR clusters and suspect commits/PRs behind any regression.',
+            skill: 'release-monitoring-report',
+            prompt: `Read the ${ring} Rollout Report snapshot JSON in the attached context and walk through the top net-new Play crash/ANR clusters, stack causes, and any code/PR attributions — read-only.`,
+          },
+        ];
+        for (const c of cards) {
+          starterCards.push(`
+            <button
+              type="button"
+              class="acp-starter-card"
+              data-run-skill="${escapeHtml(c.skill)}"
+              data-skill-phase="monitor"
+              data-skill-step="${escapeHtml(r.step_id)}"
+              data-skill-label="${escapeHtml(c.label)}"
+              data-skill-prompt="${escapeHtml(c.prompt)}"
+            >
+              <strong>${escapeHtml(c.label)}</strong>
+              <span>${escapeHtml(c.sub)}</span>
+            </button>
+          `);
+        }
+      } else if (repCtx?.kind === 'rc' && repCtx.report) {
+        const r = repCtx.report;
+        const lbl = r.label || 'RC Verification Report';
+        const cards = [
+          {
+            label: `🔍 Explain ${lbl} Failures`,
+            sub: 'Summarize failing MRWP/Auth suites, flaky vs deterministic blockers, and owners.',
+            skill: 'release-helper',
+            prompt: `Read the ${lbl} HTML file in the attached context and explain the failing test suites, likely root causes (infra flake vs code regression), and what needs attention before approving rc_report_gate — read-only.`,
+          },
+          {
+            label: `🚦 Should We Approve rc_report_gate?`,
+            sub: 'Check pass-rate gates across MRWP Local, MRWP ECS, and Authenticator ECS.',
+            skill: 'release-orchestrator',
+            prompt: `Review ${lbl} in the attached context and recommend whether rc_report_gate is safe to approve, needs a retry, or requires a cherry-pick — read-only.`,
+          },
+        ];
+        for (const c of cards) {
+          starterCards.push(`
+            <button
+              type="button"
+              class="acp-starter-card"
+              data-run-skill="${escapeHtml(c.skill)}"
+              data-skill-phase="build_verify"
+              data-skill-step="rc_report_gate"
+              data-skill-label="${escapeHtml(c.label)}"
+              data-skill-prompt="${escapeHtml(c.prompt)}"
+            >
+              <strong>${escapeHtml(c.label)}</strong>
+              <span>${escapeHtml(c.sub)}</span>
+            </button>
+          `);
+        }
+      } else if (qa) {
         starterCards.push(`
           <button
             type="button"
@@ -4688,6 +4920,7 @@ export class ReleasesController {
         <div class="rc-report-toolbar-actions">
           ${selectHtml}
           <button id="rcReportRunTriageBtn" type="button" class="btn btn-ai btn-sm" title="Run Copilot AI Failure Triage across Local, ECS, and Authenticator">✨ Run AI Failure Triage</button>
+          <button id="rcReportAskAiBtn" type="button" class="btn btn-ai btn-sm" title="Open AI Assistance drawer with this RC Verification Report attached so you can ask follow-up questions">💬 Ask AI</button>
           ${
             showGateJump
               ? `<button type="button" class="btn btn-primary btn-sm" data-rc-jump-step="build_verify.rc_report_gate">Go to RC Quality Gate →</button>`
@@ -4790,6 +5023,7 @@ export class ReleasesController {
           ${selectHtml}
           <button id="rolloutReportRefreshBtn" type="button" class="btn btn-sm" title="Run an immediate drain check to refresh all rollout signals">↻ Refresh Signals</button>
           <button id="rolloutReportRunAiBtn" type="button" class="btn btn-ai btn-sm" data-bake-step="${escapeHtml(picked.step_id)}" title="Run Tier 2 AI Causal Deep-Dive &amp; PR Attribution">✨ Run AI Deep-Dive</button>
+          <button id="rolloutReportAskAiBtn" type="button" class="btn btn-ai btn-sm" data-bake-step="${escapeHtml(picked.step_id)}" title="Open AI Assistance drawer with this Rollout Health Report &amp; snapshot attached so you can ask follow-up questions">💬 Ask AI</button>
           ${
             targetUrl
               ? `<a href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ Open in Tab</a>`
@@ -6691,7 +6925,10 @@ export class ReleasesController {
     if (this.els.openAiDrawerBtn) {
       this.els.openAiDrawerBtn.addEventListener('click', () => {
         if (this.aiDrawerOpen) this.closeAiDrawer();
-        else this.openAiDrawer({ focusInput: true });
+        else {
+          this._syncCopilotContextForActiveView();
+          this.openAiDrawer({ focusInput: true });
+        }
       });
     }
 
@@ -6797,9 +7034,17 @@ export class ReleasesController {
         if (e.target && e.target.id === 'rcReportTabSelect') {
           this.selectedRcReportUrl = e.target.value;
           this.renderRcReportTab();
+          this._syncCopilotContextForActiveView();
         }
       });
       this.els.rcReportPane.addEventListener('click', async (e) => {
+        const askBtn = e.target.closest('#rcReportAskAiBtn');
+        if (askBtn && this.activeReleaseId) {
+          this.selectedKey = 'build_verify.rc_report_gate';
+          this._syncCopilotContextForActiveView();
+          this.openAiDrawer({ focusInput: true });
+          return;
+        }
         const triageBtn = e.target.closest('#rcReportRunTriageBtn');
         if (triageBtn && this.activeReleaseId && !this.actionBusy) {
           this.setOutputConsoleOpen(true);
@@ -6854,9 +7099,21 @@ export class ReleasesController {
         if (e.target && e.target.id === 'rolloutReportTabSelect') {
           this.selectedRolloutStepId = e.target.value;
           this.renderRolloutReportTab();
+          this._syncCopilotContextForActiveView();
         }
       });
       this.els.rolloutReportPane.addEventListener('click', async (e) => {
+        const askBtn = e.target.closest('#rolloutReportAskAiBtn');
+        if (askBtn && this.activeReleaseId) {
+          const stepId = askBtn.dataset.bakeStep || this.selectedRolloutStepId || '';
+          if (stepId) {
+            this.selectedRolloutStepId = stepId;
+            this.selectedKey = `monitor.${stepId}`;
+          }
+          this._syncCopilotContextForActiveView();
+          this.openAiDrawer({ focusInput: true });
+          return;
+        }
         const refreshBtn = e.target.closest('#rolloutReportRefreshBtn');
         if (refreshBtn && this.activeReleaseId && !this.actionBusy) {
           this.setOutputConsoleOpen(true);
