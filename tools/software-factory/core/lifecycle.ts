@@ -328,6 +328,7 @@ export class Lifecycle {
         let scope: Json;
         let context: Json | null = null;
         if (stage === "design") {
+            if (this.store.onRetirementRoute(featureId)) throw new FactoryError("retirement_route_active", "This feature uses the flight-retirement route; it has no design stage.", 409);
             const artifact = this.store.latest(featureId, "design");
             if (!artifact) throw new FactoryError("design_required", "Run the guarded design workflow first.", 409);
             targetId = artifact.id;
@@ -393,6 +394,7 @@ export class Lifecycle {
                 if (links.length !== plan.value.items.length) blockers.push("Work item links are not fully reconciled.");
                 if (!eligible.length) blockers.push("No undispatched work item has satisfied all implementation dependencies.");
                 const delivery = deliverySettings(config.value);
+                if (delivery.mode === "remote" && this.store.onRetirementRoute(featureId)) blockers.push("The retirement route runs locally so workers can verify the approved note. Configure local delivery.");
                 scope = { requirementsRevision: feature.current.id, planId: targetId, backlogApprovalId: parentDecision?.id || null, configurationId: config.id,
                     configuration: jsonValue(sharedConfiguration(config.value)),
                     delivery: jsonValue(delivery),

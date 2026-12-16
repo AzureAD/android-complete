@@ -122,9 +122,11 @@ export function nextStep(feature: FactoryFeature, gates: AvailableGate[]): NextS
         state.decisions.filter((d) => d.stage === "plan" && d.targetId === savedDisplayPlanId).at(-1)?.approved);
     const onRetirementRoute = state.artifacts.some((item) => item.kind === "retirement" && item.requirementsRevision === feature.current.id);
     const retirementId = feature.currentArtifacts.retirement || null;
+    const savedRetirementId = retirementId ||
+        state.artifacts.filter((item) => item.kind === "retirement" && item.requirementsRevision === feature.current.id).at(-1)?.id || null;
     const retirementApproved = Boolean(retirementId &&
         state.decisions.filter((d) => d.stage === "retirement" && d.targetId === retirementId).at(-1)?.approved);
-    const basisId = onRetirementRoute ? retirementId : savedDisplayPlanId;
+    const basisId = onRetirementRoute ? savedRetirementId : savedDisplayPlanId;
     const planHasBacklog = Boolean(basisId &&
         state.operations.some((op) => op.planId === basisId && op.kind === "work_item" && op.status === "completed"));
     const planHasDispatch = Boolean(basisId &&

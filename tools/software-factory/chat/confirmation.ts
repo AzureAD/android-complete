@@ -16,7 +16,8 @@ export async function requestDecision(ui: { confirm: SessionUiApi["confirm"]; el
         { const: "not_now", title: afterReview ? "Decide later - pause here" : "Not now - leave everything unchanged" },
     ];
     const response = await ui.elicitation({
-        message: decisionMessage(decision, afterReview),
+        message: decisionMessage(decision, afterReview) +
+            (!afterReview && decision.review.startsWith("Flight-retirement note approval review") ? `\n\nFull review\n${decision.review}` : ""),
         requestedSchema: {
             type: "object", required: ["decision"],
             properties: {

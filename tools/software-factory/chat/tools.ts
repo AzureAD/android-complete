@@ -232,7 +232,9 @@ export function createChatTools(
             instruction: (autopilot
                 ? "Autopilot mode is active: explain the next checkpoint briefly and invoke nextAction directly."
                 : "Explain the next checkpoint and present its genuine confirmation now. This handoff is not approval and does not authorize execution.") +
-                (publishedId ? " For a flight-retirement request, do not start design; call software_factory_command with save_retirement_note for the approved feature instead." : ""),
+                (next && next.kind === "start_workflow" && next.workflow === "design"
+                    ? " If this feature is a flight-retirement request, do not start design; call software_factory_command with save_retirement_note for the approved feature instead."
+                    : ""),
         } : null;
     }
 

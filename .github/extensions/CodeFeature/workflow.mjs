@@ -4122,7 +4122,7 @@ export function validateReview(review, task, { ignoreCriterionText = false } = {
             // Text-only correction: every criterion must already carry its own complete judgment.
             const entries = review.acceptanceCriteria.filter((entry) => record(entry) && entry.targetId === target.id);
             if (entries.length !== target.acceptanceCriteria.length ||
-                !entries.every((entry) => typeof entry.passed === "boolean" && nonempty(entry.evidence))) return false;
+                !entries.every((entry) => typeof entry.passed === "boolean" && nonempty(entry.evidence) && nonempty(entry.criterion))) return false;
             continue;
         }
         for (let idx = 0; idx < target.acceptanceCriteria.length; idx++) {

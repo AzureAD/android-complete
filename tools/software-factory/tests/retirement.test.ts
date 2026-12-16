@@ -183,6 +183,7 @@ test("a saved note derives one execution item and needs a genuine approval witho
         assert.equal(gate.approved, false);
         assert.match(String(object(gate.scope, "Scope").effect), /does not authorize merging, releasing, production configuration changes/);
         assert.throws(() => f.app.lifecycle.gate(feature.id, "plan"), rejects("retirement_route_active"));
+        assert.throws(() => f.app.lifecycle.gate(feature.id, "design"), rejects("retirement_route_active"));
 
         const command = { kind: "approve_stage", featureId: feature.id, stage: "retirement", expectedScopeHash: gate.scopeHash, approved: true };
         const prepared = f.app.prepare(command);
@@ -285,9 +286,7 @@ test("evidence-only unsuccessful design attempts do not keep a feature off the r
         for (const workflow of ["design", "plan"]) {
             assert.throws(() => f.app.lifecycle.begin(feature.id, workflow as "design" | "plan", actor), rejects("retirement_route_active"));
         }
-        const design = f.app.lifecycle.gate(feature.id, "design");
-        assert.equal(design.approved, false);
-        assert.throws(() => f.app.lifecycle.decide(feature.id, "design", design.scopeHash, true, consent()), rejects("gate_blocked"));
+        assert.throws(() => f.app.lifecycle.decide(feature.id, "design", "0".repeat(64), true, consent()), rejects("retirement_route_active"));
 
         const gates = (["design", "plan", "retirement", "backlog", "dispatch", "complete"] as const).map((stage) => {
             try { return { available: true, ...f.app.lifecycle.gate(feature.id, stage) }; }

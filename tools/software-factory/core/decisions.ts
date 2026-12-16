@@ -293,6 +293,7 @@ function retirementApprovalReview(gate: Record<string, unknown>, scoped: Record<
         return entry.status === "unverified" ? `Unverified: ${String(entry.detail)}` : "Not provided (not verified here and not a gate)";
     };
     const reviewer = record(note.proposedReviewer);
+    const definitionFiles = list(record(Array.isArray(scoped.items) ? scoped.items.at(-1) : null).files);
     return [
         "Flight-retirement note approval review",
         `Flight(s): ${list(note.flights).join(", ")}`,
@@ -310,6 +311,7 @@ function retirementApprovalReview(gate: Record<string, unknown>, scoped: Record<
         "", "Retain unchanged (fallbacks and contracts)", ...bullets(note.retainedFallbacks),
         "", "Known exposure uncertainty", String(note.exposureUncertainty),
         "", "Focused tests", ...bullets(note.focusedTests),
+        ...(definitionFiles.length ? ["", `Expected files (${String(note.repository)})`, ...bullets(definitionFiles)] : []),
         "", "Rollback and older-binary configuration retention", String(note.rollbackConfiguration),
         "", `Proposed reviewer: ${String(reviewer.name)} (proposed; no acceptance is claimed)`,
         `Historical production-enable evidence: ${status(note.historicalEnableEvidence)}`,
