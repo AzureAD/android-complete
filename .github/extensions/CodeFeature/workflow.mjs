@@ -3202,14 +3202,19 @@ function mergeUniqueStrings(lists, { normalizePath = false } = {}) {
     return merged;
 }
 
-export function extractTrailingJsonMetadata(rawText, { withProse = false } = {}) {
-    const empty = withProse ? { prose: "", data: null } : null;
+export function extractTrailingJsonMetadata(rawText, { withProse = false, predicate = null } = {}) {
+    const empty = withProse ? { prose: "", data: null, matches: [] } : null;
     if (typeof rawText !== "string") return empty;
     const trimmed = rawText.trim();
     if (!trimmed) return empty;
     try {
         const direct = JSON.parse(trimmed);
-        if (record(direct)) return withProse ? { prose: "", data: direct } : direct;
+        if (record(direct)) {
+            if (typeof predicate === "function" && !predicate(direct)) {
+                return withProse ? { prose: trimmed, data: null, matches: [] } : null;
+            }
+            return withProse ? { prose: "", data: direct, matches: [direct] } : direct;
+        }
     } catch {
         // Not pure JSON.
     }
@@ -3249,17 +3254,21 @@ export function extractTrailingJsonMetadata(rawText, { withProse = false } = {})
         }
         offset = lineEnd;
     }
-    if (matches.length > 0) {
-        const chosen = matches[matches.length - 1];
+    const filtered = typeof predicate === "function"
+        ? matches.filter((m) => predicate(m.data))
+        : matches;
+    if (filtered.length > 0) {
+        const chosen = filtered[filtered.length - 1];
         if (!withProse) return chosen.data;
         const before = rawText.slice(0, chosen.start).trim();
         const after = rawText.slice(chosen.end).trim();
         return {
             prose: [before, after].filter(Boolean).join("\n\n").trim(),
             data: chosen.data,
+            matches: filtered.map((m) => m.data),
         };
     }
-    return withProse ? { prose: trimmed, data: null } : null;
+    return withProse ? { prose: trimmed, data: null, matches: [] } : null;
 }
 
 export const UNCITED_FACT_PREFIX = "Uncited (not source-verified): ";
@@ -3284,7 +3293,9 @@ function demoteUncitedEvidenceFacts(facts, assumptions) {
 
 export function normalizeEvidenceResponse(rawEvidence, task) {
     const candidate = typeof rawEvidence === "string"
-        ? extractTrailingJsonMetadata(rawEvidence)
+        ? extractTrailingJsonMetadata(rawEvidence, {
+            predicate: (rec) => (Array.isArray(rec.references) && Array.isArray(rec.facts)) || typeof rec.verdict === "string",
+        })
         : rawEvidence;
     if (!record(candidate)) return rawEvidence;
     if (Array.isArray(candidate.references) && Array.isArray(candidate.facts)) {
@@ -3694,8 +3705,11 @@ function parseFlexibleBuilderOutput(raw) {
     if (typeof raw !== "string") return raw;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, { withProse: true });
-    if (record(extracted) && isBuilderJsonRecord(extracted)) {
+    const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, {
+        withProse: true,
+        predicate: isBuilderJsonRecord,
+    });
+    if (record(extracted)) {
         const merged = { ...extracted };
         const md = prose ? parseBuilderMarkdown(prose) : null;
         if (md) {
@@ -3815,13 +3829,40 @@ function parseReviewProse(markdownText) {
     };
 }
 
+function isReviewJsonPassing(rec) {
+    if (!record(rec)) return false;
+    if (Array.isArray(rec.blockingUnknowns) && rec.blockingUnknowns.some(nonempty)) return false;
+    if (Array.isArray(rec.criteria) && Array.isArray(rec.acceptanceCriteria)) {
+        const hasFindings = Array.isArray(rec.findings) && rec.findings.length > 0;
+        return !hasFindings &&
+            rec.criteria.every((c) => record(c) && c.pass === true) &&
+            rec.acceptanceCriteria.every((a) => record(a) && a.passed === true);
+    }
+    const verdict = typeof rec.verdict === "string"
+        ? normalizeVerdictToken(rec.verdict)
+        : typeof rec.pass === "boolean"
+            ? (rec.pass ? "pass" : "revise")
+            : null;
+    if (verdict !== "pass") return false;
+    if (rec.findings === undefined || rec.findings === null) return true;
+    if (Array.isArray(rec.findings)) return rec.findings.length === 0;
+    if (typeof rec.findings === "string") return isTrivialMarkdownValue(rec.findings);
+    return false;
+}
+
 function parseFlexibleReviewOutput(raw, task = null) {
     if (record(raw)) return raw;
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, { withProse: true });
-    if (record(extracted) && isReviewJsonRecord(extracted)) {
+    const { prose, data: extracted, matches } = extractTrailingJsonMetadata(trimmed, {
+        withProse: true,
+        predicate: isReviewJsonRecord,
+    });
+    if (matches.length > 1 && matches.slice(0, -1).some((m) => !isReviewJsonPassing(m))) {
+        return null;
+    }
+    if (record(extracted)) {
         const proseReview = prose ? parseReviewProse(prose) : null;
         const proseHasConflict = Boolean(
             proseReview && (

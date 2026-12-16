@@ -2209,4 +2209,30 @@ test("observer reuses shared trailing-JSON extraction across multiple fences, tr
 
     const onlyMalformedJson = "VERDICT: GO\n\n```json\n{broken\n```\n\nLooks clean.";
     assert.equal(normalizeRepairReviewResult(onlyMalformedJson)?.verdict, "pass");
+
+    const shadowedRepairReview = [
+        "VERDICT: GO",
+        "",
+        "```json",
+        "{\"verdict\":\"repair\",\"findings\":[\"Missing empty-cache check\"]}",
+        "```",
+        "",
+        "```json",
+        "{\"retryDelay\":1000}",
+        "```",
+    ].join("\n");
+    const parsedShadowedRepair = normalizeRepairReviewResult(shadowedRepairReview);
+    assert.equal(parsedShadowedRepair?.verdict, "repair");
+    assert.deepEqual(parsedShadowedRepair?.findings, ["Missing empty-cache check"]);
+
+    const conflictingRepairBlocks = [
+        "```json",
+        "{\"verdict\":\"repair\",\"findings\":[\"A\"]}",
+        "```",
+        "",
+        "```json",
+        "{\"verdict\":\"pass\",\"findings\":[]}",
+        "```",
+    ].join("\n");
+    assert.equal(normalizeRepairReviewResult(conflictingRepairBlocks), null);
 });

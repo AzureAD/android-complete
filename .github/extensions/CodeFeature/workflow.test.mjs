@@ -3987,6 +3987,50 @@ test("review parsing fails closed when rejecting prose conflicts with fenced pas
     assert.deepEqual(bareNoneReview.findings, []);
     assert.deepEqual(bareNoneReview.blockingUnknowns, []);
 
+    // 3c. Trailing unrelated fenced JSON example cannot shadow an earlier rejecting review JSON block.
+    const shadowedReview = [
+        "VERDICT: GO",
+        "",
+        "```json",
+        "{\"verdict\":\"repair\",\"findings\":[\"Missing empty-cache check\"]}",
+        "```",
+        "",
+        "Example config snippet:",
+        "```json",
+        "{\"retryDelay\":1000}",
+        "```",
+    ].join("\n");
+    const normalizedShadowed = normalizeReviewResponse(shadowedReview, t);
+    assert.equal(validateReview(normalizedShadowed, t), true);
+    assert.equal(normalizedShadowed.criteria.every((c) => c.pass), false);
+    assert.equal(normalizedShadowed.findings.length, 1);
+    assert.match(normalizedShadowed.findings[0].evidence, /Missing empty-cache check/);
+
+    // 3d. Multiple conflicting review-shaped JSON blocks fail closed.
+    const conflictingBlocks = [
+        "```json",
+        "{\"verdict\":\"repair\",\"findings\":[\"A\"]}",
+        "```",
+        "",
+        "```json",
+        "{\"verdict\":\"pass\",\"findings\":[]}",
+        "```",
+    ].join("\n");
+    assert.equal(validateReview(normalizeReviewResponse(conflictingBlocks, t), t), false);
+
+    // 3e. Unrelated trailing fenced JSON example cannot shadow an earlier blocked builder JSON block.
+    const shadowedBuilder = [
+        "```json",
+        "{\"verdict\":\"blocked\",\"blockingUnknowns\":[\"Missing API spec\"]}",
+        "```",
+        "",
+        "```json",
+        "{\"retryDelay\":1000}",
+        "```",
+    ].join("\n");
+    const normalizedShadowedBuilder = normalizeImplementationResponse(shadowedBuilder, t);
+    assert.deepEqual(normalizedShadowedBuilder.blockingUnknowns, ["Missing API spec"]);
+
     // 4. End-to-end prepareCodeFeature must not publish when reviewer prose rejects despite tilde-fenced passing JSON.
     const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-review-conflict-"));
     try {

@@ -85,6 +85,11 @@ export function parseMarkdownVerdictToken(textValue) {
     return "repair";
 }
 
+function isRepairBuilderJsonRecord(rec) {
+    return ["verdict", "pass", "summary", "evidence", "files", "resolvedConflicts"]
+        .some((key) => Object.hasOwn(rec, key));
+}
+
 export function normalizeRepairBuilderResult(raw) {
     if (record(raw)) {
         const verdict = typeof raw.verdict === "string"
@@ -103,7 +108,10 @@ export function normalizeRepairBuilderResult(raw) {
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, { withProse: true });
+    const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, {
+        withProse: true,
+        predicate: isRepairBuilderJsonRecord,
+    });
     if (record(extracted)) {
         const proseVerdict = parseMarkdownVerdictToken(prose);
         const summary = nonempty(extracted.summary)
@@ -298,8 +306,14 @@ export function normalizeRepairReviewResult(raw) {
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, { withProse: true });
-    if (record(extracted) && isRepairReviewJsonRecord(extracted)) {
+    const { prose, data: extracted, matches } = extractTrailingJsonMetadata(trimmed, {
+        withProse: true,
+        predicate: isRepairReviewJsonRecord,
+    });
+    if (matches.length > 1 && matches.slice(0, -1).some((m) => reconcileRepairReview(m)?.verdict !== "pass")) {
+        return null;
+    }
+    if (record(extracted)) {
         return reconcileRepairReview(extracted, prose);
     }
     const parsedMd = parseRepairReviewMarkdown(trimmed);
