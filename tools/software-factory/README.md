@@ -656,28 +656,22 @@ Retire <flight name> in <repository> using Factory's flight-retirement flow.
 ```
 
 The agent guidance (`.github/agents/software-factory.agent.md`) binds the route
-rules to that phrase, so you do not restate them on each request: no full design,
-no separate planning phase or `plan_required` gate, authorship is not verified,
-and missing or unverified 90-day production-enable history does not block the work.
-This is an agent convention, not a slash command. The implemented behavior is the
-`save_retirement_note` command and the `retirement` gate below; they work the same
-from chat, MCP and the CLI. The optional web UI has no retirement-note screen: it
-cannot author, show or approve a note, so use chat or MCP for the note and its
-approval. Its backlog, dispatch and completion screens use the same gates.
+rules to that phrase: no full design, no planning phase or `plan_required` gate,
+authorship not verified, and missing 90-day history never blocks. This is an agent
+convention, not a slash command; the implemented behavior is the
+`save_retirement_note` command and the `retirement` gate below (chat, MCP and CLI).
+The web UI cannot author or approve a note; use chat or MCP for that.
 
-**Continue an existing ADO Feature instead of duplicating it.** Say "Retire
-`<flight>` in `<repository>` using Factory's flight-retirement flow on ADO Feature
-`<id>`". The agent uses `open_shared_feature` for a shared record, or
-`list_shared_features` to find it. A private draft is first
-published with `publish_feature` to that existing Feature. The requirements must be
-approved before a note can be saved. A feature with a real design or plan for its
-current revision stays on the standard route (`standard_route_active`); create a
-successor for the retirement route instead. Earlier design runs that stopped at an
-evidence gate and authored no design (`design: null`, not review-ready, no Ready/GO
-recommendation) are retained as history and do not block the route; saving the note
-neither deletes nor approves them. An active run, an approved design/plan decision,
-or work already created from an earlier note still blocks (`execution_exists`,
-`standard_route_active`, `retirement_note_locked`). Nothing is migrated automatically.
+**Continue an existing ADO Feature instead of duplicating it.** Add "on ADO Feature
+`<id>`" to the sentence. The agent uses `open_shared_feature` or
+`list_shared_features`, and publishes a private draft to that Feature with
+`publish_feature`. Requirements must be approved before a note can be saved. A real
+design or plan for the current revision keeps the feature on the standard route
+(`standard_route_active`). Earlier design runs that stopped at an evidence gate and
+authored no design (`design: null`, not review-ready, no Ready/GO) are kept as history
+and do not block. An active run, an approved design/plan decision, or work from an
+earlier note still blocks (`execution_exists`, `standard_route_active`,
+`retirement_note_locked`). Nothing is migrated automatically.
 
 **Steps.**
 
@@ -694,13 +688,12 @@ or work already created from an earlier note still blocks (`execution_exists`,
    Factory then derives one item per repository and orders them for you.
 4. Approve `dispatch`, then `dispatch_work` (local coding with the independent
    reviewer loop by default). Execution consent is separate from note approval.
-   The coding and review workers verify the exact approved note and its named
-   approver with `software_factory_approval_evidence`: on this route the result adds
-   a `retirementNote` block (decision id, `approvedBy`, note id/hash, scope hash,
-   configuration, requirements revision and the note). Requirements approval is
-   not note approval. A missing, rejected, stale or mismatched note approval is
-   refused (`approval_required` / `approval_lineage_changed`) before workers start,
-   and an approver without an ADO identity is reported as `approvedBy: null`, never
+   Workers verify the exact approved note and its approver through
+   `software_factory_approval_evidence`, which on this route adds a `retirementNote`
+   block (decision id, `approvedBy`, note id/hash, scope hash, configuration,
+   requirements revision, note). A missing, rejected, stale or mismatched note
+   approval is refused (`approval_required` / `approval_lineage_changed`) before
+   workers start; an approver without an ADO identity is `approvedBy: null`, never
    invented. The standard route's payload is unchanged.
 5. `monitor` and the `complete` gate work as before. Independent code review
    evidence and monitoring are still required to complete.

@@ -68,19 +68,16 @@ OFF-only code are deleted. There is no slash command for it.
 - Any API/IPC contract change, behavior change beyond removing the switch, replacement
   switch, removed independent fallback or unresolved material decision returns
   `full_design_required`. Stop and use a separate standard feature; do not weaken the note.
-- Continue an existing ADO Feature with `open_shared_feature` or `list_shared_features`
-  rather than creating a duplicate; `publish_feature` a private draft to it. Requirements
-  must be approved first. A feature with a real design or plan stays on the standard route
-  (`standard_route_active`). Earlier design runs that stopped at an evidence gate and authored
-  no design (`design: null`, not review-ready, not Ready/GO) are retained as history and do not
-  block the route; saving the note never deletes or approves them.
+- Continue an existing ADO Feature (`open_shared_feature`, `list_shared_features`,
+  `publish_feature`) rather than creating a duplicate. Requirements must be approved
+  first. A real design or plan keeps it on the standard route; evidence-only design
+  attempts (`design: null`) are history and do not block. See the README for details.
 - The approved note is not backlog, dispatch or coding consent. Still obtain the separate
   `backlog` and `dispatch` approvals and execution confirmation. The independent code
   reviewer, monitoring and the `complete` gate are unchanged. Nothing here authorizes
   merging, releasing, production configuration changes or approving another feature.
-- Coding and review workers confirm the exact approved note and its named approver through
-  `software_factory_approval_evidence` (`retirementNote` block). Requirements approval is
-  not note approval; never waive or infer what that block does not show.
+- Workers confirm the approved note via the `retirementNote` block of
+  `software_factory_approval_evidence`; requirements approval is not note approval.
 - The web UI cannot author or approve a note; use chat or MCP.
 
 ## No Self-Mutation During Feature Runs
