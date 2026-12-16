@@ -268,39 +268,53 @@ build_verify.rc_report_gate:
       flakiness and telemetry is healthy, approve with the threshold-override option and include a
       short rationale; never skip a gate.
 partner.samsung:
-  summary: Upload the final Microsoft Authenticator APKs to Samsung Galaxy Store.
-  what: 'Human-owned Phase 7 partner-store submission unlocked once `monitor.bake_prod_100` finishes.
+  summary: Upload the signed `arm64-v8a` Authenticator APK to Samsung Galaxy Store.
+  what: 'Manual upload to Samsung Galaxy Store (64-bit ARM only). Reuses the signed `arm64-v8a` APK
+    already staged by `partner.china` from `AndroidBuild-1ES` (`355246`).
 
     '
-  who: 'The release owner signs in to the Samsung Galaxy Store Seller Portal, uploads the final signed
-    Authenticator APKs from `AndroidBuild-1ES` (`355246`), submits for review, and records completion.
+  who: 'Release Owner — upload in Samsung Seller Portal, submit for review, then click **Mark Complete**.
 
     '
-  how: 'Sign in to the Samsung Seller Portal (`SAMGRAuthenticator@microsoft.com`), upload the signed
-    `MicrosoftAuthenticatorAndroid` APKs from the pinned `355246` build, submit for review, and click
-    **Mark Complete** in Release Console.
-
-    '
+  where:
+  - 'APK (64-bit only): `app-production-arm64-v8a-release-signed.apk` in `~/android-release-drops/<date>_Microsoft_Authenticator_<version>/` (or download `MicrosoftAuthenticatorAndroid` from [AndroidBuild-1ES #355246](https://msazure.visualstudio.com/One/_build?definitionId=355246))'
+  how: |
+    1. Sign in at [Samsung Seller Portal](https://seller.samsungapps.com/) as **`SAMGRAuthenticator@microsoft.com`**: get the [Password (`AndroidAuthenticator-KV` / `samgrauthenticator`)](https://ms.portal.azure.com/#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/https://androidauthenticator-kv.vault.azure.net/secrets/samgrauthenticator/b32a1189f6904468aa62d293a65762b7) and [2FA TOTP Seed (`samgrauthenticator2fa`)](https://ms.portal.azure.com/?l=en.en-us#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/https://androidauthenticator-kv.vault.azure.net/secrets/samgrauthenticator2fa/82447e33e84d4e87be725ae8fd5e0d93) *(add as a 3rd-party account in Authenticator app)* via [AME Key Vault JIT instructions](https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/microsoft-authenticator/microsoft-authenticator/common/ame-subscription,-key-vault-and-secrets) *(request **`AndroidAuthenticator-KV`**, not the iOS vault)*. Switch the top-right org to **Microsoft Corporation**.
+    2. Open **Applications → Authenticator → For Sale → Update** (red button, top right).
+    3. Go to **Binary → Modify (pencil) → Binary Upload**, upload **`app-production-arm64-v8a-release-signed.apk` ONLY**, and click **Save**.
+    4. Open **Publication** and click **Save**.
+    5. Check **Data Safety** (if empty: Collect user data = **Yes** → select **Location** & **App info and performance** only; Share data = **No**; Server location = **USA**).
+    6. Click red **Submit** — confirm status changes to **Ready for Review**, then click **Mark Complete** in Release Console.
   links:
   - name: Samsung Galaxy Store Seller Portal
     url: https://seller.samsungapps.com/
+  - name: Password Secret (AndroidAuthenticator-KV / samgrauthenticator)
+    url: https://ms.portal.azure.com/#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/https://androidauthenticator-kv.vault.azure.net/secrets/samgrauthenticator/b32a1189f6904468aa62d293a65762b7
+  - name: 2FA Seed Secret (AndroidAuthenticator-KV / samgrauthenticator2fa)
+    url: https://ms.portal.azure.com/?l=en.en-us#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/https://androidauthenticator-kv.vault.azure.net/secrets/samgrauthenticator2fa/82447e33e84d4e87be725ae8fd5e0d93
+  - name: AME Key Vault JIT Instructions
+    url: https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/microsoft-authenticator/microsoft-authenticator/common/ame-subscription,-key-vault-and-secrets
   - name: AndroidBuild-1ES (355246)
     url: https://msazure.visualstudio.com/One/_build?definitionId=355246
+  faqs:
+  - q: Update fails because an application is already in `Updating` status?
+    a: Delete the old unsubmitted `Updating` draft first (it has not been submitted so it is safe to delete), then start a fresh **Update**.
+  - q: Portal warns about architecture overlap when uploading `arm64-v8a`?
+    a: Expected when replacing older multi-ABI listings — safe to proceed as long as the 64-bit `arm64-v8a` APK has a higher `versionCode`. Never upload `armeabi-v7a` (Samsung is 64-bit only).
 partner.approvals:
   summary: Confirm China and Samsung partner store approvals are live (unlocks automated closing email).
   what: 'Human confirmation gate after `china`, `samsung`, `ngms`, and `teams_dev` finish. Confirming
-    that third-party store reviews are approved automatically triggers `partner.final_notice` to send
-    the closing Authenticator release email (`To: MAuthenticatorRel@microsoft.com`, `Cc: windevxeng@microsoft.com`).
+    approvals automatically triggers `partner.final_notice` to email `MAuthenticatorRel@microsoft.com`
+    (CC `windevxeng@microsoft.com`).
 
     '
-  who: 'Release Owner — verify China and Samsung store approvals are live, then click **Mark Complete**.
+  who: 'Release Owner — verify Samsung & China approvals are live, then click **Mark Complete**.
 
     '
-  how: 'Check Samsung Seller Portal and China partner confirmation (store reviews may take a few days).
-    Once approved and live, click **Mark Complete** — Release Console will automatically deliver the
-    final closing partner email via `partner.final_notice`.
-
-    '
+  how: |
+    1. Sign in to [Samsung Seller Portal](https://seller.samsungapps.com/) as **`SAMGRAuthenticator@microsoft.com`** ([Password](https://ms.portal.azure.com/#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/https://androidauthenticator-kv.vault.azure.net/secrets/samgrauthenticator/b32a1189f6904468aa62d293a65762b7) · [2FA Seed](https://ms.portal.azure.com/?l=en.en-us#@MSAzureCloud.onmicrosoft.com/asset/Microsoft_Azure_KeyVault/Secret/https://androidauthenticator-kv.vault.azure.net/secrets/samgrauthenticator2fa/82447e33e84d4e87be725ae8fd5e0d93) · [AME JIT Guide](https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/microsoft-authenticator/microsoft-authenticator/common/ame-subscription,-key-vault-and-secrets)) and confirm Authenticator status is **For Sale**.
+    2. Confirm CodeNGo replied with China store publishing confirmation (`jason@codengo.com` / `ray@codengo.com` / `jt@codengo.com`).
+    3. Click **Mark Complete** — Release Console automatically sends the closing partner email via `partner.final_notice`.
   links:
   - name: Samsung Galaxy Store Seller Portal
     url: https://seller.samsungapps.com/
