@@ -27,6 +27,9 @@ coding, logging/privacy, and repository routing.
   [Copilot instructions](.github/copilot-instructions.md).
   [AI Driven Development Guide](AI%20Driven%20Development%20Guide.md) describes
   design, planning, work items, and dispatch.
+- Use [Dashboard Materialized Views](.github/skills/dashboard-materialized-views/SKILL.md)
+  for Broker/Authenticator dashboard MV inventories, SAW/AME/JIT access,
+  database connections and retention/update workflows; Funnel UX is separate.
 
 ## Setup
 
