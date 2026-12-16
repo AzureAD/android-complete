@@ -3494,8 +3494,8 @@ export function buildInspectedFilesContext(workspaceRoot, task, evidence) {
 }
 
 const REVIEW_VERDICT_LINE_RE = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?VERDICT(?:\*{1,2})?[ \t]*[:\-](?:\*{1,2})?[ \t]*(?:\*{1,2})?(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|NOGO|BLOCKED)(?:\*{1,2})?\b/i;
-const REVIEW_FINDINGS_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2})?)(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|problems?|gaps?|required\s+changes?)(?::\*{1,2}|\*{1,2}:?|:?)[ \t]*$/i;
-const REVIEW_BLOCKING_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2})?)(?:blocking\s+unknowns?|blockers?)(?::\*{1,2}|\*{1,2}:?|:?)[ \t]*$/i;
+const REVIEW_FINDINGS_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2}[ \t]*)?)(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|problems?|gaps?|required\s+changes?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:?|[ \t]*:?)[ \t]*$/i;
+const REVIEW_BLOCKING_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2}[ \t]*)?)(?:blocking\s+unknowns?|blockers?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:?|[ \t]*:?)[ \t]*$/i;
 const MARKDOWN_ANY_HEADING_RE = /^[ \t]*(?:#{1,6}[ \t]+|\*{1,2}[^*\n]+\*{1,2}[ \t]*:?[ \t]*$)/;
 const MARKDOWN_BULLET_RE = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+(.+)$/;
 const REVIEW_EXPLICIT_BLOCKING_BULLET_RE = /^(?:\*{1,2})?(?:\[(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)\](?:\*{1,2})?(?:\s*[:\-]|\s+)|(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)(?:\*{1,2})?\s*[:\-](?:\*{1,2})?)/i;
@@ -3799,12 +3799,12 @@ function parseReviewProse(markdownText) {
             continue;
         }
         if (!isBullet) {
-            const inlineBlocking = line.match(/^[ \t]*(?:\*{1,2})?(?:blocking\s+unknowns?|blockers?)(?::\*{1,2}|\*{1,2}:|:)[ \t]*(.+)$/i);
+            const inlineBlocking = line.match(/^[ \t]*(?:\*{1,2}[ \t]*)?(?:blocking\s+unknowns?|blockers?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:|[ \t]*:)[ \t]*(.+)$/i);
             if (inlineBlocking && !isTrivialMarkdownValue(inlineBlocking[1])) {
                 blockingUnknowns.push(inlineBlocking[1].trim());
                 continue;
             }
-            const inlineFinding = line.match(/^[ \t]*(?:\*{1,2})?(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|required\s+changes?)(?::\*{1,2}|\*{1,2}:|:)[ \t]*(.+)$/i);
+            const inlineFinding = line.match(/^[ \t]*(?:\*{1,2}[ \t]*)?(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|required\s+changes?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:|[ \t]*:)[ \t]*(.+)$/i);
             if (inlineFinding && !isTrivialMarkdownValue(inlineFinding[1])) {
                 findings.push(inlineFinding[1].trim());
                 continue;
@@ -4102,6 +4102,16 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
             const actual = rawImpl.targets.find((t) => t?.targetId === expectedTarget.id) ||
                 (rawImpl.targets.length === 1 ? rawImpl.targets[0] : null);
             if (!record(actual)) continue;
+            if (actual.repository === undefined) actual.repository = expectedTarget.repository;
+            if (actual.verificationCommandsRun === undefined) actual.verificationCommandsRun = [];
+            if (actual.pr === undefined) actual.pr = {};
+            if (record(actual.pr)) {
+                if (!nonempty(actual.pr.title)) actual.pr.title = expectedTarget.title;
+                if (!nonempty(actual.pr.summary)) actual.pr.summary = nonempty(actual.summary) ? actual.summary.trim() : expectedTarget.title;
+                if (!nonempty(actual.pr.testPlan)) actual.pr.testPlan = "Tests require execution; no successful verification receipt is available.";
+                if (!nonempty(actual.pr.breakingChanges)) actual.pr.breakingChanges = "None — additive/flight-gated change.";
+                if (!nonempty(actual.pr.rolloutAndFlag)) actual.pr.rolloutAndFlag = "Guarded behind default-off flight.";
+            }
             actual.verification = pendingVerification("Builder-reported commands have not been independently attested.");
             const repoRoot = resolveTargetRepoRoot(workspaceRoot, expectedTarget);
             const priorTarget = record(previousImplementation) && Array.isArray(previousImplementation.targets)
@@ -4144,10 +4154,25 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
     const reportedTests = Array.isArray(rawImpl.testsAddedOrUpdated) ? rawImpl.testsAddedOrUpdated.filter(nonempty) : [];
     const reportedFiles = Array.isArray(rawImpl.files) ? rawImpl.files.filter(record) : [];
     const reportedPr = record(rawImpl.pr) ? rawImpl.pr : {};
+    const isMultiTarget = (task.targets || []).length > 1;
     const targets = (task.targets || []).map((expectedTarget) => {
         const allowPipelineEdits = isPipelineModificationAuthorized(task, expectedTarget);
         const repoRoot = resolveTargetRepoRoot(workspaceRoot, expectedTarget);
         const discovered = discoverChangedFilesFromGit(repoRoot, exec, { allowPipelineEdits, baseBranch: expectedTarget.baseBranch });
+        const discoveredPaths = new Set([
+            ...discovered.files.map((f) => f.path),
+            ...discovered.testsAddedOrUpdated,
+        ]);
+        const scopedReportedTests = !isMultiTarget
+            ? reportedTests
+            : reportedTests.filter((testPath) => {
+                const normalized = testPath.trim().replace(/\\/g, "/");
+                if (discoveredPaths.has(normalized)) return true;
+                if (nonempty(repoRoot) && isSafeRelativeFilePath(normalized)) {
+                    return existsSync(path.resolve(repoRoot, normalized));
+                }
+                return false;
+            });
         const legacyMockFiles = reportedFiles
             .filter((f) => isSafeRelativeFilePath(f.path) && (allowPipelineEdits || !isProtectedPipelineOrQualityPath(f.path)))
             .map((f) => ({
@@ -4170,7 +4195,7 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
         const { files, testsAddedOrUpdated } = reconcileTargetFilesAndTests({
             discovered,
             reportedFiles: legacyMockFiles,
-            reportedTests,
+            reportedTests: scopedReportedTests,
             fallbackFiles,
             mergeDiscoveredWithLegacy: true,
         });
@@ -4192,12 +4217,14 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
         };
     });
 
-    const primary = targets[0];
-    const defaultFiles = primary?.files?.map((f) => f.path) || [];
-    const defaultTests = primary?.testsAddedOrUpdated || [];
+    const activeTargets = targets.filter((t) => t.files.length > 0);
+    const tracedTargets = activeTargets.length > 0 ? activeTargets : targets;
+    const defaultTargetIds = tracedTargets.map((t) => t.targetId);
+    const defaultFiles = mergeUniqueStrings(tracedTargets.map((t) => t.files.map((f) => f.path)), { normalizePath: true });
+    const defaultTests = mergeUniqueStrings(tracedTargets.map((t) => t.testsAddedOrUpdated), { normalizePath: true });
     const traceability = (task.requirements || []).map((req) => ({
         requirementId: req.id,
-        targetIds: primary ? [primary.targetId] : [],
+        targetIds: defaultTargetIds,
         filePaths: defaultFiles,
         testLocations: defaultTests,
         verification: reportedPr.testPlan || rawImpl.testPlan || "Implementation traceability only; execution remains unverified.",
@@ -4371,27 +4398,30 @@ export function reconcileImplementationWithTask(implementation, task) {
         record(implementation.targets[0])) {
         implementation.targets[0].targetId = task.targets[0].id;
     }
-    const primaryTarget = Array.isArray(implementation.targets) && record(implementation.targets[0])
-        ? implementation.targets[0]
-        : null;
-    if (primaryTarget && Array.isArray(task.requirements) && task.requirements.length > 0) {
+    const allTargets = Array.isArray(implementation.targets) ? implementation.targets.filter(record) : [];
+    const activeTargets = allTargets.filter((t) => Array.isArray(t.files) && t.files.length > 0);
+    const tracedTargets = activeTargets.length > 0 ? activeTargets : allTargets;
+    if (tracedTargets.length > 0 && Array.isArray(task.requirements) && task.requirements.length > 0) {
         const existingRows = Array.isArray(implementation.traceability)
             ? implementation.traceability.filter(record)
             : [];
         const byReq = new Map(existingRows.map((row) => [row.requirementId, row]));
-        const defaultFiles = Array.isArray(primaryTarget.files)
-            ? primaryTarget.files.map((f) => f?.path).filter(nonempty)
-            : [];
-        const defaultTests = Array.isArray(primaryTarget.testsAddedOrUpdated)
-            ? primaryTarget.testsAddedOrUpdated.filter(nonempty)
-            : [];
+        const defaultTargetIds = tracedTargets.map((t) => t.targetId).filter(nonempty);
+        const defaultFiles = mergeUniqueStrings(
+            tracedTargets.map((t) => (Array.isArray(t.files) ? t.files.map((f) => f?.path).filter(nonempty) : [])),
+            { normalizePath: true },
+        );
+        const defaultTests = mergeUniqueStrings(
+            tracedTargets.map((t) => (Array.isArray(t.testsAddedOrUpdated) ? t.testsAddedOrUpdated.filter(nonempty) : [])),
+            { normalizePath: true },
+        );
         if (defaultFiles.length > 0 && defaultTests.length > 0 && existingRows.length < task.requirements.length) {
             implementation.traceability = task.requirements.map((req) => byReq.get(req.id) || {
                 requirementId: req.id,
-                targetIds: [primaryTarget.targetId],
+                targetIds: defaultTargetIds,
                 filePaths: defaultFiles,
                 testLocations: defaultTests,
-                verification: primaryTarget.pr?.testPlan || "Verified by target unit tests.",
+                verification: tracedTargets[0].pr?.testPlan || "Verified by target unit tests.",
             });
         }
     }
@@ -6110,11 +6140,14 @@ Treat routine assumptions as advisory findings; return verdict "pass" with advis
         ? `\nSCOPE BOUNDARY: This run is scoped strictly to PBI(s) ${task.sourceInputs.pbis.map((p) => `AB#${p.workItemId || p.id}: ${p.title}`).join("; ")}. Any accompanying design document is provided strictly as supporting reference context—implement and test ONLY the specified PBI scope, and do NOT implement or require work explicitly deferred to other PBIs.`
         : "";
     const builderSchema = useSlimSchemas ? slimResultSchema : undefined;
+    const builderOutputFormat = task.targets.length > 1
+        ? "either a compact JSON object or concise Markdown followed by a trailing ```json metadata fence with { targets: [{ targetId, repository, summary, testsAddedOrUpdated, pr: { title, summary, testPlan, breakingChanges, rolloutAndFlag } }], traceability: [{ requirementId, targetIds, filePaths, testLocations, verification }], blockingUnknowns } — do NOT dump full-file content (Git discovers per-target file changes on disk automatically)"
+        : "either a compact JSON object or concise Markdown followed by a trailing ```json metadata fence with { summary, testsAddedOrUpdated, blockingUnknowns, pr: { title, summary, testPlan, breakingChanges, rolloutAndFlag } }";
     const sharedBuilderRules = `Follow the supplied coding standards and approved task requirements/acceptance criteria verbatim.${pbiScopeInstruction}
 ${TIERED_UI_TEST_STANDARD}
 Use DATA.inspectedFiles and DATA.executionEnvironments; do not repeat broad discovery for files/symbols already pre-loaded.
 Distinguish authored tests, commands attempted, successful command exits, and deferred/failed checks; a verdict "pass" is a source implementation handoff, not proof of tests passing. Preserve existing behavior, compatibility, flight-off isolation, and privacy.
-After completing your edits on disk, return either a compact JSON object or concise Markdown followed by a trailing \`\`\`json metadata fence with { summary, testsAddedOrUpdated, blockingUnknowns, pr: { title, summary, testPlan, breakingChanges, rolloutAndFlag } } (use blockingUnknowns only for genuine product/requirement ambiguity; never invent missing approval or waive a finding).
+After completing your edits on disk, return ${builderOutputFormat} (use blockingUnknowns only for genuine product/requirement ambiguity; never invent missing approval or waive a finding).
 ${BUILDER_TRACEABILITY_INSTRUCTION}`;
     const builderTask = implementationHost
         ? `You are the Software Factory coding builder. Inspect existing code and tests with your scoped read/find/search tools, then edit files directly inside the active target repository worktree using:

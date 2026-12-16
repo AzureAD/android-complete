@@ -4212,3 +4212,195 @@ test("plain Markdown standalone builder preserves blockingUnknowns, testsAddedOr
         rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test("review prose headings tolerate whitespace before colon and around bold markers", () => {
+    const t = task();
+    for (const [heading, bullet] of [
+        ["Findings :", "Missing empty-cache guard"],
+        ["**Findings** :", "Missing null check"],
+        ["**Findings :**", "Missing timeout guard"],
+        ["## Findings :", "Missing retry cap"],
+    ]) {
+        const res = normalizeReviewResponse(`VERDICT: GO\n${heading}\n- ${bullet}\n`, t);
+        assert.equal(validateReview(res, t), true, `Expected valid review for ${heading}`);
+        assert.equal(res.criteria.every((c) => c.pass), false, `Expected failing criteria for ${heading}`);
+        assert.equal(res.findings.length, 1);
+        assert.match(res.findings[0].evidence, new RegExp(bullet));
+    }
+
+    for (const heading of ["Blocking Unknowns :", "**Blocking Unknowns** :"]) {
+        const res = normalizeReviewResponse(`VERDICT: GO\n${heading}\n- Need retry limit\n`, t);
+        assert.equal(validateReview(res, t), true, `Expected valid review for ${heading}`);
+        assert.equal(res.criteria.every((c) => c.pass), false, `Expected failing criteria for ${heading}`);
+        assert.deepEqual(res.blockingUnknowns, ["Need retry limit"]);
+    }
+});
+
+test("multi-target standalone non-slim prepareCodeFeature prompts for compact per-target metadata and scopes flat fallback per repo", async () => {
+    const { prepareCodeFeature } = await import("./workflow.mjs");
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-multi-target-"));
+    try {
+        const commonDir = path.join(tmp, "common");
+        const brokerDir = path.join(tmp, "broker");
+        mkdirSync(path.join(commonDir, ".git"), { recursive: true });
+        mkdirSync(path.join(commonDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(commonDir, "src", "test"), { recursive: true });
+        mkdirSync(path.join(brokerDir, ".git"), { recursive: true });
+        mkdirSync(path.join(brokerDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(brokerDir, "src", "test"), { recursive: true });
+
+        writeFileSync(path.join(commonDir, "src", "main", "IpcContract.kt"), "class IpcContract\n", "utf8");
+        writeFileSync(path.join(commonDir, "src", "test", "IpcContractTest.kt"), "class IpcContractTest\n", "utf8");
+        writeFileSync(path.join(brokerDir, "src", "main", "BrokerHandler.kt"), "class BrokerHandler\n", "utf8");
+        writeFileSync(path.join(brokerDir, "src", "test", "BrokerHandlerTest.kt"), "class BrokerHandlerTest\n", "utf8");
+
+        const multiTask = {
+            ...task(),
+            requirements: [
+                { id: "R1", text: "Add IPC flag in Common." },
+                { id: "R2", text: "Handle IPC flag in Broker." },
+            ],
+            targets: [
+                {
+                    ...task().targets[0],
+                    id: "T-COMMON",
+                    repository: "common",
+                    localPath: "common",
+                    title: "Common IPC flag",
+                    acceptanceCriteria: ["Common passes IPC flag"],
+                },
+                {
+                    ...task().targets[0],
+                    id: "T-BROKER",
+                    repository: "broker",
+                    localPath: "broker",
+                    slug: "security/ad-accounts-for-android",
+                    hostname: "msft.ghe.com",
+                    title: "Broker IPC handler",
+                    acceptanceCriteria: ["Broker handles IPC flag"],
+                },
+            ],
+        };
+
+        const fakeGitExec = (_cmd, args, opts = {}) => {
+            const cwd = String(opts.cwd || "");
+            if (args.includes("--porcelain")) {
+                if (cwd.endsWith("common")) return "?? src/main/IpcContract.kt\n?? src/test/IpcContractTest.kt\n";
+                if (cwd.endsWith("broker")) return "?? src/main/BrokerHandler.kt\n?? src/test/BrokerHandlerTest.kt\n";
+            }
+            if (args.includes("rev-parse")) return "a".repeat(40);
+            return "";
+        };
+
+        const compactMultiTargetBuilder = [
+            "Implemented Common IPC contract and Broker handler directly on disk.",
+            "",
+            "```json",
+            JSON.stringify({
+                targets: [
+                    {
+                        targetId: "T-COMMON",
+                        repository: "common",
+                        summary: "Added IPC contract flag in Common.",
+                        testsAddedOrUpdated: ["src/test/IpcContractTest.kt"],
+                        pr: {
+                            title: "Add IPC flag in Common",
+                            summary: "Common IPC changes.",
+                            testPlan: "IpcContractTest covers flag on/off.",
+                            breakingChanges: "None",
+                            rolloutAndFlag: "Default-off CommonFlight.",
+                        },
+                    },
+                    {
+                        targetId: "T-BROKER",
+                        repository: "broker",
+                        summary: "Handled IPC contract flag in Broker.",
+                        testsAddedOrUpdated: ["src/test/BrokerHandlerTest.kt"],
+                        pr: {
+                            title: "Handle IPC flag in Broker",
+                            summary: "Broker handler changes.",
+                            testPlan: "BrokerHandlerTest covers handler path.",
+                            breakingChanges: "None",
+                            rolloutAndFlag: "Default-off BrokerFlight.",
+                        },
+                    },
+                ],
+                traceability: [
+                    {
+                        requirementId: "R1",
+                        targetIds: ["T-COMMON"],
+                        filePaths: ["src/main/IpcContract.kt"],
+                        testLocations: ["src/test/IpcContractTest.kt"],
+                        verification: "Verified by IpcContractTest.",
+                    },
+                    {
+                        requirementId: "R2",
+                        targetIds: ["T-BROKER"],
+                        filePaths: ["src/main/BrokerHandler.kt"],
+                        testLocations: ["src/test/BrokerHandlerTest.kt"],
+                        verification: "Verified by BrokerHandlerTest.",
+                    },
+                ],
+                blockingUnknowns: [],
+            }),
+            "```",
+        ].join("\n");
+
+        const multiEvidence = evidence(multiTask);
+        const ctx = context(
+            [multiEvidence, compactMultiTargetBuilder, "VERDICT: GO\n\n## Findings\n- None\n"],
+            multiTask,
+            {
+                workspaceRoot: tmp,
+                slimSchemas: false,
+                verifyPrerequisites: false,
+                applyToWorkspace: false,
+                manageWorkspace: false,
+            },
+        );
+        const result = await prepareCodeFeature(ctx, {
+            exec: fakeGitExec,
+            verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }),
+        });
+
+        assert.equal(result.recommendation, "publication-ready");
+        const builderPrompt = ctx.calls[1].prompt;
+        assert.match(builderPrompt, /targets:\s*\[\{\s*targetId,\s*repository/);
+        assert.match(builderPrompt, /traceability:\s*\[\{\s*requirementId,\s*targetIds/);
+        assert.match(builderPrompt, /do NOT dump full-file content/i);
+
+        const commonTarget = result.implementation.targets.find((item) => item.targetId === "T-COMMON");
+        const brokerTarget = result.implementation.targets.find((item) => item.targetId === "T-BROKER");
+        assert.deepEqual(commonTarget.testsAddedOrUpdated, ["src/test/IpcContractTest.kt"]);
+        assert.deepEqual(brokerTarget.testsAddedOrUpdated, ["src/test/BrokerHandlerTest.kt"]);
+        assert.equal(commonTarget.pr.title, "Add IPC flag in Common");
+        assert.equal(brokerTarget.pr.title, "Handle IPC flag in Broker");
+        assert.deepEqual(result.implementation.traceability.map((row) => row.targetIds), [["T-COMMON"], ["T-BROKER"]]);
+        assert.deepEqual(validateImplementation(result.implementation, normalizeTask({ task: multiTask }), { workspaceRoot: tmp }), []);
+
+        // Flat compact summary fallback scopes reportedTests per target repo and traces all changed targets.
+        const flatNormalized = normalizeImplementationResponse(
+            {
+                verdict: "pass",
+                summary: "Updated both Common and Broker on disk.",
+                testsAddedOrUpdated: ["src/test/IpcContractTest.kt", "src/test/BrokerHandlerTest.kt"],
+            },
+            normalizeTask({ task: multiTask }),
+            { workspaceRoot: tmp, exec: fakeGitExec },
+        );
+        const flatCommon = flatNormalized.targets.find((item) => item.targetId === "T-COMMON");
+        const flatBroker = flatNormalized.targets.find((item) => item.targetId === "T-BROKER");
+        assert.deepEqual(flatCommon.testsAddedOrUpdated, ["src/test/IpcContractTest.kt"]);
+        assert.deepEqual(flatBroker.testsAddedOrUpdated, ["src/test/BrokerHandlerTest.kt"]);
+        for (const row of flatNormalized.traceability) {
+            assert.deepEqual(row.targetIds, ["T-COMMON", "T-BROKER"]);
+            assert.ok(row.filePaths.includes("src/main/IpcContract.kt"));
+            assert.ok(row.filePaths.includes("src/main/BrokerHandler.kt"));
+            assert.ok(row.testLocations.includes("src/test/IpcContractTest.kt"));
+            assert.ok(row.testLocations.includes("src/test/BrokerHandlerTest.kt"));
+        }
+        assert.deepEqual(validateImplementation(flatNormalized, normalizeTask({ task: multiTask }), { workspaceRoot: tmp }), []);
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
