@@ -4960,3 +4960,225 @@ test("monitorRun does not overwrite an earlier Stage 6 failure after an interven
         }
     }
 });
+
+test("monitorRun fails closed when a newer Stage 5 implementation artifact contains a malformed item row instead of reusing an older wave", async () => {
+    const malformedRows: Array<{ name: string; items: Json[] }> = [
+        { name: "missing-itemId", items: [{ mode: "remote", status: "review_passed" }] },
+        { name: "empty-itemId", items: [{ itemId: "   ", mode: "remote", status: "review_passed" }] },
+        { name: "non-object-row", items: ["corrupt-row"] },
+    ];
+
+    for (const scenario of malformedRows) {
+        const f = fixture();
+        const provider = new FakeProvider();
+        let diffCalls = 0;
+        const baseDiff = provider.diff.bind(provider);
+        provider.diff = async () => { diffCalls++; return baseDiff(); };
+        const app = new Application({ ...f.options, provider });
+        const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+        const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+        process.env.SOFTWARE_FACTORY_HOME = f.directory;
+        process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+        try {
+            const { feature } = await approvedDispatchWave(app, "remote", { ...plan(), items: [plan().items[0]!] });
+            const implExec = app.lifecycle.begin(feature.id, "implement", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const ih = harness(app, implExec);
+            ih.context.agent = async (_prompt, options) => {
+                if (options?.label === "Factory:code-reviewer:A:round-1") {
+                    return {
+                        pass: true, summary: "Verified remote PR A.", findings: [],
+                        criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "Stage 5 Wave 1 verified A.kt" }],
+                    };
+                }
+                throw new Error(`Unexpected agent ${options?.label}`);
+            };
+            await finished(app, feature.id, implExec, () => implementRun(ih.context, { provider }));
+
+            // Append a newer implementation artifact for the same plan/revision/config containing a malformed item row.
+            const planArtifact = app.lifecycle.plan(feature.id).artifact;
+            app.lifecycle.store.artifact(feature.id, "implementation", feature.current.id, {
+                mode: "remote",
+                maxRounds: 3,
+                items: scenario.items,
+            }, planArtifact.id);
+
+            diffCalls = 0;
+            const monitorExec = app.lifecycle.begin(feature.id, "monitor", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const mh = harness(app, monitorExec);
+            await finished(app, feature.id, monitorExec, () => monitorRun(mh.context, { provider }));
+            assert.equal(mh.labels.filter((l) => l.includes(":validate:A:")).length, 1,
+                `${scenario.name} in newer implementation artifact must fail closed instead of falling back to older wave`);
+            assert.equal(diffCalls, 1);
+        } finally {
+            if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+            if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+            app.close(); f.cleanup();
+        }
+    }
+});
+
+test("monitorRun preserves prior Stage 6 failure even when an unrelated work-item ID is added or removed on the PR", async () => {
+    const scenarios = [
+        { name: "added-extra-work-item-partial", initialExtra: false, nextExtra: true, failureKind: "partial_criterion" as const },
+        { name: "removed-extra-work-item-partial", initialExtra: true, nextExtra: false, failureKind: "partial_criterion" as const },
+        { name: "added-extra-work-item-review-failure", initialExtra: false, nextExtra: true, failureKind: "changes_requested" as const },
+        { name: "removed-extra-work-item-review-failure", initialExtra: true, nextExtra: false, failureKind: "changes_requested" as const },
+    ];
+
+    for (const scenario of scenarios) {
+        const f = fixture();
+        const provider = new FakeProvider();
+        let diffCalls = 0;
+        const baseDiff = provider.diff.bind(provider);
+        provider.diff = async () => { diffCalls++; return baseDiff(); };
+        const app = new Application({ ...f.options, provider });
+        const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+        const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+        process.env.SOFTWARE_FACTORY_HOME = f.directory;
+        process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+        try {
+            const { feature } = await approvedDispatchWave(app, "remote", { ...plan(), items: [plan().items[0]!] });
+            const implExec = app.lifecycle.begin(feature.id, "implement", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const ih = harness(app, implExec);
+            ih.context.agent = async (_prompt, options) => {
+                if (options?.label === "Factory:code-reviewer:A:round-1") {
+                    return {
+                        pass: true, summary: "Verified remote PR A.", findings: [],
+                        criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "Stage 5 verified A.kt" }],
+                    };
+                }
+                throw new Error(`Unexpected agent ${options?.label}`);
+            };
+            await finished(app, feature.id, implExec, () => implementRun(ih.context, { provider }));
+
+            const planArtifact = app.lifecycle.plan(feature.id).artifact;
+            const livePr = provider.prs.get("A")!;
+            const liveWi = [...provider.items.values()].find((entry) => entry.key === "A")!;
+            const priorWorkItemIds = scenario.initialExtra ? [...livePr.workItemIds, 888888] : [...livePr.workItemIds];
+            const nextWorkItemIds = scenario.nextExtra ? [...livePr.workItemIds, 888888] : [...livePr.workItemIds];
+
+            // Record prior Stage 6 failure on the same PR head with priorWorkItemIds.
+            app.lifecycle.store.artifact(feature.id, "monitor", feature.current.id, {
+                observedAt: new Date().toISOString(),
+                items: [{ ...liveWi, status: "Active" }],
+                prs: [{ ...livePr, workItemIds: priorWorkItemIds }],
+                validation: [{
+                    itemId: "A",
+                    criterion: "A preserves the response contract.",
+                    status: scenario.failureKind === "partial_criterion" ? "partial" : "addressed",
+                    evidence: scenario.failureKind === "partial_criterion" ? "Stage 6 marked partial." : "Checked A.kt.",
+                }],
+                ...(scenario.failureKind === "changes_requested" ? {
+                    reviews: [{
+                        itemId: "A",
+                        head: livePr.head,
+                        round: 1,
+                        maxRounds: 3,
+                        pass: false,
+                        status: "changes_requested",
+                        findings: [{
+                            id: "F-1",
+                            severity: "major",
+                            category: "correctness",
+                            file: "A.kt",
+                            location: "line 1",
+                            evidence: "Stage 6 found defect.",
+                            requiredChange: "Fix defect.",
+                        }],
+                        suggestedFeedback: "Fix F-1",
+                    }],
+                } : {}),
+                errors: [],
+                delivered: false,
+            }, planArtifact.id);
+
+            // Mutate live PR workItemIds to add or remove the unrelated extra AB# link while keeping the required work item & same head.
+            provider.prs.set("A", { ...livePr, workItemIds: nextWorkItemIds });
+
+            diffCalls = 0;
+            const monitorExec = app.lifecycle.begin(feature.id, "monitor", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const mh = harness(app, monitorExec);
+            await finished(app, feature.id, monitorExec, () => monitorRun(mh.context, { provider }));
+            assert.equal(mh.labels.filter((l) => l.includes(`:validate:A:${livePr.head}`)).length, 1,
+                `${scenario.name} must not mask prior Stage 6 failure or reuse Stage 5`);
+            assert.equal(diffCalls, 1);
+        } finally {
+            if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+            if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+            app.close(); f.cleanup();
+        }
+    }
+});
+
+test("monitorRun tolerates a malformed superseded historical monitor artifact by disabling Stage 5 reuse and running fresh validation", async () => {
+    const corruptPayloads: Array<{ name: string; content: Json }> = [
+        { name: "non-object-superseded-monitor", content: "corrupt-historical-monitor" },
+        {
+            name: "schema-invalid-object-with-bad-prs-entry",
+            content: {
+                observedAt: 12345,
+                items: [],
+                prs: ["not-an-object-pr"],
+                validation: [],
+                errors: [],
+                delivered: false,
+            },
+        },
+    ];
+
+    for (const scenario of corruptPayloads) {
+        const f = fixture();
+        const provider = new FakeProvider();
+        let diffCalls = 0;
+        const baseDiff = provider.diff.bind(provider);
+        provider.diff = async () => { diffCalls++; return baseDiff(); };
+        const app = new Application({ ...f.options, provider });
+        const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+        const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+        process.env.SOFTWARE_FACTORY_HOME = f.directory;
+        process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+        try {
+            const { feature } = await approvedDispatchWave(app, "remote", { ...plan(), items: [plan().items[0]!] });
+            const implExec = app.lifecycle.begin(feature.id, "implement", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const ih = harness(app, implExec);
+            ih.context.agent = async (_prompt, options) => {
+                if (options?.label === "Factory:code-reviewer:A:round-1") {
+                    return {
+                        pass: true, summary: "Verified remote PR A.", findings: [],
+                        criteria: [{ criterion: "A preserves the response contract.", status: "addressed", evidence: "Stage 5 verified A.kt" }],
+                    };
+                }
+                throw new Error(`Unexpected agent ${options?.label}`);
+            };
+            await finished(app, feature.id, implExec, () => implementRun(ih.context, { provider }));
+
+            const planArtifact = app.lifecycle.plan(feature.id).artifact;
+            const liveWi = [...provider.items.values()].find((entry) => entry.key === "A")!;
+
+            // Save a malformed historical monitor artifact, followed by a valid latest monitor artifact (e.g. transient empty-PR report)
+            // so factory.monitor() succeeds while the superseded historical monitor artifact is corrupt.
+            app.lifecycle.store.artifact(feature.id, "monitor", feature.current.id, scenario.content, planArtifact.id);
+            app.lifecycle.store.artifact(feature.id, "monitor", feature.current.id, {
+                observedAt: new Date().toISOString(),
+                items: [{ ...liveWi, status: "Active" }],
+                prs: [],
+                validation: [],
+                errors: ["A: Provider observation failed."],
+                delivered: false,
+            }, planArtifact.id);
+
+            diffCalls = 0;
+            const monitorExec = app.lifecycle.begin(feature.id, "monitor", actor, {}, {}, undefined, undefined, { mode: "remote", maxReviewRounds: 3 });
+            const mh = harness(app, monitorExec);
+            const res = object(await finished(app, feature.id, monitorExec, () => monitorRun(mh.context, { provider })), "Monitor result");
+            assert.equal(res.outcome, "observed", `${scenario.name} must not abort monitorRun`);
+            assert.equal(mh.labels.filter((l) => l.includes(":validate:A:")).length, 1,
+                `${scenario.name} must disable Stage 5 reuse and run fresh Factory:validate`);
+            assert.equal(diffCalls, 1);
+        } finally {
+            if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+            if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+            app.close(); f.cleanup();
+        }
+    }
+});

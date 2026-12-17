@@ -1346,10 +1346,14 @@ function reusableStage5Validation(input: {
         try {
             const content = object(entry.content, "Stage 5 implementation artifact");
             if (!Array.isArray(content.items)) return null;
-            const rawSavedItem = content.items.findLast((candidate) =>
-                candidate !== null && typeof candidate === "object" && !Array.isArray(candidate) &&
-                (candidate as Record<string, unknown>).itemId === item.id,
-            );
+            const parsedItems: Record<string, unknown>[] = [];
+            for (const candidate of content.items) {
+                if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+                const record = candidate as Record<string, unknown>;
+                if (typeof record.itemId !== "string" || !record.itemId.trim()) return null;
+                parsedItems.push(record);
+            }
+            const rawSavedItem = parsedItems.findLast((candidate) => candidate.itemId === item.id);
             if (!rawSavedItem) continue;
             const savedItem = object(rawSavedItem, "Stage 5 implementation item");
 
@@ -1489,16 +1493,26 @@ export async function monitorRun(ctx: Context, dependencies?: { provider: Provid
         const state = factory.store.state(featureId);
         const maxRounds = deliverySettings(config, execution.delivery).maxReviewRounds;
         const priorMonitors = state.artifacts
-            .filter((entry) => entry.kind === "monitor" && entry.parentId === artifact.id)
-            .map((entry) => object(entry.content, "Prior monitor report"));
-        const scopedPriorMonitors = currentConfigId === null ? [] : state.artifacts
-            .filter((entry) =>
-                entry.kind === "monitor" &&
-                entry.parentId === artifact.id &&
-                entry.requirementsRevision === execution.requirementsRevision &&
-                entry.configurationId === currentConfigId,
-            )
-            .map((entry) => parseMonitor(entry.content));
+            .filter((entry) => entry.kind === "monitor" && entry.parentId === artifact.id &&
+                entry.content !== null && typeof entry.content === "object" && !Array.isArray(entry.content))
+            .map((entry) => entry.content as Record<string, unknown>);
+        let priorMonitorHistoryCorrupt = false;
+        const scopedPriorMonitors: MonitorReport[] = [];
+        if (currentConfigId !== null) {
+            for (const entry of state.artifacts) {
+                if (entry.kind !== "monitor" ||
+                    entry.parentId !== artifact.id ||
+                    entry.requirementsRevision !== execution.requirementsRevision ||
+                    entry.configurationId !== currentConfigId) {
+                    continue;
+                }
+                try {
+                    scopedPriorMonitors.push(parseMonitor(entry.content));
+                } catch {
+                    priorMonitorHistoryCorrupt = true;
+                }
+            }
+        }
         const reviews: CodeReviewRoundSummary[] = [];
         const sameSource = (left: PullRequest, right: PullRequest) =>
             left.key === right.key && left.number === right.number && left.url === right.url &&
@@ -1506,9 +1520,15 @@ export async function monitorRun(ctx: Context, dependencies?: { provider: Provid
             left.head === right.head && left.baseBranch === right.baseBranch &&
             left.workItemIds.length === right.workItemIds.length &&
             left.workItemIds.every((id) => right.workItemIds.includes(id));
+        const sameAssessedPr = (left: PullRequest, right: PullRequest, requiredAdoId: number | undefined) =>
+            left.key === right.key && left.number === right.number && left.url === right.url &&
+            left.repository.toLowerCase() === right.repository.toLowerCase() &&
+            left.head === right.head && left.baseBranch === right.baseBranch &&
+            (requiredAdoId === undefined || (left.workItemIds.includes(requiredAdoId) && right.workItemIds.includes(requiredAdoId)));
         for (const item of plan.items) {
             const pr = report.prs.find((entry) => entry.key === item.id);
             if (!pr) continue;
+            const requiredAdoId = report.items.find((entry) => entry.key === item.id)?.adoId;
             const cached = previous?.validation.filter((entry) => entry.itemId === item.id) || [];
             const cachedReview = previous?.reviews?.find((entry) => entry.itemId === item.id && entry.head === pr.head);
             const previousHasSameSource = Boolean(previous?.prs.some((entry) => sameSource(entry, pr)));
@@ -1519,8 +1539,9 @@ export async function monitorRun(ctx: Context, dependencies?: { provider: Provid
                 if (cachedReview) reviews.push(cachedReview);
                 continue;
             }
+            const previousHasAssessedPr = Boolean(previous?.prs.some((entry) => sameAssessedPr(entry, pr, requiredAdoId)));
             const latestAssessed = scopedPriorMonitors.findLast((candidate) =>
-                candidate.prs.some((entry) => sameSource(entry, pr)) &&
+                candidate.prs.some((entry) => sameAssessedPr(entry, pr, requiredAdoId)) &&
                 (candidate.validation.some((entry) => entry.itemId === item.id) ||
                     Boolean(candidate.reviews?.some((entry) => entry.itemId === item.id && entry.head === pr.head))),
             );
@@ -1529,9 +1550,9 @@ export async function monitorRun(ctx: Context, dependencies?: { provider: Provid
             const hasPriorStage6Failure = latestAssessedReview?.pass === false ||
                 latestAssessedValidation.some((entry) => entry.status !== "addressed") ||
                 cachedReview?.pass === false ||
-                (previousHasSameSource && cached.some((entry) => entry.status !== "addressed"));
+                (previousHasAssessedPr && cached.some((entry) => entry.status !== "addressed"));
             const repo = config.repositories[item.repository]!;
-            const stage5Reused = hasPriorStage6Failure ? null : reusableStage5Validation({
+            const stage5Reused = (hasPriorStage6Failure || priorMonitorHistoryCorrupt) ? null : reusableStage5Validation({
                 state,
                 planId: artifact.id,
                 requirementsRevision: execution.requirementsRevision,
@@ -1551,8 +1572,12 @@ export async function monitorRun(ctx: Context, dependencies?: { provider: Provid
             const diff = await factory.provider.diff(repo, pr.number);
             const seenHeads: string[] = [];
             for (const prior of priorMonitors) {
-                const priorPrs = Array.isArray(prior.prs) ? prior.prs.map((entry) => object(entry, "Prior PR")) : [];
-                const match = priorPrs.find((entry) => entry.key === item.id && typeof entry.head === "string");
+                if (!Array.isArray(prior.prs)) continue;
+                const match = prior.prs.find((entry) =>
+                    entry !== null && typeof entry === "object" && !Array.isArray(entry) &&
+                    (entry as Record<string, unknown>).key === item.id &&
+                    typeof (entry as Record<string, unknown>).head === "string",
+                ) as Record<string, unknown> | undefined;
                 if (match && !seenHeads.includes(String(match.head))) seenHeads.push(String(match.head));
             }
             if (!seenHeads.includes(pr.head)) seenHeads.push(pr.head);
