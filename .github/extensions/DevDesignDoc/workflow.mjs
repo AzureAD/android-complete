@@ -55,7 +55,7 @@ function toStringList(value) {
 function firstSummaryLine(markdown) {
     for (const rawLine of String(markdown || "").split(/\r?\n/)) {
         const line = rawLine.trim();
-        if (!line || line.startsWith("#") || line.startsWith("```") || line.startsWith("---")) continue;
+        if (!line || line.startsWith("#") || line.startsWith("```") || line.startsWith("---") || /^[{}\[\],]+$/.test(line)) continue;
         return line.replace(/^[-*]\s+/, "").slice(0, 320);
     }
     return "";
@@ -66,13 +66,270 @@ function extractFirstHeading(markdown) {
     return match ? match[1].trim() : "";
 }
 
+const RAW_JSON_DESIGN_START_RE = /^\{\s*"(?:title|summary|designMarkdown|markdown|detailedDesignMarkdown|briefMarkdown|humanReviewBriefMarkdown|targetRepos|assumptions|openDecisions|blockingUnknowns|featureFlags|sections)"\s*:/;
+
+function looksLikeUnparsedDesignJson(text) {
+    const trimmed = clean(text);
+    if (!trimmed) return false;
+    const unfenced = trimmed.replace(/^`{3,}(?:json)?[ \t]*\r?\n/i, "").trim();
+    return RAW_JSON_DESIGN_START_RE.test(unfenced);
+}
+
+function isJsonValueStart(ch) {
+    return ch === '"' || ch === "{" || ch === "[" || ch === "t" || ch === "f" || ch === "n" || ch === "-" || (ch >= "0" && ch <= "9");
+}
+
+function scanJsonStringEnd(input, startQuote) {
+    const n = input.length;
+    let i = startQuote + 1;
+    while (i < n) {
+        const ch = input[i];
+        if (ch === "\\") {
+            i += 2;
+            continue;
+        }
+        if (ch === '"') return i;
+        if (ch === "\n" || ch === "\r") return -1;
+        i++;
+    }
+    return -1;
+}
+
+// Repairs common LLM JSON formatting defects inside string values (unescaped interior quotes,
+// raw newlines/tabs/control chars, invalid backslash escapes, trailing commas) while keeping
+// structural delimiters intact. Only invoked as a fallback when strict JSON.parse fails.
+function repairJsonStrings(input) {
+    const n = input.length;
+    const nextNonWs = (pos) => {
+        let j = pos;
+        while (j < n && (input[j] === " " || input[j] === "\t" || input[j] === "\r" || input[j] === "\n")) j++;
+        return j;
+    };
+
+    const looksLikeObjectKeyAt = (pos) => {
+        if (input[pos] !== '"') return false;
+        const end = scanJsonStringEnd(input, pos);
+        if (end === -1) return false;
+        const colon = nextNonWs(end + 1);
+        if (input[colon] !== ":") return false;
+        const valPos = nextNonWs(colon + 1);
+        return valPos < n && isJsonValueStart(input[valPos]);
+    };
+
+    let out = "";
+    let inString = false;
+    let stringIsKey = false;
+    let expectKey = false;
+    const stack = [];
+    let i = 0;
+
+    while (i < n) {
+        const ch = input[i];
+        if (!inString) {
+            if (ch === ",") {
+                const nextPos = nextNonWs(i + 1);
+                if (nextPos < n && (input[nextPos] === "}" || input[nextPos] === "]")) {
+                    i++;
+                    continue;
+                }
+                expectKey = stack.at(-1) === "{";
+                out += ch;
+                i++;
+                continue;
+            }
+            out += ch;
+            if (ch === "{") {
+                stack.push("{");
+                expectKey = true;
+            } else if (ch === "[") {
+                stack.push("[");
+                expectKey = false;
+            } else if (ch === "}" || ch === "]") {
+                stack.pop();
+                expectKey = false;
+            } else if (ch === ":") {
+                expectKey = false;
+            } else if (ch === '"') {
+                inString = true;
+                stringIsKey = expectKey;
+            }
+            i++;
+            continue;
+        }
+
+        if (ch === "\\") {
+            const next = input[i + 1];
+            if (next === undefined) {
+                out += "\\\\";
+                i++;
+                continue;
+            }
+            if ('"\\/bfnrt'.includes(next)) {
+                out += ch + next;
+                i += 2;
+                continue;
+            }
+            if (next === "u" && /^[0-9a-fA-F]{4}$/.test(input.slice(i + 2, i + 6))) {
+                out += input.slice(i, i + 6);
+                i += 6;
+                continue;
+            }
+            out += "\\\\";
+            i++;
+            continue;
+        }
+
+        if (ch === "\n") { out += "\\n"; i++; continue; }
+        if (ch === "\r") { out += "\\r"; i++; continue; }
+        if (ch === "\t") { out += "\\t"; i++; continue; }
+        if (ch.charCodeAt(0) < 0x20) {
+            out += "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0");
+            i++;
+            continue;
+        }
+
+        if (ch === '"') {
+            const j = nextNonWs(i + 1);
+            const after = j < n ? input[j] : "";
+            const parent = stack.at(-1);
+            let closes = false;
+
+            if (stringIsKey) {
+                closes = after === ":";
+            } else if (after === "") {
+                closes = stack.length === 0;
+            } else if ((after === "}" && parent === "{") || (after === "]" && parent === "[")) {
+                const k = nextNonWs(j + 1);
+                if (stack.length === 1) {
+                    closes = k >= n;
+                } else if (k < n) {
+                    const nextAfterClose = input[k];
+                    if (nextAfterClose === "}" || nextAfterClose === "]") {
+                        closes = true;
+                    } else if (nextAfterClose === ",") {
+                        const m = nextNonWs(k + 1);
+                        const grandParent = stack.at(-2);
+                        closes = grandParent === "{"
+                            ? (input[m] === "}" || looksLikeObjectKeyAt(m))
+                            : (input[m] === "]" || isJsonValueStart(input[m]));
+                    }
+                }
+            } else if (after === ",") {
+                const k = nextNonWs(j + 1);
+                const afterComma = k < n ? input[k] : "";
+                if (parent === "{") {
+                    if (afterComma === "}") {
+                        const afterBrace = nextNonWs(k + 1);
+                        closes = stack.length === 1 ? afterBrace >= n : true;
+                    } else {
+                        closes = looksLikeObjectKeyAt(k);
+                    }
+                } else if (parent === "[") {
+                    if (afterComma === "]") {
+                        closes = true;
+                    } else if (afterComma === '"') {
+                        const hasNewline = input.slice(j + 1, k).includes("\n");
+                        if (hasNewline) {
+                            closes = true;
+                        } else {
+                            const endNext = scanJsonStringEnd(input, k);
+                            const afterNext = endNext !== -1 ? input[nextNonWs(endNext + 1)] : "";
+                            closes = afterNext === "," || afterNext === "]";
+                        }
+                    } else if (isJsonValueStart(afterComma)) {
+                        closes = true;
+                    }
+                } else {
+                    closes = true;
+                }
+            }
+
+            if (closes) {
+                out += '"';
+                inString = false;
+                stringIsKey = false;
+            } else {
+                out += '\\"';
+            }
+            i++;
+            continue;
+        }
+
+        out += ch;
+        i++;
+    }
+
+    return out;
+}
+
 function tryParseJsonObject(text) {
+    if (typeof text !== "string") return null;
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("{")) return null;
     try {
-        const parsed = JSON.parse(text);
+        const parsed = JSON.parse(trimmed);
+        if (record(parsed)) return parsed;
+    } catch {
+        // Fall through to string-repair pass for LLM-emitted JSON with unescaped quotes or control characters.
+    }
+    try {
+        const repaired = repairJsonStrings(trimmed);
+        const parsed = JSON.parse(repaired);
         return record(parsed) ? parsed : null;
     } catch {
         return null;
     }
+}
+
+function extractTrailingFencedJson(trimmed) {
+    const closeMatch = trimmed.match(/\r?\n(`{3,})[ \t]*$/);
+    if (!closeMatch) return null;
+    const fence = closeMatch[1];
+    const closeLineStart = closeMatch.index;
+    const prefix = trimmed.slice(0, closeLineStart);
+    const openRe = new RegExp(`(?:^|\\r?\\n)${fence}(?:json)?[ \\t]*\\r?\\n`, "gi");
+    const opens = [];
+    for (const match of prefix.matchAll(openRe)) {
+        opens.push({ index: match.index, bodyStart: match.index + match[0].length });
+    }
+    for (let idx = opens.length - 1; idx >= 0; idx--) {
+        const candidate = trimmed.slice(opens[idx].bodyStart, closeLineStart).trim();
+        if (!candidate.startsWith("{")) continue;
+        const parsed = tryParseJsonObject(candidate);
+        if (parsed) {
+            const body = trimmed.slice(0, opens[idx].index).trim();
+            return { data: parsed, markdown: body };
+        }
+    }
+    return null;
+}
+
+function extractBoundedFencedJson(trimmed) {
+    const openMatch = trimmed.match(/(?:^|\r?\n)(`{3,})(?:json)?[ \t]*\r?\n/i);
+    if (!openMatch) return null;
+    const fence = openMatch[1];
+    const preamble = trimmed.slice(0, openMatch.index).trim();
+    if (preamble.length >= 300 || /^#{1,6}\s/m.test(preamble)) return null;
+    const bodyStart = openMatch.index + openMatch[0].length;
+    const closeRe = new RegExp(`\\r?\\n${fence}[ \\t]*(?=\\r?\\n|$)`, "g");
+    closeRe.lastIndex = bodyStart;
+    const closes = [];
+    let match;
+    while ((match = closeRe.exec(trimmed)) !== null) {
+        closes.push({ index: match.index, end: match.index + match[0].length });
+    }
+    for (let idx = closes.length - 1; idx >= 0; idx--) {
+        const epilogue = trimmed.slice(closes[idx].end).trim();
+        if (epilogue.length >= 300 || /^#{1,6}\s/m.test(epilogue)) continue;
+        const candidate = trimmed.slice(bodyStart, closes[idx].index).trim();
+        if (!candidate.startsWith("{")) continue;
+        const parsed = tryParseJsonObject(candidate);
+        if (parsed) {
+            const outer = [preamble, epilogue].filter(Boolean).join("\n\n").trim();
+            return { data: parsed, markdown: outer };
+        }
+    }
+    return null;
 }
 
 export function splitMarkdownAndMetadata(raw) {
@@ -86,20 +343,17 @@ export function splitMarkdownAndMetadata(raw) {
         if (direct) return { data: direct, markdown: "" };
     }
 
-    const wholeFence = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
+    const wholeFence = trimmed.match(/^(`{3,})(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n\1[ \t]*$/i);
     if (wholeFence) {
-        const parsed = tryParseJsonObject(wholeFence[1].trim());
+        const parsed = tryParseJsonObject(wholeFence[2].trim());
         if (parsed) return { data: parsed, markdown: "" };
     }
 
-    const trailingFence = trimmed.match(/\r?\n```(?:json)?\s*\r?\n(\{[\s\S]*?\})\r?\n```\s*$/i);
-    if (trailingFence) {
-        const parsed = tryParseJsonObject(trailingFence[1].trim());
-        if (parsed) {
-            const body = trimmed.slice(0, trailingFence.index).trim();
-            return { data: parsed, markdown: body };
-        }
-    }
+    const trailing = extractTrailingFencedJson(trimmed);
+    if (trailing) return trailing;
+
+    const bounded = extractBoundedFencedJson(trimmed);
+    if (bounded) return bounded;
 
     const braceStart = trimmed.indexOf("{");
     const braceEnd = trimmed.lastIndexOf("}");
@@ -369,12 +623,33 @@ function synthesizeBrief(title, summary, markdown, targetRepos, openDecisions) {
 }
 
 export function parseDesignOutput(raw, stage0 = {}) {
-    const { data, markdown } = splitMarkdownAndMetadata(raw);
-    const meta = data ?? {};
+    let { data, markdown } = splitMarkdownAndMetadata(raw);
 
-    let designMarkdown = clean(meta.designMarkdown || meta.markdown || meta.detailedDesignMarkdown) || markdown;
-    if (!designMarkdown && record(meta.sections)) {
+    // Unwrap a previously persisted corrupted object whose markdown field itself holds raw design JSON.
+    if (data && !clean(data.designMarkdown || data.detailedDesignMarkdown)) {
+        const embedded = clean(data.markdown);
+        if (looksLikeUnparsedDesignJson(embedded)) {
+            const unwrapped = splitMarkdownAndMetadata(embedded);
+            if (unwrapped.data) {
+                data = unwrapped.data;
+                markdown = unwrapped.markdown;
+            } else {
+                data = { ...data, markdown: "" };
+            }
+        }
+    }
+
+    const meta = data ?? {};
+    const rawUnparsedJson = !data && looksLikeUnparsedDesignJson(markdown);
+
+    let designMarkdown = rawUnparsedJson
+        ? ""
+        : (clean(meta.designMarkdown || meta.markdown || meta.detailedDesignMarkdown) || markdown);
+    if (!designMarkdown && !rawUnparsedJson && record(meta.sections)) {
         designMarkdown = renderLegacySectionsMarkdown(meta);
+    }
+    if (looksLikeUnparsedDesignJson(designMarkdown)) {
+        designMarkdown = "";
     }
 
     const title = clean(meta.title) || extractFirstHeading(designMarkdown) || clean(stage0?.title) || "Feature Design";
@@ -395,7 +670,7 @@ export function parseDesignOutput(raw, stage0 = {}) {
         ].filter(Boolean);
         briefMarkdown = parts.join("\n\n");
     }
-    if (!briefMarkdown) {
+    if (!briefMarkdown && (designMarkdown || summary)) {
         briefMarkdown = extractBriefFromMarkdown(designMarkdown) || synthesizeBrief(title, summary, designMarkdown, targetRepos, openDecisions);
     }
 
@@ -414,7 +689,10 @@ export function parseDesignOutput(raw, stage0 = {}) {
 
 export function validateDesign(design) {
     if (!record(design) || !nonempty(design.markdown)) {
-        return ["Design author returned empty designMarkdown."];
+        return ["Design author returned empty or unparseable designMarkdown."];
+    }
+    if (looksLikeUnparsedDesignJson(design.markdown)) {
+        return ["Design author returned raw unparsed JSON instead of designMarkdown."];
     }
     return [];
 }

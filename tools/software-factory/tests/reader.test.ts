@@ -1508,3 +1508,101 @@ test("sourcePins recomputes surviving optional pins against final skippedOptiona
         assert.equal(receipt.matchesAdmission, true);
     } finally { f.cleanup(); }
 });
+
+test("tracked files under directories containing sibling gitlinks remain readable while gitlink subtrees stay blocked", async () => {
+    const f = fixture();
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    try {
+        git(f.workspace, "init", "--quiet", "-b", "master");
+        git(f.workspace, "config", "user.name", "Fixture");
+        git(f.workspace, "config", "user.email", "fixture@example.invalid");
+        writeFileSync(path.join(f.workspace, ".gitignore"), "/authenticator/\n");
+        writeFileSync(path.join(f.workspace, "README.md"), "Workspace\n");
+        git(f.workspace, "add", ".gitignore", "README.md");
+        git(f.workspace, "commit", "--quiet", "-m", "workspace init");
+
+        const auth = path.join(f.workspace, "authenticator");
+        const trackedDir = path.join(auth, "PhoneFactor", "app", "src", "main", "java", "com", "microsoft", "authenticator", "common", "entities");
+        mkdirSync(trackedDir, { recursive: true });
+        git(auth, "init", "--quiet", "-b", "working");
+        git(auth, "config", "user.name", "Fixture");
+        git(auth, "config", "user.email", "fixture@example.invalid");
+        const tokenConstants = path.join(trackedDir, "TokenConstants.kt");
+        writeFileSync(tokenConstants, "object TokenConstants { const val PASSKEY = \"passkey\" }\n");
+        git(auth, "add", ".");
+        git(auth, "commit", "--quiet", "-m", "add tracked kotlin source");
+        const baseCommit = git(auth, "rev-parse", "HEAD");
+
+        const submodulePaths = [
+            "PhoneFactor/VerifiableCredential-SDK",
+            "PhoneFactor/WalletLibrary",
+            "PhoneFactor/WalletLibrary-FaceCheck-Extension",
+        ];
+        writeFileSync(
+            path.join(auth, ".gitmodules"),
+            submodulePaths.map((sub) => `[submodule "${sub}"]\n\tpath = ${sub}\n\turl = https://example.invalid/${path.basename(sub)}.git\n`).join(""),
+        );
+        for (const sub of submodulePaths) {
+            mkdirSync(path.join(auth, sub), { recursive: true });
+            git(auth, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},${sub}`);
+        }
+        git(auth, "add", ".gitmodules");
+        git(auth, "commit", "--quiet", "-m", "declare nested PhoneFactor submodules");
+
+        f.app.lifecycle.configure({
+            repositories: {
+                authenticator: { provider: "ado", hostname: "dev.azure.com", slug: "msazure/One/AD-MFA-phonefactor-phoneApp-android", baseBranch: "working", account: "", localPath: "authenticator" },
+            },
+            boards: { organization: "example", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "", iterationPath: "", assignee: "", parentId: null },
+        }, actor);
+
+        const feature = f.app.execute({ kind: "create_feature", requestId: "phonefactor-gitlinks", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const pins = await sourcePins(f.app.lifecycle);
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor, pins);
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "object TokenConstants",
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const readTool = tools.find((t) => t.name === "software_factory_read")!;
+        const findTool = tools.find((t) => t.name === "software_factory_find")!;
+        const searchTool = tools.find((t) => t.name === "software_factory_search")!;
+
+        // Tracked files and sibling directories under authenticator/PhoneFactor/** must be readable and searchable.
+        assert.match(String(await readTool.handler({ ...scope, path: tokenConstants })), /object TokenConstants/);
+        assert.match(String(await readTool.handler({ ...scope, path: path.join(auth, "PhoneFactor") })), /Application source receipt/);
+        assert.match(String(await findTool.handler({ ...scope, path: path.join(auth, "PhoneFactor", "app"), pattern: "**/*.kt" })), /Application source receipt/);
+        assert.match(String(await searchTool.handler({ ...scope, path: path.join(auth, "PhoneFactor", "app"), pattern: "TokenConstants" })), /Application source receipt/);
+
+        // Unadmitted gitlink directories themselves must remain blocked with worker_source_unpinned.
+        for (const sub of submodulePaths) {
+            await assert.rejects(
+                () => readTool.handler({ ...scope, path: path.join(auth, sub) }),
+                (error: unknown) => error instanceof FactoryError && error.code === "worker_source_unpinned",
+            );
+            await assert.rejects(
+                () => searchTool.handler({ ...scope, path: path.join(auth, sub), pattern: "anything" }),
+                (error: unknown) => error instanceof FactoryError && error.code === "worker_source_unpinned",
+            );
+        }
+
+        // Files inside an unadmitted gitlink subtree must also remain blocked.
+        const nestedSubFile = path.join(auth, "PhoneFactor", "WalletLibrary", "src", "Secret.kt");
+        mkdirSync(path.dirname(nestedSubFile), { recursive: true });
+        writeFileSync(nestedSubFile, "class Secret\n");
+        await assert.rejects(
+            () => sourceReceipt(f.app.lifecycle, execution, nestedSubFile),
+            (error: unknown) => error instanceof FactoryError && error.code === "worker_source_unpinned",
+        );
+    } finally { f.cleanup(); }
+});

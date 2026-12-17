@@ -10,6 +10,7 @@ import {
     readyRecommendation,
     runDesignFeature,
     splitMarkdownAndMetadata,
+    validateDesign,
     validateEvidence,
     validateStage0,
     workflowDefinition,
@@ -598,4 +599,170 @@ test("parseReviewOutput fails closed on ambiguous output and reconciles GO with 
     assert.equal(ambiguousPacket.recommendation, "Needs clarification");
     assert.equal(ambiguousPacket.verdict, "NO-GO");
     assert.equal(ambiguousPacket.reviews.every((r) => r.unparseable === true), true);
+});
+
+test("parseDesignOutput reliably parses raw/fenced JSON with unescaped interior quotes and never silently persists raw JSON or '{' summaries", async () => {
+    // Raw JSON with unescaped interior quotes inside designMarkdown (reproduces artifact efe56859 Round 2)
+    const rawJsonWithUnescapedQuotes = [
+        "{",
+        '  "title": "Passkey-only 1st-MFA Registration",',
+        '  "summary": "Enables passkey-only registration behind a default-off ECS flight.",',
+        '  "targetRepos": ["authenticator"],',
+        '  "assumptions": ["Existing telemetry pipeline accepts "passkey" labels."],',
+        '  "openDecisions": ["Confirm fallback copy with PM."],',
+        '  "blockingUnknowns": ["Verify PasskeyRegistrationUseCase entry point."],',
+        '  "featureFlags": [{ "name": "passkey_only_mfa", "repo": "authenticator", "purpose": "Gate flow", "defaultState": "false" }],',
+        '  "designMarkdown": "# Engineering Design\\n\\nSpec is marked *"Proposed integration; implementation pending"* and emits (`"true"`, `"false"`, or `{"k": "v"}`).",',
+        '  "briefMarkdown": "# Human Review Brief\\n\\nConcise summary for reviewers."',
+        "}",
+    ].join("\n");
+
+    const parsedRaw = parseDesignOutput(rawJsonWithUnescapedQuotes);
+    assert.deepEqual(validateDesign(parsedRaw), []);
+    assert.equal(parsedRaw.title, "Passkey-only 1st-MFA Registration");
+    assert.equal(parsedRaw.summary, "Enables passkey-only registration behind a default-off ECS flight.");
+    assert.ok(parsedRaw.markdown.startsWith("# Engineering Design"));
+    assert.ok(parsedRaw.markdown.includes('*"Proposed integration; implementation pending"*'));
+    assert.equal(parsedRaw.briefMarkdown, "# Human Review Brief\n\nConcise summary for reviewers.");
+    assert.deepEqual(parsedRaw.targetRepos, ["authenticator"]);
+    assert.deepEqual(parsedRaw.assumptions, ['Existing telemetry pipeline accepts "passkey" labels.']);
+    assert.deepEqual(parsedRaw.openDecisions, ["Confirm fallback copy with PM."]);
+    assert.deepEqual(parsedRaw.blockingUnknowns, ["Verify PasskeyRegistrationUseCase entry point."]);
+    assert.equal(parsedRaw.featureFlags.length, 1);
+    assert.equal(parsedRaw.featureFlags[0].name, "passkey_only_mfa");
+
+    // Fenced JSON design output with embedded backticks and unescaped quotes (reproduces Round 1)
+    const fencedDesign = `\`\`\`json\n${rawJsonWithUnescapedQuotes}\n\`\`\``;
+    const parsedFenced = parseDesignOutput(fencedDesign);
+    assert.deepEqual(validateDesign(parsedFenced), []);
+    assert.equal(parsedFenced.title, parsedRaw.title);
+    assert.equal(parsedFenced.summary, parsedRaw.summary);
+    assert.deepEqual(parsedFenced.targetRepos, ["authenticator"]);
+
+    // Markdown body with an earlier ```json code example PLUS a trailing ```json metadata block
+    const mdWithEarlierJsonBlock = [
+        "# Feature Design",
+        "",
+        "## Telemetry Payload",
+        "```json",
+        '{ "event": "passkey_started", "ok": true }',
+        "```",
+        "",
+        "## Rollout",
+        "Default off.",
+        "",
+        "```json",
+        JSON.stringify({
+            title: "Feature Design",
+            summary: "Adds passkey telemetry.",
+            targetRepos: ["authenticator"],
+            briefMarkdown: "# Brief\n\nAdds passkey telemetry.",
+        }),
+        "```",
+    ].join("\n");
+    const parsedTrailing = parseDesignOutput(mdWithEarlierJsonBlock);
+    assert.deepEqual(validateDesign(parsedTrailing), []);
+    assert.ok(parsedTrailing.markdown.includes('"event": "passkey_started"'));
+    assert.equal(parsedTrailing.summary, "Adds passkey telemetry.");
+    assert.deepEqual(parsedTrailing.targetRepos, ["authenticator"]);
+
+    // Corrupted persisted object carrying raw JSON in .markdown is rejected by validateDesign directly
+    const corruptedPersisted = {
+        title: "Corrupted",
+        summary: "{",
+        markdown: '{\n  "title": "Corrupted",\n  "designMarkdown": "# Unterminated',
+        briefMarkdown: "# Corrupted\n\n{",
+        targetRepos: [],
+        assumptions: [],
+        openDecisions: [],
+        blockingUnknowns: [],
+        featureFlags: [],
+    };
+    assert.ok(validateDesign(corruptedPersisted).length > 0);
+
+    // Truncated unparseable raw JSON must fail closed instead of persisting "{" summary or raw JSON markdown
+    const truncatedJson = '{\n  "title": "Truncated Design",\n  "summary": "Cut off mid-stream",\n  "designMarkdown": "# Heading\\nPartial body';
+    const parsedTruncated = parseDesignOutput(truncatedJson, { title: "Stage 0 Title" });
+    assert.notEqual(parsedTruncated.summary, "{");
+    assert.equal(parsedTruncated.markdown, "");
+    assert.equal(parsedTruncated.briefMarkdown, "");
+    assert.ok(validateDesign(parsedTruncated).length > 0);
+
+    // End-to-end: truncated raw JSON from Design author blocks the run instead of persisting corrupted markdown
+    const { ctx: truncatedCtx } = makeCtx(baseArgs(), (label) => {
+        if (label === "Repository evidence") return sampleEvidenceJson;
+        if (label === "Design author") return truncatedJson;
+        throw new Error(`Unexpected label: ${label}`);
+    });
+    const blockedPacket = await runDesignFeature(truncatedCtx);
+    assert.equal(blockedPacket.recommendation, "Blocked");
+    assert.equal(blockedPacket.verdict, "NO-GO");
+    assert.notEqual(blockedPacket.design?.summary, "{");
+    assert.equal(blockedPacket.design?.markdown, "");
+});
+
+test("parseReviewOutput parses fenced JSON verdicts containing backticks, unescaped interior quotes, and embedded code blocks", () => {
+    // Reproduces artifact efe56859 Round 2 fenced JSON review with unescaped quotes inside backtick spans
+    const fencedNoGo = [
+        "```json",
+        "{",
+        '  "verdict": "NO-GO",',
+        '  "summary": "Cannot approve because `[worker_source_unpinned]` blocks `authenticator/PhoneFactor/**`.",',
+        '  "findings": [',
+        "    {",
+        '      "severity": "blocking",',
+        '      "area": "Host Read Guard",',
+        '      "issue": "Reads under `authenticator/PhoneFactor/**` fail with `[worker_source_unpinned]`.",',
+        '      "recommendation": "Fix gitlink prefix matching in `sources.ts`."',
+        "    },",
+        "    {",
+        '      "severity": "blocking",',
+        '      "area": "Design Persistence",',
+        '      "issue": "Persisted `DATA.design.summary` is still `"{"`, `briefMarkdown` is still `"# ...\\\\n\\\\n{"`, and arrays are `[]`.",',
+        '      "recommendation": "Repair design JSON parsing before persisting."',
+        "    }",
+        "  ],",
+        '  "reviewMarkdown": "## Round 2 Review\\n\\n| Check | Status | Notes |\\n|---|---|---|\\n| Persistence | Blocking | Summary is `"{"` and snippet is `{"verdict": "GO"}` inside prose. |"',
+        "}",
+        "```",
+    ].join("\n");
+
+    const parsed = parseReviewOutput(fencedNoGo);
+    assert.equal(parsed.unparseable, false);
+    assert.equal(parsed.verdict, "NO-GO");
+    assert.equal(parsed.pass, false);
+    assert.match(parsed.summary, /\[worker_source_unpinned\]/);
+    assert.equal(parsed.findings.length, 2);
+    assert.equal(parsed.findings[0].area, "Host Read Guard");
+    assert.equal(parsed.findings[1].area, "Design Persistence");
+    assert.match(parsed.findings[1].issue, /DATA\.design\.summary/);
+    assert.match(parsed.reviewMarkdown, /Round 2 Review/);
+
+    // Fenced JSON with short preamble and trailing note still parses cleanly
+    const withPreambleAndEpilogue = [
+        "Here is my independent review:",
+        "",
+        "```json",
+        JSON.stringify({
+            verdict: "REVISE",
+            summary: "Missing telemetry attribution details.",
+            findings: [{ severity: "blocking", area: "Telemetry", issue: "Missing flight-off metric.", recommendation: "Document counter." }],
+        }, null, 2),
+        "```",
+        "",
+        "Please address before Round 2.",
+    ].join("\n");
+    const parsedWrapped = parseReviewOutput(withPreambleAndEpilogue);
+    assert.equal(parsedWrapped.unparseable, false);
+    assert.equal(parsedWrapped.verdict, "REVISE");
+    assert.equal(parsedWrapped.pass, false);
+    assert.equal(parsedWrapped.findings.length, 1);
+    assert.equal(parsedWrapped.findings[0].area, "Telemetry");
+
+    // Truncated / genuinely broken fenced JSON review still fails closed
+    const truncatedReview = '```json\n{\n  "verdict": "GO",\n  "summary": "cut off';
+    const parsedBroken = parseReviewOutput(truncatedReview);
+    assert.equal(parsedBroken.unparseable, true);
+    assert.equal(parsedBroken.verdict, "NO-GO");
+    assert.equal(parsedBroken.pass, false);
 });

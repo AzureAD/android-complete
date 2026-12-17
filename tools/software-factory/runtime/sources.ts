@@ -233,14 +233,19 @@ const hasNormalizedRoot = (roots: Set<string>, candidate: string): boolean => {
 const contains = (root: string, value: string) => normalize(value) === normalize(root) || normalize(value).startsWith(normalize(root) + path.sep);
 const emptyFingerprint = createHash("sha256").digest("hex");
 const gitlinkTreeCache = new Map<string, boolean>();
+const gitlinkEntryPattern = /^160000 commit [a-f0-9]{40}(?:[a-f0-9]{24})?\t([\s\S]+)$/;
 
 async function hasGitlinkInTree(root: string, commitRevision: string, prefixes: string[]): Promise<boolean> {
     if (!prefixes.length) return false;
     const key = `${normalize(root)}\0${commitRevision}\0${prefixes.join("\0")}`;
     const cached = gitlinkTreeCache.get(key);
     if (cached !== undefined) return cached;
-    const tree = await systemRunner.run("git", ["ls-tree", "-z", "HEAD", "--", ...prefixes], { cwd: root });
-    const found = tree.split("\0").some((item) => item.startsWith("160000 commit "));
+    const tree = await systemRunner.run("git", ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", ...prefixes], { cwd: root });
+    const prefixSet = new Set(prefixes.map(normalize));
+    const found = tree.split("\0").some((item) => {
+        const match = gitlinkEntryPattern.exec(item);
+        return match !== null && prefixSet.has(normalize(match[1]!));
+    });
     if (gitlinkTreeCache.size > 4096) gitlinkTreeCache.clear();
     gitlinkTreeCache.set(key, found);
     return found;
