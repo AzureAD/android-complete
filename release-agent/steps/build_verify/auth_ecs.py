@@ -15,15 +15,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from orchestrator.authority import PipelineScope, PipelineSlot, VersionEvidence
-from orchestrator.evidence import PipelineEvidence, ReleaseVersions
+from orchestrator.authority import OwnStepData, PipelineScope, PipelineSlot, VersionEvidence
+from orchestrator.evidence import PipelineEvidence, ReleaseVersions, StepData
 from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import MISSING, StepContext, thaw
 from steps.build_verify._common import latest_rc, stash_auth, valid_counts, valid_id
 from tools import pipelines as P
 from tools.pipelines import AUTH_ORG, AUTH_PROJECT, AUTH_UI_PASS_THRESHOLD, AUTH_UI_SUITES
 
-EVIDENCE = (PipelineScope(PipelineSlot.AUTH), VersionEvidence(keys=("broker", "common", "msal"), fallback=True))
+EVIDENCE = (PipelineScope(PipelineSlot.AUTH), VersionEvidence(keys=("broker", "common", "msal"), fallback=True), OwnStepData())
 ID = "auth_ecs"
 KIND = "auto_step"
 NAME = 'Verify Authenticator ECS APK build'
@@ -205,10 +205,32 @@ def verify_auth_ecs(context):
         runs["rcs"][-1].pop("auth", None)
         invalidated = (PipelineEvidence(runs),)
     if status != "completed":
+        health_updates = ()
+        health_suffix = ""
+        try:
+            ok_tl, tl_recs, _ = context.services.pipelines.get_timeline(AUTH_ORG, AUTH_PROJECT, build_id)
+            if ok_tl and isinstance(tl_recs, list):
+                p_health = P.inspect_in_flight_timeline(tl_recs, now_utc=context.clock.now())
+                p_health["build_id"] = str(build_id)
+                p_health["checked_at"] = context.clock.iso()
+                health_updates = (StepData({"pipeline_health": p_health}),)
+                stuck_cps = p_health.get("stuck_checkpoints") or []
+                failed_jobs = p_health.get("failed_jobs") or []
+                parts = []
+                if stuck_cps:
+                    cp_desc = ", ".join(f"{c['name']} ({c['waiting_minutes']}m)" for c in stuck_cps[:2])
+                    parts.append(f"⚠️ STUCK on ADO check: {cp_desc}")
+                if failed_jobs:
+                    fj_desc = ", ".join(j["name"] for j in failed_jobs[:2])
+                    parts.append(f"⚠️ job already failed: {fj_desc}")
+                if parts:
+                    health_suffix = " — " + "; ".join(parts)
+        except Exception:  # noqa: BLE001
+            pass
         return InProgress(
-            f"{label} APK build {build_id} is still running (status: {status}) — release-drainer "
+            f"{label} APK build {build_id} is still running (status: {status}){health_suffix} — release-drainer "
             f"checks every 2h and will unlock Kusto + UI-test verification when it completes.",
-            links=links, updates=invalidated)
+            links=links, updates=(*invalidated, *health_updates))
 
     if result not in ("succeeded", "partiallySucceeded", "failed", "canceled"):
         return Blocked(f"{label}: unknown terminal build result: {result!r}.", links=links, updates=invalidated)
@@ -229,7 +251,7 @@ def verify_auth_ecs(context):
         return Done(
             f"{label} APK build {build_id} completed but did not succeed (result: {result}) — "
             f"recorded for the RC report (no UI-test data). The report decides go/hold.",
-            links=links, updates=(evidence, *ver_ev))
+            links=links, updates=(evidence, *ver_ev, StepData({"pipeline_health": None})))
 
     # Preserve an already-captured UI-test snapshot only if it belongs to this exact APK build.
     preserved_test = None
@@ -249,7 +271,7 @@ def verify_auth_ecs(context):
     return Done(
         f"{label} APK build {build_id} completed ({result}, {vtag}) — recorded in rcs[RC{rc_num}].auth.build; "
         f"`telemetry_verify` and `auth_ecs_ui` are ready.",
-        links=links, updates=(evidence, *ver_ev))
+        links=links, updates=(evidence, *ver_ev, StepData({"pipeline_health": None})))
 
 
 def build(context: StepContext):

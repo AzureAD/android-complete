@@ -329,6 +329,93 @@ def get_timeline(org, project, build_id, timeout=60):
     return (True, tl["records"], "")
 
 
+def _parse_ado_iso(raw):
+    from datetime import datetime, timezone
+    if not raw or not isinstance(raw, str):
+        return None
+    txt = raw.strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def inspect_in_flight_timeline(records, *, now_utc=None, checkpoint_warn_minutes=20):
+    """Inspect an in-progress ADO build timeline for stuck Checkpoints/Approvals and
+    already-failed jobs so owners are alerted immediately instead of waiting hours.
+
+    Returns a JSON-serializable summary dict:
+      {stuck_checkpoints: [{name, type, waiting_minutes, started_at}],
+       failed_jobs: [{name, issues}],
+       active_jobs: [str]}
+    """
+    from datetime import datetime, timezone
+
+    now = now_utc if isinstance(now_utc, datetime) else datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+
+    specific_stuck = []
+    generic_stuck = []
+    failed_jobs = []
+    active_jobs = []
+
+    for r in records or ():
+        if not isinstance(r, Mapping):
+            continue
+        rtype = str(r.get("type") or "")
+        name = str(r.get("name") or "").strip()
+        state = str(r.get("state") or "").lower()
+        result = str(r.get("result") or "").lower()
+
+        if rtype.startswith("Checkpoint") and state in ("inprogress", "pending"):
+            st_dt = _parse_ado_iso(r.get("startTime"))
+            wait_min = max(0, int((now - st_dt).total_seconds() // 60)) if st_dt else 0
+            if wait_min >= int(checkpoint_warn_minutes):
+                entry = {
+                    "name": name or rtype,
+                    "type": rtype,
+                    "waiting_minutes": wait_min,
+                    "started_at": r.get("startTime"),
+                }
+                if rtype == "Checkpoint" and name == "Checkpoint":
+                    generic_stuck.append(entry)
+                else:
+                    specific_stuck.append(entry)
+        elif rtype == "Job":
+            if state == "completed" and result == "failed":
+                raw_issues = r.get("issues") or ()
+                msgs = [
+                    str(it.get("message") or "").strip()[:180]
+                    for it in raw_issues
+                    if isinstance(it, Mapping) and it.get("message")
+                ]
+                failed_jobs.append({"name": name or "Unnamed job", "issues": msgs[:2]})
+            elif state == "inprogress":
+                active_jobs.append(name or "Running job")
+
+    # Prefer named specific checkpoints (e.g. Checkpoint.ProductionReadinessCheck) over generic container rows.
+    seen_cp = set()
+    stuck_checkpoints = []
+    for entry in (specific_stuck or generic_stuck):
+        key = (entry["type"], entry["name"])
+        if key in seen_cp:
+            continue
+        seen_cp.add(key)
+        stuck_checkpoints.append(entry)
+
+    return {
+        "stuck_checkpoints": stuck_checkpoints[:6],
+        "failed_jobs": failed_jobs[:6],
+        "active_jobs": active_jobs[:8],
+    }
+
+
 def named_record(records, ref, types=("Job", "Phase", "Stage"), *, aliases=()):
     """First timeline record matching canonical YAML `identifier` `ref` among `types`.
 
@@ -868,4 +955,4 @@ def retry_orchestrator_rc_stage(
     return (True, f"retried stage '{stage}' (forceRetryAllJobs=true) on orchestrator build {bid}")
 
 
-__all__ = ['CHECKER_DEF', 'ENGINEERING_ORG', 'ENGINEERING_PROJECT', 'IDENTITYDIVISION', 'MRWP_DEF', 'MSAZURE', 'ORCHESTRATOR_DEF', 'ORCH_LABEL_TO_STAGE_ID', 'ORCH_NOTES_STAGE_ID', 'ORCH_PARK_STAGE', 'ORCH_PARK_STAGE_ID', 'ORCH_REQUIRED_STAGES', 'ORCH_REQUIRED_STAGE_IDS', 'ORCH_STAGE_LABELS', 'ORCH_TRIGGER_RC_STAGE_ID', 'ORCH_TRIGGER_RC_STAGE_NAME', 'TRIGGER_JOB', 'TRIGGER_JOB_ID', '_pending_approval_for_build', 'approval_owner_build_id', 'discover_versions', 'find_checker_runs', 'find_orchestrator_pending_approval', 'find_orchestrator_run', 'get_build_status', 'get_pipeline_approval', 'get_stages', 'get_timeline', 'mrwp_run_ids', 'named_record', 'orchestrator_finalization_status', 'orchestrator_stage_state', 'read_orchestrator_rc_stage', 'retry_orchestrator_rc_stage', 'stage_completion', 'submit_pipeline_approval']
+__all__ = ['CHECKER_DEF', 'ENGINEERING_ORG', 'ENGINEERING_PROJECT', 'IDENTITYDIVISION', 'MRWP_DEF', 'MSAZURE', 'ORCHESTRATOR_DEF', 'ORCH_LABEL_TO_STAGE_ID', 'ORCH_NOTES_STAGE_ID', 'ORCH_PARK_STAGE', 'ORCH_PARK_STAGE_ID', 'ORCH_REQUIRED_STAGES', 'ORCH_REQUIRED_STAGE_IDS', 'ORCH_STAGE_LABELS', 'ORCH_TRIGGER_RC_STAGE_ID', 'ORCH_TRIGGER_RC_STAGE_NAME', 'TRIGGER_JOB', 'TRIGGER_JOB_ID', '_pending_approval_for_build', 'approval_owner_build_id', 'discover_versions', 'find_checker_runs', 'find_orchestrator_pending_approval', 'find_orchestrator_run', 'get_build_status', 'get_pipeline_approval', 'get_stages', 'get_timeline', 'inspect_in_flight_timeline', 'mrwp_run_ids', 'named_record', 'orchestrator_finalization_status', 'orchestrator_stage_state', 'read_orchestrator_rc_stage', 'retry_orchestrator_rc_stage', 'stage_completion', 'submit_pipeline_approval']

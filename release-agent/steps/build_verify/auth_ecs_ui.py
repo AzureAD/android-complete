@@ -17,8 +17,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from orchestrator.authority import PipelineScope, PipelineSlot
-from orchestrator.evidence import PipelineEvidence
+from orchestrator.authority import OwnStepData, PipelineScope, PipelineSlot
+from orchestrator.evidence import PipelineEvidence, StepData
 from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import MISSING, StepContext, thaw
 from steps.build_verify._common import ESCALATION_CHAT, latest_rc, stash_auth, valid_id
@@ -26,7 +26,7 @@ from steps.build_verify.auth_ecs import auth_build_url, auth_evidence_issues, au
 from tools import pipelines as P
 from tools.pipelines import AUTH_ORG, AUTH_PROJECT
 
-EVIDENCE = (PipelineScope(PipelineSlot.AUTH_UI),)
+EVIDENCE = (PipelineScope(PipelineSlot.AUTH_UI), OwnStepData())
 ID = "auth_ecs_ui"
 KIND = "auto_step"
 NAME = 'Verify Authenticator ECS UI tests'
@@ -122,10 +122,32 @@ def verify_auth_ecs_ui(context: StepContext):
                     links=links, updates=invalidated,
                 )
     if test_status != "completed":
+        health_updates = ()
+        health_suffix = ""
+        try:
+            ok_tl, tl_recs, _ = context.services.pipelines.get_timeline(AUTH_ORG, AUTH_PROJECT, tb)
+            if ok_tl and isinstance(tl_recs, list):
+                p_health = P.inspect_in_flight_timeline(tl_recs, now_utc=context.clock.now())
+                p_health["build_id"] = str(tb)
+                p_health["checked_at"] = context.clock.iso()
+                health_updates = (StepData({"pipeline_health": p_health}),)
+                stuck_cps = p_health.get("stuck_checkpoints") or []
+                failed_jobs = p_health.get("failed_jobs") or []
+                parts = []
+                if stuck_cps:
+                    cp_desc = ", ".join(f"{c['name']} ({c['waiting_minutes']}m)" for c in stuck_cps[:2])
+                    parts.append(f"⚠️ STUCK on ADO check: {cp_desc}")
+                if failed_jobs:
+                    fj_desc = ", ".join(j["name"] for j in failed_jobs[:2])
+                    parts.append(f"⚠️ job already failed: {fj_desc}")
+                if parts:
+                    health_suffix = " — " + "; ".join(parts)
+        except Exception:  # noqa: BLE001
+            pass
         return InProgress(
-            f"{label} run {tb} is still running (status: {test_status}) — release-drainer checks "
+            f"{label} run {tb} is still running (status: {test_status}){health_suffix} — release-drainer checks "
             f"every 2h and will capture its Firebase results when it completes.",
-            links=links, updates=invalidated,
+            links=links, updates=(*invalidated, *health_updates),
         )
 
     # Stage-completion rule (mirrors `mrwp_local`): every stage must execute; skipped/pending/canceled
@@ -203,7 +225,7 @@ def verify_auth_ecs_ui(context: StepContext):
     return Done(
         f"{label} run {tb} (APK {build_id}) captured — {stage_note}{bar}; "
         f"consolidated with MRWP ECS & MRWP Local at the RC quality gate.",
-        links=links, updates=(evidence,),
+        links=links, updates=(evidence, StepData({"pipeline_health": None})),
     )
 
 

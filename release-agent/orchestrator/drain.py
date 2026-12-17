@@ -517,16 +517,19 @@ def classify_waiting(
                     })
                 elif rec.status == "in_flight":
                     bake_alert = _extract_bake_alert(step, rec)
+                    wait_min = _waiting_minutes(since, now_utc)
+                    stall_info = detect_in_flight_stall(step.key, rec, now_utc, waiting_minutes=wait_min)
                     items.append({
                         "step": step.key,
                         "name": step.name,
                         "category": "in_flight",
                         "reason": rec.note or "Async pipeline/operation is still running.",
                         "waiting_since": since,
-                        "waiting_minutes": _waiting_minutes(since, now_utc),
+                        "waiting_minutes": wait_min,
                         "available_at": None,
                         "links": links,
                         **({"bake_alert": bake_alert} if bake_alert else {}),
+                        **({"stall_info": stall_info} if stall_info else {}),
                     })
                 elif step.is_gate or step.is_human_action or (step.kind == StepKind.EXTERNAL and step.requires_approval):
                     default_reason = (
@@ -642,6 +645,103 @@ def _is_long_running_in_flight(step_key: str) -> bool:
     return bool(mod is not None and getattr(mod, "LONG_RUNNING_IN_FLIGHT", False))
 
 
+PIPELINE_WARN_MINUTES = 120
+PIPELINE_STUCK_MINUTES = 240
+
+
+def detect_in_flight_stall(
+    step_key: str,
+    rec,
+    now_utc: datetime,
+    *,
+    waiting_minutes: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """Detect whether an `in_flight` non-bake step is stuck or running abnormally long.
+
+    Shared by both `drain.py` (Owner CTA alerts) and `board_view.py` (Release Console UI)
+    so emails and on-screen warnings always stay in lockstep:
+      - Stuck ADO Checkpoint/Approval (`pipeline_health.stuck_checkpoints`) -> immediate `stuck`
+      - Elapsed >= 240m (4h) -> `stuck`
+      - Already-failed job inside running build (`pipeline_health.failed_jobs`) -> `warning`
+      - Elapsed >= 120m (2h) -> `warning`
+    """
+    if rec is None or getattr(rec, "status", None) != "in_flight":
+        return None
+    if _is_long_running_in_flight(step_key):
+        return None
+
+    data = rec.data if isinstance(getattr(rec, "data", None), dict) else {}
+    since = data.get("in_flight_since") or getattr(rec, "started_at", None)
+    wait_min = (
+        int(waiting_minutes)
+        if waiting_minutes is not None
+        else (_waiting_minutes(since, now_utc) if since else 0)
+    )
+    p_health = data.get("pipeline_health") if isinstance(data.get("pipeline_health"), dict) else {}
+    stuck_cps = [c for c in (p_health.get("stuck_checkpoints") or ()) if isinstance(c, dict)]
+    failed_jobs = [j for j in (p_health.get("failed_jobs") or ()) if isinstance(j, dict)]
+    active_jobs = [str(j) for j in (p_health.get("active_jobs") or ()) if j]
+
+    severity: Optional[str] = None
+    reasons: list[str] = []
+    headline = ""
+
+    if stuck_cps:
+        severity = "stuck"
+        cp_txt = ", ".join(
+            f"{c.get('name', 'Checkpoint')} ({_format_duration_minutes(c.get('waiting_minutes'))})"
+            for c in stuck_cps[:3]
+        )
+        headline = f"Pipeline appears stuck on ADO check: {stuck_cps[0].get('name', 'Checkpoint')}"
+        reasons.append(f"Waiting on ADO checkpoint(s): {cp_txt}. Open the build in Azure DevOps to approve or unblock the check.")
+
+    if failed_jobs:
+        if severity is None:
+            severity = "warning"
+        fj_txt = ", ".join(str(j.get("name") or "job") for j in failed_jobs[:3])
+        if not headline:
+            headline = f"Job already failed inside running pipeline ({failed_jobs[0].get('name', 'job')})"
+        reasons.append(
+            f"Job(s) already failed while the pipeline is still running: {fj_txt}. "
+            "The run will end as failed unless you retry the failed job(s) in Azure DevOps."
+        )
+
+    if wait_min >= PIPELINE_STUCK_MINUTES:
+        severity = "stuck"
+        dur_txt = _format_duration_minutes(wait_min)
+        if not headline:
+            headline = f"Pipeline appears stuck — waiting {dur_txt} (4h+ stall threshold)"
+        reasons.append(
+            f"This pipeline step has been waiting for {dur_txt} (normal build time is ~60–90m). "
+            "Check Azure DevOps for pending approvals, agent pool queues, or hung tasks."
+        )
+    elif wait_min >= PIPELINE_WARN_MINUTES:
+        if severity is None:
+            severity = "warning"
+        dur_txt = _format_duration_minutes(wait_min)
+        if not headline:
+            headline = f"Pipeline running longer than normal ({dur_txt})"
+        reasons.append(
+            f"Waiting for {dur_txt} (normal build time is ~60–90m). Inspect the build timeline in Azure DevOps to confirm it is making progress."
+        )
+
+    if severity is None:
+        return None
+
+    return {
+        "severity": severity,
+        "waiting_minutes": wait_min,
+        "waiting_display": _format_duration_minutes(wait_min),
+        "headline": headline,
+        "detail": " ".join(reasons),
+        "stuck_checkpoints": stuck_cps,
+        "failed_jobs": failed_jobs,
+        "active_jobs": active_jobs,
+        "build_id": p_health.get("build_id"),
+        "checked_at": p_health.get("checked_at"),
+    }
+
+
 def _actionable_waiting_items(waiting: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for item in waiting.get("items") or []:
@@ -652,9 +752,19 @@ def _actionable_waiting_items(waiting: dict[str, Any]) -> list[dict[str, Any]]:
                 **item,
                 "category": "bake_alert",
             })
+        elif item["category"] == "in_flight" and isinstance(item.get("stall_info"), dict) and (
+            item["stall_info"].get("severity") == "stuck"
+            or bool(item["stall_info"].get("failed_jobs"))
+        ):
+            si = item["stall_info"]
+            out.append({
+                **item,
+                "category": "blocked",
+                "reason": f"{si.get('headline')}: {si.get('detail') or item.get('reason')}",
+            })
         elif (
             item["category"] == "in_flight"
-            and (item.get("waiting_minutes") or 0) >= 240
+            and (item.get("waiting_minutes") or 0) >= PIPELINE_STUCK_MINUTES
             and not _is_long_running_in_flight(item.get("step", ""))
         ):
             out.append({

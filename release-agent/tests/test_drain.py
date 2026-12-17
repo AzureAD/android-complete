@@ -972,6 +972,77 @@ def test_finalize_drain_does_not_repoll_already_reconciled_in_flight_bake_step(t
     assert bake_calls == 1
 
 
+def test_in_flight_pipeline_stuck_checkpoint_and_failed_job_detection(tmp_path):
+    """Stuck ADO checkpoints (e.g. Checkpoint.ProductionReadinessCheck), already-failed jobs,
+    and >=2h / >=4h elapsed waits surface `stall_info` on board snapshots and trigger CTA alerts."""
+    from datetime import datetime, timezone
+    from orchestrator import board_view as BV, cli_common as C, drain as D
+    from orchestrator.state import ReleaseState, StepState
+    from tools import pipelines as P
+
+    now_utc = datetime(2026, 12, 17, 17, 0, tzinfo=timezone.utc)
+    records = [
+        {"type": "Checkpoint", "name": "Checkpoint", "state": "inProgress", "startTime": "2026-12-17T02:54:55Z"},
+        {"type": "Checkpoint.ProductionReadinessCheck", "name": "Checkpoint.ProductionReadinessCheck", "state": "inProgress", "startTime": "2026-12-17T02:54:55Z"},
+        {"type": "Job", "name": "Generate lock files for component governance", "state": "completed", "result": "failed", "issues": [{"message": "Git fetch failed with exit code: 128"}]},
+        {"type": "Job", "name": "Sign Authenticator APKs", "state": "inProgress"},
+    ]
+    health = P.inspect_in_flight_timeline(records, now_utc=now_utc)
+    assert len(health["stuck_checkpoints"]) == 1
+    assert health["stuck_checkpoints"][0]["name"] == "Checkpoint.ProductionReadinessCheck"
+    assert health["stuck_checkpoints"][0]["waiting_minutes"] >= 800
+    assert [j["name"] for j in health["failed_jobs"]] == ["Generate lock files for component governance"]
+    assert health["active_jobs"] == ["Sign Authenticator APKs"]
+
+    # Immediate `stuck` alert when ADO checkpoint is stuck, even if step only started 30m ago.
+    rec_cp = StepState(
+        status="in_flight",
+        note="Authenticator ECS APK build 197055075 is still running",
+        data={
+            "in_flight_since": "2026-12-17T16:30:00+00:00",
+            "pipeline_health": health,
+        },
+    )
+    si_cp = D.detect_in_flight_stall("build_verify.auth_ecs", rec_cp, now_utc)
+    assert si_cp is not None
+    assert si_cp["severity"] == "stuck"
+    assert "Checkpoint.ProductionReadinessCheck" in si_cp["headline"]
+
+    # Board snapshot exposes `stall_info` and retry/AI actions; CTA promotes stuck checkpoint immediately.
+    rid = "2026-12-16-hotfix"
+    st = ReleaseState(
+        release_id=rid,
+        ccd="2026-12-16",
+        timezone="UTC",
+        owner_email="owner@example.test",
+        release_kind="hotfix",
+        targets=["authenticator"],
+        hotfix={"source_branch": "release/2026/11/02", "branch_date": "2026-12-16"},
+    )
+    _ready_state(st)
+    for sid in ("cut_branches", "commit_changes", "trigger_rc_build"):
+        st.set_step("hotfix_prep", sid, StepState(status="done"))
+    st.set_step("build_verify", "auth_ecs", rec_cp)
+    C.save_state(st, str(tmp_path), rid)
+
+    _, orch = C.load_orch(str(tmp_path), rid, CONFIG, now_utc)
+    snap = BV.build_board_snapshot(orch, runs_root=str(tmp_path), config_path=CONFIG)
+    bv_phase = next(p for p in snap["phases"] if p["id"] == "build_verify")
+    auth_step = next(s for s in bv_phase["steps"] if s["id"] == "auth_ecs")
+    assert auth_step["stall_info"]["severity"] == "stuck"
+    assert "retry_step" in auth_step["available_actions"]
+    assert "diagnose_ai" in auth_step["available_actions"]
+
+    waiting = D.classify_waiting(orch, now_utc, runs_root=str(tmp_path), config_path=CONFIG)
+    actionable = D._actionable_waiting_items(waiting)
+    assert any(a["step"] == "build_verify.auth_ecs" and a["category"] == "blocked" for a in actionable)
+
+    # Phase 6 LONG_RUNNING_IN_FLIGHT bake steps are NOT flagged as 4h pipeline stalls.
+    rec_bake = StepState(status="in_flight", data={"in_flight_since": "2026-12-15T10:00:00+00:00"})
+    assert D.detect_in_flight_stall("monitor.bake_prod_5", rec_bake, now_utc) is None
+
+
+
 
 
 

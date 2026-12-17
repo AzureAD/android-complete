@@ -60,6 +60,15 @@ function stepBadgeMeta(status, step = null, scheduler = null) {
   if (status === 'blocked') return { cls: 'blocked', text: 'BLOCKED' };
   if (status === 'in_flight') {
     if (step?.raw_status === 'running') return { cls: 'test', text: 'RUNNING' };
+    const stall = step?.stall_info;
+    if (stall?.severity === 'stuck') {
+      const dur = stall.waiting_display ? ` · ${stall.waiting_display}` : '';
+      return { cls: 'blocked', text: `🚨 STUCK${dur}` };
+    }
+    if (stall?.severity === 'warning') {
+      const dur = stall.waiting_display ? ` · ${stall.waiting_display}` : '';
+      return { cls: 'warn', text: `⚠️ CHECK ADO${dur}` };
+    }
     const pollMin = Number(step?.data?.poll_in_min);
     const pollSuffix = Number.isFinite(pollMin) && pollMin > 0 ? ` · POLLS ${pollMin}M` : '';
     return { cls: 'test', text: `WAITING${pollSuffix}` };
@@ -3678,6 +3687,9 @@ export class ReleasesController {
       if (step.raw_status === 'running') {
         return 'Running — executing in background';
       }
+      if (step.stall_info?.headline) {
+        return step.stall_info.headline;
+      }
       const pollMin = Number(step.data?.poll_in_min);
       return Number.isFinite(pollMin) && pollMin > 0
         ? `Waiting on external status — auto-polls every ${pollMin}m`
@@ -3757,6 +3769,62 @@ export class ReleasesController {
       const hasInterruptedExec = Boolean(
         step.execution?.id && step.write_command && !this.isReleaseBusy()
       );
+      const stall = !hasInterruptedExec && !isActivelyRunning ? step.stall_info || null : null;
+      if (stall) {
+        const isStuck = stall.severity === 'stuck';
+        const stepKey = step.key || `${phase.id}.${step.id}`;
+        const firstLink = (Array.isArray(step.links) ? step.links : []).find((l) => l?.url && /^https?:\/\//i.test(l.url));
+        const stuckCps = Array.isArray(stall.stuck_checkpoints) ? stall.stuck_checkpoints : [];
+        const failedJobs = Array.isArray(stall.failed_jobs) ? stall.failed_jobs : [];
+        const activeJobs = Array.isArray(stall.active_jobs) ? stall.active_jobs : [];
+        const detailLines = [];
+        if (stuckCps.length) {
+          detailLines.push(
+            `<li><strong>Stuck ADO Check(s):</strong> ${stuckCps
+              .map((c) => `${escapeHtml(c.name || c.type || 'Checkpoint')} (${escapeHtml(String(c.waiting_minutes ?? 0))}m)`)
+              .join(', ')}</li>`
+          );
+        }
+        if (failedJobs.length) {
+          detailLines.push(
+            `<li><strong>Failed Job(s) in Running Build:</strong> ${failedJobs
+              .map((j) => escapeHtml(j.name || 'Job'))
+              .join(', ')}</li>`
+          );
+        }
+        if (activeJobs.length) {
+          detailLines.push(
+            `<li><strong>Currently Running:</strong> ${activeJobs.slice(0, 4).map((j) => escapeHtml(j)).join(', ')}</li>`
+          );
+        }
+        const aiStuckPrompt = `Pipeline step ${stepKey} (${step.name}) on release ${this.activeReleaseId} appears ${
+          isStuck ? 'STUCK' : 'slow / has a failing job'
+        }: ${stall.headline}. ${stall.detail || ''} Inspect the build timeline and logs (read-only) and tell me how to unblock it.`;
+        return `
+          <div class="card ${isStuck ? 'danger-card' : 'remed-card'}">
+            <div class="card-title" style="color:${isStuck ? '#fca5a5' : 'var(--warning)'}">
+              <span>${isStuck ? '🚨 Pipeline Appears Stuck' : '⚠️ Pipeline Needs Attention'}</span>
+              <span class="mini-chip ${isStuck ? 'danger' : 'warn'}">Waiting ${escapeHtml(stall.waiting_display || '')}</span>
+            </div>
+            <div style="font-weight:650;margin-bottom:4px">${escapeHtml(stall.headline || '')}</div>
+            <div style="font-size:12.5px;color:#e2e8f0;line-height:1.45">${escapeHtml(stall.detail || '')}</div>
+            ${
+              detailLines.length
+                ? `<ul style="margin:8px 0 0 18px;padding:0;font-size:12px;color:#e2e8f0">${detailLines.join('')}</ul>`
+                : ''
+            }
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+              ${
+                firstLink
+                  ? `<a href="${escapeHtml(firstLink.url)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">↗ Open Build in ADO</a>`
+                  : ''
+              }
+              <button type="button" class="btn ${firstLink ? '' : 'btn-primary '}btn-sm" data-bake-retry="1">↻ Re-Check Pipeline Now</button>
+              <button type="button" class="btn btn-ai btn-sm" data-run-skill="release-helper" data-skill-phase="${escapeHtml(phase.id)}" data-skill-step="${escapeHtml(step.id)}" data-skill-prompt="${escapeHtml(aiStuckPrompt)}">✨ Ask AI to Investigate</button>
+            </div>
+          </div>
+        `;
+      }
       const pollMin = Number(step.data?.poll_in_min);
       const cadenceNote = Number.isFinite(pollMin) && pollMin > 0 ? ` · every ${pollMin}m` : '';
       const heading = hasInterruptedExec

@@ -1762,7 +1762,20 @@ def build_board_snapshot(
                     diag = rec.data.get("ai_diagnosis") if isinstance(rec.data, dict) else None
 
             remed = None
+            now_utc = (
+                orch.now_local.astimezone(timezone.utc)
+                if getattr(orch.now_local, "tzinfo", None)
+                else datetime.now(timezone.utc)
+            )
+            stall_info = (
+                drain_mod.detect_in_flight_stall(s_def.key, rec, now_utc)
+                if rec.status == "in_flight"
+                else None
+            )
             avail_actions = _available_step_actions(pid, sid, s_def, rec, type_meta)
+            if stall_info is not None:
+                avail_actions.add("retry_step")
+                avail_actions.add("diagnose_ai")
             if rec.status == "blocked":
                 try:
                     remed = remed_mod.step_remediation(
@@ -1821,6 +1834,7 @@ def build_board_snapshot(
                 "gate_view": gate_extra,
                 "diagnosis": diag,
                 "remediation": remed,
+                "stall_info": stall_info,
                 "available_actions": sorted(avail_actions),
                 "knowledge": step_know,
                 "parameter_fields": _step_parameter_fields(handler),
