@@ -665,12 +665,19 @@ def _build_release_prs_card(st) -> dict[str, Any]:
     merged_rec = st.get_step("finalize", "integ_prs_merged")
     oneauth_rec = st.get_step("finalize", "oneauth_common_pr")
 
+    targets = getattr(st, "targets", None) or ("sdk", "authenticator")
+    allowed_repos: set[str] = set()
+    if "sdk" in targets:
+        allowed_repos.update({"common", "msal", "broker", "oneauth"})
+    if "authenticator" in targets:
+        allowed_repos.add("authenticator")
+
     by_slot: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _upsert(repo: str, kind: str, *, number: Any = None, url: str = "", state: str = "open", head: str = "", base: str = "") -> None:
         r_key = str(repo or "").strip().lower()
         k_key = str(kind or "").strip().lower()
-        if not r_key or not k_key:
+        if not r_key or not k_key or r_key not in allowed_repos:
             return
         slot = (r_key, k_key)
         cur = by_slot.get(slot) or {
