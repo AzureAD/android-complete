@@ -26,13 +26,15 @@ payloads, no PII**.
 **Bottom line:** _one plain-English sentence (the TL;DR rendered at the top of the HTML): what it is, what to do now, and the one thing still open. A human skimming should get the whole story from this line._
 **Justification:** <1–3 sentences, anchored to the evidence below>
 **Risk decision:** Must fix | Optional hardening | No fix | Needs review
-**Remediation approval:** Not requested | Pending | Approved
+**Remediation approval:** Not requested | Pending | Approved | One-go policy
 **Existing work approval:** Pending | Approved | Not applicable
 
 _Explain the risk decision before recommending a solution: proven shipping reachability, impact,
 controls, prior decisions and their applicability, and unresolved facts. Keep `Needs review` for
 unsettled material claims. Approval means the engineer actually chose an approach; it is never implied
-by `Keep`. Existing-work approval requires owner confirmation of an unmerged/reverted candidate.
+by `Keep`. `One-go policy` is written only by an engineer-started one-go run whose pre-declared fix policy
+selected the single smallest flighted option ([remediation-execution.md](remediation-execution.md)); it
+is not a human approval and covers only Must fix with High confidence. Existing-work approval requires owner confirmation of an unmerged/reverted candidate.
 Use `Not applicable` only when no candidate work needs such confirmation._
 
 > These `**Label:**` fields drive the colorful **stat tiles** at the top of the generated HTML page
