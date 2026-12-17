@@ -67,13 +67,23 @@ def validate_gate_approval(
     if not verdict["below_threshold"]:
         return "", False
     failing_summary = "; ".join(verdict["below_threshold"])
+    targets = getattr(state, "targets", None)
+    has_sdk = targets is None or "sdk" in targets
     if not override_threshold:
+        if has_sdk:
+            return (
+                "Cannot approve build_verify.rc_report_gate: all 3 UI test legs must clear the 90% "
+                f"threshold independently (below threshold: {failing_summary}). Fix/retry the failing "
+                "leg(s) and rerun verification (`auth_ecs_ui` / `orchestrator_health`), or pass "
+                "`--override-threshold --comment \"<justification>\"` if the team explicitly accepts "
+                "confirmed lab/infra flakiness.",
+                False,
+            )
         return (
-            "Cannot approve build_verify.rc_report_gate: all 3 UI test legs must clear the 90% "
-            f"threshold independently (below threshold: {failing_summary}). Fix/retry the failing "
-            "leg(s) and rerun verification (`auth_ecs_ui` / `orchestrator_health`), or pass "
-            "`--override-threshold --comment \"<justification>\"` if the team explicitly accepts "
-            "confirmed lab/infra flakiness.",
+            "Cannot approve build_verify.rc_report_gate: Authenticator ECS UI must clear the 90% "
+            f"threshold (below threshold: {failing_summary}). Retry the failed stage / queue a new "
+            "444678 run, or pass `--override-threshold --comment \"<justification>\"` if the team "
+            "explicitly accepts confirmed lab/infra flakiness.",
             False,
         )
     if not str(comment or "").strip():

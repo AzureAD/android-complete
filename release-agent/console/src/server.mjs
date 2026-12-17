@@ -53,6 +53,7 @@ const ALLOWED_RELEASE_ACTIONS = new Set([
   'rerun_step',
   'retry_step',
   'queue_auth_ui_tests',
+  'retry_failed_pipeline_stages',
   'skip_step',
   'complete_manually',
   'save_partner_note',

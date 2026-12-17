@@ -570,15 +570,19 @@ def _auth_next_steps(model, diag=None) -> dict:
         issue_desc = "the Authenticator ECS gate is blocked"
     cause_suffix = f" AI triage: {ai_cause}" if ai_cause else ""
 
+    include_sdk = model.get("include_sdk", True)
+    keep_retry_scope = "keeps MRWP and the APK build intact" if include_sdk else "keeps the APK build intact"
+    keep_patch_scope = " (keeps MRWP intact)" if include_sdk else ""
+    gate_scope_txt = "all 3 UI legs clear >=90%" if include_sdk else "both Authenticator UI suites clear >=90%"
+
     retry_item = (
         f"**{'Recommended now (retry — no code change)' if prefer_retry else 'If flaky / infra failure (same APK)'}:** "
-        f"retry the failed stage(s) directly on {test_ref} (same APK {build_ref}) in Azure DevOps, "
-        "then click **Re-verify Auth UI (`auth_ecs_ui`)** on `rc_report_gate` in Release Console (keeps MRWP and the APK build intact)."
+        f"click **↻ Retry Failed Stage in ADO (`auth_ecs_ui`)** on `rc_report_gate` in Release Console (or retry the failed stage directly on {test_ref} for APK {build_ref} — {keep_retry_scope})."
     )
     patch_item = (
         f"**{'Recommended now (Authenticator code patch)' if nature == 'deterministic_blocker' and not missing else 'Only if retries still fail and owners confirm a real Authenticator product bug'}:** "
         f"follow the [Android Authenticator Cherry-Pick Guide]({AUTH_CHERRY_PICK_TSG}); "
-        "once the new APK build and UI tests finish, click **Auth Patch — Reopen from `auth_ecs`** on `rc_report_gate` in Release Console (keeps MRWP intact)."
+        f"once the new APK build and UI tests finish, click **Code Patch — Re-open from Auth APK Build (`auth_ecs`)** on `rc_report_gate` in Release Console{keep_patch_scope}."
     )
     ordered = [patch_item, retry_item] if (nature == "deterministic_blocker" and not missing) else [retry_item, patch_item]
 
@@ -587,7 +591,7 @@ def _auth_next_steps(model, diag=None) -> dict:
         "items": [
             f"**Blocker:** open {test_ref} — {issue_desc}.{cause_suffix}",
             *ordered,
-            "**Gate decision:** once all 3 UI legs clear >=90%, approve `rc_report_gate` in Release Console "
+            f"**Gate decision:** once {gate_scope_txt}, approve `rc_report_gate` in Release Console "
             "(or use **Override Threshold** with written justification only if the team aligns on confirmed lab flake).",
         ],
     }
@@ -863,11 +867,19 @@ def compose_full_rc_report(context) -> dict:
             ),
         ],
     }
+    triage_docs = (
+        list(DIAG.RC_TRIAGE_DOC_LINKS)
+        if include_sdk
+        else [
+            d for d in DIAG.RC_TRIAGE_DOC_LINKS
+            if "broker" not in str(d.get("name") or "").lower()
+        ]
+    )
     if failures or (isinstance(stored_diag, dict) and stored_diag.get("headline")) or auth.get("blocking"):
         diag_html = DIAG.format_rc_triage_html(
             stored_diag if isinstance(stored_diag, dict) else None,
             pipeline_links=links,
-            doc_links=list(DIAG.RC_TRIAGE_DOC_LINKS),
+            doc_links=triage_docs,
             leg_summaries=leg_summaries,
         )
 

@@ -4895,139 +4895,178 @@ export class ReleasesController {
   }
 
   _renderRcGateRecoveryHtml(step) {
+    const targets = Array.isArray(this.snapshot?.targets) ? this.snapshot.targets : ['sdk', 'authenticator'];
+    const hasSdk = targets.includes('sdk');
     const belowRaw = Array.isArray(step?.gate_view?.below_threshold_legs) ? step.gate_view.below_threshold_legs : [];
     const belowText = belowRaw
       .map((l) => (typeof l === 'string' ? l : l?.leg || l?.name || ''))
       .join(' | ')
       .toLowerCase();
     const authBlocked = belowText.includes('authenticator') || belowText.includes('auth');
-    const ecsBlocked = belowText.includes('mrwp ecs');
-    const localBlocked = belowText.includes('mrwp local');
+    const ecsBlocked = hasSdk && belowText.includes('mrwp ecs');
+    const localBlocked = hasSdk && belowText.includes('mrwp local');
     const anyBlocked = Boolean(step?.gate_view?.threshold_blocked || belowRaw.length > 0);
     const nature = String(step?.diagnosis?.failure_nature || '').toLowerCase();
     const authMissing = belowText.includes('no result') || belowText.includes('missing');
     const authUiRun = this._topCardById('auth_ui_testing')?.primary || '';
 
-    const allOptions = [
+    const failingStepForRetry =
+      authBlocked && !ecsBlocked && !localBlocked
+        ? 'auth_ecs_ui'
+        : ecsBlocked
+          ? 'mrwp_ecs'
+          : localBlocked
+            ? 'mrwp_local'
+            : null;
+    const failingLegLabel =
+      failingStepForRetry === 'auth_ecs_ui'
+        ? `Authenticator UI ${authUiRun || '(444678)'}`
+        : failingStepForRetry === 'mrwp_ecs'
+          ? 'MRWP ECS (2519)'
+          : failingStepForRetry === 'mrwp_local'
+            ? 'MRWP Local (2519)'
+            : '';
+
+    const aiPrompt = `RC Quality Gate (build_verify.rc_report_gate) on release ${this.activeReleaseId} is below the 90% UI threshold (${
+      belowRaw.join('; ') || 'sub-90% suite'
+    }). Inspect the failing test logs and pipeline stages (read-only), tell me whether these are flaky infra issues or real code bugs, and recommend the exact next action (retry failed ADO stage, queue a fresh run, cherry-pick a fix, or approve with threshold override + draft audit justification).`;
+
+    const allRefreshOptions = [
       {
         step: 'auth_ecs_ui',
-        label: '🔁 Re-verify Auth UI (auth_ecs_ui)',
-        reason: 'Retried flaky/OOM Authenticator Firebase UI stage on same APK',
-        title: 'Reopens auth_ecs_ui -> rc_report_generate -> rc_report_gate (keeps MRWP & APK build untouched)',
-        effect: 'Re-reads the latest 444678 UI test run for the same APK, regenerates the RC report + AI triage, and reopens rc_report_gate. MRWP ECS/Local and the APK build stay untouched.',
+        label: '🔄 Refresh Auth UI Status from ADO',
+        reason: 'Re-reading latest Authenticator Firebase UI results after manual retry in ADO',
+        effect: 'Read-only data refresh: re-reads the latest 444678 run from ADO and regenerates the RC report. Does NOT trigger or retry any pipeline.',
       },
-      {
-        step: 'mrwp_ecs',
-        label: '🔁 Re-verify MRWP ECS',
-        reason: 'Retried flaky MRWP ECS stage on same RC',
-        title: 'Reopens mrwp_ecs -> rc_report_generate -> rc_report_gate',
-        effect: 'Re-reads the current MRWP ECS run, regenerates the RC report + AI triage, and reopens rc_report_gate. Keeps the same RC number.',
-      },
-      {
-        step: 'mrwp_local',
-        label: '🔁 Re-verify MRWP Local',
-        reason: 'Retried flaky MRWP Local stage on same RC',
-        title: 'Reopens mrwp_local -> rc_report_generate -> rc_report_gate',
-        effect: 'Re-reads the current MRWP Local run, regenerates the RC report + AI triage, and reopens rc_report_gate. Keeps the same RC number.',
-      },
+      ...(hasSdk
+        ? [
+            {
+              step: 'mrwp_ecs',
+              label: '🔄 Refresh MRWP ECS Status from ADO',
+              reason: 'Re-reading latest MRWP ECS results after manual retry in ADO',
+              effect: 'Read-only data refresh: re-reads the current MRWP ECS run and regenerates the RC report. Does NOT trigger a pipeline.',
+            },
+            {
+              step: 'mrwp_local',
+              label: '🔄 Refresh MRWP Local Status from ADO',
+              reason: 'Re-reading latest MRWP Local results after manual retry in ADO',
+              effect: 'Read-only data refresh: re-reads the current MRWP Local run and regenerates the RC report. Does NOT trigger a pipeline.',
+            },
+          ]
+        : []),
       {
         step: 'auth_ecs',
-        label: '🩹 Auth Patch — Reopen from auth_ecs',
-        reason: 'Authenticator code patch cherry-picked; reopening from auth_ecs for new APK + UI tests',
-        title: 'Reopens auth_ecs -> telemetry_verify + auth_ecs_ui -> RC report (keeps MRWP intact)',
-        effect: 'Reopens auth_ecs → telemetry_verify + auth_ecs_ui → RC report to pick up a new cherry-picked Authenticator APK build. MRWP ECS/Local stay untouched.',
+        label: '🩹 Code Patch — Re-open from Auth APK Build (auth_ecs)',
+        reason: 'Authenticator code fix cherry-picked; re-opening from auth_ecs to pick up the new APK + UI run',
+        effect: hasSdk
+          ? 'Use after pushing an Authenticator code fix and starting a new 475778 build: re-opens auth_ecs → telemetry_verify + auth_ecs_ui → RC report while keeping MRWP ECS/Local intact.'
+          : 'Use after pushing an Authenticator code fix and starting a new 475778 build: re-opens auth_ecs → telemetry_verify + auth_ecs_ui → RC report.',
       },
-      {
-        step: 'orchestrator_health',
-        label: '🚀 New RC — Reopen from orchestrator_health',
-        reason: 'Broker/SDK code patch cherry-picked; reopening from orchestrator_health for RC(N+1)',
-        title: 'Reopens full Phase 2 from orchestrator_health for a fresh RC(N+1) with ECS/Local parity',
-        effect: 'Reopens all of Phase 2 from orchestrator_health to track a fresh RC(N+1) across MRWP ECS, MRWP Local, Authenticator APK, UI tests, and a new RC report.',
-      },
+      ...(hasSdk
+        ? [
+            {
+              step: 'orchestrator_health',
+              label: '🚀 New RC — Re-open Full Phase 2 (orchestrator_health)',
+              reason: 'Broker/SDK code patch cherry-picked; re-opening full Phase 2 for RC(N+1)',
+              effect: 'Use after cherry-picking a Broker/SDK fix and triggering RC(N+1) on Release Orchestrator: re-opens all of Phase 2 for full ECS/Local parity.',
+            },
+          ]
+        : []),
     ];
 
-    let primaryStep = null;
-    let hint = '';
+    const renderRefreshRow = (opt) => `
+      <div style="padding:7px 9px;border:1px solid var(--border-subtle);border-radius:6px;background:rgba(15,23,42,0.35)">
+        <button
+          type="button"
+          class="btn btn-sm"
+          data-rc-recover-step="${escapeHtml(opt.step)}"
+          data-rc-recover-reason="${escapeHtml(opt.reason)}"
+        >${escapeHtml(opt.label)}</button>
+        <div class="toolbar-hint" style="margin-top:4px">${escapeHtml(opt.effect)}</div>
+      </div>
+    `;
+
+    const actionRows = [];
     if (anyBlocked) {
-      if (authBlocked && !ecsBlocked && !localBlocked) {
-        if (nature === 'deterministic_blocker' && !authMissing) {
-          primaryStep = 'auth_ecs';
-          hint = 'MRWP ECS & Local are ≥90% (safe to proceed). After cherry-picking the Authenticator fix, reopen from auth_ecs to pick up the new APK + UI tests.';
-        } else {
-          primaryStep = 'auth_ecs_ui';
-          hint = `MRWP ECS & Local are ≥90% (safe to proceed). Retry the failed stage on Authenticator UI ${authUiRun || '444678'} in Azure DevOps, then click below to re-verify (no build ID needed).`;
-        }
-      } else if (ecsBlocked || localBlocked) {
-        if (nature === 'deterministic_blocker') {
-          primaryStep = 'orchestrator_health';
-          hint = 'After cherry-picking the Broker/SDK fix and triggering RC(N+1) on Release Orchestrator, reopen from orchestrator_health for full ECS/Local parity.';
-        } else {
-          primaryStep = ecsBlocked ? 'mrwp_ecs' : 'mrwp_local';
-          hint = `Retry the failed stage on ${ecsBlocked ? 'MRWP ECS' : 'MRWP Local'} in Azure DevOps, then click below to re-verify on the same RC (no build ID needed).`;
-        }
+      actionRows.push(`
+        <div style="padding:8px 10px;border:1px solid rgba(139,92,246,0.35);border-radius:6px;background:rgba(139,92,246,0.08)">
+          <button
+            type="button"
+            class="btn btn-ai btn-sm"
+            data-run-skill="release-helper"
+            data-skill-phase="build_verify"
+            data-skill-step="rc_report_gate"
+            data-skill-prompt="${escapeHtml(aiPrompt)}"
+          >✨ Ask AI to Diagnose &amp; Recommend Fix</button>
+          <div class="toolbar-hint" style="margin-top:4px">
+            <strong>Read-only AI investigation:</strong> Inspects the failing test logs to tell you whether failures are flaky Firebase/infra noise or real code bugs, and recommends whether to retry in ADO, cherry-pick a fix, or approve with override.
+          </div>
+        </div>
+      `);
+
+      if (failingStepForRetry && !(nature === 'deterministic_blocker' && !authMissing)) {
+        actionRows.push(`
+          <div style="padding:8px 10px;border:1px solid rgba(56,189,248,0.35);border-radius:6px;background:rgba(56,189,248,0.08)">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              data-retry-ado-stage="${escapeHtml(failingStepForRetry)}"
+            >↻ Retry Failed Stage in ADO (${escapeHtml(failingLegLabel)})</button>
+            <div class="toolbar-hint" style="margin-top:4px">
+              <strong>Runs in Azure DevOps (with confirmation):</strong> Re-triggers only the failed stage(s) on the existing ADO run without rebuilding APKs, then automatically puts <code>build_verify.${escapeHtml(failingStepForRetry)}</code> back into polling until results finish.
+            </div>
+          </div>
+        `);
+      }
+
+      if (authBlocked) {
+        actionRows.push(`
+          <div style="padding:8px 10px;border:1px solid var(--border-subtle);border-radius:6px;background:rgba(15,23,42,0.35)">
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-queue-auth-ui="1"
+            >🚀 Queue New Auth UI Run (444678) for RC APK</button>
+            <div class="toolbar-hint" style="margin-top:4px">
+              <strong>Runs a brand-new pipeline in Azure DevOps (with confirmation):</strong> Queues a fresh pipeline 444678 run on your <code>working-release/*</code> branch with your exact RC APK pinned — use this if you pushed a test/YAML fix or want a clean full run.
+            </div>
+          </div>
+        `);
       }
     }
 
-    const renderBtn = (opt, isPrimary = false) => `
-      <button
-        type="button"
-        class="btn ${isPrimary ? 'btn-primary' : ''} btn-sm"
-        data-rc-recover-step="${escapeHtml(opt.step)}"
-        data-rc-recover-reason="${escapeHtml(opt.reason)}"
-        title="${escapeHtml(opt.title)}"
-      >${escapeHtml(opt.label)}</button>
-    `;
+    const headerNote =
+      anyBlocked && authBlocked && hasSdk && !ecsBlocked && !localBlocked
+        ? 'MRWP ECS & Local are ≥90%. Choose an action below to investigate or re-run the failing Authenticator UI tests:'
+        : anyBlocked
+          ? 'Choose an action below — each button states whether it runs a pipeline in ADO, asks AI (read-only), or only refreshes data:'
+          : '';
 
-    const primaryOpt = primaryStep ? allOptions.find((o) => o.step === primaryStep) : null;
-    const secondaryOpts = allOptions.filter((o) => o.step !== primaryStep);
-
-    const primaryBlock = primaryOpt
+    const primaryBlock = actionRows.length
       ? `
         <div style="margin-bottom:8px">
-          <div class="field-label" style="color:#7dd3fc">Recommended Recovery Action</div>
-          <div class="toolbar-hint" style="margin-bottom:8px">${escapeHtml(hint)}</div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            ${renderBtn(primaryOpt, true)}
-            ${
-              primaryOpt.step === 'auth_ecs_ui'
-                ? `<button type="button" class="btn btn-sm" data-queue-auth-ui="1" title="Queues pipeline 444678 on the RC working branch with Resources -> authenticatorBuild automatically pinned to your RC APK">🚀 Queue Auth UI Tests (444678) for RC APK</button>`
-                : ''
-            }
-          </div>
-          <div class="toolbar-hint" style="margin-top:6px">
-            <strong>What this does:</strong> ${escapeHtml(primaryOpt.effect)}
-            ${
-              primaryOpt.step === 'auth_ecs_ui'
-                ? ' Need to run a new 444678 build with a YAML/test fix on the working-release branch? Click <strong>🚀 Queue Auth UI Tests (444678)</strong> so ADO automatically pins your exact RC APK.'
-                : ''
-            }
+          <div class="field-label" style="color:#7dd3fc">Investigate &amp; Re-run Failed Tests</div>
+          <div class="toolbar-hint" style="margin-bottom:8px">${escapeHtml(headerNote)}</div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            ${actionRows.join('')}
           </div>
         </div>
       `
       : '';
 
-    const summaryLabel = primaryOpt
-      ? 'Other recovery options (code patch / other legs)'
-      : 'Need to re-verify a leg or reopen Phase 2 for a code patch?';
+    const summaryLabel = anyBlocked
+      ? 'Already retried manually in ADO? Refresh data / code patch options'
+      : 'Refresh status from ADO or re-open Phase 2 for a code patch';
 
     return `
       <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">
         ${primaryBlock}
-        <details style="margin-top:6px">
+        <details style="margin-top:8px">
           <summary style="cursor:pointer;font-size:12px;color:var(--text-secondary);user-select:none">
             ${escapeHtml(summaryLabel)}
           </summary>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
-            ${secondaryOpts
-              .map(
-                (o) => `
-                  <div>
-                    ${renderBtn(o, false)}
-                    <div class="toolbar-hint" style="margin-top:3px">${escapeHtml(o.effect)}</div>
-                  </div>
-                `
-              )
-              .join('')}
+            ${allRefreshOptions.map(renderRefreshRow).join('')}
           </div>
         </details>
       </div>
@@ -7055,6 +7094,39 @@ export class ReleasesController {
           `Denied gate ${stepKey}`,
           { triggerBtn: denyGateBtn, busyLabel: `Denying ${step.id}…` }
         );
+        return;
+      }
+
+      // Retry failed ADO stage(s) directly on an existing build, then reopen step for polling
+      const retryStageBtn = e.target.closest('[data-retry-ado-stage]');
+      if (retryStageBtn) {
+        const targetStep = retryStageBtn.dataset.retryAdoStage;
+        const prev = await this.fetchJson(`/api/releases/${encodeURIComponent(this.activeReleaseId)}/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ method: 'retry_failed_pipeline_stages', step: targetStep, confirm: false }),
+        }).catch((err) => ({ ok: false, error: err?.message || String(err) }));
+        if (!prev?.ok || !prev?.preview) {
+          showToast(prev?.error || 'Could not inspect failed ADO stages to retry', 'danger', 5000);
+          return;
+        }
+        const { label, build_id, stages, review_hash } = prev.preview;
+        const stageNames = (stages || []).map((s) => `• ${s.name} (${s.result || 'failed'})`).join('\n');
+        const confirmed = window.confirm(
+          `Retry failed stage(s) on ${label} #${build_id} in Azure DevOps?\n\n` +
+            `Stages to retry:\n${stageNames}\n\n` +
+            `This triggers the retry directly in Azure DevOps (no APK rebuild) and sets build_verify.${targetStep} back to Waiting until the retried stage finishes.`
+        );
+        if (!confirmed) return;
+        await this.runAction(
+          'retry_failed_pipeline_stages',
+          { step: targetStep, confirm: true, review_hash },
+          `Retried failed stage(s) on ${label} #${build_id}`,
+          { triggerBtn: retryStageBtn, busyLabel: `Retrying failed stage(s) on #${build_id}…` }
+        );
+        this.selectedKey = `build_verify.${targetStep}`;
+        this.renderBoard();
+        this.renderInspector();
         return;
       }
 

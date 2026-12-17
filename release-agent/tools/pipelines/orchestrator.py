@@ -924,6 +924,70 @@ def read_orchestrator_rc_stage(
     )
 
 
+def find_failed_stages(org, project, build_id, timeout=60):
+    """Return `(ok, failed_stages, detail)` for stages whose latest attempt failed,
+    partially succeeded, or was canceled on `build_id`.
+
+    Each item is `{identifier, name, state, result, attempt}` where `identifier` is the
+    exact YAML stage key required by ADO's Build Stage Update API (`PATCH /stages/{id}`).
+    """
+    ok, stages, detail = get_stages(org, project, build_id, timeout=timeout)
+    if not ok:
+        return (False, None, detail)
+    latest_by_stage = {}
+    for s in stages or ():
+        key = s.get("identifier") or s.get("name")
+        if not key:
+            continue
+        try:
+            att = int(s.get("attempt") or 0)
+        except (TypeError, ValueError):
+            att = 0
+        cur = latest_by_stage.get(key)
+        if cur is None or att >= cur[0]:
+            latest_by_stage[key] = (att, s)
+    ordered = [item[1] for item in latest_by_stage.values()]
+    ordered.sort(key=lambda s: s.get("order") or 0)
+    failed = [
+        {
+            "identifier": str(s.get("identifier") or s.get("name") or "").strip(),
+            "name": str(s.get("name") or s.get("identifier") or "").strip(),
+            "state": s.get("state"),
+            "result": s.get("result"),
+            "attempt": s.get("attempt"),
+        }
+        for s in ordered
+        if str(s.get("result") or "").lower() in ("failed", "partiallysucceeded", "canceled")
+    ]
+    return (True, failed, "")
+
+
+def retry_build_stage(
+    org, project, build_id, stage_identifier, *, force_retry_all_jobs=False, timeout=60,
+):
+    """Retry a stage on an Azure DevOps build via `PATCH /_apis/build/builds/{id}/stages/{stage}`."""
+    bid = _numeric_build_id(build_id)
+    if bid is None:
+        return (False, f"invalid build id: {build_id!r}")
+    stage = str(stage_identifier or "").strip()
+    if not stage:
+        return (False, "missing stage identifier")
+    url = (
+        f"{org.rstrip('/')}/{project}/_apis/build/builds/"
+        f"{quote(str(bid), safe='')}/stages/{quote(stage, safe='')}"
+        "?api-version=7.1"
+    )
+    ok, _resp, detail = _pp._ado_rest_send(
+        url,
+        "PATCH",
+        {"state": "retry", "forceRetryAllJobs": bool(force_retry_all_jobs)},
+        timeout,
+    )
+    if not ok:
+        return (False, detail)
+    return (True, f"retried stage '{stage}' on build {bid}")
+
+
 def retry_orchestrator_rc_stage(
     org, project, build_id, stage_ref=ORCH_TRIGGER_RC_STAGE_ID, timeout=60,
 ):
@@ -955,4 +1019,4 @@ def retry_orchestrator_rc_stage(
     return (True, f"retried stage '{stage}' (forceRetryAllJobs=true) on orchestrator build {bid}")
 
 
-__all__ = ['CHECKER_DEF', 'ENGINEERING_ORG', 'ENGINEERING_PROJECT', 'IDENTITYDIVISION', 'MRWP_DEF', 'MSAZURE', 'ORCHESTRATOR_DEF', 'ORCH_LABEL_TO_STAGE_ID', 'ORCH_NOTES_STAGE_ID', 'ORCH_PARK_STAGE', 'ORCH_PARK_STAGE_ID', 'ORCH_REQUIRED_STAGES', 'ORCH_REQUIRED_STAGE_IDS', 'ORCH_STAGE_LABELS', 'ORCH_TRIGGER_RC_STAGE_ID', 'ORCH_TRIGGER_RC_STAGE_NAME', 'TRIGGER_JOB', 'TRIGGER_JOB_ID', '_pending_approval_for_build', 'approval_owner_build_id', 'discover_versions', 'find_checker_runs', 'find_orchestrator_pending_approval', 'find_orchestrator_run', 'get_build_status', 'get_pipeline_approval', 'get_stages', 'get_timeline', 'inspect_in_flight_timeline', 'mrwp_run_ids', 'named_record', 'orchestrator_finalization_status', 'orchestrator_stage_state', 'read_orchestrator_rc_stage', 'retry_orchestrator_rc_stage', 'stage_completion', 'submit_pipeline_approval']
+__all__ = ['CHECKER_DEF', 'ENGINEERING_ORG', 'ENGINEERING_PROJECT', 'IDENTITYDIVISION', 'MRWP_DEF', 'MSAZURE', 'ORCHESTRATOR_DEF', 'ORCH_LABEL_TO_STAGE_ID', 'ORCH_NOTES_STAGE_ID', 'ORCH_PARK_STAGE', 'ORCH_PARK_STAGE_ID', 'ORCH_REQUIRED_STAGES', 'ORCH_REQUIRED_STAGE_IDS', 'ORCH_STAGE_LABELS', 'ORCH_TRIGGER_RC_STAGE_ID', 'ORCH_TRIGGER_RC_STAGE_NAME', 'TRIGGER_JOB', 'TRIGGER_JOB_ID', '_pending_approval_for_build', 'approval_owner_build_id', 'discover_versions', 'find_checker_runs', 'find_failed_stages', 'find_orchestrator_pending_approval', 'find_orchestrator_run', 'get_build_status', 'get_pipeline_approval', 'get_stages', 'get_timeline', 'inspect_in_flight_timeline', 'mrwp_run_ids', 'named_record', 'orchestrator_finalization_status', 'orchestrator_stage_state', 'read_orchestrator_rc_stage', 'retry_build_stage', 'retry_orchestrator_rc_stage', 'stage_completion', 'submit_pipeline_approval']

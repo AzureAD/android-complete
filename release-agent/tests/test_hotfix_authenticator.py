@@ -671,3 +671,106 @@ def test_hotfix_skips_partner_notifications_before_p3_and_uses_authenticator_tem
     assert "Hotfix Release" in ar_p3["subject"]
     assert "100% Beta" in ar_p3["subject"]
 
+
+def test_hotfix_rc_triage_omits_mrwp_and_retry_failed_pipeline_stages_rpc(tmp_path, monkeypatch):
+    """Authenticator-only hotfix RC triage HTML must NOT render MRWP Local/ECS or Broker Cherry-Pick
+    links (while Monthly retains all 3 legs), and `retry_failed_pipeline_stages` previews with
+    review_hash, triggers ADO stage retry, and transitions `auth_ecs_ui` back to `in_flight`."""
+    from orchestrator import diagnosis as DIAG
+    from orchestrator.commands import console_rpc
+
+    # 1. Triage HTML scopes strictly to legs present in `leg_summaries`
+    hotfix_html = DIAG.format_rc_triage_html(
+        None,
+        doc_links=[d for d in DIAG.RC_TRIAGE_DOC_LINKS if "broker" not in d["name"].lower()],
+        leg_summaries={
+            "authenticator": {"status": "attention", "summary": "79.3% pass (UI)", "links": []},
+        },
+    )
+    assert "Authenticator ECS" in hotfix_html
+    assert "MRWP Local" not in hotfix_html
+    assert "MRWP ECS" not in hotfix_html
+    assert "Broker Cherry-Pick Guide" not in hotfix_html
+    assert "across Authenticator ECS" in hotfix_html
+
+    monthly_html = DIAG.format_rc_triage_html(
+        None,
+        doc_links=list(DIAG.RC_TRIAGE_DOC_LINKS),
+        leg_summaries={
+            "local": {"status": "clean", "summary": "100%", "links": []},
+            "ecs": {"status": "clean", "summary": "100%", "links": []},
+            "authenticator": {"status": "attention", "summary": "79.3%", "links": []},
+        },
+    )
+    assert "1. MRWP Local" in monthly_html
+    assert "2. MRWP ECS" in monthly_html
+    assert "3. Authenticator ECS" in monthly_html
+
+    # 2. `retry_failed_pipeline_stages` preview + review_hash + execute + reopen auth_ecs_ui
+    runs_root = str(tmp_path / "runs")
+    st = _signed_hotfix_state()
+    st.versions["authenticator"] = "release/2026/12/16"
+    for sid in ("cut_branches", "commit_changes", "trigger_rc_build"):
+        st.set_step("hotfix_prep", sid, StepState(status="done"))
+    for sid in ("auth_ecs", "telemetry_verify", "auth_ecs_ui", "rc_report_generate", "rc_report_notify"):
+        st.set_step("build_verify", sid, StepState(status="done"))
+    st.pipeline_runs = {
+        "rcs": [
+            {
+                "rc": 1,
+                "auth": {
+                    "build": {"run_id": "197055075", "rc": 1, "build_number": "6.2612.8416", "complete": True, "result": "succeeded"},
+                    "test": {"run_id": "197205284", "complete": True},
+                },
+            }
+        ]
+    }
+    C.save_state(st, runs_root, st.release_id)
+
+    retried_calls: list[tuple] = []
+    monkeypatch.setattr(
+        P,
+        "find_failed_stages",
+        lambda org, proj, bid: (
+            True,
+            [{"identifier": "uiAutomatorE2e", "name": "Run UIAutomator E2E Tests", "state": "completed", "result": "failed", "attempt": 1}],
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        P,
+        "retry_build_stage",
+        lambda org, proj, bid, stg, **_kw: (retried_calls.append((bid, stg)) or (True, "ok")),
+    )
+
+    prev = console_rpc.handle_rpc(
+        "retry_failed_pipeline_stages",
+        {"release": st.release_id, "step": "auth_ecs_ui", "confirm": False},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert prev["ok"] is True
+    assert prev["preview"]["build_id"] == "197205284"
+    assert prev["preview"]["stages"][0]["identifier"] == "uiAutomatorE2e"
+    rhash = prev["preview"]["review_hash"]
+
+    bad = console_rpc.handle_rpc(
+        "retry_failed_pipeline_stages",
+        {"release": st.release_id, "step": "auth_ecs_ui", "confirm": True, "review_hash": "sha256:wrong"},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert bad["ok"] is False and retried_calls == []
+
+    done = console_rpc.handle_rpc(
+        "retry_failed_pipeline_stages",
+        {"release": st.release_id, "step": "auth_ecs_ui", "confirm": True, "review_hash": rhash},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert done["ok"] is True
+    assert retried_calls == [("197205284", "uiAutomatorE2e")]
+    reloaded = C.load_state(runs_root, st.release_id)
+    assert reloaded.get_step("build_verify", "auth_ecs_ui").status == "in_flight"
+
+

@@ -24,6 +24,7 @@ const MUTATING_METHODS = new Set([
   'rerun_step',
   'retry_step',
   'queue_auth_ui_tests',
+  'retry_failed_pipeline_stages',
   'execute_unblock',
   'skip_step',
   'complete_manually',
@@ -327,12 +328,33 @@ export function buildAiDiagnosisPrompt(evidence = {}, item = {}) {
     doc_links: evidence.doc_links || [],
   };
 
+  const activeLegs = Array.isArray(evidence.active_legs) && evidence.active_legs.length
+    ? evidence.active_legs
+    : ['local', 'ecs', 'authenticator'];
+  const includeSdkLegs = activeLegs.includes('local') || activeLegs.includes('ecs');
+  const legSchemaEntries = [];
+  const legRuleLabels = [];
+  if (activeLegs.includes('local')) {
+    legSchemaEntries.push('"local":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]}');
+    legRuleLabels.push('`sections.local` (MRWP Local)');
+  }
+  if (activeLegs.includes('ecs')) {
+    legSchemaEntries.push('"ecs":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]}');
+    legRuleLabels.push('`sections.ecs` (MRWP ECS)');
+  }
+  if (activeLegs.includes('authenticator')) {
+    legSchemaEntries.push('"authenticator":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]}');
+    legRuleLabels.push('`sections.authenticator` (Authenticator ECS)');
+  }
+
   const schemaLine = isRcTriage
-    ? '{"headline":"...","root_cause":"...","failure_nature":"transient_infra|deterministic_blocker|unknown","confidence":"high|medium|low","evidence":["..."],"recommended_actions":["..."],"sections":{"local":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]},"ecs":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]},"authenticator":{"status":"clean|warn|attention","summary":"...","likely_cause":"...","evidence":["..."],"recommended_actions":["..."]}}}'
+    ? `{"headline":"...","root_cause":"...","failure_nature":"transient_infra|deterministic_blocker|unknown","confidence":"high|medium|low","evidence":["..."],"recommended_actions":["..."],"sections":{${legSchemaEntries.join(',')}}}`
     : '{"headline":"...","root_cause":"...","failure_nature":"transient_infra|deterministic_blocker|unknown","confidence":"high|medium|low","evidence":["..."],"recommended_actions":["..."]}';
 
   const rcRule = isRcTriage
-    ? '5. Because this is RC test failure triage, you MUST populate `sections.local` (MRWP Local), `sections.ecs` (MRWP ECS), and `sections.authenticator` (Authenticator ECS) separately. Use `test_clusters.leg_totals.*.categories` (the 4 separate categories: UI Automation, Native Auth E2E, Instrumented Tests, Unit Tests — NEVER quote misleading aggregate totals across unit+UI!) AND inspect `builds[].failed_tasks` for stage/build-level failures (such as OOM, Gradle exit -1, or missing suites that never reached Firebase), plus `test_clusters.failures_by_leg` so EVERY failing test is accounted for.'
+    ? `5. Because this is RC test failure triage, populate ${legRuleLabels.join(', ')} ONLY${
+        includeSdkLegs ? '' : ' (this release does NOT target Broker/MRWP SDK legs — omit `local` and `ecs`)'
+      }. Use \`test_clusters.leg_totals.*.categories\` (the 4 separate categories: UI Automation, Native Auth E2E, Instrumented Tests, Unit Tests — NEVER quote misleading aggregate totals across unit+UI!) AND inspect \`builds[].failed_tasks\` for stage/build-level failures (such as OOM, Gradle exit -1, or missing suites that never reached Firebase), plus \`test_clusters.failures_by_leg\` so EVERY failing test is accounted for.`
     : '';
 
   return [
@@ -653,6 +675,7 @@ const LONG_RUNNING_RPC_METHODS = new Set([
   'skip_step',
   'complete_manually',
   'queue_auth_ui_tests',
+  'retry_failed_pipeline_stages',
   'send_partner_update',
 ]);
 

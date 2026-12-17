@@ -1447,9 +1447,11 @@ def collect_step_evidence(
             return int(s) if s.isdigit() and int(s) > 0 else None
 
         rc_entry = _latest_rc_entry(orch.state.pipeline_runs)
+        has_sdk = "sdk" in (getattr(orch.state, "targets", None) or ("sdk", "authenticator"))
+        active_legs = ["local", "ecs", "authenticator"] if has_sdk else ["authenticator"]
         rc_targets: list[dict[str, Any]] = []
-        local_id = _rc_bid(((rc_entry.get("local") or {}).get("run_id")))
-        ecs_id = _rc_bid(((rc_entry.get("ecs") or {}).get("run_id")))
+        local_id = _rc_bid(((rc_entry.get("local") or {}).get("run_id"))) if has_sdk else None
+        ecs_id = _rc_bid(((rc_entry.get("ecs") or {}).get("run_id"))) if has_sdk else None
         auth_ui_id = _rc_bid((((rc_entry.get("auth") or {}).get("test") or {}).get("run_id")))
         eng_org = coords.org_url("engineering").rstrip("/")
         eng_proj = coords.project("engineering")
@@ -1605,6 +1607,8 @@ def collect_step_evidence(
             ),
         }
 
+    has_sdk_targets = "sdk" in (getattr(orch.state, "targets", None) or ("sdk", "authenticator"))
+    active_legs = ["local", "ecs", "authenticator"] if has_sdk_targets else ["authenticator"]
     evidence: dict[str, Any] = {
         "release": orch.state.release_id,
         "phase": phase_id,
@@ -1612,6 +1616,7 @@ def collect_step_evidence(
         "step": f"{phase_id}.{target_step}",
         "step_name": step_def.name if step_def else f"{phase_id}.{target_step}",
         "diagnosis_kind": diagnosis_kind,
+        "active_legs": active_legs,
         "failure_signature": sig,
         "step_status": rec.status,
         "step_note": rec.note,
@@ -2258,11 +2263,24 @@ def format_rc_triage_html(
             f"{body}{leg_link_html}</div>"
         )
 
-    sec_blocks = "".join([
-        _render_leg_section("local", "1. MRWP Local"),
-        _render_leg_section("ecs", "2. MRWP ECS"),
-        _render_leg_section("authenticator", "3. Authenticator ECS"),
-    ])
+    all_leg_specs = [
+        ("local", "MRWP Local"),
+        ("ecs", "MRWP ECS"),
+        ("authenticator", "Authenticator ECS"),
+    ]
+    if legs:
+        active_leg_specs = [(k, lbl) for k, lbl in all_leg_specs if k in legs]
+    else:
+        active_leg_specs = list(all_leg_specs)
+    if len(active_leg_specs) == 1:
+        sec_blocks = _render_leg_section(active_leg_specs[0][0], active_leg_specs[0][1])
+        legs_scope_txt = active_leg_specs[0][1]
+    else:
+        sec_blocks = "".join(
+            _render_leg_section(k, f"{idx}. {lbl}")
+            for idx, (k, lbl) in enumerate(active_leg_specs, start=1)
+        )
+        legs_scope_txt = ", ".join(lbl.replace("MRWP ", "") for _, lbl in active_leg_specs[:-1]) + f", and {active_leg_specs[-1][1].replace(' ECS', '')}"
 
     all_pipe_links = " &middot; ".join(
         f"<a href='{escape(str(lnk['url']), quote=True)}' target='_blank' rel='noopener noreferrer' style='color:#0b5cad;'>{escape(str(lnk['name']))}</a>"
@@ -2304,7 +2322,7 @@ def format_rc_triage_html(
             f"<div><b>✨ RC Test Failure Triage &mdash; Copilot AI</b> "
             f"<span style='color:#475467;font-size:12px;'>(awaiting AI analysis)</span></div>"
             f"<div style='margin-top:4px;font-size:12.5px;color:#475467;'>"
-            f"Click <b>✨ Run AI Failure Triage</b> in the Release Console RC Report tab to run Copilot root-cause analysis across Local, ECS, and Authenticator.</div>"
+            f"Click <b>✨ Run AI Failure Triage</b> in the Release Console RC Report tab to run Copilot root-cause analysis across {escape(legs_scope_txt)}.</div>"
         )
         bg, border = "#F8FAFC", "#1570EF"
 

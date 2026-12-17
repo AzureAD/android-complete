@@ -1085,6 +1085,144 @@ def handle_rpc(
             "snapshot": _load_snapshot(runs_root, config_path, release),
         }
 
+    if method == "retry_failed_pipeline_stages":
+        from orchestrator import write_review as W
+        from tools import pipelines as P
+        from tools.coordinates import coords
+
+        target_step = str(p.get("step") or "").strip()
+        if target_step not in ("auth_ecs_ui", "auth_ecs", "mrwp_ecs", "mrwp_local"):
+            return {
+                "ok": False,
+                "error": f"Unsupported pipeline step for stage retry: {target_step!r}",
+            }
+        with C.state_lock(runs_root, release):
+            st, orch = C.load_orch(runs_root, release, config_path)
+            if st.halt or st.cancellation:
+                return {
+                    "ok": False,
+                    "error": "Release is halted or cancelled; resume before retrying ADO pipeline stages.",
+                }
+            if not orch.gate.signed:
+                return {
+                    "ok": False,
+                    "error": "Entry Gate is not signed; cannot retry ADO pipeline stages.",
+                }
+            if orch.workflow.step("build_verify", target_step) is None:
+                return {
+                    "ok": False,
+                    "error": f"Step build_verify.{target_step} does not exist in this release workflow.",
+                }
+            rcs = (st.pipeline_runs or {}).get("rcs") or []
+            cur = rcs[-1] if rcs and isinstance(rcs[-1], dict) else {}
+            if target_step == "auth_ecs_ui":
+                org, proj = P.AUTH_ORG, P.AUTH_PROJECT
+                build_id = str((((cur.get("auth") or {}).get("test") or {}).get("run_id")) or "").strip()
+                label = "Authenticator Post-Build UI Tests (444678)"
+            elif target_step == "auth_ecs":
+                org, proj = P.AUTH_ORG, P.AUTH_PROJECT
+                build_id = str((((cur.get("auth") or {}).get("build") or {}).get("run_id")) or "").strip()
+                label = "Authenticator ECS APK Build (475778)"
+            elif target_step == "mrwp_ecs":
+                org = coords.org_url("engineering")
+                proj = coords.project("engineering")
+                build_id = str(((cur.get("ecs") or {}).get("run_id")) or "").strip()
+                label = "MRWP ECS (2519)"
+            else:
+                org = coords.org_url("engineering")
+                proj = coords.project("engineering")
+                build_id = str(((cur.get("local") or {}).get("run_id")) or "").strip()
+                label = "MRWP Local (2519)"
+
+            if not build_id.isdigit():
+                return {
+                    "ok": False,
+                    "error": f"No recorded ADO build ID found for build_verify.{target_step}.",
+                }
+            ok_st, failed_stages, det_st = P.find_failed_stages(org, proj, build_id)
+            if not ok_st:
+                return {
+                    "ok": False,
+                    "error": f"Could not inspect stages for {label} #{build_id}: {det_st}",
+                }
+            if not failed_stages:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"No failed/canceled stages found on {label} #{build_id}. "
+                        "Use 'Queue New Auth UI Run (444678)' if you need a fresh full run."
+                    ),
+                }
+            stage_ids = [s["identifier"] for s in failed_stages]
+            build_url = f"{org.rstrip('/')}/{proj}/_build/results?buildId={build_id}&view=results"
+            expected_hash = W.digest({
+                "command": "retry_failed_pipeline_stages",
+                "release": release,
+                "step": target_step,
+                "build_id": build_id,
+                "stages": stage_ids,
+            })
+            if not p.get("confirm", False):
+                return {
+                    "ok": True,
+                    "preview": {
+                        "step": target_step,
+                        "label": label,
+                        "build_id": build_id,
+                        "build_url": build_url,
+                        "stages": failed_stages,
+                        "review_hash": expected_hash,
+                    },
+                }
+            provided_hash = str(p.get("review_hash") or "").strip()
+            if not provided_hash or provided_hash != expected_hash:
+                return {
+                    "ok": False,
+                    "error": (
+                        "Retrying failed ADO stages requires the exact previewed review_hash. "
+                        "Preview again before confirming."
+                    ),
+                }
+            retried = []
+            for stg in failed_stages:
+                ok_r, det_r = P.retry_build_stage(org, proj, build_id, stg["identifier"])
+                if not ok_r:
+                    return {
+                        "ok": False,
+                        "error": f"Failed to retry stage '{stg['name']}' on #{build_id}: {det_r}",
+                    }
+                retried.append(stg["name"])
+
+            from orchestrator.outcomes import InProgress
+            from orchestrator.transitions import TransitionIntent
+
+            stage_list_txt = ", ".join(retried)
+            note = (
+                f"Retried failed ADO stage(s) on {label} #{build_id}: {stage_list_txt}. "
+                "Auto-Drain will capture the updated results when the retried stage completes."
+            )
+            links = [{"name": f"{label} #{build_id}", "url": build_url}]
+            rerun_res = orch.rerun_task(
+                "build_verify",
+                target_step,
+                reason=note,
+                confirmed_by=st.owner_email or "release-console",
+                parameters={},
+            )
+            if not rerun_res.changed:
+                return {
+                    "ok": False,
+                    "error": f"Retried stage(s) on #{build_id}, but could not reopen build_verify.{target_step}: {rerun_res.message}",
+                }
+            permit = orch.authorize_outcome(TransitionIntent.EXECUTE, "build_verify", target_step)
+            orch.apply_outcome(permit, InProgress(note, links=links))
+            C.save_state(st, runs_root, release)
+        return {
+            "ok": True,
+            "result": {"build_id": build_id, "build_url": build_url, "retried_stages": retried},
+            "snapshot": _load_snapshot(runs_root, config_path, release),
+        }
+
     if method == "rerun_step":
         phase = str(p.get("phase") or "").strip()
         step = str(p.get("step") or "").strip()

@@ -293,9 +293,14 @@ def auth_failure_details_html(model):
         report_only = name == MONTHLY_REPORT_ONLY
         tag = (" <span style='font-size:12px;color:#0b5cad;'>(report-only; no test-plan case map)</span>"
                if report_only else "")
-        note_html = (
-            f"All <strong>{len(failures)}</strong> unresolved failing titles. "
+        include_sdk = model.get("include_sdk", True)
+        count_note_tail = (
             "Auth gate counts use distinct tests (pass-any across retry attempts), matching MRWP."
+            if include_sdk
+            else "Auth gate counts use distinct tests (pass-any across retry attempts)."
+        )
+        note_html = (
+            f"All <strong>{len(failures)}</strong> unresolved failing titles. {count_note_tail}"
             if failures else
             (T.esc("No unresolved failing titles after same-title retry reconciliation.")
              if failed else "No unresolved failing titles.")
@@ -798,6 +803,11 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
             if worst and worst[1] is not None else
             f"<p style='color:#667085;'>UI-automation success rate unavailable: "
             f"{T.esc(auth_summary['headline'])}</p>")
+        suite_rate_note = (
+            "Source-execution rates per suite; not combined with MRWP or averaged across suites."
+            if model.get("include_sdk", True)
+            else "Source-execution rates per suite; each suite is evaluated independently (not averaged)."
+        )
         return (
             f"<p style='margin:16px 0 2px;font-size:15px;font-weight:700;'>Authenticator ECS "
             f"<span style='color:#98a2b3;font-weight:400;font-size:13px;'>&middot; separate gate "
@@ -811,7 +821,7 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
             f"<td align='right'>{chip}</td></tr></table>"
             f"{headline}"
             f"<p style='margin:4px 0;font-size:12px;color:#667085;'>"
-            f"Source-execution rates per suite; not combined with MRWP or averaged across suites.</p>"
+            f"{suite_rate_note}</p>"
             f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0' "
             f"style='margin:8px 0 0;border-top:1px solid #eef0f3;'>{rows}</table>"
             f"{auth_failure_details_html(model)}"
