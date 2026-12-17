@@ -14,6 +14,7 @@ Modes:
 Exit codes: 0 = READY / COMPLETE, 2 = BLOCKED / INCOMPLETE (asks listed), 1 = unreadable input.
 """
 import argparse
+import hashlib
 import json
 import re
 import stat
@@ -107,6 +108,17 @@ def bundle_reference(shift_path, icm_id):
     return relative.as_posix() if stat.S_ISREG(info.st_mode) and info.st_size > 0 else None
 
 
+def materials_ok(bundle):
+    """True when check_materials.py passed for exactly this bundle file."""
+    try:
+        result = json.loads((bundle.parent / "materials.json").read_text(encoding="utf-8"))
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    except (OSError, ValueError):
+        return False
+    return (isinstance(result, dict) and result.get("status") == "MATERIALS_OK"
+            and result.get("bundle_sha256") == digest)
+
+
 def check_readiness(packet, *, packet_path=None):
     asks, warnings = [], []
     if packet.get("schema_version") != SCHEMA_VERSION:
@@ -126,6 +138,9 @@ def check_readiness(packet, *, packet_path=None):
         if not bundle_ref or get(packet, "submission.bundle_ref") != bundle_ref:
             asks.append("submission.bundle_ref: on-call engineer supplies the approved private "
                         "_intake/<icm-id>/bundle.zip and records its shift-relative reference")
+        elif not materials_ok(packet_path.parent.parent / bundle_ref):
+            asks.append("submission.materials: run check_materials.py; the bundle must open, contain readable "
+                        "submission text that names this case, and match the checked copy")
 
     track = get(packet, "product.track")
     if track and (not isinstance(track, str) or track not in TRACKS):

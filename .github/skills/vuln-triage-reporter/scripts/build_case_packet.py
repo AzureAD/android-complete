@@ -18,6 +18,24 @@ def text(value):
     return None
 
 
+def guid(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+        return value.lower()
+    return None
+
+
+def opaque(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9-]{1,40}", value):
+        return value
+    return None
+
+
+def shift_date(incident, override):
+    """Shift containing the IcM creation date, unless the caller picks one."""
+    created = text(incident.get("createdDate")) if isinstance(incident, dict) else None
+    return override or (created[:10] if created and re.match(r"\d{4}-\d{2}-\d{2}", created) else None)
+
+
 def read_msrc_fields(incident):
     fields = incident.get("customFields")
     if fields is None:
@@ -47,6 +65,8 @@ def build_packet(incident, icm_id, bundle_ref=None, discussion_entry_id=None):
     case = {
         "icm_id": icm_id,
         "msrc_case_id": numeric_id(msrc.get("CaseNumber")),
+        "msrc_case_guid": guid(msrc.get("CaseId")),
+        "msrc_submission_id": opaque(msrc.get("SubmissionNumber")),
         "severity": severity if type(severity) is int and severity >= 0 else None,
         "created": text(incident.get("createdDate")),
         "due": text(msrc.get("ResolveBy")),
@@ -75,7 +95,7 @@ def check_private_packet_path(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("icm_id")
-    parser.add_argument("--date", help="date in the shift window (YYYY-MM-DD; default today)")
+    parser.add_argument("--date", help="date in the shift window (YYYY-MM-DD; default: IcM creation date)")
     parser.add_argument("--discussion-entry-id", help="opaque ID of an already verified IcM entry")
     args = parser.parse_args()
     icm_id = numeric_id(args.icm_id)
@@ -86,12 +106,12 @@ def main():
         parser.error("--discussion-entry-id must be an opaque alphanumeric ID (hyphens allowed)")
 
     try:
-        slug = slug_for(*shift_window(today=args.date))
+        incident = json.load(sys.stdin.buffer)
+        slug = slug_for(*shift_window(today=shift_date(incident, args.date)))
         workspace = Path(WORKSPACE).expanduser().resolve()
         shift_path = workspace / "msrc" / slug
         packet_path = shift_path / "packets" / f"{icm_id}.json"
         check_private_packet_path(packet_path)
-        incident = json.load(sys.stdin.buffer)
         bundle_ref = bundle_reference(shift_path, icm_id)
         packet = build_packet(incident, icm_id, bundle_ref, args.discussion_entry_id)
         asks, warnings = check_readiness(packet, packet_path=packet_path)
