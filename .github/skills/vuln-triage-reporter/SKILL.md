@@ -612,6 +612,8 @@ machine-checked gates and ends in exactly one terminal state: **fix**, **no-fix*
    a draft PR only.
 4. Run `check_case_packet.py --closure`, then write the closure package
    ([references/closure-package.md](references/closure-package.md)). The run never resolves the IcM.
+5. Render the shift inbox and case pages with `scripts/build_shift_report.py <shift dir>`; the
+   packet is the only input, so update the packet and re-render instead of editing HTML.
 
 The intake confirmation ("Go?") is still required once at the start. Uncertainty at any gate means
 Blocked, not a guess.
