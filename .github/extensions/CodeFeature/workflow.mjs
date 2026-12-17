@@ -3842,11 +3842,15 @@ function preservesJudgments(original, corrected) {
         const present = new Set(list(after).map((item) => JSON.stringify(item)));
         return list(before).every((item) => present.has(JSON.stringify(item)));
     };
-    const failedTargets = (review) => new Set(list(review.acceptanceCriteria).filter((c) => record(c) && c.passed === false).map((c) => c.targetId));
-    const correctedFailures = failedTargets(corrected);
+    const failedPerTarget = (review) => {
+        const counts = new Map();
+        for (const c of list(review.acceptanceCriteria)) if (record(c) && c.passed === false) counts.set(c.targetId, (counts.get(c.targetId) || 0) + 1);
+        return counts;
+    };
+    const correctedFailures = failedPerTarget(corrected);
     return keep(original.findings, corrected.findings) &&
         keep(original.blockingUnknowns, corrected.blockingUnknowns) &&
-        [...failedTargets(original)].every((id) => correctedFailures.has(id));
+        [...failedPerTarget(original)].every(([id, count]) => (correctedFailures.get(id) || 0) >= count);
 }
 
 export function normalizeReviewResponse(rawReview, task) {
