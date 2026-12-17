@@ -46,6 +46,40 @@ schema, not those user-facing skills. Provider adapters, not mutation agents,
 own backlog and dispatch. The retired plugin, VS Code extension, and global-state
 hooks must not be used, even for an old feature or after a failure.
 
+## Flight retirement route
+
+Use this route when the user says, for example, "Retire `<flight>` in `<repository>`
+using Factory's flight-retirement flow." That one sentence selects it; the user does
+not repeat the rules below on each request. It applies only to a **mechanical
+removal**: today's enabled behavior becomes permanent and only the flag and its
+OFF-only code are deleted. There is no slash command for it.
+
+- Save a short note with `software_factory_command` `save_retirement_note`, then
+  get the genuine `approve_stage` (`stage: "retirement"`) confirmation. Do not start
+  the `design` or `plan` workflow and do not mention or recreate `plan_required`;
+  both are rejected on this route and no design or plan approval is fabricated.
+- The note covers the behavior becoming permanent, exact deletion boundaries, retained
+  fallbacks and contracts, known exposure uncertainty, focused tests, a proposed
+  reviewer, rollback/older-binary configuration retention, and the explicit exception
+  flags. Keep it roughly one page per flight. Never infer safety from a true default.
+- Authorship is not a criterion. Record a proposed reviewer without claiming an accepted
+  assignment. Missing or unverified 90-day production-enable history is recorded as
+  `unverified` or `not_provided`; never call it verified and never treat it as a blocker.
+- Any API/IPC contract change, behavior change beyond removing the switch, replacement
+  switch, removed independent fallback or unresolved material decision returns
+  `full_design_required`. Stop and use a separate standard feature; do not weaken the note.
+- Continue an existing ADO Feature (`open_shared_feature`, `list_shared_features`,
+  `publish_feature`) rather than creating a duplicate. Requirements must be approved
+  first. A real design or plan keeps it on the standard route; evidence-only design
+  attempts (`design: null`) are history and do not block. See the README for details.
+- The approved note is not backlog, dispatch or coding consent. Still obtain the separate
+  `backlog` and `dispatch` approvals and execution confirmation. The independent code
+  reviewer, monitoring and the `complete` gate are unchanged. Nothing here authorizes
+  merging, releasing, production configuration changes or approving another feature.
+- Workers confirm the approved note via the `retirementNote` block of
+  `software_factory_approval_evidence`; requirements approval is not note approval.
+- The web UI cannot author or approve a note; use chat or MCP.
+
 ## No Self-Mutation During Feature Runs
 
 During any feature run (intake, design, planning, backlog, dispatch, or monitoring),
@@ -207,7 +241,8 @@ human provenance, start unapproved paid work, or create remote artifacts.
   custom-answer input on that same screen. When publishing a design-ready local
   draft, **default to `approve: true, startDesign: true`** on `publish_feature`
   (unless the user explicitly asked to only publish without approving or starting
-  design) so Factory immediately presents ONE combined confirmation card
+  design, or this is a flight-retirement request: then use `approve: true`
+  without `startDesign` and next `save_retirement_note`) so Factory immediately presents ONE combined confirmation card
   (`"Publish, approve scope, and start design?"`) instead of back-to-back
   `publish_feature` -> `approve_requirements` -> `start_workflow` cards. **Never
   ask a separate `"Publish, approve scope, and start design in one step?"` Yes/No

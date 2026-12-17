@@ -339,6 +339,11 @@ export class LifecycleStore {
         const state = this.state(featureId);
         const configurationId = this.configuration()?.id || null;
         const analysisHash = hash(analysisConfiguration(this.configuration()?.value || null));
+        if (kind === "retirement") {
+            // The newest saved note supersedes earlier ones even when an older note matches the current configuration.
+            const newest = state.artifacts.filter((item) => item.kind === kind && item.requirementsRevision === feature.current.id).at(-1);
+            return newest && newest.analysisHash === analysisHash ? newest : null;
+        }
         const candidates = state.artifacts.filter((item) => item.kind === kind && item.requirementsRevision === feature.current.id &&
             (kind === "monitor" ? item.configurationId === configurationId : item.analysisHash === analysisHash));
         if (kind === "design" || kind === "plan") {
@@ -347,16 +352,29 @@ export class LifecycleStore {
             return candidates.filter((item) => item.generation === generation && item.parentId === parent).at(-1) || null;
         }
         if (kind === "monitor") {
-            const parent = this.latest(featureId, "plan")?.id;
+            const parent = this.basis(featureId)?.id;
             return candidates.filter((item) => item.parentId === parent).at(-1) || null;
         }
         return candidates.at(-1) || null;
     }
 
-    artifact(featureId: string, kind: Artifact["kind"], revision: string, content: unknown, parentId: string | null = null, executionId?: string): Artifact {
+    /** A feature is on the flight-retirement route once any retirement note exists for its current requirements. */
+    onRetirementRoute(featureId: string): boolean {
+        const revision = this.registry.get(featureId).current.id;
+        return this.state(featureId).artifacts.some((item) => item.kind === "retirement" && item.requirementsRevision === revision);
+    }
+
+    /** The artifact that defines the approved work set: the retirement note on that route, otherwise the plan. */
+    basis(featureId: string): Artifact | null {
+        return this.onRetirementRoute(featureId) ? this.latest(featureId, "retirement") : this.latest(featureId, "plan");
+    }
+
+    artifact(featureId: string, kind: Artifact["kind"], revision: string, content: unknown, parentId: string | null = null, executionId?: string,
+        precondition?: (state: FactoryState) => void): Artifact {
         const body = jsonValue(content);
         const artifact = this.change(featureId, (state) => {
             if (this.registry.get(featureId).current.id !== revision) throw new FactoryError("stale_revision", "Requirements changed during execution.", 409);
+            precondition?.(state);
             const generation = kind === "design" || kind === "plan" ? this.generation(state, kind, revision) : 0;
             const configurationId = this.configuration()?.id || null;
             if (executionId) {
@@ -368,10 +386,14 @@ export class LifecycleStore {
                 }
             }
             const analysisHash = hash(analysisConfiguration(this.configuration()?.value || null));
-            const existing = state.artifacts.find((item) => item.kind === kind && item.requirementsRevision === revision &&
+            // Re-saving an earlier note must make it current again, so a retirement note is only reused while it is the latest.
+            const matches = (item: Artifact | undefined) => !!item && item.kind === kind && item.requirementsRevision === revision &&
                 item.configurationId === configurationId && item.parentId === parentId && item.generation === generation &&
-                (kind !== "implementation_attempt" || item.executionId === (executionId || null)) && item.hash === hash(body));
-            if (existing) return existing;
+                (kind !== "implementation_attempt" || item.executionId === (executionId || null)) && item.hash === hash(body);
+            const existing = kind === "retirement"
+                ? state.artifacts.filter((item) => item.kind === kind && item.requirementsRevision === revision).at(-1)
+                : state.artifacts.find(matches);
+            if (existing && matches(existing)) return existing;
             const item: Artifact = { id: randomUUID(), kind, requirementsRevision: revision, configurationId, analysisHash,
                 executionId: executionId || null, parentId, generation, content: body, hash: hash(body), createdAt: now() };
             state.artifacts.push(item);
@@ -472,12 +494,18 @@ export class LifecycleStore {
         // even if local repository connections changed analysisHash; currentArtifacts stays strictly current-config.
         const displayDesign = design ?? this.latestSavedDisplay(featureId, "design", null);
         const displayPlan = plan ?? (displayDesign ? this.latestSavedDisplay(featureId, "plan", displayDesign.id) : null);
+        const currentRetirement = this.onRetirementRoute(featureId) ? this.latest(featureId, "retirement") : null;
+        const retirement = currentRetirement ?? (this.onRetirementRoute(featureId)
+            ? factory.artifacts.filter((item) => item.kind === "retirement" && item.requirementsRevision === feature.current.id).at(-1) ?? null
+            : null);
         const latestDecision = (stage: string, targetId: string) => factory.decisions.filter((item) => item.stage === stage && item.targetId === targetId).at(-1);
         let lifecycleStatus: string = feature.status;
         if (displayDesign) lifecycleStatus = latestDecision("design", displayDesign.id)?.approved ? "ready_for_planning" : "design_review";
         if (displayPlan) lifecycleStatus = "plan_review";
-        if (displayPlan && factory.operations.some((item) => item.planId === displayPlan.id && item.kind === "work_item" && item.status === "completed")) lifecycleStatus = "backlog_review";
-        if (displayPlan && factory.operations.some((item) => item.planId === displayPlan.id && item.kind === "dispatch" && item.status === "completed")) lifecycleStatus = "monitoring";
+        if (retirement) lifecycleStatus = latestDecision("retirement", retirement.id)?.approved ? "ready_for_backlog" : "retirement_review";
+        const basis = retirement ?? displayPlan;
+        if (basis && factory.operations.some((item) => item.planId === basis.id && item.kind === "work_item" && item.status === "completed")) lifecycleStatus = "backlog_review";
+        if (basis && factory.operations.some((item) => item.planId === basis.id && item.kind === "dispatch" && item.status === "completed")) lifecycleStatus = "monitoring";
         if (factory.executions.some((item) => ["starting", "running"].includes(item.status))) lifecycleStatus = "running";
         if (factory.completed?.revision === feature.current.id) lifecycleStatus = "completed";
         if (factory.cancelled) lifecycleStatus = "cancelled";
@@ -486,6 +514,7 @@ export class LifecycleStore {
             sessionOwnerOnline: factory.sessionBinding?.kind === "chat" ? this.ownerOnline(factory.sessionBinding.sessionId) : null,
             activity: featureActivity(feature, factory), currentProgress: currentChatProgress(feature, factory), currentArtifacts: {
             intake: this.latest(featureId, "intake")?.id || null, design: design?.id || null, plan: plan?.id || null, monitor: this.latest(featureId, "monitor")?.id || null,
+            ...(currentRetirement ? { retirement: currentRetirement.id } : {}),
         } };
     }
 

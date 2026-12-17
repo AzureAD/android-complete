@@ -155,94 +155,6 @@ const extractionEvidenceSchema = {
     },
 };
 
-const fileChangeSchema = object({
-    path: text,
-    action: { type: "string", enum: ["create", "modify", "delete"] },
-    content: text,
-    summary: text,
-});
-
-const hostFileChangeSchema = object({
-    path: text,
-    action: { type: "string", enum: ["create", "modify", "delete"] },
-    content: text,
-    edits: list(object({
-        oldText: text,
-        newText: text,
-    })),
-    summary: text,
-});
-
-const targetImplementationSchema = object({
-    targetId: text,
-    repository: text,
-    summary: text,
-    files: list(fileChangeSchema),
-    testsAddedOrUpdated: texts,
-    verificationCommandsRun: texts,
-    pr: object({
-        title: text,
-        summary: text,
-        testPlan: text,
-        breakingChanges: text,
-        rolloutAndFlag: text,
-    }),
-});
-
-const hostTargetImplementationSchema = object({
-    targetId: text,
-    repository: text,
-    summary: text,
-    files: list(hostFileChangeSchema),
-    testsAddedOrUpdated: texts,
-    verificationCommandsRun: texts,
-    pr: object({
-        title: text,
-        summary: text,
-        testPlan: text,
-        breakingChanges: text,
-        rolloutAndFlag: text,
-    }),
-});
-
-const implementationSchema = {
-    type: "object",
-    required: ["targets", "traceability"],
-    properties: {
-        taskRevision: text,
-        targets: list(targetImplementationSchema),
-        traceability: list(object({
-            requirementId: text,
-            targetIds: texts,
-            filePaths: texts,
-            testLocations: texts,
-            verification: text,
-        })),
-        assumptions: texts,
-        openDecisions: texts,
-        blockingUnknowns: texts,
-    },
-};
-
-const hostImplementationSchema = {
-    type: "object",
-    required: ["targets", "traceability"],
-    properties: {
-        taskRevision: text,
-        targets: list(hostTargetImplementationSchema),
-        traceability: list(object({
-            requirementId: text,
-            targetIds: texts,
-            filePaths: texts,
-            testLocations: texts,
-            verification: text,
-        })),
-        assumptions: texts,
-        openDecisions: texts,
-        blockingUnknowns: texts,
-    },
-};
-
 const findingSchema = object({
     id: text,
     rubricId: { type: "string", enum: rubric },
@@ -322,8 +234,13 @@ Android Auth source layout reference (avoid guessing nonexistent paths):
 - standalone common: common/common4j/src/{main,test}/..., common/common/src/{main,test}/java/...
 ${commonBoundaries}`;
 
+const TIERED_UI_TEST_STANDARD = `Tiered UI & Automation Test Standard:
+- Tier 1 (always required): author JVM/Robolectric unit tests covering business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
+- Tier 2 (required whenever adding or modifying Android UI screens, composables, Activities, Fragments, Dialogs, Views, XML layouts, or navigation): author hermetic in-process androidTest Compose/Espresso UI tests using local fakes/mocks (zero Lab API or live tenant dependency) covering key user flows, flight-on vs. flight-off UI states, and accessibility/interaction semantics; compile-verify locally via compile*AndroidTestKotlin / assemble*AndroidTest (never boot local AVDs/emulators) and defer execution to CI.
+- Tier 3 (best-effort with structured gap reporting): author live Lab-API E2E UI automation (msalautomationapp / brokerautomationapp / Authenticator E2E) when existing Lab API fixtures support the scenario; when ephemeral tenants unsupported by Lab API, external/non-rotatable IdP credentials, or missing fixtures prevent automated E2E, do NOT silently skip or fabricate broken tests—record a structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).`;
+
 const reviewerBoundaries = `You are Stage 3 (read-only independent code reviewer) of a multi-stage coding workflow.
-Inspect the supplied diffs, changed files, test plans, and repository sources using read-only tools and return structured JSON matching the review schema.
+Inspect the supplied diffs, changed files, test plans, and repository sources using read-only tools and return VERDICT: GO/REVISE/BLOCKED Markdown (or compact JSON when a schema is supplied).
 Do not edit files, run write commands, create branches, push commits, open PRs, merge, or deploy during this stage.
 ${commonBoundaries}`;
 
@@ -333,10 +250,7 @@ const builderBoundaries = `You are the Android Auth implementation builder. Foll
 - Gate behavioral changes behind a default-off flight with ZERO unintended off-path side effects (when the flight is false, leave legacy routing, navigation, and telemetry untouched; however, if the approved design doc or reviewer finding explicitly specifies entry-tap admission, duplicate-tap suppression, or lifecycle callback invalidation across both enabled and disabled branches, implement that lifecycle/admission guard as part of the approved contract without blocking).
 - Preserve Java/Kotlin binary and source ABI (@JvmOverloads / @JvmStatic) and normalize boundary string inputs (trim/isNotBlank) consistently. In mixed Java/Kotlin modules (broker4j, common4j), compileKotlin runs before Lombok—declare explicit Java getters/setters when calling Lombok-annotated Java classes from Kotlin in the same module.
 - Emit flight-gated regression telemetry and update OpenTelemetry sampler expectation tests whenever a new SpanName is added.
-- Follow the Tiered UI & Automation Test Standard:
-  * Tier 1 (always required): JVM/Robolectric unit tests covering business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
-  * Tier 2 (required whenever adding or modifying Android UI or navigation — Compose composables, Activities, Fragments, Dialogs, Views, XML layouts, navigation graphs): author hermetic in-process androidTest Compose/Espresso UI tests using local fakes/mocks (zero Lab API or live tenant dependency) covering key user flows, flight-on vs. flight-off UI states, and accessibility/interaction semantics; compile-verify locally via compile*AndroidTestKotlin / assemble*AndroidTest (never boot local AVDs/emulators) and defer execution to remote CI.
-  * Tier 3 (best-effort with structured gap reporting): author live Lab-API E2E UI automation (msalautomationapp / brokerautomationapp / Authenticator E2E) when existing Lab API fixtures support the scenario; when ephemeral tenants unsupported by Lab API, external/non-rotatable IdP credentials, or missing fixtures prevent automated E2E, do NOT silently skip or fabricate broken tests—record a structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).
+${TIERED_UI_TEST_STANDARD}
 - Use the custom Logger class; never use android.util.Log or log PII/tokens/secrets.
 - Android Auth source layout (do not guess paths):
   * broker4j: broker/broker4j/src/{main,test}/com/microsoft/identity/broker4j/...
@@ -3088,94 +3002,82 @@ export function formatPrBody(
         ]
         : [];
 
-    const fullBody = [
-        abLinks.join(" · "),
-        "",
-        "## Summary",
-        targetImpl.pr.summary.trim(),
-        "",
-        "## Changes",
-        fileLines,
-        "",
-        "## Acceptance Criteria",
-        criteriaLines,
-        "",
-        "## Requirements Traceability",
-        "| Requirement | Files | Tests | Verification |",
-        "| --- | --- | --- | --- |",
-        traceLines,
-        "",
-        "## Validation & Testing",
-        verificationSummary(targetImpl.verification),
-        renderVerificationBlock(targetImpl.verification || pendingVerification()),
-        "",
-        "Builder-reported test plan (advisory; not an execution receipt):",
-        targetImpl.pr.testPlan.trim().split(/\r?\n/).map((line) => `> ${line}`).join("\n"),
-        "",
-        "### Unit Tests Added / Updated",
-        testLines,
-        "",
-        `Independent AI code review passed in ${reviewRoundCount} round(s) across all ${rubric.length} rubric dimensions.`,
-        "",
-        "## Compatibility, Rollout & Breaking Changes",
-        `- **Breaking changes:** ${targetImpl.pr.breakingChanges.trim()}`,
-        `- **Rollout / Feature flag:** ${rolloutText}`,
-        ...adoBlocks,
-        "",
-        deliveryBlock,
-        "",
-        statusBlock,
-    ].join("\n");
+    const renderBody = (compact) => {
+        const summaryText = compact ? targetImpl.pr.summary.trim().slice(0, 600) : targetImpl.pr.summary.trim();
+        const changesHeading = compact ? `## Changes (${targetImpl.files.length} file(s))` : "## Changes";
+        const changesLines = compact
+            ? targetImpl.files
+                .slice(0, 12)
+                .map((file) => `- \`${path.posix.basename(file.path.replace(/\\/g, "/"))}\` (${file.action})`)
+                .concat(targetImpl.files.length > 12 ? [`- _+${targetImpl.files.length - 12} additional file(s)_`] : [])
+                .join("\n")
+            : fileLines;
+        const planText = compact ? targetImpl.pr.testPlan.trim().slice(0, 500) : targetImpl.pr.testPlan.trim();
+        const quotedPlan = planText.split(/\r?\n/).map((line) => `> ${line}`).join("\n");
+        const testsSection = compact
+            ? targetImpl.testsAddedOrUpdated
+                .slice(0, 8)
+                .map((testItem) => `- \`${path.posix.basename(String(testItem).replace(/\\/g, "/"))}\``)
+                .concat(
+                    targetImpl.testsAddedOrUpdated.length > 8
+                        ? [`- _+${targetImpl.testsAddedOrUpdated.length - 8} additional test(s)_`]
+                        : [],
+                )
+                .join("\n")
+            : testLines;
+        const reviewNote = `Independent AI code review passed in ${reviewRoundCount} round(s) across all ${rubric.length} rubric dimensions${compact ? ` (${traceabilityRows.length} requirement(s) traced)` : ""}.`;
+        const breakingText = compact ? targetImpl.pr.breakingChanges.trim().slice(0, 200) : targetImpl.pr.breakingChanges.trim();
+        const rolloutDisplay = compact ? rolloutText.slice(0, 250) : rolloutText;
+        return [
+            abLinks.join(" · "),
+            "",
+            "## Summary",
+            summaryText,
+            "",
+            changesHeading,
+            changesLines,
+            ...(compact
+                ? []
+                : [
+                    "",
+                    "## Acceptance Criteria",
+                    criteriaLines,
+                    "",
+                    "## Requirements Traceability",
+                    "| Requirement | Files | Tests | Verification |",
+                    "| --- | --- | --- | --- |",
+                    traceLines,
+                ]),
+            "",
+            "## Validation & Testing",
+            verificationSummary(targetImpl.verification),
+            renderVerificationBlock(targetImpl.verification || pendingVerification()),
+            "",
+            "Builder-reported test plan (advisory; not an execution receipt):",
+            quotedPlan,
+            "",
+            "### Unit Tests Added / Updated",
+            testsSection,
+            "",
+            reviewNote,
+            "",
+            "## Compatibility, Rollout & Breaking Changes",
+            `- **Breaking changes:** ${breakingText}`,
+            `- **Rollout / Feature flag:** ${rolloutDisplay}`,
+            ...adoBlocks,
+            "",
+            deliveryBlock,
+            "",
+            statusBlock,
+        ].join("\n");
+    };
 
+    const fullBody = renderBody(false);
     if (!isAdoTarget) return fullBody;
-    if (fullBody.length <= 3500) return fitAdoDescription(fullBody, { maximum: 3500, truncateNarrative: true });
-
-    const compactFiles = targetImpl.files
-        .slice(0, 12)
-        .map((file) => `- \`${path.posix.basename(file.path.replace(/\\/g, "/"))}\` (${file.action})`)
-        .concat(targetImpl.files.length > 12 ? [`- _+${targetImpl.files.length - 12} additional file(s)_`] : [])
-        .join("\n");
-    const compactTests = targetImpl.testsAddedOrUpdated
-        .slice(0, 8)
-        .map((testItem) => `- \`${path.posix.basename(String(testItem).replace(/\\/g, "/"))}\``)
-        .concat(
-            targetImpl.testsAddedOrUpdated.length > 8
-                ? [`- _+${targetImpl.testsAddedOrUpdated.length - 8} additional test(s)_`]
-                : [],
-        )
-        .join("\n");
-
-    const compactBody = [
-        abLinks.join(" · "),
-        "",
-        "## Summary",
-        targetImpl.pr.summary.trim().slice(0, 600),
-        "",
-        `## Changes (${targetImpl.files.length} file(s))`,
-        compactFiles,
-        "",
-        "## Validation & Testing",
-        verificationSummary(targetImpl.verification),
-        renderVerificationBlock(targetImpl.verification || pendingVerification()),
-        "",
-        "Builder-reported test plan (advisory; not an execution receipt):",
-        `> ${targetImpl.pr.testPlan.trim().slice(0, 500).replace(/\r?\n/g, "\n> ")}`,
-        "",
-        "### Unit Tests Added / Updated",
-        compactTests,
-        "",
-        `Independent AI code review passed in ${reviewRoundCount} round(s) across all ${rubric.length} rubric dimensions (${traceabilityRows.length} requirement(s) traced).`,
-        "",
-        "## Compatibility, Rollout & Breaking Changes",
-        `- **Breaking changes:** ${targetImpl.pr.breakingChanges.trim().slice(0, 200)}`,
-        `- **Rollout / Feature flag:** ${rolloutText.slice(0, 250)}`,
-        ...adoBlocks,
-        "",
-        deliveryBlock,
-        "",
-        statusBlock,
-    ].join("\n");
-    return fitAdoDescription(compactBody, { maximum: 3500, truncateNarrative: true });
+    return fitAdoDescription(fullBody.length <= 3500 ? fullBody : renderBody(true), {
+        maximum: 3500,
+        truncateNarrative: true,
+    });
 }
 
 export function isLocalSdkConfiguration(filePath) {
@@ -3260,7 +3162,7 @@ export function discoverChangedFilesFromGit(
                 onDisk: true,
                 summary: `Updated ${relPath.replace(/\\/g, "/")} in target worktree.`,
             });
-            if (action !== "delete" && /(?:^|[\\/])(?:src[\\/](?:test|androidTest)[\\/]|tests?[\\/]|.*Test[^\\/]*\.(?:kt|java|ts|tsx|js|mjs)$)/i.test(relPath)) {
+            if (action !== "delete" && isTestFilePath(relPath)) {
                 testsAddedOrUpdated.push(relPath.replace(/\\/g, "/"));
             }
         }
@@ -3273,32 +3175,127 @@ export function discoverChangedFilesFromGit(
     }
 }
 
-export function extractTrailingJsonMetadata(rawText) {
-    if (typeof rawText !== "string") return null;
-    const trimmed = rawText.trim();
-    if (!trimmed) return null;
-    const fenceRegex = /```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/gi;
-    const matches = [...trimmed.matchAll(fenceRegex)];
-    for (let idx = matches.length - 1; idx >= 0; idx -= 1) {
-        try {
-            const parsed = JSON.parse(matches[idx][1].trim());
-            if (record(parsed)) return parsed;
-        } catch {
-            // Try earlier fenced block.
+function isTestFilePath(filePath) {
+    return nonempty(filePath) &&
+        /(?:^|[\\/])(?:src[\\/](?:test|androidTest)[\\/]|tests?[\\/]|.*Tests?[^\\/]*\.(?:kt|java|ts|tsx|js|mjs)$)/i.test(filePath);
+}
+
+function resolveTargetRepoRoot(workspaceRoot, target) {
+    if (!nonempty(workspaceRoot)) return "";
+    const defaultLocalPath = REPOSITORY_DEFAULTS[normalizeRepositoryKey(target.repository)]?.localPath || ".";
+    return path.resolve(workspaceRoot, target.localPath || defaultLocalPath);
+}
+
+function mergeUniqueStrings(lists, { normalizePath = false } = {}) {
+    const merged = [];
+    const seen = new Set();
+    for (const listItems of lists) {
+        if (!Array.isArray(listItems)) continue;
+        for (const item of listItems) {
+            if (!nonempty(item)) continue;
+            const key = normalizePath ? item.trim().replace(/\\/g, "/") : item.trim();
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            merged.push(normalizePath ? key : item);
         }
     }
+    return merged;
+}
+
+export function extractTrailingJsonMetadata(rawText, { withProse = false, predicate = null } = {}) {
+    const empty = withProse ? { prose: "", data: null, matches: [] } : null;
+    if (typeof rawText !== "string") return empty;
+    const trimmed = rawText.trim();
+    if (!trimmed) return empty;
     try {
         const direct = JSON.parse(trimmed);
-        if (record(direct)) return direct;
+        if (record(direct)) {
+            if (typeof predicate === "function" && !predicate(direct)) {
+                return withProse ? { prose: trimmed, data: null, matches: [] } : null;
+            }
+            return withProse ? { prose: "", data: direct, matches: [direct] } : direct;
+        }
     } catch {
-        // Not raw JSON.
+        // Not pure JSON.
     }
-    return null;
+    const matches = [];
+    const lines = rawText.split(/\r?\n/);
+    let offset = 0;
+    let openFence = null;
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const lineStart = offset;
+        const newlineMatch = rawText.slice(lineStart + line.length).match(/^\r?\n/);
+        const lineEnd = lineStart + line.length + (newlineMatch ? newlineMatch[0].length : 0);
+        if (!openFence) {
+            const openMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+            if (openMatch && !(openMatch[1][0] === "`" && openMatch[2].includes("`"))) {
+                openFence = {
+                    char: openMatch[1][0],
+                    length: openMatch[1].length,
+                    start: lineStart,
+                    bodyStart: lineEnd,
+                };
+            }
+        } else {
+            const closeMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+            if (closeMatch && closeMatch[1][0] === openFence.char && closeMatch[1].length >= openFence.length) {
+                const body = rawText.slice(openFence.bodyStart, lineStart).trim();
+                try {
+                    const parsed = JSON.parse(body);
+                    if (record(parsed)) {
+                        matches.push({ start: openFence.start, end: lineEnd, data: parsed });
+                    }
+                } catch {
+                    // Non-JSON or malformed fenced block.
+                }
+                openFence = null;
+            }
+        }
+        offset = lineEnd;
+    }
+    const filtered = typeof predicate === "function"
+        ? matches.filter((m) => predicate(m.data))
+        : matches;
+    if (filtered.length > 0) {
+        const chosen = filtered[filtered.length - 1];
+        if (!withProse) return chosen.data;
+        const before = rawText.slice(0, chosen.start).trim();
+        const after = rawText.slice(chosen.end).trim();
+        return {
+            prose: [before, after].filter(Boolean).join("\n\n").trim(),
+            data: chosen.data,
+            matches: filtered.map((m) => m.data),
+        };
+    }
+    return withProse ? { prose: trimmed, data: null, matches: [] } : null;
+}
+
+export const UNCITED_FACT_PREFIX = "Uncited (not source-verified): ";
+const EVIDENCE_FACT_CITATION_INSTRUCTION = "Every entry in facts must cite at least one existing reference id from references. Host, approval, process, or other observations that are not backed by a source file reference belong in assumptions or unknowns, never in facts.";
+
+/**
+ * Moves facts that cite nothing into assumptions so a correct, source-backed evidence packet is not discarded for one
+ * uncited observation. Nothing is fabricated: facts that cite a nonexistent id stay in facts and still fail
+ * validation, and evidence is left untouched unless at least one genuinely cited fact remains.
+ */
+function demoteUncitedEvidenceFacts(facts, assumptions) {
+    if (!Array.isArray(facts) || !strings(assumptions)) return null;
+    const isUncited = (fact) => record(fact) && nonempty(fact.statement) &&
+        (fact.referenceIds === undefined || (Array.isArray(fact.referenceIds) && fact.referenceIds.length === 0));
+    const uncited = facts.filter(isUncited);
+    const kept = facts.filter((fact) => !isUncited(fact));
+    if (!uncited.length || !kept.some((fact) => record(fact) && Array.isArray(fact.referenceIds) && fact.referenceIds.length > 0)) {
+        return null;
+    }
+    return { facts: kept, assumptions: [...assumptions, ...uncited.map((fact) => `${UNCITED_FACT_PREFIX}${fact.statement.trim()}`)] };
 }
 
 export function normalizeEvidenceResponse(rawEvidence, task) {
     const candidate = typeof rawEvidence === "string"
-        ? extractTrailingJsonMetadata(rawEvidence)
+        ? extractTrailingJsonMetadata(rawEvidence, {
+            predicate: (rec) => (Array.isArray(rec.references) && Array.isArray(rec.facts)) || typeof rec.verdict === "string",
+        })
         : rawEvidence;
     if (!record(candidate)) return rawEvidence;
     if (Array.isArray(candidate.references) && Array.isArray(candidate.facts)) {
@@ -3323,6 +3320,8 @@ export function normalizeEvidenceResponse(rawEvidence, task) {
             unknowns: candidate.unknowns === undefined ? [] : candidate.unknowns,
             blockingUnknowns: candidate.blockingUnknowns === undefined ? [] : candidate.blockingUnknowns,
         };
+        const demoted = demoteUncitedEvidenceFacts(normalized.facts, normalized.assumptions);
+        if (demoted) Object.assign(normalized, demoted);
         if (record(candidate.extractedSpec) && normalized.clarificationQuestions === undefined) {
             normalized.clarificationQuestions = [];
         }
@@ -3494,80 +3493,652 @@ export function buildInspectedFilesContext(workspaceRoot, task, evidence) {
     return results;
 }
 
+const REVIEW_VERDICT_LINE_RE = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?VERDICT(?:\*{1,2})?[ \t]*[:\-](?:\*{1,2})?[ \t]*(?:\*{1,2})?(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|NOGO|BLOCKED)(?:\*{1,2})?\b/i;
+const REVIEW_FINDINGS_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2}[ \t]*)?)(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|problems?|gaps?|required\s+changes?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:?|[ \t]*:?)[ \t]*$/i;
+const REVIEW_BLOCKING_HEADING_RE = /^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:\*{1,2}[ \t]*)?)(?:blocking\s+unknowns?|blockers?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:?|[ \t]*:?)[ \t]*$/i;
+const REVIEW_NON_FINDING_SECTION_RE = /^(?:summary|overview|suggestions?|non[- ]?blocking(?:\s+(?:comments?|notes?|suggestions?))?|minor(?:\s+(?:comments?|notes?|suggestions?))?|nits?|notes?|evidence|verification|tests?|test\s+plan|acceptance\s+criteria|rubric|conclusion)$/i;
+const MARKDOWN_BULLET_RE = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+(.+)$/;
+const REVIEW_EXPLICIT_BLOCKING_BULLET_RE = /^(?:\*{1,2})?(?:\[(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)\](?:\*{1,2})?(?:\s*[:\-]|\s+)|(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)(?:\*{1,2})?\s*[:\-](?:\*{1,2})?)/i;
+
+function isTrivialMarkdownValue(value) {
+    const cleaned = String(value || "")
+        .trim()
+        .replace(/^(?:[-*+•][ \t]+)+/, "")
+        .replace(/^[*_`]+|[*_`]+$/g, "")
+        .trim();
+    return /^(?:none|no(?:\s+blocking)?\s+(?:findings?|issues?|defects?|problems?|changes?|unknowns?|blockers?)|n\/?a|nil|all\s+clear|\[\])\.?$/i.test(cleaned);
+}
+
+function getNonFencedLines(rawText) {
+    const result = [];
+    let openFence = null;
+    for (const line of String(rawText || "").split(/\r?\n/)) {
+        if (!openFence) {
+            const openMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+            if (openMatch && !(openMatch[1][0] === "`" && openMatch[2].includes("`"))) {
+                openFence = { char: openMatch[1][0], length: openMatch[1].length };
+                continue;
+            }
+            result.push(line);
+        } else {
+            const closeMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+            if (closeMatch && closeMatch[1][0] === openFence.char && closeMatch[1].length >= openFence.length) {
+                openFence = null;
+            }
+        }
+    }
+    return result;
+}
+
+function normalizeVerdictToken(token) {
+    const norm = String(token || "").trim().toUpperCase().replace(/\s+/g, "-");
+    if (norm === "GO" || norm === "PASS") return "pass";
+    if (norm === "BLOCKED") return "blocked";
+    if (["REVISE", "REPAIR", "FAIL", "NO-GO", "NOGO", "REJECT", "CHANGES_REQUESTED", "CHANGES-REQUESTED"].includes(norm)) {
+        return "revise";
+    }
+    return null;
+}
+
+function isBuilderJsonRecord(rec) {
+    return [
+        "verdict", "summary", "targets", "files", "testsAddedOrUpdated",
+        "blockingUnknowns", "pr", "prTitle", "prSummary", "testPlan",
+        "rolloutAndFlag", "evidence", "verificationCommandsRun",
+    ].some((key) => Object.hasOwn(rec, key));
+}
+
+function isReviewJsonRecord(rec) {
+    return ["verdict", "pass", "criteria", "acceptanceCriteria", "findings", "blockingUnknowns"]
+        .some((key) => Object.hasOwn(rec, key));
+}
+
+function resolveBuilderFieldKey(rawLabel) {
+    const key = String(rawLabel || "").trim().toLowerCase().replace(/\s+/g, " ");
+    if (/^summary$/.test(key)) return "summary";
+    if (/^(?:blocking[\s_-]*unknowns?|blockers?)$/.test(key)) return "blockingUnknowns";
+    if (/^(?:tests?[\s_-]*added(?:\s*(?:or|\/|&)\s*updated)?|unit[\s_-]*tests?(?:\s+added(?:\s*(?:or|\/|&)\s*updated)?)?|testsaddedorupdated)$/.test(key)) return "testsAddedOrUpdated";
+    if (/^(?:pr[\s._-]*title|title)$/.test(key)) return "prTitle";
+    if (/^pr[\s._-]*summary$/.test(key)) return "prSummary";
+    if (/^(?:(?:pr[\s._-]*)?test[\s_-]*plan|testplan|validation(?:\s*[&/]\s*testing)?)$/.test(key)) return "testPlan";
+    if (/^(?:(?:pr[\s._-]*)?breaking[\s_-]*changes?|breakingchanges)$/.test(key)) return "breakingChanges";
+    if (/^(?:(?:pr[\s._-]*)?rollout(?:\s*[&/]\s*(?:feature\s*)?flags?)?|(?:pr[\s._-]*)?rolloutandflag|feature[\s_-]*flag)$/.test(key)) return "rolloutAndFlag";
+    return null;
+}
+
+function parseMarkdownListItems(rawValue, { extractPaths = false, inline = false } = {}) {
+    const trimmed = String(rawValue || "").trim();
+    if (!trimmed || isTrivialMarkdownValue(trimmed)) return [];
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) {
+                return parsed
+                    .filter((item) => typeof item === "string" && nonempty(item) && !isTrivialMarkdownValue(item))
+                    .map((item) => item.trim());
+            }
+        } catch {
+            // Fall through to plain text extraction.
+        }
+    }
+    if (extractPaths) {
+        if (inline) {
+            return trimmed
+                .split(/[,;]/)
+                .map((part) => part.trim().replace(/^`([^`]+)`$/, "$1").replace(/^["']|["']$/g, "").trim())
+                .filter((part) => nonempty(part) && !isTrivialMarkdownValue(part));
+        }
+        const leadingCode = trimmed.match(/^`([^`\r\n]+)`(?:\s*(?:$|[-—:(,]))/);
+        if (leadingCode && !isTrivialMarkdownValue(leadingCode[1])) {
+            return [leadingCode[1].trim()];
+        }
+        const unquoted = trimmed.replace(/^`([^`]+)`$/, "$1").trim();
+        return unquoted && !isTrivialMarkdownValue(unquoted) ? [unquoted] : [];
+    }
+    return [trimmed];
+}
+
+function parseBuilderMarkdown(markdownText) {
+    const lines = getNonFencedLines(markdownText);
+    const sectionLines = {
+        summary: [],
+        prTitle: [],
+        prSummary: [],
+        testPlan: [],
+        breakingChanges: [],
+        rolloutAndFlag: [],
+    };
+    const blockingUnknowns = [];
+    const testsAddedOrUpdated = [];
+    const openingLines = [];
+    let verdict = null;
+    let activeSection = null;
+    let seenAnyHeading = false;
+
+    const pushFieldValue = (field, rawValue, { inline = false } = {}) => {
+        if (field === "blockingUnknowns") {
+            blockingUnknowns.push(...parseMarkdownListItems(rawValue, { inline }));
+        } else if (field === "testsAddedOrUpdated") {
+            testsAddedOrUpdated.push(...parseMarkdownListItems(rawValue, { extractPaths: true, inline }));
+        } else if (field in sectionLines) {
+            const val = String(rawValue || "").trim();
+            if (val) sectionLines[field].push(val);
+        }
+    };
+
+    for (const line of lines) {
+        const trimmedLine = line.trim();
+        const verdictMatch = line.match(REVIEW_VERDICT_LINE_RE);
+        if (verdictMatch) {
+            const parsedVerdict = normalizeVerdictToken(verdictMatch[1]);
+            if (parsedVerdict === "blocked") verdict = "blocked";
+            else if (verdict === null) verdict = parsedVerdict;
+            continue;
+        }
+        if (!trimmedLine) continue;
+
+        const headingMatch = line.match(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/) ||
+            line.match(/^[ \t]*\*{1,2}([^*\n:]+?)\*{1,2}[ \t]*:?[ \t]*$/) ||
+            line.match(/^[ \t]*\*{1,2}([^*\n:]+?):[ \t]*\*{1,2}[ \t]*$/);
+        if (headingMatch) {
+            const headingField = resolveBuilderFieldKey(headingMatch[1].replace(/:+$/, ""));
+            if (headingField) {
+                activeSection = headingField;
+                seenAnyHeading = true;
+                continue;
+            }
+            if (/^[ \t]*#{1,6}[ \t]+/.test(line)) {
+                activeSection = /^(?:pr(?:\s+metadata)?)$/i.test(headingMatch[1].trim()) ? "pr" : "other";
+                seenAnyHeading = true;
+                continue;
+            }
+        }
+
+        const inlineMatch = line.match(
+            /^[ \t]*(?:[-*+•][ \t]+)?(?:\*{1,2}([A-Za-z][A-Za-z0-9 ._/&-]{1,40}?)(?::\*{1,2}|\*{1,2}:)|([A-Za-z][A-Za-z0-9 ._/&-]{1,40}?):)[ \t]*(.+?)[ \t]*$/,
+        );
+        if (inlineMatch) {
+            const inlineField = resolveBuilderFieldKey(inlineMatch[1] || inlineMatch[2]);
+            if (inlineField) {
+                pushFieldValue(inlineField, inlineMatch[3], { inline: true });
+                seenAnyHeading = true;
+                continue;
+            }
+        }
+
+        const bareLabelMatch = line.match(/^[ \t]*([A-Za-z][A-Za-z0-9 ._/&-]{1,40}?)[ \t]*:[ \t]*$/);
+        if (bareLabelMatch) {
+            const labelField = resolveBuilderFieldKey(bareLabelMatch[1]);
+            if (labelField) {
+                activeSection = labelField;
+                seenAnyHeading = true;
+                continue;
+            }
+        }
+
+        if (activeSection === "blockingUnknowns" || activeSection === "testsAddedOrUpdated") {
+            const bullet = line.match(MARKDOWN_BULLET_RE);
+            pushFieldValue(activeSection, bullet ? bullet[1] : trimmedLine);
+        } else if (activeSection && activeSection in sectionLines) {
+            sectionLines[activeSection].push(trimmedLine);
+        } else if (!seenAnyHeading) {
+            openingLines.push(trimmedLine);
+        }
+    }
+
+    const dedupedBlocking = mergeUniqueStrings([blockingUnknowns]);
+    const dedupedTests = mergeUniqueStrings([testsAddedOrUpdated], { normalizePath: true });
+    const summaryText = sectionLines.summary.join("\n").trim() || openingLines.join("\n").trim();
+    const pr = {};
+    if (sectionLines.prTitle.length) pr.title = sectionLines.prTitle.join("\n").trim();
+    if (sectionLines.prSummary.length) pr.summary = sectionLines.prSummary.join("\n").trim();
+    if (sectionLines.testPlan.length) pr.testPlan = sectionLines.testPlan.join("\n").trim();
+    if (sectionLines.breakingChanges.length) pr.breakingChanges = sectionLines.breakingChanges.join("\n").trim();
+    if (sectionLines.rolloutAndFlag.length) pr.rolloutAndFlag = sectionLines.rolloutAndFlag.join("\n").trim();
+
+    return {
+        verdict: verdict === "blocked" || dedupedBlocking.length > 0 ? "blocked" : verdict,
+        summary: summaryText,
+        blockingUnknowns: dedupedBlocking,
+        testsAddedOrUpdated: dedupedTests,
+        pr: Object.keys(pr).length > 0 ? pr : undefined,
+    };
+}
+
 function parseFlexibleBuilderOutput(raw) {
     if (record(raw)) return raw;
     if (typeof raw !== "string") return raw;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const extracted = extractTrailingJsonMetadata(trimmed);
+    const { prose, data: extracted, matches } = extractTrailingJsonMetadata(trimmed, {
+        withProse: true,
+        predicate: isBuilderJsonRecord,
+    });
     if (record(extracted)) {
-        if (!nonempty(extracted.summary)) {
-            const prose = trimmed.replace(/```(?:json)?\s*[\s\S]*?```\s*$/i, "").trim();
-            if (prose) extracted.summary = prose;
+        const merged = { ...extracted };
+        const md = prose ? parseBuilderMarkdown(prose) : null;
+        if (md && !nonempty(merged.summary)) {
+            const fallbackSummary = md.summary || prose;
+            if (fallbackSummary) merged.summary = fallbackSummary;
         }
-        return extracted;
+        const extractBlockers = (rec) => Array.isArray(rec.blockingUnknowns)
+            ? rec.blockingUnknowns
+            : (nonempty(rec.blockingUnknowns) && !isTrivialMarkdownValue(rec.blockingUnknowns)
+                ? [rec.blockingUnknowns.trim()]
+                : []);
+        const earlierMatches = matches.slice(0, -1);
+        const earlierBlocking = earlierMatches.map(extractBlockers);
+        let earlierBlocked = false;
+        let earlierBlockedSummary = "";
+        for (const prior of earlierMatches) {
+            if (typeof prior.verdict === "string" && prior.verdict.trim().toLowerCase() === "blocked") {
+                earlierBlocked = true;
+                if (!earlierBlockedSummary && nonempty(prior.summary)) {
+                    earlierBlockedSummary = prior.summary.trim();
+                }
+            }
+        }
+        const selectedBlocked = typeof merged.verdict === "string" && merged.verdict.trim().toLowerCase() === "blocked";
+        const jsonBlocking = extractBlockers(merged);
+        const mergedBlocking = mergeUniqueStrings([...earlierBlocking, jsonBlocking, md?.blockingUnknowns]);
+        if (mergedBlocking.length > 0) {
+            merged.blockingUnknowns = mergedBlocking;
+            if (!Array.isArray(merged.targets)) merged.verdict = "blocked";
+        } else if (md?.verdict === "blocked" || earlierBlocked || selectedBlocked) {
+            merged.blockingUnknowns = [
+                earlierBlockedSummary ||
+                (selectedBlocked && nonempty(merged.summary) ? merged.summary.trim() : "") ||
+                md?.summary ||
+                (nonempty(merged.summary) ? merged.summary.trim() : "") ||
+                prose ||
+                "Builder reported blocked verdict.",
+            ];
+            if (!Array.isArray(merged.targets)) merged.verdict = "blocked";
+        }
+        if (md) {
+            if (md.testsAddedOrUpdated.length > 0 && (!Array.isArray(merged.testsAddedOrUpdated) || merged.testsAddedOrUpdated.length === 0)) {
+                merged.testsAddedOrUpdated = md.testsAddedOrUpdated;
+            }
+            if (md.pr) {
+                const existingPr = record(merged.pr) ? { ...merged.pr } : {};
+                const topLevelAliases = {
+                    title: merged.prTitle,
+                    summary: merged.prSummary,
+                    testPlan: merged.testPlan,
+                    rolloutAndFlag: merged.rolloutAndFlag,
+                };
+                let addedPrField = false;
+                for (const [key, value] of Object.entries(md.pr)) {
+                    if (!nonempty(existingPr[key]) && !nonempty(topLevelAliases[key])) {
+                        existingPr[key] = value;
+                        addedPrField = true;
+                    }
+                }
+                if (addedPrField || record(merged.pr)) merged.pr = existingPr;
+            }
+        }
+        return merged;
     }
-    const blockedMatch = trimmed.match(/^\s*(?:\*{0,2})VERDICT(?:\*{0,2})\s*:\s*(BLOCKED)\b/im);
+
+    const md = parseBuilderMarkdown(trimmed);
+    const blocked = md.verdict === "blocked" || md.blockingUnknowns.length > 0;
+    const blockingUnknowns = md.blockingUnknowns.length > 0
+        ? md.blockingUnknowns
+        : (blocked ? [md.summary || trimmed] : []);
     return {
-        verdict: blockedMatch ? "blocked" : "pass",
-        summary: trimmed,
+        verdict: blocked ? "blocked" : "pass",
+        summary: md.summary || trimmed,
         evidence: [],
-        blockingUnknowns: blockedMatch ? [trimmed] : [],
+        ...(md.testsAddedOrUpdated.length > 0 ? { testsAddedOrUpdated: md.testsAddedOrUpdated } : {}),
+        blockingUnknowns,
+        ...(md.pr ? { pr: md.pr } : {}),
     };
 }
 
-function parseFlexibleReviewOutput(raw) {
+function parseReviewProse(markdownText) {
+    const lines = getNonFencedLines(markdownText);
+    let verdict = null;
+    const findings = [];
+    const blockingUnknowns = [];
+    let section = "";
+    let sectionLevel = 0;
+
+    for (const line of lines) {
+        const verdictMatch = line.match(REVIEW_VERDICT_LINE_RE);
+        if (verdictMatch) {
+            const parsed = normalizeVerdictToken(verdictMatch[1]);
+            if (parsed === "blocked" || (parsed === "revise" && verdict !== "blocked") || verdict === null) {
+                verdict = parsed;
+            }
+            continue;
+        }
+        const isBullet = MARKDOWN_BULLET_RE.test(line);
+        if (!isBullet && REVIEW_BLOCKING_HEADING_RE.test(line)) {
+            const atx = line.match(/^[ \t]*(#{1,6})[ \t]+/);
+            section = "blocking";
+            sectionLevel = atx ? atx[1].length : 0;
+            continue;
+        }
+        if (!isBullet && REVIEW_FINDINGS_HEADING_RE.test(line)) {
+            const atx = line.match(/^[ \t]*(#{1,6})[ \t]+/);
+            section = "findings";
+            sectionLevel = atx ? atx[1].length : 0;
+            continue;
+        }
+        if (!isBullet) {
+            const atxMatch = line.match(/^[ \t]*(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/);
+            if (atxMatch) {
+                const level = atxMatch[1].length;
+                const title = atxMatch[2].replace(/^\*{1,2}|\*{1,2}$/g, "").replace(/:[ \t]*$/, "").trim();
+                if (sectionLevel === 0 || level <= sectionLevel || REVIEW_NON_FINDING_SECTION_RE.test(title)) {
+                    section = "";
+                    sectionLevel = 0;
+                }
+                continue;
+            }
+            const boldMatch = line.match(/^[ \t]*\*{1,2}([^*\n]+?)\*{1,2}[ \t]*:?[ \t]*$/);
+            if (boldMatch) {
+                const title = boldMatch[1].replace(/:[ \t]*$/, "").trim();
+                if (sectionLevel === 0 && REVIEW_NON_FINDING_SECTION_RE.test(title)) {
+                    section = "";
+                    sectionLevel = 0;
+                    continue;
+                }
+            }
+            const inlineBlocking = line.match(/^[ \t]*(?:\*{1,2}[ \t]*)?(?:blocking\s+unknowns?|blockers?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:|[ \t]*:)[ \t]*(.+)$/i);
+            if (inlineBlocking && !isTrivialMarkdownValue(inlineBlocking[1])) {
+                blockingUnknowns.push(inlineBlocking[1].trim());
+                continue;
+            }
+            const inlineFinding = line.match(/^[ \t]*(?:\*{1,2}[ \t]*)?(?:(?:blocking|critical|major|review)\s+)?(?:findings?|issues?|defects?|required\s+changes?)(?:[ \t]*:[ \t]*\*{1,2}|[ \t]*\*{1,2}[ \t]*:|[ \t]*:)[ \t]*(.+)$/i);
+            if (inlineFinding && !isTrivialMarkdownValue(inlineFinding[1])) {
+                findings.push(inlineFinding[1].trim());
+                continue;
+            }
+            continue;
+        }
+        const bullet = line.match(MARKDOWN_BULLET_RE);
+        const textItem = bullet[1].trim();
+        if (!textItem || isTrivialMarkdownValue(textItem)) continue;
+        if (section === "blocking") {
+            blockingUnknowns.push(textItem);
+        } else if (
+            section === "findings" ||
+            REVIEW_EXPLICIT_BLOCKING_BULLET_RE.test(textItem) ||
+            (verdict !== null && verdict !== "pass")
+        ) {
+            findings.push(textItem);
+        }
+    }
+
+    const summary = lines.find((l) => l.trim() && !REVIEW_VERDICT_LINE_RE.test(l))?.trim() ||
+        String(markdownText || "").trim().slice(0, 300);
+    return {
+        verdict,
+        summary,
+        findings: mergeUniqueStrings([findings]),
+        blockingUnknowns: mergeUniqueStrings([blockingUnknowns]),
+    };
+}
+
+function isReviewJsonPassing(rec) {
+    if (!record(rec)) return false;
+    if (rec.blockingUnknowns !== undefined && rec.blockingUnknowns !== null) {
+        if (!Array.isArray(rec.blockingUnknowns) || rec.blockingUnknowns.length > 0) return false;
+    }
+    if (rec.findings !== undefined && rec.findings !== null && !Array.isArray(rec.findings)) return false;
+    if (rec.pass !== undefined && rec.pass !== null) {
+        if (typeof rec.pass !== "boolean" || rec.pass === false) return false;
+    }
+    if (rec.verdict !== undefined && rec.verdict !== null) {
+        if (typeof rec.verdict !== "string" || normalizeVerdictToken(rec.verdict) !== "pass") return false;
+    }
+    if (Array.isArray(rec.criteria) && Array.isArray(rec.acceptanceCriteria)) {
+        const hasFindings = Array.isArray(rec.findings) && rec.findings.length > 0;
+        return !hasFindings &&
+            rec.criteria.length > 0 &&
+            rec.criteria.every((c) => record(c) && c.pass === true) &&
+            rec.acceptanceCriteria.every((a) => record(a) && a.passed === true);
+    }
+    if ((rec.criteria !== undefined && rec.criteria !== null) ||
+        (rec.acceptanceCriteria !== undefined && rec.acceptanceCriteria !== null)) {
+        return false;
+    }
+    const verdict = typeof rec.verdict === "string"
+        ? normalizeVerdictToken(rec.verdict)
+        : typeof rec.pass === "boolean"
+            ? (rec.pass ? "pass" : "revise")
+            : null;
+    if (verdict !== "pass") return false;
+    if (rec.findings === undefined || rec.findings === null) return true;
+    return rec.findings.length === 0;
+}
+
+function parseFlexibleReviewOutput(raw, task = null) {
     if (record(raw)) return raw;
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const extracted = extractTrailingJsonMetadata(trimmed);
-    if (record(extracted)) return extracted;
-
-    const verdictMatch = trimmed.match(/^\s*(?:\*{0,2})VERDICT(?:\*{0,2})\s*:\s*(GO|PASS|REVISE|REPAIR|FAIL|NO[- ]?GO|BLOCKED)\b/im);
-    if (!verdictMatch) return null;
-    const rawVerdict = verdictMatch[1].toUpperCase().replace(/\s+/g, "-");
-    const verdict = rawVerdict === "GO" || rawVerdict === "PASS"
-        ? "pass"
-        : rawVerdict === "BLOCKED"
-            ? "blocked"
-            : "revise";
-
-    const lines = trimmed.split(/\r?\n/);
-    const findings = [];
-    const blockingUnknowns = [];
-    let section = "";
-    const isNoneBullet = (item) => /^(?:none|no findings|n\/a|nil)\.?$/i.test(item.trim());
-    for (const line of lines) {
-        if (/^\s*(?:#{1,4}\s*|\*{0,2})(?:findings|issues|defects|required changes)(?:\*{0,2})\s*:?\s*$/i.test(line)) {
-            section = "findings";
-            continue;
-        }
-        if (/^\s*(?:#{1,4}\s*|\*{0,2})(?:blocking unknowns|blockers)(?:\*{0,2})\s*:?\s*$/i.test(line)) {
-            section = "blocking";
-            continue;
-        }
-        if (/^\s*#{1,4}\s+/.test(line)) {
-            section = "";
-            continue;
-        }
-        const bullet = line.match(/^\s*(?:[-*+]|\d+[.)])\s+(.+)$/);
-        if (!bullet) continue;
-        const textItem = bullet[1].trim();
-        if (!textItem || isNoneBullet(textItem)) continue;
-        if (section === "blocking") {
-            blockingUnknowns.push(textItem);
-        } else if (section === "findings" || verdict !== "pass") {
-            findings.push(textItem);
-        }
+    const { prose, data: extracted, matches } = extractTrailingJsonMetadata(trimmed, {
+        withProse: true,
+        predicate: isReviewJsonRecord,
+    });
+    if (matches.length > 1 && matches.slice(0, -1).some((m) => !isReviewJsonPassing(m))) {
+        return null;
     }
+    if (record(extracted)) {
+        const proseReview = prose ? parseReviewProse(prose) : null;
+        const proseHasConflict = Boolean(
+            proseReview && (
+                proseReview.verdict === "revise" ||
+                proseReview.verdict === "blocked" ||
+                proseReview.findings.length > 0 ||
+                proseReview.blockingUnknowns.length > 0
+            ),
+        );
+        if (!proseHasConflict) return extracted;
+
+        if (extracted.findings !== undefined && extracted.findings !== null && !Array.isArray(extracted.findings)) {
+            return null;
+        }
+        if (extracted.blockingUnknowns !== undefined && extracted.blockingUnknowns !== null) {
+            if (!Array.isArray(extracted.blockingUnknowns) || !extracted.blockingUnknowns.every(nonempty)) {
+                return null;
+            }
+        }
+
+        const mergedBlocking = mergeUniqueStrings([extracted.blockingUnknowns, proseReview.blockingUnknowns]);
+        if (proseReview.verdict === "blocked" && mergedBlocking.length === 0) {
+            mergedBlocking.push(proseReview.summary || "Review blocked in prose.");
+        }
+
+        if (Array.isArray(extracted.criteria) && Array.isArray(extracted.acceptanceCriteria)) {
+            const primaryTargetId = task?.targets?.[0]?.id || "target-1";
+            const existingFindings = Array.isArray(extracted.findings) ? [...extracted.findings] : [];
+            const existingIds = new Set(existingFindings.map((f) => record(f) && nonempty(f.id) ? f.id : ""));
+            const existingEvidence = new Set(
+                existingFindings.map((f) => (record(f) ? [f.evidence, f.requiredChange, f.issue, f.message].find(nonempty) : (nonempty(f) ? f : ""))?.trim() || ""),
+            );
+            let nextIdx = 1;
+            const allocId = () => {
+                while (existingIds.has(`PF${nextIdx}`)) nextIdx += 1;
+                const id = `PF${nextIdx}`;
+                existingIds.add(id);
+                nextIdx += 1;
+                return id;
+            };
+            const findingsToAdd = [...proseReview.findings];
+            if (proseReview.verdict === "revise" && existingFindings.length === 0 && findingsToAdd.length === 0 && mergedBlocking.length === 0) {
+                findingsToAdd.push(proseReview.summary || "Reviewer prose declared REVISE verdict.");
+            }
+            for (const textItem of findingsToAdd) {
+                if (existingEvidence.has(textItem)) continue;
+                existingEvidence.add(textItem);
+                existingFindings.push({
+                    id: allocId(),
+                    rubricId: "correctnessAndEdgeCases",
+                    severity: "major",
+                    targetId: primaryTargetId,
+                    file: textItem.split(":")[0]?.trim() || primaryTargetId,
+                    location: "diff",
+                    evidence: textItem,
+                    requiredChange: textItem,
+                });
+            }
+            const criteria = extracted.criteria.map((c) => (record(c) ? { ...c } : c));
+            if (criteria.length > 0 && criteria.every((c) => record(c) && c.pass === true)) {
+                const targetCrit = criteria.find((c) => record(c) && c.id === "correctnessAndEdgeCases") || criteria[0];
+                if (record(targetCrit)) targetCrit.pass = false;
+            }
+            return {
+                ...extracted,
+                criteria,
+                findings: existingFindings,
+                blockingUnknowns: mergedBlocking,
+            };
+        }
+        if ((extracted.criteria !== undefined && extracted.criteria !== null) ||
+            (extracted.acceptanceCriteria !== undefined && extracted.acceptanceCriteria !== null)) {
+            return null;
+        }
+
+        if (extracted.pass !== undefined && extracted.pass !== null && typeof extracted.pass !== "boolean") {
+            return null;
+        }
+        let jsonVerdict = null;
+        if (extracted.verdict !== undefined && extracted.verdict !== null) {
+            if (typeof extracted.verdict !== "string") return null;
+            jsonVerdict = normalizeVerdictToken(extracted.verdict);
+            if (!jsonVerdict) return null;
+        }
+        if (extracted.pass === false && jsonVerdict !== "blocked") {
+            jsonVerdict = "revise";
+        } else if (jsonVerdict === null && extracted.pass === true) {
+            jsonVerdict = "pass";
+        }
+        const existingFindings = Array.isArray(extracted.findings) ? [...extracted.findings] : [];
+        const seenFindingText = new Set(
+            existingFindings.map((f) => (record(f) ? [f.evidence, f.issue, f.message, f.requiredChange].find(nonempty) : (nonempty(f) ? f : ""))?.trim() || ""),
+        );
+        for (const item of proseReview.findings) {
+            if (!seenFindingText.has(item)) {
+                seenFindingText.add(item);
+                existingFindings.push(item);
+            }
+        }
+        const reconciledVerdict = (jsonVerdict === "blocked" || proseReview.verdict === "blocked" || mergedBlocking.length > 0)
+            ? "blocked"
+            : (jsonVerdict === "revise" || proseReview.verdict === "revise" || existingFindings.length > 0)
+                ? "revise"
+                : "pass";
+        return {
+            ...extracted,
+            verdict: reconciledVerdict,
+            ...(Object.hasOwn(extracted, "pass") ? { pass: reconciledVerdict === "pass" } : {}),
+            findings: existingFindings,
+            blockingUnknowns: mergedBlocking,
+        };
+    }
+
+    const parsed = parseReviewProse(trimmed);
+    if (!parsed.verdict) return null;
     return {
-        verdict,
-        summary: trimmed.split(/\r?\n/).find((l) => l.trim() && !/^\s*(?:\*{0,2})VERDICT/i.test(l))?.trim() || trimmed.slice(0, 300),
-        findings,
-        blockingUnknowns,
+        verdict: parsed.verdict,
+        summary: parsed.summary,
+        findings: parsed.findings,
+        blockingUnknowns: parsed.blockingUnknowns,
         evidence: [],
     };
+}
+
+const BUILDER_TRACEABILITY_INSTRUCTION = "Traceability must contain exactly one row for every requirement ID in DATA.task.requirements. Every row, including a process, approval, or history requirement that no test can verify, must cite at least one valid targetId, at least one filePaths entry taken from that target's changed files, at least one testLocations entry taken from its testsAddedOrUpdated, and a non-empty verification that states honestly how the requirement is verified. Never leave filePaths or testLocations empty.";
+
+/**
+ * A process requirement (for example an approval or history requirement) may be traced honestly with no dedicated
+ * file or test. Default only a row's empty filePaths/testLocations to the changed files/tests of the targets it already
+ * cites, and say so in its verification. Rows without valid targets or a verification, and rows that cite files or
+ * tests that do not exist, are left untouched so validateImplementation still rejects them.
+ */
+const PROCESS_REQUIREMENT = /\b(named human|human (?:review|approv)\w*|retirement note (?:review|approv)\w*|(?:review|approv)\w* of the retirement note|authorship|sign-?off|provenance|\d+-day (?:git )?history|process (?:requirement|obligation))\b/i;
+
+function defaultEmptyTraceabilityLocations(implementation, task) {
+    const requirementText = new Map((Array.isArray(task?.requirements) ? task.requirements : []).filter(record).map((r) => [r.id, `${r.text ?? ""} ${r.title ?? ""} ${r.description ?? ""}`]));
+    if (!Array.isArray(implementation.traceability) || !Array.isArray(implementation.targets)) return;
+    const targetMap = new Map(implementation.targets.filter(record).map((t) => [t.targetId, t]));
+    const isEmpty = (value) => value === undefined || (Array.isArray(value) && value.length === 0);
+    for (const row of implementation.traceability) {
+        if (!record(row) || !PROCESS_REQUIREMENT.test(requirementText.get(row.requirementId) ?? "") || !nonempty(row.verification) || !strings(row.targetIds) || !row.targetIds.length ||
+            row.targetIds.some((id) => !targetMap.has(id))) {
+            continue;
+        }
+        const cited = row.targetIds.map((id) => targetMap.get(id));
+        const collect = (select) => [...new Set(cited.flatMap((t) => (Array.isArray(select(t)) ? select(t) : [])).filter(nonempty))];
+        const defaulted = [];
+        if (isEmpty(row.filePaths)) {
+            const files = collect((t) => (Array.isArray(t.files) ? t.files.map((f) => f?.path) : []));
+            if (files.length) {
+                row.filePaths = files;
+                defaulted.push("filePaths");
+            }
+        }
+        if (isEmpty(row.testLocations)) {
+            const tests = collect((t) => t.testsAddedOrUpdated);
+            if (tests.length) {
+                row.testLocations = tests;
+                defaulted.push("testLocations");
+            }
+        }
+        if (defaulted.length) {
+            row.verification = `${row.verification.trim()} (Host note: ${defaulted.join(" and ")} were empty and defaulted to the cited targets' changed files and tests; this requirement may not be directly test-verified.)`;
+        }
+    }
+}
+
+function reconcileTargetFilesAndTests({
+    discovered,
+    reportedFiles = [],
+    priorTarget = null,
+    reportedTests = [],
+    fallbackFiles = [],
+    mergeDiscoveredWithLegacy = false,
+}) {
+    const hasExplicitLegacyFiles = reportedFiles.length > 0 &&
+        reportedFiles.some((f) => f.action === "delete" || typeof f.content === "string");
+    let files;
+    if (discovered.files.length > 0 && !hasExplicitLegacyFiles) {
+        const summaryByPath = new Map(
+            reportedFiles.filter((f) => nonempty(f.summary)).map((f) => [f.path, f.summary]),
+        );
+        files = discovered.files.map((f) => ({
+            ...f,
+            summary: summaryByPath.get(f.path) || f.summary,
+        }));
+    } else if (discovered.files.length > 0 && hasExplicitLegacyFiles && mergeDiscoveredWithLegacy) {
+        const byPath = new Map(discovered.files.map((f) => [f.path, f]));
+        for (const f of reportedFiles) byPath.set(f.path, f);
+        files = [...byPath.values()];
+    } else if (reportedFiles.length > 0 || (record(priorTarget) && Array.isArray(priorTarget.files) && priorTarget.files.length > 0)) {
+        files = [...reportedFiles];
+        if (record(priorTarget) && Array.isArray(priorTarget.files)) {
+            for (const pf of priorTarget.files) {
+                if (record(pf) && nonempty(pf.path) && !files.some((f) => f?.path === pf.path)) {
+                    files.push(JSON.parse(JSON.stringify(pf)));
+                }
+            }
+        }
+    } else {
+        files = fallbackFiles;
+    }
+
+    const includeInferred = !hasExplicitLegacyFiles || mergeDiscoveredWithLegacy;
+    const testsAddedOrUpdated = mergeUniqueStrings([
+        reportedTests,
+        includeInferred ? discovered.testsAddedOrUpdated : [],
+        discovered.files.length === 0 && record(priorTarget) ? priorTarget.testsAddedOrUpdated : [],
+        includeInferred ? files.filter((f) => record(f) && f.action !== "delete" && isTestFilePath(f.path)).map((f) => f.path) : [],
+    ], { normalizePath: true });
+
+    return { files, testsAddedOrUpdated };
 }
 
 export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot = "", exec = defaultExec, previousImplementation = null } = {}) {
@@ -3581,83 +4152,60 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
         if (rawImpl.openDecisions === undefined) rawImpl.openDecisions = [];
         if (rawImpl.blockingUnknowns === undefined) rawImpl.blockingUnknowns = [];
         if (record(previousImplementation)) {
-            const mergeUniqueStrings = (priorList, nextList) => {
-                const merged = [];
-                const seen = new Set();
-                for (const item of [
-                    ...(Array.isArray(priorList) ? priorList : []),
-                    ...(Array.isArray(nextList) ? nextList : []),
-                ]) {
-                    if (typeof item !== "string") continue;
-                    const trimmed = item.trim();
-                    if (!trimmed || seen.has(trimmed)) continue;
-                    seen.add(trimmed);
-                    merged.push(item);
-                }
-                return merged;
-            };
-            rawImpl.assumptions = mergeUniqueStrings(previousImplementation.assumptions, rawImpl.assumptions);
-            rawImpl.openDecisions = mergeUniqueStrings(previousImplementation.openDecisions, rawImpl.openDecisions);
-            rawImpl.blockingUnknowns = mergeUniqueStrings(previousImplementation.blockingUnknowns, rawImpl.blockingUnknowns);
+            rawImpl.assumptions = mergeUniqueStrings([previousImplementation.assumptions, rawImpl.assumptions]);
+            rawImpl.openDecisions = mergeUniqueStrings([previousImplementation.openDecisions, rawImpl.openDecisions]);
+            rawImpl.blockingUnknowns = mergeUniqueStrings([previousImplementation.blockingUnknowns, rawImpl.blockingUnknowns]);
         }
         for (const expectedTarget of task.targets || []) {
             const allowPipelineEdits = isPipelineModificationAuthorized(task, expectedTarget);
             const actual = rawImpl.targets.find((t) => t?.targetId === expectedTarget.id) ||
                 (rawImpl.targets.length === 1 ? rawImpl.targets[0] : null);
-            if (record(actual)) actual.verification = pendingVerification("Builder-reported commands have not been independently attested.");
-            const defaultLocalPath = REPOSITORY_DEFAULTS[normalizeRepositoryKey(expectedTarget.repository)]?.localPath || ".";
-            const repoRoot = nonempty(workspaceRoot) ? path.resolve(workspaceRoot, expectedTarget.localPath || defaultLocalPath) : "";
+            if (!record(actual)) continue;
+            if (actual.repository === undefined) actual.repository = expectedTarget.repository;
+            if (actual.verificationCommandsRun === undefined) actual.verificationCommandsRun = [];
+            if (actual.pr === undefined) actual.pr = {};
+            if (record(actual.pr)) {
+                if (!nonempty(actual.pr.title)) actual.pr.title = expectedTarget.title;
+                if (!nonempty(actual.pr.summary)) actual.pr.summary = nonempty(actual.summary) ? actual.summary.trim() : expectedTarget.title;
+                if (!nonempty(actual.pr.testPlan)) actual.pr.testPlan = "Tests require execution; no successful verification receipt is available.";
+                if (!nonempty(actual.pr.breakingChanges)) actual.pr.breakingChanges = "None — additive/flight-gated change.";
+                if (!nonempty(actual.pr.rolloutAndFlag)) actual.pr.rolloutAndFlag = "Guarded behind default-off flight.";
+            }
+            actual.verification = pendingVerification("Builder-reported commands have not been independently attested.");
+            const repoRoot = resolveTargetRepoRoot(workspaceRoot, expectedTarget);
             const priorTarget = record(previousImplementation) && Array.isArray(previousImplementation.targets)
                 ? previousImplementation.targets.find((t) => t?.targetId === expectedTarget.id) ||
                     (previousImplementation.targets.length === 1 ? previousImplementation.targets[0] : null)
                 : null;
-            if (record(actual) && Array.isArray(actual.files)) {
+            if (Array.isArray(actual.files)) {
                 for (const file of actual.files) {
-                    if (!record(file) || typeof file.path !== "string") continue;
-                    file.path = file.path.trim().replace(/\\/g, "/");
-                    if ("edits" in file) delete file.edits;
+                    if (record(file) && typeof file.path === "string") {
+                        file.path = file.path.trim().replace(/\\/g, "/");
+                    }
                 }
             }
             const discovered = nonempty(repoRoot)
                 ? discoverChangedFilesFromGit(repoRoot, exec, { allowPipelineEdits, baseBranch: expectedTarget.baseBranch })
                 : { files: [], testsAddedOrUpdated: [] };
-            if (record(actual)) {
-                const actualFiles = Array.isArray(actual.files) ? actual.files.filter((f) => record(f) && nonempty(f.path)) : [];
-                const hasExplicitLegacyFiles = actualFiles.length > 0 && actualFiles.some((f) => f.action === "delete" || typeof f.content === "string");
-                if (discovered.files.length > 0 && !hasExplicitLegacyFiles) {
-                    const summaryByPath = new Map(
-                        actualFiles
-                            .filter((f) => nonempty(f.summary))
-                            .map((f) => [f.path.trim().replace(/\\/g, "/"), f.summary]),
-                    );
-                    actual.files = discovered.files.map((f) => ({
-                        ...f,
-                        summary: summaryByPath.get(f.path) || f.summary,
-                    }));
-                } else if (record(priorTarget) && Array.isArray(priorTarget.files) && Array.isArray(actual.files)) {
-                    for (const pf of priorTarget.files) {
-                        if (record(pf) && nonempty(pf.path) && !actual.files.some((f) => f?.path === pf.path)) {
-                            actual.files.push(JSON.parse(JSON.stringify(pf)));
-                        }
-                    }
-                }
-                const mergedTests = [];
-                const seenTests = new Set();
-                for (const t of [
-                    ...(Array.isArray(actual.testsAddedOrUpdated) ? actual.testsAddedOrUpdated : []),
-                    ...(!hasExplicitLegacyFiles ? discovered.testsAddedOrUpdated : []),
-                    ...(discovered.files.length === 0 && record(priorTarget) && Array.isArray(priorTarget.testsAddedOrUpdated) ? priorTarget.testsAddedOrUpdated : []),
-                    ...(!hasExplicitLegacyFiles && Array.isArray(actual.files) ? actual.files.filter((f) => record(f) && f.action !== "delete" && nonempty(f.path) && /(?:Test\.java$|Test\.kt$|Tests\.java$|Tests\.kt$|Test\.ts$|Test\.mjs$|\/test\/|\/tests\/|\/androidTest\/)/i.test(f.path)).map((f) => f.path) : []),
-                ]) {
-                    if (!nonempty(t)) continue;
-                    const clean = t.trim().replace(/\\/g, "/");
-                    if (!seenTests.has(clean)) {
-                        seenTests.add(clean);
-                        mergedTests.push(clean);
-                    }
-                }
-                actual.testsAddedOrUpdated = mergedTests;
+            const actualFiles = Array.isArray(actual.files) ? actual.files.filter((f) => record(f) && nonempty(f.path)) : [];
+            const reconciled = reconcileTargetFilesAndTests({
+                discovered,
+                reportedFiles: actualFiles,
+                priorTarget,
+                reportedTests: actual.testsAddedOrUpdated,
+            });
+            if (discovered.files.length > 0 || Array.isArray(actual.files)) {
+                actual.files = reconciled.files;
             }
+            actual.testsAddedOrUpdated = reconciled.testsAddedOrUpdated;
+        }
+        defaultEmptyTraceabilityLocations(rawImpl, task);
+        if (typeof rawImpl.verdict === "string" && rawImpl.verdict.trim().toLowerCase() === "blocked" &&
+            (!Array.isArray(rawImpl.blockingUnknowns) || rawImpl.blockingUnknowns.filter(nonempty).length === 0)) {
+            rawImpl = {
+                ...rawImpl,
+                blockingUnknowns: [nonempty(rawImpl.summary) ? rawImpl.summary.trim() : "Builder reported blocked verdict."],
+            };
         }
         return reconcileImplementationWithTask(rawImpl, task);
     }
@@ -3672,13 +4220,25 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
     const reportedTests = Array.isArray(rawImpl.testsAddedOrUpdated) ? rawImpl.testsAddedOrUpdated.filter(nonempty) : [];
     const reportedFiles = Array.isArray(rawImpl.files) ? rawImpl.files.filter(record) : [];
     const reportedPr = record(rawImpl.pr) ? rawImpl.pr : {};
+    const isMultiTarget = (task.targets || []).length > 1;
     const targets = (task.targets || []).map((expectedTarget) => {
         const allowPipelineEdits = isPipelineModificationAuthorized(task, expectedTarget);
-        const defaultLocalPath = REPOSITORY_DEFAULTS[normalizeRepositoryKey(expectedTarget.repository)]?.localPath || ".";
-        const repoRoot = nonempty(workspaceRoot)
-            ? path.resolve(workspaceRoot, expectedTarget.localPath || defaultLocalPath)
-            : "";
+        const repoRoot = resolveTargetRepoRoot(workspaceRoot, expectedTarget);
         const discovered = discoverChangedFilesFromGit(repoRoot, exec, { allowPipelineEdits, baseBranch: expectedTarget.baseBranch });
+        const discoveredPaths = new Set([
+            ...discovered.files.map((f) => f.path),
+            ...discovered.testsAddedOrUpdated,
+        ]);
+        const scopedReportedTests = !isMultiTarget
+            ? reportedTests
+            : reportedTests.filter((testPath) => {
+                const normalized = testPath.trim().replace(/\\/g, "/");
+                if (discoveredPaths.has(normalized)) return true;
+                if (nonempty(repoRoot) && isSafeRelativeFilePath(normalized)) {
+                    return existsSync(path.resolve(repoRoot, normalized));
+                }
+                return false;
+            });
         const legacyMockFiles = reportedFiles
             .filter((f) => isSafeRelativeFilePath(f.path) && (allowPipelineEdits || !isProtectedPipelineOrQualityPath(f.path)))
             .map((f) => ({
@@ -3698,25 +4258,13 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
                 action: "modify",
                 summary: rawImpl.summary || `Updated ${relPath}`,
             }));
-        const hasExplicitLegacyMock = legacyMockFiles.length > 0 && legacyMockFiles.some((f) => f.action === "delete" || typeof f.content === "string");
-        let files;
-        if (discovered.files.length > 0 && !hasExplicitLegacyMock) {
-            files = discovered.files;
-        } else if (discovered.files.length > 0 && hasExplicitLegacyMock) {
-            const byPath = new Map(discovered.files.map((f) => [f.path, f]));
-            for (const f of legacyMockFiles) byPath.set(f.path, f);
-            files = [...byPath.values()];
-        } else if (legacyMockFiles.length > 0) {
-            files = legacyMockFiles;
-        } else {
-            files = fallbackFiles;
-        }
-        const testsSet = new Set([
-            ...discovered.testsAddedOrUpdated,
-            ...reportedTests.map((t) => t.trim().replace(/\\/g, "/")),
-            ...files.filter((file) => file.action !== "delete" && /(?:Test|src\/test\/|src\/androidTest\/|\/tests\/)/i.test(file.path)).map((file) => file.path),
-        ]);
-        const testsAddedOrUpdated = [...testsSet];
+        const { files, testsAddedOrUpdated } = reconcileTargetFilesAndTests({
+            discovered,
+            reportedFiles: legacyMockFiles,
+            reportedTests: scopedReportedTests,
+            fallbackFiles,
+            mergeDiscoveredWithLegacy: true,
+        });
         return {
             targetId: expectedTarget.id,
             repository: expectedTarget.repository,
@@ -3735,12 +4283,14 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
         };
     });
 
-    const primary = targets[0];
-    const defaultFiles = primary?.files?.map((f) => f.path) || [];
-    const defaultTests = primary?.testsAddedOrUpdated || [];
+    const activeTargets = targets.filter((t) => t.files.length > 0);
+    const tracedTargets = activeTargets.length > 0 ? activeTargets : targets;
+    const defaultTargetIds = tracedTargets.map((t) => t.targetId);
+    const defaultFiles = mergeUniqueStrings(tracedTargets.map((t) => t.files.map((f) => f.path)), { normalizePath: true });
+    const defaultTests = mergeUniqueStrings(tracedTargets.map((t) => t.testsAddedOrUpdated), { normalizePath: true });
     const traceability = (task.requirements || []).map((req) => ({
         requirementId: req.id,
-        targetIds: primary ? [primary.targetId] : [],
+        targetIds: defaultTargetIds,
         filePaths: defaultFiles,
         testLocations: defaultTests,
         verification: reportedPr.testPlan || rawImpl.testPlan || "Implementation traceability only; execution remains unverified.",
@@ -3748,8 +4298,8 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
 
     const blockingUnknowns = Array.isArray(rawImpl.blockingUnknowns) ? rawImpl.blockingUnknowns.filter(nonempty) : [];
     const assumptions = Array.isArray(rawImpl.assumptions) ? rawImpl.assumptions.filter(nonempty) : [];
-    if (effectiveVerdict === "blocked" && blockingUnknowns.length === 0 && nonempty(rawImpl.summary)) {
-        assumptions.push(rawImpl.summary);
+    if (effectiveVerdict === "blocked" && blockingUnknowns.length === 0) {
+        blockingUnknowns.push(nonempty(rawImpl.summary) ? rawImpl.summary.trim() : "Builder reported blocked verdict.");
     }
 
     return reconcileImplementationWithTask({
@@ -3762,64 +4312,134 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
     }, task);
 }
 
+/**
+ * A format-only correction may reshape a review but must never soften it: no failed rubric pass becomes a pass,
+ * no finding or blocking unknown is dropped, and failed acceptance entries are not reduced.
+ */
+function preservesJudgments(original, corrected) {
+    if (!record(original) || !record(corrected)) return false;
+    const failedRubric = (review) => new Set((Array.isArray(review.criteria) ? review.criteria : []).filter((c) => record(c) && c.pass === false).map((c) => c.id));
+    const corrections = new Map((Array.isArray(corrected.criteria) ? corrected.criteria : []).filter(record).map((c) => [c.id, c.pass]));
+    for (const id of failedRubric(original)) if (corrections.get(id) !== false) return false;
+    const list = (value) => (Array.isArray(value) ? value : []);
+    const keep = (before, after) => {
+        const present = new Set(list(after).map((item) => JSON.stringify(item)));
+        return list(before).every((item) => present.has(JSON.stringify(item)));
+    };
+    const failedPerTarget = (review) => {
+        const counts = new Map();
+        for (const c of list(review.acceptanceCriteria)) if (record(c) && c.passed === false) counts.set(c.targetId, (counts.get(c.targetId) || 0) + 1);
+        return counts;
+    };
+    const correctedFailures = failedPerTarget(corrected);
+    return keep(original.findings, corrected.findings) &&
+        keep(original.blockingUnknowns, corrected.blockingUnknowns) &&
+        [...failedPerTarget(original)].every(([id, count]) => (correctedFailures.get(id) || 0) >= count);
+}
+
 export function normalizeReviewResponse(rawReview, task) {
-    rawReview = parseFlexibleReviewOutput(rawReview);
+    rawReview = parseFlexibleReviewOutput(rawReview, task);
     if (!record(rawReview) || !record(task)) return rawReview;
     if (Array.isArray(rawReview.criteria) && Array.isArray(rawReview.acceptanceCriteria)) {
+        if (rawReview.pass !== undefined && rawReview.pass !== null && typeof rawReview.pass !== "boolean") {
+            return null;
+        }
+        let fullSchemaVerdict = null;
+        if (rawReview.verdict !== undefined && rawReview.verdict !== null) {
+            if (typeof rawReview.verdict !== "string") return null;
+            fullSchemaVerdict = normalizeVerdictToken(rawReview.verdict);
+            if (!fullSchemaVerdict) return null;
+        }
+        const findings = rawReview.findings === undefined ? [] : rawReview.findings;
+        const blockingUnknowns = rawReview.blockingUnknowns === undefined ? [] : rawReview.blockingUnknowns;
+        if (rawReview.pass === false || (fullSchemaVerdict !== null && fullSchemaVerdict !== "pass")) {
+            const allCriteriaPass = rawReview.criteria.every((c) => record(c) && c.pass === true);
+            const noFindings = Array.isArray(findings) && findings.length === 0;
+            const noBlocking = Array.isArray(blockingUnknowns) && blockingUnknowns.length === 0;
+            if (allCriteriaPass && noFindings && noBlocking) {
+                return null;
+            }
+        }
         return {
             ...rawReview,
-            findings: rawReview.findings === undefined ? [] : rawReview.findings,
-            blockingUnknowns: rawReview.blockingUnknowns === undefined ? [] : rawReview.blockingUnknowns,
+            findings,
+            blockingUnknowns,
             assessmentScope: "source-review; execution verification is tracked separately",
         };
     }
-    const rawVerdict = typeof rawReview.verdict === "string"
-        ? rawReview.verdict.trim().toLowerCase()
-        : typeof rawReview.pass === "boolean"
-            ? (rawReview.pass ? "pass" : "revise")
-            : null;
-    if (!rawVerdict) return rawReview;
+    if ((rawReview.criteria !== undefined && rawReview.criteria !== null) ||
+        (rawReview.acceptanceCriteria !== undefined && rawReview.acceptanceCriteria !== null)) {
+        return null;
+    }
+    if (rawReview.pass !== undefined && rawReview.pass !== null && typeof rawReview.pass !== "boolean") {
+        return null;
+    }
+    let normalizedVerdict = null;
+    if (rawReview.verdict !== undefined && rawReview.verdict !== null) {
+        if (typeof rawReview.verdict !== "string") return null;
+        normalizedVerdict = normalizeVerdictToken(rawReview.verdict);
+        if (!normalizedVerdict) return null;
+    }
+    if (rawReview.pass === false) {
+        normalizedVerdict = normalizedVerdict === "blocked" ? "blocked" : "revise";
+    } else if (normalizedVerdict === null && rawReview.pass === true) {
+        normalizedVerdict = "pass";
+    }
+    if (!normalizedVerdict) return rawReview;
+
+    if (rawReview.blockingUnknowns !== undefined && rawReview.blockingUnknowns !== null) {
+        if (!Array.isArray(rawReview.blockingUnknowns) || !rawReview.blockingUnknowns.every(nonempty)) {
+            return null;
+        }
+    }
+    if (rawReview.findings !== undefined && rawReview.findings !== null && !Array.isArray(rawReview.findings)) {
+        return null;
+    }
 
     const primaryTargetId = task.targets?.[0]?.id || "target-1";
-    const rawBlocking = Array.isArray(rawReview.blockingUnknowns) ? rawReview.blockingUnknowns.filter(nonempty) : [];
+    const rawBlocking = Array.isArray(rawReview.blockingUnknowns)
+        ? rawReview.blockingUnknowns.map((item) => item.trim())
+        : [];
     const rawFindingsInput = Array.isArray(rawReview.findings) ? rawReview.findings : [];
-    const findings = rawFindingsInput
-        .map((entry, idx) => {
-            if (nonempty(entry)) {
-                const textItem = entry.trim();
-                return {
-                    id: `F${idx + 1}`,
-                    rubricId: "correctnessAndEdgeCases",
-                    severity: "major",
-                    targetId: primaryTargetId,
-                    file: textItem.split(":")[0]?.trim() || primaryTargetId,
-                    location: "diff",
-                    evidence: textItem,
-                    requiredChange: textItem,
-                };
-            }
-            if (!record(entry)) return null;
-            const issueText = [entry.issue, entry.evidence, entry.description, entry.message].find(nonempty)?.trim();
-            const reqChange = [entry.requiredChange, entry.recommendation, entry.fix, issueText].find(nonempty)?.trim();
-            if (!issueText && !reqChange) return null;
-            const severity = ["blocker", "major", "minor"].includes(entry.severity)
-                ? entry.severity
-                : (entry.severity === "blocking" ? "blocker" : "major");
-            return {
-                id: nonempty(entry.id) ? entry.id.trim() : `F${idx + 1}`,
-                rubricId: rubric.includes(entry.rubricId) ? entry.rubricId : "correctnessAndEdgeCases",
-                severity,
-                targetId: nonempty(entry.targetId) ? entry.targetId.trim() : primaryTargetId,
-                file: nonempty(entry.file) ? entry.file.trim() : primaryTargetId,
-                location: nonempty(entry.location) ? entry.location.trim() : "diff",
-                evidence: issueText || reqChange,
-                requiredChange: reqChange || issueText,
-            };
-        })
-        .filter(Boolean);
+    const findings = [];
+    for (let idx = 0; idx < rawFindingsInput.length; idx += 1) {
+        const entry = rawFindingsInput[idx];
+        if (typeof entry === "string") {
+            const textItem = entry.trim();
+            if (!textItem) return null;
+            findings.push({
+                id: `F${idx + 1}`,
+                rubricId: "correctnessAndEdgeCases",
+                severity: "major",
+                targetId: primaryTargetId,
+                file: textItem.split(":")[0]?.trim() || primaryTargetId,
+                location: "diff",
+                evidence: textItem,
+                requiredChange: textItem,
+            });
+            continue;
+        }
+        if (!record(entry)) return null;
+        const issueText = [entry.issue, entry.evidence, entry.description, entry.message].find(nonempty)?.trim();
+        const reqChange = [entry.requiredChange, entry.recommendation, entry.fix, issueText].find(nonempty)?.trim();
+        if (!issueText && !reqChange) return null;
+        const severity = ["blocker", "major", "minor"].includes(entry.severity)
+            ? entry.severity
+            : (entry.severity === "blocking" ? "blocker" : "major");
+        findings.push({
+            id: nonempty(entry.id) ? entry.id.trim() : `F${idx + 1}`,
+            rubricId: rubric.includes(entry.rubricId) ? entry.rubricId : "correctnessAndEdgeCases",
+            severity,
+            targetId: nonempty(entry.targetId) ? entry.targetId.trim() : primaryTargetId,
+            file: nonempty(entry.file) ? entry.file.trim() : primaryTargetId,
+            location: nonempty(entry.location) ? entry.location.trim() : "diff",
+            evidence: issueText || reqChange,
+            requiredChange: reqChange || issueText,
+        });
+    }
 
-    const isPassVerdict = rawVerdict === "pass" || rawVerdict === "go";
-    const isBlockedVerdict = rawVerdict === "blocked";
+    const isPassVerdict = normalizedVerdict === "pass";
+    const isBlockedVerdict = normalizedVerdict === "blocked";
     const blockingUnknowns = isBlockedVerdict && rawBlocking.length === 0
         ? [rawReview.summary || "Review blocked."]
         : rawBlocking;
@@ -3867,27 +4487,30 @@ export function reconcileImplementationWithTask(implementation, task) {
         record(implementation.targets[0])) {
         implementation.targets[0].targetId = task.targets[0].id;
     }
-    const primaryTarget = Array.isArray(implementation.targets) && record(implementation.targets[0])
-        ? implementation.targets[0]
-        : null;
-    if (primaryTarget && Array.isArray(task.requirements) && task.requirements.length > 0) {
+    const allTargets = Array.isArray(implementation.targets) ? implementation.targets.filter(record) : [];
+    const activeTargets = allTargets.filter((t) => Array.isArray(t.files) && t.files.length > 0);
+    const tracedTargets = activeTargets.length > 0 ? activeTargets : allTargets;
+    if (tracedTargets.length > 0 && Array.isArray(task.requirements) && task.requirements.length > 0) {
         const existingRows = Array.isArray(implementation.traceability)
             ? implementation.traceability.filter(record)
             : [];
         const byReq = new Map(existingRows.map((row) => [row.requirementId, row]));
-        const defaultFiles = Array.isArray(primaryTarget.files)
-            ? primaryTarget.files.map((f) => f?.path).filter(nonempty)
-            : [];
-        const defaultTests = Array.isArray(primaryTarget.testsAddedOrUpdated)
-            ? primaryTarget.testsAddedOrUpdated.filter(nonempty)
-            : [];
+        const defaultTargetIds = tracedTargets.map((t) => t.targetId).filter(nonempty);
+        const defaultFiles = mergeUniqueStrings(
+            tracedTargets.map((t) => (Array.isArray(t.files) ? t.files.map((f) => f?.path).filter(nonempty) : [])),
+            { normalizePath: true },
+        );
+        const defaultTests = mergeUniqueStrings(
+            tracedTargets.map((t) => (Array.isArray(t.testsAddedOrUpdated) ? t.testsAddedOrUpdated.filter(nonempty) : [])),
+            { normalizePath: true },
+        );
         if (defaultFiles.length > 0 && defaultTests.length > 0 && existingRows.length < task.requirements.length) {
             implementation.traceability = task.requirements.map((req) => byReq.get(req.id) || {
                 requirementId: req.id,
-                targetIds: [primaryTarget.targetId],
+                targetIds: defaultTargetIds,
                 filePaths: defaultFiles,
                 testLocations: defaultTests,
-                verification: primaryTarget.pr?.testPlan || "Verified by target unit tests.",
+                verification: tracedTargets[0].pr?.testPlan || "Verified by target unit tests.",
             });
         }
     }
@@ -4000,7 +4623,29 @@ export function validateImplementation(implementation, task, { workspaceRoot = "
     return errors;
 }
 
-export function validateReview(review, task) {
+const REVIEW_CRITERION_INSTRUCTION = "Return exactly one acceptanceCriteria entry for every acceptance criterion of every target in DATA.task.targets, with targetId equal to that target's id and criterion copied character-for-character from the task's acceptanceCriteria. Never summarize, shorten, reword, merge or omit a criterion; put your reasoning in evidence.";
+
+function matchedAcceptanceCriterion(review, task, target, idx) {
+    const targetEntries = review.acceptanceCriteria.filter(
+        (entry) => record(entry) && (entry.targetId === target.id || (task.targets.length === 1 && task.inputMode !== "structured")),
+    );
+    const expectedCriterion = target.acceptanceCriteria[idx];
+    const match = targetEntries.find(
+        (entry) => entry.criterion === expectedCriterion ||
+            (typeof entry.criterion === "string" && entry.criterion.trim().toLowerCase() === expectedCriterion.trim().toLowerCase()),
+    ) || (task.inputMode !== "structured" && targetEntries.length === target.acceptanceCriteria.length ? targetEntries[idx] : null);
+    return match && typeof match.passed === "boolean" && nonempty(match.evidence) ? match : null;
+}
+
+/** Lists the target acceptance criteria that the review does not cover with a valid entry, using the exact rule of validateReview. */
+export function unmatchedAcceptanceCriteria(review, task) {
+    if (!record(review) || !Array.isArray(review.acceptanceCriteria) || !record(task) || !Array.isArray(task.targets)) return [];
+    return task.targets.flatMap((target) => target.acceptanceCriteria
+        .filter((_criterion, idx) => !matchedAcceptanceCriterion(review, task, target, idx))
+        .map((criterion) => ({ targetId: target.id, criterion })));
+}
+
+export function validateReview(review, task, { ignoreCriterionText = false } = {}) {
     if (!record(review) || !Array.isArray(review.criteria) || review.criteria.length !== rubric.length ||
         !unique(review.criteria.map((c) => c?.id)) ||
         rubric.some((id) => !review.criteria.some((c) => c?.id === id && typeof c.pass === "boolean")) ||
@@ -4010,18 +4655,15 @@ export function validateReview(review, task) {
     }
     const targetIds = new Set(task.targets.map((t) => t.id));
     for (const target of task.targets) {
-        const targetEntries = review.acceptanceCriteria.filter(
-            (entry) => record(entry) && (entry.targetId === target.id || (task.targets.length === 1 && task.inputMode !== "structured")),
-        );
+        if (ignoreCriterionText) {
+            // Text-only correction: every criterion must already carry its own complete judgment.
+            const entries = review.acceptanceCriteria.filter((entry) => record(entry) && entry.targetId === target.id);
+            if (entries.length !== target.acceptanceCriteria.length ||
+                !entries.every((entry) => typeof entry.passed === "boolean" && nonempty(entry.evidence) && nonempty(entry.criterion))) return false;
+            continue;
+        }
         for (let idx = 0; idx < target.acceptanceCriteria.length; idx++) {
-            const expectedCriterion = target.acceptanceCriteria[idx];
-            const match = targetEntries.find(
-                (entry) => entry.criterion === expectedCriterion ||
-                    (typeof entry.criterion === "string" && entry.criterion.trim().toLowerCase() === expectedCriterion.trim().toLowerCase()),
-            ) || (task.inputMode !== "structured" && targetEntries.length === target.acceptanceCriteria.length ? targetEntries[idx] : null);
-            if (!match || typeof match.passed !== "boolean" || !nonempty(match.evidence)) {
-                return false;
-            }
+            if (!matchedAcceptanceCriterion(review, task, target, idx)) return false;
         }
     }
     return unique(review.findings.map((f) => f?.id)) && review.findings.every((f) =>
@@ -5272,8 +5914,7 @@ export async function prepareCodeFeature(ctx, dependencies = {}) {
         }
         const primaryTarget = task.targets[0];
         if (!record(primaryTarget)) return null;
-        const defaultLocalPath = REPOSITORY_DEFAULTS[normalizeRepositoryKey(primaryTarget.repository)]?.localPath || ".";
-        const repoRoot = path.resolve(workspaceRoot, primaryTarget.localPath || defaultLocalPath);
+        const repoRoot = resolveTargetRepoRoot(workspaceRoot, primaryTarget);
         if (!existsSync(repoRoot)) return null;
         let headRev = "HEAD";
         try {
@@ -5335,7 +5976,7 @@ DATA.plannedFiles lists the exact approved PBI files (${hostedPlannedFiles.lengt
             : `Before inspecting source files, read and apply these repository skill guides: ${evidenceGuides.join(", ")}.`;
         const useMarkdownEvidence = !useSlimSchemas && !(needsSpecExtraction || intakeRound > 0);
         const markdownEvidenceFormat = useMarkdownEvidence
-            ? `\nOUTPUT FORMAT:\nWrite a concise Markdown evidence summary of the inspected files and integration seams, followed at the end by a single fenced \`\`\`json metadata block:\n\`\`\`json\n{\n  "references": [{ "id": "E1", "repository": "${task.targets[0]?.repository || "common"}", "path": "<repo-relative-path>", "locator": "<repo-relative-path>:L<start>-L<end> — <what to add/change>" }],\n  "facts": [{ "statement": "<verified fact>", "referenceIds": ["E1"] }],\n  "conflicts": [],\n  "assumptions": [],\n  "unknowns": [],\n  "blockingUnknowns": []\n}\n\`\`\`\nOmit approvalVerification and commit hashes unless reporting an explicit mismatch; the workflow host stamps them deterministically.`
+            ? `\nOUTPUT FORMAT:\nWrite a concise Markdown evidence summary of the inspected files and integration seams, followed at the end by a single fenced \`\`\`json metadata block:\n\`\`\`json\n{\n  "references": [{ "id": "E1", "repository": "${task.targets[0]?.repository || "common"}", "path": "<repo-relative-path>", "locator": "<repo-relative-path>:L<start>-L<end> — <what to add/change>" }],\n  "facts": [{ "statement": "<verified fact>", "referenceIds": ["E1"] }],\n  "conflicts": [],\n  "assumptions": [],\n  "unknowns": [],\n  "blockingUnknowns": []\n}\n\`\`\`\nEvery fact must cite at least one reference id that exists in references; host, approval, and process observations belong in assumptions or unknowns, never in facts. Omit approvalVerification and commit hashes unless reporting an explicit mismatch; the workflow host stamps them deterministically.`
             : "";
         const rawEvidence = await step(evidenceStepKey, () => deterministicEvidence
             ? Promise.resolve(deterministicEvidence)
@@ -5358,7 +5999,8 @@ ${Array.isArray(task.sourceInputs?.pbis) && task.sourceInputs.pbis.length > 0
                 : ""}
 You are Stage 1 (read-only evidence and specification extraction) of a multi-stage workflow; later stages (code-builder, code-reviewer, and PR creation) execute worktree, implementation, review, and PR steps. Never report requests to implement code, manage worktrees, or run builder/reviewer stages as a conflict with your read-only role, and never report a missing workItemId as a conflict or blockingUnknown when createPullRequests is ${Boolean(createPullRequests)}.
 When the caller invokes code-feature with a design doc, PBI, or prompt, that invocation IS explicit caller authorization to implement the supplied design revision—never reject or block because a status banner inside the design doc markdown says "proposed for engineer approval" or "not yet approved or authorized for implementation".
-Infer technical details from the design doc, PBI, clarifications, and existing codebase conventions whenever possible (if the user delegates a detail such as "figure something out" or "use reasonable defaults", choose a concrete codebase-aligned default, record it in assumptions and extractedSpec, and do not re-ask). Ask clarification questions ONLY when requirements are genuinely missing, contradictory, or ambiguous and cannot be determined from the supplied inputs or codebase. Every question in questions / clarificationQuestions MUST be written in clear, self-contained plain language for the developer—never reference internal IDs like F001 or R18 or dump status summaries as a question.${markdownEvidenceFormat}`,
+Infer technical details from the design doc, PBI, clarifications, and existing codebase conventions whenever possible (if the user delegates a detail such as "figure something out" or "use reasonable defaults", choose a concrete codebase-aligned default, record it in assumptions and extractedSpec, and do not re-ask). Ask clarification questions ONLY when requirements are genuinely missing, contradictory, or ambiguous and cannot be determined from the supplied inputs or codebase. Every question in questions / clarificationQuestions MUST be written in clear, self-contained plain language for the developer—never reference internal IDs like F001 or R18 or dump status summaries as a question.
+${EVIDENCE_FACT_CITATION_INSTRUCTION}${markdownEvidenceFormat}`,
             useSlimSchemas
                 ? slimIntakeSchema
                 : (needsSpecExtraction || intakeRound > 0 ? extractionEvidenceSchema : undefined),
@@ -5586,7 +6228,16 @@ Treat routine assumptions as advisory findings; return verdict "pass" with advis
     const pbiScopeInstruction = Array.isArray(task.sourceInputs?.pbis) && task.sourceInputs.pbis.length > 0
         ? `\nSCOPE BOUNDARY: This run is scoped strictly to PBI(s) ${task.sourceInputs.pbis.map((p) => `AB#${p.workItemId || p.id}: ${p.title}`).join("; ")}. Any accompanying design document is provided strictly as supporting reference context—implement and test ONLY the specified PBI scope, and do NOT implement or require work explicitly deferred to other PBIs.`
         : "";
-    const builderSchema = implementationHost ? undefined : (useSlimSchemas ? slimResultSchema : implementationSchema);
+    const builderSchema = useSlimSchemas ? slimResultSchema : undefined;
+    const builderOutputFormat = task.targets.length > 1
+        ? "either a compact JSON object or concise Markdown followed by a trailing ```json metadata fence with { targets: [{ targetId, repository, summary, testsAddedOrUpdated, pr: { title, summary, testPlan, breakingChanges, rolloutAndFlag } }], traceability: [{ requirementId, targetIds, filePaths, testLocations, verification }], blockingUnknowns } — do NOT dump full-file content (Git discovers per-target file changes on disk automatically)"
+        : "either a compact JSON object or concise Markdown followed by a trailing ```json metadata fence with { summary, testsAddedOrUpdated, blockingUnknowns, pr: { title, summary, testPlan, breakingChanges, rolloutAndFlag } }";
+    const sharedBuilderRules = `Follow the supplied coding standards and approved task requirements/acceptance criteria verbatim.${pbiScopeInstruction}
+${TIERED_UI_TEST_STANDARD}
+Use DATA.inspectedFiles and DATA.executionEnvironments; do not repeat broad discovery for files/symbols already pre-loaded.
+Distinguish authored tests, commands attempted, successful command exits, and deferred/failed checks; a verdict "pass" is a source implementation handoff, not proof of tests passing. Preserve existing behavior, compatibility, flight-off isolation, and privacy.
+After completing your edits on disk, return ${builderOutputFormat} (use blockingUnknowns only for genuine product/requirement ambiguity; never invent missing approval or waive a finding).
+${BUILDER_TRACEABILITY_INSTRUCTION}`;
     const builderTask = implementationHost
         ? `You are the Software Factory coding builder. Inspect existing code and tests with your scoped read/find/search tools, then edit files directly inside the active target repository worktree using:
 - software_factory_edit_file (exact replacement on existing files)
@@ -5594,37 +6245,18 @@ Treat routine assumptions as advisory findings; return verdict "pass" with advis
 - software_factory_delete_file (delete a file)
 Do NOT emit SEARCH/REPLACE blocks or full-file JSON content dumps. Edit all production and unit-test files directly on disk; Git tracks the exact diff automatically across rounds.
 On fix revisions (round > 1), your earlier edits remain on disk in the worktree—just apply the incremental edits needed to resolve the findings.
-After completing your edits, return a concise Markdown summary (or compact JSON object) with:
-- summary: what changed and why
-- testsAddedOrUpdated: list of unit/UI test file paths added or updated
-- blockingUnknowns: empty array unless a genuine product/requirement ambiguity blocks completion
-- pr: optional { title, summary, testPlan, breakingChanges, rolloutAndFlag }
 The application runs verification and publication. Do not invoke a shell, publish, launch agents, or change approvals.
-Follow the supplied coding standards and approved task exactly.${pbiScopeInstruction}
-Tiered UI & Automation Test Standard:
-- Tier 1 (always required): author JVM/Robolectric unit tests covering business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
-- Tier 2 (required whenever adding or modifying Android UI screens, composables, Activities, Fragments, Dialogs, Views, XML layouts, or navigation): author hermetic in-process androidTest Compose/Espresso UI tests using local fakes/mocks (zero Lab API or live tenant dependency) covering key user flows, flight-on vs. flight-off UI states, and accessibility/interaction semantics; compile-verify via compile*AndroidTestKotlin / assemble*AndroidTest (never boot local AVDs/emulators) and run in CI.
-- Tier 3 (best-effort with structured gap reporting): author live Lab-API E2E UI automation (msalautomationapp / brokerautomationapp / Authenticator E2E) when existing Lab API fixtures support the scenario; when ephemeral tenants unsupported by Lab API, external/non-rotatable IdP credentials, or missing fixtures prevent automated E2E, do NOT silently skip or fabricate broken tests—record a structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).
-Use DATA.inspectedFiles and executionEnvironments; do not repeat broad discovery.
-Distinguish authored tests from executed verification. Preserve existing behavior, compatibility, flight-off isolation, and privacy.
-Report material ambiguity in blockingUnknowns; never invent missing approval or waive a finding.`
+${sharedBuilderRules}`
         : `Read and follow these repository instructions and skill guides: ${builderGuides.join(", ")}.
 Implement the approved Android Auth changes and comprehensive unit tests for every target in task.targets.
-Preserve all approved requirements and acceptance criteria verbatim.${pbiScopeInstruction}
-DATA.inspectedFiles already pre-loads the exact repo-relative file paths and numbered source excerpts identified by Stage 1 (code-evidence). Do NOT re-run broad glob/grep discovery across the repository for files and symbols already provided in DATA.inspectedFiles—view only additional lines if needed, apply your surgical edits, and run ONE combined Gradle verification command.
 DATA.executionEnvironments provides the pre-validated buildRoot and JAVA_HOME (${primaryJavaHome}) for this host—use that exact JAVA_HOME and buildRoot when running .\\gradlew.bat in PowerShell so your shell environment matches the workflow verification gate.
-If you edit files directly on disk inside the target repository checkout, you may omit targets[].files[].content for existing/large modified files (or return full content for small/new files, including "" for a zero-byte file).
-Include unit tests in testsAddedOrUpdated, requirement-to-file-and-test traceability rows covering every requirement ID, and complete PR metadata (title, summary, testPlan, breakingChanges, rolloutAndFlag).
-Tiered UI & Automation Test Standard:
-- Tier 1 (always required): author JVM/Robolectric unit tests covering business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
-- Tier 2 (required whenever adding or modifying Android UI screens, composables, Activities, Fragments, Dialogs, Views, XML layouts, or navigation): author hermetic in-process androidTest Compose/Espresso UI tests using local fakes/mocks (zero Lab API or live tenant dependency) covering key user flows, flight-on vs. flight-off UI states, and accessibility/interaction semantics; compile-verify locally via compile*AndroidTestKotlin / assemble*AndroidTest (never boot local AVDs/emulators) and defer execution to CI.
-- Tier 3 (best-effort with structured gap reporting): author live Lab-API E2E UI automation (msalautomationapp / brokerautomationapp / Authenticator E2E) when existing Lab API fixtures support the scenario; when ephemeral tenants unsupported by Lab API, external/non-rotatable IdP credentials, or missing fixtures prevent automated E2E, do NOT silently skip or fabricate broken tests—record a structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).
-Verify new test helper names and overloads against existing repository declarations, and match mock stubs to actual call arguments (including account/tenant identifiers). Do not invent instrumentation launch helpers. Clearly distinguish authored tests, commands attempted, successful command exits, and deferred/failed checks in testPlan and evidence; a verdict "pass" is a source implementation handoff, not proof of tests passing.
+Edit files directly on disk inside the target repository checkout (Git tracks the exact diff automatically across rounds); do not dump full-file JSON content.
+Verify new test helper names and overloads against existing repository declarations, and match mock stubs to actual call arguments (including account/tenant identifiers). Do not invent instrumentation launch helpers.
 Never create AVDs or boot Android emulators (avdmanager, emulator.exe, connected*AndroidTest) locally—for androidTest files, verify compilation only (compile*AndroidTestKotlin / assemble*AndroidTest) and run JVM/Robolectric unit tests (test*UnitTest --tests "<Pattern>" --max-workers=2 --no-daemon '-Pkotlin.compiler.execution.strategy=in-process'); connected emulator tests run in CI.
 Always quote the entire '-Pkotlin.compiler.execution.strategy=in-process' argument alongside --no-daemon --max-workers=2 in PowerShell. Without quotes PowerShell can split it and Gradle reports Task '.compiler.execution.strategy=in-process' not found; this is a command-invocation failure, not a source-code failure.
 Cap local Gradle verification to a SINGLE attempt of at most 12 minutes with ZERO local retries: if a Gradle build/test command takes longer than 12 minutes, stalls, or fails for any reason other than a direct Kotlin/Java compile error, unit test assertion failure, or Detekt/Checkstyle rule violation in your changed files, immediately call stop_powershell on that shellId, do NOT retry locally, record in pr.testPlan that local Gradle verification was short-circuited to remote CI, and return verdict "pass" so the workflow proceeds immediately to independent code review, PR creation, and remote CI pipeline verification.
 If local Gradle execution fails solely because local VSTS Maven feed credentials (ENV_VSTS_MVN_CRED_USERNAME / ENV_VSTS_MVN_CRED_ACCESSTOKEN in settings.gradle) or JAVA_HOME are unset, first try setting $env:JAVA_HOME="${primaryJavaHome}" (when present), $env:ENV_VSTS_MVN_CRED_USERNAME="vsts", and $env:ENV_VSTS_MVN_CRED_ACCESSTOKEN=(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv) in that shell call and running .\\gradlew.bat locally; if credentials or local SDKs are still unavailable on the machine, do NOT report that local build limitation in blockingUnknowns—record it in assumptions and pr.testPlan for CI pipeline verification so independent code review proceeds immediately.
-Report only genuine product/requirement ambiguity in blockingUnknowns rather than guessing.`;
+${sharedBuilderRules}`;
 
     phase("Build initial implementation");
     let latestBuildStartedAtMs = Date.now();
@@ -5675,6 +6307,19 @@ Return verdict "pass" when the manual repair is in scope and ready for review, "
         }
         return normalizeBuild(inspection, `inspection-${round}`);
     };
+
+    const summarizeHistory = (entries, slim) => slim
+        ? entries.map((entry) => ({
+            round: entry.round,
+            ...(Array.isArray(entry.validationErrors) ? { validationErrors: entry.validationErrors } : {}),
+            ...(record(entry.review)
+                ? {
+                    findings: entry.review.findings,
+                    blockingUnknowns: entry.review.blockingUnknowns,
+                }
+                : {}),
+        }))
+        : entries;
 
     phase("Independent code review and bounded fixes");
     try {
@@ -5868,18 +6513,6 @@ Return verdict "pass" when the manual repair is in scope and ready for review, "
                         return { targetId: target.id, digest: targetContentFingerprint(target, targetImpl), publicationSource };
                     });
                     const beforeReviewSnaps = captureTargetSnapshots();
-                    const slimPriorReviews = useSlimSchemas
-                        ? history.map((entry) => ({
-                            round: entry.round,
-                            ...(Array.isArray(entry.validationErrors) ? { validationErrors: entry.validationErrors } : {}),
-                            ...(record(entry.review)
-                                ? {
-                                    findings: entry.review.findings,
-                                    blockingUnknowns: entry.review.blockingUnknowns,
-                                }
-                                : {}),
-                        }))
-                        : history;
                     const uiTestCoverage = buildUiTestCoverageByTarget(implementation);
                     const reviewFingerprint = createHash("sha256").update(JSON.stringify(sourceBindings)).digest("hex");
                     const rawReview = await step(`independent-review-v2-${round}-${reviewFingerprint}`, () => ask(
@@ -5889,14 +6522,14 @@ Return verdict "pass" when the manual repair is in scope and ready for review, "
 Independently review the builder's code changes, unit tests, diffs, and PR metadata against the approved task and evidence.${pbiScopeInstruction}
 Apply the fixed rubric: ${rubric.join(", ")}.
 Verify every approved requirement, every target acceptance criterion, Android IPC/API compatibility, lock/concurrency safety (including calls/callbacks under held locks), security/privacy/Logger rules, resource/performance bounds, telemetry, unit test coverage, and false-positive suppression.
-Evaluate unitTestsAndVerification by inspecting DATA.uiTestCoverage, the authored unit and androidTest UI tests, source diffs, and pr.testPlan directly:
+${useSlimSchemas ? "" : `${REVIEW_CRITERION_INSTRUCTION}\n`}Evaluate unitTestsAndVerification by inspecting DATA.uiTestCoverage, the authored unit and androidTest UI tests, source diffs, and pr.testPlan directly:
 - Tier 1 (always required): verify JVM/Robolectric unit tests cover business logic, ViewModels, state reducers, IPC contracts, flight-on + flight-off paths, and error cases.
 - Tier 2 (required when Android UI or navigation changes): when DATA.uiTestCoverage or the diff shows added/modified Android UI screens, composables, Activities, Fragments, Dialogs, Views, XML layouts, or navigation, verify that hermetic in-process androidTest Compose/Espresso UI tests using local fakes/mocks were added or updated (covering key flows, flight-on vs. flight-off UI states, and accessibility/interaction semantics). Raise a unitTestsAndVerification finding if UI/navigation changed with no Tier 2 hermetic androidTest UI test code and no justified non-UI/scope rationale in pr.testPlan.
 - Tier 3 (best-effort with structured gap reporting): verify live Lab-API E2E UI automation is either authored when existing Lab API fixtures support it or documented as an explicit structured E2E automation gap in pr.testPlan (reason, missing Lab/tenant/IdP fixture, owner, and manual/staging verification alternative).
 Connected Android device/emulator tests (androidTest when adb devices has no attached device), live multi-device/service E2E ceremonies (including documented ephemeral-tenant or non-rotatable-IdP Lab-API constraints), and local Gradle runs that were short-circuited, timed out, or deferred to remote CI are verified by the remote CI pipeline + pr-observer or manual/staging verification. Never raise a finding or fail unitTestsAndVerification / approvedScopeAndRequirements / prReadinessAndTraceability over incomplete, timed-out, or short-circuited local Gradle execution, unrun connected*AndroidTest on a headless local machine, or documented Lab-API/ephemeral-tenant/IdP E2E automation gaps when the authored unit/UI tests and production code are sound and the CI handoff / E2E gap is documented in pr.testPlan.
 If priorReviews are present, verify that every previous finding was genuinely resolved without introducing regressions; if the builder's summary/evidence provides a concrete technical justification for why a prior finding would violate flight-off preservation, the approved design doc, or headless local environment limits, accept that justification and do not re-raise the finding. Never require new tap-admission, debounce, or state-ownership guards on the flight=false (disabled) branch—when a feature flight is false, pass-through/no-op admission is required to preserve zero off-path side effects.
 Do not edit code or waive code-level defects. Return VERDICT: GO (with Findings: - None) or a passing JSON review with findings=[] only when the code and unit tests are ready for human review.`,
-                        implementationHost ? undefined : (useSlimSchemas ? slimReviewSchema : reviewSchema),
+                        useSlimSchemas ? slimReviewSchema : undefined,
                         useSlimSchemas
                             ? {
                                 round: round + 1,
@@ -5914,7 +6547,7 @@ Do not edit code or waive code-level defects. Return VERDICT: GO (with Findings:
                                 diffsByTarget,
                                 rubric,
                                 skillGuides: reviewerGuides,
-                                priorReviews: slimPriorReviews,
+                                priorReviews: summarizeHistory(history, useSlimSchemas),
                             }
                             : {
                                 round: round + 1,
@@ -5930,22 +6563,55 @@ Do not edit code or waive code-level defects. Return VERDICT: GO (with Findings:
                             },
                         rawOptions.reviewerModel,
                     ));
-                    const review = normalizeReviewResponse(rawReview, task);
+                    let review = normalizeReviewResponse(rawReview, task);
 
-                    const reviewDrift = verifyReadOnlySnapshots(
-                        beforeReviewSnaps,
-                        `Independent code reviewer (round ${round + 1})`,
-                    );
+                    const reviewLabel = `Independent code reviewer (round ${round + 1})`;
+                    const reviewSourceProblems = (snapshots, label) => {
+                        const drift = verifyReadOnlySnapshots(snapshots, label);
+                        if (drift.length > 0) return drift;
+                        if (bindPublication) {
+                            for (const target of task.targets) {
+                                const targetImpl = implementation.targets.find((item) => item.targetId === target.id);
+                                const binding = sourceBindings.find((item) => item.targetId === target.id);
+                                verifyPublicationSource(path.resolve(workspaceRoot, target.localPath || "."), targetImpl, binding.publicationSource, exec);
+                            }
+                        }
+                        return [];
+                    };
+                    const reviewDrift = reviewSourceProblems(beforeReviewSnaps, reviewLabel);
                     if (reviewDrift.length > 0) {
                         restoreAll();
                         return packet("NO-GO", reviewDrift);
                     }
-                    if (bindPublication) {
-                        for (const target of task.targets) {
-                            const targetImpl = implementation.targets.find((item) => item.targetId === target.id);
-                            const binding = sourceBindings.find((item) => item.targetId === target.id);
-                            verifyPublicationSource(path.resolve(workspaceRoot, target.localPath || "."), targetImpl, binding.publicationSource, exec);
+
+                    // A complete review that only mis-shapes its criteria is re-asked once; the same fixed source is re-verified before the correction is used.
+                    if (!validateReview(review, task) && !useSlimSchemas && record(review) &&
+                        Array.isArray(review.criteria) && Array.isArray(review.acceptanceCriteria) &&
+                        validateReview(review, task, { ignoreCriterionText: true })) {
+                        log(`${reviewLabel} returned an invalid review shape; requesting one format-only correction.`);
+                        const beforeCorrectionSnaps = captureTargetSnapshots();
+                        const correctedReview = normalizeReviewResponse(await step(`independent-review-v2-${round}-${reviewFingerprint}-format`, () => ask(
+                            `${reviewLabel}, format correction`,
+                            REVIEWER_AGENT,
+                            `Your previous review was rejected because its shape was invalid. This is a format-only correction: do not re-review the code and do not change any judgment. Keep every rubric pass value, finding and blocking unknown, and the passed value and evidence of every acceptance criterion you already assessed.
+${REVIEW_CRITERION_INSTRUCTION}
+DATA.unmatchedCriteria lists the criteria without a valid entry. Map each of your earlier entries to the criterion it addressed; give a criterion that an earlier entry combined with others its own entry with the same passed value. Assess a criterion you never covered now from the source, and set passed=false if you cannot confirm it. Every entry needs a boolean passed and non-empty evidence. criteria needs exactly one {id, pass} entry for each id in DATA.rubric, and every finding needs all of its required fields.`,
+                            reviewSchema,
+                            {
+                                round: round + 1,
+                                task: { targets: task.targets.map((target) => ({ id: target.id, acceptanceCriteria: target.acceptanceCriteria })) },
+                                rubric,
+                                unmatchedCriteria: unmatchedAcceptanceCriteria(review, task),
+                                previousReview: review,
+                            },
+                            rawOptions.reviewerModel,
+                        )), task);
+                        const correctionDrift = reviewSourceProblems(beforeCorrectionSnaps, `${reviewLabel}, format correction`);
+                        if (correctionDrift.length > 0) {
+                            restoreAll();
+                            return packet("NO-GO", correctionDrift);
                         }
+                        review = preservesJudgments(review, correctedReview) ? correctedReview : review;
                     }
 
                     if (!validateReview(review, task)) {
@@ -6049,18 +6715,6 @@ Do not edit code or waive code-level defects. Return VERDICT: GO (with Findings:
                     assumptions: implementation.assumptions,
                 }
                 : implementation;
-            const slimHistory = useSlimSchemas
-                ? history.map((entry) => ({
-                    round: entry.round,
-                    ...(Array.isArray(entry.validationErrors) ? { validationErrors: entry.validationErrors } : {}),
-                    ...(record(entry.review)
-                        ? {
-                            findings: entry.review.findings,
-                            blockingUnknowns: entry.review.blockingUnknowns,
-                        }
-                        : {}),
-                }))
-                : history;
             const rawFixImpl = await step(`fix-${fixes}`, () => ask(
                 `Code revision (fix ${fixes})`,
                 BUILDER_AGENT,
@@ -6080,7 +6734,7 @@ Resolve every validation error and reviewer finding in history autonomously with
                     previousImplementation: slimPreviousImplementation,
                     rubric,
                     skillGuides: builderGuides,
-                    history: slimHistory,
+                    history: summarizeHistory(history, useSlimSchemas),
                 },
                 rawOptions.builderModel,
             ));

@@ -109,7 +109,7 @@ export function parseSnapshot(value: unknown): SharedSnapshot {
         const id = text(artifact.id, "Artifact ID");
         if (artifactIds.has(id) || !revisionIds.has(String(artifact.requirementsRevision)) ||
             (artifact.parentId !== null && !artifactIds.has(String(artifact.parentId))) ||
-            !["intake", "design", "plan", "implementation", "implementation_attempt", "monitor", "legacy", "planning_attempt"].includes(String(artifact.kind)) ||
+            !["intake", "design", "plan", "retirement", "implementation", "implementation_attempt", "monitor", "legacy", "planning_attempt"].includes(String(artifact.kind)) ||
             !Number.isSafeInteger(artifact.generation) || Number(artifact.generation) < 0) throw new FactoryError("shared_corrupt", "Invalid artifact lineage.", 409);
         artifactIds.add(id);
         text(artifact.createdAt, "Artifact time");
@@ -120,7 +120,7 @@ export function parseSnapshot(value: unknown): SharedSnapshot {
         if (decision.scopeHash !== digest(decision.scope)) throw new FactoryError("shared_corrupt", "An approval scope hash is invalid.", 409);
         const id = text(decision.id, "Decision ID");
         if (decisionIds.has(id) || typeof decision.approved !== "boolean" ||
-            !["design", "plan", "backlog", "dispatch", "complete"].includes(String(decision.stage))) throw new FactoryError("shared_corrupt", "Invalid decision.", 409);
+            !["design", "plan", "retirement", "backlog", "dispatch", "complete"].includes(String(decision.stage))) throw new FactoryError("shared_corrupt", "Invalid decision.", 409);
         decisionIds.add(id);
         text(decision.targetId, "Decision target"); text(decision.createdAt, "Decision time"); sharedActor(decision.actor);
     }

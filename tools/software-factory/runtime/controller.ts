@@ -553,7 +553,7 @@ export class NativeRuntime {
             if (execution.kind !== "check") await this.shared?.assertRun(featureId, executionId);
             this.factory.assertFresh(featureId, executionId);
             if (!execution.runtimeId || !["paused", "error"].includes(execution.status)) throw new FactoryError("run_not_resumable", "Only a paused or limit/interruption-stopped native run can be resumed.", 409);
-            if ((execution.kind === "intake" || execution.kind === "design" || !this.factory.store.latest(featureId, "plan")) &&
+            if ((execution.kind === "intake" || execution.kind === "design" || !this.factory.store.basis(featureId)) &&
                 JSON.stringify(await sourcePins(this.factory)) !== JSON.stringify(execution.sourcePins)) {
                 throw new FactoryError("source_drift", "Source revisions changed while design/planning was paused. Start an explicitly reviewed successor.", 409);
             }
@@ -768,7 +768,7 @@ export class NativeRuntime {
                 }
                 if (state.schedule && new Date(state.schedule.nextAt).getTime() <= Date.now()) {
                     const currentScope = hash({
-                        requirementsRevision: feature.current.id, planId: this.factory.store.latest(feature.id, "plan")?.id || null,
+                        requirementsRevision: feature.current.id, planId: this.factory.store.basis(feature.id)?.id || null,
                         configurationId: this.factory.store.configuration()?.id || null,
                         runtimeFingerprint: runtimeFingerprint(),
                     });
