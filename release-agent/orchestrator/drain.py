@@ -1595,6 +1595,8 @@ def _drain_python_loop(
     mcp_caller: MCPCaller | None = None,
     defer_rc_report_for_ai_diagnosis: bool = False,
     interactive: bool = False,
+    skip_reconcile_keys: Optional[set[str]] = None,
+    reconciled_out: Optional[set[str]] = None,
 ):
     """Advance all eligible Python readiness checks, Python `auto` steps, `in_flight` reconciliations,
     and `requires_approval: false` notifications until quiescent."""
@@ -1607,7 +1609,7 @@ def _drain_python_loop(
         C.save_state(st, runs_root, release)
         return st, orch
 
-    reconciled_once: set[str] = set()
+    reconciled_once: set[str] = set(skip_reconcile_keys or ())
     attempted_auto_writes: set[str] = set()
     for _ in range(16):
         before = _status_map(orch)
@@ -1665,6 +1667,8 @@ def _drain_python_loop(
         after = _status_map(orch)
         if after == before:
             break
+    if reconciled_out is not None:
+        reconciled_out.update(reconciled_once)
     return st, orch
 
 
@@ -1726,7 +1730,9 @@ def run_drain(
             k: tuple(v) for k, v in (active.get("before_statuses") or {}).items()
         }
         prior_ms = int(active.get("elapsed_ms") or 0)
+        skip_reconcile_keys: set[str] = set(active.get("reconciled_steps") or ())
     else:
+        skip_reconcile_keys = set()
         if active is not None:
             # Close any interrupted provisional run so the journal never drops a slot.
             interrupted_rec = {
@@ -1765,6 +1771,7 @@ def run_drain(
         before_statuses = _status_map(orch_initial)
         prior_ms = 0
 
+    reconciled_this_pass: set[str] = set()
     st, orch = _drain_python_loop(
         runs_root,
         release,
@@ -1775,6 +1782,8 @@ def run_drain(
         mcp_caller=mcp_caller,
         defer_rc_report_for_ai_diagnosis=bool(deliver and not finalize_run),
         interactive=(trigger == "interactive"),
+        skip_reconcile_keys=skip_reconcile_keys,
+        reconciled_out=reconciled_this_pass,
     )
     elapsed_ms = prior_ms + max(1, int((_monotonic.monotonic() - t_mono_start) * 1000))
     pending_host_work = (
@@ -1796,6 +1805,7 @@ def run_drain(
             "entered": entered,
             "before_statuses": {k: list(v) for k, v in before_statuses.items()},
             "elapsed_ms": elapsed_ms,
+            "reconciled_steps": sorted(reconciled_this_pass),
         })
         return {
             "schema_version": DRAIN_SCHEMA_VERSION,

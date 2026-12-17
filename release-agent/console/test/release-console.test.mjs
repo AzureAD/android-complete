@@ -1556,6 +1556,99 @@ test('Console security & resilience: CSRF checks, report CSP, read-only ACP perm
   }
 });
 
+test('ReleaseBridge routes read-only snapshots to a dedicated read worker while a drain blocks the main worker', async () => {
+  const runsRoot = await resetScratchDir('read-lane-isolation');
+  let spawnCount = 0;
+  let releaseBlockedDrain = null;
+  let drainStarted = null;
+  const drainStartedPromise = new Promise((r) => {
+    drainStarted = r;
+  });
+
+  const fakeSpawn = () => {
+    spawnCount += 1;
+    const workerNum = spawnCount;
+    const proc = new EventEmitter();
+    proc.killed = false;
+    proc.pid = 5000 + workerNum;
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.kill = () => {
+      proc.killed = true;
+      proc.emit('close', 0);
+    };
+
+    let inBuf = '';
+    proc.stdin.setEncoding('utf8');
+    proc.stdin.on('data', (chunk) => {
+      inBuf += chunk;
+      let nl;
+      while ((nl = inBuf.indexOf('\n')) !== -1) {
+        const line = inBuf.slice(0, nl).trim();
+        inBuf = inBuf.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        if (req.method === 'ping') {
+          proc.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { ok: true, worker: workerNum } }) + '\n');
+          continue;
+        }
+        if (req.method === 'drain') {
+          drainStarted();
+          releaseBlockedDrain = () => {
+            proc.stdout.write(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { ok: true, result: { status: 'parked' }, snapshot: makeSnapshot(req.params.release), worker: workerNum },
+              }) + '\n'
+            );
+          };
+          continue;
+        }
+        proc.stdout.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: { ok: true, snapshot: makeSnapshot(req.params.release || '2026-12-07'), worker: workerNum },
+          }) + '\n'
+        );
+      }
+    });
+    return proc;
+  };
+
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => path.resolve(__dirname, '..', '..'),
+    getRunsRoot: () => runsRoot,
+    spawnImpl: fakeSpawn,
+  });
+
+  try {
+    await bridge.start({ enableWatcher: false, enableScheduler: false });
+    assert.equal(spawnCount, 1);
+
+    // Start a long-running scheduled drain on the main worker (blocks worker #1)
+    const drainPromise = bridge.call('drain', { release: '2026-12-16-hotfix', trigger: 'scheduled', deliver: true });
+    await drainStartedPromise;
+
+    // Switching to another release (`snapshot`) must NOT block behind worker #1; it spawns read worker #2 and resolves immediately.
+    const snapRes = await bridge.call('snapshot', { release: '2026-12-07' }, { emitUpdates: false });
+    assert.equal(snapRes.ok, true);
+    assert.equal(snapRes.snapshot.release_id, '2026-12-07');
+    assert.equal(snapRes.worker, 2);
+    assert.equal(spawnCount, 2);
+
+    // Release the blocked drain on worker #1 and confirm it finishes cleanly.
+    releaseBlockedDrain();
+    const drainRes = await drainPromise;
+    assert.equal(drainRes.ok, true);
+    assert.equal(drainRes.worker, 1);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
 
 
 

@@ -551,3 +551,123 @@ parameters:
     assert len(failed) == 1
     assert "Progress_Prod_5" in failed[0]["detail"]
     assert "Rollout_Prod_5" in failed[0]["detail"]
+
+
+# --------------------------------------------------------------------------- partner notification rules
+
+def test_hotfix_skips_partner_notifications_before_p3_and_uses_authenticator_template(tmp_path):
+    """Hotfix releases must not auto-send partner emails in P0–P2 (hotfix_prep, build_verify,
+    finalize), must activate partner comms only at P3 (rollout_start), and must always use
+    the Authenticator rollout template (including save_partner_note & preview)."""
+    from orchestrator import auth_rollout_email as ARE, board_view as BV, status_email as SE
+    from orchestrator.commands import console_rpc
+
+    runs_root = str(tmp_path / "runs")
+    st = _signed_hotfix_state()
+    st.versions["authenticator"] = "release/2026/12/16"
+    # Advance into P1 (build_verify) — where monthly SDK partner emails would otherwise fire.
+    for sid in ("cut_branches", "commit_changes", "trigger_rc_build"):
+        st.set_step("hotfix_prep", sid, StepState(status="done"))
+    C.save_state(st, runs_root, st.release_id)
+
+    eod_utc = datetime(2026, 12, 17, 1, 30, tzinfo=timezone.utc)  # 17:30 PT Wed
+    orch_p1 = Orchestrator(CONFIG, st, as_of=eod_utc, step_defaults={})
+    assert orch_p1.scheduling().frontier.id == "build_verify"
+
+    sdk_res = SE.evaluate_and_deliver_partner_status(
+        orch_p1,
+        waiting={"blocked_count": 0},
+        risk={"level": "normal"},
+        runs_root=runs_root,
+        config_path=CONFIG,
+        now_utc=eod_utc,
+        deliver=True,
+    )
+    assert sdk_res == {"sent": False, "due": False, "reason": "outside_active_sdk_window"}
+
+    ar_res = ARE.evaluate_and_deliver_auth_rollout_status(
+        orch_p1,
+        runs_root=runs_root,
+        config_path=CONFIG,
+        now_utc=eod_utc,
+        deliver=True,
+    )
+    assert ar_res == {"sent": False, "due": False, "reason": "outside_auth_rollout_window"}
+
+    snap_p1 = BV.build_board_snapshot(orch_p1, runs_root=runs_root, config_path=CONFIG)
+    ps_p1 = snap_p1["drain_journal"]["partner_status"]
+    assert ps_p1["active"] is False
+    assert ps_p1["status"] == "upcoming"
+    assert ps_p1["template"] == "authenticator"
+    assert "P3" in ps_p1["status_label"]
+    assert "P3" in ps_p1["when"]
+
+    # On-demand preview & save_partner_note route to Authenticator template/tracker.
+    saved = console_rpc.handle_rpc(
+        "save_partner_note",
+        {"release": st.release_id, "note": "Hotfix targets sign-in regression."},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert saved["ok"] is True
+    assert saved["snapshot"]["drain_journal"]["partner_status"]["pending_owner_note"] == "Hotfix targets sign-in regression."
+
+    preview = console_rpc.handle_rpc(
+        "send_partner_update",
+        {"release": st.release_id, "note": "Hotfix targets sign-in regression.", "preview": True},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert preview["ok"] is True
+    assert "Microsoft Authenticator Android" in preview["preview"]["subject"]
+    assert "Hotfix Release" in preview["preview"]["subject"]
+    assert "Hotfix targets sign-in regression." in preview["preview"]["html"]
+
+    # Combined SDK+Auth hotfix also skips SDK partner emails and uses the Authenticator template.
+    st_both = _signed_hotfix_state(release_id="2026-12-16-both-hotfix")
+    st_both.targets = ["sdk", "authenticator"]
+    assert SE.uses_auth_rollout_template(st_both, "build_verify") is True
+    assert SE.in_window(st_both, ["sdk_hotfix", "hotfix_prep", "build_verify", "finalize", "rollout_start"])[0] is False
+
+    # Advance through P1 (build_verify) and P2 (finalize) into P3 (rollout_start).
+    st_p3, _ = C.load_orch(runs_root, st.release_id, CONFIG)
+    for sid in ("auth_ecs", "telemetry_verify", "auth_ecs_ui", "rc_report_generate", "rc_report_notify"):
+        st_p3.set_step("build_verify", sid, StepState(status="done"))
+    st_p3.set_step("build_verify", "rc_report_gate", StepState(status="done"))
+    st_p3.gate_decisions.append({"step": "build_verify.rc_report_gate", "decision": "approved"})
+    for sid in ("cut_ri_branch", "integ_prs", "integ_prs_merged"):
+        st_p3.set_step("finalize", sid, StepState(status="done"))
+    C.save_state(st_p3, runs_root, st_p3.release_id)
+
+    orch_p3_start = Orchestrator(CONFIG, st_p3, as_of=eod_utc, step_defaults={})
+    assert orch_p3_start.scheduling().frontier.id == "rollout_start"
+    snap_p3_start = BV.build_board_snapshot(orch_p3_start, runs_root=runs_root, config_path=CONFIG)
+    assert snap_p3_start["drain_journal"]["partner_status"]["active"] is True
+    assert snap_p3_start["drain_journal"]["partner_status"]["template"] == "authenticator"
+
+    # Complete P3 (including 100% Beta promotion) -> Authenticator rollout email becomes due.
+    for sid in ("identify_auth_build", "tag_authenticator", "wiki_payload", "signoff_start", "upload_alpha", "verify_alpha_uploaded", "upload_whats_new"):
+        st_p3.set_step("rollout_start", sid, StepState(status="done"))
+    st_p3.set_step("rollout_start", "beta_play_store", StepState(status="done", completed_at=eod_utc.isoformat()))
+    C.save_state(st_p3, runs_root, st_p3.release_id)
+
+    orch_p3 = Orchestrator(CONFIG, st_p3, as_of=eod_utc, step_defaults={})
+    assert orch_p3.scheduling().frontier.id == "monitor"
+    snap_p3 = BV.build_board_snapshot(orch_p3, runs_root=runs_root, config_path=CONFIG)
+    ps_p3 = snap_p3["drain_journal"]["partner_status"]
+    assert ps_p3["active"] is True
+    assert ps_p3["status"] == "active"
+    assert ps_p3["template"] == "authenticator"
+
+    ar_p3 = ARE.evaluate_and_deliver_auth_rollout_status(
+        orch_p3,
+        runs_root=runs_root,
+        config_path=CONFIG,
+        now_utc=eod_utc,
+        deliver=False,
+    )
+    assert ar_p3["due"] is True
+    assert "Microsoft Authenticator Android" in ar_p3["subject"]
+    assert "Hotfix Release" in ar_p3["subject"]
+    assert "100% Beta" in ar_p3["subject"]
+

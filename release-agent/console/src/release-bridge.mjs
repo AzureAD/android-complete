@@ -624,6 +624,13 @@ export function parseBakeAiTriageResponse(rawText) {
  * Persistent warm bridge to `python -m orchestrator.cli console-rpc --stdio`,
  * `.release-runs/` debounced file watcher, owner-alert differ, and `07:00-19:00/2h` scheduler.
  */
+const READ_ONLY_RPC_METHODS = new Set([
+  'ping',
+  'list_releases',
+  'snapshot',
+  'get_bake_snapshot',
+]);
+
 const LONG_RUNNING_RPC_METHODS = new Set([
   'rerun_step',
   'retry_step',
@@ -688,6 +695,12 @@ export class ReleaseBridge extends EventEmitter {
     this.pending = new Map();
     this.startPromise = null;
 
+    // Dedicated read-only Python worker spawned lazily when the main worker is busy with a
+    // long-running drain/write so UI reads (`snapshot`, `list_releases`) never stall behind it.
+    this.readChild = null;
+    this.readPending = new Map();
+    this.readStartPromise = null;
+
     this.lastSnapshots = new Map();
     this.lastListReleases = null;
     this.watcher = null;
@@ -726,6 +739,22 @@ export class ReleaseBridge extends EventEmitter {
       this.activeUserActions > 0 ||
         (this.pending && this.pending.size > 0) ||
         (this.inFlightDrains && this.inFlightDrains.size > 0)
+    );
+  }
+
+  _mainWorkerBusyWithNonRead() {
+    if (!this.pending || this.pending.size === 0) return false;
+    for (const entry of this.pending.values()) {
+      if (!READ_ONLY_RPC_METHODS.has(entry.method)) return true;
+    }
+    return false;
+  }
+
+  isReleaseMutating(releaseId) {
+    if (!releaseId) return false;
+    return Boolean(
+      this.activeActionsByRelease.get(releaseId) ||
+        (this.inFlightDrains && this.inFlightDrains.has(releaseId))
     );
   }
 
@@ -921,7 +950,69 @@ export class ReleaseBridge extends EventEmitter {
     this.status = 'ready';
   }
 
-  _handleStdoutLine(line) {
+  async ensureReadWorker() {
+    if (this.rpcHandler) return;
+    if (this.readChild && !this.readChild.killed && this.readChild.stdin?.writable) {
+      return;
+    }
+    if (this.readStartPromise) {
+      return this.readStartPromise;
+    }
+    this.readStartPromise = this._spawnReadWorker().finally(() => {
+      this.readStartPromise = null;
+    });
+    return this.readStartPromise;
+  }
+
+  async _spawnReadWorker() {
+    const releaseAgentRoot = this.getReleaseAgentRoot();
+    const runsRoot = this.getRunsRoot();
+    await fs.mkdir(runsRoot, { recursive: true });
+
+    const { command, args } = resolvePythonRpcCommand({ releaseAgentRoot, runsRoot });
+    const child = this.spawnImpl(command, args, {
+      cwd: releaseAgentRoot,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: buildWorkerEnv(),
+    });
+    this.readChild = child;
+
+    let stdoutBuf = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk;
+      let nl;
+      while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        this._handleStdoutLine(line, this.readPending);
+      }
+    });
+
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', () => {});
+
+    child.on('close', (code) => {
+      if (this.readChild === child) {
+        this.readChild = null;
+        const err = new Error(`Python read-only console-rpc worker exited (code ${code})`);
+        for (const [, entry] of this.readPending) {
+          clearTimeout(entry.timer);
+          entry.reject(err);
+        }
+        this.readPending.clear();
+      }
+    });
+
+    const ping = await this._sendRawRpcOn(child, this.readPending, 'ping', {}, 15_000, { isReadLane: true });
+    if (!ping?.ok) {
+      throw new Error('Python read-only console-rpc ping failed');
+    }
+  }
+
+  _handleStdoutLine(line, pendingMap = this.pending) {
     let msg;
     try {
       msg = JSON.parse(line);
@@ -929,9 +1020,9 @@ export class ReleaseBridge extends EventEmitter {
       return;
     }
     if (msg.id === undefined) return;
-    const entry = this.pending.get(msg.id);
+    const entry = pendingMap.get(msg.id);
     if (!entry) return;
-    this.pending.delete(msg.id);
+    pendingMap.delete(msg.id);
     clearTimeout(entry.timer);
     if (msg.error) {
       entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
@@ -941,8 +1032,14 @@ export class ReleaseBridge extends EventEmitter {
   }
 
   _sendRawRpc(method, params = {}, timeoutMs = 300_000) {
-    if (!this.child || !this.child.stdin?.writable) {
-      return Promise.reject(new Error('Python console-rpc worker is not running'));
+    return this._sendRawRpcOn(this.child, this.pending, method, params, timeoutMs, { isReadLane: false });
+  }
+
+  _sendRawRpcOn(proc, pendingMap, method, params = {}, timeoutMs = 300_000, { isReadLane = false } = {}) {
+    if (!proc || !proc.stdin?.writable) {
+      return Promise.reject(
+        new Error(`Python ${isReadLane ? 'read-only ' : ''}console-rpc worker is not running`)
+      );
     }
     const id = this.nextId++;
     const startedAt = Date.now();
@@ -953,14 +1050,18 @@ export class ReleaseBridge extends EventEmitter {
       const armWatchdog = (waitMs) => {
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
-          this.pending.delete(id);
+          pendingMap.delete(id);
           reject(new Error(`Timed out waiting for console-rpc '${method}'`));
-          // Recycle the single-threaded worker ONLY when it stopped making progress,
+          // Recycle the worker ONLY when it stopped making progress,
           // so subsequent requests don't pile up behind a wedged call.
-          if (LONG_RUNNING_RPC_METHODS.has(method) && this.child) {
-            this.emitLog('warn', 'rpc', `Recycling unresponsive Python worker after '${method}' timeout`);
+          if ((LONG_RUNNING_RPC_METHODS.has(method) || isReadLane) && proc) {
+            this.emitLog(
+              'warn',
+              'rpc',
+              `Recycling unresponsive Python ${isReadLane ? 'read-only ' : ''}worker after '${method}' timeout`
+            );
             try {
-              this.child.kill();
+              proc.kill();
             } catch {}
           }
         }, waitMs);
@@ -972,8 +1073,8 @@ export class ReleaseBridge extends EventEmitter {
         }
       };
       armWatchdog(timeoutMs);
-      this.pending.set(id, { resolve, reject, get timer() { return timer; }, method, startedAt, resetWatchdog });
-      this.child.stdin.write(line);
+      pendingMap.set(id, { resolve, reject, get timer() { return timer; }, method, startedAt, resetWatchdog });
+      proc.stdin.write(line);
     });
   }
 
@@ -1003,8 +1104,19 @@ export class ReleaseBridge extends EventEmitter {
     if (this.rpcHandler) {
       return this.rpcHandler(method, params);
     }
-    await this.ensureWorker();
-    const timeoutMs = LONG_RUNNING_RPC_METHODS.has(method) ? 600_000 : 300_000;
+    const isReadOnly = READ_ONLY_RPC_METHODS.has(method);
+    const useReadLane =
+      isReadOnly &&
+      (this._mainWorkerBusyWithNonRead() ||
+        Boolean(this.readChild && !this.readChild.killed && this.readChild.stdin?.writable) ||
+        Boolean(this.readStartPromise));
+
+    if (useReadLane) {
+      await this.ensureReadWorker();
+    } else {
+      await this.ensureWorker();
+    }
+    const timeoutMs = LONG_RUNNING_RPC_METHODS.has(method) ? 600_000 : isReadOnly ? 30_000 : 300_000;
     const noisy = method === 'ping' || method === 'list_releases' || method === 'snapshot';
     const targetTag =
       params?.phase && params?.step
@@ -1015,7 +1127,7 @@ export class ReleaseBridge extends EventEmitter {
     const t0 = Date.now();
     if (!noisy) {
       const activeHead = this.pending.size > 0 ? this.pending.values().next().value : null;
-      if (activeHead) {
+      if (!useReadLane && activeHead) {
         const activeSecs = (((Date.now() - (activeHead.startedAt || t0)) / 1000) || 0).toFixed(0);
         this.emitLog(
           'info',
@@ -1036,7 +1148,9 @@ export class ReleaseBridge extends EventEmitter {
       heartbeat.unref?.();
     }
     try {
-      const out = await this._sendRawRpc(method, params, timeoutMs);
+      const out = useReadLane
+        ? await this._sendRawRpcOn(this.readChild, this.readPending, method, params, timeoutMs, { isReadLane: true })
+        : await this._sendRawRpc(method, params, timeoutMs);
       if (heartbeat) clearInterval(heartbeat);
       if (!noisy) {
         const secs = ((Date.now() - t0) / 1000).toFixed(1);
@@ -1061,8 +1175,11 @@ export class ReleaseBridge extends EventEmitter {
         this.emitLog('error', 'rpc', `Failed ${method}${targetTag} (${secs}s)`, err?.message || String(err));
       }
       // Auto-restart once transparently if the worker exited between calls
-      const isReadOnly = method === 'ping' || method === 'list_releases' || method === 'snapshot';
-      if (!this.child && isReadOnly) {
+      if (useReadLane && !this.readChild && isReadOnly) {
+        await this.ensureReadWorker();
+        return this._sendRawRpcOn(this.readChild, this.readPending, method, params, timeoutMs, { isReadLane: true });
+      }
+      if (!useReadLane && !this.child && isReadOnly) {
         await this.ensureWorker();
         return this._sendRawRpc(method, params, timeoutMs);
       }
@@ -2136,31 +2253,46 @@ export class ReleaseBridge extends EventEmitter {
     }
   }
 
+  _killProc(proc) {
+    if (!proc) return;
+    try {
+      proc.stdin.end();
+    } catch {}
+    if (process.platform === 'win32' && Number.isInteger(proc.pid) && proc.pid > 0) {
+      try {
+        spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+          timeout: 5000,
+        });
+      } catch {}
+    }
+    try {
+      proc.kill();
+    } catch {}
+  }
+
   async stopWorker() {
     if (this.child) {
       const proc = this.child;
       this.child = null;
-      try {
-        proc.stdin.end();
-      } catch {}
-      if (process.platform === 'win32' && Number.isInteger(proc.pid) && proc.pid > 0) {
-        try {
-          spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
-            windowsHide: true,
-            stdio: 'ignore',
-            timeout: 5000,
-          });
-        } catch {}
-      }
-      try {
-        proc.kill();
-      } catch {}
+      this._killProc(proc);
+    }
+    if (this.readChild) {
+      const rproc = this.readChild;
+      this.readChild = null;
+      this._killProc(rproc);
     }
     for (const [, entry] of this.pending) {
       clearTimeout(entry.timer);
       entry.reject(new Error('Release bridge stopped'));
     }
     this.pending.clear();
+    for (const [, entry] of this.readPending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('Release bridge stopped'));
+    }
+    this.readPending.clear();
     this.status = this.rpcHandler ? 'ready' : 'stopped';
   }
 

@@ -600,8 +600,33 @@ def current_status_line(state, phase_order, ms, *, stage: str = "daily", ccd_lon
 
 # ---- window ---------------------------------------------------------------
 
+def uses_auth_rollout_template(state, frontier_id: Optional[str] = None) -> bool:
+    """True when partner status comms use the Authenticator Rollout template (`auth_rollout_email`).
+
+    Always true for hotfix releases (no SDK partner comms; partner notifications begin at
+    `rollout_start` / P3 using the Authenticator template), Authenticator-only runs, and
+    monthly releases once they reach `rollout_start` / `monitor` / `partner` / `cleanup`
+    or complete `finalize.final_status_email`.
+    """
+    from orchestrator import auth_rollout_email as ARE
+
+    is_hotfix = getattr(state, "release_kind", "monthly") == "hotfix"
+    has_sdk = "sdk" in (getattr(state, "targets", None) or ("sdk", "authenticator"))
+    return bool(
+        is_hotfix
+        or not has_sdk
+        or frontier_id in ARE.AUTH_ROLLOUT_PHASES
+        or frontier_id == "cleanup"
+        or state.is_done("finalize", "final_status_email")
+    )
+
+
 def in_window(state, phase_order, selection=None):
-    """(bool, reason) — True while build_verify <= current phase < rollout_start."""
+    """(bool, reason) — True while build_verify <= current phase < rollout_start (monthly SDK runs)."""
+    if getattr(state, "release_kind", "monthly") == "hotfix":
+        return (False, "hotfix uses Authenticator rollout notifications starting at P3")
+    if "sdk" not in (getattr(state, "targets", None) or ("sdk", "authenticator")):
+        return (False, "Authenticator-only release uses Authenticator rollout notifications")
     frontier = selection.frontier if selection else None
     cur = frontier.id if frontier else None
     if not cur:
@@ -1042,9 +1067,9 @@ def evaluate_and_deliver_partner_status(
         not orch.gate.signed
         or state.halt
         or state.cancellation
+        or uses_auth_rollout_template(state, frontier_id)
         or frontier_id not in ("build_verify", "bug_bash", "finalize")
         or not frontier_due
-        or state.is_done("finalize", "final_status_email")
     ):
         return {"sent": False, "due": False, "reason": "outside_active_sdk_window"}
 
@@ -1279,13 +1304,7 @@ def send_partner_update_now(
     selection = orch.scheduling()
     phase_order = [p.id for p in orch.workflow.phases]
     frontier_id = selection.frontier.id if selection.frontier else "release"
-    has_sdk = "sdk" in (getattr(state, "targets", None) or ("sdk", "authenticator"))
-    if (
-        not has_sdk
-        or frontier_id in ARE.AUTH_ROLLOUT_PHASES
-        or frontier_id == "cleanup"
-        or state.is_done("finalize", "final_status_email")
-    ):
+    if uses_auth_rollout_template(state, frontier_id):
         return ARE.send_auth_rollout_update_now(
             orch,
             runs_root=runs_root,

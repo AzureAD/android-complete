@@ -927,5 +927,51 @@ def test_drain_auto_external_writes_resumes_interrupted_in_flight_execution(tmp_
     assert rec_after.execution and rec_after.execution["id"] == "exec-interrupted-1"
 
 
+def test_finalize_drain_does_not_repoll_already_reconciled_in_flight_bake_step(tmp_path, monkeypatch):
+    """When `run_drain` reconciles an `in_flight` read-only step (e.g. `monitor.bake_prod_5`) and
+    pauses for `awaiting_host_work`, `finalize_run` must NOT re-execute that same step a second time."""
+    from orchestrator import cli_common as C, drain as D, environment as env_mod
+    from orchestrator.outcomes import InProgress
+    from orchestrator.state import ReleaseState, StepState
+    from steps.monitor import bake_prod_5
+
+    rid = "2026-12-07"
+    st = ReleaseState(
+        release_id=rid,
+        ccd="2026-12-07",
+        timezone="UTC",
+        owner_email="owner@example.test",
+    )
+    _active_phase(st, "monitor")
+    for sid in ("bake_beta", "prod_5_play_store"):
+        st.set_step("monitor", sid, StepState(status="done"))
+    st.set_step("monitor", "bake_prod_5", StepState(status="in_flight", note="baking"))
+    C.save_state(st, str(tmp_path), rid)
+
+    bake_calls = 0
+
+    def fake_bake_build(_ctx):
+        nonlocal bake_calls
+        bake_calls += 1
+        return InProgress("bake_prod_5: baking (mocked)")
+
+    monkeypatch.setattr(env_mod, "load_step_defaults", lambda *_a, **_kw: {})
+    monkeypatch.setattr(bake_prod_5, "build_ring_bake", lambda *_a, **_kw: fake_bake_build(_a[0]))
+    monkeypatch.setattr(
+        D,
+        "_collect_pending_host_work",
+        lambda *_a, **_kw: [{"scope": "bake_ai_triage", "phase": "monitor", "step_id": "bake_prod_5", "trigger_reason": "daily"}],
+    )
+
+    first = D.run_drain(str(tmp_path), rid, CONFIG, trigger="scheduled", deliver=False, as_of=date(2026, 12, 28))
+    assert first["status"] == "awaiting_host_work"
+    assert bake_calls == 1
+
+    final = D.run_drain(str(tmp_path), rid, CONFIG, trigger="scheduled", finalize_run=first["run_id"], deliver=False, as_of=date(2026, 12, 28))
+    assert final["finalized"] is True
+    assert bake_calls == 1
+
+
+
 
 

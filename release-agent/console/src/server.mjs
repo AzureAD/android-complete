@@ -282,7 +282,7 @@ export function createAppServer({
 
     // GET /api/releases
     if (req.method === 'GET' && pathname === '/api/releases') {
-      if (releases.activeUserActions > 0) {
+      if (releases.hasActiveWork?.()) {
         const cached = releases.getCachedListReleases?.();
         if (cached) {
           return sendJson(res, 200, {
@@ -358,7 +358,9 @@ export function createAppServer({
           });
         }
         const cachedDuringBusy =
-          releases.activeUserActions > 0 ? releases.getCachedSnapshot?.(requestedRelease) : null;
+          releases.isReleaseMutating?.(requestedRelease)
+            ? releases.getCachedSnapshot?.(requestedRelease)
+            : null;
         if (cachedDuringBusy) {
           writeEvent('snapshot', {
             release_id: requestedRelease,
@@ -451,7 +453,10 @@ export function createAppServer({
       const releaseId = decodeURIComponent(releaseGetMatch[1]);
       const activeAction = releases.getActiveAction?.(releaseId) || null;
       const activeBakeAiTriage = releases.getActiveBakeAiTriage?.(releaseId) || null;
-      if (releases.activeUserActions > 0) {
+      const releaseBusy = Boolean(
+        activeAction || releases.isReleaseMutating?.(releaseId)
+      );
+      if (releaseBusy) {
         const cached = releases.getCachedSnapshot?.(releaseId);
         if (cached) {
           return sendJson(res, 200, {
@@ -468,9 +473,11 @@ export function createAppServer({
       if (!data?.ok) {
         return sendJson(res, 404, { ok: false, error: data?.error || `Release '${releaseId}' not found` });
       }
+      const latestActiveAction = releases.getActiveAction?.(releaseId) || null;
       return sendJson(res, 200, {
         ...data,
-        active_action: releases.getActiveAction?.(releaseId) || null,
+        ...(latestActiveAction || releases.isReleaseMutating?.(releaseId) ? { busy: true } : {}),
+        active_action: latestActiveAction,
         active_bake_ai_triage: releases.getActiveBakeAiTriage?.(releaseId) || null,
         scheduler: releases.getSchedulerState(),
       });

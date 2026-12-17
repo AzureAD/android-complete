@@ -169,6 +169,8 @@ export class ReleasesController {
       nextSlot: '07:00',
     };
     this.activeReleaseId = null;
+    this._selectReleaseSeq = 0;
+    this._selectReleaseAbort = null;
     this.snapshot = null;
     this.selectedKey = null;
     this.activeSubTab = 'board'; // 'board' | 'rc_report' | 'comms' | 'activity'
@@ -826,12 +828,43 @@ export class ReleasesController {
   async selectRelease(releaseId, preferredKey = null) {
     if (!releaseId) return;
     const switchedRelease = this.activeReleaseId !== releaseId;
+    const reqSeq = ++this._selectReleaseSeq;
+    if (this._selectReleaseAbort) {
+      try {
+        this._selectReleaseAbort.abort();
+      } catch {}
+      this._selectReleaseAbort = null;
+    }
+
     this.activeReleaseId = releaseId;
     await kvSet('activeReleaseId', releaseId);
+    if (reqSeq !== this._selectReleaseSeq || this.activeReleaseId !== releaseId) return;
     this.renderSidebarList();
 
+    // Paint any IndexedDB cached snapshot immediately on release switch (stale-while-revalidate)
+    // so the main board switches instantaneously even if a background drain is running.
+    let paintedFromCache = false;
+    if (switchedRelease) {
+      try {
+        const cached = await getCachedSnapshot(releaseId);
+        if (reqSeq !== this._selectReleaseSeq || this.activeReleaseId !== releaseId) return;
+        if (cached && cached.release_id === releaseId) {
+          paintedFromCache = true;
+          this._applySnapshot(cached, { preserveSelection: false, preferredKey });
+        }
+      } catch {}
+      this.connectSse();
+    }
+
+    const controller = new AbortController();
+    this._selectReleaseAbort = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 15_000);
+
     try {
-      const res = await this.fetchJson(`/api/releases/${encodeURIComponent(releaseId)}`);
+      const res = await this.fetchJson(`/api/releases/${encodeURIComponent(releaseId)}`, {
+        signal: controller.signal,
+      });
+      if (reqSeq !== this._selectReleaseSeq || this.activeReleaseId !== releaseId) return;
       this.els.releasesOfflineBanner.classList.add('hidden');
       if (res.scheduler) this.scheduler = res.scheduler;
       if ('active_action' in res) {
@@ -844,27 +877,36 @@ export class ReleasesController {
       }
       if (res.snapshot && (!this.actionBusy || switchedRelease)) {
         await saveCachedSnapshot(res.snapshot);
+        if (reqSeq !== this._selectReleaseSeq || this.activeReleaseId !== releaseId) return;
         this._applySnapshot(res.snapshot, {
-          preserveSelection: !switchedRelease,
+          preserveSelection: !switchedRelease || paintedFromCache,
           preferredKey,
         });
       }
-      if (switchedRelease) {
-        this.connectSse();
-      }
     } catch (err) {
+      if (reqSeq !== this._selectReleaseSeq || this.activeReleaseId !== releaseId) return;
+      if (err?.name === 'AbortError' && this._selectReleaseAbort !== controller) return;
       const isConnErr = this._isConnectionError(err);
-      const cached = await getCachedSnapshot(releaseId);
-      if (cached) {
+      const cached = paintedFromCache ? this.snapshot : await getCachedSnapshot(releaseId);
+      if (reqSeq !== this._selectReleaseSeq || this.activeReleaseId !== releaseId) return;
+      if (cached && cached.release_id === releaseId) {
         if (isConnErr) {
           this.els.releasesOfflineBanner.classList.remove('hidden');
         } else {
-          showToast(`Refresh delayed (${err?.message || 'worker busy'}) — showing latest snapshot`, 'warn');
+          const reason = err?.name === 'AbortError' ? 'background drain busy' : (err?.message || 'worker busy');
+          showToast(`Live refresh delayed (${reason}) — showing latest snapshot`, 'warn');
         }
-        this._applySnapshot(cached, { preserveSelection: !switchedRelease, preferredKey });
+        if (!paintedFromCache) {
+          this._applySnapshot(cached, { preserveSelection: !switchedRelease, preferredKey });
+        }
       } else {
         if (isConnErr) this.els.releasesOfflineBanner.classList.remove('hidden');
-        showToast(`Could not load release ${releaseId}: ${err.message}`, 'danger');
+        showToast(`Could not load release ${releaseId}: ${err?.name === 'AbortError' ? 'request timed out' : err.message}`, 'danger');
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      if (this._selectReleaseAbort === controller) {
+        this._selectReleaseAbort = null;
       }
     }
   }
@@ -1712,13 +1754,16 @@ export class ReleasesController {
             ? 'danger'
             : '';
     const partnerPillText =
-      partner.status === 'active'
-        ? 'Active (Phases 2–4 Heartbeat)'
+      partner.status_label ||
+      (partner.status === 'active'
+        ? partner.template === 'authenticator'
+          ? 'Active (Authenticator Rollout)'
+          : 'Active (Phases 2–4 Heartbeat)'
         : partner.status === 'completed'
           ? 'Completed'
           : partner.status === 'paused'
             ? 'Paused'
-            : 'Upcoming (Starts at Phase 2)';
+            : 'Upcoming (Starts at Phase 2)');
 
     const upcomingRowsHtml = upcomingSteps.length
       ? `<table class="journal-table">
@@ -2052,6 +2097,22 @@ export class ReleasesController {
       ? `🧪 TEST → ${(partner.actual_to || []).join(', ') || snap.owner_email || 'owner'}`
       : `🚀 PROD → ${(partner.actual_to || []).join(', ')}`;
 
+    const isAuthPartnerTemplate = partner.template === 'authenticator';
+    const isHotfixPreRollout = snap.release_kind === 'hotfix' && !partner.active && partner.status === 'upcoming';
+    const composerHintHtml = isHotfixPreRollout
+      ? 'Hotfix partner notifications are not needed until <strong>P3 (Authenticator Rollout Start)</strong>. Any note you save or update you send uses the <strong>Authenticator Rollout Status</strong> template.'
+      : isAuthPartnerTemplate
+        ? 'Add an optional personalized note from the Release Owner. Save it to include in the next automatic Authenticator Rollout update, or send a rollout status update right now using the <strong>Authenticator Rollout Status</strong> template.'
+        : 'Add an optional personalized note from the Release Owner. Save it to include in the next automatic Partner Heartbeat, or send a Partner Status update right now using the unified status email template.';
+    const saveNoteBtnLabel = isAuthPartnerTemplate
+      ? '💾 Save Note for Next Rollout Update'
+      : '💾 Save Note for Next Heartbeat';
+    const savedNoteStatusHtml = savedNote
+      ? `<span class="mini-chip ok">${isAuthPartnerTemplate ? 'Saved for next rollout update' : 'Saved for next heartbeat'}</span>`
+      : isAuthPartnerTemplate
+        ? 'No pending note queued for the next automatic rollout update.'
+        : 'No pending note queued for the next automatic heartbeat.';
+
     const commsHtml = `
       <div class="card partner-composer-card" id="partnerComposerCard">
         <div class="card-title" style="color:var(--accent)">
@@ -2059,25 +2120,24 @@ export class ReleasesController {
           <span class="badge ${isTestProfile ? 'test' : 'prod'}">${escapeHtml(composerRecipientLabel)}</span>
         </div>
         <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:8px">
-          Add an optional personalized note from the Release Owner. Save it to include in the next automatic
-          Partner Heartbeat, or send a Partner Status update right now using the unified status email template.
+          ${composerHintHtml}
         </div>
         <textarea
           id="partnerOwnerNoteInput"
           class="partner-note-textarea"
-          placeholder="Optional note for partners (e.g. Bug Bash starts at 2 PM PT today; Broker 16.9.0 includes new flight checks)..."
+          placeholder="${escapeHtml(
+            isAuthPartnerTemplate
+              ? 'Optional note for Authenticator rollout partners (e.g. hotfix targets login regression; monitoring Beta bake)...'
+              : 'Optional note for partners (e.g. Bug Bash starts at 2 PM PT today; Broker 16.9.0 includes new flight checks)...'
+          )}"
         >${escapeHtml(draftNote)}</textarea>
         <div class="partner-composer-actions">
           <div style="font-size:11.5px;color:var(--text-muted)">
-            ${
-              savedNote
-                ? '<span class="mini-chip ok">Saved for next heartbeat</span>'
-                : 'No pending note queued for the next automatic heartbeat.'
-            }
+            ${savedNoteStatusHtml}
           </div>
           <div class="partner-composer-btns">
             <button type="button" class="btn" data-partner-action="preview">👁 Preview Email</button>
-            <button type="button" class="btn" data-partner-action="save-note">💾 Save Note for Next Heartbeat</button>
+            <button type="button" class="btn" data-partner-action="save-note">${saveNoteBtnLabel}</button>
             <button type="button" class="btn btn-primary" data-partner-action="send-now">📤 Send Partner Update Now</button>
           </div>
         </div>
@@ -2132,7 +2192,7 @@ export class ReleasesController {
 
         <div class="card">
           <div class="card-title">
-            <span>📣 Partner Progress Email (24h Heartbeat)</span>
+            <span>📣 ${escapeHtml(partner.purpose || 'Partner Progress Email')}</span>
             <span class="mini-chip ${partnerTone}">${escapeHtml(partnerPillText)}</span>
           </div>
           <div class="kv-grid">

@@ -253,11 +253,26 @@ def _hotfix_defaults() -> dict[str, Any]:
 
 
 def _load_snapshot(runs_root: str, config_path: str, release: str) -> dict[str, Any]:
-    with C.state_lock(runs_root, release):
-        _, orch = C.load_orch(runs_root, release, config_path)
-        snap = board_view.build_board_snapshot(orch, runs_root=runs_root, config_path=config_path)
-        snap["recent_drains"] = drain_mod.read_drain_runs(runs_root, release, limit=5)
-        return snap
+    """Read-only snapshot builder using lock-free atomic reads of `release-state.json`.
+
+    Safe without `.state.lock` because `ReleaseState.save` writes via a unique temp file
+    plus `os.replace`. Retries briefly on transient Windows `PermissionError` during replace.
+    """
+    import time as _time
+
+    delay = 0.02
+    for attempt in range(4):
+        try:
+            _, orch = C.load_orch(runs_root, release, config_path)
+            snap = board_view.build_board_snapshot(orch, runs_root=runs_root, config_path=config_path)
+            snap["recent_drains"] = drain_mod.read_drain_runs(runs_root, release, limit=5)
+            return snap
+        except (PermissionError, json.JSONDecodeError):
+            if attempt == 3:
+                raise
+            _time.sleep(delay)
+            delay *= 2
+    raise RuntimeError(f"Unable to read snapshot for release {release!r}")
 
 
 def handle_rpc(
@@ -281,18 +296,16 @@ def handle_rpc(
                 sp = C.state_path(runs_root, name)
                 if os.path.isfile(sp):
                     try:
-                        with C.state_lock(runs_root, name):
-                            _, orch = C.load_orch(runs_root, name, config_path)
-                            snap = board_view.build_board_snapshot(orch, runs_root=runs_root, config_path=config_path)
-                            entries.append({
-                                "release_id": snap["release_id"],
-                                "release_kind": snap.get("release_kind", "monthly"),
-                                "targets": list(snap.get("targets") or ["sdk", "authenticator"]),
-                                "ccd": snap["ccd"],
-                                "owner_email": snap["owner_email"],
-                                "lifecycle_status": snap["lifecycle_status"],
-                                "percent": snap["percent"],
-                                "done": snap["done"],
+                        snap = _load_snapshot(runs_root, config_path, name)
+                        entries.append({
+                            "release_id": snap["release_id"],
+                            "release_kind": snap.get("release_kind", "monthly"),
+                            "targets": list(snap.get("targets") or ["sdk", "authenticator"]),
+                            "ccd": snap["ccd"],
+                            "owner_email": snap["owner_email"],
+                            "lifecycle_status": snap["lifecycle_status"],
+                            "percent": snap["percent"],
+                            "done": snap["done"],
                                 "total": snap["total"],
                                 "updated_at": snap["updated_at"],
                             })
@@ -1171,13 +1184,22 @@ def handle_rpc(
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "save_partner_note":
+        from orchestrator import status_email as SE
+
         note_text = str(p.get("note") or "").strip()[:2000]
         with C.state_lock(runs_root, release):
-            st, _ = C.load_orch(runs_root, release, config_path)
+            st, orch = C.load_orch(runs_root, release, config_path)
+            sel = orch.scheduling()
+            frontier_id = sel.frontier.id if sel.frontier else None
+            tracker_key = (
+                "auth_rollout_status"
+                if SE.uses_auth_rollout_template(st, frontier_id)
+                else "partner_status"
+            )
             dt_all = dict(st.drain_tracker or {})
-            ps = dict(dt_all.get("partner_status") or {})
+            ps = dict(dt_all.get(tracker_key) or {})
             ps["pending_owner_note"] = note_text
-            dt_all["partner_status"] = ps
+            dt_all[tracker_key] = ps
             st.drain_tracker = dt_all
             C.save_state(st, runs_root, release)
         return {

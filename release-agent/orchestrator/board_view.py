@@ -1059,12 +1059,9 @@ def _build_drain_journal(
         partner_actual_to = [st.owner_email] if (active_profile == "test" and st.owner_email) else list(prod_partner_to)
     frontier_id = selection.frontier.id if selection.frontier else None
     frontier_due = bool(frontier_id and selection.phase(frontier_id).due)
-    has_sdk = "sdk" in (getattr(st, "targets", None) or ("sdk", "authenticator"))
-    in_auth_rollout_window = (
-        not has_sdk
-        or frontier_id in ("rollout_start", "monitor", "partner", "cleanup")
-        or st.is_done("finalize", "final_status_email")
-    )
+    is_hotfix = getattr(st, "release_kind", "monthly") == "hotfix"
+    in_auth_rollout_window = status_email_mod.uses_auth_rollout_template(st, frontier_id)
+    in_rollout_phases = frontier_id in ("rollout_start", "monitor", "partner", "cleanup")
 
     if in_auth_rollout_window:
         from orchestrator import auth_rollout_email as ARE
@@ -1081,26 +1078,52 @@ def _build_drain_journal(
         prod_partner_to = list(ar_prod_to) + ([f"CC: {', '.join(ar_prod_cc)}"] if ar_prod_cc else [])
         partner_tracker = dict(tracker.get("auth_rollout_status") or {})
         partner_final_done = st.is_done("partner", "final_notice")
-        partner_active = bool(orch.gate.signed) and not st.halt and not st.cancellation and not partner_final_done
+        partner_template = "authenticator"
+        partner_purpose = "Authenticator Rollout Status Email"
+        rollout_phase = next((p for p in phases_out if p["id"] == "rollout_start"), None)
+        rollout_num = rollout_phase["num"] if isinstance(rollout_phase, dict) else 3
+        rollout_name = rollout_phase["name"] if isinstance(rollout_phase, dict) else "Authenticator Rollout Start"
+        partner_active = (
+            bool(orch.gate.signed)
+            and not st.halt
+            and not st.cancellation
+            and not partner_final_done
+            and in_rollout_phases
+        )
         next_partner_eta: str | None = None
         if partner_final_done:
             partner_status_state = "completed"
+            partner_status_label = "Completed"
             partner_when = "Completed — Authenticator rollout & partner stores complete."
         elif st.halt or st.cancellation:
             partner_status_state = "paused"
+            partner_status_label = "Paused"
             partner_when = "Paused while release is halted or cancelled."
         elif partner_active:
             partner_status_state = "active"
+            partner_status_label = "Active (Authenticator Rollout)"
             next_partner_eta = "On next ring promotion (Beta / 5% / 25% / 50% / 100%) or immediate HOLD"
             partner_when = (
                 "Authenticator Rollout Status Email — sends automatically on every ring transition "
                 "(100% Beta → 5% → 25% → 50% → 100% → Partner Stores) and immediately on any HOLD / clear."
             )
+        elif is_hotfix and not in_rollout_phases:
+            partner_status_state = "upcoming"
+            partner_status_label = f"Not needed until P{rollout_num}"
+            next_partner_eta = f"Starts at P{rollout_num} ({rollout_name}) — on 100% Beta promotion"
+            partner_when = (
+                f"Hotfix partner notifications are not sent until P{rollout_num} ({rollout_name}). "
+                f"Starting at P{rollout_num}, uses the Authenticator Rollout Status template automatically "
+                "on ring promotions (100% Beta → 5% → 25% → 50% → 100% → Partner Stores)."
+            )
         else:
             partner_status_state = "upcoming"
+            partner_status_label = f"Upcoming (Starts at P{rollout_num})"
             next_partner_eta = "When 100% Beta starts"
-            partner_when = "Starts automatically once 100% Beta is promoted."
+            partner_when = "Starts automatically once 100% Beta is promoted (Authenticator Rollout Status template)."
     else:
+        partner_template = "sdk"
+        partner_purpose = "Partner Release Progress Update (24h Heartbeat)"
         partner_final_done = st.is_done("finalize", "final_status_email")
         partner_active = (
             bool(orch.gate.signed)
@@ -1115,12 +1138,15 @@ def _build_drain_journal(
         next_partner_eta = None
         if partner_final_done:
             partner_status_state = "completed"
+            partner_status_label = "Completed"
             partner_when = "Completed — closing final status email was already sent."
         elif st.halt or st.cancellation:
             partner_status_state = "paused"
+            partner_status_label = "Paused"
             partner_when = "Paused while release is halted or cancelled."
         elif partner_active:
             partner_status_state = "active"
+            partner_status_label = "Active (Phases 2–4 Heartbeat)"
             from datetime import timedelta
             now_loc = orch.now_local
             today_loc = now_loc.date()
@@ -1144,6 +1170,7 @@ def _build_drain_journal(
             )
         else:
             partner_status_state = "upcoming"
+            partner_status_label = "Upcoming (Starts at Phase 2)"
             next_partner_eta = f"{bv_opens} 17:00 local (when Phase 2 opens)" if bv_opens else "When Phase 2 (RC Builds & Quality Verification) opens"
             partner_when = "Starts automatically once the release enters Phase 2 (RC Builds & Quality Verification) through Phase 4 (Finalize & Publish SDKs)."
 
@@ -1423,7 +1450,15 @@ def _build_drain_journal(
     effective_partner_last_subject = (latest_partner_delivery or {}).get("subject") or ""
     effective_partner_last_source = (
         step_name_by_key.get((latest_partner_delivery or {}).get("step_key") or "")
-        or ("24h Heartbeat" if latest_partner_delivery and str(latest_partner_delivery.get("id") or "").startswith("partner-status:") else "")
+        or (
+            "Authenticator Rollout"
+            if latest_partner_delivery and str(latest_partner_delivery.get("id") or "").startswith("auth-rollout:")
+            else (
+                "24h Heartbeat"
+                if latest_partner_delivery and str(latest_partner_delivery.get("id") or "").startswith("partner-status:")
+                else ""
+            )
+        )
     )
     effective_owner_last_at = last_cta_at or (latest_owner_delivery or {}).get("at")
     effective_owner_last_subject = last_cta_subject or (latest_owner_delivery or {}).get("subject") or ""
@@ -1459,7 +1494,7 @@ def _build_drain_journal(
     elif partner_active:
         next_notif = {
             "kind": "partner_status",
-            "title": "Partner Release Progress Update (24h Heartbeat)",
+            "title": partner_purpose,
             "channel": "Email",
             "actual_to": partner_actual_to,
             "intended_to": prod_partner_to,
@@ -1503,8 +1538,10 @@ def _build_drain_journal(
             "last_subject": effective_owner_last_subject,
         },
         "partner_status": {
-            "purpose": "Partner Release Progress Update (24h Heartbeat)",
+            "purpose": partner_purpose,
+            "template": partner_template,
             "status": partner_status_state,
+            "status_label": partner_status_label,
             "active": partner_active,
             "actual_to": partner_actual_to,
             "intended_to": prod_partner_to,
