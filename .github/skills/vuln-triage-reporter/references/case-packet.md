@@ -19,8 +19,8 @@ asking piecemeal.
 
 | Group | Fields | Required for readiness | Source |
 |---|---|---|---|
-| `case` | `icm_id`, `msrc_case_id`, `severity`, `filed_tier`, `created`, `due`, `owning_team`, `linked_icms` | `icm_id`, `severity`, `filed_tier`, `created`, `owning_team` | IcM |
-| `submission` | `claims[]` (`id` per researcher sub-claim), `affected_version`, `poc_source_available`, `bundle_ref` | `claims`, `affected_version` | MSRC bundle intake ([msrc-bundle-intake.md](msrc-bundle-intake.md)) |
+| `case` | `icm_id`, `msrc_case_id`, `severity`, `filed_tier`, `created`, `due`, `owning_team`, `assignee_id`, `linked_icms`, `parent_msrc_case_id` | `icm_id`, `severity`, `filed_tier`, `created`, `owning_team`; `msrc_case_id` for IcM intake | IcM |
+| `submission` | `claims[]` (`id` per researcher sub-claim), `affected_version`, `poc_source_available`, `bundle_ref`, `discussion_entry_id` | `claims`, `affected_version`; verified handoff reference for IcM intake | MSRC bundle intake ([msrc-bundle-intake.md](msrc-bundle-intake.md)) |
 | `product` | `track` (`authenticator` \| `broker`; broker = Broker/Common/MSAL), `components[]`, `entry_point`, `repos[]` (`name`, `branch`, `shipped_version`) | `track`, `components`, `repos` | Submission + code |
 | `code_state` | `preflight` (`PASS`/`FAIL`), `repos[]` (`name`, `head_sha`, `remote_ok`, `pins_consistent`) | `preflight` = PASS; `repos` non-empty, each with `head_sha` and `remote_ok` = `pins_consistent` = true | `scripts/preflight.py` |
 | `shipping` | `in_current_release` (true/false/null), `fixed_in_version`, `evidence_ref` | warn if unknown | Release branches/tags |
@@ -33,6 +33,34 @@ asking piecemeal.
 | `disposition` | see below | closure check only | The run |
 
 A **multi-component** case is one packet with several `components`; roll-ups count it once.
+
+## Read-only IcM intake
+
+1. Call IcM MCP `get_incident_details_by_id` for the supplied IcM ID. If the read fails or is denied,
+   stop with that access blocker; do not create a packet from the title or summary. From a successful
+   read, pass a metadata-only JSON object to the builder on stdin. Keep the MCP field names:
+   `id`, `severity`, `createdDate`, `owningTeamName`, `owningTeamId`, `assignedTo`, and the
+   `customFields` entry with `Name` = `MsrcCaseDetails`. Keep `StringValue` JSON-encoded; within it
+   retain only `CaseNumber`, `ResolveBy` and `ParentCaseNumber` if present. Do not persist the raw
+   tool response, discussion text, aliases, submission, or vulnerability details. An already verified
+   discussion entry can be referenced by its opaque ID using `--discussion-entry-id`.
+2. If the on-call engineer has an approved bundle, they can place it at
+   `$VULN_TRIAGE_WORKSPACE/msrc/<window>/_intake/<icm-id>/bundle.zip`. The builder records a
+   shift-relative reference only. It does not download, open, extract, or execute the bundle.
+3. Pipe the metadata-only JSON to `python scripts/build_case_packet.py <icm-id>` (optionally
+   `--date YYYY-MM-DD` to select the shift window). The builder writes `packets/<icm-id>.json`
+   outside Git and returns the path, readiness result, outstanding asks, and on-call handoff owner.
+   `BLOCKED` (exit 2) still leaves a packet; invalid, mismatched, or unreadable input is an error
+   (exit 1). The builder does not overwrite an existing packet.
+
+The initial packet is not a complete investigation input. IcM severity is not the filed tier,
+MSRC parent case IDs are not linked IcM IDs, and `ResolveBy` is kept as supplied because the
+source may not include a time zone. The reported product is not a verified repo route. Add
+independently verified submission and other readiness inputs to the existing packet as they become
+available. If the bundle arrived later, record its shift-relative path in `submission.bundle_ref`
+after confirming the handoff. Then rerun the readiness checker below. For IcM intake packets,
+`READY` requires both the MSRC case number and a matching, nonempty bundle file at the handoff
+location. This is a presence check, not verification of the archive contents.
 
 ## Terminal states (`disposition.state`)
 

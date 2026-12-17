@@ -8,8 +8,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_case_packet.py")
+BUILDER = Path(__file__).with_name("build_case_packet.py")
 
 READY_PACKET = {
     "schema_version": 1,
@@ -232,6 +234,118 @@ class CasePacketTests(unittest.TestCase):
         p["disposition"] = {"state": "no-fix", "claims": {"C1": "no-fix", "C2": "out-of-scope"},
                             "evidence_refs": ["ref"], "rationale_ref": "ref"}
         self.assertEqual(self.run_check(p, "--closure")[0], 0)
+
+
+class IcMIntakeTests(unittest.TestCase):
+    def setUp(self):
+        workspace = self.enterContext(tempfile.TemporaryDirectory())
+        self.workspace = Path(workspace)
+        self.shift = self.workspace / "msrc" / "2026-01-07_to_2026-01-14"
+        self.packet_path = self.shift / "packets" / "100001.json"
+        self.bundle_path = self.shift / "_intake" / "100001" / "bundle.zip"
+        self.incident = {
+            "id": 100001,
+            "severity": 3,
+            "createdDate": "2026-01-08T14:30:00Z",
+            "owningTeamName": "team-placeholder",
+            "assignedTo": 7001,
+            "summary": "Do not copy this text",
+            "contactAlias": "do-not-copy",
+            "customFields": [{
+                "Name": "MsrcCaseDetails",
+                "StringValue": json.dumps({
+                    "CaseNumber": 2001, "ParentCaseNumber": 2000,
+                    "ResolveBy": "3/25/2026 11:19:59 PM", "Title": "Do not copy this text",
+                }),
+            }],
+        }
+
+    def build(self, *flags):
+        return subprocess.run(
+            [sys.executable, str(BUILDER), "100001", "--date", "2026-01-08", *flags],
+            input=json.dumps(self.incident), capture_output=True, text=True, encoding="utf-8",
+            env=dict(os.environ, VULN_TRIAGE_WORKSPACE=str(self.workspace)),
+        )
+
+    def recheck(self):
+        proc = subprocess.run([sys.executable, SCRIPT, str(self.packet_path), "--json"],
+                              capture_output=True, text=True, encoding="utf-8")
+        return proc.returncode, json.loads(proc.stdout)
+
+    def test_live_shape_yields_private_partial_packet_and_actionable_handoff(self):
+        proc = self.build("--discussion-entry-id", "entry-001")
+        result = json.loads(proc.stdout)
+        self.assertEqual((proc.returncode, result["status"], result["handoff_owner"]),
+                         (2, "BLOCKED", "on-call engineer"))
+        self.assertTrue(Path(result["packet"]).samefile(self.packet_path))
+        self.assertTrue(any(ask.startswith("submission.bundle_ref:") for ask in result["asks"]))
+        packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
+        self.assertEqual(packet["case"], {
+            "icm_id": "100001", "msrc_case_id": "2001", "severity": 3,
+            "created": "2026-01-08T14:30:00Z", "due": "3/25/2026 11:19:59 PM",
+            "owning_team": "team-placeholder", "assignee_id": "7001", "parent_msrc_case_id": "2000",
+        })
+        self.assertEqual(packet["submission"], {"discussion_entry_id": "entry-001"})
+        self.assertNotIn("Do not copy", self.packet_path.read_text(encoding="utf-8"))
+
+    def test_bundle_and_verified_inputs_reach_ready_but_stale_reference_blocks(self):
+        self.bundle_path.parent.mkdir(parents=True)
+        self.bundle_path.write_bytes(b"opaque synthetic handoff")
+        self.assertEqual(self.build().returncode, 2)  # Presence alone cannot make intake ready.
+        packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
+        bundle_ref = "_intake/100001/bundle.zip"
+        self.assertEqual(packet["submission"]["bundle_ref"], bundle_ref)
+        for field in ("product", "code_state", "shipping", "history", "closure_rules",
+                      "tracking", "ownership"):
+            packet[field] = READY_PACKET[field]
+        packet["case"]["filed_tier"] = "Important"
+        packet["submission"].update(READY_PACKET["submission"])
+        self.packet_path.write_text(json.dumps(packet), encoding="utf-8")
+        self.assertEqual(self.recheck()[0], 0)
+
+        packet["submission"]["bundle_ref"] = "_intake/100002/bundle.zip"
+        self.packet_path.write_text(json.dumps(packet), encoding="utf-8")
+        self.assertEqual(self.recheck()[0], 2)
+        packet["submission"]["bundle_ref"] = bundle_ref
+        self.packet_path.write_text(json.dumps(packet), encoding="utf-8")
+        self.bundle_path.unlink()
+        code, result = self.recheck()
+        self.assertEqual((code, result["status"]), (2, "BLOCKED"))
+        self.assertTrue(any(ask.startswith("submission.bundle_ref:") for ask in result["asks"]))
+
+    def test_mismatched_id_and_malformed_msrc_metadata_are_errors_without_a_packet(self):
+        self.incident["id"] = 100002
+        proc = self.build()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("does not match", proc.stderr)
+        self.incident["id"] = 100001
+        self.incident["customFields"][0]["StringValue"] = "{not JSON"
+        proc = self.build()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("invalid JSON", proc.stderr)
+        self.assertNotIn("{not JSON", proc.stderr)
+        self.assertFalse(self.packet_path.exists())
+
+    def test_missing_msrc_case_number_is_blocked_not_guessed(self):
+        self.incident.pop("customFields")
+        proc = self.build()
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue(any(ask.startswith("case.msrc_case_id:") for ask in json.loads(proc.stdout)["asks"]))
+
+    def test_existing_packet_is_not_overwritten(self):
+        self.packet_path.parent.mkdir(parents=True)
+        self.packet_path.write_bytes(b"existing evidence")
+        proc = self.build()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("left unchanged", proc.stderr)
+        self.assertEqual(self.packet_path.read_bytes(), b"existing evidence")
+
+    def test_workspace_inside_a_git_worktree_is_rejected(self):
+        (self.workspace / ".git").write_text("worktree marker", encoding="utf-8")
+        proc = self.build()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("outside Git", proc.stderr)
+        self.assertFalse(self.packet_path.exists())
 
 
 if __name__ == "__main__":

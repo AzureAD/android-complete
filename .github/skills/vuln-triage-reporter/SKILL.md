@@ -603,8 +603,9 @@ When the engineer asks for **one-go** on a single MSRC IcM, the run replaces the
 machine-checked gates and ends in exactly one terminal state: **fix**, **no-fix**, **duplicate** or
 **blocked**.
 
-1. Build the case packet and run `scripts/check_case_packet.py`. BLOCKED = stop with its asks, in one
-   message ([references/case-packet.md](references/case-packet.md)).
+1. Assemble the initial packet with the [read-only IcM intake](references/case-packet.md#read-only-icm-intake).
+   Add only independently verified readiness inputs. Run `scripts/check_case_packet.py` on the
+   resulting packet; BLOCKED = stop with its outstanding asks in one message.
 2. Run Steps 1.5 → 4 as usual, recording the outcome per claim. Similarity to a past case is a lead;
    a duplicate needs the same root cause proven on current code.
 3. For **fix**, follow Step 4.6/4.7 under the pre-declared fix policy in
