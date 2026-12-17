@@ -14,6 +14,7 @@ import { Application } from "../core/application.ts";
 import { FactoryError, MAX_COMMAND_BYTES, type Actor } from "../core/contracts.ts";
 import { runtimeReport } from "../core/doctor.ts";
 import type { ExecutionTraceEntry, FactoryFeature, Json } from "../core/lifecycle-contracts.ts";
+import { gateStages } from "../core/progress.ts";
 import { StudioQaService, type QaResponder } from "./qa.ts";
 import { readExecutionTranscript } from "./transcripts.ts";
 
@@ -889,9 +890,9 @@ export async function startServer(options: {
             } else if (request.method === "GET" && url.pathname.startsWith("/api/gates/")) {
                 const featureId = url.pathname.slice("/api/gates/".length);
                 const feature = await options.application.feature(featureId);
-                json(response, 200, { gates: ["design", "plan", "backlog", "dispatch", "complete"].map((stage) => {
+                json(response, 200, { gates: gateStages.map((stage) => {
                     if (feature.configurationMismatch) return { available: false, stage, reason: feature.configurationMismatch.message, code: feature.configurationMismatch.code };
-                    try { return { available: true, ...options.application.lifecycle.gate(featureId, stage as "design" | "plan" | "backlog" | "dispatch" | "complete") }; }
+                    try { return { available: true, ...options.application.lifecycle.gate(featureId, stage) }; }
                     catch (error) {
                         if (!(error instanceof FactoryError)) throw error;
                         return { available: false, stage, reason: error.message, code: error.code };

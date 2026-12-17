@@ -78,7 +78,7 @@ export class Application {
             command.kind !== "reconcile_shared_completion" &&
             command.kind !== "supersede_execution") {
             const shared = await this.shared.pull(command.featureId, ["report_progress", "update_shared_references"].includes(String(command.kind)));
-            if (!shared && (["approve_requirements", "approve_stage", "create_backlog", "dispatch_work", "post_pr_feedback",
+            if (!shared && (["approve_requirements", "approve_stage", "create_backlog", "dispatch_work", "post_pr_feedback", "save_retirement_note",
                 "reconcile_operation", "confirm_operation_not_sent", "set_schedule", "accept_validation_gap"].includes(String(command.kind)) ||
                 (command.kind === "start_workflow" && command.workflow !== "intake") ||
                 (command.kind === "control_run" && command.action === "resume" &&
