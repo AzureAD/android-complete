@@ -282,8 +282,11 @@ export class ReleasesController {
       hotfixTargetSdk: document.getElementById('hotfixTargetSdk'),
       hotfixTargetAuth: document.getElementById('hotfixTargetAuth'),
       hotfixBranchBox: document.getElementById('hotfixBranchBox'),
+      sourceBranchCombo: document.getElementById('sourceBranchCombo'),
       initSourceBranchInput: document.getElementById('initSourceBranchInput'),
-      hotfixSourceBranchesList: document.getElementById('hotfixSourceBranchesList'),
+      initSourceBranchTagBadge: document.getElementById('initSourceBranchTagBadge'),
+      initSourceBranchToggleBtn: document.getElementById('initSourceBranchToggleBtn'),
+      hotfixSourceBranchMenu: document.getElementById('hotfixSourceBranchMenu'),
       hotfixBranchPreview: document.getElementById('hotfixBranchPreview'),
       initReleaseProgress: document.getElementById('initReleaseProgress'),
       initReleaseProgressText: document.getElementById('initReleaseProgressText'),
@@ -5836,21 +5839,111 @@ export class ReleasesController {
       this.els.initSourceBranchInput.required = Boolean(isHotfix && hasAuth);
     }
 
-    // Update live hotfix preview
+    // Update inline matched-tag badge & live hotfix preview
+    const srcVal = (this.els.initSourceBranchInput?.value || '').trim();
+    const matchedEntry = this._findRecentBranchEntry(srcVal);
+    if (this.els.initSourceBranchTagBadge) {
+      if (isHotfix && hasAuth && matchedEntry?.tag) {
+        this.els.initSourceBranchTagBadge.textContent = `🏷 ${matchedEntry.tag}`;
+        this.els.initSourceBranchTagBadge.title = `Release tag on ${matchedEntry.branch}`;
+        this.els.initSourceBranchTagBadge.classList.remove('hidden');
+      } else {
+        this.els.initSourceBranchTagBadge.textContent = '';
+        this.els.initSourceBranchTagBadge.classList.add('hidden');
+      }
+    }
     if (isHotfix && hasAuth && this.els.hotfixBranchPreview) {
       const d = (this.els.initCcdInput?.value || '').trim();
       const token = /^\d{4}-\d{2}-\d{2}$/.test(d) ? d.replace(/-/g, '/') : 'YYYY/MM/DD';
       const relId = /^\d{4}-\d{2}-\d{2}$/.test(d) ? `${d}-hotfix` : 'YYYY-MM-DD-hotfix';
-      const src = (this.els.initSourceBranchInput?.value || '').trim() || '(auto-discover latest release/*)';
+      const src = srcVal || '(auto-discover latest release/*)';
+      const tagPart = matchedEntry?.tag
+        ? ` <span class="mini-chip ok" style="font-family:var(--font-mono)">🏷 ${escapeHtml(matchedEntry.tag)}</span>`
+        : '';
       this.els.hotfixBranchPreview.innerHTML =
         `<div><strong>Release ID:</strong> <code>${escapeHtml(relId)}</code></div>` +
-        `<div><strong>Will cut from</strong> <code>${escapeHtml(src)}</code>: ` +
+        `<div><strong>Will cut from</strong> <code>${escapeHtml(src)}</code>${tagPart}: ` +
         `<code>release/${escapeHtml(token)}</code> &amp; <code>working-release/${escapeHtml(token)}</code></div>`;
     }
 
     if (this.els.newReleaseSubmitBtn && !this.initInProgress) {
       this.els.newReleaseSubmitBtn.disabled = isHotfix && targets.length === 0;
     }
+  }
+
+  _recentReleaseBranchEntries() {
+    const raw = Array.isArray(this.hotfixDefaults?.recent_release_branches)
+      ? this.hotfixDefaults.recent_release_branches
+      : [];
+    return raw
+      .map((item) =>
+        typeof item === 'string'
+          ? { branch: item, tag: null }
+          : { branch: String(item?.branch || ''), tag: item?.tag ? String(item.tag) : null }
+      )
+      .filter((item) => item.branch)
+      .slice(0, 10);
+  }
+
+  _findRecentBranchEntry(branchName) {
+    const key = String(branchName || '').trim();
+    if (!key) return null;
+    return this._recentReleaseBranchEntries().find((item) => item.branch === key) || null;
+  }
+
+  _renderSourceBranchMenu({ filterText = '' } = {}) {
+    const menu = this.els.hotfixSourceBranchMenu;
+    if (!menu) return;
+    const all = this._recentReleaseBranchEntries();
+    const curVal = (this.els.initSourceBranchInput?.value || '').trim();
+    const q = String(filterText || '').trim().toLowerCase();
+    const items = q
+      ? all.filter(
+          (item) =>
+            item.branch.toLowerCase().includes(q) ||
+            (item.tag && item.tag.toLowerCase().includes(q))
+        )
+      : all;
+    if (!items.length) {
+      menu.innerHTML = all.length
+        ? `<div class="branch-combo-empty">No matching recent branch — press Enter or keep typing any custom branch name.</div>`
+        : `<div class="branch-combo-empty">No recent release/* branches loaded yet — type any branch name.</div>`;
+      return;
+    }
+    menu.innerHTML = items
+      .map((item) => {
+        const selected = item.branch === curVal;
+        const tagHtml = item.tag
+          ? `<span class="mini-chip ok" style="font-family:var(--font-mono)">🏷 ${escapeHtml(item.tag)}</span>`
+          : `<span class="mini-chip">untagged</span>`;
+        return `
+          <button
+            type="button"
+            class="branch-combo-option ${selected ? 'selected' : ''}"
+            role="option"
+            aria-selected="${selected ? 'true' : 'false'}"
+            data-pick-source-branch="${escapeHtml(item.branch)}"
+          >
+            <span class="branch-combo-name">${escapeHtml(item.branch)}</span>
+            ${tagHtml}
+          </button>
+        `;
+      })
+      .join('');
+  }
+
+  _openSourceBranchMenu({ showAll = true } = {}) {
+    const menu = this.els.hotfixSourceBranchMenu;
+    if (!menu || this.initInProgress) return;
+    const filterText = showAll ? '' : (this.els.initSourceBranchInput?.value || '').trim();
+    this._renderSourceBranchMenu({ filterText });
+    menu.classList.remove('hidden');
+    this.els.initSourceBranchInput?.setAttribute('aria-expanded', 'true');
+  }
+
+  _closeSourceBranchMenu() {
+    this.els.hotfixSourceBranchMenu?.classList.add('hidden');
+    this.els.initSourceBranchInput?.setAttribute('aria-expanded', 'false');
   }
 
   _setInitKind(kind) {
@@ -5885,14 +5978,8 @@ export class ReleasesController {
     if (this.els.initSourceBranchInput) {
       this.els.initSourceBranchInput.value = this.hotfixDefaults?.source_branch || '';
     }
-    if (this.els.hotfixSourceBranchesList) {
-      const recents = Array.isArray(this.hotfixDefaults?.recent_release_branches)
-        ? this.hotfixDefaults.recent_release_branches
-        : [];
-      this.els.hotfixSourceBranchesList.innerHTML = recents
-        .map((br) => `<option value="${escapeHtml(br)}"></option>`)
-        .join('');
-    }
+    this._closeSourceBranchMenu();
+    this._renderSourceBranchMenu({ filterText: '' });
     const allCands = this.candidates || [];
     const recIdx = Math.max(
       0,
@@ -6057,15 +6144,54 @@ export class ReleasesController {
     this.els.newReleaseCloseBtn.addEventListener('click', () => this.closeNewReleaseModal());
     this.els.newReleaseCancelBtn.addEventListener('click', () => this.closeNewReleaseModal());
     this.els.newReleaseModal.addEventListener('click', (e) => {
-      if (e.target === this.els.newReleaseModal) this.closeNewReleaseModal();
+      if (e.target === this.els.newReleaseModal) {
+        this._closeSourceBranchMenu();
+        this.closeNewReleaseModal();
+        return;
+      }
+      if (this.els.sourceBranchCombo && !this.els.sourceBranchCombo.contains(e.target)) {
+        this._closeSourceBranchMenu();
+      }
       const kindBtn = e.target.closest?.('[data-init-kind]');
       if (kindBtn && !this.initInProgress) {
+        this._closeSourceBranchMenu();
         this._setInitKind(kindBtn.dataset.initKind);
       }
     });
     this.els.hotfixTargetSdk?.addEventListener('change', () => this._syncNewReleaseModalMode());
     this.els.hotfixTargetAuth?.addEventListener('change', () => this._syncNewReleaseModalMode());
-    this.els.initSourceBranchInput?.addEventListener('input', () => this._syncNewReleaseModalMode());
+    this.els.initSourceBranchInput?.addEventListener('focus', () => {
+      this._openSourceBranchMenu({ showAll: true });
+    });
+    this.els.initSourceBranchInput?.addEventListener('input', () => {
+      this._syncNewReleaseModalMode();
+      this._openSourceBranchMenu({ showAll: false });
+    });
+    this.els.initSourceBranchInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        this._closeSourceBranchMenu();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        this._openSourceBranchMenu({ showAll: true });
+      }
+    });
+    this.els.initSourceBranchToggleBtn?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (this.els.hotfixSourceBranchMenu?.classList.contains('hidden')) {
+        this._openSourceBranchMenu({ showAll: true });
+        this.els.initSourceBranchInput?.focus();
+      } else {
+        this._closeSourceBranchMenu();
+      }
+    });
+    this.els.hotfixSourceBranchMenu?.addEventListener('click', (e) => {
+      const opt = e.target.closest?.('[data-pick-source-branch]');
+      if (!opt || this.initInProgress) return;
+      this.els.initSourceBranchInput.value = opt.dataset.pickSourceBranch || '';
+      this._closeSourceBranchMenu();
+      this._syncNewReleaseModalMode();
+    });
 
     this.els.changeCcdBtn?.addEventListener('click', () => this.openSetCcdModal());
     this.els.setCcdCloseBtn?.addEventListener('click', () => this.closeSetCcdModal());
@@ -6177,6 +6303,8 @@ export class ReleasesController {
       if (this.els.initCcdPickerBtn) this.els.initCcdPickerBtn.disabled = true;
       if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.disabled = true;
       if (this.els.initSourceBranchInput) this.els.initSourceBranchInput.disabled = true;
+      if (this.els.initSourceBranchToggleBtn) this.els.initSourceBranchToggleBtn.disabled = true;
+      this._closeSourceBranchMenu();
       if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.disabled = true;
       if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.disabled = true;
 
@@ -6236,6 +6364,7 @@ export class ReleasesController {
         if (this.els.initCcdPickerBtn) this.els.initCcdPickerBtn.disabled = false;
         if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.disabled = false;
         if (this.els.initSourceBranchInput) this.els.initSourceBranchInput.disabled = false;
+        if (this.els.initSourceBranchToggleBtn) this.els.initSourceBranchToggleBtn.disabled = false;
         if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.disabled = false;
         if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.disabled = false;
         this._syncNewReleaseModalMode();

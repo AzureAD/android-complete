@@ -389,3 +389,35 @@ def test_cut_ri_branch_integ_prs_target_scoping_and_hotfix_wiki_naming(monkeypat
     monkeypatch.setattr(env_mod, "artifact_prefix", lambda _k: "")
     p_name = wiki_payload.page_name(orch.context("rollout_start", "wiki_payload"))
     assert p_name == "December 2026 Hotfix Release (2026-12-16-hotfix)"
+
+
+def test_list_auth_release_branches_returns_last_10_with_matched_release_tags(monkeypatch):
+    """`list_auth_release_branches(top=10)` sorts release/YYYY/MM/DD descending and resolves
+    lightweight + annotated (peeledObjectId) release tags onto matching branch commits."""
+    from tools.pipelines import _rest as R
+
+    branch_refs = [
+        {"name": f"refs/heads/release/2026/{m:02d}/05", "objectId": f"{m:040x}"}
+        for m in range(1, 13)
+    ] + [{"name": "refs/heads/release/not-dated", "objectId": "f" * 40}]
+    tag_refs = [
+        {"name": "refs/tags/6.2611.7583", "objectId": f"{11:040x}"},
+        {"name": "refs/tags/v6.2611.0000-old", "objectId": f"{11:040x}"},
+        {"name": "refs/tags/6.2610.7075", "objectId": "e" * 40, "peeledObjectId": f"{10:040x}"},
+    ]
+
+    def fake_get(url, timeout=60):
+        if "filter=heads/release/" in url:
+            return (True, {"value": branch_refs}, "")
+        if "filter=tags/" in url and "peelTags=true" in url:
+            return (True, {"value": tag_refs}, "")
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(P, "_ado_rest_get", fake_get)
+    ok, items, det = P.list_auth_release_branches(top=10, timeout=10)
+    assert ok and det == ""
+    assert len(items) == 10
+    assert items[0]["branch"] == "release/2026/12/05" and items[0]["tag"] is None
+    assert items[1]["branch"] == "release/2026/11/05" and items[1]["tag"] == "6.2611.7583"
+    assert items[2]["branch"] == "release/2026/10/05" and items[2]["tag"] == "6.2610.7075"
+    assert items[-1]["branch"] == "release/2026/03/05"

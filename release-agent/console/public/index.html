@@ -436,15 +436,28 @@
           <div id="hotfixBranchBox" class="hotfix-branch-box hidden">
             <div>
               <label class="field-label" for="initSourceBranchInput">Source Release Branch (<code>msazure/One</code> Authenticator)</label>
-              <input
-                id="initSourceBranchInput"
-                type="text"
-                class="input"
-                list="hotfixSourceBranchesList"
-                placeholder="release/YYYY/MM/DD (e.g. release/2026/11/11)"
-                autocomplete="off"
-              />
-              <datalist id="hotfixSourceBranchesList"></datalist>
+              <div id="sourceBranchCombo" class="branch-combo-wrap">
+                <input
+                  id="initSourceBranchInput"
+                  type="text"
+                  class="input branch-combo-input"
+                  placeholder="release/YYYY/MM/DD (e.g. release/2026/11/05)"
+                  autocomplete="off"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded="false"
+                  aria-controls="hotfixSourceBranchMenu"
+                />
+                <span id="initSourceBranchTagBadge" class="mini-chip ok branch-combo-tag hidden"></span>
+                <button
+                  id="initSourceBranchToggleBtn"
+                  type="button"
+                  class="branch-combo-toggle"
+                  title="Show last 10 release branches"
+                  aria-label="Show last 10 release branches"
+                >▾</button>
+                <div id="hotfixSourceBranchMenu" class="branch-combo-menu hidden" role="listbox" aria-label="Recent release branches"></div>
+              </div>
             </div>
             <div id="hotfixBranchPreview" class="hotfix-preview-box"></div>
           </div>

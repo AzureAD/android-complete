@@ -226,7 +226,7 @@ def _hotfix_defaults() -> dict[str, Any]:
             branches = list(_HOTFIX_BRANCH_CACHE["branches"])
         else:
             try:
-                ok, found, _ = fn(top=15, timeout=6)
+                ok, found, _ = fn(top=10, timeout=8)
                 if ok and isinstance(found, list):
                     branches = [dict(item) for item in found if isinstance(item, dict) and item.get("branch")]
                     if not os.environ.get("PYTEST_CURRENT_TEST"):
@@ -234,11 +234,21 @@ def _hotfix_defaults() -> dict[str, Any]:
                         _HOTFIX_BRANCH_CACHE["branches"] = list(branches)
             except Exception:  # noqa: BLE001
                 branches = []
-    source_branch = str(branches[0]["branch"]) if branches else ""
+    preferred = next((b for b in branches if b.get("tag")), branches[0] if branches else None)
+    source_branch = str(preferred["branch"]) if preferred else ""
+    recent_items = [
+        {
+            "branch": str(b["branch"]),
+            "tag": str(b["tag"]) if b.get("tag") else None,
+            "commit": str(b.get("commit") or ""),
+            "url": str(b.get("url") or ""),
+        }
+        for b in branches[:10]
+    ]
     return {
         "date": today_iso,
         "source_branch": source_branch,
-        "recent_release_branches": [str(b["branch"]) for b in branches],
+        "recent_release_branches": recent_items,
     }
 
 

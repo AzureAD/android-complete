@@ -90,7 +90,7 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 | `build_verify.mrwp_local` (Verify MRWP (Local) ran to completion + tests) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | `run_id`, `rc` | `/release-helper`, `/codebase-researcher` |
 | `build_verify.auth_ecs` (Verify Authenticator ECS APK build) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | `build_id` | `/release-helper`, `/codebase-researcher` |
 | `build_verify.auth_ecs_ui` (Verify Authenticator ECS UI tests) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | `test_build_id` | `/release-helper`, `/codebase-researcher` |
-| `build_verify.telemetry_verify` (Verify bug-bash telemetry in Kusto) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | `version` | `/kusto-analyst` |
+| `build_verify.telemetry_verify` (Verify telemetry in Kusto) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | `version` | `/kusto-analyst` |
 | `build_verify.rc_report_notify` (Send RC verification report to release owner) | `external` | `notification` | *(automatic — no primary action button; universal overrides only)* | — | `/release-helper` |
 | `build_verify.rc_report_gate` (Decide RC quality gate after reviewing report) | `approval_gate` | `is_gate`, `requires_approval` | Approve Gate, Deny Gate, Override `<90%` checkbox *(when threshold blocked)* | — | `/release-helper`, `/codebase-researcher` |
 

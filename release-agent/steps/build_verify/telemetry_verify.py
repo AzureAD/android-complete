@@ -27,7 +27,7 @@ from orchestrator.step_context import MISSING
 
 ID = "telemetry_verify"
 KIND = "auto_step"
-NAME = 'Verify bug-bash telemetry in Kusto'
+NAME = 'Verify telemetry in Kusto'
 REQUIRED_TOOLS = ('kusto',)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True

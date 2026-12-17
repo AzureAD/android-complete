@@ -2869,6 +2869,106 @@ a.mini-chip:hover {
   gap: 8px;
 }
 
+.branch-combo-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  transition: border-color 0.14s ease;
+}
+
+.branch-combo-wrap:focus-within {
+  border-color: var(--accent);
+}
+
+.branch-combo-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font-family: var(--font-mono);
+}
+
+.branch-combo-tag {
+  flex: 0 0 auto;
+  margin-right: 4px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.branch-combo-toggle {
+  flex: 0 0 auto;
+  height: 34px;
+  width: 32px;
+  border: none;
+  border-left: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.branch-combo-toggle:hover {
+  color: var(--text-primary);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.branch-combo-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  z-index: 90;
+  background: #0b1120;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+  padding: 4px;
+}
+
+.branch-combo-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12.5px;
+}
+
+.branch-combo-option:hover,
+.branch-combo-option.selected {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.branch-combo-name {
+  font-family: var(--font-mono);
+  font-weight: 550;
+  color: var(--text-primary);
+}
+
+.branch-combo-empty {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .hotfix-preview-box {
   padding: 8px 10px;
   border-radius: var(--radius-sm);

@@ -1409,8 +1409,20 @@ def check_aosp_ngms_package(
     )
 
 
-def list_auth_release_branches(top: int = 30, timeout: int = 60):
-    """List dated Authenticator `release/YYYY/MM/DD` branches descending by date."""
+def _pick_best_release_tag(tags: list[str]) -> str | None:
+    """Pick the primary release tag on a commit, preferring numeric `X.Y.Z` release tags."""
+    if not tags:
+        return None
+    numeric = [t for t in tags if _AUTH_RELEASE_VERSION.fullmatch(t)]
+    if numeric:
+        numeric.sort(key=lambda t: tuple(int(p) for p in t.split(".")), reverse=True)
+        return numeric[0]
+    return sorted(tags, reverse=True)[0]
+
+
+def list_auth_release_branches(top: int = 10, timeout: int = 60, *, include_tags: bool = True):
+    """List dated Authenticator `release/YYYY/MM/DD` branches descending by date, enriched with
+    any git release tag pointing at each branch's tip commit."""
     _repo, base = _repo_base()
     url = f"{base}/refs?filter=heads/release/&api-version=7.1"
     ok, data, detail = _pp._ado_rest_get(url, timeout)
@@ -1430,11 +1442,35 @@ def list_auth_release_branches(top: int = 30, timeout: int = 60):
             {
                 "branch": short,
                 "commit": str(ref.get("objectId") or ""),
+                "tag": None,
+                "tags": [],
                 "url": auth_branch_url(short),
             },
         ))
     entries.sort(key=lambda item: item[0], reverse=True)
-    return (True, [item[1] for item in entries[:max(1, int(top))]], "")
+    selected = [item[1] for item in entries[:max(1, int(top))]]
+
+    if include_tags and selected:
+        ok_t, tdata, _tdet = _pp._ado_rest_get(
+            f"{base}/refs?filter=tags/&peelTags=true&api-version=7.1", timeout
+        )
+        if ok_t and isinstance(tdata, dict):
+            by_sha: dict[str, list[str]] = {}
+            for tref in tdata.get("value") or ():
+                tname = str(tref.get("name") or "")
+                if not tname.startswith("refs/tags/"):
+                    continue
+                tag_short = tname[len("refs/tags/"):]
+                sha = str(tref.get("peeledObjectId") or tref.get("objectId") or "").strip().lower()
+                if sha and tag_short:
+                    by_sha.setdefault(sha, []).append(tag_short)
+            for item in selected:
+                matched = by_sha.get(str(item.get("commit") or "").strip().lower()) or []
+                if matched:
+                    item["tags"] = sorted(set(matched), reverse=True)
+                    item["tag"] = _pick_best_release_tag(item["tags"])
+
+    return (True, selected, "")
 
 
 def inspect_auth_branch_refs(branch_names, timeout: int = 60):

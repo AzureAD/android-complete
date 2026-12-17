@@ -1303,9 +1303,12 @@ def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monke
     monkeypatch.setattr(
         P,
         "list_auth_release_branches",
-        lambda top=15, timeout=6: (
+        lambda top=10, timeout=8: (
             True,
-            [{"branch": "release/2026/11/11", "commit": "a" * 40, "url": "https://example.invalid/br"}],
+            [
+                {"branch": "release/2026/12/08", "commit": "b" * 40, "tag": None, "url": "https://example.invalid/br2"},
+                {"branch": "release/2026/11/11", "commit": "a" * 40, "tag": "6.2611.7583", "url": "https://example.invalid/br"},
+            ],
             "",
         ),
     )
@@ -1395,10 +1398,14 @@ def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monke
         "rollout_start", "monitor", "partner", "cleanup",
     ]
 
-    # 4. list_releases returns release_kind, targets, and hotfix_defaults
+    # 4. list_releases returns release_kind, targets, and hotfix_defaults (preferring latest tagged branch)
     listed = console_rpc.handle_rpc("list_releases", {}, runs_root=runs_root, config_path=CONFIG)
     assert listed["ok"] is True
     assert listed["hotfix_defaults"]["source_branch"] == "release/2026/11/11"
+    assert listed["hotfix_defaults"]["recent_release_branches"][0]["branch"] == "release/2026/12/08"
+    assert listed["hotfix_defaults"]["recent_release_branches"][0]["tag"] is None
+    assert listed["hotfix_defaults"]["recent_release_branches"][1]["branch"] == "release/2026/11/11"
+    assert listed["hotfix_defaults"]["recent_release_branches"][1]["tag"] == "6.2611.7583"
     by_rid = {r["release_id"]: r for r in listed["releases"]}
     assert by_rid["2026-12-16-hotfix-auth"]["release_kind"] == "hotfix"
     assert by_rid["2026-12-16-hotfix-auth"]["targets"] == ["authenticator"]
