@@ -3501,7 +3501,12 @@ const MARKDOWN_BULLET_RE = /^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+(.+)$/;
 const REVIEW_EXPLICIT_BLOCKING_BULLET_RE = /^(?:\*{1,2})?(?:\[(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)\](?:\*{1,2})?(?:\s*[:\-]|\s+)|(?:blocking|blocker|critical|major|defect|finding|issue|required\s+change)(?:\*{1,2})?\s*[:\-](?:\*{1,2})?)/i;
 
 function isTrivialMarkdownValue(value) {
-    return /^(?:none|no(?:\s+blocking)?\s+(?:findings?|issues?|defects?|problems?|changes?|unknowns?|blockers?)|n\/?a|nil|all\s+clear|\[\])\.?$/i.test(String(value || "").trim());
+    const cleaned = String(value || "")
+        .trim()
+        .replace(/^(?:[-*+•][ \t]+)+/, "")
+        .replace(/^[*_`]+|[*_`]+$/g, "")
+        .trim();
+    return /^(?:none|no(?:\s+blocking)?\s+(?:findings?|issues?|defects?|problems?|changes?|unknowns?|blockers?)|n\/?a|nil|all\s+clear|\[\])\.?$/i.test(cleaned);
 }
 
 function getNonFencedLines(rawText) {
@@ -3705,7 +3710,7 @@ function parseFlexibleBuilderOutput(raw) {
     if (typeof raw !== "string") return raw;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, {
+    const { prose, data: extracted, matches } = extractTrailingJsonMetadata(trimmed, {
         withProse: true,
         predicate: isBuilderJsonRecord,
     });
@@ -3716,17 +3721,36 @@ function parseFlexibleBuilderOutput(raw) {
             const fallbackSummary = md.summary || prose;
             if (fallbackSummary) merged.summary = fallbackSummary;
         }
-        const jsonBlocking = Array.isArray(merged.blockingUnknowns)
-            ? merged.blockingUnknowns
-            : (nonempty(merged.blockingUnknowns) && !isTrivialMarkdownValue(merged.blockingUnknowns)
-                ? [merged.blockingUnknowns.trim()]
+        const extractBlockers = (rec) => Array.isArray(rec.blockingUnknowns)
+            ? rec.blockingUnknowns
+            : (nonempty(rec.blockingUnknowns) && !isTrivialMarkdownValue(rec.blockingUnknowns)
+                ? [rec.blockingUnknowns.trim()]
                 : []);
-        const mergedBlocking = mergeUniqueStrings([jsonBlocking, md?.blockingUnknowns]);
+        const earlierMatches = matches.slice(0, -1);
+        const earlierBlocking = earlierMatches.map(extractBlockers);
+        let earlierBlocked = false;
+        let earlierBlockedSummary = "";
+        for (const prior of earlierMatches) {
+            if (typeof prior.verdict === "string" && prior.verdict.trim().toLowerCase() === "blocked") {
+                earlierBlocked = true;
+                if (!earlierBlockedSummary && nonempty(prior.summary)) {
+                    earlierBlockedSummary = prior.summary.trim();
+                }
+            }
+        }
+        const jsonBlocking = extractBlockers(merged);
+        const mergedBlocking = mergeUniqueStrings([...earlierBlocking, jsonBlocking, md?.blockingUnknowns]);
         if (mergedBlocking.length > 0) {
             merged.blockingUnknowns = mergedBlocking;
             if (!Array.isArray(merged.targets)) merged.verdict = "blocked";
-        } else if (md?.verdict === "blocked") {
-            merged.blockingUnknowns = [md.summary || (nonempty(merged.summary) ? merged.summary.trim() : "") || prose];
+        } else if (md?.verdict === "blocked" || earlierBlocked) {
+            merged.blockingUnknowns = [
+                earlierBlockedSummary ||
+                md?.summary ||
+                (nonempty(merged.summary) ? merged.summary.trim() : "") ||
+                prose ||
+                "Builder reported blocked verdict.",
+            ];
             if (!Array.isArray(merged.targets)) merged.verdict = "blocked";
         }
         if (md) {
@@ -3874,6 +3898,10 @@ function isReviewJsonPassing(rec) {
             rec.criteria.every((c) => record(c) && c.pass === true) &&
             rec.acceptanceCriteria.every((a) => record(a) && a.passed === true);
     }
+    if ((rec.criteria !== undefined && rec.criteria !== null) ||
+        (rec.acceptanceCriteria !== undefined && rec.acceptanceCriteria !== null)) {
+        return false;
+    }
     const verdict = typeof rec.verdict === "string"
         ? normalizeVerdictToken(rec.verdict)
         : typeof rec.pass === "boolean"
@@ -3966,6 +3994,10 @@ function parseFlexibleReviewOutput(raw, task = null) {
                 findings: existingFindings,
                 blockingUnknowns: mergedBlocking,
             };
+        }
+        if ((extracted.criteria !== undefined && extracted.criteria !== null) ||
+            (extracted.acceptanceCriteria !== undefined && extracted.acceptanceCriteria !== null)) {
+            return null;
         }
 
         if (extracted.pass !== undefined && extracted.pass !== null && typeof extracted.pass !== "boolean") {
@@ -4325,6 +4357,10 @@ export function normalizeReviewResponse(rawReview, task) {
             blockingUnknowns,
             assessmentScope: "source-review; execution verification is tracked separately",
         };
+    }
+    if ((rawReview.criteria !== undefined && rawReview.criteria !== null) ||
+        (rawReview.acceptanceCriteria !== undefined && rawReview.acceptanceCriteria !== null)) {
+        return null;
     }
     if (rawReview.pass !== undefined && rawReview.pass !== null && typeof rawReview.pass !== "boolean") {
         return null;

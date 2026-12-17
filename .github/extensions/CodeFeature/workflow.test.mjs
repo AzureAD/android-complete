@@ -4276,6 +4276,67 @@ test("review prose headings tolerate whitespace before colon and around bold mar
             `Multi-block contradictory full-schema review followed by passing compact JSON must fail closed (${JSON.stringify(contradictoryFlag)})`,
         );
     }
+
+    // Earlier matching builder JSON block with verdict: "blocked" / blockingUnknowns cannot be dropped by a trailing summary/PR JSON block.
+    const multiBuilderWithBlockers = [
+        "```json",
+        "{\"verdict\":\"blocked\",\"blockingUnknowns\":[\"Need API decision\"]}",
+        "```",
+        "",
+        "```json",
+        "{\"summary\":\"Updated files\",\"pr\":{\"title\":\"T\"}}",
+        "```",
+    ].join("\n");
+    const normMultiBuilderBlockers = normalizeImplementationResponse(multiBuilderWithBlockers, t);
+    assert.deepEqual(normMultiBuilderBlockers.blockingUnknowns, ["Need API decision"]);
+
+    const multiBuilderBlockedSummaryOnly = [
+        "```json",
+        "{\"verdict\":\"blocked\",\"summary\":\"Missing spec\",\"blockingUnknowns\":[]}",
+        "```",
+        "",
+        "```json",
+        "{\"summary\":\"Updated files\",\"pr\":{\"title\":\"T\"}}",
+        "```",
+    ].join("\n");
+    const normMultiBuilderSummary = normalizeImplementationResponse(multiBuilderBlockedSummaryOnly, t);
+    assert.deepEqual(normMultiBuilderSummary.blockingUnknowns, ["Missing spec"]);
+
+    // Partial structured review objects (only acceptanceCriteria or only criteria) fail closed instead of synthesizing passing criteria.
+    const partialAcceptanceReview = {
+        verdict: "pass",
+        acceptanceCriteria: [{
+            targetId: t.targets[0].id,
+            criterion: t.targets[0].acceptanceCriteria[0],
+            passed: false,
+            evidence: "Removed a public overload",
+        }],
+        findings: [],
+    };
+    const partialCriteriaReview = {
+        verdict: "pass",
+        criteria: [{ id: "correctnessAndEdgeCases", pass: false }],
+        findings: [],
+    };
+    for (const partial of [partialAcceptanceReview, partialCriteriaReview]) {
+        assert.equal(validateReview(normalizeReviewResponse(partial, t), t), false);
+        assert.equal(
+            validateReview(normalizeReviewResponse(`VERDICT: GO\n\n\`\`\`json\n${JSON.stringify(partial)}\n\`\`\``, t), t),
+            false,
+        );
+    }
+
+    // Inline trivial list-marker values ("Findings: - None", "Blocking Unknowns: - None") pass cleanly.
+    for (const inlineClean of [
+        "VERDICT: GO\nFindings: - None\n",
+        "VERDICT: GO\nFindings: - None\nBlocking Unknowns: - None\n",
+    ]) {
+        const res = normalizeReviewResponse(inlineClean, t);
+        assert.equal(validateReview(res, t), true);
+        assert.equal(res.criteria.every((c) => c.pass), true);
+        assert.deepEqual(res.findings, []);
+        assert.deepEqual(res.blockingUnknowns, []);
+    }
 });
 
 test("multi-target standalone non-slim prepareCodeFeature prompts for compact per-target metadata and scopes flat fallback per repo", async () => {

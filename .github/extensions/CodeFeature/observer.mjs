@@ -108,11 +108,15 @@ export function normalizeRepairBuilderResult(raw) {
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const { prose, data: extracted } = extractTrailingJsonMetadata(trimmed, {
+    const { prose, data: extracted, matches } = extractTrailingJsonMetadata(trimmed, {
         withProse: true,
         predicate: isRepairBuilderJsonRecord,
     });
     if (record(extracted)) {
+        const earlierBlocked = matches.slice(0, -1).some((m) =>
+            (typeof m.verdict === "string" && m.verdict.trim().toLowerCase() === "blocked") ||
+            m.pass === false,
+        );
         const proseVerdict = parseMarkdownVerdictToken(prose);
         const summary = nonempty(extracted.summary)
             ? extracted.summary.trim()
@@ -121,7 +125,9 @@ export function normalizeRepairBuilderResult(raw) {
             ...extracted,
             summary,
         };
-        if (proseVerdict === "blocked" && merged.verdict === undefined && merged.pass === undefined) {
+        if (earlierBlocked) {
+            merged.verdict = "blocked";
+        } else if (proseVerdict === "blocked" && merged.verdict === undefined && merged.pass === undefined) {
             merged.verdict = "blocked";
         }
         return normalizeRepairBuilderResult(merged);
