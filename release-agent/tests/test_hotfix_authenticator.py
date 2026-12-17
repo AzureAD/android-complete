@@ -774,3 +774,22 @@ def test_hotfix_rc_triage_omits_mrwp_and_retry_failed_pipeline_stages_rpc(tmp_pa
     assert reloaded.get_step("build_verify", "auth_ecs_ui").status == "in_flight"
 
 
+def test_gate_decision_with_threshold_override_round_trips_through_state_load(tmp_path):
+    """Approving a gate with `--override-threshold` records `threshold_override: True`, which must
+    reload cleanly through `ReleaseState.load()` without raising `Invalid gate decisions`."""
+    runs_root = str(tmp_path / "runs")
+    st = _signed_hotfix_state()
+    st.gate_decisions.append({
+        "step": "build_verify.rc_report_gate",
+        "decision": "approved",
+        "at": "2026-12-17T22:19:04+00:00",
+        "by": "human",
+        "comment": "Accepted known Firebase flake",
+        "threshold_override": True,
+    })
+    C.save_state(st, runs_root, st.release_id)
+    reloaded = C.load_state(runs_root, st.release_id)
+    assert reloaded.gate_decisions[-1]["threshold_override"] is True
+
+
+

@@ -181,7 +181,7 @@ class ReleaseState:
             if (
                 not isinstance(decision, dict)
                 or not gate_fields.issubset(decision)
-                or set(decision) - gate_fields - {"invalidated_at", "invalidation_reason"}
+                or set(decision) - gate_fields - {"invalidated_at", "invalidation_reason", "threshold_override"}
                 or not isinstance(decision.get("step"), str)
                 or decision.get("decision") not in ("approved", "denied")
                 or not isinstance(decision.get("at"), str)
@@ -189,6 +189,10 @@ class ReleaseState:
                 or (
                     decision.get("comment") is not None
                     and not isinstance(decision.get("comment"), str)
+                )
+                or (
+                    "threshold_override" in decision
+                    and not isinstance(decision.get("threshold_override"), bool)
                 )
             ):
                 raise ValueError("Invalid gate decisions")
