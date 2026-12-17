@@ -11,6 +11,7 @@ from typing import Any
 ALLOWED_UNBLOCK_ACTIONS = frozenset({
     "rerun_step",
     "retry_step",
+    "verify_readiness",
     "queue_auth_ui_tests",
     "drain",
     "restart_worker",
@@ -51,6 +52,21 @@ def sanitize_unblock_action(action: Any) -> dict[str, Any] | None:
                 out["reason"] = str(action["reason"]).strip()[:300]
             if action.get("prior_writer_stopped"):
                 out["prior_writer_stopped"] = True
+        return out
+    if kind == "verify_readiness":
+        item = str(action.get("item") or "").strip()
+        out = {
+            "type": "verify_readiness",
+            "label": label or (f"Re-verify {item}" if item else "Re-verify Entry Gate"),
+            "description": description or (
+                f"Re-run Entry Gate check '{item}' through the orchestrator kernel."
+                if item else "Re-run automated Entry Gate checks."
+            ),
+        }
+        if item:
+            out["item"] = item
+        if reload_first:
+            out["reload_worker_first"] = True
         return out
     if kind == "queue_auth_ui_tests":
         out = {

@@ -33,6 +33,7 @@ class PipelineReads:
     inspect_localization_pr: Callable[..., tuple] | None = None
     query_kusto: Callable[..., tuple] | None = None
     find_auth_freeze_pr: Callable[..., tuple] | None = None
+    resolve_auth_rc_template_parameters: Callable[..., tuple] | None = None
 
 
 @dataclass(frozen=True)

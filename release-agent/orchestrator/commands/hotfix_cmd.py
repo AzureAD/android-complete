@@ -66,6 +66,8 @@ def cmd_trigger_auth_rc_build(args):
 
     args.execution_id = authorization.execution_id
     params = authorization.plan.parameters
+    operation = authorization.plan.operations[0]
+    template_params = dict((operation.content or {}).get("templateParameters") or {})
     release_branch = str(params["release_branch"])
     working_branch = str(params["working_branch"])
     working_commit = str(params["working_commit"])
@@ -79,7 +81,7 @@ def cmd_trigger_auth_rc_build(args):
                 f"{P.AUTH_BUILD_DEF} on `{working_branch}`. Switch to `prod` profile or set "
                 "`allow_prod_writes_in_test: true` in `environment.local.yaml`."
             )
-        ok, info, detail = P.queue_auth_rc_build(release_branch)
+        ok, info, detail = P.queue_auth_rc_build(release_branch, template_parameters=template_params)
         if not ok or not info:
             raise ValueError(detail or f"failed to queue pipeline {P.AUTH_BUILD_DEF}")
         authorization.validate()

@@ -24,22 +24,41 @@ class VerifyResult:
         return self.status == "pass"
 
 
-def verify_build_defs(item: dict) -> VerifyResult:
+def verify_build_defs(item: dict, state=None) -> VerifyResult:
     """Confirm the engineer can access every configured ADO build definition,
-    using `az pipelines build definition show`. Fully verified access — pass/fail.
+    using `az pipelines build definition show`, and validate target-branch YAML
+    contracts for Authenticator pipelines (`475778` parameters, `397224` stages).
     Returns per-check details (name, url, ok) so the display can link each one."""
     from tools.checks import check_ado_build_def
+    from tools import pipelines as P
 
     checks = [c for c in item.get("checks", []) if c.get("type") == "ado_build_def"]
     if not checks:
         return VerifyResult("fail", "no build definitions configured to check", [])
     details, any_fail = [], False
+    checked_ids: list[int] = []
     for c in checks:
         r = check_ado_build_def(c["org"], c["project"], c["id"])
         details.append({"name": c.get("name", str(c["id"])), "url": c.get("url"),
                         "ok": r.ok, "detail": r.detail})
+        if r.ok and str(c.get("id", "")).isdigit():
+            checked_ids.append(int(c["id"]))
         if not r.ok:
             any_fail = True
+
+    if state is not None and not any_fail and checked_ids:
+        hf = getattr(state, "hotfix", None) if isinstance(getattr(state, "hotfix", None), dict) else {}
+        target_ref = (
+            str(hf.get("source_branch") or "working").strip()
+            if getattr(state, "release_kind", "monthly") == "hotfix"
+            else "working"
+        )
+        contract_checks = P.check_auth_pipeline_contracts(target_ref, def_ids=checked_ids)
+        for cc in contract_checks:
+            details.append(cc)
+            if not cc.get("ok"):
+                any_fail = True
+
     msg = "; ".join(f"{'OK' if d['ok'] else 'FAIL'} {d['name']}" for d in details)
     return VerifyResult("fail" if any_fail else "pass", msg, details)
 

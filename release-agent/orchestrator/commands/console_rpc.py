@@ -1256,6 +1256,16 @@ def handle_rpc(
                 runs_root=runs_root,
                 config_path=config_path,
             )
+        elif kind == "verify_readiness":
+            verify_params: dict[str, Any] = {"release": release}
+            if action.get("item"):
+                verify_params["item"] = action["item"]
+            res = handle_rpc(
+                "verify_readiness",
+                verify_params,
+                runs_root=runs_root,
+                config_path=config_path,
+            )
         elif kind == "queue_auth_ui_tests":
             res = handle_rpc(
                 "queue_auth_ui_tests",

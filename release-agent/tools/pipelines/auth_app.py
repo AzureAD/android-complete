@@ -1542,22 +1542,280 @@ def create_auth_branch_refs(branches, target_commit: str, timeout: int = 60):
     return (True, {"branches": created, "commit": commit}, "")
 
 
-def queue_auth_rc_build(auth_branch: str, timeout: int = 60):
+def _auth_file_text_at_ref(path: str, ref: str, *, version_type: str = "branch", timeout: int = 30):
+    """Read a text file from `AD-MFA-phonefactor-phoneApp-android` at a branch or commit ref."""
+    _repo, base = _repo_base()
+    ver = str(ref or "").strip()
+    if version_type == "branch" and ver.startswith("refs/heads/"):
+        ver = ver[len("refs/heads/"):]
+    if not ver:
+        return (False, None, "missing branch/commit ref")
+    url = base + "/items?" + urlencode({
+        "path": path,
+        "includeContent": "true",
+        "versionDescriptor.versionType": version_type,
+        "versionDescriptor.version": ver,
+        "api-version": "7.1",
+        "$format": "json",
+    })
+    ok, raw, detail = _pp._ado_rest_get_text(url, timeout)
+    if not ok:
+        return (False, None, detail)
+    try:
+        item = _json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        return (False, None, f"invalid item response for {path}@{ver}: {exc}")
+    content = item.get("content") if isinstance(item, dict) else None
+    if not isinstance(content, str):
+        return (False, None, f"missing text content for {path}@{ver}")
+    return (True, content, "")
+
+
+def _extract_yaml_top_block(yaml_text: str, key: str) -> str:
+    """Slice a single top-level YAML mapping section (e.g. `parameters:`) so `${{ }}` template
+    expressions in other sections cannot interfere with `yaml.safe_load`."""
+    lines = str(yaml_text or "").splitlines()
+    start = None
+    target = f"{key}:"
+    for idx, line in enumerate(lines):
+        if line.rstrip() == target or line.startswith(target + " "):
+            start = idx
+            break
+    if start is None:
+        return ""
+    out = [lines[start]]
+    for line in lines[start + 1:]:
+        stripped = line.lstrip()
+        if stripped and not stripped.startswith("#") and line[0] not in (" ", "\t", "-"):
+            break
+        out.append(line)
+    return "\n".join(out)
+
+
+def parse_pipeline_yaml_parameters(yaml_text: str) -> dict[str, dict]:
+    """Parse top-level Azure Pipelines `parameters:` declarations into `{name: {type, default, values}}`."""
+    import yaml
+
+    block = _extract_yaml_top_block(yaml_text, "parameters")
+    if not block:
+        return {}
+    try:
+        parsed = yaml.safe_load(block) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+    raw_params = parsed.get("parameters") if isinstance(parsed, dict) else None
+    if not isinstance(raw_params, list):
+        return {}
+    out: dict[str, dict] = {}
+    for entry in raw_params:
+        if not isinstance(entry, dict) or not entry.get("name"):
+            continue
+        name = str(entry["name"]).strip()
+        values = entry.get("values")
+        out[name] = {
+            "type": str(entry.get("type") or "string"),
+            "default": entry.get("default"),
+            "values": [str(v) for v in values] if isinstance(values, list) else None,
+        }
+    return out
+
+
+def parse_pipeline_yaml_stages(yaml_text: str) -> list[str]:
+    """Extract declared `- stage: <StageId>` identifiers from an Azure Pipelines YAML file."""
+    stages: list[str] = []
+    for m in _re_mod.finditer(r"^\s*-\s*stage:\s*([A-Za-z0-9_]+)\b", str(yaml_text or ""), _re_mod.M):
+        sid = m.group(1)
+        if sid not in stages:
+            stages.append(sid)
+    return stages
+
+
+_AUTH_RC_YAML_PATH = "/.pipelines/AndroidBuildUnified.yml"
+_AUTH_RELEASE_YAML_PATH = "/.pipelines/AndroidRelease.yml"
+_AUTH_RC_REQUIRED_PARAMS = {
+    "buildType": "ReleaseCandidate",
+    "adAccountsVersion": "Default",
+    "commonVersion": "Default",
+    "msalVersion": "Default",
+}
+_AUTH_RC_OPTIONAL_PARAMS = {
+    "forceBypassPlayIntegrityOnDemand": "true",
+}
+
+
+def resolve_auth_rc_template_parameters(
+    branch_or_commit: str,
+    *,
+    version_type: str = "branch",
+    desired_required: dict[str, str] | None = None,
+    desired_optional: dict[str, str] | None = None,
+    timeout: int = 30,
+):
+    """Introspect `.pipelines/AndroidBuildUnified.yml` at `branch_or_commit` and build the
+    exact branch-compatible `templateParameters` dict for Pipeline 475778.
+
+    - Required parameters (`buildType`, `adAccountsVersion`, `commonVersion`, `msalVersion`) MUST
+      exist on the target branch (and satisfy declared `values:` if any); otherwise returns
+      `(False, None, <clear drift detail>, meta)` BEFORE any POST call.
+    - Optional overrides (e.g. `forceBypassPlayIntegrityOnDemand`) are included ONLY when
+      declared in that branch's YAML, so older branches never fail with `HTTP 400: Unexpected parameter`.
+    """
+    req = dict(_AUTH_RC_REQUIRED_PARAMS if desired_required is None else desired_required)
+    opt = dict(_AUTH_RC_OPTIONAL_PARAMS if desired_optional is None else desired_optional)
+    ok, yaml_text, detail = _auth_file_text_at_ref(
+        _AUTH_RC_YAML_PATH, branch_or_commit, version_type=version_type, timeout=timeout
+    )
+    meta = {
+        "yaml_path": _AUTH_RC_YAML_PATH,
+        "ref": branch_or_commit,
+        "version_type": version_type,
+        "declared_parameters": [],
+        "applied_optional": [],
+        "omitted_optional": [],
+    }
+    if not ok or not yaml_text:
+        return (
+            False,
+            None,
+            f"Could not read {_AUTH_RC_YAML_PATH} at {branch_or_commit} ({detail or 'empty file'})",
+            meta,
+        )
+    declared = parse_pipeline_yaml_parameters(yaml_text)
+    meta["declared_parameters"] = sorted(declared.keys())
+    if not declared:
+        return (
+            False,
+            None,
+            f"No top-level `parameters:` declarations found in {_AUTH_RC_YAML_PATH} at {branch_or_commit}",
+            meta,
+        )
+
+    problems = []
+    resolved: dict[str, str] = {}
+    for pname, pval in req.items():
+        spec = declared.get(pname)
+        if spec is None:
+            problems.append(f"missing required parameter '{pname}'")
+            continue
+        allowed = spec.get("values")
+        if allowed is not None and str(pval) not in allowed:
+            problems.append(f"parameter '{pname}' does not allow '{pval}' (allowed: {', '.join(allowed)})")
+            continue
+        resolved[pname] = str(pval)
+
+    if problems:
+        return (
+            False,
+            None,
+            f"Pipeline {AUTH_BUILD_DEF} YAML contract mismatch at {branch_or_commit}: "
+            f"{'; '.join(problems)}. Declared parameters on this branch: "
+            f"{', '.join(meta['declared_parameters'])}.",
+            meta,
+        )
+
+    for pname, pval in opt.items():
+        spec = declared.get(pname)
+        if spec is None:
+            meta["omitted_optional"].append(pname)
+            continue
+        allowed = spec.get("values")
+        if allowed is not None and str(pval) not in allowed:
+            meta["omitted_optional"].append(pname)
+            continue
+        resolved[pname] = str(pval)
+        meta["applied_optional"].append(pname)
+
+    return (True, resolved, "", meta)
+
+
+def check_auth_pipeline_contracts(
+    ref: str = "working",
+    *,
+    def_ids=(),
+    timeout: int = 20,
+) -> list[dict]:
+    """Validate live Authenticator pipeline YAML contracts on `ref` for Entry Gate `build_access`."""
+    ids = {int(x) for x in (def_ids or ()) if str(x).isdigit()}
+    repo = coords.repo("authenticator")
+    repo_base_web = f"{repo['org'].rstrip('/')}/{repo['project']}/_git/{repo['name']}"
+    clean_ref = str(ref or "working").strip()
+    if clean_ref.startswith("refs/heads/"):
+        clean_ref = clean_ref[len("refs/heads/"):]
+    out: list[dict] = []
+
+    if AUTH_BUILD_DEF in ids:
+        yaml_url = f"{repo_base_web}?path={quote(_AUTH_RC_YAML_PATH, safe='')}&version=GB{quote(clean_ref, safe='')}"
+        ok, resolved, detail, meta = resolve_auth_rc_template_parameters(
+            clean_ref, version_type="branch", timeout=timeout
+        )
+        if ok:
+            opt_note = (
+                f"; optional applied: {', '.join(meta['applied_optional'])}"
+                if meta["applied_optional"]
+                else (
+                    f"; optional omitted (not on branch): {', '.join(meta['omitted_optional'])}"
+                    if meta["omitted_optional"]
+                    else ""
+                )
+            )
+            msg = f"All required RC parameters verified ({', '.join(sorted(resolved.keys()))}{opt_note})"
+        else:
+            msg = detail
+        out.append({
+            "name": f"Contract: Pipeline {AUTH_BUILD_DEF} YAML parameters ({clean_ref})",
+            "url": yaml_url,
+            "ok": ok,
+            "detail": msg,
+        })
+
+    if AUTH_SIGNOFF_DEF in ids:
+        yaml_url = f"{repo_base_web}?path={quote(_AUTH_RELEASE_YAML_PATH, safe='')}&version=GB{quote(clean_ref, safe='')}"
+        ok_y, ytxt, ydet = _auth_file_text_at_ref(
+            _AUTH_RELEASE_YAML_PATH, clean_ref, version_type="branch", timeout=timeout
+        )
+        if not ok_y or not ytxt:
+            out.append({
+                "name": f"Contract: Pipeline {AUTH_SIGNOFF_DEF} YAML stages ({clean_ref})",
+                "url": yaml_url,
+                "ok": False,
+                "detail": f"Could not read {_AUTH_RELEASE_YAML_PATH} at {clean_ref} ({ydet or 'empty'})",
+            })
+        else:
+            found_stages = set(parse_pipeline_yaml_stages(ytxt))
+            expected_stages = list(AUTH_STAGE_LABELS.keys())
+            missing = [s for s in expected_stages if s not in found_stages]
+            if missing:
+                out.append({
+                    "name": f"Contract: Pipeline {AUTH_SIGNOFF_DEF} YAML stages ({clean_ref})",
+                    "url": yaml_url,
+                    "ok": False,
+                    "detail": (
+                        f"Missing expected stage(s) in {_AUTH_RELEASE_YAML_PATH}@{clean_ref}: "
+                        f"{', '.join(missing)}. Declared stages: {', '.join(sorted(found_stages))}."
+                    ),
+                })
+            else:
+                out.append({
+                    "name": f"Contract: Pipeline {AUTH_SIGNOFF_DEF} YAML stages ({clean_ref})",
+                    "url": yaml_url,
+                    "ok": True,
+                    "detail": f"All {len(expected_stages)} rollout/partner stages verified",
+                })
+
+    return out
+
+
+def queue_auth_rc_build(auth_branch: str, *, template_parameters: dict[str, str] | None = None, timeout: int = 60):
     """Queue `msazure/One` def 475778 (`AndroidBuildBroker1ES`) as a pinned-GA ReleaseCandidate
     build on `refs/heads/working-release/YYYY/MM/DD` (auto-triggers def 444678 UI tests)."""
     ref = _auth_build_ref(auth_branch)
     if not ref:
         return (False, None, "no authenticator release branch known (cut branches first)")
     url = f"{AUTH_ORG.rstrip('/')}/{AUTH_PROJECT}/_apis/pipelines/{AUTH_BUILD_DEF}/runs?api-version=7.1"
+    tp = dict(template_parameters) if isinstance(template_parameters, dict) and template_parameters else dict(_AUTH_RC_REQUIRED_PARAMS)
     body = {
         "resources": {"repositories": {"self": {"refName": ref}}},
-        "templateParameters": {
-            "buildType": "ReleaseCandidate",
-            "adAccountsVersion": "Default",
-            "commonVersion": "Default",
-            "msalVersion": "Default",
-            "forceBypassPlayIntegrityOnDemand": "true",
-        },
+        "templateParameters": tp,
     }
     ok, data, detail = _pp._ado_rest_send(url, "POST", body, timeout)
     if not ok or not isinstance(data, dict) or not _positive_build_id(data.get("id")):
@@ -1572,4 +1830,4 @@ def queue_auth_rc_build(auth_branch: str, timeout: int = 60):
     }, "")
 
 
-__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_NGMS_STAGE_ID', 'AUTH_NGMS_STAGE_NAME', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_signoff_def', 'auth_ui_suite_rates', 'check_aosp_ngms_package', 'classify_release_commits', 'create_auth_branch_refs', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'inspect_auth_branch_refs', 'list_auth_release_branches', 'merged_release_prs', 'normalize_ngms_semver', 'parse_ecs_flights', 'queue_auth_rc_build', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']
+__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_NGMS_STAGE_ID', 'AUTH_NGMS_STAGE_NAME', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_signoff_def', 'auth_ui_suite_rates', 'check_aosp_ngms_package', 'check_auth_pipeline_contracts', 'classify_release_commits', 'create_auth_branch_refs', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'inspect_auth_branch_refs', 'list_auth_release_branches', 'merged_release_prs', 'normalize_ngms_semver', 'parse_ecs_flights', 'parse_pipeline_yaml_parameters', 'parse_pipeline_yaml_stages', 'queue_auth_rc_build', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'resolve_auth_rc_template_parameters', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']

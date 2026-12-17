@@ -33,7 +33,8 @@ def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dic
 
     inj_rel = context.input("release_commit", MISSING)
     inj_wrk = context.input("working_commit", MISSING)
-    if inj_rel is not MISSING or inj_wrk is not MISSING:
+    injected_refs = inj_rel is not MISSING or inj_wrk is not MISSING
+    if injected_refs:
         release_sha = None if inj_rel is MISSING else (str(inj_rel).strip() or None)
         working_sha = None if inj_wrk is MISSING else (str(inj_wrk).strip() or None)
     else:
@@ -64,20 +65,41 @@ def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dic
             links,
         )
 
+    inj_tp = context.input("template_parameters", MISSING)
+    yaml_meta = None
+    if inj_tp is not MISSING and isinstance(inj_tp, dict):
+        template_params = {str(k): str(v) for k, v in inj_tp.items()}
+    elif injected_refs:
+        template_params = {
+            "buildType": "ReleaseCandidate",
+            "adAccountsVersion": "Default",
+            "commonVersion": "Default",
+            "msalVersion": "Default",
+        }
+    else:
+        resolver = (
+            getattr(context.services.pipelines, "resolve_auth_rc_template_parameters", None)
+            or P.resolve_auth_rc_template_parameters
+        )
+        ok_tp, template_params, tp_detail, yaml_meta = resolver(working_sha, version_type="commit")
+        if not ok_tp or not template_params:
+            return (
+                False,
+                None,
+                f"trigger_rc_build: {tp_detail}",
+                links,
+            )
+
     plan = {
         "release_branch": release_branch,
         "working_branch": working_branch,
         "release_commit": release_sha,
         "working_commit": working_sha,
         "pipeline_id": P.AUTH_BUILD_DEF,
-        "template_parameters": {
-            "buildType": "ReleaseCandidate",
-            "adAccountsVersion": "Default",
-            "commonVersion": "Default",
-            "msalVersion": "Default",
-            "forceBypassPlayIntegrityOnDemand": "true",
-        },
+        "template_parameters": template_params,
     }
+    if yaml_meta:
+        plan["yaml_contract"] = yaml_meta
     return (True, plan, "", links)
 
 

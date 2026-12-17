@@ -1550,6 +1550,7 @@ export class ReleasesController {
     const allowed = new Set([
       'rerun_step',
       'retry_step',
+      'verify_readiness',
       'queue_auth_ui_tests',
       'drain',
       'restart_worker',

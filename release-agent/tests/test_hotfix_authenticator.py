@@ -202,25 +202,41 @@ def test_trigger_rc_build_blocks_when_working_matches_release_and_queues_when_ah
     assert isinstance(res_same, Blocked)
     assert "no new commits ahead" in res_same.reason
 
-    # 2. Ahead SHA -> NeedsSkill with trigger-auth-rc-build + execute queues 475778 with ReleaseCandidate/Default
+    # 2. Ahead SHA -> NeedsSkill with trigger-auth-rc-build + execute queues 475778 with YAML-validated params
     monkeypatch.setattr(
         P,
         "inspect_auth_branch_refs",
         lambda names: (True, {"release/2026/12/16": SHA_SRC, "working-release/2026/12/16": SHA_PATCH}, ""),
+    )
+    monkeypatch.setattr(
+        P,
+        "resolve_auth_rc_template_parameters",
+        lambda ref, version_type="commit", **kw: (
+            True,
+            {
+                "buildType": "ReleaseCandidate",
+                "adAccountsVersion": "Default",
+                "commonVersion": "Default",
+                "msalVersion": "Default",
+            },
+            "",
+            {"declared_parameters": ["adAccountsVersion", "buildType", "commonVersion", "msalVersion"], "applied_optional": [], "omitted_optional": ["forceBypassPlayIntegrityOnDemand"]},
+        ),
     )
     res_ahead = trigger_rc_build.build(orch.context("hotfix_prep", "trigger_rc_build"))
     assert isinstance(res_ahead, NeedsSkill)
     assert res_ahead.tool == "trigger-auth-rc-build"
     assert res_ahead.payload["plan"]["template_parameters"]["buildType"] == "ReleaseCandidate"
     assert res_ahead.payload["plan"]["template_parameters"]["adAccountsVersion"] == "Default"
+    assert "forceBypassPlayIntegrityOnDemand" not in res_ahead.payload["plan"]["template_parameters"]
 
     queued: list[tuple] = []
     monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
     monkeypatch.setattr(
         P,
         "queue_auth_rc_build",
-        lambda br: (
-            queued.append(br)
+        lambda br, *, template_parameters=None: (
+            queued.append((br, dict(template_parameters or {})))
             or (True, {"run_id": 200555, "build_number": "6.2612.9001-rc200555", "branch": "refs/heads/working-release/2026/12/16", "url": P.auth_build_url(200555)}, "")
         ),
     )
@@ -241,7 +257,15 @@ def test_trigger_rc_build_blocks_when_working_matches_release_and_queues_when_ah
     with C.state_lock(runs_root, st.release_id):
         rc_code = hotfix_cmd.cmd_trigger_auth_rc_build(args)
     assert rc_code == 0
-    assert queued == ["release/2026/12/16"]
+    assert queued == [(
+        "release/2026/12/16",
+        {
+            "buildType": "ReleaseCandidate",
+            "adAccountsVersion": "Default",
+            "commonVersion": "Default",
+            "msalVersion": "Default",
+        },
+    )]
     reloaded = C.load_state(runs_root, st.release_id)
     assert reloaded.get_step("hotfix_prep", "trigger_rc_build").status == "done"
 
@@ -421,3 +445,109 @@ def test_list_auth_release_branches_returns_last_10_with_matched_release_tags(mo
     assert items[1]["branch"] == "release/2026/11/05" and items[1]["tag"] == "6.2611.7583"
     assert items[2]["branch"] == "release/2026/10/05" and items[2]["tag"] == "6.2610.7075"
     assert items[-1]["branch"] == "release/2026/03/05"
+
+
+def test_resolve_auth_rc_template_parameters_adapts_across_branch_schemas_and_detects_drift(monkeypatch):
+    """YAML introspection omits optional params absent on older branches, includes them on newer
+    branches, and fails fast with declared params when a required param/value is renamed."""
+    old_yaml = """
+parameters:
+- name: buildType
+  type: string
+  default: Official
+  values: [Official, ReleaseCandidate]
+- name: adAccountsVersion
+  type: string
+  default: 'Default'
+- name: commonVersion
+  type: string
+  default: 'Default'
+- name: msalVersion
+  type: string
+  default: 'Default'
+variables:
+  x: ${{ eq(parameters.buildType, 'ReleaseCandidate') }}
+"""
+    new_yaml = old_yaml.replace(
+        "- name: adAccountsVersion",
+        "- name: forceBypassPlayIntegrityOnDemand\n  type: boolean\n  default: true\n- name: adAccountsVersion",
+    )
+    broken_yaml = old_yaml.replace("name: buildType", "name: releaseMode")
+
+    def _mock_file(txt):
+        monkeypatch.setattr(P, "_ado_rest_get_text", lambda _u, _t=30: (True, json.dumps({"content": txt}), ""))
+
+    _mock_file(old_yaml)
+    ok_old, params_old, det_old, meta_old = P.resolve_auth_rc_template_parameters("release/2026/11/02")
+    assert ok_old and det_old == ""
+    assert "forceBypassPlayIntegrityOnDemand" not in params_old
+    assert meta_old["omitted_optional"] == ["forceBypassPlayIntegrityOnDemand"]
+
+    _mock_file(new_yaml)
+    ok_new, params_new, det_new, meta_new = P.resolve_auth_rc_template_parameters("working")
+    assert ok_new and det_new == ""
+    assert params_new["forceBypassPlayIntegrityOnDemand"] == "true"
+    assert meta_new["applied_optional"] == ["forceBypassPlayIntegrityOnDemand"]
+
+    _mock_file(broken_yaml)
+    ok_bad, params_bad, det_bad, meta_bad = P.resolve_auth_rc_template_parameters("release/2027/01/01")
+    assert not ok_bad and params_bad is None
+    assert "missing required parameter 'buildType'" in det_bad
+    assert "releaseMode" in det_bad
+    assert "releaseMode" in meta_bad["declared_parameters"]
+
+
+def test_entry_gate_build_defs_checks_auth_pipeline_yaml_contracts(monkeypatch):
+    """Entry Gate `verify_build_defs` checks 475778 YAML parameters & 397224 YAML stages on
+    the release's target branch and fails immediately on breaking contract drift."""
+    from phases import readiness_verifiers as RV
+    from tools import checks as CH
+
+    st = _signed_hotfix_state(source_branch="release/2026/11/05")
+    item = {
+        "id": "build_access",
+        "checks": [
+            {"type": "ado_build_def", "name": "475778", "org": "https://msazure.visualstudio.com/", "project": "One", "id": 475778, "url": "https://example/475778"},
+            {"type": "ado_build_def", "name": "397224", "org": "https://msazure.visualstudio.com/", "project": "One", "id": 397224, "url": "https://example/397224"},
+        ],
+    }
+    monkeypatch.setattr(CH, "check_ado_build_def", lambda *a: SimpleNamespace(ok=True, detail="accessible"))
+
+    rc_yaml = """
+parameters:
+- name: buildType
+  type: string
+  values: [Official, ReleaseCandidate]
+- name: adAccountsVersion
+  type: string
+- name: commonVersion
+  type: string
+- name: msalVersion
+  type: string
+"""
+    rel_yaml_ok = "\n".join(f"  - stage: {sid}" for sid in P.AUTH_STAGE_LABELS.keys())
+    rel_yaml_missing = rel_yaml_ok.replace("Progress_Prod_5\n", "Rollout_Prod_5\n")
+
+    def _serve(rc_txt, rel_txt):
+        def _fake(url, _t=30):
+            if "AndroidBuildUnified.yml" in url:
+                assert "release%2F2026%2F11%2F05" in url
+                return (True, json.dumps({"content": rc_txt}), "")
+            if "AndroidRelease.yml" in url:
+                return (True, json.dumps({"content": rel_txt}), "")
+            raise AssertionError(url)
+        monkeypatch.setattr(P, "_ado_rest_get_text", _fake)
+
+    _serve(rc_yaml, rel_yaml_ok)
+    res_ok = RV.verify_build_defs(item, st)
+    assert res_ok.status == "pass"
+    assert len(res_ok.details) == 4
+    assert all(d["ok"] for d in res_ok.details)
+
+    _serve(rc_yaml, rel_yaml_missing)
+    res_fail = RV.verify_build_defs(item, st)
+    assert res_fail.status == "fail"
+    failed = [d for d in res_fail.details if not d["ok"]]
+    assert len(failed) == 1
+    assert "Progress_Prod_5" in failed[0]["detail"]
+    assert "Rollout_Prod_5" in failed[0]["detail"]

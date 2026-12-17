@@ -1444,6 +1444,7 @@ export class ReleaseBridge extends EventEmitter {
     const allowed = new Set([
       'rerun_step',
       'retry_step',
+      'verify_readiness',
       'queue_auth_ui_tests',
       'drain',
       'restart_worker',
@@ -1469,6 +1470,19 @@ export class ReleaseBridge extends EventEmitter {
         if (action.reason) out.reason = String(action.reason).trim().slice(0, 300);
         if (action.prior_writer_stopped) out.prior_writer_stopped = true;
       }
+      return out;
+    }
+    if (type === 'verify_readiness') {
+      const item = String(action.item || '').trim();
+      const out = {
+        type: 'verify_readiness',
+        label: label || (item ? `Re-verify ${item}` : 'Re-verify Entry Gate'),
+        description:
+          description ||
+          (item ? `Re-run Entry Gate check '${item}'.` : 'Re-run automated Entry Gate checks.'),
+      };
+      if (item) out.item = item;
+      if (reloadFirst) out.reload_worker_first = true;
       return out;
     }
     if (type === 'queue_auth_ui_tests') {
