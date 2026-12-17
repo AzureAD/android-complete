@@ -308,10 +308,11 @@ class IcMIntakeTests(unittest.TestCase):
                               capture_output=True, text=True, encoding="utf-8")
         return proc.returncode, json.loads(proc.stdout)
 
-    def materials(self, password_templates=("synthetic-{case}",)):
+    def materials(self, templates=("synthetic-{case}",)):
+        # Synthetic, non-secret templates; real ones live only in the private workspace config.
         config = self.workspace / "config" / "bundle-passwords.json"
         config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text(json.dumps(list(password_templates)), encoding="utf-8")
+        config.write_text(json.dumps(list(templates)), encoding="utf-8")
         proc = subprocess.run([sys.executable, str(MATERIALS), str(self.packet_path)],
                               capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL,
                               env=dict(os.environ, VULN_TRIAGE_WORKSPACE=str(self.workspace)))
