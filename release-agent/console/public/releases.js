@@ -3947,7 +3947,7 @@ export class ReleasesController {
           </div>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:8px;font-size:12px">
             <div><span class="toolbar-hint">Bake Timer</span><div><b>${escapeHtml(String(bakeData.elapsed_business_days ?? 0))}/${escapeHtml(String(bakeData.required_business_days ?? 2))} biz days</b></div></div>
-            <div><span class="toolbar-hint">${adopt.mode === 'fleet_share' ? 'Beta Fleet Share' : 'Adoption'}</span><div><b>${adopt.status === 'ok' ? `${escapeHtml(String(adopt.adoption_pct))}%` : '—'}</b></div></div>
+            <div><span class="toolbar-hint">${adopt.mode === 'fleet_share' ? 'Beta Fleet Share' : 'Adoption'}</span><div><b>${adopt.status === 'ok' ? `${escapeHtml(String(adopt.adoption_pct))}%` : '—'}</b>${adopt.status === 'ok' && adopt.fleet_share_pct != null && adopt.mode !== 'fleet_share' ? ` <span class="toolbar-hint">(${escapeHtml(String(adopt.fleet_share_pct))}% fleet)</span>` : ''}</div></div>
             <div><span class="toolbar-hint">Play ANR / Crash</span><div><b>${play.status === 'ok' ? `${escapeHtml(String(play.user_perceived_anr_rate_pct ?? '—'))}% / ${escapeHtml(String(play.user_perceived_crash_rate_pct ?? '—'))}%` : 'Degraded'}</b></div></div>
             <div><span class="toolbar-hint">Blocking IcMs</span><div><b>${icms.status === 'ok' ? escapeHtml(String((icms.blocking || []).length)) : 'Degraded'}</b></div></div>
             <div><span class="toolbar-hint">Kusto Auth / Broker</span><div><b>${ks.auth_status === 'ok' ? `${ks.auth_anomalies || 0} anom` : 'Degraded'} / ${ks.broker_status === 'ok' ? `${ks.broker_anomalies || 0} anom` : 'Degraded'}</b></div></div>

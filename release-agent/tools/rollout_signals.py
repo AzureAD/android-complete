@@ -224,22 +224,32 @@ def query_adoption_ratio(
 ) -> dict[str, Any]:
     """Compute eligible-pool adoption % for `app_version` at `ring_pct` (e.g. 5, 25, 50).
 
-    Formula from Combined-Release-Checklist Phase 5.2:
-        eligible_pool = fleet_devices * (ring_pct / 100)
-        adoption_pct  = 100 * version_devices / eligible_pool
+    Uses the latest complete UTC day (`EventDate < startofday(now())`) from the past `days`
+    lookback so `VersionDevices` / `FleetDevices` are true single-day DAU (avoiding both
+    7-day device-day double-counting and 7x dilution on Day-1/Day-2 rollouts).
+
+    Formula:
+        fleet_share_pct = 100 * version_devices / fleet_devices
+        eligible_pool   = fleet_devices * (ring_pct / 100)
+        adoption_pct    = min(100.0, 100 * version_devices / eligible_pool)
     """
     ver = str(app_version or "").strip()
     if not ver or not _SAFE_VERSION_RE.match(ver):
         return {"status": "unavailable", "detail": f"invalid app version: {app_version!r}"}
     cluster = cluster_uri or coords.monitoring("adx_cluster")
     db = database or coords.monitoring("adx_database")
+    lookback = max(1, int(days))
     kql = (
         f"{ADOPTION_MV}\n"
-        f"| where EventDate >= ago({max(1, int(days))}d)\n"
+        f"| where EventDate >= ago({lookback}d) and EventDate < startofday(now())\n"
         f"| where isnotempty(AppVersion)\n"
         f"| summarize\n"
         f"    FleetDevices = sum(NotificationInitiatedDCount),\n"
         f'    VersionDevices = sumif(NotificationInitiatedDCount, AppVersion == "{ver}")\n'
+        f"    by Day = startofday(EventDate)\n"
+        f"| where FleetDevices > 0\n"
+        f"| top 1 by Day desc\n"
+        f'| project FleetDevices, VersionDevices, SampleDate = format_datetime(Day, "yyyy-MM-dd")\n'
     )
     ok, rows, detail = query_fn(cluster, db, kql, timeout=timeout)
     if not ok:
@@ -247,17 +257,24 @@ def query_adoption_ratio(
     row = rows[0] if rows else {}
     fleet = int(row.get("FleetDevices") or 0)
     version_devs = int(row.get("VersionDevices") or 0)
+    sample_date = str(row.get("SampleDate") or "").strip() or None
     eligible = fleet * (float(ring_pct) / 100.0)
-    adoption_pct = round(100.0 * version_devs / eligible, 1) if eligible > 0 else 0.0
+    fleet_share_pct = round(100.0 * version_devs / fleet, 2) if fleet > 0 else 0.0
+    raw_adoption_pct = round(100.0 * version_devs / eligible, 1) if eligible > 0 else 0.0
+    adoption_pct = min(100.0, raw_adoption_pct)
     return {
         "status": "ok",
         "app_version": ver,
         "ring_pct": float(ring_pct),
         "version_devices": version_devs,
         "fleet_devices": fleet,
+        "fleet_share_pct": fleet_share_pct,
         "eligible_pool": int(round(eligible)),
+        "raw_adoption_pct": raw_adoption_pct,
         "adoption_pct": adoption_pct,
-        "window_days": max(1, int(days)),
+        "sample_date": sample_date,
+        "metric_basis": "latest_complete_day_dau",
+        "window_days": 1,
     }
 
 
@@ -303,7 +320,7 @@ def query_active_release_icms(
             "owningTeamId": owning_team,
             "states": ["Active", "Mitigating"],
             "severity": ["0", "1", "2", "3"],
-            "top": 25,
+            "top": 100,
         }
     }
     try:
@@ -318,6 +335,33 @@ def query_active_release_icms(
         }
 
     incidents = _extract_incidents(raw)
+    if len(incidents) >= 100:
+        # Guard against a high-volume Sev 3 queue truncating Sev 0-2 incidents.
+        try:
+            sev02_raw = caller(
+                "icm",
+                "search_incidents",
+                {
+                    "incidentAdvancedSearchRequest": {
+                        "owningTeamId": owning_team,
+                        "states": ["Active", "Mitigating"],
+                        "severity": ["0", "1", "2"],
+                        "top": 50,
+                    }
+                },
+            )
+            seen_ids = {
+                str(i.get("id") or i.get("Id") or i.get("incidentId") or "")
+                for i in incidents
+            }
+            for extra in _extract_incidents(sev02_raw):
+                eid = str(extra.get("id") or extra.get("Id") or extra.get("incidentId") or "")
+                if not eid or eid not in seen_ids:
+                    incidents.append(extra)
+                    if eid:
+                        seen_ids.add(eid)
+        except Exception:  # noqa: BLE001
+            pass
     needles = [str(v).strip().casefold() for v in (app_version, broker_version) if v and str(v).strip()]
     blocking: list[dict[str, Any]] = []
     other = 0

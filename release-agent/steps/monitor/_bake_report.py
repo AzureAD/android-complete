@@ -444,12 +444,17 @@ def render_bake_report_html(
     is_beta_fleet = bool(adoption and adoption.get("mode") == "fleet_share")
     adopt_lbl = "Beta Fleet Share" if is_beta_fleet else "Eligible-Pool Adoption"
     if adoption and adoption.get("status") == "ok":
+        unit = "DAU" if adoption.get("metric_basis") == "latest_complete_day_dau" else "devices"
+        fleet_share = adoption.get("fleet_share_pct")
+        share_part = f" · {fleet_share:.1f}% of fleet" if fleet_share is not None else ""
+        play_ring = adoption.get("play_track_ring_pct")
+        play_part = f" · Play {play_ring:.0f}%" if play_ring is not None else ""
         if is_beta_fleet:
-            adopt_sub = f"{_fmt_int(adoption.get('version_devices'))} / {_fmt_int(adoption.get('fleet_devices'))} devices · opt-in Beta (no % gate)"
+            adopt_sub = f"{_fmt_int(adoption.get('version_devices'))} / {_fmt_int(adoption.get('fleet_devices'))} {unit} · opt-in Beta (no % gate)"
         elif min_adopt is not None:
-            adopt_sub = f"Target ≥ {min_adopt:.0f}% · {_fmt_int(adoption.get('version_devices'))} devices"
+            adopt_sub = f"Target ≥ {min_adopt:.0f}% · {_fmt_int(adoption.get('version_devices'))} {unit}{share_part}{play_part}"
         else:
-            adopt_sub = f"{_fmt_int(adoption.get('version_devices'))} devices · 100% track"
+            adopt_sub = f"{_fmt_int(adoption.get('version_devices'))} {unit}{share_part} · 100% track"
     else:
         adopt_sub = "Informational / N/A"
     icm_blocking = icms.get("blocking") or []

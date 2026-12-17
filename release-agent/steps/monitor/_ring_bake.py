@@ -285,6 +285,77 @@ def _eval_broker_health(
     )
 
 
+def _reconcile_adoption_with_play_track(
+    adoption: dict[str, Any] | None,
+    play: dict[str, Any] | None,
+    *,
+    play_track: str,
+    configured_ring_pct: float | None,
+) -> dict[str, Any] | None:
+    """Reconcile Kusto adoption with Play Console's live track rollout percentage.
+
+    Prevents absurd >100% ratios (e.g. 1777.6%) when a version is already at a higher
+    Play rollout fraction (such as 100% PUBLISHED) than the step's nominal `ring_pct`,
+    and caps `adoption_pct` at 100.0% while preserving `fleet_share_pct` and `raw_adoption_pct`.
+    """
+    if not isinstance(adoption, dict) or adoption.get("status") != "ok":
+        return adoption
+    if adoption.get("mode") == "fleet_share" or configured_ring_pct is None:
+        return adoption
+
+    fleet = int(adoption.get("fleet_devices") or 0)
+    version_devs = int(adoption.get("version_devices") or 0)
+    if fleet <= 0:
+        return adoption
+
+    out = dict(adoption)
+    fleet_share_pct = round(100.0 * version_devs / fleet, 2)
+    out.setdefault("fleet_share_pct", fleet_share_pct)
+    out.setdefault("configured_ring_pct", float(configured_ring_pct))
+
+    effective_ring = float(configured_ring_pct)
+    cur_raw = out.get("raw_adoption_pct")
+    if cur_raw is None:
+        if out.get("adoption_pct") is not None:
+            cur_raw = float(out["adoption_pct"])
+        else:
+            eligible_nom = fleet * (effective_ring / 100.0)
+            cur_raw = round(100.0 * version_devs / eligible_nom, 1) if eligible_nom > 0 else 0.0
+        out["raw_adoption_pct"] = cur_raw
+
+    play_ring: float | None = None
+    if play_track == "production" and isinstance(play, dict) and play.get("status") == "ok":
+        uf = play.get("user_fraction_pct")
+        if uf is not None:
+            try:
+                uf_val = float(uf)
+                if uf_val > 0:
+                    play_ring = uf_val
+            except (TypeError, ValueError):
+                pass
+        elif (
+            play.get("lifecycle_state") == "RELEASE_LIFECYCLE_STATE_PUBLISHED"
+            and float(cur_raw) > 100.0
+        ):
+            # Only infer 100% track when observed fleet share actually exceeds the nominal ring
+            # (prevents shrinking a genuine 5% rollout if Play omits `userFraction`).
+            play_ring = 100.0
+
+    if play_ring is not None and play_ring > effective_ring:
+        effective_ring = play_ring
+        out["play_track_ring_pct"] = play_ring
+        out["effective_ring_pct"] = effective_ring
+        eligible = fleet * (effective_ring / 100.0)
+        raw_pct = round(100.0 * version_devs / eligible, 1) if eligible > 0 else 0.0
+        out["eligible_pool"] = int(round(eligible))
+        out["raw_adoption_pct"] = raw_pct
+        out["adoption_pct"] = min(100.0, raw_pct)
+    else:
+        if out.get("adoption_pct") is not None:
+            out["adoption_pct"] = min(100.0, float(out["adoption_pct"]))
+    return out
+
+
 def _eval_appcenter(
     context: StepContext,
     app_ver: str | None,
@@ -890,7 +961,12 @@ def build_ring_bake(
         f_broker = pool.submit(_eval_broker_health, context, app_ver, baseline_ver, broker_ver)
         icms = f_icms.result()
         play = f_play.result()
-        adoption = f_adopt.result()
+        adoption = _reconcile_adoption_with_play_track(
+            f_adopt.result(),
+            play,
+            play_track=play_track,
+            configured_ring_pct=ring_pct,
+        )
         auth_health = f_auth.result()
         broker_health = f_broker.result()
 

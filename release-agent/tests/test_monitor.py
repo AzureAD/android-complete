@@ -1810,6 +1810,77 @@ def test_degraded_signals_retry_once_and_surface_ai_assistance_guidance(monkeypa
     assert "Retry Bake Check" in html and "AI Assistance" in html
 
 
+def test_adoption_dau_reconciliation_play_interval_and_icm_top100():
+    """Verify adoption uses latest complete day DAU + Play track reconciliation (no 1777.6%),
+    Play errorIssues scopes target query to trailing days (with 400 fallback), and IcM queries top=100."""
+    from datetime import date
+    from steps.monitor import _ring_bake as RB
+
+    seen_kql: list[str] = []
+
+    def fake_kusto(_c, _d, kql, **_kw):
+        seen_kql.append(kql)
+        return (True, [{"FleetDevices": 14_000_000, "VersionDevices": 12_446_000, "SampleDate": "2026-12-16"}], "")
+
+    adopt = RS.query_adoption_ratio("6.2611.7583", 5.0, query_fn=fake_kusto)
+    assert "startofday(now())" in seen_kql[0] and "top 1 by Day desc" in seen_kql[0]
+    assert adopt["status"] == "ok"
+    assert adopt["metric_basis"] == "latest_complete_day_dau"
+    assert adopt["sample_date"] == "2026-12-16"
+    assert adopt["fleet_share_pct"] == 88.9
+    assert adopt["raw_adoption_pct"] == 1778.0
+    assert adopt["adoption_pct"] == 100.0  # capped when uncapped ratio exceeds 100%
+
+    reconciled = RB._reconcile_adoption_with_play_track(
+        adopt,
+        {"status": "ok", "lifecycle_state": "RELEASE_LIFECYCLE_STATE_PUBLISHED", "user_fraction_pct": None},
+        play_track="production",
+        configured_ring_pct=5.0,
+    )
+    assert reconciled["play_track_ring_pct"] == 100.0
+    assert reconciled["adoption_pct"] == 88.9
+    assert reconciled["eligible_pool"] == 14_000_000
+
+    # Play errorIssues applies 7d interval to target query only, keeps historical unfiltered query un-intervaled,
+    # and falls back cleanly on HTTP 400.
+    seen_urls: list[str] = []
+
+    def fake_http(url, **_kw):
+        seen_urls.append(url)
+        if len(seen_urls) == 1:
+            return (400, {"error": {"message": "interval endTime exceeds freshness"}}, "HTTP 400")
+        return (200, {"errorIssues": [{"cause": "MainInit", "distinctUsers": 100, "firstAppVersion": {"versionCode": 202675831}}]}, "")
+
+    code, issues, _ = PC.fetch_error_issues(
+        "com.azure.authenticator",
+        "tok",
+        issue_type="ANR",
+        version_codes=[202675831],
+        days=7,
+        end_date=date(2026, 12, 16),
+        http_fn=fake_http,
+    )
+    assert code == 200 and len(issues) == 1
+    assert "interval.endTime.day=16" in seen_urls[0]
+    assert "interval.endTime" not in seen_urls[1]  # fallback retry without interval
+    assert "interval.endTime" not in seen_urls[2]  # historical cross-reference never interval-scoped
+
+    # IcM uses top=100 and performs Sev 0-2 follow-up if 100 rows returned.
+    icm_calls: list[dict] = []
+
+    def fake_icm(_srv, _tool, args):
+        icm_calls.append(args["incidentAdvancedSearchRequest"])
+        if len(icm_calls) == 1:
+            return [{"id": str(i), "severity": 3, "title": f"Noise {i}"} for i in range(100)]
+        return [{"id": "999999", "severity": 2, "title": "Critical Sev2"}]
+
+    icm_res = RS.query_active_release_icms("6.2611.7583", mcp_caller=fake_icm)
+    assert icm_calls[0]["top"] == 100
+    assert len(icm_calls) == 2 and icm_calls[1]["severity"] == ["0", "1", "2"]
+    assert any(c["id"] == "999999" for c in icm_res["blocking"])
+
+
+
 
 
 

@@ -696,31 +696,59 @@ def fetch_error_issues(
     issue_type: str = "ANR",
     version_codes: list[int] | None = None,
     baseline_version_codes: list[int] | None = None,
+    days: int | None = None,
+    end_date: date | None = None,
     top: int = 8,
     timeout: int = 30,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
 ) -> tuple[int, list[dict[str, Any]], str]:
     """Query `playdeveloperreporting/v1beta1` `errorIssues:search` for top ANR or CRASH clusters.
 
+    When `days` is supplied, scopes the target-version search to that trailing day window
+    (ending on `end_date` or Play reporting today) so `distinct_users` matches the rollout
+    bake window instead of accumulating 30-day rolling counts; falls back without `interval`
+    if Google returns HTTP 400.
+
     Because Google Play scopes `firstAppVersion` to the query's `versionCode` filter,
-    when `version_codes` is provided we cross-reference against an unfiltered query
-    (and optional `baseline_version_codes`) to recover each cluster's true historical
-    `first_version_code` and avoid falsely flagging perennial issues as `NEW`.
+    when `version_codes` is provided we cross-reference against an unfiltered historical
+    query (no interval) and optional `baseline_version_codes` to recover each cluster's
+    true historical `first_version_code` and avoid falsely flagging perennial issues as `NEW`.
     """
     pkg = urllib.parse.quote(package_name, safe="")
     itype = str(issue_type or "ANR").upper()
     vc_set = {int(vc) for vc in (version_codes or ())}
 
-    def _search(filter_expr: str, page_size: int) -> tuple[int, list[dict[str, Any]], str]:
-        qs = urllib.parse.urlencode({
+    interval_params: dict[str, str] = {}
+    if days is not None and int(days) > 0:
+        end_d = end_date or _play_reporting_today()
+        start_d = end_d - timedelta(days=max(1, int(days)))
+        interval_params = {
+            "interval.startTime.year": str(start_d.year),
+            "interval.startTime.month": str(start_d.month),
+            "interval.startTime.day": str(start_d.day),
+            "interval.endTime.year": str(end_d.year),
+            "interval.endTime.month": str(end_d.month),
+            "interval.endTime.day": str(end_d.day),
+        }
+
+    def _search(
+        filter_expr: str, page_size: int, *, use_interval: bool = False
+    ) -> tuple[int, list[dict[str, Any]], str]:
+        params = {
             "filter": filter_expr,
             "orderBy": "distinctUsers desc",
             "pageSize": str(min(100, max(1, int(page_size)))),
-        })
+        }
+        if use_interval and interval_params:
+            params.update(interval_params)
+        qs = urllib.parse.urlencode(params)
         url = f"{REPORTING_BASE}/apps/{pkg}/errorIssues:search?{qs}"
         c, b, d = http_fn(
             url, method="GET", headers={"Authorization": f"Bearer {access_token}"}, timeout=timeout
         )
+        if c == 400 and use_interval and interval_params:
+            # Retry once without interval if Google's errorIssues freshness lags end_date.
+            return _search(filter_expr, page_size, use_interval=False)
         if c != 200 or not isinstance(b, dict):
             return (c, [], d)
         return (200, _parse_error_issue_rows(b, itype), "")
@@ -729,7 +757,9 @@ def fetch_error_issues(
     if vc_set:
         vc_expr = " OR ".join(f"versionCode = {vc}" for vc in sorted(vc_set)[:8])
         filters.append(f"({vc_expr})")
-    code, issues, detail = _search(" AND ".join(filters), min(50, max(1, int(top))))
+    code, issues, detail = _search(
+        " AND ".join(filters), min(50, max(1, int(top))), use_interval=bool(interval_params)
+    )
     if code != 200:
         return (code, [], detail)
 
@@ -1008,12 +1038,21 @@ def collect_play_signals(
                 if set(prod_codes) != set(v_codes or ()):
                     base_codes = prod_codes
                     base_rel_name = p_data.get("release_name")
+        freshness_d = None
+        raw_fresh = (v_data or {}).get("freshness_end_date")
+        if isinstance(raw_fresh, str) and raw_fresh:
+            try:
+                freshness_d = date.fromisoformat(raw_fresh)
+            except ValueError:
+                freshness_d = None
         anr_iss_code, anr_issues, anr_iss_detail = fetch_error_issues(
             pkg,
             token,
             issue_type="ANR",
             version_codes=v_codes,
             baseline_version_codes=base_codes,
+            days=7,
+            end_date=freshness_d,
             top=limit,
             timeout=timeout,
             http_fn=http_fn,
@@ -1024,6 +1063,8 @@ def collect_play_signals(
             issue_type="CRASH",
             version_codes=v_codes,
             baseline_version_codes=base_codes,
+            days=7,
+            end_date=freshness_d,
             top=limit,
             timeout=timeout,
             http_fn=http_fn,
