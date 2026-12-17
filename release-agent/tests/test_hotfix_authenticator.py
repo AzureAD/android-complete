@@ -792,4 +792,24 @@ def test_gate_decision_with_threshold_override_round_trips_through_state_load(tm
     assert reloaded.gate_decisions[-1]["threshold_override"] is True
 
 
+def test_integration_scope_respects_release_targets_for_auth_only_hotfix(monkeypatch):
+    """`_integration_scope` must scope to `["authenticator"]` for Authenticator-only hotfixes even
+    when `state.versions` carries pinned GA SDK versions (`common`, `msal`, `broker`)."""
+    from steps.finalize import _git_write_plans as GWP
+
+    st = _signed_hotfix_state()
+    st.versions = {
+        "authenticator": "release/2026/12/16",
+        "common": "25.0.0",
+        "msal": "8.6.0",
+        "broker": "16.7.0",
+    }
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    monkeypatch.setattr(GWP.G, "remote_url", lambda _p: "https://msazure.visualstudio.com/One/_git/AD-MFA-phonefactor-phoneApp-android")
+    scope = GWP._integration_scope(orch.context("finalize", "integ_prs"), SimpleNamespace(release=st.release_id, repos=None, pbi="123456", pbi_title=None))
+    assert scope["repos"] == ["authenticator"]
+    assert list(scope["versions"].keys()) == ["authenticator"]
+
+
+
 

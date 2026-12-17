@@ -88,7 +88,7 @@ def _pbi(context, args):
 
 def _integration_scope(context, args):
     injected = context.input("repos", MISSING)
-    available = I.REPO_ORDER if injected is MISSING or not injected else list(injected)
+    available = I._selected_repos(context) if injected is MISSING or not injected else list(injected)
     requested = list(getattr(args, "repos", None) or available)
     if (set(available) - set(I.REPO_ORDER) or set(requested) - set(available)
             or not requested):
