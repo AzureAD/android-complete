@@ -247,9 +247,51 @@ const MUTATING_TOOL_PATTERN =
   /(?:^|[_.\-\s])(write|edit|delete|remove|create|update|upsert|send|post|reply|submit|approve|merge|push|commit|queue|trigger|halt|upload|patch|put|set|cancel|resolve|mitigate|acknowledge|transfer|declare|rename|archive|install|uninstall)(?:$|[_.\-\s])/i;
 
 const SAFE_READ_ONLY_SHELL_RE =
-  /^\s*(?:git\s+(?:-C\s+[^\s;&|><`$()]+\s+)?(?:log|show|diff|tag|status|rev-parse|branch\s+-a|describe)\b|(?:\.\\)?\.github[\\/]skills[\\/]release-monitoring-report[\\/]assets[\\/]scripts[\\/](?:find-suspect-prs|run-kql)\.ps1\b)/i;
+  /^\s*(?:git\s+(?:(?:-C\s+(?:"[^"]+"|'[^']+'|[^\s;&|><`$()]+)|--no-pager)\s+)*(?:log|show|diff|tag|status|rev-parse|rev-list|describe|ls-tree|remote\s+-v|branch\s+(?:-a|--list))\b|(?:(?:pwsh|powershell(?:\.exe)?)\s+(?:-(?:NoProfile|NonInteractive)\s+|-(?:ExecutionPolicy)\s+\w+\s+)*-File\s+)?(?:"|\')?(?:\.[\\/])?\.github[\\/]skills[\\/]release-monitoring-report[\\/]assets[\\/]scripts[\\/](?:find-suspect-prs|run-kql)\.ps1(?:"|\')?(?:\s|$))/i;
 
-const UNSAFE_SHELL_META_RE = /[;&|><`]|(?:\$\()/;
+const UNSAFE_UNQUOTED_SHELL_META_RE = /[;&|><`\r\n]|(?:\$\()/;
+const UNSAFE_EXPANSION_OUTSIDE_SINGLE_QUOTES_RE = /[`\r\n]|(?:\$\()/;
+
+function stripQuotedForShellScan(cmd) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < cmd.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function stripSingleQuoted(cmd) {
+  let out = '';
+  let inSingle = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
 
 /**
  * Determine whether an ACP `session/request_permission` request is strictly read-only.
@@ -268,7 +310,9 @@ export function isReadOnlyToolPermission(params) {
 
   if (kind === 'execute' || /\b(?:powershell|bash|shell|terminal|exec|run_command)\b/i.test(title)) {
     const cmd = String(rawInput.command || rawInput.cmd || title || '').trim();
-    if (!cmd || UNSAFE_SHELL_META_RE.test(cmd)) return false;
+    if (!cmd) return false;
+    if (UNSAFE_EXPANSION_OUTSIDE_SINGLE_QUOTES_RE.test(stripSingleQuoted(cmd))) return false;
+    if (UNSAFE_UNQUOTED_SHELL_META_RE.test(stripQuotedForShellScan(cmd))) return false;
     return SAFE_READ_ONLY_SHELL_RE.test(cmd);
   }
 
@@ -798,6 +842,10 @@ export class AgencyAcpBridge extends EventEmitter {
         const allowOpt = isReadOnly
           ? options.find((o) => o.kind === 'allow_once') || options.find((o) => o.kind === 'allow_always') || options[0]
           : options.find((o) => o.kind === 'allow_always') || options.find((o) => o.kind === 'allow_once') || options[0];
+        const rejectOpt =
+          options.find((o) => o.kind === 'reject_once') ||
+          options.find((o) => o.kind === 'reject_always') ||
+          null;
         const permitted = isReadOnly
           ? isReadOnlyToolPermission(msg.params)
           : Boolean(this.autoApprove);
@@ -806,7 +854,27 @@ export class AgencyAcpBridge extends EventEmitter {
             outcome: { outcome: 'selected', optionId: allowOpt.optionId },
           });
         } else {
-          this._sendResponse(msg.id, { outcome: { outcome: 'cancelled' } });
+          const toolCall = msg.params?.toolCall || {};
+          const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput : {};
+          const listeners = sid ? this.sessionListeners.get(sid) : null;
+          if (listeners) {
+            const deniedEvt = {
+              type: 'permission_denied',
+              sessionId: sid,
+              toolTitle: String(toolCall.title || toolCall.kind || 'tool'),
+              command: String(rawInput.command || rawInput.cmd || '').slice(0, 200),
+            };
+            for (const fn of listeners) fn(deniedEvt);
+          }
+          // Prefer `reject_once` over `cancelled` so only this single tool call is rejected
+          // and the agent can recover with a permitted read-only command instead of aborting the turn.
+          if (rejectOpt) {
+            this._sendResponse(msg.id, {
+              outcome: { outcome: 'selected', optionId: rejectOpt.optionId },
+            });
+          } else {
+            this._sendResponse(msg.id, { outcome: { outcome: 'cancelled' } });
+          }
         }
         return;
       }

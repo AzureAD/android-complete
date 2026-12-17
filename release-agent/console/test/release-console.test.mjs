@@ -1492,7 +1492,45 @@ test('Console security & resilience: CSRF checks, report CSP, read-only ACP perm
       false
     );
     assert.equal(
-      isReadOnlyToolPermission({ toolCall: { kind: 'edit', title: 'edit_file' } }),
+      isReadOnlyToolPermission({
+        toolCall: {
+          kind: 'execute',
+          title: 'powershell',
+          rawInput: { command: "git -C authenticator --no-pager log --format='%h|%an|%s' 6.2611.7348..6.2611.7583" },
+        },
+      }),
+      true
+    );
+    assert.equal(
+      isReadOnlyToolPermission({
+        toolCall: {
+          kind: 'execute',
+          title: 'powershell',
+          rawInput: { command: 'git -C authenticator rev-list --count 6.2611.7348..6.2611.7583' },
+        },
+      }),
+      true
+    );
+    assert.equal(
+      isReadOnlyToolPermission({
+        toolCall: {
+          kind: 'execute',
+          title: 'powershell',
+          rawInput: { command: 'pwsh -NoProfile -File .github/skills/release-monitoring-report/assets/scripts/find-suspect-prs.ps1 -Repo authenticator' },
+        },
+      }),
+      true
+    );
+    assert.equal(
+      isReadOnlyToolPermission({
+        toolCall: { kind: 'execute', title: 'powershell', rawInput: { command: 'git log "$(whoami)"' } },
+      }),
+      false
+    );
+    assert.equal(
+      isReadOnlyToolPermission({
+        toolCall: { kind: 'edit', title: 'edit_file' },
+      }),
       false
     );
     assert.equal(
@@ -1548,6 +1586,33 @@ test('Console security & resilience: CSRF checks, report CSP, read-only ACP perm
     );
     timeoutBridge._handleJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } }));
     assert.deepEqual(await promptPromise, { stopReason: 'end_turn' });
+
+    // 9. Read-only permission denial selects `reject_once` (not `cancelled`) and emits `permission_denied`
+    const sentResponses = [];
+    const deniedEvents = [];
+    timeoutBridge.readOnlySessions.add('ro-sess');
+    timeoutBridge.sessionListeners.set('ro-sess', new Set([(evt) => deniedEvents.push(evt)]));
+    timeoutBridge._sendResponse = (id, result) => sentResponses.push({ id, result });
+    timeoutBridge._handleJsonRpcLine(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 77,
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'ro-sess',
+          toolCall: { kind: 'execute', title: 'powershell', rawInput: { command: 'git log; whoami' } },
+          options: [
+            { optionId: 'allow-1', kind: 'allow_once' },
+            { optionId: 'reject-1', kind: 'reject_once' },
+          ],
+        },
+      })
+    );
+    assert.deepEqual(sentResponses, [
+      { id: 77, result: { outcome: { outcome: 'selected', optionId: 'reject-1' } } },
+    ]);
+    assert.equal(deniedEvents.length, 1);
+    assert.equal(deniedEvents[0].type, 'permission_denied');
   } finally {
     if (prevReportsEnv === undefined) delete process.env.RELEASE_AGENT_REPORTS_DIR;
     else process.env.RELEASE_AGENT_REPORTS_DIR = prevReportsEnv;
