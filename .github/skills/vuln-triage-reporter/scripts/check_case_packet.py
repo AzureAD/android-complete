@@ -37,8 +37,8 @@ READINESS_FIELDS = [
     ("product.components", "affected component list"),
     ("product.repos", "repo(s) and base branch to analyze"),
     ("code_state.preflight", "preflight.py result for this run"),
+    ("code_state.repos", "analyzed repo state: name, head_sha, remote_ok, pins_consistent per repo"),
     ("history.searched", "confirmation that prior/duplicate cases were searched"),
-    ("tracking.work_item", "work item tracking this case (existing or newly created)"),
     ("ownership.escalation_contact", "escalation contact for this track"),
 ]
 
@@ -56,6 +56,36 @@ def missing(value):
     return value is None or value == "" or value == [] or value == {}
 
 
+def dicts(value):
+    """Entries of a list that are objects; malformed entries are reported by the caller."""
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def check_shape(packet, path, kind, asks):
+    """Ask (instead of crashing) when a present field has the wrong JSON type."""
+    value = get(packet, path)
+    if value is not None and not isinstance(value, kind):
+        asks.append(f"{path}: must be a JSON {'object' if kind is dict else 'array'}")
+        return False
+    return True
+
+
+def claim_ids(packet, asks):
+    claims = get(packet, "submission.claims")
+    if not check_shape(packet, "submission.claims", list, asks):
+        return []
+    ids = []
+    for i, claim in enumerate(claims or []):
+        cid = claim.get("id") if isinstance(claim, dict) else None
+        if missing(cid) or not isinstance(cid, str):
+            asks.append(f"submission.claims[{i}]: every claim needs a string id")
+        elif cid in ids:
+            asks.append(f"submission.claims[{i}]: duplicate claim id '{cid}'")
+        else:
+            ids.append(cid)
+    return ids
+
+
 def check_readiness(packet):
     asks, warnings = [], []
     if packet.get("schema_version") != SCHEMA_VERSION:
@@ -65,27 +95,32 @@ def check_readiness(packet):
             asks.append(f"{path}: {ask}")
 
     track = get(packet, "product.track")
-    if track and track not in TRACKS:
+    if track and (not isinstance(track, str) or track not in TRACKS):
         asks.append(f"product.track: '{track}' is not one of {sorted(TRACKS)}")
 
-    for i, claim in enumerate(get(packet, "submission.claims") or []):
-        if not isinstance(claim, dict) or missing(claim.get("id")):
-            asks.append(f"submission.claims[{i}]: every claim needs an id")
+    claim_ids(packet, asks)
 
     if get(packet, "code_state.preflight") not in (None, "PASS"):
         asks.append("code_state.preflight: preflight must PASS before analysis (fix the FAILs, re-run)")
-    for repo in get(packet, "code_state.repos") or []:
-        name = repo.get("name", "?")
-        if missing(repo.get("head_sha")):
-            asks.append(f"code_state.repos[{name}].head_sha: record the analyzed commit")
-        if repo.get("remote_ok") is False:
-            asks.append(f"code_state.repos[{name}]: remote does not point at the canonical repo")
-        if repo.get("pins_consistent") is False:
-            asks.append(f"code_state.repos[{name}]: nested submodule pin mismatch")
+    if check_shape(packet, "code_state.repos", list, asks):
+        for i, repo in enumerate(get(packet, "code_state.repos") or []):
+            if not isinstance(repo, dict):
+                asks.append(f"code_state.repos[{i}]: must be an object")
+                continue
+            name = repo.get("name") or i
+            if missing(repo.get("head_sha")):
+                asks.append(f"code_state.repos[{name}].head_sha: record the analyzed commit")
+            if repo.get("remote_ok") is not True:
+                asks.append(f"code_state.repos[{name}].remote_ok: remote is not the canonical repo, or unverified")
+            if repo.get("pins_consistent") is not True:
+                asks.append(f"code_state.repos[{name}].pins_consistent: nested submodule pin mismatch or unverified")
 
-    if get(packet, "history.searched") is False:
+    if get(packet, "history.searched") is not True:
         asks.append("history.searched: search prior/duplicate cases before analysis")
 
+    if missing(get(packet, "tracking.work_item")):
+        warnings.append("no work item yet: a fix cannot close without one (request it with approval; "
+                        "never auto-create)")
     if get(packet, "submission.poc_source_available") is False:
         warnings.append("no PoC source: reproduction must be reasoned from code, never by running a PoC binary")
     if get(packet, "shipping.in_current_release") is None:
@@ -97,6 +132,8 @@ def check_readiness(packet):
 
 def check_closure(packet):
     asks, warnings = [], []
+    if not check_shape(packet, "disposition", dict, asks):
+        return asks, warnings
     disp = packet.get("disposition") or {}
     state = disp.get("state")
     if state not in TERMINAL_STATES:
@@ -116,16 +153,19 @@ def check_closure(packet):
 
     if missing(get(packet, "summary.answer")):
         asks.append("summary.answer: 2-3 sentences with the decision and the reason that drives it")
-    for i, action in enumerate(get(packet, "summary.actions") or []):
-        if not isinstance(action, dict) or missing(action.get("action")) or missing(action.get("owner")):
-            asks.append(f"summary.actions[{i}]: every action needs an action and an owner")
+    if check_shape(packet, "summary.actions", list, asks):
+        for i, action in enumerate(get(packet, "summary.actions") or []):
+            if not isinstance(action, dict) or missing(action.get("action")) or missing(action.get("owner")):
+                asks.append(f"summary.actions[{i}]: every action needs an action and an owner")
 
-    claims = get(packet, "submission.claims") or []
-    outcomes = disp.get("claims") or {}
+    ids = claim_ids(packet, asks)
+    if not ids:
+        asks.append("submission.claims: a closure needs at least one claim with an outcome")
+    outcomes = disp.get("claims") if check_shape(packet, "disposition.claims", dict, asks) else None
+    outcomes = outcomes or {}
     claim_outcomes = []
-    for claim in claims:
-        cid = claim.get("id") if isinstance(claim, dict) else None
-        outcome = outcomes.get(cid) if cid else None
+    for cid in ids:
+        outcome = outcomes.get(cid)
         if outcome not in CLAIM_OUTCOMES:
             asks.append(f"disposition.claims[{cid}]: record an outcome in {sorted(CLAIM_OUTCOMES)}")
         claim_outcomes.append(outcome)
@@ -136,13 +176,18 @@ def check_closure(packet):
                     "(use fix, or blocked)")
 
     if state == "fix":
-        prs = disp.get("prs") or []
+        if missing(get(packet, "tracking.work_item")):
+            asks.append("tracking.work_item: a fix needs a work item to link its PR(s) to")
+        prs = disp.get("prs") if check_shape(packet, "disposition.prs", list, asks) else None
         if not prs:
             asks.append("disposition.prs: a fix needs at least one PR")
-        for pr in prs:
-            label = pr.get("url") or "?"
+        for i, pr in enumerate(prs or []):
+            if not isinstance(pr, dict):
+                asks.append(f"disposition.prs[{i}]: must be an object with url and gate results")
+                continue
+            label = pr.get("url") or i
             if missing(pr.get("url")):
-                asks.append("disposition.prs[]: PR url missing")
+                asks.append(f"disposition.prs[{i}]: PR url missing")
             for gate in ("tests_passed", "flight_on_off_verified", "safety_sweep_passed"):
                 if pr.get(gate) is not True:
                     asks.append(f"disposition.prs[{label}].{gate}: must be true before the package is complete")
@@ -151,14 +196,20 @@ def check_closure(packet):
     elif state == "no-fix":
         if missing(disp.get("rationale_ref")):
             asks.append("disposition.rationale_ref: link the evidence-backed no-fix rationale")
-    elif state == "duplicate":
-        if "duplicate" not in claim_outcomes:
-            asks.append("disposition.claims: a duplicate disposition needs at least one claim with outcome 'duplicate'")
+        if not {"no-fix", "out-of-scope"} & set(claim_outcomes):
+            asks.append("disposition.claims: a no-fix disposition needs at least one claim with outcome "
+                        "'no-fix' or 'out-of-scope'")
+    elif state == "duplicate" and "duplicate" not in claim_outcomes:
+        asks.append("disposition.claims: a duplicate disposition needs at least one claim with outcome 'duplicate'")
+
+    # Any duplicate claim, whatever the case state, must prove the same root cause.
+    if state == "duplicate" or "duplicate" in claim_outcomes:
         canonical = disp.get("canonical_icm")
         if missing(canonical):
             asks.append("disposition.canonical_icm: the case this duplicates")
-        match = next((c for c in get(packet, "history.candidates") or []
-                      if str(c.get("icm_id")) == str(canonical)), None)
+        candidates = (dicts(get(packet, "history.candidates"))
+                      if check_shape(packet, "history.candidates", list, asks) else [])
+        match = next((c for c in candidates if str(c.get("icm_id")) == str(canonical)), None)
         if canonical and (match is None or match.get("proven_same_root_cause") is not True):
             asks.append("disposition.canonical_icm: similarity is not proof; prove the same root cause "
                         "on current code and set history.candidates[].proven_same_root_cause")

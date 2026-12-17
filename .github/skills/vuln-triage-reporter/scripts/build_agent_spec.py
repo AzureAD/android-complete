@@ -241,7 +241,14 @@ def main():
                 blockers.append("Record a valid Keep disposition before dispatch.")
             if risk_decision.lower() not in ("must fix", "optional hardening"):
                 blockers.append("Record the evidence-backed risk decision before remediation.")
-            if remediation_approval.lower() != "approved":
+            approval = remediation_approval.lower()
+            if approval == "one-go policy":
+                # Standing approval from an engineer-started one-go run (remediation-execution.md);
+                # it covers only Must fix with High confidence, never Optional hardening.
+                if risk_decision.lower() != "must fix" or confidence.lower() != "high":
+                    blockers.append("The one-go fix policy covers only Must fix with High confidence; "
+                                    "the engineer must approve remediation and select an approach.")
+            elif approval != "approved":
                 blockers.append("The engineer must approve remediation and select an approach.")
             if (existing_work_approval.lower() not in ("approved", "not applicable")
                     or (candidate_work and existing_work_approval.lower() != "approved")):

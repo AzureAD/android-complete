@@ -43,8 +43,14 @@ and asks the human, exactly as in interactive mode.
 5. The public-token sweep and `safety_check.py`-style review of branch name, commit message and diff
    are clean.
 6. The PR is opened as a **draft**, linked to the case work item, through the platform and identity
-   the repo requires (matrix below). Review, merge and any un-drafting stay with humans.
+   the repo requires (matrix below). Review, merge and any un-drafting stay with humans. If the case
+   has no work item yet, the run ends Blocked and asks for one (never auto-created, Non-Negotiable #14).
 7. At most a bounded number of repair attempts (default 3) for build or test failures; then Blocked.
+
+Once conditions 1–3 hold, the run records `**Remediation approval:** One-go policy` in the finding
+report (never `Approved`, which means a human chose the approach) and regenerates the agent spec.
+`scripts/build_agent_spec.py` treats `One-go policy` as approval only for Must fix with High confidence;
+every other dispatch gate still applies, so a spec that stays blocked ends the run Blocked.
 
 Out of scope for the policy (always ask): any unresolved `blocked_on` / external-validation (⚗) gate or
 an agent spec marked blocked, changes to `OneAuthSharedFunctions` or other cross-team contracts, changes

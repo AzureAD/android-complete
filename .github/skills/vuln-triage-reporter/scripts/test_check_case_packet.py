@@ -146,6 +146,93 @@ class CasePacketTests(unittest.TestCase):
             proc = subprocess.run([sys.executable, SCRIPT, path], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 1)
 
+    def test_readiness_requires_repo_state_and_true_booleans(self):
+        p = self.packet()
+        del p["code_state"]["repos"]
+        _, out = self.run_check(p)
+        self.assertTrue(any(a.startswith("code_state.repos") for a in out["asks"]))
+
+        for field in ("remote_ok", "pins_consistent"):
+            for value in (None, "true", 1):
+                p = self.packet()
+                p["code_state"]["repos"][0][field] = value
+                with self.subTest(field=field, value=value):
+                    _, out = self.run_check(p)
+                    self.assertTrue(any(f".{field}:" in a for a in out["asks"]))
+        for value in (None, "false", 0):
+            p = self.packet()
+            p["history"]["searched"] = value
+            with self.subTest(searched=value):
+                _, out = self.run_check(p)
+                self.assertTrue(any(a.startswith("history.searched") for a in out["asks"]))
+
+    def test_malformed_packets_ask_instead_of_crashing(self):
+        cases = [
+            ("readiness", lambda p: p["code_state"].update(repos=["authenticator"]), "code_state.repos[0]"),
+            ("readiness", lambda p: p["product"].update(track=["broker"]), "product.track"),
+            ("readiness", lambda p: p["submission"].update(claims={"id": "C1"}), "submission.claims"),
+            ("closure", lambda p: p.update(disposition=["fix"]), "disposition"),
+            ("closure", lambda p: p.update(disposition={"state": "fix", "claims": ["C1"]}), "disposition.claims"),
+            ("closure", lambda p: p.update(disposition={"state": "fix", "claims": {"C1": "fix"},
+                                                        "prs": ["https://example.invalid/pr/1"]}),
+             "disposition.prs[0]"),
+            ("closure", lambda p: (p.update(disposition={"state": "duplicate", "canonical_icm": "100000",
+                                                         "claims": {"C1": "duplicate", "C2": "duplicate"}}),
+                                   p["history"].update(candidates=["100000"])), "similarity is not proof"),
+        ]
+        for mode, mutate, expected in cases:
+            p = self.packet()
+            mutate(p)
+            with self.subTest(mode=mode, expected=expected):
+                code, out = self.run_check(p, *(["--closure"] if mode == "closure" else []))
+                self.assertEqual(code, 2)
+                self.assertTrue(any(a.startswith(expected) or expected in a for a in out["asks"]))
+
+    def test_duplicate_claim_ids_block(self):
+        p = self.packet()
+        p["submission"]["claims"] = [{"id": "C1"}, {"id": "C1"}]
+        _, out = self.run_check(p)
+        self.assertTrue(any("duplicate claim id" in a for a in out["asks"]))
+
+    def test_closure_needs_claims_and_matching_no_fix_outcome(self):
+        p = self.packet(state="no-fix", claims={}, evidence_refs=["ref"], rationale_ref="ref")
+        p["submission"]["claims"] = []
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any("at least one claim with an outcome" in a for a in out["asks"]))
+
+        p = self.packet(state="no-fix", claims={"C1": "duplicate", "C2": "duplicate"},
+                        evidence_refs=["ref"], rationale_ref="ref")
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any("'no-fix' or 'out-of-scope'" in a for a in out["asks"]))
+
+    def test_duplicate_claim_needs_proof_under_any_state(self):
+        p = self.packet(state="no-fix", claims={"C1": "no-fix", "C2": "duplicate"},
+                        evidence_refs=["ref"], rationale_ref="ref")
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any(a.startswith("disposition.canonical_icm") for a in out["asks"]))
+        self.assertTrue(any(a.startswith("disposition.verified_at_sha") for a in out["asks"]))
+
+        p["disposition"].update(canonical_icm="100000", verified_at_sha="abc1234")
+        p["history"]["candidates"][0]["proven_same_root_cause"] = True
+        self.assertEqual(self.run_check(p, "--closure")[0], 0)
+
+    def test_work_item_warns_at_readiness_and_is_required_for_fix(self):
+        p = self.packet()
+        del p["tracking"]["work_item"]
+        code, out = self.run_check(p)
+        self.assertEqual(code, 0)
+        self.assertTrue(any("no work item" in w for w in out["warnings"]))
+
+        p["disposition"] = {"state": "fix", "claims": {"C1": "fix", "C2": "no-fix"}, "evidence_refs": ["ref"],
+                            "prs": [{"url": "pr-1", "tests_passed": True, "flight_on_off_verified": True,
+                                     "safety_sweep_passed": True}]}
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any(a.startswith("tracking.work_item") for a in out["asks"]))
+
+        p["disposition"] = {"state": "no-fix", "claims": {"C1": "no-fix", "C2": "out-of-scope"},
+                            "evidence_refs": ["ref"], "rationale_ref": "ref"}
+        self.assertEqual(self.run_check(p, "--closure")[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
