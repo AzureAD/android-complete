@@ -538,7 +538,7 @@ def collect_pipeline_timeline_evidence(
     *,
     fetch_live_logs: bool = True,
     max_failed_tasks: int = 4,
-    timeout: int = 45,
+    timeout: int = 90,
     depth: int = 0,
     max_depth: int = 1,
 ) -> dict[str, Any]:

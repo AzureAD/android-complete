@@ -686,7 +686,7 @@ export class ReleaseBridge extends EventEmitter {
     rpcHandler = null,
     acpBridge = null,
     aiDiagnoser = null,
-    aiDiagnosisTimeoutMs = 300_000,
+    aiDiagnosisTimeoutMs = 600_000,
     bakeAiTimeoutMs = Number(process.env.RELEASE_CONSOLE_BAKE_AI_TIMEOUT_MS || 0),
     spawnImpl = spawn,
     schedulerIntervalMs = 60_000,
@@ -1140,7 +1140,7 @@ export class ReleaseBridge extends EventEmitter {
     } else {
       await this.ensureWorker();
     }
-    const timeoutMs = LONG_RUNNING_RPC_METHODS.has(method) ? 600_000 : isReadOnly ? 30_000 : 300_000;
+    const timeoutMs = LONG_RUNNING_RPC_METHODS.has(method) ? 900_000 : isReadOnly ? 60_000 : 300_000;
     const noisy = method === 'ping' || method === 'list_releases' || method === 'snapshot';
     const targetTag =
       params?.phase && params?.step

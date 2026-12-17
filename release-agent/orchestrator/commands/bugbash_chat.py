@@ -57,7 +57,7 @@ def _auto_fetch_chat_observations(invite: dict) -> tuple[dict, dict, dict]:
             "in the top-right corner (next to 'Join') to activate the thread, then click "
             "'Verify Live Chat & Bind via MCP' again."
         )
-    chat_data = A.call_mcp_tool("teams", "GetChat", {"chatId": thread}, timeout=45.0)
+    chat_data = A.call_mcp_tool("teams", "GetChat", {"chatId": thread}, timeout=90.0)
     chat_obs = {
         "version": 1,
         "tool": bugbash_meeting.CHAT_TOOL,

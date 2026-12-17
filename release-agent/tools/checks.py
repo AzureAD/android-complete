@@ -21,7 +21,7 @@ class CheckResult:
     detail: str
 
 
-def check_ado_build_def(org: str, project: str, def_id: int, timeout: int = 30) -> CheckResult:
+def check_ado_build_def(org: str, project: str, def_id: int, timeout: int = 60) -> CheckResult:
     az = shutil.which("az")
     if az is None:
         return CheckResult(False, False, "az CLI not found")
@@ -56,7 +56,7 @@ def check_ado_build_def(org: str, project: str, def_id: int, timeout: int = 30) 
     return CheckResult(False, True, msg[:200])
 
 
-def current_az_user(timeout: int = 20):
+def current_az_user(timeout: int = 60):
     """Return the signed-in user's email/UPN from `az account show`, or None.
     Used to resolve the release owner without hardcoding an address."""
     az = shutil.which("az")

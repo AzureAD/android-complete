@@ -85,13 +85,14 @@ def classify_delta(
 _TRANSIENT_KUSTO_RE = re.compile(
     r"(?:serverbusy|@permanent\"?\s*:\s*false|partial query failure|kustodatastreamexception|"
     r"internal service error|too many requests|service unavailable|temporarily unavailable|"
-    r"throttl|http\s*(?:429|502|503|504|520)|\brest\(\s*(?:429|502|503|504)\b|@failurecode\"?\s*:\s*(?:503|520))",
+    r"timed\s*out|timeout|throttl|http\s*(?:429|502|503|504|520)|\brest\(\s*(?:429|502|503|504)\b|"
+    r"@failurecode\"?\s*:\s*(?:503|520))",
     re.IGNORECASE,
 )
 
 
 def is_transient_kusto_error(detail: str) -> bool:
-    """Return True when a Kusto failure string reflects transient cluster/storage throttling."""
+    """Return True when a Kusto failure string reflects transient cluster/storage throttling or timeout."""
     return bool(_TRANSIENT_KUSTO_RE.search(str(detail or "")))
 
 
@@ -113,7 +114,10 @@ def summarize_kusto_error(detail: str, *, max_len: int = 220) -> str:
 
 
 def kusto_error_hint(detail: str) -> str:
-    """Return an accurate remediation hint distinguishing transient Kusto 503s from auth issues."""
+    """Return an accurate remediation hint distinguishing timeouts / 503s from auth issues."""
+    low = str(detail or "").lower()
+    if "timed out" in low or "timeout" in low:
+        return "Kusto query timed out waiting for ADX/MCP response — retry refresh; no action needed on `az login`."
     if is_transient_kusto_error(detail):
         return "Transient Azure Kusto server/storage throttling (503 ServerBusy) — retry refresh; no action needed on `az login` or MCP."
     return "Check Copilot Agency `kusto` MCP or run `az login`."
@@ -145,7 +149,7 @@ def _kusto_rest_query(
     database: str,
     kql: str,
     *,
-    timeout: int = 60,
+    timeout: int = 180,
 ) -> tuple[bool, list[dict[str, Any]], str]:
     """Execute one read-only KQL query against `cluster_uri` using the local `az` Entra token."""
     az = shutil.which("az")
@@ -157,7 +161,7 @@ def _kusto_rest_query(
             [az, "account", "get-access-token", "--resource", cluster, "--query", "accessToken", "-o", "tsv"],
             capture_output=True,
             text=True,
-            timeout=25,
+            timeout=45,
             encoding="utf-8",
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -219,7 +223,7 @@ def query_adoption_ratio(
     cluster_uri: str | None = None,
     database: str | None = None,
     days: int = 7,
-    timeout: int = 60,
+    timeout: int = 180,
     query_fn: Callable[..., tuple[bool, list[dict[str, Any]], str]] = _kusto_rest_query,
 ) -> dict[str, Any]:
     """Compute eligible-pool adoption % for `app_version` at `ring_pct` (e.g. 5, 25, 50).
@@ -408,7 +412,7 @@ def resolve_auth_baseline_versions(
     cluster_uri: str | None = None,
     database: str | None = None,
     days: int | None = None,
-    timeout: int = 60,
+    timeout: int = 180,
     query_fn: Callable[..., tuple[bool, list[dict[str, Any]], str]] = _kusto_rest_query,
 ) -> dict[str, Any]:
     """Auto-resolve the highest-volume prior Authenticator `AppVersion`s via the fast MFA MV."""
@@ -583,7 +587,7 @@ def query_authenticator_health(
     database: str | None = None,
     days: int | None = None,
     now_utc: datetime | None = None,
-    timeout: int = 60,
+    timeout: int = 180,
     query_fn: Callable[..., tuple[bool, list[dict[str, Any]], str]] = _kusto_rest_query,
 ) -> dict[str, Any]:
     """Query all 13 Authenticator MV scenarios (9 Reg/Auth + 4 PN+CFA w/ reacted split) vs baseline."""
@@ -697,7 +701,7 @@ def resolve_broker_baseline_version(
     database: str | None = None,
     days: int | None = None,
     now_utc: datetime | None = None,
-    timeout: int = 60,
+    timeout: int = 180,
     query_fn: Callable[..., tuple[bool, list[dict[str, Any]], str]] = _kusto_rest_query,
 ) -> dict[str, Any]:
     """Resolve the highest-volume prior `broker_version` from `BrokerAdoptionStatsUpdated`."""
@@ -752,7 +756,7 @@ def query_broker_health(
     database: str | None = None,
     days: int | None = None,
     now_utc: datetime | None = None,
-    timeout: int = 60,
+    timeout: int = 180,
     query_fn: Callable[..., tuple[bool, list[dict[str, Any]], str]] = _kusto_rest_query,
 ) -> dict[str, Any]:
     """Query Broker health both host-scoped (`com.azure.authenticator` by `AppInfo_Version`)
@@ -1043,7 +1047,7 @@ def resolve_appcenter_token(token_path: str | None = None) -> str | None:
     return None
 
 
-def _appcenter_http_json(url: str, token: str, *, timeout: int = 25) -> tuple[int, Any, str]:
+def _appcenter_http_json(url: str, token: str, *, timeout: int = 45) -> tuple[int, Any, str]:
     req = urllib.request.Request(
         url,
         headers={"X-API-Token": token, "Accept": "application/json"},
@@ -1074,7 +1078,7 @@ def query_appcenter_crashes(
     baseline_devices: int | None = None,
     days: int | None = None,
     token_path: str | None = None,
-    timeout: int = 25,
+    timeout: int = 45,
     http_fn: Callable[[str, str], tuple[int, Any, str]] | None = None,
 ) -> dict[str, Any]:
     """Best-effort App Center crash rate & net-new signature scan (silent `not_configured` if no token)."""

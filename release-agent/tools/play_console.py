@@ -274,7 +274,7 @@ def _http_json(
     return last
 
 
-def _az_kv_token(timeout: int = 20) -> str:
+def _az_kv_token(timeout: int = 45) -> str:
     az = shutil.which("az")
     if not az:
         raise RuntimeError("az CLI not found (required for Azure Key Vault remote signing)")
@@ -295,7 +295,7 @@ def _sign_rs256_key_vault(
     signing_input: bytes,
     key_vault_kid: str,
     *,
-    timeout: int = 20,
+    timeout: int = 45,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
     kv_token_fn: Callable[[], str] = _az_kv_token,
 ) -> str:
@@ -327,7 +327,7 @@ def mint_access_token(
     sa: dict[str, Any],
     *,
     scopes: str = DEFAULT_SCOPES,
-    timeout: int = 20,
+    timeout: int = 45,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
     signer: Callable[[bytes, str], str] | None = None,
     kv_token_fn: Callable[[], str] = _az_kv_token,
@@ -450,7 +450,7 @@ def fetch_track_release_status(
     *,
     version_name: str | None = None,
     baseline_version_name: str | None = None,
-    timeout: int = 30,
+    timeout: int = 60,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
 ) -> tuple[int, dict[str, Any] | None, str]:
     """Query `androidpublisher/v3` for active release review/publishing state on `track`."""
@@ -554,7 +554,7 @@ def fetch_vitals_rates(
     days: int = 7,
     today_utc: date | None = None,
     include_startup_rendering: bool = False,
-    timeout: int = 30,
+    timeout: int = 60,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
 ) -> tuple[int, dict[str, Any] | None, str]:
     """Query `playdeveloperreporting/v1beta1` for user-perceived ANR & crash rates (plus optional startup/rendering)."""
@@ -699,7 +699,7 @@ def fetch_error_issues(
     days: int | None = None,
     end_date: date | None = None,
     top: int = 8,
-    timeout: int = 30,
+    timeout: int = 60,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
 ) -> tuple[int, list[dict[str, Any]], str]:
     """Query `playdeveloperreporting/v1beta1` `errorIssues:search` for top ANR or CRASH clusters.
@@ -818,7 +818,7 @@ def fetch_recent_reviews(
     *,
     version_codes: list[int] | None = None,
     max_results: int = 25,
-    timeout: int = 20,
+    timeout: int = 45,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
 ) -> dict[str, Any]:
     """Best-effort query of `androidpublisher/v3/reviews` for recent 1-2 star feedback."""
@@ -890,7 +890,7 @@ def collect_play_signals(
     kv_config_path: str | None = None,
     include_extended: bool = True,
     top_issues: int | None = None,
-    timeout: int = 30,
+    timeout: int = 60,
     http_fn: Callable[..., tuple[int, Any, str]] = _http_json,
     signer: Callable[[bytes, str], str] | None = None,
     kv_token_fn: Callable[[], str] = _az_kv_token,
@@ -1081,7 +1081,7 @@ def collect_play_signals(
             1 for iss in (*out["top_anr_issues"], *out["top_crash_issues"]) if iss.get("is_new_in_version")
         )
         out["reviews"] = fetch_recent_reviews(
-            pkg, token, version_codes=v_codes, timeout=min(timeout, 20), http_fn=http_fn
+            pkg, token, version_codes=v_codes, timeout=min(timeout, 45), http_fn=http_fn
         )
         if base_codes and set(base_codes) != set(v_codes or ()):
             bv_code, bv_data, _ = fetch_vitals_rates(

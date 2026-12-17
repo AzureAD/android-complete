@@ -428,7 +428,7 @@ def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, 
     if not chat_id or not ok_prog or not isinstance(progress, dict):
         return None, None
     try:
-        raw_members = mcp_caller("teams", "ListChatMembers", {"chatId": chat_id}, timeout=45.0)
+        raw_members = mcp_caller("teams", "ListChatMembers", {"chatId": chat_id}, timeout=90.0)
         envelope: dict = {
             "version": 1,
             "tool": "microsoft_teams-ListChatMembers",

@@ -1732,7 +1732,7 @@ def check_auth_pipeline_contracts(
     ref: str = "working",
     *,
     def_ids=(),
-    timeout: int = 20,
+    timeout: int = 60,
 ) -> list[dict]:
     """Validate live Authenticator pipeline YAML contracts on `ref` for Entry Gate `build_access`."""
     ids = {int(x) for x in (def_ids or ()) if str(x).isdigit()}

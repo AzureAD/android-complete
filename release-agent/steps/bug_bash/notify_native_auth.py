@@ -228,7 +228,7 @@ def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, 
     alias = NATIVE_AUTH_RE.get(month_year, "").strip()
     source_parts: list[str] = []
     try:
-        doc_resp = mcp_caller("enghub", "fetch", {"url": SCHEDULE_DOC}, timeout=30.0)
+        doc_resp = mcp_caller("enghub", "fetch", {"url": SCHEDULE_DOC}, timeout=90.0)
         doc_text = json.dumps(doc_resp, ensure_ascii=False)
         if month_year:
             for line in doc_text.splitlines():
@@ -252,7 +252,7 @@ def auto_resolve_gather_params(st, orch, mcp_caller) -> tuple[list[str] | None, 
         f"/users?$filter={quote(f'mailNickname eq {chr(39)}{alias}{chr(39)}', safe='=$,')}&$select=id,displayName,mail,userPrincipalName",
     ):
         try:
-            data = A.fetch_workiq_entity(path, st.owner_email, timeout=30.0)
+            data = A.fetch_workiq_entity(path, st.owner_email, timeout=90.0)
             row = data[0] if isinstance(data, list) and data else (
                 (data.get("value") or [None])[0] if isinstance(data, dict) and isinstance(data.get("value"), list) else data
             )

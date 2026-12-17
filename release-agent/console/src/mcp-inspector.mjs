@@ -184,7 +184,7 @@ export async function listConfiguredMcps(workspaceRoot, liveProxies = {}) {
   });
 }
 
-export async function probeAgencyMcp(mcpType, serverName = mcpType, workspaceRoot = process.cwd(), timeoutMs = 25000) {
+export async function probeAgencyMcp(mcpType, serverName = mcpType, workspaceRoot = process.cwd(), timeoutMs = 60000) {
   const exe = resolveAgencyExecutable();
   const startedAt = Date.now();
 

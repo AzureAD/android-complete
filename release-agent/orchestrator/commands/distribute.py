@@ -549,7 +549,7 @@ def _probe_calendar_oof(
             raw = schedule_caller(payload)
         else:
             from orchestrator import agency_mcp as A
-            raw = A.get_shared_session("workiq").call("do_action", payload, timeout=30)
+            raw = A.get_shared_session("workiq").call("do_action", payload, timeout=90)
         sc = raw.get("structuredContent") if isinstance(raw, dict) else None
         data = (sc.get("data") if isinstance(sc, dict) else None) or (raw.get("data") if isinstance(raw, dict) else None)
         entries = data.get("value") if isinstance(data, dict) and isinstance(data.get("value"), list) else []

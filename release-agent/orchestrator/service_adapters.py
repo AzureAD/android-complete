@@ -45,13 +45,26 @@ def production_services(*, status_email=None, status_recipients=None):
     def unavailable(*args, **kwargs):
         raise ValueError("Status email read model was not supplied for this invocation")
 
-    def _query_kusto(cluster_uri, database, query, timeout=60):
+    def _query_kusto(cluster_uri, database, query, timeout=180):
         from . import agency_mcp as A
+        from tools import rollout_signals as RS
         try:
             rows = A.query_kusto(cluster_uri, database, query, timeout=timeout)
             return (True, rows, "")
         except Exception as exc:  # noqa: BLE001
-            return (False, None, str(exc))
+            msg = str(exc)
+            low = msg.lower()
+            if (
+                isinstance(exc, A.AgencyTransportUnavailableError)
+                or "timed out" in low
+                or "timeout" in low
+                or "exited unexpectedly" in low
+            ):
+                ok_r, rows_r, det_r = RS._kusto_rest_query(cluster_uri, database, query, timeout=timeout)
+                if ok_r:
+                    return (True, rows_r, "")
+                return (False, None, det_r or msg)
+            return (False, None, msg)
 
     return Services(
         PipelineReads(

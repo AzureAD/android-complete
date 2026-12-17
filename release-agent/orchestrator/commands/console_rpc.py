@@ -226,7 +226,7 @@ def _hotfix_defaults() -> dict[str, Any]:
             branches = list(_HOTFIX_BRANCH_CACHE["branches"])
         else:
             try:
-                ok, found, _ = fn(top=10, timeout=8)
+                ok, found, _ = fn(top=10, timeout=25)
                 if ok and isinstance(found, list):
                     branches = [dict(item) for item in found if isinstance(item, dict) and item.get("branch")]
                     if not os.environ.get("PYTEST_CURRENT_TEST"):

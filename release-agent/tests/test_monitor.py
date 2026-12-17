@@ -1880,6 +1880,35 @@ def test_adoption_dau_reconciliation_play_interval_and_icm_top100():
     assert any(c["id"] == "999999" for c in icm_res["blocking"])
 
 
+def test_kusto_timeout_falls_back_to_rest_and_uses_3min_default(monkeypatch):
+    """Verify 180s Kusto defaults, timeout REST fallback in `_agency_or_rest_kusto_query`,
+    and accurate timeout hint (not blaming `az login`)."""
+    import inspect
+    from orchestrator import agency_mcp
+    from steps.monitor import _ring_bake as RB
+
+    assert inspect.signature(RS.query_authenticator_health).parameters["timeout"].default == 180
+    assert inspect.signature(RS.query_broker_health).parameters["timeout"].default == 180
+    assert inspect.signature(RB._agency_or_rest_kusto_query).parameters["timeout"].default == 180
+
+    timeout_msg = "Timed out waiting for Agency MCP 'kusto.kusto_query' response"
+    assert RS.is_transient_kusto_error(timeout_msg) is True
+    hint = RS.kusto_error_hint(timeout_msg)
+    assert "timed out" in hint.lower() and "no action needed on `az login`" in hint
+
+    rest_calls: list[int] = []
+    monkeypatch.setattr(agency_mcp, "query_kusto", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError(timeout_msg)))
+    monkeypatch.setattr(
+        RS,
+        "_kusto_rest_query",
+        lambda c, db, kql, timeout=180: (rest_calls.append(timeout) or (True, [{"ok": 1}], "")),
+    )
+    ok, rows, err = RB._agency_or_rest_kusto_query("https://cluster", "db", "T | take 1")
+    assert ok is True and rows == [{"ok": 1}] and err == ""
+    assert rest_calls == [180]
+
+
+
 
 
 

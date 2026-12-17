@@ -135,9 +135,10 @@ def _agency_or_rest_kusto_query(
     database: str,
     kql: str,
     *,
-    timeout: int = 60,
+    timeout: int = 180,
 ) -> tuple[bool, list[dict[str, Any]], str]:
-    """Execute one read-only KQL query via Copilot Agency primary, falling back to `az` REST."""
+    """Execute one read-only KQL query via Copilot Agency primary, falling back to `az` REST
+    when the Agency MCP transport is unavailable, times out, or exits unexpectedly."""
     from orchestrator import agency_mcp
 
     def _attempt() -> tuple[bool, list[dict[str, Any]], str]:
@@ -147,7 +148,16 @@ def _agency_or_rest_kusto_query(
         except agency_mcp.AgencyTransportUnavailableError:
             return RS._kusto_rest_query(cluster_uri, database, kql, timeout=timeout)
         except Exception as exc:  # noqa: BLE001
-            return (False, [], str(exc))
+            msg = str(exc)
+            low = msg.lower()
+            if "timed out" in low or "timeout" in low or "exited unexpectedly" in low:
+                ok_rest, rows_rest, det_rest = RS._kusto_rest_query(
+                    cluster_uri, database, kql, timeout=timeout
+                )
+                if ok_rest:
+                    return (True, rows_rest, "")
+                return (False, [], det_rest or msg)
+            return (False, [], msg)
 
     return RS.run_kusto_with_retry(_attempt)
 

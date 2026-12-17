@@ -867,7 +867,7 @@ export class ReleasesController {
 
     const controller = new AbortController();
     this._selectReleaseAbort = controller;
-    const timeoutId = setTimeout(() => controller.abort(), 15_000);
+    const timeoutId = setTimeout(() => controller.abort(), 30_000);
 
     try {
       const res = await this.fetchJson(`/api/releases/${encodeURIComponent(releaseId)}`, {
