@@ -11,6 +11,11 @@
 
 ## 1. Opening the bundle
 
+**Default: run `scripts/check_materials.py <packet.json>`** (see
+[case-packet.md](case-packet.md#read-only-icm-intake)). It handles ZipCrypto, the inner PoC-source
+ZIP, the case match and the binary-stays-zipped rule in one step, and the readiness gate requires its
+result. The manual steps below are the fallback.
+
 MSRC case bundles arrive as an encrypted zip. Typical layout:
 
 ```

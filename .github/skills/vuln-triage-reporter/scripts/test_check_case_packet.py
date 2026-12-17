@@ -8,8 +8,46 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_case_packet.py")
+BUILDER = Path(__file__).with_name("build_case_packet.py")
+MATERIALS = Path(__file__).with_name("check_materials.py")
+
+
+def zipcrypto(entries, password):
+    """Synthetic ZIP with legacy ZipCrypto encryption (stored entries), like MSRC bundles."""
+    import binascii
+    import struct
+    mask = 0xFFFFFFFF
+
+    def step(crc, byte):
+        return ~binascii.crc32(bytes([byte]), ~crc & mask) & mask
+
+    local, central = bytearray(), bytearray()
+    for name, data in entries:
+        keys = [0x12345678, 0x23456789, 0x34567890]
+
+        def update(byte):
+            keys[0] = step(keys[0], byte)
+            keys[1] = ((keys[1] + (keys[0] & 0xFF)) * 134775813 + 1) & mask
+            keys[2] = step(keys[2], keys[1] >> 24)
+
+        for byte in password.encode():
+            update(byte)
+        crc = binascii.crc32(data) & mask
+        plain, cipher = bytes(11) + bytes([crc >> 24]) + data, bytearray()
+        for byte in plain:
+            temp = (keys[2] | 2) & 0xFFFF
+            cipher.append(byte ^ (((temp * (temp ^ 1)) >> 8) & 0xFF))
+            update(byte)
+        raw = name.encode()
+        fields = struct.pack("<HHHHHIII", 20, 1, 0, 0, 0x21, crc, len(cipher), len(data))
+        central += b"PK\x01\x02" + struct.pack("<H", 20) + fields + struct.pack(
+            "<HHHHHII", len(raw), 0, 0, 0, 0, 0, len(local)) + raw
+        local += b"PK\x03\x04" + fields + struct.pack("<HH", len(raw), 0) + raw + cipher
+    return bytes(local + central) + b"PK\x05\x06" + struct.pack(
+        "<HHHHIIH", 0, 0, len(entries), len(entries), len(central), len(local), 0)
 
 READY_PACKET = {
     "schema_version": 1,
@@ -232,6 +270,181 @@ class CasePacketTests(unittest.TestCase):
         p["disposition"] = {"state": "no-fix", "claims": {"C1": "no-fix", "C2": "out-of-scope"},
                             "evidence_refs": ["ref"], "rationale_ref": "ref"}
         self.assertEqual(self.run_check(p, "--closure")[0], 0)
+
+
+class IcMIntakeTests(unittest.TestCase):
+    def setUp(self):
+        workspace = self.enterContext(tempfile.TemporaryDirectory())
+        self.workspace = Path(workspace)
+        self.shift = self.workspace / "msrc" / "2026-01-07_to_2026-01-14"
+        self.packet_path = self.shift / "packets" / "100001.json"
+        self.bundle_path = self.shift / "_intake" / "100001" / "bundle.zip"
+        self.incident = {
+            "id": 100001,
+            "severity": 3,
+            "createdDate": "2026-01-08T14:30:00Z",
+            "owningTeamName": "team-placeholder",
+            "assignedTo": 7001,
+            "summary": "Do not copy this text",
+            "contactAlias": "do-not-copy",
+            "customFields": [{
+                "Name": "MsrcCaseDetails",
+                "StringValue": json.dumps({
+                    "CaseNumber": 2001, "ParentCaseNumber": 2000,
+                    "ResolveBy": "3/25/2026 11:19:59 PM", "Title": "Do not copy this text",
+                }),
+            }],
+        }
+
+    def build(self, *flags, date="2026-01-08"):
+        return subprocess.run(
+            [sys.executable, str(BUILDER), "100001", *(["--date", date] if date else []), *flags],
+            input=json.dumps(self.incident), capture_output=True, text=True, encoding="utf-8",
+            env=dict(os.environ, VULN_TRIAGE_WORKSPACE=str(self.workspace)),
+        )
+
+    def recheck(self):
+        proc = subprocess.run([sys.executable, SCRIPT, str(self.packet_path), "--json"],
+                              capture_output=True, text=True, encoding="utf-8")
+        return proc.returncode, json.loads(proc.stdout)
+
+    def materials(self, templates=("synthetic-{case}",)):
+        # Synthetic, non-secret templates; real ones live only in the private workspace config.
+        config = self.workspace / "config" / "bundle-passwords.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps(list(templates)), encoding="utf-8")
+        proc = subprocess.run([sys.executable, str(MATERIALS), str(self.packet_path)],
+                              capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL,
+                              env=dict(os.environ, VULN_TRIAGE_WORKSPACE=str(self.workspace)))
+        return proc.returncode, json.loads(proc.stdout) if proc.stdout else proc.stderr
+
+    def write_bundle(self, case_text="Case 2001 submission", password="synthetic-2001"):
+        source = zipcrypto([("src/Poc.kt", b"class Poc")], password)
+        self.bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        self.bundle_path.write_bytes(zipcrypto([
+            ("case/msrcfs_SubmissionData.txt", case_text.encode()),
+            ("submission/msrcfs_poc.apk", b"not extracted"),
+            ("submission/msrcfs_poc_source.zip", source),
+            ("../escape.txt", b"zip slip"),
+        ], password))
+
+    def ready_packet(self):
+        packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
+        for field in ("product", "code_state", "shipping", "history", "closure_rules",
+                      "tracking", "ownership"):
+            packet[field] = READY_PACKET[field]
+        packet["case"]["filed_tier"] = "Important"
+        packet["submission"].update(READY_PACKET["submission"])
+        self.packet_path.write_text(json.dumps(packet), encoding="utf-8")
+        return packet
+
+    def test_live_shape_yields_private_partial_packet_and_actionable_handoff(self):
+        proc = self.build("--discussion-entry-id", "entry-001")
+        result = json.loads(proc.stdout)
+        self.assertEqual((proc.returncode, result["status"], result["handoff_owner"]),
+                         (2, "BLOCKED", "on-call engineer"))
+        self.assertTrue(Path(result["packet"]).samefile(self.packet_path))
+        self.assertTrue(any(ask.startswith("submission.bundle_ref:") for ask in result["asks"]))
+        packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
+        self.assertEqual(packet["case"], {
+            "icm_id": "100001", "msrc_case_id": "2001", "severity": 3,
+            "created": "2026-01-08T14:30:00Z", "due": "3/25/2026 11:19:59 PM",
+            "owning_team": "team-placeholder", "assignee_id": "7001", "parent_msrc_case_id": "2000",
+        })
+        self.assertEqual(packet["submission"], {"discussion_entry_id": "entry-001"})
+        self.assertNotIn("Do not copy", self.packet_path.read_text(encoding="utf-8"))
+
+    def test_checked_materials_reach_ready_and_a_changed_or_missing_bundle_blocks(self):
+        self.write_bundle()
+        self.assertEqual(self.build().returncode, 2)
+        packet = self.ready_packet()
+        bundle_ref = "_intake/100001/bundle.zip"
+        self.assertEqual(packet["submission"]["bundle_ref"], bundle_ref)
+        code, result = self.recheck()  # Presence alone cannot make intake ready.
+        self.assertEqual(code, 2)
+        self.assertTrue(any(ask.startswith("submission.materials:") for ask in result["asks"]))
+
+        code, result = self.materials()
+        self.assertEqual((code, result["status"]), (0, "MATERIALS_OK"))
+        self.assertTrue(result["checks"]["poc_source_present"])
+        self.assertEqual(result["checks"]["binaries_kept_in_zip"], 1)
+        extracted = self.bundle_path.parent / "materials"
+        self.assertTrue((extracted / "submission" / "msrcfs_poc_source" / "src" / "Poc.kt").is_file())
+        self.assertFalse((extracted / "submission" / "msrcfs_poc.apk").exists())
+        self.assertFalse((self.bundle_path.parent / "escape.txt").exists())
+        materials_json = (self.bundle_path.parent / "materials.json").read_text(encoding="utf-8")
+        self.assertNotIn("synthetic-2001", materials_json)
+        self.assertEqual(self.recheck()[0], 0)
+
+        self.write_bundle(case_text="Case 2001 submission, re-sent")
+        self.assertEqual(self.recheck()[0], 2)  # Checked a different copy.
+        packet["submission"]["bundle_ref"] = "_intake/100002/bundle.zip"
+        self.packet_path.write_text(json.dumps(packet), encoding="utf-8")
+        self.assertEqual(self.recheck()[0], 2)
+        packet["submission"]["bundle_ref"] = bundle_ref
+        self.packet_path.write_text(json.dumps(packet), encoding="utf-8")
+        self.bundle_path.unlink()
+        code, result = self.recheck()
+        self.assertEqual((code, result["status"]), (2, "BLOCKED"))
+        self.assertTrue(any(ask.startswith("submission.bundle_ref:") for ask in result["asks"]))
+
+    def test_wrong_password_or_another_cases_bundle_blocks_materials(self):
+        self.write_bundle()
+        self.build()
+        code, result = self.materials(("wrong-{case}",))
+        self.assertEqual((code, result["status"]), (2, "MATERIALS_BLOCKED"))
+        self.assertTrue(result["asks"][0].startswith("password:"))
+        self.assertFalse((self.bundle_path.parent / "materials").exists())
+
+        self.write_bundle(case_text="Case 9999 submission")
+        code, result = self.materials()
+        self.assertEqual(code, 2)
+        self.assertFalse(result["checks"]["matches_case"])
+
+    def test_missing_bundle_blocks_materials_with_a_download_ask(self):
+        self.build()
+        code, result = self.materials()
+        self.assertEqual(code, 2)
+        self.assertTrue(result["asks"][0].startswith("bundle:"))
+
+    def test_week_folder_defaults_to_icm_creation_date(self):
+        proc = self.build(date=None)
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue(self.packet_path.is_file())
+
+    def test_mismatched_id_and_malformed_msrc_metadata_are_errors_without_a_packet(self):
+        self.incident["id"] = 100002
+        proc = self.build()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("does not match", proc.stderr)
+        self.incident["id"] = 100001
+        self.incident["customFields"][0]["StringValue"] = "{not JSON"
+        proc = self.build()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("invalid JSON", proc.stderr)
+        self.assertNotIn("{not JSON", proc.stderr)
+        self.assertFalse(self.packet_path.exists())
+
+    def test_missing_msrc_case_number_is_blocked_not_guessed(self):
+        self.incident.pop("customFields")
+        proc = self.build()
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue(any(ask.startswith("case.msrc_case_id:") for ask in json.loads(proc.stdout)["asks"]))
+
+    def test_existing_packet_is_not_overwritten(self):
+        self.packet_path.parent.mkdir(parents=True)
+        self.packet_path.write_bytes(b"existing evidence")
+        proc = self.build()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("left unchanged", proc.stderr)
+        self.assertEqual(self.packet_path.read_bytes(), b"existing evidence")
+
+    def test_workspace_inside_a_git_worktree_is_rejected(self):
+        (self.workspace / ".git").write_text("worktree marker", encoding="utf-8")
+        proc = self.build()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("outside Git", proc.stderr)
+        self.assertFalse(self.packet_path.exists())
 
 
 if __name__ == "__main__":

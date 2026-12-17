@@ -603,8 +603,11 @@ When the engineer asks for **one-go** on a single MSRC IcM, the run replaces the
 machine-checked gates and ends in exactly one terminal state: **fix**, **no-fix**, **duplicate** or
 **blocked**.
 
-1. Build the case packet and run `scripts/check_case_packet.py`. BLOCKED = stop with its asks, in one
-   message ([references/case-packet.md](references/case-packet.md)).
+1. Assemble the initial packet with the [read-only IcM intake](references/case-packet.md#read-only-icm-intake)
+   and run `scripts/check_materials.py` on it: no investigation starts until the bundle is proven to
+   be this case's and readable. Add only independently verified readiness inputs. Run
+   `scripts/check_case_packet.py` on the resulting packet; BLOCKED = stop with its outstanding asks in
+   one message.
 2. Run Steps 1.5 → 4 as usual, recording the outcome per claim. Similarity to a past case is a lead;
    a duplicate needs the same root cause proven on current code.
 3. For **fix**, follow Step 4.6/4.7 under the pre-declared fix policy in
@@ -783,8 +786,10 @@ tells you what was actually *demonstrated* versus asserted. Cross-check every ke
 against the codebase: filed reports routinely cite identifiers that **do not exist in our tree**, and that
 mismatch is citable evidence.
 
-> 🛑 Never install or run the PoC APK; extract to a scratch dir outside the repo and workspace, and delete
-> it at the end of the run. Never copy bundle contents or payloads into the repo or a report.
+> 🛑 Never install or run the PoC APK. `scripts/check_materials.py` keeps compiled binaries inside the
+> ZIP and extracts only non-executable files to the private `_intake/` folder; if you extract by hand,
+> use a scratch dir outside the repo and workspace and delete it at the end of the run. Never copy
+> bundle contents or payloads into the repo or a report.
 > Full procedure (including the ZipCrypto/`Expand-Archive` failure and the evidence-quality checklist):
 > [references/msrc-bundle-intake.md](references/msrc-bundle-intake.md).
 

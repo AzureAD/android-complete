@@ -14,8 +14,12 @@ Modes:
 Exit codes: 0 = READY / COMPLETE, 2 = BLOCKED / INCOMPLETE (asks listed), 1 = unreadable input.
 """
 import argparse
+import hashlib
 import json
+import re
+import stat
 import sys
+from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -86,13 +90,57 @@ def claim_ids(packet, asks):
     return ids
 
 
-def check_readiness(packet):
+def numeric_id(value):
+    if type(value) in (int, str) and re.fullmatch(r"[1-9][0-9]*", str(value)):
+        return str(value)
+    return None
+
+
+def bundle_reference(shift_path, icm_id):
+    relative = Path("_intake", icm_id, "bundle.zip")
+    bundle = shift_path / relative
+    if bundle.resolve() != bundle:
+        return None
+    try:
+        info = bundle.stat()
+    except FileNotFoundError:
+        return None
+    return relative.as_posix() if stat.S_ISREG(info.st_mode) and info.st_size > 0 else None
+
+
+def materials_ok(bundle):
+    """True when check_materials.py passed for exactly this bundle file."""
+    try:
+        result = json.loads((bundle.parent / "materials.json").read_text(encoding="utf-8"))
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    except (OSError, ValueError):
+        return False
+    return (isinstance(result, dict) and result.get("status") == "MATERIALS_OK"
+            and result.get("bundle_sha256") == digest)
+
+
+def check_readiness(packet, *, packet_path=None):
     asks, warnings = [], []
     if packet.get("schema_version") != SCHEMA_VERSION:
         asks.append(f"schema_version must be {SCHEMA_VERSION}")
     for path, ask in READINESS_FIELDS:
         if missing(get(packet, path)):
             asks.append(f"{path}: {ask}")
+
+    if get(packet, "intake.source") == "icm-mcp":
+        if numeric_id(get(packet, "case.msrc_case_id")) is None:
+            asks.append("case.msrc_case_id: ask the MSRC case owner to verify MsrcCaseDetails.CaseNumber")
+        icm_id = numeric_id(get(packet, "case.icm_id"))
+        bundle_ref = (
+            bundle_reference(packet_path.parent.parent, icm_id)
+            if icm_id and packet_path and packet_path.parent.name == "packets" else None
+        )
+        if not bundle_ref or get(packet, "submission.bundle_ref") != bundle_ref:
+            asks.append("submission.bundle_ref: on-call engineer supplies the approved private "
+                        "_intake/<icm-id>/bundle.zip and records its shift-relative reference")
+        elif not materials_ok(packet_path.parent.parent / bundle_ref):
+            asks.append("submission.materials: run check_materials.py; the bundle must open, contain readable "
+                        "submission text that names this case, and match the checked copy")
 
     track = get(packet, "product.track")
     if track and (not isinstance(track, str) or track not in TRACKS):
@@ -238,7 +286,14 @@ def main():
         print("ERROR: packet must be a JSON object", file=sys.stderr)
         return 1
 
-    asks, warnings = (check_closure if args.closure else check_readiness)(packet)
+    try:
+        if args.closure:
+            asks, warnings = check_closure(packet)
+        else:
+            asks, warnings = check_readiness(packet, packet_path=Path(args.packet).resolve(strict=True))
+    except OSError as err:
+        print(f"ERROR: cannot check private bundle handoff: {err}", file=sys.stderr)
+        return 1
     if args.closure:
         status = "COMPLETE" if not asks else "INCOMPLETE"
     else:
