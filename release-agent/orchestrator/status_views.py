@@ -16,8 +16,6 @@ class StatusViewMixin:
     def _completion_provenance(self, selection) -> dict:
         counts = {"verified": 0, "owner_attested": 0, "waived": 0, "manual_only": 0}
         for step in self._workflow_definition().step_by_key.values():
-            if not selection.phase(step.phase_id).included:
-                continue
             record = self.state.get_step(step.phase_id, step.id)
             if record.status == "skipped":
                 counts["waived"] += 1
@@ -140,8 +138,6 @@ class StatusViewMixin:
         frontier_id = frontier.id if frontier else None
         for idx, phase in enumerate(self.config["phases"]):
             phase_readiness = selection.phase(phase["id"])
-            if not phase_readiness.included:
-                continue
             p_total = len(phase["steps"])
             p_done = sum(selection.step(phase["id"], s["id"]).complete for s in phase["steps"])
             total += p_total

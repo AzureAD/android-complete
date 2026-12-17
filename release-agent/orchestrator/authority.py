@@ -19,7 +19,8 @@ class PipelineScope:
 
 @dataclass(frozen=True)
 class VersionEvidence:
-    pass
+    keys: tuple[str, ...] = ("common", "msal", "broker", "authenticator")
+    fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ class EvidenceAuthority:
 class WriteOperation(str, Enum):
     ONEAUTH_WRITE_ACCESS = "oneauth_write_access"
     CREATE_LIGHTWEIGHT_TAG = "create_lightweight_tag"
+    CREATE_AUTH_BRANCH_REFS = "create_auth_branch_refs"
     ENSURE_BROKER_PLAN = "ensure_broker_plan"
     CREATE_AUTH_QUERY_SUITE = "create_auth_query_suite"
     CREATE_AUTH_SUITE = "create_auth_suite"

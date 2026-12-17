@@ -135,6 +135,15 @@ class EvidenceSession:
             elif isinstance(update, ReleaseVersions):
                 if state.versions != self.__versions:
                     raise ValueError("Version evidence changed during invocation")
+                unauthorized = [k for k in update.values if k not in scope.keys]
+                if unauthorized:
+                    raise ValueError(f"Handler does not own version key(s): {', '.join(sorted(unauthorized))}")
+                if scope.fallback:
+                    overwriting = [k for k in update.values if state.versions.get(k)]
+                    if overwriting:
+                        raise ValueError(
+                            f"Fallback version producer cannot overwrite existing version key(s): {', '.join(sorted(overwriting))}"
+                        )
             elif isinstance(update, BrokerResource):
                 if current.resources.get("broker_test_plan") != self.__snapshot.resources.get("broker_test_plan"):
                     raise ValueError("Broker resource changed during invocation")

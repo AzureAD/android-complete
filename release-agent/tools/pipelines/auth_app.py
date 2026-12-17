@@ -78,6 +78,7 @@ AUTH_UI_PASS_THRESHOLD = coords.gate("auth_ui_pass_pct")
 # (ECS) or '16.6.0-RC1-local-flights' (Local). This is the deterministic key that
 # says which RC/flavor an auth build is — no branch/date parsing needed.
 _AUTH_RC_VERSION = _re_mod.compile(r"-RC(\d+)-(ecs|local-flights)$", _re_mod.I)
+_PINNED_LIBS_TAG = _re_mod.compile(r"^AdAccounts-([^_]+)_Common-([^_]+)_Msal-([^_]+)$")
 _DATED_RELEASE = _re_mod.compile(r"^release/(\d{4})/(\d{2})/(\d{2})$")
 _COMMIT = _re_mod.compile(r"^[0-9a-f]{40}$", _re_mod.I)
 _PR_COMMIT = _re_mod.compile(
@@ -138,17 +139,48 @@ def _build_number_version(build_number):
     return match.group(0) if match else None
 
 
+def _parse_pinned_versions(tags) -> dict[str, str]:
+    """Parse `AdAccounts-<bVer>_Common-<cVer>_Msal-<mVer>` build tag into lower-case SDK versions."""
+    for raw in tags or ():
+        m = _PINNED_LIBS_TAG.match(str(raw or "").strip())
+        if m:
+            return {
+                "broker": m.group(1).strip(),
+                "common": m.group(2).strip(),
+                "msal": m.group(3).strip(),
+            }
+    return {}
+
+
+def _is_hotfix_rc_build(build: dict) -> bool:
+    if not isinstance(build, dict):
+        return False
+    if str(build.get("result") or "").lower() == "canceled":
+        return False
+    params = build.get("templateParameters") or {}
+    if isinstance(params, dict) and str(params.get("buildType") or "").strip() == "ReleaseCandidate":
+        return True
+    tags = [str(t or "").strip() for t in (build.get("tags") or ())]
+    return "BuildType-ReleaseCandidate" in tags
+
+
 def find_auth_ecs_build(auth_branch, timeout=90, *, build_id=None):
     """Discover the CURRENT-RC Authenticator ECS build (def 475778) on the release's auth
     working-branch, or read an explicitly pinned `build_id` live from ADO. Returns (ok, info, detail) where info is
-      {build_id, rc, version, build_number, status, result}
+      {build_id, rc, version, build_number, status, result[, pinned_versions]}
       (or None when no ECS build exists yet). version is the broker library version;
       build_number carries the Authenticator APK version.
 
-    Deterministic selection: among builds on `refs/heads/working-<auth_branch>` whose
-    adAccountsVersion matches '-RC<N>-ecs', take the HIGHEST N (the current RC iteration,
-    mirroring mrwp_run_ids), newest build id within it. `status`/`result` are returned raw
-    so the caller can distinguish in-flight (status != 'completed') from a bad result."""
+    Deterministic selection:
+      1. Among builds on `refs/heads/working-<auth_branch>` whose adAccountsVersion matches
+         '-RC<N>-ecs', take the HIGHEST N (the current RC iteration, mirroring mrwp_run_ids),
+         newest build id within it.
+      2. Otherwise (Authenticator-only hotfix RC builds with pinned GA libraries), select
+         non-canceled builds on `ref` with `templateParameters.buildType == 'ReleaseCandidate'`
+         or tag `'BuildType-ReleaseCandidate'`, sorted ascending by build id so the k-th attempt
+         gets `rc = k`, and return the latest attempt.
+    `status`/`result` are returned raw so the caller can distinguish in-flight (status != 'completed')
+    from a bad result."""
     if build_id is not None:
         if not _positive_build_id(build_id):
             return (False, None, f"invalid Authenticator ECS build id: {build_id!r}")
@@ -166,14 +198,18 @@ def find_auth_ecs_build(auth_branch, timeout=90, *, build_id=None):
         ver = ((build.get("templateParameters") or {}).get("adAccountsVersion")) or ""
         m = _AUTH_RC_VERSION.search(ver)
         rc_parsed = int(m.group(1)) if m else None
-        return (True, {
+        pinned = _parse_pinned_versions(build.get("tags"))
+        info = {
             "build_id": build.get("id"),
             "rc": rc_parsed,
-            "version": ver or _build_number_version(build.get("buildNumber")),
+            "version": ver if (ver and ver.lower() != "default") else (pinned.get("broker") or _build_number_version(build.get("buildNumber"))),
             "build_number": build.get("buildNumber"),
             "status": build.get("status"),
             "result": build.get("result"),
-        }, "")
+        }
+        if pinned:
+            info["pinned_versions"] = pinned
+        return (True, info, "")
     ref = _pp._auth_build_ref(auth_branch)
     if not ref:
         return (False, None, "no authenticator branch known (run orchestrator_health first)")
@@ -182,22 +218,45 @@ def find_auth_ecs_build(auth_branch, timeout=90, *, build_id=None):
          "--org", AUTH_ORG, "--project", AUTH_PROJECT, "--branch", ref, "--top", "60"], timeout)
     if not ok:
         return (False, None, detail)
-    by_rc = {}                                   # N -> list of {id, version, status, result}
+    by_rc = {}                                   # N -> list of {id, version, status, result, tags}
+    hotfix_attempts = []
     for b in builds or []:
         ver = ((b.get("templateParameters") or {}).get("adAccountsVersion")) or ""
         m = _AUTH_RC_VERSION.search(ver)
-        if not m or m.group(2).lower() != "ecs":
-            continue
-        by_rc.setdefault(int(m.group(1)), []).append(
-            {"id": b.get("id"), "version": ver, "build_number": b.get("buildNumber"),
-             "status": b.get("status"), "result": b.get("result")})
-    if not by_rc:
-        return (True, None, f"no ECS release-candidate auth build found on {ref}")
-    n = max(by_rc)                               # highest RC iteration = current
-    newest = max(by_rc[n], key=lambda x: x.get("id") or 0)
-    return (True, {"build_id": newest["id"], "rc": n, "version": newest["version"],
-                   "build_number": newest["build_number"],
-                   "status": newest["status"], "result": newest["result"]}, "")
+        if m and m.group(2).lower() == "ecs":
+            by_rc.setdefault(int(m.group(1)), []).append(
+                {"id": b.get("id"), "version": ver, "build_number": b.get("buildNumber"),
+                 "status": b.get("status"), "result": b.get("result"), "tags": b.get("tags") or []})
+        elif _is_hotfix_rc_build(b):
+            hotfix_attempts.append(b)
+    if by_rc:
+        n = max(by_rc)                               # highest RC iteration = current
+        newest = max(by_rc[n], key=lambda x: x.get("id") or 0)
+        pinned = _parse_pinned_versions(newest.get("tags"))
+        info = {"build_id": newest["id"], "rc": n, "version": newest["version"],
+                "build_number": newest["build_number"],
+                "status": newest["status"], "result": newest["result"]}
+        if pinned:
+            info["pinned_versions"] = pinned
+        return (True, info, "")
+    if hotfix_attempts:
+        hotfix_attempts.sort(key=lambda b: int(b.get("id") or 0))
+        latest = hotfix_attempts[-1]
+        rc_num = len(hotfix_attempts)
+        pinned = _parse_pinned_versions(latest.get("tags"))
+        ver = pinned.get("broker") or _build_number_version(latest.get("buildNumber")) or f"RC{rc_num}"
+        info = {
+            "build_id": latest.get("id"),
+            "rc": rc_num,
+            "version": ver,
+            "build_number": latest.get("buildNumber"),
+            "status": latest.get("status"),
+            "result": latest.get("result"),
+        }
+        if pinned:
+            info["pinned_versions"] = pinned
+        return (True, info, "")
+    return (True, None, f"no ECS release-candidate auth build found on {ref}")
 
 
 def _build_version_from_tags_or_number(build: dict | None) -> str | None:
@@ -1350,4 +1409,131 @@ def check_aosp_ngms_package(
     )
 
 
-__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_NGMS_STAGE_ID', 'AUTH_NGMS_STAGE_NAME', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_signoff_def', 'auth_ui_suite_rates', 'check_aosp_ngms_package', 'classify_release_commits', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'merged_release_prs', 'normalize_ngms_semver', 'parse_ecs_flights', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']
+def list_auth_release_branches(top: int = 30, timeout: int = 60):
+    """List dated Authenticator `release/YYYY/MM/DD` branches descending by date."""
+    _repo, base = _repo_base()
+    url = f"{base}/refs?filter=heads/release/&api-version=7.1"
+    ok, data, detail = _pp._ado_rest_get(url, timeout)
+    if not ok:
+        return (False, [], detail)
+    entries = []
+    for ref in (data or {}).get("value") or ():
+        name = str(ref.get("name") or "")
+        if not name.startswith("refs/heads/"):
+            continue
+        short = name[len("refs/heads/"):]
+        m = _DATED_RELEASE.fullmatch(short)
+        if not m:
+            continue
+        entries.append((
+            (int(m.group(1)), int(m.group(2)), int(m.group(3))),
+            {
+                "branch": short,
+                "commit": str(ref.get("objectId") or ""),
+                "url": auth_branch_url(short),
+            },
+        ))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return (True, [item[1] for item in entries[:max(1, int(top))]], "")
+
+
+def inspect_auth_branch_refs(branch_names, timeout: int = 60):
+    """Resolve current commit SHA (or None if absent) for each Authenticator branch name."""
+    names = []
+    for raw in branch_names or ():
+        b = str(raw or "").strip()
+        if b.startswith("refs/heads/"):
+            b = b[len("refs/heads/"):]
+        if b and b not in names:
+            names.append(b)
+    if not names:
+        return (True, {}, "")
+    _repo, base = _repo_base()
+    result = {b: None for b in names}
+    for b in names:
+        filt = quote(f"heads/{b}", safe="/")
+        ok, data, detail = _pp._ado_rest_get(
+            f"{base}/refs?filter={filt}&api-version=7.1", timeout
+        )
+        if not ok:
+            return (False, {}, detail)
+        target_ref = f"refs/heads/{b}"
+        for ref in (data or {}).get("value") or ():
+            if ref.get("name") == target_ref:
+                sha = str(ref.get("objectId") or "").strip()
+                result[b] = sha if sha and sha != _ZERO_SHA else None
+                break
+    return (True, result, "")
+
+
+def create_auth_branch_refs(branches, target_commit: str, timeout: int = 60):
+    """Create Authenticator git branch refs via ADO Git Refs CAS (`oldObjectId = _ZERO_SHA`)."""
+    commit = str(target_commit or "").strip().lower()
+    if not _COMMIT.fullmatch(commit):
+        return (False, None, f"invalid 40-char target commit SHA: {target_commit!r}")
+    clean = []
+    for raw in branches or ():
+        b = str(raw or "").strip()
+        if b.startswith("refs/heads/"):
+            b = b[len("refs/heads/"):]
+        if b and b not in clean:
+            clean.append(b)
+    if not clean:
+        return (False, None, "no branches specified to create")
+    _repo, base = _repo_base()
+    payload = [
+        {"name": f"refs/heads/{b}", "oldObjectId": _ZERO_SHA, "newObjectId": commit}
+        for b in clean
+    ]
+    ok, res, detail = _pp._ado_rest_send(f"{base}/refs?api-version=7.1", "POST", payload, timeout)
+    if not ok:
+        return (False, None, detail or "branch ref creation failed")
+    values = (res or {}).get("value") if isinstance(res, dict) else None
+    if not isinstance(values, list) or len(values) != len(clean):
+        return (False, None, detail or "malformed ADO refs create response")
+    failures = []
+    created = {}
+    for entry in values:
+        ref_name = str(entry.get("name") or "")
+        short = ref_name[len("refs/heads/"):] if ref_name.startswith("refs/heads/") else ref_name
+        if entry.get("success") is True:
+            created[short] = str(entry.get("newObjectId") or commit)
+        else:
+            msg = entry.get("customMessage") or entry.get("updateStatus") or "rejected"
+            failures.append(f"{short}: {msg}")
+    if failures:
+        return (False, None, "ADO ref creation failed — " + "; ".join(failures))
+    return (True, {"branches": created, "commit": commit}, "")
+
+
+def queue_auth_rc_build(auth_branch: str, timeout: int = 60):
+    """Queue `msazure/One` def 475778 (`AndroidBuildBroker1ES`) as a pinned-GA ReleaseCandidate
+    build on `refs/heads/working-release/YYYY/MM/DD` (auto-triggers def 444678 UI tests)."""
+    ref = _auth_build_ref(auth_branch)
+    if not ref:
+        return (False, None, "no authenticator release branch known (cut branches first)")
+    url = f"{AUTH_ORG.rstrip('/')}/{AUTH_PROJECT}/_apis/pipelines/{AUTH_BUILD_DEF}/runs?api-version=7.1"
+    body = {
+        "resources": {"repositories": {"self": {"refName": ref}}},
+        "templateParameters": {
+            "buildType": "ReleaseCandidate",
+            "adAccountsVersion": "Default",
+            "commonVersion": "Default",
+            "msalVersion": "Default",
+            "forceBypassPlayIntegrityOnDemand": "true",
+        },
+    }
+    ok, data, detail = _pp._ado_rest_send(url, "POST", body, timeout)
+    if not ok or not isinstance(data, dict) or not _positive_build_id(data.get("id")):
+        hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
+        return (False, None, f"{detail or 'failed to queue pipeline 475778'}{hint}")
+    run_id = int(data["id"])
+    return (True, {
+        "run_id": run_id,
+        "build_number": data.get("name"),
+        "branch": ref,
+        "url": auth_build_url(run_id),
+    }, "")
+
+
+__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_NGMS_STAGE_ID', 'AUTH_NGMS_STAGE_NAME', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_signoff_def', 'auth_ui_suite_rates', 'check_aosp_ngms_package', 'classify_release_commits', 'create_auth_branch_refs', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'inspect_auth_branch_refs', 'list_auth_release_branches', 'merged_release_prs', 'normalize_ngms_semver', 'parse_ecs_flights', 'queue_auth_rc_build', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']

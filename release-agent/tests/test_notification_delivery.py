@@ -379,8 +379,6 @@ def test_stale_claims_stop_even_if_prepared(orch, state):
         orch.state.halt = {"reason": "test", "at": "2026-09-12T00:00:00Z"}
     elif state == "complete":
         for phase in orch.config["phases"]:
-            if phase.get("conditional"):
-                continue
             for step in phase["steps"]:
                 orch.state.set_step(
                     phase["id"], step["id"], StepState(status="done")
@@ -474,8 +472,6 @@ def test_cleanup_backstop_and_suspend(orch):
     orch.state.halt = {"reason": "test", "at": "2026-09-12T00:00:00Z"}
     assert not automations.cleanup_plan(orch.state, [entry], C.DEFAULT_CONFIG)["removals"]
     for phase in orch.config["phases"]:
-        if phase.get("conditional"):
-            continue
         for step in phase["steps"]:
             orch.state.set_step(phase["id"], step["id"], StepState(status="done"))
             if step.get("gate"):

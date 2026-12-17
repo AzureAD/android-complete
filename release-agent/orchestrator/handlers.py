@@ -10,7 +10,7 @@ from typing import Callable, Mapping
 
 from orchestrator.effects import EffectHandler, EffectMode
 from orchestrator.authority import (
-    EvidenceAuthority, OwnStepData, UIFailureContribution,
+    EvidenceAuthority, OwnStepData, UIFailureContribution, VersionEvidence,
     WriteCapabilities, WriteOperation,
 )
 from orchestrator.evidence import BrokerResource, StepData
@@ -305,6 +305,14 @@ def _validate_evidence_targets(workflow, handlers):
                         f"Step {key}: UI contribution target must be a configured human-review step: {scope.target}")
             # OwnStepData is local; shared evidence has exactly one declared producer.
             if isinstance(scope, OwnStepData):
+                continue
+            if isinstance(scope, VersionEvidence):
+                bucket = "version_fallback" if scope.fallback else "version"
+                for vkey in scope.keys:
+                    slot = (bucket, vkey)
+                    if slot in owners:
+                        raise WorkflowConfigError(f"Step {key}: evidence scope already owned by {owners[slot]}")
+                    owners[slot] = key
                 continue
             if scope in owners:
                 raise WorkflowConfigError(f"Step {key}: evidence scope already owned by {owners[scope]}")

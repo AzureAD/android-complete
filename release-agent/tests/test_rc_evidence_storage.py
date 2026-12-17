@@ -120,7 +120,7 @@ def test_all_lanes_roundtrip_exactly_with_small_state_and_deduplicated_failures(
     logical = deepcopy(state.pipeline_runs)
     state.save(path)
     raw = _read(path)
-    assert raw["schema_version"] == 5
+    assert raw["schema_version"] == 6
     assert state.pipeline_runs == logical
     assert asdict(ReleaseState.load(path)) == asdict(state)
     assert path.stat().st_size < 12_000

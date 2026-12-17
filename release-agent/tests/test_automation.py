@@ -199,8 +199,6 @@ def test_cleanup_plan_applies_declared_lifecycle_rules():
     assert first["removals"] == [] and first["problems"] == []
     completion = Orchestrator(CONFIG, st, step_defaults={})
     for phase in completion.config["phases"]:
-        if phase.get("conditional"):
-            continue
         for step in phase["steps"]:
             record = st.get_step(phase["id"], step["id"])
             record.status = "done"
@@ -261,8 +259,6 @@ def test_cleanup_does_not_trust_unapproved_gate_completion():
     st = ReleaseState(release_id=rid)
     orch = Orchestrator(CONFIG, st, step_defaults={})
     for phase in orch.config["phases"]:
-        if phase.get("conditional"):
-            continue
         for step in phase["steps"]:
             if step.get("kind") == "approval_gate":
                 st.gate_decisions.append(

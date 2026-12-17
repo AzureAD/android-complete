@@ -23,10 +23,34 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 | `adx_access` | ADX release dashboard | `auto` | `false` | Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
 | `oncall_now` | Not on-call now | `auto` | `false` | Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
 | `play_console_api` | Play Console API | `auto` | `false` | Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
-| `play_console_access` | Play Console access | `attest` | `false` | Attest `play_console_access`, Attest All (when >1 attest remaining), Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
-| `oncall_window` | Free during release window | `attest` | `false` | Attest `oncall_window`, Attest All (when >1 attest remaining), Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
-| `saw_ame` | SAW + AME | `attest` | `false` | Attest `saw_ame`, Attest All (when >1 attest remaining), Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
-| `yubikey` | YubiKey in hand | `attest` | `false` | Attest `yubikey`, Attest All (when >1 attest remaining), Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
+| `play_console_access` | Play Console access | `attest` | `false` | Attest `play_console_access`, Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
+| `oncall_window` | Free during release window | `attest` | `false` | Attest `oncall_window`, Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
+| `saw_ame` | SAW + AME | `attest` | `false` | Attest `saw_ame`, Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
+| `yubikey` | YubiKey in hand | `attest` | `false` | Attest `yubikey`, Waive Item *(only if blocked/failed)*, Complete Manually | `/release-orchestrator` |
+
+---
+
+## Hotfix-Only Phases (`release_kind: "hotfix"`, composed via `orchestrator/workflow_composer.py`)
+
+### `sdk_hotfix` (`[TODO] SDK Hotfix (Broker / MSAL / Common)` · 1 step, when `sdk` target selected)
+
+| Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
+|---|---|---|---|---|---|
+| `sdk_hotfix.todo_sdk_hotfix` ([TODO] Run SDK hotfix pipeline (Broker / MSAL / Common)) | `human_action` | `is_human` | Record Completed | — | — |
+
+### `hotfix_prep` (`Hotfix Branch Setup & RC Trigger` · 3 steps, when `authenticator` target selected)
+
+| Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
+|---|---|---|---|---|---|
+| `hotfix_prep.cut_branches` (Cut release & working-release branches (ADO Git API)) | `auto_step` | transactional (`CREATE_AUTH_BRANCH_REFS`) | *(automatic — blocks with branch links on pre-existing collision)* | — | — |
+| `hotfix_prep.commit_changes` (Commit hotfix changes to working-release branch) | `human_action` | `is_human` | Record Completed | — | — |
+| `hotfix_prep.trigger_rc_build` (Trigger Authenticator RC build & UI test suite) | `auto_write` | `trigger-auth-rc-build` | Preview Exact Write, Confirm & Execute | — | — |
+
+### `finalize.cut_ri_branch` (added before `finalize.integ_prs` in Authenticator Hotfix)
+
+| Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
+|---|---|---|---|---|---|
+| `finalize.cut_ri_branch` (Cut release-integration branch (ADO Git API)) | `auto_step` | transactional (`CREATE_AUTH_BRANCH_REFS`) | *(automatic — blocks with branch link on pre-existing collision)* | — | `/release-helper` |
 
 ---
 

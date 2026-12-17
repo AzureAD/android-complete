@@ -40,6 +40,7 @@ def _build_plan(
         apks=apks,
         owner_name=state.owner_name or state.owner_email,
         subject_prefix=prefix,
+        release_kind=getattr(state, "release_kind", "monthly"),
     )
     plan = W.WritePlan(
         command="send-china-store-email",
@@ -141,6 +142,7 @@ def _email_from_plan(state, plan: W.WritePlan) -> dict[str, Any]:
         apks=apks,
         owner_name=state.owner_name or state.owner_email,
         subject_prefix="",
+        release_kind=getattr(state, "release_kind", "monthly"),
     )
     return {
         "to": list(target.get("to") or ()),

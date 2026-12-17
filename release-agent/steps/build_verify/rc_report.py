@@ -81,22 +81,24 @@ def ui_evidence_issues(model):
 def report_readiness(model):
     """Failures are reportable; unresolved, in-flight or invalid evidence is not."""
     issues = []
+    include_sdk = model.get("include_sdk", True)
     if not valid_id(model.get("rc")):
         issues.append("Current RC iteration has not been identified")
-    for name in ("checker", "orchestrator"):
-        section = model.get(name) or {}
-        if not valid_id(section.get("run_id")) or section.get("error"):
-            issues.append(f"{name}: missing verified run id")
-    for provider in ("ECS", "Local"):
-        run = (model.get("mrwp") or {}).get(provider) or {}
-        if (not valid_id(run.get("run_id")) or run.get("complete") is not True
-                or type(run.get("total")) is not int or run["total"] <= 0
-                or type(run.get("ran")) is not int or run["ran"] != run["total"]
-                or run.get("never_ran") or run.get("error")):
-            issues.append(f"MRWP {provider}: missing completed stage snapshot")
-        if run.get("failed_suites_error"):
-            issues.append(f"MRWP {provider}: failure details unavailable ({run['failed_suites_error']})")
-    issues.extend(ui_evidence_issues(model))
+    if include_sdk:
+        for name in ("checker", "orchestrator"):
+            section = model.get(name) or {}
+            if not valid_id(section.get("run_id")) or section.get("error"):
+                issues.append(f"{name}: missing verified run id")
+        for provider in ("ECS", "Local"):
+            run = (model.get("mrwp") or {}).get(provider) or {}
+            if (not valid_id(run.get("run_id")) or run.get("complete") is not True
+                    or type(run.get("total")) is not int or run["total"] <= 0
+                    or type(run.get("ran")) is not int or run["ran"] != run["total"]
+                    or run.get("never_ran") or run.get("error")):
+                issues.append(f"MRWP {provider}: missing completed stage snapshot")
+            if run.get("failed_suites_error"):
+                issues.append(f"MRWP {provider}: failure details unavailable ({run['failed_suites_error']})")
+        issues.extend(ui_evidence_issues(model))
     issues.extend(A.auth_evidence_issues(model))
     evidence = model.get("ui_evidence")
     issues.extend(evidence["issues"] if isinstance(evidence, dict) else
@@ -108,31 +110,33 @@ def report_readiness(model):
 
 def prepare_report_evidence(model):
     """Prepare source-only investigation facts; Phase 2 never selects target plan configs."""
+    include_sdk = model.get("include_sdk", True)
     providers, failures, issues, recovered = [], [], [], []
-    for flight in ("ECS", "Local"):
-        snapshot = (model.get("mrwp") or {}).get(flight)
-        try:
-            require(valid_id(model.get("rc")), "current RC not identified")
-            bid, tests = validate_snapshot_tests(snapshot)
-            providers.append({"flight": flight, "build_id": bid, "distinct_tests": len(tests),
-                              "source_executions": sum(len(t["attempts"]) for _, t in tests)})
-            for suite, test in tests:
-                if test["verdict"] == "Failed":
-                    cid = P._ui_case_id_from_result({"testCaseTitle": test["title"]})
-                    failures.append({"product": "Broker", "provider": flight, "suite": suite,
-                                     "category": P.classify_test_run(suite),
-                                     "title": test["title"],
-                                     "case_id": cid,
-                                     "links": result_links(test["attempts"], "engineering")})
-            for suite in snapshot["tests"]["suites"]:
-                for test in suite["test_results"]:
-                    if test["recovered"]:
-                        recovered.append({"provider": flight, "suite": suite["name"],
-                                          "title": test["title"], "outcomes": test["outcome_counts"]})
-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
-            issues.append(f"Broker {flight} evidence unavailable: {exc}; refresh Phase-2 verification")
-    if len(providers) == 2 and providers[0]["build_id"] == providers[1]["build_id"]:
-        issues.append("Broker evidence unavailable: ECS and Local reference the same build; refresh verification")
+    if include_sdk:
+        for flight in ("ECS", "Local"):
+            snapshot = (model.get("mrwp") or {}).get(flight)
+            try:
+                require(valid_id(model.get("rc")), "current RC not identified")
+                bid, tests = validate_snapshot_tests(snapshot)
+                providers.append({"flight": flight, "build_id": bid, "distinct_tests": len(tests),
+                                  "source_executions": sum(len(t["attempts"]) for _, t in tests)})
+                for suite, test in tests:
+                    if test["verdict"] == "Failed":
+                        cid = P._ui_case_id_from_result({"testCaseTitle": test["title"]})
+                        failures.append({"product": "Broker", "provider": flight, "suite": suite,
+                                         "category": P.classify_test_run(suite),
+                                         "title": test["title"],
+                                         "case_id": cid,
+                                         "links": result_links(test["attempts"], "engineering")})
+                for suite in snapshot["tests"]["suites"]:
+                    for test in suite["test_results"]:
+                        if test["recovered"]:
+                            recovered.append({"provider": flight, "suite": suite["name"],
+                                              "title": test["title"], "outcomes": test["outcome_counts"]})
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                issues.append(f"Broker {flight} evidence unavailable: {exc}; refresh Phase-2 verification")
+        if len(providers) == 2 and providers[0]["build_id"] == providers[1]["build_id"]:
+            issues.append("Broker evidence unavailable: ECS and Local reference the same build; refresh verification")
     auth_facts = None
     if model.get("auth"):
         build = model["auth"].get("build") or {}
@@ -217,8 +221,10 @@ def rc_report_model(context, timeout=120):
             "tests_error": s.get("tests_error"),
             "failed_suites_error": s.get("failed_suites_error"),
         }
+    has_sdk = "sdk" in (getattr(context.release, "targets", None) or ("sdk", "authenticator"))
     return prepare_report_evidence(P.assemble_rc_model(
-        context.release.release_id, checker, orchestrator, mrwp, rc=rc.get("rc"), auth=rc.get("auth")))
+        context.release.release_id, checker, orchestrator, mrwp,
+        rc=rc.get("rc"), auth=rc.get("auth"), include_sdk=has_sdk))
 
 
 def rc_run_links(model) -> list:
@@ -317,6 +323,14 @@ def rc_ui_gate(model) -> dict:
       * `'warn'`        — BOTH MRWP ECS >= 90% AND MRWP Local >= 90% (at least one < 100%).
       * `'attention'`   — EITHER MRWP ECS < 90% OR MRWP Local < 90%: HOLD/BLOCK.
     """
+    if not model.get("include_sdk", True):
+        return {
+            "ui_total": 0, "ui_passed": 0, "ui_failed": 0,
+            "pass_pct": None, "threshold": RC_UI_PASS_THRESHOLD,
+            "coverage": "UI+Stress", "legs": {},
+            "verdict": "skipped", "blocking": False,
+            "detail": "MRWP UI verification skipped (Authenticator-only hotfix).",
+        }
     ecs_leg = mrwp_provider_gate(model, "ECS")
     local_leg = mrwp_provider_gate(model, "Local")
     legs = {"ECS": ecs_leg, "Local": local_leg}
@@ -590,17 +604,19 @@ def rc_next_action_detail(model, diag=None):
             ]}],
         }
     gate, auth = rc_ui_gate(model), auth_report_gate(model)
+    include_sdk = model.get("include_sdk", True)
     legs = gate.get("legs") or {}
     holding = []
     passing_legs = []
-    for key, label in (("ECS", "MRWP ECS"), ("Local", "MRWP Local")):
-        leg = legs.get(key) or {}
-        if leg.get("blocking"):
-            holding.append(label)
-        elif leg.get("pass_pct") is not None:
-            passing_legs.append(f"{label} ({leg['pass_pct']}% UI)")
-    if not holding and gate["blocking"]:
-        holding.append("MRWP UI")
+    if include_sdk:
+        for key, label in (("ECS", "MRWP ECS"), ("Local", "MRWP Local")):
+            leg = legs.get(key) or {}
+            if leg.get("blocking"):
+                holding.append(label)
+            elif leg.get("pass_pct") is not None:
+                passing_legs.append(f"{label} ({leg['pass_pct']}% UI)")
+        if not holding and gate["blocking"]:
+            holding.append("MRWP UI")
     if auth["blocking"]:
         holding.append("Authenticator ECS UI")
     else:
@@ -608,7 +624,7 @@ def rc_next_action_detail(model, diag=None):
 
     if holding:
         actions = []
-        if gate["blocking"]:
+        if include_sdk and gate["blocking"]:
             actions.append(_mrwp_next_steps(model, diag=diag))
         if auth["blocking"]:
             actions.append(_auth_next_steps(model, diag=diag))
@@ -627,6 +643,13 @@ def rc_next_action_detail(model, diag=None):
             "headline": f"STOP / HOLD — {' and '.join(holding)} blocked the quality gate.",
             "intro": intro,
             "sections": actions,
+        }
+    if not include_sdk:
+        return {
+            "headline": "PROCEED — Authenticator hotfix UI suites clear the >=90% gate.",
+            "sections": [{"title": "Release-owner follow-up", "items": [
+                "Both Authenticator Firebase UI suites clear >=90% — approve `rc_report_gate` in Release Console to proceed to Freeze & Integration PRs.",
+            ]}],
         }
     if gate["verdict"] == "warn":
         return {
@@ -807,37 +830,38 @@ def compose_full_rc_report(context) -> dict:
         else f"Authenticator ECS: {_auth_summary_line(model, auth)}"
     )
 
-    leg_summaries = {
-        "local": {
+    include_sdk = model.get("include_sdk", True)
+    leg_summaries = {}
+    if include_sdk:
+        leg_summaries["local"] = {
             "status": _leg_status(local),
             "summary": f"{local['headline']} ({local['detail']})",
             "links": (
                 [{"name": f"MRWP Local #{mrwp_local_id}", "url": build_url(mrwp_local_id)}]
                 if mrwp_local_id else []
             ),
-        },
-        "ecs": {
+        }
+        leg_summaries["ecs"] = {
             "status": _leg_status(ecs),
             "summary": f"{ecs['headline']} ({ecs['detail']})",
             "links": (
                 [{"name": f"MRWP ECS #{mrwp_ecs_id}", "url": build_url(mrwp_ecs_id)}]
                 if mrwp_ecs_id else []
             ),
-        },
-        "authenticator": {
-            "status": _leg_status(auth_leg, is_auth=True),
-            "summary": auth_triage_summary,
-            "links": [
-                *(
-                    [{"name": f"Auth Build #{auth_build_id}", "url": A.auth_build_url(auth_build_id)}]
-                    if auth_build_id else []
-                ),
-                *(
-                    [{"name": f"Auth UI Tests #{auth_test_id}", "url": A.auth_build_url(auth_test_id)}]
-                    if auth_test_id else []
-                ),
-            ],
-        },
+        }
+    leg_summaries["authenticator"] = {
+        "status": _leg_status(auth_leg, is_auth=True),
+        "summary": auth_triage_summary,
+        "links": [
+            *(
+                [{"name": f"Auth Build #{auth_build_id}", "url": A.auth_build_url(auth_build_id)}]
+                if auth_build_id else []
+            ),
+            *(
+                [{"name": f"Auth UI Tests #{auth_test_id}", "url": A.auth_build_url(auth_test_id)}]
+                if auth_test_id else []
+            ),
+        ],
     }
     if failures or (isinstance(stored_diag, dict) and stored_diag.get("headline")) or auth.get("blocking"):
         diag_html = DIAG.format_rc_triage_html(
@@ -847,12 +871,18 @@ def compose_full_rc_report(context) -> dict:
             leg_summaries=leg_summaries,
         )
 
-    summary_banner = (
-        f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
-        f"<b>Summary:</b> MRWP ECS: {escape(ecs['headline'])}; "
-        f"MRWP Local: {escape(local['headline'])}; "
-        f"Authenticator ECS: {escape(_auth_summary_line(model, auth))}.</p>"
-    )
+    if include_sdk:
+        summary_banner = (
+            f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
+            f"<b>Summary:</b> MRWP ECS: {escape(ecs['headline'])}; "
+            f"MRWP Local: {escape(local['headline'])}; "
+            f"Authenticator ECS: {escape(_auth_summary_line(model, auth))}.</p>"
+        )
+    else:
+        summary_banner = (
+            f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
+            f"<b>Summary:</b> Authenticator Hotfix ECS: {escape(_auth_summary_line(model, auth))}.</p>"
+        )
     tv_html = (
         f"<p style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#344054;\">"
         f"<b>{escape(tv_line)}</b></p>"

@@ -511,13 +511,14 @@ def render_html(model: dict[str, Any]) -> str:
             f"font-size:13px;\">{T.esc(row['notes'])}</td></tr>"
         )
 
+    kind_label = "Hotfix Release" if model.get("release_kind") == "hotfix" else "Release"
     return (
         "<div style=\"font-family:'Segoe UI',-apple-system,Arial,sans-serif;color:#101828;"
         "max-width:820px;margin:0 auto;font-size:14px;line-height:1.5;\">"
         "<div style=\"padding:20px 22px;background:#0b3a6f;border-radius:12px 12px 0 0;color:#fff;\">"
         "<div style=\"font-size:12px;letter-spacing:.08em;text-transform:uppercase;opacity:.8;\">"
         "Microsoft Authenticator (Android) — Release Rollout Status</div>"
-        f"<div style=\"font-size:22px;font-weight:700;margin-top:4px;\">{T.esc(month_year)} Release</div>"
+        f"<div style=\"font-size:22px;font-weight:700;margin-top:4px;\">{T.esc(month_year)} {kind_label}</div>"
         "</div>"
         "<div style=\"border:1px solid #eaecf0;border-top:none;border-radius:0 0 12px 12px;padding:22px;\">"
         f"<div style=\"background:{b_bg};border:1px solid {b_border};border-radius:8px;"
@@ -598,9 +599,11 @@ def compose(
         "prod_100": "100% Production",
     }
     ver_tag = f" ({app_ver})" if app_ver else ""
+    rel_kind = getattr(state, "release_kind", "monthly") or "monthly"
+    kind_label = "Hotfix Release" if rel_kind == "hotfix" else "Release"
     if meta.get("halted"):
         hold_lbl = ring_subject_labels.get((meta.get("active_hold") or {}).get("key"), meta.get("reached_label") or "Rollout")
-        base_subject = f"[HALTED] Microsoft Authenticator Android {month_year} Release{ver_tag} — {hold_lbl}"
+        base_subject = f"[HALTED] Microsoft Authenticator Android {month_year} {kind_label}{ver_tag} — {hold_lbl}"
     else:
         if meta.get("active_hold"):
             hold_lbl = ring_subject_labels.get(meta["active_hold"].get("key"), meta["active_hold"]["label"])
@@ -613,7 +616,7 @@ def compose(
             stage_tag = ring_subject_labels[meta["reached_key"]]
         else:
             stage_tag = "Rollout Status"
-        base_subject = f"Microsoft Authenticator Android {month_year} Release{ver_tag} — {stage_tag}"
+        base_subject = f"Microsoft Authenticator Android {month_year} {kind_label}{ver_tag} — {stage_tag}"
     full_subject = (
         f"{subject_prefix}{base_subject}"
         if subject_prefix and not base_subject.startswith("[TEST")
@@ -622,6 +625,7 @@ def compose(
 
     model = {
         "month_year": month_year,
+        "release_kind": rel_kind,
         "tone": tone,
         "headline_plain": headline_plain,
         "headline_html": headline_html,

@@ -53,15 +53,21 @@ def _month_year(context) -> str:
 
 
 def page_name(context) -> str:
-    """Payload page name: '<Ship Month> <Year> Release' (prefixed by `artifacts.wiki_page_prefix`
-    from `config/environment.yaml` in test profile)."""
+    """Payload page name: '<Ship Month> <Year> Release' for monthly, or
+    '<Ship Month> <Year> Hotfix Release (<release_id>)' for hotfix (prefixed by
+    `artifacts.wiki_page_prefix` from `config/environment.yaml` in test profile)."""
     ov = context.input("page_name", MISSING)
     if ov is not MISSING and ov:
         return str(ov)
     from orchestrator import environment as env, schedule
     prefix = env.artifact_prefix("wiki_page_prefix")
     label = schedule.target_month_label(context.release)
-    base = f"{label} Release" if label else f"{context.release.release_id} Release"
+    is_hotfix = getattr(context.release, "release_kind", "monthly") == "hotfix"
+    if is_hotfix:
+        rid = str(context.release.release_id)
+        base = f"{label} Hotfix Release ({rid})" if label else f"{rid} Hotfix Release"
+    else:
+        base = f"{label} Release" if label else f"{context.release.release_id} Release"
     return f"{prefix}{base}"
 
 

@@ -14,7 +14,7 @@ from orchestrator import evidence_store
 from orchestrator.schedule import utc_now_iso as _now
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 @dataclass
@@ -67,7 +67,9 @@ class ReleaseState:
     target_month: Optional[str] = None
     cancellation: Optional[dict] = None   # {reason, at}; independent from emergency halt
     halt: Optional[dict] = None           # {reason, at}
-    active_conditionals: list = field(default_factory=list)
+    release_kind: str = "monthly"         # "monthly" | "hotfix"
+    targets: list = field(default_factory=lambda: ["sdk", "authenticator"])
+    hotfix: Optional[dict] = None         # {"source_branch": str, "branch_date": str} when release_kind == "hotfix"
     # Readiness is derived from these facts and config.
     readiness_items: dict = field(default_factory=dict)   # item_id -> {status,...}
     # persisted detail
@@ -134,12 +136,35 @@ class ReleaseState:
                 or not isinstance(value.get("at"), str)
             ):
                 raise ValueError(f"Invalid release {name} fact")
+        if obj.release_kind not in ("monthly", "hotfix"):
+            raise ValueError(f"Invalid release_kind: {obj.release_kind!r}")
         if (
-            not isinstance(obj.active_conditionals, list)
-            or any(not isinstance(value, str) for value in obj.active_conditionals)
-            or len(set(obj.active_conditionals)) != len(obj.active_conditionals)
+            not isinstance(obj.targets, list)
+            or not obj.targets
+            or any(not isinstance(value, str) for value in obj.targets)
+            or not set(obj.targets).issubset({"sdk", "authenticator"})
+            or len(set(obj.targets)) != len(obj.targets)
         ):
-            raise ValueError("Invalid active conditionals")
+            raise ValueError(f"Invalid release targets: {obj.targets!r}")
+        if obj.release_kind == "monthly":
+            if obj.targets != ["sdk", "authenticator"]:
+                raise ValueError("Monthly releases must target ['sdk', 'authenticator']")
+            if obj.hotfix is not None:
+                raise ValueError("Monthly releases cannot carry hotfix metadata")
+        else:
+            if obj.hotfix is not None and not isinstance(obj.hotfix, dict):
+                raise ValueError("Invalid hotfix metadata")
+            if "authenticator" in obj.targets:
+                hf = obj.hotfix or {}
+                if (
+                    not isinstance(hf.get("source_branch"), str)
+                    or not hf["source_branch"].strip()
+                    or not isinstance(hf.get("branch_date"), str)
+                    or not hf["branch_date"].strip()
+                ):
+                    raise ValueError(
+                        "Authenticator hotfix releases require non-empty hotfix.source_branch and hotfix.branch_date"
+                    )
         if not isinstance(obj.readiness_items, dict) or any(
             not isinstance(key, str) or not isinstance(value, dict)
             for key, value in obj.readiness_items.items()

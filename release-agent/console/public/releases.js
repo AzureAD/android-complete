@@ -159,6 +159,8 @@ export class ReleasesController {
 
     this.releases = [];
     this.candidates = [];
+    this.hotfixDefaults = {};
+    this.initKind = 'monthly';
     this.activeProfile = 'test';
     this.scheduler = {
       enabled: true,
@@ -263,14 +265,26 @@ export class ReleasesController {
       acpDrawerSendBtn: document.getElementById('acpDrawerSendBtn'),
       acpDrawerStopBtn: document.getElementById('acpDrawerStopBtn'),
       newReleaseModal: document.getElementById('newReleaseModal'),
+      newReleaseModalTitle: document.getElementById('newReleaseModalTitle'),
       newReleaseCloseBtn: document.getElementById('newReleaseCloseBtn'),
       newReleaseCancelBtn: document.getElementById('newReleaseCancelBtn'),
       newReleaseForm: document.getElementById('newReleaseForm'),
+      initCandidatesSection: document.getElementById('initCandidatesSection'),
       releaseCandidatesGrid: document.getElementById('releaseCandidatesGrid'),
+      initCcdLabel: document.getElementById('initCcdLabel'),
+      initCcdHint: document.getElementById('initCcdHint'),
       initCcdInput: document.getElementById('initCcdInput'),
       initCcdPickerBtn: document.getElementById('initCcdPickerBtn'),
       initCcdDatePicker: document.getElementById('initCcdDatePicker'),
+      initReconcileCcdRow: document.getElementById('initReconcileCcdRow'),
       initReconcileCcdCheck: document.getElementById('initReconcileCcdCheck'),
+      hotfixTargetsBox: document.getElementById('hotfixTargetsBox'),
+      hotfixTargetSdk: document.getElementById('hotfixTargetSdk'),
+      hotfixTargetAuth: document.getElementById('hotfixTargetAuth'),
+      hotfixBranchBox: document.getElementById('hotfixBranchBox'),
+      initSourceBranchInput: document.getElementById('initSourceBranchInput'),
+      hotfixSourceBranchesList: document.getElementById('hotfixSourceBranchesList'),
+      hotfixBranchPreview: document.getElementById('hotfixBranchPreview'),
       initReleaseProgress: document.getElementById('initReleaseProgress'),
       initReleaseProgressText: document.getElementById('initReleaseProgressText'),
       initReleaseError: document.getElementById('initReleaseError'),
@@ -366,6 +380,7 @@ export class ReleasesController {
     if (cachedIndex) {
       this.releases = cachedIndex.releases || [];
       this.candidates = cachedIndex.candidates || [];
+      this.hotfixDefaults = cachedIndex.hotfix_defaults || {};
       this.activeProfile = cachedIndex.active_profile || 'test';
       if (cachedIndex.scheduler) this.scheduler = cachedIndex.scheduler;
       this.renderSidebarList();
@@ -773,6 +788,7 @@ export class ReleasesController {
       this.els.releasesOfflineBanner.classList.add('hidden');
       this.releases = Array.isArray(data.releases) ? data.releases : [];
       this.candidates = Array.isArray(data.candidates) ? data.candidates : [];
+      this.hotfixDefaults = data.hotfix_defaults && typeof data.hotfix_defaults === 'object' ? data.hotfix_defaults : {};
       if (data.active_profile) this.activeProfile = data.active_profile;
       if (data.scheduler) this.scheduler = data.scheduler;
       await kvSet('releasesIndex', data);
@@ -958,11 +974,21 @@ export class ReleasesController {
 
   renderEmptyVsBoard() {
     const hasRelease = Boolean(this.snapshot);
+    const caps = this.snapshot?.capabilities || {};
+    const hasRcReport = caps.has_rc_report !== false;
+    const hasRolloutReport = caps.has_rollout_report !== false;
+
+    if (this.activeSubTab === 'rc_report' && !hasRcReport) this.activeSubTab = 'board';
+    if (this.activeSubTab === 'rollout_report' && !hasRolloutReport) this.activeSubTab = 'board';
+
     const isBoard = hasRelease && this.activeSubTab === 'board';
-    const isRcReport = hasRelease && this.activeSubTab === 'rc_report';
-    const isRolloutReport = hasRelease && this.activeSubTab === 'rollout_report';
+    const isRcReport = hasRelease && this.activeSubTab === 'rc_report' && hasRcReport;
+    const isRolloutReport = hasRelease && this.activeSubTab === 'rollout_report' && hasRolloutReport;
     const isComms = hasRelease && this.activeSubTab === 'comms';
     const isActivity = hasRelease && this.activeSubTab === 'activity';
+
+    this.els.subTabRcReportBtn?.classList.toggle('hidden', !hasRcReport);
+    this.els.subTabRolloutReportBtn?.classList.toggle('hidden', !hasRolloutReport);
 
     this.els.releasesEmptyState.classList.toggle('hidden', hasRelease);
     this.els.topCardsStrip.classList.toggle('hidden', !isBoard);
@@ -1074,14 +1100,24 @@ export class ReleasesController {
           }
         }
 
+        const relKind = snapForRel?.release_kind || rel.release_kind || 'monthly';
+        const relTargets = Array.isArray(snapForRel?.targets)
+          ? snapForRel.targets
+          : Array.isArray(rel.targets)
+            ? rel.targets
+            : ['sdk', 'authenticator'];
+        const hotfixTag = this._formatHotfixBadge(relKind, relTargets);
+        const dateLabel = relKind === 'hotfix' ? `Date ${rel.ccd || 'TBD'}` : `CCD ${rel.ccd || 'TBD'}`;
+
         return `
           <div class="release-card ${isSelected ? 'selected' : ''}" data-select-release="${escapeHtml(rel.release_id)}">
             <div class="release-card-top">
               <span>${escapeHtml(rel.release_id)}</span>
               <span class="badge ${badgeCls}">${escapeHtml(badgeTxt)}</span>
             </div>
+            ${hotfixTag ? `<div style="margin:3px 0 2px"><span class="badge hotfix">${escapeHtml(hotfixTag)}</span></div>` : ''}
             <div class="release-card-meta">
-              CCD ${escapeHtml(rel.ccd || 'TBD')} · Owner: ${escapeHtml(ownerAlias)} (${done}/${total})
+              ${escapeHtml(dateLabel)} · Owner: ${escapeHtml(ownerAlias)} (${done}/${total})
             </div>
             <div class="mini-bar">
               <span class="${pct >= 100 ? 'complete' : ''}" style="width:${Math.max(0, Math.min(100, pct))}%"></span>
@@ -1092,16 +1128,43 @@ export class ReleasesController {
       .join('');
   }
 
-  /* ---------------- Header & Top 6 Strip ---------------- */
+  _formatHotfixBadge(releaseKind, targets) {
+    if (releaseKind !== 'hotfix') return '';
+    const t = Array.isArray(targets) ? targets : [];
+    const hasSdk = t.includes('sdk');
+    const hasAuth = t.includes('authenticator');
+    if (hasSdk && hasAuth) return '🔥 HOTFIX · SDK+Auth';
+    if (hasSdk) return '🔥 HOTFIX · SDK';
+    return '🔥 HOTFIX · Auth';
+  }
+
+  _topCardById(id, snap = this.snapshot) {
+    const tc = snap?.top_cards;
+    if (Array.isArray(tc)) return tc.find((c) => c && c.id === id) || null;
+    if (tc && typeof tc === 'object') return tc[id] || null;
+    return null;
+  }
+
+  /* ---------------- Header & Top Cards Strip ---------------- */
 
   renderHeader() {
     const snap = this.snapshot;
-    this.els.releaseHeaderId.textContent = snap ? snap.release_id : 'Releases';
+    const hotfixTag = snap ? this._formatHotfixBadge(snap.release_kind, snap.targets) : '';
+    this.els.releaseHeaderId.textContent = snap
+      ? hotfixTag
+        ? `${snap.release_id} · ${hotfixTag}`
+        : snap.release_id
+      : 'Releases';
     if (snap) {
-      const rcNum = snap.top_cards?.orchestrator_pipeline?.rc_iteration ?? snap.top_cards?.mrwp?.rc_iteration;
+      const cards = Array.isArray(snap.top_cards) ? snap.top_cards : [];
+      const rcNum =
+        cards.find((c) => c && c.rc_iteration != null)?.rc_iteration ??
+        this._topCardById('orchestrator_pipeline', snap)?.rc_iteration ??
+        this._topCardById('mrwp', snap)?.rc_iteration;
       const rcPart = rcNum != null ? ` · RC${rcNum}` : '';
       const haltedSuffix = snap.halted ? ` · ⏸ HALTED (${snap.halt_reason || 'Paused'})` : '';
-      this.els.releaseCcdLabel.textContent = `CCD ${snap.ccd || 'TBD'}${rcPart} · ${snap.done}/${snap.total} (${snap.percent}%)${haltedSuffix}`;
+      const datePrefix = snap.release_kind === 'hotfix' ? 'Hotfix Date' : 'CCD';
+      this.els.releaseCcdLabel.textContent = `${datePrefix} ${snap.ccd || 'TBD'}${rcPart} · ${snap.done}/${snap.total} (${snap.percent}%)${haltedSuffix}`;
     } else {
       this.els.releaseCcdLabel.textContent = 'No active release selected';
     }
@@ -1163,6 +1226,8 @@ export class ReleasesController {
       const ccdItem = (snap?.entry_gate?.items || []).find((i) => i.id === 'ccd_confirmed');
       const canEditCcd = Boolean(
         snap &&
+          snap.capabilities?.can_change_ccd !== false &&
+          snap.release_kind !== 'hotfix' &&
           isBoardTab &&
           snap.lifecycle_status !== 'completed' &&
           snap.lifecycle_status !== 'complete' &&
@@ -1185,20 +1250,11 @@ export class ReleasesController {
   }
 
   renderTopCards() {
-    const tc = this.snapshot?.top_cards;
-    if (!tc) {
+    const cards = Array.isArray(this.snapshot?.top_cards) ? this.snapshot.top_cards : [];
+    if (!cards.length) {
       this.els.topCardsStrip.innerHTML = '';
       return;
     }
-
-    const c1 = tc.orchestrator_pipeline || {};
-    const c2 = tc.mrwp || {};
-    const c3 = tc.auth_build_ecs || {};
-    const c4 = tc.auth_ui_testing || {};
-    const c5 = tc.bug_bash_suites || {};
-    const c6 = tc.sdk_versions || { items: [] };
-    const c7 = tc.play_rollout || { rings: [] };
-    const c8 = tc.release_prs || { items: [] };
 
     const renderPrimaryLink = (primary, url) => {
       const txt = escapeHtml(primary || '—');
@@ -1219,117 +1275,91 @@ export class ReleasesController {
       return `<span class="${cls}"${titleAttr}>${label}</span>`;
     };
 
-    this.els.topCardsStrip.innerHTML = `
-      <!-- 1. Release Orchestrator -->
-      <div class="artifact-tile">
-        <div class="artifact-label">
-          <span>1. Release Orchestrator</span>
-          <span class="mini-chip ${chipToneClass(c1.chip?.tone)}">${escapeHtml(c1.chip?.text || 'Pending')}</span>
-        </div>
-        <div class="artifact-val">${renderPrimaryLink(c1.primary, c1.url)}</div>
-        <div class="artifact-sub">
-          <span>${escapeHtml(c1.sub || '')}</span>
-          ${c1.rc_iteration ? `<span class="mini-chip ver">RC${escapeHtml(String(c1.rc_iteration))}</span>` : ''}
-        </div>
-      </div>
+    this.els.topCardsStrip.innerHTML = cards
+      .map((card, idx) => {
+        const num = idx + 1;
+        const title = `${num}. ${escapeHtml(card.title || card.id || 'Card')}`;
+        const rightChip = card.chip
+          ? `<span class="mini-chip ${chipToneClass(card.chip.tone)}">${escapeHtml(card.chip.text || '')}</span>`
+          : card.rc_iteration != null && card.kind === 'lanes'
+            ? `<span class="mini-chip active">RC${escapeHtml(String(card.rc_iteration))}</span>`
+            : '';
 
-      <!-- 2. MRWP (Local & ECS) -->
-      <div class="artifact-tile">
-        <div class="artifact-label">
-          <span>2. MRWP (Local &amp; ECS)</span>
-          ${c2.rc_iteration ? `<span class="mini-chip active">RC${escapeHtml(String(c2.rc_iteration))}</span>` : ''}
-        </div>
-        <div class="artifact-sub" style="margin-top:5px">
-          ${renderLaneChip(c2.ecs)}
-          ${renderLaneChip(c2.local)}
-        </div>
-      </div>
+        if (card.kind === 'versions') {
+          return `
+            <div class="artifact-tile" data-card-id="${escapeHtml(card.id || '')}">
+              <div class="artifact-label"><span>${title}</span>${rightChip}</div>
+              <div class="artifact-sub" style="margin-top:4px;gap:4px">
+                ${(card.items || [])
+                  .map((it) => `<span class="mini-chip ver">${escapeHtml(it.name)} ${escapeHtml(it.version || '—')}</span>`)
+                  .join('')}
+              </div>
+            </div>
+          `;
+        }
 
-      <!-- 3. Auth Build (ECS) -->
-      <div class="artifact-tile">
-        <div class="artifact-label">
-          <span>3. Auth Build (ECS)</span>
-          <span class="mini-chip ${chipToneClass(c3.chip?.tone)}">${escapeHtml(c3.chip?.text || 'Pending')}</span>
-        </div>
-        <div class="artifact-val">${renderPrimaryLink(c3.primary, c3.url)}</div>
-        <div class="artifact-sub"><span>${escapeHtml(c3.sub || '')}</span></div>
-      </div>
+        if (card.kind === 'prs') {
+          const items = Array.isArray(card.items) ? card.items : [];
+          return `
+            <div class="artifact-tile" data-card-id="${escapeHtml(card.id || '')}">
+              <div class="artifact-label"><span>${title}</span>${rightChip}</div>
+              <div class="artifact-sub pr-chips-grid" style="margin-top:5px;gap:4px">
+                ${items.length > 0 ? items.map((pr) => renderLaneChip(pr)).join('') : `<span>${escapeHtml(card.sub || 'Awaiting PRs')}</span>`}
+              </div>
+            </div>
+          `;
+        }
 
-      <!-- 4. Auth UI Testing -->
-      <div class="artifact-tile">
-        <div class="artifact-label">
-          <span>4. Auth UI Testing</span>
-          <span class="mini-chip ${chipToneClass(c4.chip?.tone)}">${escapeHtml(c4.chip?.text || 'Pending')}</span>
-        </div>
-        <div class="artifact-val">${renderPrimaryLink(c4.primary, c4.url)}</div>
-        <div class="artifact-sub" style="margin-top:4px;gap:4px">
-          ${
-            Array.isArray(c4.suites) && c4.suites.length > 0
-              ? c4.suites
-                  .map((s) => `<span class="mini-chip ${chipToneClass(s.tone)}">${escapeHtml(s.label)}</span>`)
-                  .join('')
-              : `<span>${escapeHtml(c4.sub || '')}</span>`
-          }
-        </div>
-      </div>
+        if (card.kind === 'rollout') {
+          const ver = card.version || card.primary;
+          const verUrl = card.version_url || card.url;
+          const arts = Array.isArray(card.artifacts) ? card.artifacts : [];
+          return `
+            <div class="artifact-tile" data-card-id="${escapeHtml(card.id || '')}">
+              <div class="artifact-label"><span>${title}</span>${rightChip}</div>
+              ${ver ? `<div class="artifact-val">${renderPrimaryLink(ver, verUrl)}</div>` : ''}
+              <div class="ring-dots">
+                ${(card.rings || [])
+                  .map((r) => `<span class="ring-pill ${escapeHtml(r.state || 'pending')}">${escapeHtml(r.label)}</span>`)
+                  .join('')}
+              </div>
+              ${
+                arts.length
+                  ? `<div class="rollout-artifacts">${arts.map((a) => renderLaneChip({ ...a, label: `${a.label} ↗` })).join('')}</div>`
+                  : ''
+              }
+            </div>
+          `;
+        }
 
-      <!-- 5. Bug Bash -->
-      <div class="artifact-tile">
-        <div class="artifact-label">
-          <span>5. ${escapeHtml(c5.title || 'Bug Bash')}</span>
-          <span class="mini-chip ${chipToneClass(c5.chip?.tone)}">${escapeHtml(c5.chip?.text || 'Pending')}</span>
-        </div>
-        <div class="artifact-sub" style="margin-top:5px;gap:4px">
-          ${renderLaneChip(c5.broker)}
-          ${renderLaneChip(c5.auth)}
-          ${c5.chat ? renderLaneChip(c5.chat) : ''}
-        </div>
-        ${c5.sub ? `<div class="artifact-sub"><span>${escapeHtml(c5.sub)}</span></div>` : ''}
-      </div>
+        if (card.kind === 'lanes') {
+          const lanes = Array.isArray(card.lanes) ? card.lanes : [];
+          const hasPrimary = Boolean(card.primary);
+          return `
+            <div class="artifact-tile" data-card-id="${escapeHtml(card.id || '')}">
+              <div class="artifact-label"><span>${title}</span>${rightChip}</div>
+              ${hasPrimary ? `<div class="artifact-val">${renderPrimaryLink(card.primary, card.url)}</div>` : ''}
+              <div class="artifact-sub" style="margin-top:${hasPrimary ? '4px' : '5px'};gap:4px">
+                ${lanes.length > 0 ? lanes.map((ln) => renderLaneChip(ln)).join('') : `<span>${escapeHtml(card.sub || '')}</span>`}
+              </div>
+              ${lanes.length > 0 && card.sub && !hasPrimary ? `<div class="artifact-sub"><span>${escapeHtml(card.sub)}</span></div>` : ''}
+            </div>
+          `;
+        }
 
-      <!-- 6. SDK & App Versions -->
-      <div class="artifact-tile">
-        <div class="artifact-label"><span>6. SDK &amp; App Versions</span></div>
-        <div class="artifact-sub" style="margin-top:4px;gap:4px">
-          ${(c6.items || [])
-            .map((it) => `<span class="mini-chip ver">${escapeHtml(it.name)} ${escapeHtml(it.version || '—')}</span>`)
-            .join('')}
-        </div>
-      </div>
-
-      <!-- 7. Release PRs -->
-      <div class="artifact-tile">
-        <div class="artifact-label">
-          <span>7. ${escapeHtml(c8.title || 'Release PRs')}</span>
-          <span class="mini-chip ${chipToneClass(c8.chip?.tone)}">${escapeHtml(c8.chip?.text || 'Pending')}</span>
-        </div>
-        <div class="artifact-sub pr-chips-grid" style="margin-top:5px;gap:4px">
-          ${
-            Array.isArray(c8.items) && c8.items.length > 0
-              ? c8.items.map((pr) => renderLaneChip(pr)).join('')
-              : `<span>${escapeHtml(c8.sub || 'Awaiting Phase 4')}</span>`
-          }
-        </div>
-      </div>
-
-      <!-- 8. Play Store Rollout -->
-      <div class="artifact-tile">
-        <div class="artifact-label">
-          <span>8. Play Store Rollout</span>
-          <span class="mini-chip ${chipToneClass(c7.chip?.tone)}">${escapeHtml(c7.chip?.text || 'Pre-Rollout')}</span>
-        </div>
-        ${c7.version ? `<div class="artifact-val">${renderPrimaryLink(c7.version, c7.version_url)}</div>` : ''}
-        <div class="ring-dots">
-          ${(c7.rings || [])
-            .map((r) => `<span class="ring-pill ${escapeHtml(r.state || 'pending')}">${escapeHtml(r.label)}</span>`)
-            .join('')}
-        </div>
-        ${(c7.artifacts || []).length ? `
-          <div class="rollout-artifacts">
-            ${(c7.artifacts || []).map((a) => renderLaneChip({ ...a, label: `${a.label} ↗` })).join('')}
-          </div>` : ''}
-      </div>
-    `;
+        // Default: metric card
+        return `
+          <div class="artifact-tile" data-card-id="${escapeHtml(card.id || '')}">
+            <div class="artifact-label"><span>${title}</span>${rightChip}</div>
+            <div class="artifact-val">${renderPrimaryLink(card.primary, card.url)}</div>
+            <div class="artifact-sub">
+              <span>${escapeHtml(card.sub || '')}</span>
+              ${card.rc_iteration != null ? `<span class="mini-chip ver">RC${escapeHtml(String(card.rc_iteration))}</span>` : ''}
+            </div>
+          </div>
+        `;
+      })
+      .join('');
   }
 
   /* ---------------- Left Board (Legend + Octagon Entry Gate + Phases P0–P7) ---------------- */
@@ -2454,26 +2484,31 @@ export class ReleasesController {
         } | Auto-Drain: ${schedSlot}`
       );
 
-      const tc = snap.top_cards || {};
+      const orchCard = this._topCardById('orchestrator_pipeline', snap);
+      const mrwpCard = this._topCardById('mrwp', snap);
+      const authBuildCard = this._topCardById('auth_build_ecs', snap);
+      const authUiCard = this._topCardById('auth_ui_testing', snap);
+      const versCard = this._topCardById('sdk_versions', snap);
       const pipeParts = [];
-      if (tc.orchestrator_pipeline?.primary && tc.orchestrator_pipeline.primary !== 'Not yet triggered') {
-        pipeParts.push(`Orchestrator ${tc.orchestrator_pipeline.primary} (${tc.orchestrator_pipeline.chip?.text || ''})`);
+      if (orchCard?.primary && orchCard.primary !== 'Not yet triggered') {
+        pipeParts.push(`Orchestrator ${orchCard.primary} (${orchCard.chip?.text || ''})`);
       }
-      if (tc.mrwp?.ecs?.label) pipeParts.push(`MRWP ${tc.mrwp.ecs.label}`);
-      if (tc.mrwp?.local?.label) pipeParts.push(`MRWP ${tc.mrwp.local.label}`);
-      if (tc.auth_build_ecs?.primary && tc.auth_build_ecs.primary !== '—') {
-        pipeParts.push(`Auth Build ${tc.auth_build_ecs.primary} (${tc.auth_build_ecs.sub || ''})`);
+      for (const ln of mrwpCard?.lanes || []) {
+        if (ln?.label) pipeParts.push(`MRWP ${ln.label}`);
       }
-      if (tc.auth_ui_tests?.primary && tc.auth_ui_tests.primary !== '—') {
-        pipeParts.push(`Auth UI ${tc.auth_ui_tests.primary}`);
+      if (authBuildCard?.primary && authBuildCard.primary !== '—') {
+        pipeParts.push(`Auth Build ${authBuildCard.primary} (${authBuildCard.sub || ''})`);
+      }
+      if (authUiCard?.primary && authUiCard.primary !== '—') {
+        pipeParts.push(`Auth UI ${authUiCard.primary}`);
       }
       if (pipeParts.length) lines.push(`Pipelines: ${pipeParts.join(' | ')}`);
 
-      const versions = tc.sdk_versions?.items || tc.versions || snap.versions;
+      const versions = versCard?.items || snap.versions;
       if (Array.isArray(versions)) {
         const verParts = versions
-          .filter((v) => v?.value && v.value !== '—' && v.value !== 'TBD')
-          .map((v) => `${v.label}=${v.value}`);
+          .filter((v) => (v?.version || v?.value) && (v.version || v.value) !== '—' && (v.version || v.value) !== 'TBD')
+          .map((v) => `${v.name || v.label}=${v.version || v.value}`);
         if (verParts.length) lines.push(`Versions: ${verParts.join(', ')}`);
       } else if (versions && typeof versions === 'object') {
         const verParts = Object.entries(versions)
@@ -4724,7 +4759,7 @@ export class ReleasesController {
     const anyBlocked = Boolean(step?.gate_view?.threshold_blocked || belowRaw.length > 0);
     const nature = String(step?.diagnosis?.failure_nature || '').toLowerCase();
     const authMissing = belowText.includes('no result') || belowText.includes('missing');
-    const authUiRun = this.snapshot?.top_cards?.auth_ui_testing?.primary || '';
+    const authUiRun = this._topCardById('auth_ui_testing')?.primary || '';
 
     const allOptions = [
       {
@@ -5760,10 +5795,104 @@ export class ReleasesController {
 
   /* ---------------- New Release Modal ---------------- */
 
+  _selectedHotfixTargets() {
+    const out = [];
+    if (this.els.hotfixTargetSdk?.checked) out.push('sdk');
+    if (this.els.hotfixTargetAuth?.checked) out.push('authenticator');
+    return out;
+  }
+
+  _syncNewReleaseModalMode() {
+    const isHotfix = this.initKind === 'hotfix';
+    const targets = isHotfix ? this._selectedHotfixTargets() : ['sdk', 'authenticator'];
+    const hasAuth = targets.includes('authenticator');
+
+    if (this.els.newReleaseModalTitle) {
+      this.els.newReleaseModalTitle.textContent = isHotfix
+        ? 'Initialize Android Hotfix'
+        : 'Initialize Android Release';
+    }
+    for (const btn of this.els.newReleaseModal?.querySelectorAll('[data-init-kind]') || []) {
+      const active = btn.dataset.initKind === this.initKind;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    }
+    this.els.hotfixTargetsBox?.classList.toggle('hidden', !isHotfix);
+    this.els.initCandidatesSection?.classList.toggle('hidden', isHotfix);
+    this.els.initReconcileCcdRow?.classList.toggle('hidden', isHotfix);
+    this.els.hotfixBranchBox?.classList.toggle('hidden', !(isHotfix && hasAuth));
+
+    if (this.els.initCcdLabel) {
+      this.els.initCcdLabel.textContent = isHotfix
+        ? 'Hotfix Branch Date (YYYY-MM-DD, auto-filled to today)'
+        : 'Code Complete Day — CCD (YYYY-MM-DD, also used as Release ID)';
+    }
+    if (this.els.initCcdHint) {
+      this.els.initCcdHint.textContent = isHotfix
+        ? 'Owner and timezone are detected automatically. Pipeline 3155 (Monthly CCD Checker) is never modified for hotfixes.'
+        : 'Owner and timezone are detected automatically. Any date in the current month or a future month is allowed.';
+    }
+    if (this.els.initSourceBranchInput) {
+      this.els.initSourceBranchInput.required = Boolean(isHotfix && hasAuth);
+    }
+
+    // Update live hotfix preview
+    if (isHotfix && hasAuth && this.els.hotfixBranchPreview) {
+      const d = (this.els.initCcdInput?.value || '').trim();
+      const token = /^\d{4}-\d{2}-\d{2}$/.test(d) ? d.replace(/-/g, '/') : 'YYYY/MM/DD';
+      const relId = /^\d{4}-\d{2}-\d{2}$/.test(d) ? `${d}-hotfix` : 'YYYY-MM-DD-hotfix';
+      const src = (this.els.initSourceBranchInput?.value || '').trim() || '(auto-discover latest release/*)';
+      this.els.hotfixBranchPreview.innerHTML =
+        `<div><strong>Release ID:</strong> <code>${escapeHtml(relId)}</code></div>` +
+        `<div><strong>Will cut from</strong> <code>${escapeHtml(src)}</code>: ` +
+        `<code>release/${escapeHtml(token)}</code> &amp; <code>working-release/${escapeHtml(token)}</code></div>`;
+    }
+
+    if (this.els.newReleaseSubmitBtn && !this.initInProgress) {
+      this.els.newReleaseSubmitBtn.disabled = isHotfix && targets.length === 0;
+    }
+  }
+
+  _setInitKind(kind) {
+    this.initKind = kind === 'hotfix' ? 'hotfix' : 'monthly';
+    const now = new Date();
+    const todayIso =
+      this.hotfixDefaults?.date ||
+      `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    if (this.initKind === 'hotfix') {
+      this.els.initCcdInput.value = todayIso;
+      if (this.els.initSourceBranchInput && !this.els.initSourceBranchInput.value.trim()) {
+        this.els.initSourceBranchInput.value = this.hotfixDefaults?.source_branch || '';
+      }
+    } else {
+      const allCands = this.candidates || [];
+      const recIdx = Math.max(
+        0,
+        allCands.findIndex((c) => c.recommended)
+      );
+      const defaultCand = allCands[recIdx] || null;
+      this.els.initCcdInput.value = defaultCand?.ccd || todayIso;
+    }
+    this._syncNewReleaseModalMode();
+  }
+
   openNewReleaseModal() {
     this.els.initReleaseError.classList.add('hidden');
     this.els.initReleaseProgress.classList.add('hidden');
     if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.checked = true;
+    if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.checked = false;
+    if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.checked = true;
+    if (this.els.initSourceBranchInput) {
+      this.els.initSourceBranchInput.value = this.hotfixDefaults?.source_branch || '';
+    }
+    if (this.els.hotfixSourceBranchesList) {
+      const recents = Array.isArray(this.hotfixDefaults?.recent_release_branches)
+        ? this.hotfixDefaults.recent_release_branches
+        : [];
+      this.els.hotfixSourceBranchesList.innerHTML = recents
+        .map((br) => `<option value="${escapeHtml(br)}"></option>`)
+        .join('');
+    }
     const allCands = this.candidates || [];
     const recIdx = Math.max(
       0,
@@ -5803,6 +5932,8 @@ export class ReleasesController {
           .join('')
       : `<div class="toolbar-hint">Pick a Code Complete Day (YYYY-MM-DD) below.</div>`;
 
+    this.initKind = 'monthly';
+    this._syncNewReleaseModalMode();
     this.els.newReleaseModal.classList.remove('hidden');
   }
 
@@ -5927,7 +6058,14 @@ export class ReleasesController {
     this.els.newReleaseCancelBtn.addEventListener('click', () => this.closeNewReleaseModal());
     this.els.newReleaseModal.addEventListener('click', (e) => {
       if (e.target === this.els.newReleaseModal) this.closeNewReleaseModal();
+      const kindBtn = e.target.closest?.('[data-init-kind]');
+      if (kindBtn && !this.initInProgress) {
+        this._setInitKind(kindBtn.dataset.initKind);
+      }
     });
+    this.els.hotfixTargetSdk?.addEventListener('change', () => this._syncNewReleaseModalMode());
+    this.els.hotfixTargetAuth?.addEventListener('change', () => this._syncNewReleaseModalMode());
+    this.els.initSourceBranchInput?.addEventListener('input', () => this._syncNewReleaseModalMode());
 
     this.els.changeCcdBtn?.addEventListener('click', () => this.openSetCcdModal());
     this.els.setCcdCloseBtn?.addEventListener('click', () => this.closeSetCcdModal());
@@ -5976,6 +6114,7 @@ export class ReleasesController {
       for (const el of this.els.releaseCandidatesGrid.querySelectorAll('.candidate-card')) {
         el.classList.toggle('selected', el.dataset.pickCcd === chosen);
       }
+      if (this.initKind === 'hotfix') this._syncNewReleaseModalMode();
     });
 
     this.els.initCcdPickerBtn?.addEventListener('click', () => {
@@ -6002,6 +6141,18 @@ export class ReleasesController {
       const ccd = this.els.initCcdInput.value.trim();
       if (!ccd) return;
 
+      const isHotfix = this.initKind === 'hotfix';
+      const targets = isHotfix ? this._selectedHotfixTargets() : ['sdk', 'authenticator'];
+      if (isHotfix && targets.length === 0) {
+        this.els.initReleaseError.textContent = 'Select at least one hotfix target (SDK and/or Microsoft Authenticator).';
+        this.els.initReleaseError.classList.remove('hidden');
+        return;
+      }
+      const sourceBranch = isHotfix && targets.includes('authenticator')
+        ? (this.els.initSourceBranchInput?.value || '').trim()
+        : '';
+      const releaseId = isHotfix ? `${ccd}-hotfix` : ccd;
+
       let detectedTz;
       try {
         detectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
@@ -6010,11 +6161,13 @@ export class ReleasesController {
       }
 
       this.initInProgress = true;
-      const reconcileCcd = Boolean(this.els.initReconcileCcdCheck?.checked);
+      const reconcileCcd = !isHotfix && Boolean(this.els.initReconcileCcdCheck?.checked);
       this.els.initReleaseError.classList.add('hidden');
-      this.els.initReleaseProgressText.textContent = reconcileCcd
-        ? `Initializing ${ccd}, reconciling Pipeline 3155, and running Entry Gate checks…`
-        : `Initializing ${ccd} and running Entry Gate checks (ADO, Agency MCP, M365, Teams, ADX, IcM, Play Console)…`;
+      this.els.initReleaseProgressText.textContent = isHotfix
+        ? `Initializing hotfix ${releaseId} and verifying Entry Gate checks…`
+        : reconcileCcd
+          ? `Initializing ${ccd}, reconciling Pipeline 3155, and running Entry Gate checks…`
+          : `Initializing ${ccd} and running Entry Gate checks (ADO, Agency MCP, M365, Teams, ADX, IcM, Play Console)…`;
       this.els.initReleaseProgress.classList.remove('hidden');
       this.els.newReleaseSubmitBtn.disabled = true;
       this.els.newReleaseSubmitBtn.innerHTML = '<span class="spin-inline" aria-hidden="true">⟳</span> Initializing &amp; Verifying…';
@@ -6023,33 +6176,39 @@ export class ReleasesController {
       this.els.initCcdInput.disabled = true;
       if (this.els.initCcdPickerBtn) this.els.initCcdPickerBtn.disabled = true;
       if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.disabled = true;
+      if (this.els.initSourceBranchInput) this.els.initSourceBranchInput.disabled = true;
+      if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.disabled = true;
+      if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.disabled = true;
 
       try {
         const res = await this.fetchJson('/api/releases/init', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            release: ccd,
+            release: releaseId,
             ccd,
+            release_kind: isHotfix ? 'hotfix' : 'monthly',
+            targets,
+            source_branch: sourceBranch || undefined,
             timezone: detectedTz,
             reconcile_ccd: reconcileCcd,
           }),
         });
-        const newId = res.snapshot?.release_id || res.result?.release_id || ccd;
+        const newId = res.snapshot?.release_id || res.result?.release_id || releaseId;
         this.initInProgress = false;
         this.closeNewReleaseModal();
         this.onSelectReleaseView?.();
         await this.refreshIndex();
         if (newId) await this.selectRelease(newId);
         const snapAfter = this.snapshot || res.snapshot;
-        if (res.reconcile_ccd && res.reconcile_ccd.ok === false) {
+        if (!isHotfix && res.reconcile_ccd && res.reconcile_ccd.ok === false) {
           const recErr = res.reconcile_ccd.error || res.reconcile_ccd.message || 'Pipeline 3155 update failed';
           this.selectedKey = 'gate:ccd_confirmed';
           this.renderBoard();
           this.renderInspector();
           this.openSetCcdModal();
           showToast(`Initialized ${newId}, but Pipeline 3155 reconciliation failed: ${recErr}`, 'error');
-        } else if (snapAfter?.ccd_conflict) {
+        } else if (!isHotfix && snapAfter?.ccd_conflict) {
           this.selectedKey = 'gate:ccd_confirmed';
           this.renderBoard();
           this.renderInspector();
@@ -6058,10 +6217,10 @@ export class ReleasesController {
             `Initialized ${newId} — Pipeline 3155 override (${snapAfter.ccd_conflict}) differs from ${snapAfter.ccd}; please reconcile.`,
             'warning'
           );
-        } else if (res.reconcile_ccd?.ok) {
+        } else if (!isHotfix && res.reconcile_ccd?.ok) {
           showToast(`Initialized release ${newId} and reconciled Pipeline 3155 to ${snapAfter?.ccd || ccd}`);
         } else {
-          showToast(`Initialized release ${newId}`);
+          showToast(`Initialized ${isHotfix ? 'hotfix' : 'release'} ${newId}`);
         }
       } catch (err) {
         this.els.initReleaseError.textContent = err.message;
@@ -6076,6 +6235,10 @@ export class ReleasesController {
         this.els.initCcdInput.disabled = false;
         if (this.els.initCcdPickerBtn) this.els.initCcdPickerBtn.disabled = false;
         if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.disabled = false;
+        if (this.els.initSourceBranchInput) this.els.initSourceBranchInput.disabled = false;
+        if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.disabled = false;
+        if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.disabled = false;
+        this._syncNewReleaseModalMode();
       }
     });
 

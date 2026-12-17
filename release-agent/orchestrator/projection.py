@@ -23,7 +23,6 @@ class HoldProjection:
 @dataclass(frozen=True)
 class PhaseReadiness:
     definition: PhaseDefinition
-    included: bool
     complete: bool
     due: bool
     opens: Optional[date]
@@ -78,10 +77,22 @@ class SchedulingResult:
     def phase(self, phase_id: str) -> PhaseReadiness:
         return next(item for item in self.phases if item.definition.id == phase_id)
 
+    def find_phase(self, phase_id: str) -> Optional[PhaseReadiness]:
+        return next((item for item in self.phases if item.definition.id == phase_id), None)
+
     def step(self, phase_id: str, step_id: str) -> StepReadiness:
         return next(
             item for item in self.steps
             if item.definition.phase_id == phase_id and item.definition.id == step_id
+        )
+
+    def find_step(self, phase_id: str, step_id: str) -> Optional[StepReadiness]:
+        return next(
+            (
+                item for item in self.steps
+                if item.definition.phase_id == phase_id and item.definition.id == step_id
+            ),
+            None,
         )
 
     @property
@@ -124,12 +135,6 @@ class StateProjection:
         self.is_overridden = is_overridden or (lambda _step: False)
         self.fire_at = fire_at or (lambda _step: None)
 
-    def phase_included(self, phase: PhaseDefinition) -> bool:
-        return not phase.conditional or phase.id in self.activated_conditionals()
-
-    def activated_conditionals(self) -> set[str]:
-        return set(self.state.active_conditionals)
-
     def latest_gate_decision(self, step: StepDefinition) -> Optional[dict]:
         for decision in reversed(self.state.gate_decisions):
             if decision.get("step") == step.key and not decision.get("invalidated_at"):
@@ -153,8 +158,6 @@ class StateProjection:
             return "The selected task no longer exists in this workflow."
         if self.state.halt or self.state.cancellation:
             return "Release is halted or cancelled."
-        if not self.phase_included(self.workflow.phase(step.phase_id)):
-            return "Activate this conditional phase before executing its task."
         if not self.readiness_signed or self.readiness_blocked:
             return "Required release readiness confirmations are incomplete."
         missing = [key for key in self.workflow.dependency_keys(step)
@@ -174,11 +177,11 @@ class StateProjection:
             if "." in dep:
                 dep_step = self.workflow.step_by_key[dep]
                 dep_phase = self.workflow.phase(dep_step.phase_id)
-                if dep_phase and self.phase_included(dep_phase) and not self.step_complete(dep_step):
+                if dep_phase and not self.step_complete(dep_step):
                     return False
             else:
                 dep_phase = self.workflow.phase(dep)
-                if dep_phase and self.phase_included(dep_phase) and not self.phase_complete(dep_phase):
+                if dep_phase and not self.phase_complete(dep_phase):
                     return False
         return True
 
@@ -239,7 +242,6 @@ class StateProjection:
             phase_items.append(
                 PhaseReadiness(
                     phase,
-                    self.phase_included(phase),
                     self.phase_complete(phase),
                     p_avail.available,
                     p_avail.opens_date,
@@ -249,7 +251,7 @@ class StateProjection:
                 )
             )
         phases = tuple(phase_items)
-        incomplete_phases = [item for item in phases if item.included and not item.complete]
+        incomplete_phases = [item for item in phases if not item.complete]
         frontier = (
             next((item.definition for item in incomplete_phases if item.prerequisites_met), None)
             or next((item.definition for item in incomplete_phases), None)

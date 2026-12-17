@@ -287,4 +287,25 @@ cleanup.remove_local_autostart:
   - q: Will removing the scheduled tasks delete `.release-runs/` history?
     a: No. It only unregisters the two Windows Scheduled Tasks (`AndroidReleaseConsole-AutoStart` and
       `AndroidReleaseConsole-WakeDrain`); your `.release-runs/` logs and state remain intact.
+sdk_hotfix.todo_sdk_hotfix:
+  summary: '[TODO] Run the SDK hotfix pipeline for Broker / MSAL / Common manually until automated.'
+  what: 'Placeholder step for SDK library hotfixes (`Broker`, `MSAL`, `Common`). Automated orchestration
+    of `AuthClientAndroidPipelines/production/hot-fix/hot-fix.yml` is currently `TODO`.
+    '
+  who: 'Release Owner — run the SDK hotfix pipeline manually in Azure DevOps and mark this step done
+    once the patched SDK artifacts are published.
+    '
+  where:
+  - 'SDK hotfix pipeline YAML: `AuthClientAndroidPipelines/production/hot-fix/hot-fix.yml`'
+  - 'Auth Client Android Pipelines: https://identitydivision.visualstudio.com/Engineering/_build?definitionId=2828'
+  how: '1. Follow the existing SDK hotfix runbook to queue `AuthClientAndroidPipelines/production/hot-fix/hot-fix.yml`
+    for the affected SDK repo(s) (`Common`, `MSAL`, `Broker`).\n2. Verify the hotfix packages publish
+    cleanly (and consume them in Authenticator if both SDK + Authenticator targets were selected).\n3. Click
+    **Mark Done** to proceed to the remaining hotfix phases.
+    '
+  faqs:
+  - q: Why is this step marked `[TODO]`?
+    a: Authenticator hotfixes are fully automated end-to-end; automated SDK hotfix pipeline orchestration
+      (`hot-fix.yml`) is planned as a follow-up increment.
+
 

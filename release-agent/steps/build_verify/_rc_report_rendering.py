@@ -378,6 +378,16 @@ def auth_leg_summary(model, auth) -> dict:
 
 def rc_email_subject(model, gate, auth) -> str:
     rid = model.get("release", "?")
+    include_sdk = model.get("include_sdk", True)
+    rc_num = model.get("rc")
+    rc_tag = f"RC{rc_num}" if rc_num is not None else "RC"
+    if not include_sdk:
+        summary = auth_leg_summary(model, auth)
+        verdict = ("pass" if summary["verdict"] == "clean" else
+                   "unavailable" if summary["verdict"] == "unavailable" else "HOLD")
+        worst = summary["worst"]
+        rate = f"{worst[1]:.1f}% lowest-suite pass" if worst and worst[1] is not None else summary["headline"]
+        return f"Authenticator Hotfix {rc_tag} Verification Report ({rid}) · Auth ECS: {verdict} ({rate})"
     subject = f"Release {rid} — RC verification report (Phase 2)"
     for provider in ("ECS", "Local"):
         subject += f" · MRWP {provider}: {mrwp_leg_summary(model, provider)['headline']}"
@@ -458,14 +468,20 @@ def rc_email_plain(model, ctx, gate, auth, next_action) -> str:
     rid = model.get("release", "?")
     o = model.get("orchestrator") or {}
     vstr = format_versions(o.get("versions"), fallback="n/a")
+    include_sdk = model.get("include_sdk", True)
     L.append(f"Hi {ctx.get('owner', 'there')},")
     L.append("")
-    L.append(f"Captured RC verification results for {rid}.")
+    L.append(
+        f"Captured RC verification results for {rid}."
+        if include_sdk
+        else f"Authenticator Hotfix RC{model.get('rc') or ''} Verification Report for {rid}."
+    )
     L.append("RESULTS (shown separately)")
-    for provider in ("ECS", "Local"):
-        summary = mrwp_leg_summary(model, provider)
-        rate = f"; {summary['fail_pct']}% fail" if summary["available"] else ""
-        L.append(f"  - MRWP {provider}: {summary['headline']}{rate}; {summary['detail']}")
+    if include_sdk:
+        for provider in ("ECS", "Local"):
+            summary = mrwp_leg_summary(model, provider)
+            rate = f"; {summary['fail_pct']}% fail" if summary["available"] else ""
+            L.append(f"  - MRWP {provider}: {summary['headline']}{rate}; {summary['detail']}")
     _auth = auth_leg_summary(model, auth)
     label = ("pass" if _auth["verdict"] == "clean" else
              "unavailable" if _auth["verdict"] == "unavailable" else "HOLD")
@@ -474,48 +490,49 @@ def rc_email_plain(model, ctx, gate, auth, next_action) -> str:
     L.extend(_next_plain(next_action))
     L.append("")
     ch = model.get("checker") or {}
-    L.append("PIPELINE HEALTH")
-    L.append(f"  - Checker: fired the release (run {ch.get('run_id')}) — {build_url(ch.get('run_id'))}")
-    park = ("parked at 'Remove RC Tags' (awaiting approval, later phase)"
-            if o.get("parked") else "gate already cleared")
-    L.append(f"  - Orchestrator: healthy — pre-gate stages green, {park} — {build_url(o.get('run_id'))}")
-    L.append(f"  - Versions: {vstr}")
-    L.append("")
-    L.append("RC TESTING — captured results by category:")
-    L.append("  " + COUNT_NOTE)
-    for prov in ("ECS", "Local"):
-        r = (model.get("mrwp") or {}).get(prov) or {}
-        t = r.get("tests") or {}
-        current = t.get("count_basis") == MRWP_COUNT_BASIS
-        cats = (t.get("categories") or {}) if current else {}
-        L.append(f"  MRWP {prov} — run {r.get('run_id')} ({r.get('ran')}/{r.get('total')} stages)")
-        for cat in TEST_CATEGORIES:
-            c = cats.get(cat) or {}
-            if not c.get("total"):
-                if c.get("na"):
-                    L.append(f"      {_CAT_LABEL[cat]:14} 0 evaluated · {c['na']} NA · rate unavailable")
-                continue
-            L.append(f"      {_CAT_LABEL.get(cat, cat):14} {c.get('passed')}/{c.get('total')} passed"
-                     f" · {c.get('failed')} failed · {c['passed'] * 100 / c['total']:.2f}% pass"
-                     f" · {_fail_rate(c.get('failed'), c.get('total'))}% fail"
-                     + (f" · {c['na']} NA" if c.get("na") else ""))
-        summary = mrwp_leg_summary(model, prov)
-        L.append(f"      UI+Stress RC gate coverage: {summary['headline']}; {summary['detail']}")
-        fs = r.get("failed_stages") or []
-        if fs:
-            L.append(f"      Red stages ({len(fs)}): {', '.join(fs)}")
-        for s in sort_failed_suites(r.get("failed_suites") if current else []):
-            sr = _fail_rate(s["failed"], s["total"])
-            L.append(f"      [{_CAT_LABEL.get(s.get('category', 'ui'), 'UI automation')}] "
-                     f"{s['name']} — {s['failed']}/{s['total']} failed "
-                     f"{suite_count_label(s)} ({sr}%):")
-            L.append("          " + suite_failure_note(s))
-            for tname in failure_test_names(s):
-                L.append(f"          - {tname}")
-        if failure_evidence_error(r):
-            L.append("      " + failure_evidence_error(r))
-        L.append(f"      Run: {build_url(r.get('run_id'))}")
+    if include_sdk:
+        L.append("PIPELINE HEALTH")
+        L.append(f"  - Checker: fired the release (run {ch.get('run_id')}) — {build_url(ch.get('run_id'))}")
+        park = ("parked at 'Remove RC Tags' (awaiting approval, later phase)"
+                if o.get("parked") else "gate already cleared")
+        L.append(f"  - Orchestrator: healthy — pre-gate stages green, {park} — {build_url(o.get('run_id'))}")
+        L.append(f"  - Versions: {vstr}")
         L.append("")
+        L.append("RC TESTING — captured results by category:")
+        L.append("  " + COUNT_NOTE)
+        for prov in ("ECS", "Local"):
+            r = (model.get("mrwp") or {}).get(prov) or {}
+            t = r.get("tests") or {}
+            current = t.get("count_basis") == MRWP_COUNT_BASIS
+            cats = (t.get("categories") or {}) if current else {}
+            L.append(f"  MRWP {prov} — run {r.get('run_id')} ({r.get('ran')}/{r.get('total')} stages)")
+            for cat in TEST_CATEGORIES:
+                c = cats.get(cat) or {}
+                if not c.get("total"):
+                    if c.get("na"):
+                        L.append(f"      {_CAT_LABEL[cat]:14} 0 evaluated · {c['na']} NA · rate unavailable")
+                    continue
+                L.append(f"      {_CAT_LABEL.get(cat, cat):14} {c.get('passed')}/{c.get('total')} passed"
+                         f" · {c.get('failed')} failed · {c['passed'] * 100 / c['total']:.2f}% pass"
+                         f" · {_fail_rate(c.get('failed'), c.get('total'))}% fail"
+                         + (f" · {c['na']} NA" if c.get("na") else ""))
+            summary = mrwp_leg_summary(model, prov)
+            L.append(f"      UI+Stress RC gate coverage: {summary['headline']}; {summary['detail']}")
+            fs = r.get("failed_stages") or []
+            if fs:
+                L.append(f"      Red stages ({len(fs)}): {', '.join(fs)}")
+            for s in sort_failed_suites(r.get("failed_suites") if current else []):
+                sr = _fail_rate(s["failed"], s["total"])
+                L.append(f"      [{_CAT_LABEL.get(s.get('category', 'ui'), 'UI automation')}] "
+                         f"{s['name']} — {s['failed']}/{s['total']} failed "
+                         f"{suite_count_label(s)} ({sr}%):")
+                L.append("          " + suite_failure_note(s))
+                for tname in failure_test_names(s):
+                    L.append(f"          - {tname}")
+            if failure_evidence_error(r):
+                L.append("      " + failure_evidence_error(r))
+            L.append(f"      Run: {build_url(r.get('run_id'))}")
+            L.append("")
     a = model.get("auth") or {}
     if a:
         b, t = a.get("build") or {}, a.get("test") or {}
@@ -800,20 +817,23 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
             f"{auth_failure_details_html(model)}"
             f"{link}</td></tr></table>")
 
+    include_sdk = model.get("include_sdk", True)
+
     def _gates_banner():
         cells = ""
-        for provider in ("ECS", "Local"):
-            summary = mrwp_leg_summary(model, provider)
-            if not summary["available"]:
-                colors = ("#eef0f3", "#475467")
-            elif summary.get("failed") == 0:
-                colors = ("#ecfdf3", "#067647")
-            elif (summary.get("pass_pct") or 0) >= _MRWP_GATE_THRESHOLD:
-                colors = ("#fffaeb", "#b54708")
-            else:
-                colors = ("#fef3f2", "#b42318")
-            text = T.esc(f"MRWP {provider}: {summary['headline']}")
-            cells += f"<td style='padding:0 8px 0 0;'>{_chip(text, *colors)}</td>"
+        if include_sdk:
+            for provider in ("ECS", "Local"):
+                summary = mrwp_leg_summary(model, provider)
+                if not summary["available"]:
+                    colors = ("#eef0f3", "#475467")
+                elif summary.get("failed") == 0:
+                    colors = ("#ecfdf3", "#067647")
+                elif (summary.get("pass_pct") or 0) >= _MRWP_GATE_THRESHOLD:
+                    colors = ("#fffaeb", "#b54708")
+                else:
+                    colors = ("#fef3f2", "#b42318")
+                text = T.esc(f"MRWP {provider}: {summary['headline']}")
+                cells += f"<td style='padding:0 8px 0 0;'>{_chip(text, *colors)}</td>"
         worst = auth_summary["worst"]
         auth_suites = ((model.get("auth") or {}).get("test") or {}).get("suites") or {}
         auth_any_fail = any(
@@ -838,36 +858,37 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
 
     def _results_header():
         cells = []
-        for provider in ("ECS", "Local"):
-            summary = mrwp_leg_summary(model, provider)
-            rate = f"{summary['pass_pct']}%" if summary["available"] else "unavailable"
-            color = _pass_rate_color(summary["pass_pct"], failed=summary.get("failed"))
-            cat_lines = []
-            for cat_key, cat_info in (summary.get("categories") or {}).items():
-                if not cat_info.get("total"):
-                    continue
-                c_col = _pass_rate_color(cat_info["pass_pct"], failed=cat_info["failed"])
-                c_pct = (f"{cat_info['pass_pct']:.2f}%"
-                         if cat_info["failed"] and round(cat_info["pass_pct"], 1) >= 100.0
-                         else f"{cat_info['pass_pct']:.1f}%")
-                cat_lines.append(
-                    f"<div style='font-size:11px;color:#475467;margin-top:2px;'>"
-                    f"{T.esc(cat_info['label'])}: "
-                    f"<strong style='color:{c_col};'>{c_pct}</strong> "
-                    f"<span style='color:#98a2b3;'>({cat_info['passed']}/{cat_info['total']})</span></div>"
+        if include_sdk:
+            for provider in ("ECS", "Local"):
+                summary = mrwp_leg_summary(model, provider)
+                rate = f"{summary['pass_pct']}%" if summary["available"] else "unavailable"
+                color = _pass_rate_color(summary["pass_pct"], failed=summary.get("failed"))
+                cat_lines = []
+                for cat_key, cat_info in (summary.get("categories") or {}).items():
+                    if not cat_info.get("total"):
+                        continue
+                    c_col = _pass_rate_color(cat_info["pass_pct"], failed=cat_info["failed"])
+                    c_pct = (f"{cat_info['pass_pct']:.2f}%"
+                             if cat_info["failed"] and round(cat_info["pass_pct"], 1) >= 100.0
+                             else f"{cat_info['pass_pct']:.1f}%")
+                    cat_lines.append(
+                        f"<div style='font-size:11px;color:#475467;margin-top:2px;'>"
+                        f"{T.esc(cat_info['label'])}: "
+                        f"<strong style='color:{c_col};'>{c_pct}</strong> "
+                        f"<span style='color:#98a2b3;'>({cat_info['passed']}/{cat_info['total']})</span></div>"
+                    )
+                cat_block = (
+                    f"<div style='margin-top:6px;padding-top:6px;border-top:1px solid #eef0f3;'>{''.join(cat_lines)}</div>"
+                    if cat_lines else ""
                 )
-            cat_block = (
-                f"<div style='margin-top:6px;padding-top:6px;border-top:1px solid #eef0f3;'>{''.join(cat_lines)}</div>"
-                if cat_lines else ""
-            )
-            cells.append(
-                f"<td data-result='mrwp-{provider.lower()}' width='33%' "
-                f"style='padding:12px 16px;border-right:1px solid #eef0f3;vertical-align:top;'>"
-                f"<div style='font-size:13px;font-weight:700;'>MRWP {provider}</div>"
-                f"<div style='font-size:22px;font-weight:800;color:{color};'>{rate}</div>"
-                f"<div style='font-size:12px;color:#667085;'>UI+Stress success rate</div>"
-                f"<div style='font-size:12px;color:#98a2b3;'>{summary['detail']}</div>"
-                f"{cat_block}</td>")
+                cells.append(
+                    f"<td data-result='mrwp-{provider.lower()}' width='33%' "
+                    f"style='padding:12px 16px;border-right:1px solid #eef0f3;vertical-align:top;'>"
+                    f"<div style='font-size:13px;font-weight:700;'>MRWP {provider}</div>"
+                    f"<div style='font-size:22px;font-weight:800;color:{color};'>{rate}</div>"
+                    f"<div style='font-size:12px;color:#667085;'>UI+Stress success rate</div>"
+                    f"<div style='font-size:12px;color:#98a2b3;'>{summary['detail']}</div>"
+                    f"{cat_block}</td>")
         worst = auth_summary["worst"]
         auth_suites = ((model.get("auth") or {}).get("test") or {}).get("suites") or {}
         auth_passed = 0
@@ -941,21 +962,16 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
             "<ul style='margin:6px 0 0 18px;font-family:Consolas,ui-monospace,monospace;font-size:12px;'>"
             + "".join(f"<li>{T.esc(t)}</li>" for t in recovered) + "</ul></div>")
 
-    return f"""\
-<div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;font-size:14px;color:#101828;line-height:1.5;max-width:720px;margin:0 auto;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-radius:10px;background:#0b5cad;">
-    <tr><td style="padding:18px 20px;color:#ffffff;">
-      <div style="font-size:19px;font-weight:800;">RC Verification Report</div>
-      <div style="font-size:13px;opacity:.92;margin-top:2px;">Release {T.esc(rid)} &middot; Phase 2 &mdash; Build &amp; RC testing</div>
-    </td></tr>
-  </table>
-  {_gates_banner()}
-
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:12px 0;border:1px solid #e4e7ec;border-radius:10px;">
-    <tr>{_results_header()}</tr>
-  </table>
-
-  <table data-report-metadata role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0;font-size:12px;color:#667085;">
+    rc_num = model.get("rc")
+    rc_label = f"RC{rc_num}" if rc_num is not None else "RC"
+    report_title = "RC Verification Report" if include_sdk else f"Authenticator Hotfix {rc_label} Verification Report"
+    report_sub = (
+        f"Release {T.esc(rid)} &middot; Phase 2 &mdash; Build &amp; RC testing"
+        if include_sdk
+        else f"Hotfix {T.esc(rid)} &middot; RC Build &amp; Firebase UI Verification"
+    )
+    sdk_metadata_html = (
+        f"""  <table data-report-metadata role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0;font-size:12px;color:#667085;">
     <tr data-metadata="checker">
       <td style="padding:4px 12px 4px 0;font-weight:700;white-space:nowrap;vertical-align:top;">Checker</td>
       <td style="padding:4px 0;">&#10003; Fired
@@ -975,7 +991,33 @@ def rc_email_html(model, ctx, gate, auth, next_action) -> str:
   <p style="margin:16px 0 2px;font-size:15px;font-weight:700;">Broker UI and Stress results (separate categories; combined RC gate)</p>
   <p style="font-size:12px;color:#667085;">{T.esc(COUNT_NOTE)}</p>
   {mrwp_card('ECS')}
-  {mrwp_card('Local')}
+  {mrwp_card('Local')}"""
+        if include_sdk
+        else (
+            f"""  <table data-report-metadata role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0;font-size:12px;color:#667085;">
+    <tr data-metadata="versions">
+      <td style="padding:4px 12px 4px 0;font-weight:700;white-space:nowrap;vertical-align:top;">Pinned SDK Versions</td>
+      <td style="padding:4px 0;"><strong>{T.esc(vstr)}</strong></td>
+    </tr>
+  </table>"""
+        )
+    )
+
+    return f"""\
+<div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;font-size:14px;color:#101828;line-height:1.5;max-width:720px;margin:0 auto;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-radius:10px;background:#0b5cad;">
+    <tr><td style="padding:18px 20px;color:#ffffff;">
+      <div style="font-size:19px;font-weight:800;">{report_title}</div>
+      <div style="font-size:13px;opacity:.92;margin-top:2px;">{report_sub}</div>
+    </td></tr>
+  </table>
+  {_gates_banner()}
+
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:12px 0;border:1px solid #e4e7ec;border-radius:10px;">
+    <tr>{_results_header()}</tr>
+  </table>
+
+{sdk_metadata_html}
   {_auth_card()}
   {issues}
   {retry_warn}

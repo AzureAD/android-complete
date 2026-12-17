@@ -205,6 +205,43 @@ def _refresh_rc_report_html_in_place(runs_root: str, release: str, config_path: 
         pass
 
 
+_HOTFIX_BRANCH_CACHE: dict[str, Any] = {"ts": 0.0, "branches": []}
+
+
+def _hotfix_defaults() -> dict[str, Any]:
+    """Best-effort hotfix form defaults (today's date + recent Authenticator release/* branches)."""
+    import time as _time
+    from tools import pipelines as P
+
+    today_iso = schedule.now_local(schedule.get_tz(schedule.detect_local_tz())).date().isoformat()
+    branches: list[dict[str, Any]] = []
+    fn = P.list_auth_release_branches
+    is_live_under_pytest = (
+        bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        and getattr(fn, "__module__", "") == "tools.pipelines.auth_app"
+    )
+    if not is_live_under_pytest:
+        now_t = _time.monotonic()
+        if now_t - float(_HOTFIX_BRANCH_CACHE.get("ts") or 0.0) < 300.0 and _HOTFIX_BRANCH_CACHE.get("branches"):
+            branches = list(_HOTFIX_BRANCH_CACHE["branches"])
+        else:
+            try:
+                ok, found, _ = fn(top=15, timeout=6)
+                if ok and isinstance(found, list):
+                    branches = [dict(item) for item in found if isinstance(item, dict) and item.get("branch")]
+                    if not os.environ.get("PYTEST_CURRENT_TEST"):
+                        _HOTFIX_BRANCH_CACHE["ts"] = now_t
+                        _HOTFIX_BRANCH_CACHE["branches"] = list(branches)
+            except Exception:  # noqa: BLE001
+                branches = []
+    source_branch = str(branches[0]["branch"]) if branches else ""
+    return {
+        "date": today_iso,
+        "source_branch": source_branch,
+        "recent_release_branches": [str(b["branch"]) for b in branches],
+    }
+
+
 def _load_snapshot(runs_root: str, config_path: str, release: str) -> dict[str, Any]:
     with C.state_lock(runs_root, release):
         _, orch = C.load_orch(runs_root, release, config_path)
@@ -239,6 +276,8 @@ def handle_rpc(
                             snap = board_view.build_board_snapshot(orch, runs_root=runs_root, config_path=config_path)
                             entries.append({
                                 "release_id": snap["release_id"],
+                                "release_kind": snap.get("release_kind", "monthly"),
+                                "targets": list(snap.get("targets") or ["sdk", "authenticator"]),
                                 "ccd": snap["ccd"],
                                 "owner_email": snap["owner_email"],
                                 "lifecycle_status": snap["lifecycle_status"],
@@ -254,6 +293,7 @@ def handle_rpc(
         rec_idx = next((i for i, c in enumerate(all_candidates) if c.get("recommended")), 0)
         candidates = all_candidates[rec_idx : rec_idx + 2]
         slots = [f"{h:02d}:{m:02d}" for h, m in auto_plan.daily_window_slots("07:00-19:00/2h")]
+        hotfix_defaults = _hotfix_defaults()
         return {
             "ok": True,
             "active_profile": prof_name,
@@ -265,6 +305,7 @@ def handle_rpc(
             "schedule_slots": slots,
             "releases": entries,
             "candidates": candidates,
+            "hotfix_defaults": hotfix_defaults,
         }
 
     if method == "set_profile":
@@ -278,12 +319,23 @@ def handle_rpc(
 
     if method == "init_release":
         argv = [*base_flags, "init", "--json"]
-        ccd_val = str(p.get("ccd") or "").strip()
-        rel_val = str(p.get("release") or ccd_val).strip()
+        release_kind = str(p.get("release_kind") or p.get("kind") or "monthly").strip().lower()
+        argv.extend(["--kind", release_kind])
+        raw_targets = p.get("targets")
+        if isinstance(raw_targets, (list, tuple)):
+            for t in raw_targets:
+                ts = str(t or "").strip().lower()
+                if ts:
+                    argv.extend(["--target", ts])
+        ccd_val = str(p.get("ccd") or p.get("date") or "").strip()
+        rel_val = str(p.get("release") or ("" if release_kind == "hotfix" else ccd_val)).strip()
         if rel_val:
             argv.extend(["--release", rel_val])
         if ccd_val:
             argv.extend(["--ccd", ccd_val])
+        source_branch = str(p.get("source_branch") or "").strip()
+        if source_branch:
+            argv.extend(["--source-branch", source_branch])
         if p.get("owner_email"):
             argv.extend(["--owner-email", str(p["owner_email"]).strip()])
         if p.get("timezone"):
@@ -293,7 +345,12 @@ def handle_rpc(
             return {"ok": False, **out}
         rid = out.get("release_id") or rel_val
         reconcile_out = None
-        if p.get("reconcile_ccd") and rid and (out.get("ccd_conflict") or out.get("ccd_source") == "manual"):
+        if (
+            release_kind != "hotfix"
+            and p.get("reconcile_ccd")
+            and rid
+            and (out.get("ccd_conflict") or out.get("ccd_source") == "manual")
+        ):
             reconcile_argv = [
                 *base_flags,
                 "set-ccd",
@@ -959,8 +1016,8 @@ def handle_rpc(
                     ),
                 }
             selection = orch.scheduling()
-            ui_ready = selection.step("build_verify", "auth_ecs_ui")
-            if not ui_ready.prerequisites_met:
+            ui_ready = selection.find_step("build_verify", "auth_ecs_ui")
+            if ui_ready is None or not ui_ready.prerequisites_met:
                 return {
                     "ok": False,
                     "error": "Cannot queue pipeline 444678: waiting on prerequisites (build_verify.auth_ecs must complete first).",

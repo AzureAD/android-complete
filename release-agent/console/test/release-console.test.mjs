@@ -50,7 +50,10 @@ function makeSnapshot(releaseId = '2026-12', stepStatus = 'in_flight', extra = {
     percent: 8,
     updated_at: '2026-12-03T18:30:00Z',
     focus_key: 'build_verify.auth_ecs_ui',
-    top_cards: {},
+    release_kind: 'monthly',
+    targets: ['sdk', 'authenticator'],
+    capabilities: { has_rc_report: true, has_rollout_report: true, can_change_ccd: true },
+    top_cards: [],
     entry_gate: {
       signed: true,
       active: false,
@@ -514,6 +517,27 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
       body: JSON.stringify({ release: '2027-01', ccd: '2027-01-13' }),
     }).then((r) => r.json());
     assert.equal(initRes.ok, true);
+
+    const hotfixInitRes = await fetch(`${baseUrl}/api/releases/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        release: '2026-12-16-hotfix',
+        ccd: '2026-12-16',
+        release_kind: 'hotfix',
+        targets: ['authenticator'],
+        source_branch: 'release/2026/11/11',
+        reconcile_ccd: true,
+      }),
+    }).then((r) => r.json());
+    assert.equal(hotfixInitRes.ok, true);
+    const hotfixInitCall = rpcCalls.find(
+      (c) => c.method === 'init_release' && c.params.release_kind === 'hotfix'
+    );
+    assert.ok(hotfixInitCall, 'Expected hotfix init_release RPC call');
+    assert.deepEqual(hotfixInitCall.params.targets, ['authenticator']);
+    assert.equal(hotfixInitCall.params.source_branch, 'release/2026/11/11');
+    assert.equal(hotfixInitCall.params.reconcile_ccd, false);
 
     // 6. POST /api/releases/:id/action routes rerun_step with dynamic params and rejects invalid methods
     const rerunRes = await fetch(`${baseUrl}/api/releases/2026-12/action`, {

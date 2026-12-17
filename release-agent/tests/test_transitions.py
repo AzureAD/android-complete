@@ -53,9 +53,8 @@ def _workflow():
                     ],
                 },
                 {
-                    "id": "optional",
-                    "name": "Optional",
-                    "conditional": True,
+                    "id": "followup",
+                    "name": "Follow-up",
                     "steps": [
                         {"id": "work", "name": "Work", "kind": "auto"},
                     ],
@@ -224,7 +223,7 @@ def test_gate_decision_and_reconsideration_are_atomic():
     assert projection().step_complete(_workflow.step("phase", "gate"))
 
 
-def test_halt_resume_and_conditional_activation_recompute_frontier():
+def test_halt_resume_recomputes_frontier():
     state, workflow, projection, kernel = _kernel()
     for step in workflow.phase("phase").steps:
         state.set_step("phase", step.id, StepState(status="done"))
@@ -232,10 +231,7 @@ def test_halt_resume_and_conditional_activation_recompute_frontier():
             state.gate_decisions.append(
                 {"step": step.key, "decision": "approved"}
             )
-    assert projection().release_status() == "complete"
-
-    assert kernel.activate("optional").changed
-    assert projection().frontier_phase().id == "optional"
+    assert projection().frontier_phase().id == "followup"
     assert kernel.halt("incident").changed
     assert projection().release_status() == "halted"
     assert kernel.resume("mitigated").changed

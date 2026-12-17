@@ -53,6 +53,8 @@ class RepositoryReads:
     gh_pr_merge_state: Callable[..., tuple] | None = None
     az_pr_merge_state: Callable[..., tuple] | None = None
     repo_change_list: Callable[..., tuple] | None = None
+    inspect_auth_branch_refs: Callable[..., tuple] | None = None
+    list_auth_release_branches: Callable[..., tuple] | None = None
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,7 @@ class EffectServices:
     """Only the owning operation is installed; all other write ports are absent."""
     oneauth_write_access: Callable[..., tuple] | None = None
     create_lightweight_tag: Callable[..., tuple] | None = None
+    create_auth_branch_refs: Callable[..., tuple] | None = None
     ensure_broker_plan: Callable[..., tuple] | None = None
     create_auth_query_suite: Callable[..., tuple] | None = None
     create_auth_suite: Callable[..., tuple] | None = None

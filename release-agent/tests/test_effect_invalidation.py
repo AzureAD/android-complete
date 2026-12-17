@@ -21,7 +21,7 @@ NOW = datetime(2026, 9, 13, 9, tzinfo=timezone.utc)
 
 
 def _orch(tmp_path, *, mode="transactional", recovery="frozen", source_kind="human_action",
-          policy="status", status="running", dependent=True, later=False, conditional=False,
+          policy="status", status="running", dependent=True, later=False,
           execution="parallel", write_command=None):
     calls = []
     control = {"during": lambda context: None}
@@ -58,9 +58,6 @@ def _orch(tmp_path, *, mode="transactional", recovery="frozen", source_kind="hum
     other = {"id": "other", "name": "Independent", "kind": "human_action"}
     phases = [{"id": "p", "name": "P", "execution": execution,
                "steps": [source, gate, other] if later else [source, effect, tail, gate, other]}]
-    if conditional:
-        phases.append({"id": "optional", "name": "Optional", "conditional": True,
-                       "steps": [{"id": "repair", "name": "Repair", "kind": "human_action"}]})
     effect_phase = "q" if later else "p"
     if later:
         phases.append({"id": "q", "name": "Q", "execution": "parallel", "steps": [effect, tail]})
@@ -154,16 +151,14 @@ def test_only_actual_parallel_closure_is_protected(tmp_path):
     assert orch.apply_outcome(permit, Done()).kind == "ran"
 
 
-@pytest.mark.parametrize("operation", ["reopen", "activate", "internal", "force-clear"])
+@pytest.mark.parametrize("operation", ["reopen", "internal", "force-clear"])
 def test_later_phase_effect_blocks_all_invalidation_entry_points(tmp_path, operation):
-    orch, control = _orch(tmp_path, later=True, conditional=True)
+    orch, control = _orch(tmp_path, later=True)
     permit = orch.authorize_outcome(I.EFFECT, "q", "effect", execution_id="owned-effect")
     kernel = orch._transition_kernel()
     before, permits = deepcopy(orch.state), _permits(orch)
     if operation == "reopen":
         result = orch.reopen("p", "source", "new input")
-    elif operation == "activate":
-        result = orch.activate_conditional("optional")
     elif operation == "internal":
         result = kernel.invalidate_dependents("p", "source", "new input")
     else:
@@ -172,8 +167,7 @@ def test_later_phase_effect_blocks_all_invalidation_entry_points(tmp_path, opera
     assert result.kind == "idle" and "q.effect" in result.message
     assert orch.state == before and _permits(orch) == permits
     assert orch.apply_outcome(permit, Done()).kind == "ran"
-    assert orch.activate_conditional("optional").kind == "ran"
-    assert "optional" in orch.state.active_conditionals and not control["calls"]
+    assert not control["calls"]
 
 
 @pytest.mark.parametrize("policy", ["status", "always", "never"])
@@ -305,7 +299,7 @@ def test_old_invalidated_owner_is_diagnosed_not_reset(tmp_path, invalidated_at):
 def test_rerun_command_reports_protected_effect_without_saving_success(tmp_path, monkeypatch):
     from orchestrator.commands import step_action
 
-    orch, _ = _orch(tmp_path, later=True, conditional=True)
+    orch, _ = _orch(tmp_path, later=True)
     orch.state.owner_email = "owner@example.test"
     monkeypatch.setattr(step_action.C, "load_orch", lambda *args: (orch.state, orch))
     monkeypatch.setattr(step_action.C, "save_state", lambda *args: pytest.fail("rejection must not save"))

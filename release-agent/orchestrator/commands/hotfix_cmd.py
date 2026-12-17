@@ -1,0 +1,132 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+"""`trigger-auth-rc-build` — checked auto-write command to queue Authenticator RC build (def 475778)."""
+from __future__ import annotations
+
+import json
+
+from orchestrator import cli_common as C, environment as env_mod, write_review as W
+from steps.hotfix_prep import trigger_rc_build as S
+from tools import pipelines as P
+
+PHASE = "hotfix_prep"
+
+
+def plan_trigger_rc_build(orch) -> W.WritePlan:
+    ctx = orch.context(PHASE, S.ID, inputs=W.step_defaults(orch, PHASE, S.ID))
+    ok, plan, detail, _links = S.inspect_plan(ctx)
+    if not ok or not plan:
+        raise ValueError(detail or "Could not plan Authenticator RC build trigger")
+    return W.WritePlan(
+        S.WRITE_COMMAND,
+        {
+            "release_branch": plan["release_branch"],
+            "working_branch": plan["working_branch"],
+            "release_commit": plan["release_commit"],
+            "working_commit": plan["working_commit"],
+            "pipeline_id": plan["pipeline_id"],
+        },
+        (
+            W.WriteOperation(
+                "queue_auth_rc_build",
+                {
+                    "org": P.AUTH_ORG,
+                    "project": P.AUTH_PROJECT,
+                    "definition_id": plan["pipeline_id"],
+                    "branch": f"refs/heads/{plan['working_branch']}",
+                },
+                {"templateParameters": plan["template_parameters"]},
+                {
+                    "release_commit": plan["release_commit"],
+                    "working_commit": plan["working_commit"],
+                },
+            ),
+        ),
+    )
+
+
+def cmd_trigger_auth_rc_build(args):
+    _, orch = C.load_orch(args.runs_root, args.release, args.config, C.parse_as_of(args))
+    try:
+        if args.dry_run and args.execute:
+            raise ValueError("--dry-run cannot be combined with --execute.")
+        if not args.execute:
+            print(json.dumps(W.preview(orch, PHASE, S.ID, plan_trigger_rc_build(orch)), indent=2))
+            return 0
+        authorization = W.authorize(
+            args,
+            orch,
+            PHASE,
+            S.ID,
+            lambda: plan_trigger_rc_build(orch),
+            auto_approved_by="auth-hotfix-rc-automation",
+        )
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc), "permission_to_execute": False}))
+        return 1
+
+    args.execution_id = authorization.execution_id
+    params = authorization.plan.parameters
+    release_branch = str(params["release_branch"])
+    working_branch = str(params["working_branch"])
+    working_commit = str(params["working_commit"])
+
+    try:
+        authorization.validate()
+        if not env_mod.allow_prod_writes_in_test():
+            prof_name = env_mod.active_profile_name()
+            raise ValueError(
+                f"active_profile is '{prof_name}' — refusing to queue production pipeline "
+                f"{P.AUTH_BUILD_DEF} on `{working_branch}`. Switch to `prod` profile or set "
+                "`allow_prod_writes_in_test: true` in `environment.local.yaml`."
+            )
+        ok, info, detail = P.queue_auth_rc_build(release_branch)
+        if not ok or not info:
+            raise ValueError(detail or f"failed to queue pipeline {P.AUTH_BUILD_DEF}")
+        authorization.validate()
+    except Exception as exc:
+        W.record_step_write(
+            orch,
+            args,
+            PHASE,
+            S.ID,
+            "attention",
+            f"trigger_rc_build: could not queue Authenticator RC build — {exc}",
+        )
+        print(json.dumps({"error": str(exc)}))
+        return 2
+
+    run_id = info["run_id"]
+    run_url = info.get("url") or P.auth_build_url(run_id)
+    summary = (
+        f"Queued Authenticator RC build #{run_id} (def {P.AUTH_BUILD_DEF}) on "
+        f"`{working_branch}` ({working_commit[:8]})."
+    )
+    W.record_step_write(
+        orch,
+        args,
+        PHASE,
+        S.ID,
+        "pass",
+        summary,
+        link={"name": f"Authenticator RC build #{run_id}", "url": run_url},
+    )
+    print(json.dumps({"ok": True, "run_id": run_id, "url": run_url, "summary": summary}))
+    return 0
+
+
+def register(sub):
+    p = sub.add_parser(
+        S.WRITE_COMMAND,
+        help="Queue Authenticator hotfix RC build (msazure/One def 475778; preview by default; --execute to queue)",
+    )
+    p.add_argument("--release", required=True)
+    p.add_argument("--as-of", default=None, help="Simulated clock (YYYY-MM-DD); default today")
+    p.add_argument("--dry-run", action="store_true", help="Preview only (default behavior)")
+    p.add_argument("--execute", action="store_true", help="Queue pipeline 475778. Default is dry-run.")
+    W.add_auto_approve_argument(
+        p,
+        help_text="Authenticator hotfix RC automation: compute/checkpoint the current plan "
+                  "without human approval, then execute through the normal fenced write path",
+    )
+    W.add_arguments(p)
+    p.set_defaults(func=cmd_trigger_auth_rc_build)

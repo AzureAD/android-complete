@@ -45,7 +45,8 @@ def build(context: StepContext):
     links = [report_link, *composed["links"]]
 
     # Preserve per-RC report history in step data so Console modal can switch between RC1/RC2/...
-    prev_step = context.evidence.step("build_verify", ID)
+    phase_id, _, step_id = (context.step_key or f"build_verify.{ID}").partition(".")
+    prev_step = context.evidence.step(phase_id, step_id)
     prev_list = list(((prev_step.data or {}).get("rc_reports") or [])) if prev_step else []
     entry = {
         "rc": rc_num,

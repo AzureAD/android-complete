@@ -112,18 +112,21 @@ def test_board_snapshot_top_cards_octagon_gate_and_phase_colors():
     assert states["bug_bash"] == "next"
     assert states["finalize"] == "upcoming"
 
-    tc = snap["top_cards"]
+    assert isinstance(snap["top_cards"], list)
+    tc = {c["id"]: c for c in snap["top_cards"]}
     assert tc["orchestrator_pipeline"]["primary"] == "#1084421"
     assert tc["orchestrator_pipeline"]["chip"]["text"] == "Parked (Remove RC Tags)"
-    assert tc["mrwp"]["version_n"] == "14.2.0"
-    assert "ECS #1084810" in tc["mrwp"]["ecs"]["label"]
-    assert "Local #1084814" in tc["mrwp"]["local"]["label"]
+    assert tc["mrwp"]["chip"]["text"] == "v(N): 14.2.0"
+    mrwp_labels = [ln["label"] for ln in tc["mrwp"]["lanes"]]
+    assert any("ECS #1084810" in lbl for lbl in mrwp_labels)
+    assert any("Local #1084814" in lbl for lbl in mrwp_labels)
     assert tc["auth_build_ecs"]["primary"] == "#1084990"
     assert tc["auth_ui_testing"]["primary"] == "#1085019"
     assert tc["auth_ui_testing"]["chip"]["tone"] == "danger"
     assert tc["bug_bash_suites"]["chip"]["text"] == "Pending"
-    assert tc["bug_bash_suites"]["broker"]["label"] == "Broker Test Plan: Pending"
-    assert tc["bug_bash_suites"]["auth"]["label"] == "Auth Test Plan: Pending"
+    bb_labels = [ln["label"] for ln in tc["bug_bash_suites"]["lanes"]]
+    assert "Broker Test Plan: Pending" in bb_labels
+    assert "Auth Test Plan: Pending" in bb_labels
     vers = {i["name"]: i["version"] for i in tc["sdk_versions"]["items"]}
     assert vers == {
         "Broker": "14.2.0",
@@ -155,16 +158,17 @@ def test_board_snapshot_top_cards_octagon_gate_and_phase_colors():
         StepState(status="done", data={"chat_id": "19:meeting_TESTCHAT@thread.v2"}),
     )
     snap_bb = board_view.build_board_snapshot(Orchestrator(CONFIG, st, as_of=date(2026, 12, 10)))
-    tc_bb = snap_bb["top_cards"]
+    tc_bb = {c["id"]: c for c in snap_bb["top_cards"]}
     assert tc_bb["orchestrator_pipeline"]["chip"]["text"] == "Parked"
     assert tc_bb["bug_bash_suites"]["title"] == "Bug Bash"
     assert tc_bb["bug_bash_suites"]["chip"]["text"] == "Results Filled"
-    assert tc_bb["bug_bash_suites"]["broker"]["label"] == "Broker Test Plan ↗"
-    assert "planId=3848674" in tc_bb["bug_bash_suites"]["broker"]["url"]
-    assert tc_bb["bug_bash_suites"]["auth"]["label"] == "Auth Test Plan ↗"
-    assert "suiteId=3848787" in tc_bb["bug_bash_suites"]["auth"]["url"]
-    assert tc_bb["bug_bash_suites"]["chat"]["label"] == "💬 Teams Chat ↗"
-    assert "https://teams.microsoft.com/l/chat/19%3Ameeting_TESTCHAT%40thread.v2/0" in tc_bb["bug_bash_suites"]["chat"]["url"]
+    bb_lanes = tc_bb["bug_bash_suites"]["lanes"]
+    assert bb_lanes[0]["label"] == "Broker Test Plan ↗"
+    assert "planId=3848674" in bb_lanes[0]["url"]
+    assert bb_lanes[1]["label"] == "Auth Test Plan ↗"
+    assert "suiteId=3848787" in bb_lanes[1]["url"]
+    assert bb_lanes[2]["label"] == "💬 Teams Chat ↗"
+    assert "https://teams.microsoft.com/l/chat/19%3Ameeting_TESTCHAT%40thread.v2/0" in bb_lanes[2]["url"]
     assert "sub_links" not in tc_bb["bug_bash_suites"]
 
     p2 = next(p for p in snap["phases"] if p["id"] == "build_verify")
@@ -1152,7 +1156,7 @@ def test_board_snapshot_top_card_release_prs_tracks_open_and_merged():
         },
     ))
     snap = board_view.build_board_snapshot(Orchestrator(CONFIG, st, as_of=date(2026, 12, 14)))
-    card = snap["top_cards"]["release_prs"]
+    card = next(c for c in snap["top_cards"] if c["id"] == "release_prs")
     assert card["total"] == 4 and card["merged"] == 1 and card["open"] == 3
     assert card["chip"] == {"text": "1/4 Merged · 3 Open", "tone": "warn"}
     by_pair = {(i["repo"], i["kind"]): i for i in card["items"]}
@@ -1284,6 +1288,122 @@ def test_console_rpc_approve_gate_and_queue_auth_ui_enforce_review_hash_and_halt
                 tmp, "2026-12-07", CONFIG, "preflight", "notice",
                 approved=False, mcp_caller=lambda *_a: {"id": "unused"},
             )
+
+
+def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monkeypatch, tmp_path):
+    """`init_release` with `release_kind='hotfix'` never reads/writes Pipeline 3155,
+    projects target-specific `capabilities` & `top_cards` list, and exposes `hotfix_defaults`."""
+    from tools import checks, pipelines as P
+
+    def forbid_3155(*_a, **_kw):
+        raise AssertionError("Hotfix init must NEVER call Pipeline 3155!")
+
+    monkeypatch.setattr(checks, "read_pipeline_variable", forbid_3155)
+    monkeypatch.setattr(checks, "current_az_user", lambda: "owner@microsoft.com")
+    monkeypatch.setattr(
+        P,
+        "list_auth_release_branches",
+        lambda top=15, timeout=6: (
+            True,
+            [{"branch": "release/2026/11/11", "commit": "a" * 40, "url": "https://example.invalid/br"}],
+            "",
+        ),
+    )
+
+    runs_root = str(tmp_path)
+
+    # 1. Authenticator-only hotfix
+    r_auth = console_rpc.handle_rpc(
+        "init_release",
+        {
+            "release": "2026-12-16-hotfix-auth",
+            "ccd": "2026-12-16",
+            "release_kind": "hotfix",
+            "targets": ["authenticator"],
+            "source_branch": "release/2026/11/11",
+            "reconcile_ccd": True,  # must be ignored for hotfix
+            "auto_verify": False,
+        },
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert r_auth["ok"] is True
+    assert "reconcile_ccd" not in r_auth
+    s_auth = r_auth["snapshot"]
+    assert s_auth["release_kind"] == "hotfix"
+    assert s_auth["targets"] == ["authenticator"]
+    assert s_auth["hotfix"] == {"source_branch": "release/2026/11/11", "branch_date": "2026-12-16"}
+    assert s_auth["capabilities"] == {
+        "has_rc_report": True,
+        "has_rollout_report": True,
+        "can_change_ccd": False,
+    }
+    assert [c["id"] for c in s_auth["top_cards"]] == [
+        "hotfix_branches", "auth_build_ecs", "auth_ui_testing",
+        "sdk_versions", "release_prs", "play_rollout",
+    ]
+    assert [p["id"] for p in s_auth["phases"]] == [
+        "hotfix_prep", "build_verify", "finalize", "rollout_start", "monitor", "partner", "cleanup",
+    ]
+
+    # 2. SDK-only hotfix ([TODO] stub)
+    r_sdk = console_rpc.handle_rpc(
+        "init_release",
+        {
+            "release": "2026-12-16-hotfix-sdk",
+            "ccd": "2026-12-16",
+            "release_kind": "hotfix",
+            "targets": ["sdk"],
+            "auto_verify": False,
+        },
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert r_sdk["ok"] is True
+    s_sdk = r_sdk["snapshot"]
+    assert s_sdk["capabilities"] == {
+        "has_rc_report": False,
+        "has_rollout_report": False,
+        "can_change_ccd": False,
+    }
+    assert [c["id"] for c in s_sdk["top_cards"]] == ["sdk_hotfix_todo", "sdk_versions"]
+    assert [p["id"] for p in s_sdk["phases"]] == ["sdk_hotfix", "cleanup"]
+
+    # 3. Combined SDK + Authenticator hotfix
+    r_both = console_rpc.handle_rpc(
+        "init_release",
+        {
+            "release": "2026-12-16-hotfix-both",
+            "ccd": "2026-12-16",
+            "release_kind": "hotfix",
+            "targets": ["authenticator", "sdk"],
+            "source_branch": "release/2026/11/11",
+            "auto_verify": False,
+        },
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert r_both["ok"] is True
+    s_both = r_both["snapshot"]
+    assert s_both["targets"] == ["sdk", "authenticator"]
+    assert [c["id"] for c in s_both["top_cards"]] == [
+        "sdk_hotfix_todo", "hotfix_branches", "auth_build_ecs", "auth_ui_testing",
+        "sdk_versions", "release_prs", "play_rollout",
+    ]
+    assert [p["id"] for p in s_both["phases"]] == [
+        "sdk_hotfix", "hotfix_prep", "build_verify", "finalize",
+        "rollout_start", "monitor", "partner", "cleanup",
+    ]
+
+    # 4. list_releases returns release_kind, targets, and hotfix_defaults
+    listed = console_rpc.handle_rpc("list_releases", {}, runs_root=runs_root, config_path=CONFIG)
+    assert listed["ok"] is True
+    assert listed["hotfix_defaults"]["source_branch"] == "release/2026/11/11"
+    by_rid = {r["release_id"]: r for r in listed["releases"]}
+    assert by_rid["2026-12-16-hotfix-auth"]["release_kind"] == "hotfix"
+    assert by_rid["2026-12-16-hotfix-auth"]["targets"] == ["authenticator"]
+    assert by_rid["2026-12-16-hotfix-sdk"]["targets"] == ["sdk"]
+    assert by_rid["2026-12-16-hotfix-both"]["targets"] == ["sdk", "authenticator"]
 
 
 

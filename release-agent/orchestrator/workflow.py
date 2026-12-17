@@ -211,7 +211,6 @@ class PhaseDefinition:
     name: str
     execution: str
     anchor: Optional[str]
-    conditional: bool
     steps: tuple[StepDefinition, ...]
     raw: Mapping[str, Any]
     depends_on: tuple[str, ...] = ()
@@ -250,7 +249,7 @@ class WorkflowDefinition:
                 raw_phase,
                 {
                     "id", "name", "anchor", "available", "depends_on", "execution",
-                    "steps", "show_pipeline_runs", "conditional", "checklist_phase",
+                    "steps", "show_pipeline_runs", "checklist_phase",
                 },
                 f"phase {phase_id}",
             )
@@ -293,11 +292,6 @@ class WorkflowDefinition:
             ):
                 raise WorkflowConfigError(f"Phase {phase_id} has invalid depends_on.")
             phase_name = _required_name(raw_phase.get("name"), f"phase {phase_id}")
-            conditional = raw_phase.get("conditional", False)
-            if not isinstance(conditional, bool):
-                raise WorkflowConfigError(
-                    f"Phase {phase_id} conditional must be a boolean."
-                )
 
             raw_steps = raw_phase.get("steps")
             if not isinstance(raw_steps, list) or not raw_steps:
@@ -533,7 +527,6 @@ class WorkflowDefinition:
                     name=phase_name,
                     execution=execution,
                     anchor=anchor,
-                    conditional=conditional,
                     steps=tuple(steps),
                     raw=_freeze(raw_phase),
                     depends_on=tuple(phase_deps),

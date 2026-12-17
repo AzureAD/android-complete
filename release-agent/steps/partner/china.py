@@ -66,9 +66,11 @@ def compose_china_email(
     apks: list[dict[str, Any]],
     owner_name: str | None,
     subject_prefix: str = "",
+    release_kind: str = "monthly",
 ) -> tuple[str, str]:
     """Return `(subject, html_body)` for the CodeNGo China stores publishing email."""
-    subject = f"{subject_prefix}Microsoft Authenticator publish to Chinese Stores - {month_year} Release ({app_version})"
+    kind_label = "Hotfix Release" if release_kind == "hotfix" else "Release"
+    subject = f"{subject_prefix}Microsoft Authenticator publish to Chinese Stores - {month_year} {kind_label} ({app_version})"
     apk_rows = "".join(
         "<tr>"
         f"<td style=\"padding:6px 10px;border:1px solid #d0d5dd;font-family:Consolas,monospace;font-size:12px;\">{T.esc(a['name'])}</td>"
@@ -92,7 +94,7 @@ def compose_china_email(
         '<div style="font-family:Segoe UI,-apple-system,Arial,sans-serif;font-size:14px;color:#101828;line-height:1.5;">'
         "<p>Hello colleagues,</p>"
         f"<p>Here is the download link for the latest <b>Microsoft Authenticator Android</b> release "
-        f"(<code>{T.esc(app_version)}</code> — {T.esc(month_year)} Release):</p>"
+        f"(<code>{T.esc(app_version)}</code> — {T.esc(month_year)} {kind_label}):</p>"
         f'<p><a href="{T.esc(share_url)}" style="font-weight:700;color:#175cd3;">{T.esc(share_url)}</a></p>'
         f"{apk_table}"
         "<p><b>APK selection note:</b> Use <code>app-production-universal-release-signed.apk</code> for stores "

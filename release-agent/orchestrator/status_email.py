@@ -1279,8 +1279,10 @@ def send_partner_update_now(
     selection = orch.scheduling()
     phase_order = [p.id for p in orch.workflow.phases]
     frontier_id = selection.frontier.id if selection.frontier else "release"
+    has_sdk = "sdk" in (getattr(state, "targets", None) or ("sdk", "authenticator"))
     if (
-        frontier_id in ARE.AUTH_ROLLOUT_PHASES
+        not has_sdk
+        or frontier_id in ARE.AUTH_ROLLOUT_PHASES
         or frontier_id == "cleanup"
         or state.is_done("finalize", "final_status_email")
     ):

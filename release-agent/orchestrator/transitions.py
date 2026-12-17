@@ -1899,32 +1899,6 @@ class TransitionKernel:
             f"Release cancellation cleared — {reason.strip()}",
         )
 
-    def activate(self, phase_id: str) -> TransitionResult:
-        if rejected := self._invalid():
-            return rejected
-        phase = self.workflow.phase(phase_id)
-        if not phase:
-            return self._reject(f"No such phase: {phase_id}")
-        if not phase.conditional:
-            return self._reject(f"Phase is not conditional: {phase_id}")
-        if phase_id in self.state.active_conditionals:
-            return self._reject(f"Conditional phase is already active: {phase_id}")
-        affected = self.workflow.steps_from_phase(phase_id)
-        rejected = self._invalidate_steps(
-            affected,
-            reason=f"Conditional phase {phase_id} activated.",
-        )
-        if rejected:
-            return rejected
-        self.state.active_conditionals.append(phase_id)
-        return TransitionResult(
-            "ran",
-            f"Activated conditional phase: {phase_id}; invalidated "
-            f"{len(affected)} step(s) from that phase onward.",
-            changed=True,
-            affected=tuple(step.key for step in affected),
-        )
-
     def invalidate_dependents(
         self, phase_id: str, step_id: str, reason: str
     ) -> TransitionResult:

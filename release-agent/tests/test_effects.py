@@ -959,19 +959,25 @@ def test_non_auto_step_cannot_declare_auto_effect_mode():
 
 def test_every_implemented_auto_handler_declares_effect_policy():
     import steps
+    from orchestrator import workflow_composer
 
     with open(C.DEFAULT_CONFIG, encoding="utf-8") as handle:
-        workflow = WorkflowDefinition.compile(yaml.safe_load(handle))
+        raw_cfg = yaml.safe_load(handle)
+    workflow = WorkflowDefinition.compile(raw_cfg)
+    hotfix_wf = WorkflowDefinition.compile(
+        workflow_composer.compose_workflow(raw_cfg, release_kind="hotfix", targets=["sdk", "authenticator"])
+    )
     handlers = {
         key: module
         for key, module in steps.discover().items()
         if getattr(module, "KIND", None) in ("auto_step", "agent")
     }
-    declared = {
-        key: workflow.step(*key.split(".", 1)).effect_mode.value
-        for key in handlers
-        if workflow.step(*key.split(".", 1))
-    }
+    declared = {}
+    for wf in (workflow, hotfix_wf):
+        for key in handlers:
+            step_def = wf.step(*key.split(".", 1))
+            if step_def:
+                declared[key] = step_def.effect_mode.value
 
     assert set(declared) == set(handlers)
     assert {
@@ -982,9 +988,12 @@ def test_every_implemented_auto_handler_declares_effect_policy():
         "bug_bash.clone_plans_auth",
         "bug_bash.ui_test_status",
         "finalize.publish_notes_gate",
+        "finalize.cut_ri_branch",
+        "hotfix_prep.cut_branches",
         "rollout_start.tag_authenticator",
     }
     HandlerCatalog.compile(workflow, steps.get_step)
+    HandlerCatalog.compile(hotfix_wf, steps.get_step)
 
 
 @pytest.mark.parametrize("mode", ["idempotent", "transactional"])

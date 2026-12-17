@@ -28,6 +28,7 @@ COMMAND_MODULES = (
     CommandModule("lockdown"),
     CommandModule("step_action"),
     CommandModule("notice"),
+    CommandModule("hotfix_cmd", auto_writes=("trigger-auth-rc-build",)),
     CommandModule("localization", auto_writes=("launch-localization",)),
     CommandModule("rc_report"),
     CommandModule("telemetry_cmd"),

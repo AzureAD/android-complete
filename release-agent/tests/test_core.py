@@ -262,13 +262,10 @@ def test_full_flow_replay_completes():
             orch.complete_step(note="done (replay)")
         guard += 1
     assert orch.status_report()["status"] == "complete"
-    total = sum(len(p["steps"]) for p in orch.config["phases"] if not p.get("conditional"))
-    done = sum(1 for p in orch.config["phases"] if not p.get("conditional")
+    total = sum(len(p["steps"]) for p in orch.config["phases"])
+    done = sum(1 for p in orch.config["phases"]
                for s in p["steps"] if st.is_done(p["id"], s["id"]))
     assert done == total
-    assert all(not st.is_done(p["id"], s["id"])
-               for p in orch.config["phases"] if p.get("conditional")
-               for s in p["steps"])
 
 
 

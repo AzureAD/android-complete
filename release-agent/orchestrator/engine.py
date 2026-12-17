@@ -40,10 +40,11 @@ from .workflow import (
     normalize_workflow_config,
     workflow_fingerprint,
 )
+from . import workflow_composer
 import steps
 
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-_WORKFLOW_CACHE: dict[tuple[bytes, int], tuple[dict, WorkflowDefinition]] = {}
+_WORKFLOW_CACHE: dict[tuple[bytes, str, tuple[str, ...], int], tuple[dict, WorkflowDefinition]] = {}
 _YAML_FILE_CACHE: dict[tuple[str, int, int], object] = {}
 
 
@@ -80,19 +81,25 @@ class Orchestrator(StatusViewMixin):
                  automation_entries: Callable[[], list[dict]] | None = None):
         self.config_path = os.path.abspath(config_path)
         self._handler_resolver = handler_resolver if handler_resolver is not None else steps.get_step
+        self._release_kind = getattr(state, "release_kind", "monthly") or "monthly"
+        self._targets = tuple(getattr(state, "targets", None) or ("sdk", "authenticator"))
         with open(config_path, "rb") as fh:
             config_bytes = fh.read()
         self._config_file_hash = hashlib.sha256(config_bytes).digest()
-        wf_key = (self._config_file_hash, id(self._handler_resolver))
+        wf_key = (self._config_file_hash, self._release_kind, self._targets, id(self._handler_resolver))
         cached_wf = _WORKFLOW_CACHE.get(wf_key)
         if cached_wf is not None:
             norm_tpl, self.workflow = cached_wf
             self.config = deepcopy(norm_tpl)
             self.handlers = HandlerCatalog.compile(self.workflow, self._handler_resolver)
         else:
-            norm_tpl, self.workflow, self.handlers = self._compile_pass(
-                yaml.load(config_bytes, Loader=_YAML_LOADER)
+            raw_loaded = yaml.load(config_bytes, Loader=_YAML_LOADER)
+            composed_cfg = workflow_composer.compose_workflow(
+                raw_loaded,
+                release_kind=self._release_kind,
+                targets=self._targets,
             )
+            norm_tpl, self.workflow, self.handlers = self._compile_pass(composed_cfg)
             if len(_WORKFLOW_CACHE) > 256:
                 _WORKFLOW_CACHE.clear()
             _WORKFLOW_CACHE[wf_key] = (norm_tpl, self.workflow)
@@ -103,7 +110,11 @@ class Orchestrator(StatusViewMixin):
         if readiness_path is None:
             readiness_path = os.path.join(os.path.dirname(config_path), "readiness.yaml")
         if os.path.exists(readiness_path):
-            readiness_cfg = deepcopy(_load_yaml_file_cached(readiness_path))
+            readiness_cfg = workflow_composer.compose_readiness(
+                deepcopy(_load_yaml_file_cached(readiness_path)),
+                release_kind=self._release_kind,
+                targets=self._targets,
+            )
         self.readiness_path = os.path.abspath(readiness_path)
         self.state = state
         self._services = services
@@ -171,7 +182,12 @@ class Orchestrator(StatusViewMixin):
             config_bytes = fh.read()
         config_hash = hashlib.sha256(config_bytes).digest()
         if config_hash != self._config_file_hash:
-            disk_norm, disk_wf, disk_handlers = self._compile_pass(yaml.safe_load(config_bytes))
+            composed_disk = workflow_composer.compose_workflow(
+                yaml.safe_load(config_bytes),
+                release_kind=self._release_kind,
+                targets=self._targets,
+            )
+            disk_norm, disk_wf, disk_handlers = self._compile_pass(composed_disk)
             if disk_wf.fingerprint != self._config_file_fingerprint:
                 self.config = disk_norm
                 self.workflow, self.handlers = disk_wf, disk_handlers
@@ -409,16 +425,9 @@ class Orchestrator(StatusViewMixin):
             StepKind.ATTESTATION.value,
         )
 
-    # ---- state-machine traversal ----
-    def activate_conditional(self, phase_id: str) -> NextAction:
-        return self._next_from_transition(
-            self._transition_kernel().activate(phase_id)
-        )
-
     # ---- dispatch ----
     def _current_phase(self):
-        """The first included phase that still has incomplete steps (definition
-        order). Conditional phases are skipped unless activated."""
+        """The first phase that still has incomplete steps (definition order)."""
         phase = self.scheduling().frontier
         return phase.raw if phase else None
     def current_phase_id(self) -> Optional[str]:

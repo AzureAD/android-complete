@@ -357,25 +357,63 @@
       </div>
     </div>
 
-    <!-- Modal for Initializing a New Monthly Release -->
+    <!-- Modal for Initializing a New Monthly or Hotfix Release -->
     <div id="newReleaseModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-      <div class="modal-card" style="max-width:620px">
+      <div class="modal-card" style="max-width:640px">
         <div class="modal-header">
           <div>
             <span class="modal-subtitle">RELEASE ORCHESTRATOR · INIT</span>
-            <h3>Initialize Monthly Android Release</h3>
+            <h3 id="newReleaseModalTitle">Initialize Android Release</h3>
           </div>
           <div class="modal-header-actions">
             <button id="newReleaseCloseBtn" type="button" class="btn-icon" aria-label="Close">✕</button>
           </div>
         </div>
         <form id="newReleaseForm" class="modal-body" style="display:flex;flex-direction:column;gap:12px">
-          <div>
+          <div class="init-kind-switch" role="tablist" aria-label="Release type">
+            <button type="button" class="init-kind-btn active" data-init-kind="monthly" role="tab" aria-selected="true">
+              📅 Monthly Release
+            </button>
+            <button type="button" class="init-kind-btn" data-init-kind="hotfix" role="tab" aria-selected="false">
+              🔥 Hotfix Release
+            </button>
+          </div>
+
+          <div id="hotfixTargetsBox" class="hotfix-targets-box hidden">
+            <div class="field-label">Hotfix Targets (select one or both):</div>
+            <label class="hotfix-target-card">
+              <input type="checkbox" id="hotfixTargetSdk" value="sdk" />
+              <span class="hotfix-target-copy">
+                <span class="hotfix-target-head">
+                  <strong>SDK Libraries (<code>Broker / MSAL / Common</code>)</strong>
+                  <span class="mini-chip warn">TODO</span>
+                </span>
+                <span class="toolbar-hint">
+                  Scaffolds a <code>[TODO]</code> placeholder phase block on the board for manual <code>hot-fix.yml</code> SDK orchestration.
+                </span>
+              </span>
+            </label>
+            <label class="hotfix-target-card">
+              <input type="checkbox" id="hotfixTargetAuth" value="authenticator" checked />
+              <span class="hotfix-target-copy">
+                <span class="hotfix-target-head">
+                  <strong>Microsoft Authenticator (<code>com.azure.authenticator</code>)</strong>
+                  <span class="mini-chip ok">Ready</span>
+                </span>
+                <span class="toolbar-hint">
+                  Cuts <code>release/*</code> &amp; <code>working-release/*</code> via ADO Git API, runs <code>475778</code> + <code>444678</code> UI tests, Freeze PR, and Play Store staged rollout.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <div id="initCandidatesSection">
             <div class="field-label">Upcoming Releases (click to select, or pick a custom date below):</div>
             <div id="releaseCandidatesGrid" class="candidates-grid"></div>
           </div>
+
           <div>
-            <label class="field-label" for="initCcdInput">Code Complete Day — CCD (YYYY-MM-DD, also used as Release ID)</label>
+            <label id="initCcdLabel" class="field-label" for="initCcdInput">Code Complete Day — CCD (YYYY-MM-DD, also used as Release ID)</label>
             <div class="form-row" style="margin-top:0">
               <input
                 id="initCcdInput"
@@ -390,11 +428,28 @@
               <button id="initCcdPickerBtn" type="button" class="btn" title="Pick date from calendar" aria-label="Pick date from calendar">📅</button>
               <input id="initCcdDatePicker" type="date" tabindex="-1" aria-hidden="true" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px" />
             </div>
-            <div class="toolbar-hint" style="margin-top:4px">
+            <div id="initCcdHint" class="toolbar-hint" style="margin-top:4px">
               Owner and timezone are detected automatically. Any date in the current month or a future month is allowed.
             </div>
           </div>
-          <label style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--text-primary);cursor:pointer;padding:8px 10px;border-radius:8px;background:rgba(148,163,184,0.06);border:1px solid var(--border-subtle)">
+
+          <div id="hotfixBranchBox" class="hotfix-branch-box hidden">
+            <div>
+              <label class="field-label" for="initSourceBranchInput">Source Release Branch (<code>msazure/One</code> Authenticator)</label>
+              <input
+                id="initSourceBranchInput"
+                type="text"
+                class="input"
+                list="hotfixSourceBranchesList"
+                placeholder="release/YYYY/MM/DD (e.g. release/2026/11/11)"
+                autocomplete="off"
+              />
+              <datalist id="hotfixSourceBranchesList"></datalist>
+            </div>
+            <div id="hotfixBranchPreview" class="hotfix-preview-box"></div>
+          </div>
+
+          <label id="initReconcileCcdRow" style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--text-primary);cursor:pointer;padding:8px 10px;border-radius:8px;background:rgba(148,163,184,0.06);border:1px solid var(--border-subtle)">
             <input id="initReconcileCcdCheck" type="checkbox" checked style="margin-top:2px" />
             <span>
               <strong>Also reconcile ADO Pipeline 3155 override to this CCD</strong>

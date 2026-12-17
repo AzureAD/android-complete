@@ -16,7 +16,7 @@ def latest_rc_entry(pipeline_runs) -> dict:
 
 
 def assemble_rc_model(release, checker, orchestrator, mrwp, *, rc=None,
-                      id_source=None, io_problems=None, auth=None):
+                      id_source=None, io_problems=None, auth=None, include_sdk: bool = True):
     """The ONE canonical Phase-2 RC report model — built from already-resolved pieces,
     whether they came from LIVE reads (release_report) or the state snapshot
     (steps.build_verify.rc_report.rc_report_model). Both paths call this so they can never
@@ -45,41 +45,45 @@ def assemble_rc_model(release, checker, orchestrator, mrwp, *, rc=None,
                                   "tests_error": f"Invalid source category evidence: {exc}; refresh verification"}
     problems = []
 
-    if checker.get("error"):
-        problems.append(f"Checker: could not read runs ({checker['error']}).")
-    elif checker.get("fired") is False:
-        problems.append("Checker: no run has a succeeded 'Trigger Monthly Release' job "
-                        "(release not triggered yet, or before Code Complete Day).")
+    if include_sdk:
+        if checker.get("error"):
+            problems.append(f"Checker: could not read runs ({checker['error']}).")
+        elif checker.get("fired") is False:
+            problems.append("Checker: no run has a succeeded 'Trigger Monthly Release' job "
+                            "(release not triggered yet, or before Code Complete Day).")
 
-    o = orchestrator
-    if o.get("found") is False:
-        problems.append(f"Orchestrator: could not read runs ({o['error']})." if o.get("error")
-                        else f"Orchestrator: no run found for {release}.")
-    elif o.get("error"):
-        problems.append(f"Orchestrator: could not read stages ({o['error']}).")
-    elif o.get("failed_stages"):
-        problems.append("Orchestrator: pre-gate stage(s) not green: "
-                        + ", ".join(o["failed_stages"]) + ".")
+        o = orchestrator
+        if o.get("found") is False:
+            problems.append(f"Orchestrator: could not read runs ({o['error']})." if o.get("error")
+                            else f"Orchestrator: no run found for {release}.")
+        elif o.get("error"):
+            problems.append(f"Orchestrator: could not read stages ({o['error']}).")
+        elif o.get("failed_stages"):
+            problems.append("Orchestrator: pre-gate stage(s) not green: "
+                            + ", ".join(o["failed_stages"]) + ".")
 
     problems.extend(io_problems or [])
 
-    for provider in ("ECS", "Local"):
-        e = mrwp.get(provider)
-        if not e:
-            continue
-        if e.get("error"):
-            problems.append(f"MRWP {provider}: could not read stages ({e['error']}).")
-        elif e.get("complete") is False:
-            nv = ", ".join(n for n in (e.get("never_ran") or []) if n) or "(unknown)"
-            problems.append(f"MRWP {provider}: did NOT run to completion — never-ran: {nv}.")
-        if e.get("failed_suites_error"):
-            problems.append(f"MRWP {provider}: failure details unavailable "
-                            f"({e['failed_suites_error']}).")
-        if e.get("tests_error"):
-            problems.append(f"MRWP {provider}: test summary unavailable ({e['tests_error']}).")
+    if include_sdk:
+        for provider in ("ECS", "Local"):
+            e = mrwp.get(provider)
+            if not e:
+                continue
+            if e.get("error"):
+                problems.append(f"MRWP {provider}: could not read stages ({e['error']}).")
+            elif e.get("complete") is False:
+                nv = ", ".join(n for n in (e.get("never_ran") or []) if n) or "(unknown)"
+                problems.append(f"MRWP {provider}: did NOT run to completion — never-ran: {nv}.")
+            if e.get("failed_suites_error"):
+                problems.append(f"MRWP {provider}: failure details unavailable "
+                                f"({e['failed_suites_error']}).")
+            if e.get("tests_error"):
+                problems.append(f"MRWP {provider}: test summary unavailable ({e['tests_error']}).")
 
     model = {"release": release, "checker": checker, "orchestrator": orchestrator,
              "mrwp": mrwp, "problems": problems, "rc": rc}
+    if not include_sdk:
+        model["include_sdk"] = False
     if id_source is not None:
         model["mrwp_id_source"] = id_source
     if auth is not None:

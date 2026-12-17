@@ -45,7 +45,8 @@ EFFECT_MODE = "idempotent"
 EFFECT_RECOVERY = "frozen"
 
 def prepare_effect(context):
-    execution = context.evidence.step("rollout_start", ID).execution or {}
+    phase_id, _, step_id = (context.step_key or f"rollout_start.{ID}").partition(".")
+    execution = context.evidence.step(phase_id, step_id).execution or {}
     if isinstance(execution.get("effect_input"), dict):
         return dict(execution["effect_input"])
     fail = context.input("fail", MISSING)

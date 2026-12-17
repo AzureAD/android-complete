@@ -302,13 +302,18 @@ export function createAppServer({
     // POST /api/releases/init
     if (req.method === 'POST' && pathname === '/api/releases/init') {
       const body = await readJsonBody(req);
+      const releaseKind = body.release_kind || body.kind || undefined;
+      const targets = Array.isArray(body.targets) ? body.targets : undefined;
       const data = await releases.call('init_release', {
         release: body.release || undefined,
-        ccd: body.ccd || undefined,
+        ccd: body.ccd || body.date || undefined,
+        release_kind: releaseKind,
+        targets,
+        source_branch: body.source_branch || undefined,
         owner_email: body.owner_email || undefined,
         timezone: body.timezone || undefined,
         auto_verify: body.auto_verify !== false,
-        reconcile_ccd: Boolean(body.reconcile_ccd),
+        reconcile_ccd: releaseKind === 'hotfix' ? false : Boolean(body.reconcile_ccd),
       });
       return sendJson(res, data?.ok === false ? 400 : 200, {
         ...data,

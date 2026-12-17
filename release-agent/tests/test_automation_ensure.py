@@ -221,8 +221,6 @@ def test_ensure_obeys_release_and_worker_lifecycle(tmp_path, capsys, state_kind)
     if state_kind == "objective_complete":
         orch = Orchestrator(CONFIG, state, step_defaults={})
         for phase in orch.config["phases"]:
-            if phase.get("conditional"):
-                continue
             for step in phase["steps"]:
                 state.set_step(phase["id"], step["id"], StepState(status="done"))
                 if step.get("kind") == "approval_gate":

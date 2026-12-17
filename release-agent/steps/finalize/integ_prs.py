@@ -83,7 +83,18 @@ REPO_ORDER = ["common", "msal", "broker", "authenticator"]
 # --------------------------------------------------------------------------- helpers
 def _selected_repos(context):
     sel = context.input("repos", MISSING)
-    keys = list(sel) if sel is not MISSING and sel else REPO_ORDER
+    if sel is not MISSING and sel:
+        keys = list(sel)
+    else:
+        targets = getattr(context.release, "targets", None)
+        if targets is not None:
+            keys = []
+            if "sdk" in targets:
+                keys.extend(["common", "msal", "broker"])
+            if "authenticator" in targets:
+                keys.append("authenticator")
+        else:
+            keys = list(REPO_ORDER)
     return [k for k in REPO_ORDER if k in keys]
 
 def _versions(context):

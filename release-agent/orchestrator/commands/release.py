@@ -3,46 +3,107 @@ done, skip, complete-manually, halt, resume."""
 from __future__ import annotations
 import json as _json
 import os
+import re as _re
 
 from orchestrator.state import ReleaseState
-from orchestrator import discovery, render, schedule
+from orchestrator import discovery, render, schedule, workflow_composer
 from orchestrator import cli_common as C
 from orchestrator.dispatch import decorate_handoff_contract
-from tools import checks
+from tools import checks, pipelines as P
+
+_SAFE_RELEASE_SLUG = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def cmd_init(args):
-    explicit_ccd = getattr(args, "ccd", None)
+    release_kind = str(getattr(args, "kind", None) or "monthly").strip().lower()
+    raw_targets = getattr(args, "targets", None)
+    try:
+        targets = workflow_composer.normalize_targets(raw_targets, release_kind=release_kind)
+    except ValueError as exc:
+        if getattr(args, "json", False):
+            print(_json.dumps({"initialized": False, "release_id": getattr(args, "release", None),
+                               "error": str(exc)}, indent=2))
+        else:
+            print(str(exc))
+        return 1
+
+    explicit_ccd = getattr(args, "ccd", None) or getattr(args, "date", None)
     chosen_ccd = None
-    if explicit_ccd:
-        as_of = C.parse_as_of(args) or schedule.today()
-        chosen_ccd, err = schedule.validate_custom_release_date(explicit_ccd, as_of=as_of)
-        if err:
-            if getattr(args, "json", False):
-                print(_json.dumps({"initialized": False, "release_id": getattr(args, "release", None),
-                                   "error": err}, indent=2))
-            else:
-                print(err)
-            return 1
-        expected_month_rid = f"{chosen_ccd.year:04d}-{chosen_ccd.month:02d}"
-        expected_date_rid = chosen_ccd.isoformat()
+    source_branch = None
+
+    if release_kind == "hotfix":
+        tz_hint = getattr(args, "timezone", None) or schedule.detect_local_tz()
+        if explicit_ccd:
+            chosen_ccd = schedule.parse_date(str(explicit_ccd).strip())
+            if chosen_ccd is None:
+                err = f"Invalid hotfix date {explicit_ccd!r}; expected YYYY-MM-DD."
+                if getattr(args, "json", False):
+                    print(_json.dumps({"initialized": False, "release_id": getattr(args, "release", None),
+                                       "error": err}, indent=2))
+                else:
+                    print(err)
+                return 1
+        else:
+            as_of = C.parse_as_of(args)
+            chosen_ccd = as_of or schedule.now_local(schedule.get_tz(tz_hint)).date()
         if not getattr(args, "release", None):
-            args.release = expected_month_rid
-        elif args.release not in (expected_month_rid, expected_date_rid):
-            msg = (f"Release id '{args.release}' does not match elected release date {expected_date_rid} "
-                   f"(expected --release {expected_date_rid} or {expected_month_rid}).")
+            args.release = f"{chosen_ccd.isoformat()}-hotfix"
+        elif not _SAFE_RELEASE_SLUG.fullmatch(str(args.release)):
+            msg = f"Invalid release id {args.release!r}; expected letters, digits, '.', '_' or '-'."
             if getattr(args, "json", False):
                 print(_json.dumps({"initialized": False, "release_id": args.release, "error": msg}, indent=2))
             else:
                 print(msg)
             return 1
-    elif not getattr(args, "release", None):
-        msg = "Provide --release <YYYY-MM> or --ccd <YYYY-MM-DD>."
-        if getattr(args, "json", False):
-            print(_json.dumps({"initialized": False, "release_id": None, "error": msg}, indent=2))
-        else:
-            print(msg)
-        return 1
+        if "authenticator" in targets:
+            sb = str(getattr(args, "source_branch", None) or "").strip()
+            if sb.startswith("refs/heads/"):
+                sb = sb[len("refs/heads/"):]
+            if not sb:
+                ok_b, branches, det_b = P.list_auth_release_branches(top=5, timeout=15)
+                if ok_b and branches:
+                    sb = str(branches[0].get("branch") or "").strip()
+                else:
+                    err = (
+                        "Authenticator hotfix requires `--source-branch <release/YYYY/MM/DD>` "
+                        f"(auto-discovery failed: {det_b or 'no release/* branches found'})."
+                    )
+                    if getattr(args, "json", False):
+                        print(_json.dumps({"initialized": False, "release_id": args.release, "error": err}, indent=2))
+                    else:
+                        print(err)
+                    return 1
+            source_branch = sb
+    else:
+        if explicit_ccd:
+            as_of = C.parse_as_of(args) or schedule.today()
+            chosen_ccd, err = schedule.validate_custom_release_date(explicit_ccd, as_of=as_of)
+            if err:
+                if getattr(args, "json", False):
+                    print(_json.dumps({"initialized": False, "release_id": getattr(args, "release", None),
+                                       "error": err}, indent=2))
+                else:
+                    print(err)
+                return 1
+            expected_month_rid = f"{chosen_ccd.year:04d}-{chosen_ccd.month:02d}"
+            expected_date_rid = chosen_ccd.isoformat()
+            if not getattr(args, "release", None):
+                args.release = expected_month_rid
+            elif args.release not in (expected_month_rid, expected_date_rid):
+                msg = (f"Release id '{args.release}' does not match elected release date {expected_date_rid} "
+                       f"(expected --release {expected_date_rid} or {expected_month_rid}).")
+                if getattr(args, "json", False):
+                    print(_json.dumps({"initialized": False, "release_id": args.release, "error": msg}, indent=2))
+                else:
+                    print(msg)
+                return 1
+        elif not getattr(args, "release", None):
+            msg = "Provide --release <YYYY-MM> or --ccd <YYYY-MM-DD>."
+            if getattr(args, "json", False):
+                print(_json.dumps({"initialized": False, "release_id": None, "error": msg}, indent=2))
+            else:
+                print(msg)
+            return 1
 
     sp = C.state_path(args.runs_root, args.release)
     if os.path.exists(sp):
@@ -53,7 +114,11 @@ def cmd_init(args):
         else:
             print(message)
         return 1
-    st = ReleaseState(release_id=args.release)
+    st = ReleaseState(
+        release_id=args.release,
+        release_kind=release_kind,
+        targets=list(targets),
+    )
 
     # Release owner (the engineer running this release) — release metadata.
     # Priority: explicit --owner-email (skill can pass the richer profile) then
@@ -70,27 +135,42 @@ def cmd_init(args):
     st.timezone = (getattr(args, "timezone", None) or schedule.detect_local_tz())
     tz_note = "" if st.timezone else "  (couldn't detect — using default)"
 
-    # CCD is canonically the 2nd Wednesday unless an explicit --ccd was elected at init.
-    # We still READ the pipeline override, without silently adopting a differing date.
-    src = C.ccd_source()
-    override, note = None, ""
-    if src.get("pipeline_id"):
-        ok, val, detail = checks.read_pipeline_variable(
-            src["org"], src["project"], src["pipeline_id"], src["override_variable"])
-        if ok:
-            override = val
+    elected, conflict, note = None, None, ""
+    if release_kind == "hotfix":
+        # Hotfix releases NEVER touch SDK Pipeline 3155 (Code Complete Calendar Checker).
+        elected = chosen_ccd
+        st.ccd = chosen_ccd.isoformat()
+        st.ccd_source = "manual"
+        st.ccd_conflict = None
+        if "authenticator" in targets:
+            st.hotfix = {
+                "source_branch": source_branch,
+                "branch_date": chosen_ccd.isoformat(),
+            }
         else:
-            note = f"  (couldn't read pipeline override: {detail})"
-    try:
-        default_wed = schedule.default_ccd(args.release)
-        elected = chosen_ccd or default_wed
-        st.ccd = elected.isoformat()
-        st.ccd_source = "default" if elected == default_wed else "manual"
-        conflict = schedule.pipeline_conflict(args.release, override, st.ccd)
-        st.ccd_conflict = conflict.isoformat() if conflict else None
-    except (ValueError, IndexError):
-        elected, conflict = None, None
-        note = "  (release id isn't YYYY-MM — CCD not set; use set-ccd)"
+            st.hotfix = {"branch_date": chosen_ccd.isoformat()}
+    else:
+        # CCD is canonically the 2nd Wednesday unless an explicit --ccd was elected at init.
+        # We still READ the pipeline override, without silently adopting a differing date.
+        src = C.ccd_source()
+        override = None
+        if src.get("pipeline_id"):
+            ok, val, detail = checks.read_pipeline_variable(
+                src["org"], src["project"], src["pipeline_id"], src["override_variable"])
+            if ok:
+                override = val
+            else:
+                note = f"  (couldn't read pipeline override: {detail})"
+        try:
+            default_wed = schedule.default_ccd(args.release)
+            elected = chosen_ccd or default_wed
+            st.ccd = elected.isoformat()
+            st.ccd_source = "default" if elected == default_wed else "manual"
+            conflict = schedule.pipeline_conflict(args.release, override, st.ccd)
+            st.ccd_conflict = conflict.isoformat() if conflict else None
+        except (ValueError, IndexError):
+            elected, conflict = None, None
+            note = "  (release id isn't YYYY-MM — CCD not set; use set-ccd)"
     # Release label directly matches the calendar month of the elected release date (no +1 offset).
     st.target_month = schedule.default_target_month(args.release, st.ccd)
     from orchestrator.engine import Orchestrator
@@ -101,6 +181,7 @@ def cmd_init(args):
 
     C.elog(args.runs_root, args.release).log(
         "release_started", forced=bool(args.force),
+        release_kind=st.release_kind, targets=list(st.targets),
         ccd=st.ccd, ccd_source=st.ccd_source, ccd_conflict=st.ccd_conflict,
         owner=st.owner_email, timezone=st.timezone)
     checklist_command = f"checklist --release {args.release} --attest-prompt --json"
@@ -115,6 +196,9 @@ def cmd_init(args):
         init_payload = {
             "status": "done", "summary": "Release context initialized; no phase work or approval has run.",
             "initialized": True, "release_id": st.release_id, "state_path": sp,
+            "release_kind": st.release_kind,
+            "targets": list(st.targets),
+            "hotfix": st.hotfix,
             "active_profile": initialized_report.get("active_profile"),
             "step_defaults_keys": initialized_report.get("step_defaults_keys", []),
             "owner_email": st.owner_email, "owner_name": st.owner_name,
@@ -122,7 +206,10 @@ def cmd_init(args):
             "ccd": st.ccd, "ccd_source": st.ccd_source, "ccd_conflict": st.ccd_conflict,
             "target_month": st.target_month,
             "target_month_label": schedule.target_month_label(st),
-            "phase0_open": schedule.anchor_date(elected, "CCD-7").isoformat() if elected else None,
+            "phase0_open": (
+                None if release_kind == "hotfix"
+                else (schedule.anchor_date(elected, "CCD-7").isoformat() if elected else None)
+            ),
             "readiness_signed": orch.gate.signed,
             "readiness_dispatch": orch.gate.checklist()["dispatch"],
             "next_action": initialized_report["work_dispatch"]["next_action"],
@@ -477,9 +564,17 @@ def register(sub):
 
     i = sub.add_parser("init", help="Start a new release run")
     i.add_argument("--release", required=False, default=None,
-                   help="Release month as YYYY-MM (derived automatically when --ccd is provided)")
+                   help="Release ID (YYYY-MM / YYYY-MM-DD for monthly, or YYYY-MM-DD-hotfix / slug for hotfix)")
+    i.add_argument("--kind", choices=("monthly", "hotfix"), default="monthly",
+                   help="Release kind: 'monthly' (default) or 'hotfix'")
+    i.add_argument("--target", action="append", dest="targets", choices=("sdk", "authenticator"), default=None,
+                   help="Release target (repeatable): 'sdk' and/or 'authenticator'")
+    i.add_argument("--source-branch", dest="source_branch", default=None,
+                   help="Source Authenticator release branch for hotfix (e.g. release/2026/11/11; auto-discovered if omitted)")
     i.add_argument("--ccd", default=None,
-                   help="Elected release/Code Complete Date as YYYY-MM-DD (default: 2nd Wednesday of --release)")
+                   help="Elected release/Code Complete Date as YYYY-MM-DD (default: 2nd Wednesday for monthly; today for hotfix)")
+    i.add_argument("--date", default=None,
+                   help="Alias for --ccd when initializing a hotfix (YYYY-MM-DD)")
     i.add_argument("--as-of", dest="as_of", default="",
                    help="Simulated clock YYYY-MM-DD for date validation (default: today)")
     i.add_argument("--json", action="store_true",

@@ -2783,6 +2783,108 @@ a.mini-chip:hover {
 }
 
 /* Candidates Grid in New Release Modal */
+.init-kind-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+}
+
+.init-kind-btn {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.init-kind-btn:hover {
+  color: var(--text-primary);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.init-kind-btn.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+}
+
+.init-kind-btn.active[data-init-kind='hotfix'] {
+  background: rgba(249, 115, 22, 0.18);
+  border-color: rgba(251, 146, 60, 0.6);
+  color: #ffedd5;
+}
+
+.hotfix-targets-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hotfix-target-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.hotfix-target-card:hover {
+  border-color: var(--accent);
+}
+
+.hotfix-target-card input {
+  margin-top: 3px;
+  accent-color: #f97316;
+}
+
+.hotfix-target-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.hotfix-target-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hotfix-branch-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hotfix-preview-box {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.badge.hotfix {
+  background: rgba(249, 115, 22, 0.18);
+  border-color: rgba(251, 146, 60, 0.55);
+  color: #fdba74;
+}
+
 .candidates-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -38,19 +38,6 @@ def _config():
                     },
                 ],
             },
-            {
-                "id": "hotfix",
-                "name": "Hotfix",
-                "conditional": True,
-                "steps": [
-                    {
-                        "id": "patch",
-                        "name": "Patch",
-                        "kind": "auto",
-                        "owner": "agent",
-                    },
-                ],
-            },
         ],
     }
 
@@ -84,7 +71,7 @@ def test_compile_classifies_steps_and_builds_indexes():
     assert workflow.phase("build").execution == "parallel"
     assert workflow.step("build", "compile").kind == StepKind.AUTO
     assert workflow.step("build", "approve").kind == StepKind.APPROVAL_GATE
-    assert workflow.step("hotfix", "patch").key == "hotfix.patch"
+    assert workflow.step("build", "approve").key == "build.approve"
 
 
 @pytest.mark.parametrize(
@@ -146,8 +133,8 @@ def test_compile_classifies_steps_and_builds_indexes():
             "gate contradicts",
         ),
         (
-            lambda cfg: cfg["phases"][1].update(conditional="false"),
-            "conditional must be a boolean",
+            lambda cfg: cfg["phases"][0].update(conditional=True),
+            r"Unknown phase build field\(s\): conditional",
         ),
         (
             lambda cfg: cfg["phases"][0]["steps"][0].update(depends_on=""),
@@ -436,35 +423,6 @@ def test_denied_gate_report_preserves_reason_and_blocked_step(tmp_path):
     status = render.status_view(report).lower()
     assert "gate denied" in status
     assert "quality evidence is incomplete" in status
-
-
-def test_conditional_activation_reopens_projected_complete_release():
-    state = ReleaseState(release_id="2026-09")
-    state.set_step("build", "compile", StepState(status="done"))
-    state.set_step("build", "approve", StepState(status="done"))
-    state.gate_decisions = [{"step": "build.approve", "decision": "approved"}]
-    assert _projection(_config(), state).release_status() == "complete"
-
-    state.active_conditionals.append("hotfix")
-    projection = _projection(_config(), state)
-    assert projection.frontier_phase().id == "hotfix"
-    assert projection.release_status() == "running"
-
-
-def test_delivery_scope_uses_projected_conditional_activation(tmp_path):
-    import yaml
-    from orchestrator import delivery
-
-    config_path = tmp_path / "phases.yaml"
-    config_path.write_text(yaml.safe_dump(_runtime_config()), encoding="utf-8")
-    state = ReleaseState(release_id="2026-09")
-    state.set_step("build", "compile", StepState(status="done"))
-    state.set_step("build", "approve", StepState(status="done"))
-    state.gate_decisions = [{"step": "build.approve", "decision": "approved"}]
-    state.active_conditionals.append("hotfix")
-    orch = Orchestrator(str(config_path), state, step_defaults={})
-    assert orch._projection().release_status() == "awaiting_action"
-    assert delivery.scope_reason(orch, {"kind": "release"}) == ""
 
 
 def test_status_report_uses_projection_without_mutating_legacy_state(tmp_path):

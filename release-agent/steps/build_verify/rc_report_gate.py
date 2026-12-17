@@ -18,10 +18,13 @@ EVICT_DATA_KEYS = ("ai_diagnosis",)
 
 
 def _skipped_legs(state) -> set[str]:
-    bv = (getattr(state, "steps", None) or {}).get("build_verify") or {}
     skipped: set[str] = set()
+    targets = getattr(state, "targets", None)
+    if targets is not None and "sdk" not in targets:
+        skipped.update({"mrwp_ecs", "mrwp_local"})
+    raw_steps = getattr(state, "steps", None) or {}
     for sid in ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui"):
-        rec = bv.get(sid)
+        rec = raw_steps.get(f"build_verify.{sid}")
         status = rec.get("status") if isinstance(rec, dict) else getattr(rec, "status", None)
         if status == "skipped":
             skipped.add(sid)

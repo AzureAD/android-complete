@@ -76,6 +76,7 @@ def production_services(*, status_email=None, status_recipients=None):
             PR.gh_release_exists, PR.broker_change_list, OA.ahead_behind,
             OA.find_open_pr, OA.read_text, C.wiki_page_exists, C.fetch_cg_alerts,
             PR.gh_pr_merge_state, PR.az_pr_merge_state, PR.repo_change_list,
+            P.inspect_auth_branch_refs, P.list_auth_release_branches,
         ),
         TestPlanReads(
             B.prepare_source, T.find_auth_query_suite, T.validate_auth_query_suite,
@@ -157,6 +158,7 @@ def production_effects(capabilities: WriteCapabilities, *, validate, committer, 
     ports = {
         WriteOperation.ONEAUTH_WRITE_ACCESS: checks.oneauth_write_access,
         WriteOperation.CREATE_LIGHTWEIGHT_TAG: pipelines.create_lightweight_tag,
+        WriteOperation.CREATE_AUTH_BRANCH_REFS: pipelines.create_auth_branch_refs,
         WriteOperation.ENSURE_BROKER_PLAN: ensure,
         WriteOperation.CREATE_AUTH_QUERY_SUITE: testplans.create_auth_query_suite,
         WriteOperation.CREATE_AUTH_SUITE: testplans.create_auth_suite,

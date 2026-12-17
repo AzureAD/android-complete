@@ -46,7 +46,8 @@ def prepare_effect(context):
         layout = test_layout
     if layout not in (A.LAYOUT, A.MONTHLY_LAYOUT):
         return Blocked("Unknown Authenticator layout.")
-    execution = context.evidence.step("bug_bash", ID).execution or {}
+    phase_id, _, step_id = (context.step_key or f"bug_bash.{ID}").partition(".")
+    execution = context.evidence.step(phase_id, step_id).execution or {}
     if isinstance(execution.get("effect_input"), dict):
         if (layout == A.MONTHLY_LAYOUT
                 and execution["effect_input"].get("layout") != "auth-manual-automated-monthly-v2"):
@@ -77,7 +78,7 @@ def prepare_effect(context):
         "parent_suite_id": T.AUTH_ROOT_SUITE,
         "name": name,
     }
-    data = context.evidence.step("bug_bash", ID).data or {}
+    data = context.evidence.step(phase_id, step_id).data or {}
     from . import auth_categories
     try:
         categories = A.is_partition(data)

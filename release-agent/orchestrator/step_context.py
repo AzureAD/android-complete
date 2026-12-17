@@ -61,9 +61,14 @@ class ReleaseView:
     owner_name: str | None
     timezone: str | None
     versions: Mapping = field(default_factory=FrozenDict)
+    release_kind: str = "monthly"
+    targets: tuple = ("sdk", "authenticator")
+    hotfix: Mapping | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "versions", freeze(dict(self.versions)))
+        object.__setattr__(self, "targets", tuple(self.targets) if self.targets is not None else ("sdk", "authenticator"))
+        object.__setattr__(self, "hotfix", freeze(dict(self.hotfix)) if isinstance(self.hotfix, Mapping) else None)
 
 
 @dataclass(frozen=True)

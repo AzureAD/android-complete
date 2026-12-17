@@ -191,10 +191,7 @@ def _step_friendly_names(orch) -> dict[str, str]:
 def capture_snapshot(orch) -> dict[str, Any]:
     selection = orch.scheduling()
     frontier = selection.frontier
-    included_steps = [
-        item for item in selection.steps
-        if selection.phase(item.definition.phase_id).included
-    ]
+    included_steps = list(selection.steps)
     done = sum(1 for item in included_steps if item.complete)
     total = len(included_steps)
     if not orch.gate.signed:
@@ -580,7 +577,8 @@ def detect_external_cutoff(orch) -> Optional[str]:
         ):
             return f"CCD 11:00 PM branch cut ({ccd_date.isoformat()} 23:00)"
 
-    rollout_done = selection.phase("rollout_start").complete if orch.workflow.phase("rollout_start") else True
+    rollout_phase = selection.find_phase("rollout_start")
+    rollout_done = rollout_phase.complete if rollout_phase else True
     if not rollout_done:
         lockdown_data = orch.state.get_step("preflight", "lockdown").data or {}
         candidates: list[date] = []
@@ -1390,7 +1388,8 @@ def _pending_bake_ai_targets(orch) -> list[dict[str, Any]]:
         return []
     selection = orch.scheduling()
     frontier = selection.frontier
-    if frontier is None or frontier.id != "monitor" or not selection.phase("monitor").due:
+    monitor_phase = selection.find_phase("monitor")
+    if frontier is None or frontier.id != "monitor" or not monitor_phase or not monitor_phase.due:
         return []
     today_local = orch.now_local.date().isoformat()
     is_biz_day = orch.now_local.weekday() < 5

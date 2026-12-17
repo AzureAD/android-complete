@@ -15,15 +15,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from orchestrator.authority import PipelineScope, PipelineSlot
-from orchestrator.evidence import PipelineEvidence
+from orchestrator.authority import PipelineScope, PipelineSlot, VersionEvidence
+from orchestrator.evidence import PipelineEvidence, ReleaseVersions
 from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import MISSING, StepContext, thaw
 from steps.build_verify._common import latest_rc, stash_auth, valid_counts, valid_id
 from tools import pipelines as P
 from tools.pipelines import AUTH_ORG, AUTH_PROJECT, AUTH_UI_PASS_THRESHOLD, AUTH_UI_SUITES
 
-EVIDENCE = (PipelineScope(PipelineSlot.AUTH),)
+EVIDENCE = (PipelineScope(PipelineSlot.AUTH), VersionEvidence(keys=("broker", "common", "msal"), fallback=True))
 ID = "auth_ecs"
 KIND = "auto_step"
 NAME = 'Verify Authenticator ECS APK build'
@@ -174,11 +174,22 @@ def verify_auth_ecs(context):
                                f"release ({detail}). Verify the auth working-branch was cut.")
     build_id = ab.get("build_id")
     rc_in = context.input("rc", MISSING)
+    has_sdk = "sdk" in (getattr(context.release, "targets", None) or ("sdk", "authenticator"))
     if param_bid:
         rc_num = latest_rc(context).get("rc") or ab.get("rc") or 1
     else:
         rc_num = rc_in if rc_in is not MISSING else ab.get("rc")
+        if not valid_id(rc_num) and not has_sdk:
+            rc_num = latest_rc(context).get("rc") or 1
     links = [{"name": f"{label} build", "url": auth_build_url(build_id)}]
+
+    pinned = ab.get("pinned_versions") if isinstance(ab.get("pinned_versions"), dict) else {}
+    cur_versions = getattr(context.release, "versions", None) or {}
+    version_updates = {}
+    for k in ("broker", "common", "msal"):
+        if pinned.get(k) and not cur_versions.get(k):
+            version_updates[k] = str(pinned[k]).strip()
+    ver_ev = (ReleaseVersions(version_updates),) if version_updates else ()
 
     status, result = ab.get("status"), ab.get("result")
     if not valid_id(build_id) or not valid_id(rc_num) or status is None:
@@ -218,7 +229,7 @@ def verify_auth_ecs(context):
         return Done(
             f"{label} APK build {build_id} completed but did not succeed (result: {result}) — "
             f"recorded for the RC report (no UI-test data). The report decides go/hold.",
-            links=links, updates=(evidence,))
+            links=links, updates=(evidence, *ver_ev))
 
     # Preserve an already-captured UI-test snapshot only if it belongs to this exact APK build.
     preserved_test = None
@@ -238,7 +249,7 @@ def verify_auth_ecs(context):
     return Done(
         f"{label} APK build {build_id} completed ({result}, {vtag}) — recorded in rcs[RC{rc_num}].auth.build; "
         f"`telemetry_verify` and `auth_ecs_ui` are ready.",
-        links=links, updates=(evidence,))
+        links=links, updates=(evidence, *ver_ev))
 
 
 def build(context: StepContext):

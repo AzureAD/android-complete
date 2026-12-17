@@ -1,0 +1,391 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+"""End-to-end unit tests for Authenticator Hotfix steps, tools, RC report, and target-aware reuse."""
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from orchestrator import cli_common as C, environment as env_mod
+from orchestrator.commands import hotfix_cmd
+from orchestrator.engine import Orchestrator
+from orchestrator.outcomes import Blocked, Done, NeedsSkill
+from orchestrator.services import EffectServices, RepositoryReads, Services
+from orchestrator.state import ReleaseState, StepState
+from steps.build_verify import auth_ecs, rc_report, rc_report_gate, rc_report_generate
+from steps.finalize import cut_ri_branch, integ_prs
+from steps.hotfix_prep import cut_branches, trigger_rc_build
+from steps.rollout_start import wiki_payload
+from tools import pipelines as P
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG = os.path.join(ROOT, "config", "phases.yaml")
+
+SHA_SRC = "a" * 40
+SHA_PATCH = "b" * 40
+SHA_OTHER = "c" * 40
+
+
+def _signed_hotfix_state(release_id="2026-12-16-hotfix", *, branch_date="2026-12-16", source_branch="release/2026/11/11"):
+    from orchestrator import m365_capabilities as M
+
+    st = ReleaseState(
+        release_id=release_id,
+        ccd=branch_date,
+        target_month="2026-12",
+        owner_email="owner@microsoft.com",
+        owner_name="Release Owner",
+        timezone="America/Los_Angeles",
+        release_kind="hotfix",
+        targets=["authenticator"],
+        hotfix={"source_branch": source_branch, "branch_date": branch_date},
+    )
+    st._checkpoint = lambda: None
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    chk = orch.gate.checklist()
+    for it in chk["items"]:
+        iid = it["id"]
+        if it.get("verify") == "auto":
+            extra = {"capability_binding": M.binding(st)} if iid == "m365_access" else {}
+            st.readiness_items[iid] = {
+                "status": "pass",
+                "message": "ok",
+                "at": "2026-12-16T00:00:00+00:00",
+                **extra,
+            }
+    orch.gate.sign([it["id"] for it in chk["attest_items"]], note="confirmed")
+    return st
+
+
+# --------------------------------------------------------------------------- cut_branches tests
+
+def test_cut_branches_happy_path_and_sets_authenticator_version(monkeypatch):
+    st = _signed_hotfix_state()
+    created_calls: list[tuple[list[str], str]] = []
+    refs_state = {
+        "release/2026/11/11": SHA_SRC,
+        "release/2026/12/16": None,
+        "working-release/2026/12/16": None,
+    }
+
+    def fake_inspect(names):
+        return (True, {n: refs_state.get(n) for n in names}, "")
+
+    def fake_create(branches, commit):
+        created_calls.append((list(branches), commit))
+        for b in branches:
+            refs_state[b] = commit
+        return (True, {"branches": {b: commit for b in branches}, "commit": commit}, "")
+
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
+    monkeypatch.setattr(P, "inspect_auth_branch_refs", fake_inspect)
+    monkeypatch.setattr(P, "create_auth_branch_refs", fake_create)
+
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    action = orch.step_once()
+    assert action.kind == "ran" and action.step == "cut_branches"
+    assert created_calls == [(["release/2026/12/16", "working-release/2026/12/16"], SHA_SRC)]
+    assert st.versions["authenticator"] == "release/2026/12/16"
+    rec = st.get_step("hotfix_prep", "cut_branches")
+    assert rec.status == "done"
+    assert rec.data["creation"]["status"] == "created"
+
+
+def test_cut_branches_blocks_on_preexisting_branch_collision(monkeypatch):
+    st = _signed_hotfix_state()
+    created_calls: list = []
+
+    def fake_inspect(names):
+        return (
+            True,
+            {
+                "release/2026/11/11": SHA_SRC,
+                "release/2026/12/16": SHA_OTHER,
+                "working-release/2026/12/16": None,
+            },
+            "",
+        )
+
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
+    monkeypatch.setattr(P, "inspect_auth_branch_refs", fake_inspect)
+    monkeypatch.setattr(P, "create_auth_branch_refs", lambda *a: created_calls.append(a) or (True, {}, ""))
+
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    action = orch.step_once()
+    assert "already exist" in action.message
+    assert created_calls == []
+    rec = st.get_step("hotfix_prep", "cut_branches")
+    assert rec.status == "blocked"
+    assert any("release%2F2026%2F12%2F16" in l["url"] for l in rec.links)
+
+
+def test_cut_branches_enforces_test_profile_write_guard(monkeypatch):
+    st = _signed_hotfix_state()
+    created_calls: list = []
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: False)
+    monkeypatch.setattr(env_mod, "active_profile_name", lambda *_a, **_kw: "test")
+    monkeypatch.setattr(
+        P,
+        "inspect_auth_branch_refs",
+        lambda names: (True, {"release/2026/11/11": SHA_SRC, "release/2026/12/16": None, "working-release/2026/12/16": None}, ""),
+    )
+    monkeypatch.setattr(P, "create_auth_branch_refs", lambda *a: created_calls.append(a) or (True, {}, ""))
+
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    action = orch.step_once()
+    assert st.get_step("hotfix_prep", "cut_branches").status == "blocked"
+    assert "active_profile is 'test'" in action.message
+    assert created_calls == []
+
+
+def test_cut_branches_crash_recovery_is_idempotent(monkeypatch):
+    """If the process crashed right after ADO created both refs (checkpoint status='creating'),
+    reconcile verifies both refs point at `source_commit` and completes without recreating."""
+    st = _signed_hotfix_state()
+    create_calls = 0
+
+    def fake_create_crash(branches, commit):
+        nonlocal create_calls
+        create_calls += 1
+        # Simulate ADO creating the refs before network/process crash
+        refs["release/2026/12/16"] = commit
+        refs["working-release/2026/12/16"] = commit
+        return (False, None, "simulated connection drop after ADO write")
+
+    refs = {
+        "release/2026/11/11": SHA_SRC,
+        "release/2026/12/16": None,
+        "working-release/2026/12/16": None,
+    }
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
+    monkeypatch.setattr(P, "inspect_auth_branch_refs", lambda names: (True, {n: refs.get(n) for n in names}, ""))
+    monkeypatch.setattr(P, "create_auth_branch_refs", fake_create_crash)
+
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    first = orch.step_once()
+    assert st.get_step("hotfix_prep", "cut_branches").status == "blocked"
+    assert create_calls == 1
+    assert st.get_step("hotfix_prep", "cut_branches").data["creation"]["status"] == "creating"
+
+    # Recovery pass: must NOT call create_auth_branch_refs again; detects both branches at SHA_SRC -> Done!
+    monkeypatch.setattr(
+        P,
+        "create_auth_branch_refs",
+        lambda *_a: pytest.fail("Recovery must not recreate branches already at source_commit"),
+    )
+    orch2 = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    recovered = orch2.step_once()
+    assert recovered.kind == "ran" and recovered.step == "cut_branches"
+    assert st.get_step("hotfix_prep", "cut_branches").status == "done"
+    assert st.versions["authenticator"] == "release/2026/12/16"
+
+
+# --------------------------------------------------------------------------- trigger_rc_build & auth_ecs tests
+
+def test_trigger_rc_build_blocks_when_working_matches_release_and_queues_when_ahead(monkeypatch, tmp_path):
+    st = _signed_hotfix_state()
+    st.versions["authenticator"] = "release/2026/12/16"
+    st.set_step("hotfix_prep", "cut_branches", StepState(status="done"))
+    st.set_step("hotfix_prep", "commit_changes", StepState(status="done"))
+
+    # 1. Identical SHAs -> Blocked (uncommitted changes guard)
+    monkeypatch.setattr(
+        P,
+        "inspect_auth_branch_refs",
+        lambda names: (True, {"release/2026/12/16": SHA_SRC, "working-release/2026/12/16": SHA_SRC}, ""),
+    )
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    res_same = trigger_rc_build.build(orch.context("hotfix_prep", "trigger_rc_build"))
+    assert isinstance(res_same, Blocked)
+    assert "no new commits ahead" in res_same.reason
+
+    # 2. Ahead SHA -> NeedsSkill with trigger-auth-rc-build + execute queues 475778 with ReleaseCandidate/Default
+    monkeypatch.setattr(
+        P,
+        "inspect_auth_branch_refs",
+        lambda names: (True, {"release/2026/12/16": SHA_SRC, "working-release/2026/12/16": SHA_PATCH}, ""),
+    )
+    res_ahead = trigger_rc_build.build(orch.context("hotfix_prep", "trigger_rc_build"))
+    assert isinstance(res_ahead, NeedsSkill)
+    assert res_ahead.tool == "trigger-auth-rc-build"
+    assert res_ahead.payload["plan"]["template_parameters"]["buildType"] == "ReleaseCandidate"
+    assert res_ahead.payload["plan"]["template_parameters"]["adAccountsVersion"] == "Default"
+
+    queued: list[tuple] = []
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        P,
+        "queue_auth_rc_build",
+        lambda br: (
+            queued.append(br)
+            or (True, {"run_id": 200555, "build_number": "6.2612.9001-rc200555", "branch": "refs/heads/working-release/2026/12/16", "url": P.auth_build_url(200555)}, "")
+        ),
+    )
+    runs_root = str(tmp_path)
+    C.save_state(st, runs_root, st.release_id)
+    args = SimpleNamespace(
+        runs_root=runs_root,
+        release=st.release_id,
+        config=CONFIG,
+        as_of="2026-12-16",
+        dry_run=False,
+        execute=True,
+        auto_approve=True,
+        review_hash=None,
+        approved_by=None,
+        executor="auth-hotfix-rc-automation",
+    )
+    with C.state_lock(runs_root, st.release_id):
+        rc_code = hotfix_cmd.cmd_trigger_auth_rc_build(args)
+    assert rc_code == 0
+    assert queued == ["release/2026/12/16"]
+    reloaded = C.load_state(runs_root, st.release_id)
+    assert reloaded.get_step("hotfix_prep", "trigger_rc_build").status == "done"
+
+
+def test_find_auth_ecs_build_and_hotfix_rc_report_without_mrwp(monkeypatch, tmp_path):
+    """Authenticator hotfix RC build (BuildType-ReleaseCandidate + pinned SDK tag) flows through
+    `auth_ecs`, `rc_report_generate`, and `rc_report_gate` without any MRWP/Orchestrator runs."""
+    monkeypatch.setenv("RELEASE_AGENT_REPORTS_DIR", str(tmp_path))
+
+    # 1. Verify find_auth_ecs_build parses BuildType-ReleaseCandidate + pinned SDK tag
+    monkeypatch.setattr(
+        P,
+        "_az_json",
+        lambda cmd, timeout=90: (
+            True,
+            [
+                {
+                    "id": 200555,
+                    "buildNumber": "6.2612.9001-rc200555",
+                    "status": "completed",
+                    "result": "succeeded",
+                    "templateParameters": {"buildType": "ReleaseCandidate", "adAccountsVersion": "Default"},
+                    "tags": [
+                        "BuildType-ReleaseCandidate",
+                        "AuthLibraries-Pinned",
+                        "AdAccounts-14.2.0_Common-4.22.0_Msal-5.10.0",
+                    ],
+                }
+            ],
+            "",
+        ),
+    )
+    ok, info, detail = P.find_auth_ecs_build("release/2026/12/16")
+    assert ok and detail == ""
+    assert info["build_id"] == 200555 and info["rc"] == 1
+    assert info["pinned_versions"] == {"broker": "14.2.0", "common": "4.22.0", "msal": "5.10.0"}
+
+    # 2. Run auth_ecs on hotfix state -> populates rcs[0].auth.build AND state.versions pinned SDKs
+    st = _signed_hotfix_state()
+    st.versions["authenticator"] = "release/2026/12/16"
+    for sid in ("cut_branches", "commit_changes", "trigger_rc_build"):
+        st.set_step("hotfix_prep", sid, StepState(status="done"))
+
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    act = orch.step_once()
+    assert act.kind == "ran" and act.step == "auth_ecs"
+    assert st.versions["broker"] == "14.2.0"
+    assert st.versions["common"] == "4.22.0"
+    assert st.versions["msal"] == "5.10.0"
+
+    # 3. Populate passing Authenticator UI suites (>=90%) & telemetry_verify -> rc_report_generate & rc_report_gate pass!
+    st.pipeline_runs["rcs"][-1]["auth"]["test"] = {
+        "run_id": "200600",
+        "apk_build_id": "200555",
+        "complete": True,
+        "ran": 4,
+        "total": 4,
+        "failed_stages": [],
+        "yellow_stages": [],
+        "never_ran": [],
+        "suites": {
+            "Firebase Test Lab - UIAutomator E2E Tests": {
+                "present": True, "total": 20, "passed": 20, "failed": 0, "pct": 100.0,
+                "count_basis": P.MRWP_COUNT_BASIS, "result_entries": 20,
+            },
+            "Firebase Test Lab - Monthly UI Tests": {
+                "present": True, "total": 50, "passed": 48, "failed": 2, "pct": 96.0,
+                "count_basis": P.MRWP_COUNT_BASIS, "result_entries": 50,
+            },
+        },
+        "source_evidence": {
+            "count_basis": P.MRWP_COUNT_BASIS,
+            "source_executions": 70,
+            "distinct_tests": 70,
+            "suites": [
+                {"name": "Firebase Test Lab - UIAutomator E2E Tests", "run_ids": [1], "test_results": []},
+                {"name": "Firebase Test Lab - Monthly UI Tests", "run_ids": [2], "test_results": []},
+            ],
+        },
+    }
+    st.pipeline_runs["rcs"][-1]["auth"]["verdict"] = "clean"
+    st.set_step("build_verify", "telemetry_verify", StepState(status="done", note="120 rows"))
+    st.set_step("build_verify", "auth_ecs_ui", StepState(status="done"))
+
+    monkeypatch.setattr(
+        P,
+        "inspect_auth_ui_evidence",
+        lambda _rc: (True, {"provenance": {"source_executions": 70, "distinct_tests": 70}, "failures": []}, ""),
+    )
+
+    orch2 = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    gen_res = rc_report_generate.build(orch2.context("build_verify", "rc_report_generate"))
+    assert isinstance(gen_res, Done)
+    report_path = gen_res.updates[0].values["report_path"]
+    html = open(report_path, encoding="utf-8").read()
+    assert "Authenticator Hotfix RC1 Verification Report" in html
+    assert "MRWP ECS" not in html
+
+    # Gate approval succeeds without MRWP legs
+    err, used_override = rc_report_gate.validate_gate_approval(st)
+    assert err == "" and used_override is False
+
+    # And gate approval blocks if one Firebase suite drops below 90%
+    st.pipeline_runs["rcs"][-1]["auth"]["test"]["suites"]["Firebase Test Lab - UIAutomator E2E Tests"].update(
+        passed=15, failed=5, pct=75.0
+    )
+    err_low, _ = rc_report_gate.validate_gate_approval(st)
+    assert "below threshold" in err_low
+
+
+# --------------------------------------------------------------------------- cut_ri_branch, integ_prs & wiki_payload tests
+
+def test_cut_ri_branch_integ_prs_target_scoping_and_hotfix_wiki_naming(monkeypatch):
+    st = _signed_hotfix_state()
+    st.versions["authenticator"] = "release/2026/12/16"
+    for p in ("hotfix_prep", "build_verify"):
+        for s in Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={}).workflow.phase(p).steps:
+            st.set_step(p, s.id, StepState(status="done"))
+            if s.is_gate:
+                st.gate_decisions.append({"step": s.key, "decision": "approved", "at": "2026-12-16T00:00:00Z", "by": "human", "comment": "ok"})
+
+    created_ri: list = []
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        P,
+        "inspect_auth_branch_refs",
+        lambda names: (True, {"working-release/2026/12/16": SHA_PATCH, "release-integration/2026/12/16": None}, ""),
+    )
+    monkeypatch.setattr(
+        P,
+        "create_auth_branch_refs",
+        lambda brs, sha: (created_ri.append((list(brs), sha)) or (True, {"branches": {brs[0]: sha}, "commit": sha}, "")),
+    )
+
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 16), step_defaults={})
+    act = orch.step_once()
+    assert act.kind == "ran" and act.step == "cut_ri_branch"
+    assert created_ri == [(["release-integration/2026/12/16"], SHA_PATCH)]
+    assert st.get_step("finalize", "cut_ri_branch").status == "done"
+
+    # integ_prs selects ONLY ["authenticator"] when targets=["authenticator"]
+    assert integ_prs._selected_repos(orch.context("finalize", "integ_prs")) == ["authenticator"]
+
+    # wiki_payload produces a hotfix-specific page name that never collides with monthly
+    monkeypatch.setattr(env_mod, "artifact_prefix", lambda _k: "")
+    p_name = wiki_payload.page_name(orch.context("rollout_start", "wiki_payload"))
+    assert p_name == "December 2026 Hotfix Release (2026-12-16-hotfix)"

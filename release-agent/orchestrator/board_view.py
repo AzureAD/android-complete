@@ -7,6 +7,7 @@ Pure read-only projection over `Orchestrator` state, `pipeline_runs`, `versions`
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 
@@ -19,6 +20,7 @@ from orchestrator import notifications as notif_mod
 from orchestrator import remediation as remed_mod
 from orchestrator import schedule
 from orchestrator import status_email as status_email_mod
+from orchestrator import workflow_composer
 from orchestrator.handler_contracts import HookRole
 from orchestrator.release_contract import HoldKind
 from orchestrator.workflow import StepKind
@@ -126,7 +128,42 @@ def _pass_rate_chip(lane: dict[str, Any] | None, label_prefix: str) -> dict[str,
     return out_chip
 
 
-def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[str, Any]:
+def _card_envelope(
+    card_id: str,
+    kind: str,
+    title: str,
+    *,
+    chip: dict[str, Any] | None = None,
+    rc_iteration: Any = None,
+    primary: str | None = None,
+    url: str | None = None,
+    lanes: list[dict[str, Any]] | None = None,
+    items: list[dict[str, Any]] | None = None,
+    rings: list[dict[str, Any]] | None = None,
+    artifacts: list[dict[str, Any]] | None = None,
+    sub: str = "",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    card: dict[str, Any] = {
+        "id": card_id,
+        "kind": kind,
+        "title": title,
+        "chip": chip,
+        "rc_iteration": rc_iteration,
+        "primary": primary,
+        "url": url,
+        "lanes": list(lanes or ()),
+        "items": list(items or ()),
+        "rings": list(rings or ()),
+        "artifacts": list(artifacts or ()),
+        "sub": sub,
+    }
+    if extra:
+        card.update(extra)
+    return card
+
+
+def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[dict[str, Any]]:
     st = orch.state
     orch_run = pipeline_summary.get("orchestrator") if isinstance(pipeline_summary.get("orchestrator"), dict) else {}
     final_run = pipeline_summary.get("final") if isinstance(pipeline_summary.get("final"), dict) else {}
@@ -155,7 +192,8 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     # 1. Release Orchestrator Pipeline
     orch_id = str(final_run.get("orchestrator_run_id") or orch_run.get("run_id") or "").strip() or None
     parked_val = orch_run.get("parked")
-    if final_run.get("orchestrator_run_id") and selection.phase("finalize").complete:
+    finalize_phase = selection.find_phase("finalize")
+    if final_run.get("orchestrator_run_id") and finalize_phase and finalize_phase.complete:
         orch_chip = {"text": "Finalized", "tone": "ok"}
     elif orch_id and parked_val:
         parked_txt = f"Parked ({parked_val})" if isinstance(parked_val, str) and parked_val.strip() else "Parked"
@@ -165,26 +203,28 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     else:
         orch_chip = {"text": "Pending", "tone": "muted"}
 
-    card_orchestrator = {
-        "id": "orchestrator_pipeline",
-        "title": "Release Orchestrator",
-        "chip": orch_chip,
-        "primary": f"#{orch_id}" if orch_id else "Not yet triggered",
-        "url": _eng_url(orch_id),
-        "sub": auth_branch or f"CCD {st.ccd or 'TBD'}",
-        "rc_iteration": rc.get("rc"),
-    }
+    card_orchestrator = _card_envelope(
+        "orchestrator_pipeline",
+        "metric",
+        "Release Orchestrator",
+        chip=orch_chip,
+        rc_iteration=rc.get("rc"),
+        primary=f"#{orch_id}" if orch_id else "Not yet triggered",
+        url=_eng_url(orch_id),
+        sub=auth_branch or f"CCD {st.ccd or 'TBD'}",
+    )
 
     # 2. MRWP (Local & ECS) + Current Version (N)
-    card_mrwp = {
-        "id": "mrwp",
-        "title": "MRWP (Local & ECS)",
-        "version_n": broker_ver,
-        "rc_iteration": rc.get("rc"),
-        "chip": {"text": f"v(N): {broker_ver}" if broker_ver else "v(N): TBD", "tone": "version"},
-        "ecs": _pass_rate_chip(ecs_lane, "ECS"),
-        "local": _pass_rate_chip(local_lane, "Local"),
-    }
+    ecs_chip = _pass_rate_chip(ecs_lane, "ECS")
+    local_chip = _pass_rate_chip(local_lane, "Local")
+    card_mrwp = _card_envelope(
+        "mrwp",
+        "lanes",
+        "MRWP (Local & ECS)",
+        chip={"text": f"v(N): {broker_ver}" if broker_ver else "v(N): TBD", "tone": "version"},
+        rc_iteration=rc.get("rc"),
+        lanes=[ecs_chip, local_chip],
+    )
 
     # 3. Authenticator Build Pipeline for ECS
     auth_build_id = str(
@@ -205,14 +245,16 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     else:
         ab_chip = {"text": "Pending", "tone": "muted"}
 
-    card_auth_build = {
-        "id": "auth_build_ecs",
-        "title": "Auth Build (ECS)",
-        "chip": ab_chip,
-        "primary": f"#{auth_build_id}" if auth_build_id else "—",
-        "url": auth_lane.get("url") or _one_url(auth_build_id),
-        "sub": (f"{auth_ver} · {auth_branch}" if auth_ver and auth_branch else (auth_ver or auth_branch or "Awaiting Phase 2")),
-    }
+    card_auth_build = _card_envelope(
+        "auth_build_ecs",
+        "metric",
+        "Auth Build (ECS)",
+        chip=ab_chip,
+        rc_iteration=rc.get("rc"),
+        primary=f"#{auth_build_id}" if auth_build_id else "—",
+        url=auth_lane.get("url") or _one_url(auth_build_id),
+        sub=(f"{auth_ver} · {auth_branch}" if auth_ver and auth_branch else (auth_ver or auth_branch or "Awaiting RC Build")),
+    )
 
     # 4. Authenticator UI Testing Pipeline
     ui_run_id = str(auth_test.get("run_id") or auth_test.get("build_id") or "").strip() or None
@@ -254,15 +296,17 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     else:
         ui_chip = {"text": "Pending", "tone": "muted"}
 
-    card_auth_ui = {
-        "id": "auth_ui_testing",
-        "title": "Auth UI Testing",
-        "chip": ui_chip,
-        "primary": f"#{ui_run_id}" if ui_run_id else "—",
-        "url": auth_test.get("url") or _one_url(ui_run_id),
-        "suites": suite_chips,
-        "sub": " · ".join(suite_parts) if suite_parts else (ui_rec.note[:48] if ui_rec.note else "Depends on Auth ECS"),
-    }
+    card_auth_ui = _card_envelope(
+        "auth_ui_testing",
+        "lanes",
+        "Auth UI Testing",
+        chip=ui_chip,
+        rc_iteration=rc.get("rc"),
+        primary=f"#{ui_run_id}" if ui_run_id else "—",
+        url=auth_test.get("url") or _one_url(ui_run_id),
+        lanes=suite_chips,
+        sub=" · ".join(suite_parts) if suite_parts else (ui_rec.note[:48] if ui_rec.note else "Depends on Auth ECS"),
+    )
 
     # 5. Bug Bash (Broker Test Plan, Authenticator Suite & Bound Teams Meeting Chat)
     from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -309,12 +353,13 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
         bb_auth_chip = {"label": "Auth Test Plan: Pending", "tone": "muted", "url": None}
 
     bb_phase_def = orch.workflow.phase("bug_bash")
+    bb_phase_ready = selection.find_phase("bug_bash")
     bb_statuses = [st.get_step("bug_bash", s.id).status for s in (bb_phase_def.steps if bb_phase_def else [])]
     upd_rec = st.get_step("bug_bash", "bugbash_updates")
     upd_data = upd_rec.data if isinstance(upd_rec.data, dict) else {}
     bb_done, bb_total = upd_data.get("done"), upd_data.get("total")
     ui_fill_rec = st.get_step("bug_bash", "ui_test_status")
-    if bb_phase_def and selection.phase("bug_bash").complete:
+    if bb_phase_ready and bb_phase_ready.complete:
         bb_chip = {"text": "Signed Off", "tone": "ok"}
     elif any(x == "blocked" for x in bb_statuses):
         bb_chip = {"text": "Blocked", "tone": "danger"}
@@ -362,27 +407,96 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     else:
         bb_chat_chip = {"label": "Chat: Pending", "tone": "muted", "url": None}
 
-    card_bug_bash = {
-        "id": "bug_bash_suites",
-        "title": "Bug Bash",
-        "chip": bb_chip,
-        "broker": bb_broker_chip,
-        "auth": bb_auth_chip,
-        "chat": bb_chat_chip,
-        "sub": "Awaiting Phase 3" if not (broker_plan_id or auth_suite_id or bound_chat_id) else "",
-    }
+    card_bug_bash = _card_envelope(
+        "bug_bash_suites",
+        "lanes",
+        "Bug Bash",
+        chip=bb_chip,
+        lanes=[bb_broker_chip, bb_auth_chip, bb_chat_chip],
+        sub="Awaiting Phase 3" if not (broker_plan_id or auth_suite_id or bound_chat_id) else "",
+    )
+
+    # Hotfix Branches card (for Authenticator hotfix runs)
+    hf_meta = st.hotfix if isinstance(st.hotfix, dict) else {}
+    hf_source = str(hf_meta.get("source_branch") or "").strip()
+    cut_rec = st.get_step("hotfix_prep", "cut_branches")
+    cut_data = cut_rec.data if isinstance(cut_rec.data, dict) else {}
+    ri_rec = st.get_step("finalize", "cut_ri_branch")
+    ri_data = ri_rec.data if isinstance(ri_rec.data, dict) else {}
+    rel_br = str(cut_data.get("release_branch") or auth_branch or "").strip()
+    wrk_br = str(cut_data.get("working_branch") or (f"working-{rel_br}" if rel_br.startswith("release/") else "")).strip()
+    ri_br = str(ri_data.get("ri_branch") or (f"release-integration/{rel_br[len('release/'):]}" if rel_br.startswith("release/") else "")).strip()
+    if cut_rec.status == "blocked":
+        hf_chip = {"text": "Blocked", "tone": "danger"}
+    elif cut_rec.status == "done" and ri_rec.status == "done":
+        hf_chip = {"text": "All Cut", "tone": "ok"}
+    elif cut_rec.status == "done":
+        hf_chip = {"text": "Cut", "tone": "ok"}
+    elif cut_rec.status in ("running", "in_flight"):
+        hf_chip = {"text": "Cutting…", "tone": "active"}
+    else:
+        hf_chip = {"text": "Pending", "tone": "muted"}
+    hf_lanes = [
+        {
+            "label": f"{rel_br} ↗" if (rel_br and cut_rec.status == "done") else (rel_br or "release/*: Pending"),
+            "tone": "ok" if cut_rec.status == "done" else ("danger" if cut_rec.status == "blocked" else "muted"),
+            "url": P.auth_branch_url(rel_br) if (rel_br and cut_rec.status == "done") else None,
+            "title": f"Release branch: {rel_br}" if rel_br else "Authenticator release branch",
+        },
+        {
+            "label": f"{wrk_br} ↗" if (wrk_br and cut_rec.status == "done") else (wrk_br or "working-release/*: Pending"),
+            "tone": "ok" if cut_rec.status == "done" else ("danger" if cut_rec.status == "blocked" else "muted"),
+            "url": P.auth_branch_url(wrk_br) if (wrk_br and cut_rec.status == "done") else None,
+            "title": f"Working branch: {wrk_br}" if wrk_br else "Authenticator working-release branch",
+        },
+        {
+            "label": f"{ri_br} ↗" if (ri_br and ri_rec.status == "done") else "RI: Pending",
+            "tone": "ok" if ri_rec.status == "done" else ("danger" if ri_rec.status == "blocked" else "muted"),
+            "url": P.auth_branch_url(ri_br) if (ri_br and ri_rec.status == "done") else None,
+            "title": f"Release integration branch: {ri_br}" if ri_br else "Release integration branch",
+        },
+    ]
+    card_hotfix_branches = _card_envelope(
+        "hotfix_branches",
+        "lanes",
+        "Hotfix Branches",
+        chip=hf_chip,
+        lanes=hf_lanes,
+        sub=f"Source: {hf_source}" if hf_source else "Awaiting branch cut",
+    )
+
+    # SDK Hotfix TODO card (when "sdk" target is selected on a hotfix)
+    sdk_hf_rec = st.get_step("sdk_hotfix", "todo_sdk_hotfix")
+    if sdk_hf_rec.status in ("done", "skipped"):
+        sdk_hf_chip = {"text": "Done", "tone": "ok"}
+        sdk_hf_primary = "Completed"
+    else:
+        sdk_hf_chip = {"text": "TODO", "tone": "warn"}
+        sdk_hf_primary = "Manual Pipeline"
+    sdk_orch_pipe = coords.pipeline("orchestrator")
+    sdk_orch_url = f"{sdk_orch_pipe['org'].rstrip('/')}/{sdk_orch_pipe['project']}/_build?definitionId={sdk_orch_pipe['def']}"
+    card_sdk_hotfix_todo = _card_envelope(
+        "sdk_hotfix_todo",
+        "metric",
+        "SDK Hotfix",
+        chip=sdk_hf_chip,
+        primary=sdk_hf_primary,
+        url=sdk_orch_url,
+        sub="AuthClientAndroidPipelines/production/hot-fix/hot-fix.yml",
+    )
 
     # 6. SDK & App Versions (Broker, MSAL, Common, Auth App)
-    card_versions = {
-        "id": "sdk_versions",
-        "title": "SDK & App Versions",
-        "items": [
+    card_versions = _card_envelope(
+        "sdk_versions",
+        "versions",
+        "SDK & App Versions",
+        items=[
             {"name": "Broker", "version": broker_ver or "—"},
             {"name": "MSAL", "version": msal_ver or "—"},
             {"name": "Common", "version": common_ver or "—"},
             {"name": "Auth App", "version": auth_ver or "—"},
         ],
-    }
+    )
 
     # 7. Play Store Rollout
     ring_defs = [
@@ -418,13 +532,9 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
                 r_state = "active"
                 active_ring_label = f"Baking {label}"
         else:
-            # Check if the promote step is currently ready at frontier
             promote_p, promote_s = pairs[0]
-            promote_ready = (
-                selection.step(promote_p, promote_s).prerequisites_met
-                if orch.workflow.step(promote_p, promote_s) is not None
-                else False
-            )
+            promote_step = selection.find_step(promote_p, promote_s)
+            promote_ready = bool(promote_step and promote_step.prerequisites_met)
             if promote_ready and orch.gate.signed:
                 r_state = "active"
                 active_ring_label = active_ring_label or f"{label} Gate Ready"
@@ -443,7 +553,7 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
     else:
         rollout_chip = {"text": "Pre-Rollout", "tone": "muted"}
 
-    # Important Phase-5 artifacts surfaced directly on Card #8
+    # Important Phase-5 artifacts surfaced directly on the Play Rollout card
     final_auth = (st.pipeline_runs or {}).get("final_auth") if isinstance(st.pipeline_runs, dict) else {}
     final_auth = final_auth if isinstance(final_auth, dict) else {}
     auth_ver = str(final_auth.get("authenticator_version") or "").strip() or None
@@ -500,32 +610,41 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> dict[
             "label": "Payload Wiki",
             "url": wiki_url,
             "tone": "ok" if wiki_rec.status == "done" else "muted",
-            "title": "IdentityWiki Monthly Release Payload page",
+            "title": "IdentityWiki Release Payload page",
         })
 
-    card_rollout = {
-        "id": "play_rollout",
-        "title": "Play Store Rollout",
-        "chip": rollout_chip,
-        "version": auth_ver,
-        "version_url": auth_build_url_str,
-        "rings": rings,
-        "artifacts": p5_artifacts,
-    }
+    card_rollout = _card_envelope(
+        "play_rollout",
+        "rollout",
+        "Play Store Rollout",
+        chip=rollout_chip,
+        primary=auth_ver,
+        url=auth_build_url_str,
+        rings=rings,
+        artifacts=p5_artifacts,
+        extra={"version": auth_ver, "version_url": auth_build_url_str},
+    )
 
     # 8. Release PRs (Freeze + Integration PRs + OneAuth PR, with OPEN / MERGED status)
     card_release_prs = _build_release_prs_card(st)
 
-    return {
+    catalog = {
         "orchestrator_pipeline": card_orchestrator,
         "mrwp": card_mrwp,
         "auth_build_ecs": card_auth_build,
         "auth_ui_testing": card_auth_ui,
         "bug_bash_suites": card_bug_bash,
+        "hotfix_branches": card_hotfix_branches,
+        "sdk_hotfix_todo": card_sdk_hotfix_todo,
         "sdk_versions": card_versions,
         "release_prs": card_release_prs,
         "play_rollout": card_rollout,
     }
+    ordered_ids = workflow_composer.top_card_ids_for(
+        getattr(st, "release_kind", "monthly") or "monthly",
+        getattr(st, "targets", None),
+    )
+    return [catalog[cid] for cid in ordered_ids if cid in catalog]
 
 
 _PR_REPO_SHORT = {
@@ -695,25 +814,29 @@ def _build_release_prs_card(st) -> dict[str, Any]:
         chip = {"text": f"{merged_cnt}/{total} Merged · {open_cnt} Open", "tone": "warn"}
         sub = ""
 
-    return {
-        "id": "release_prs",
-        "title": "Release PRs",
-        "chip": chip,
-        "total": total,
-        "merged": merged_cnt,
-        "open": open_cnt,
-        "closed": closed_cnt,
-        "items": items_out,
-        "sub": sub,
-    }
+    return _card_envelope(
+        "release_prs",
+        "prs",
+        "Release PRs",
+        chip=chip,
+        items=items_out,
+        sub=sub,
+        extra={
+            "total": total,
+            "merged": merged_cnt,
+            "open": open_cnt,
+            "closed": closed_cnt,
+        },
+    )
 
 
-def _recommended_skills(phase_id: str, step_id: str, top_cards: dict[str, Any], rec) -> list[dict[str, str]]:
+def _recommended_skills(phase_id: str, step_id: str, top_cards: list[dict[str, Any]], rec) -> list[dict[str, str]]:
     """Contextual `.github/skills/` co-processors tailored to each step's domain & live artifacts."""
-    rid_orch = top_cards["orchestrator_pipeline"].get("primary") or ""
-    auth_build = top_cards["auth_build_ecs"].get("primary") or ""
-    auth_ui = top_cards["auth_ui_testing"].get("primary") or ""
-    vers = {i["name"]: i["version"] for i in top_cards["sdk_versions"]["items"]}
+    cards_by_id = {c["id"]: c for c in (top_cards or ()) if isinstance(c, dict) and c.get("id")}
+    rid_orch = (cards_by_id.get("orchestrator_pipeline") or {}).get("primary") or ""
+    auth_build = (cards_by_id.get("auth_build_ecs") or {}).get("primary") or ""
+    auth_ui = (cards_by_id.get("auth_ui_testing") or {}).get("primary") or ""
+    vers = {i["name"]: i["version"] for i in ((cards_by_id.get("sdk_versions") or {}).get("items") or ())}
     ver_ctx = (
         f"Broker={vers.get('Broker')}, MSAL={vers.get('MSAL')}, "
         f"Common={vers.get('Common')}, Authenticator={vers.get('Auth App')}"
@@ -936,8 +1059,10 @@ def _build_drain_journal(
         partner_actual_to = [st.owner_email] if (active_profile == "test" and st.owner_email) else list(prod_partner_to)
     frontier_id = selection.frontier.id if selection.frontier else None
     frontier_due = bool(frontier_id and selection.phase(frontier_id).due)
+    has_sdk = "sdk" in (getattr(st, "targets", None) or ("sdk", "authenticator"))
     in_auth_rollout_window = (
-        frontier_id in ("rollout_start", "monitor", "partner", "cleanup")
+        not has_sdk
+        or frontier_id in ("rollout_start", "monitor", "partner", "cleanup")
         or st.is_done("finalize", "final_status_email")
     )
 
@@ -1509,10 +1634,7 @@ def build_board_snapshot(
     }
 
     # Determine phase visual states: completed | current | next | upcoming
-    included_phases = [
-        p for p in orch.config.get("phases", [])
-        if selection.phase(p["id"]).included
-    ]
+    included_phases = list(orch.config.get("phases", []))
     frontier_id = selection.frontier.id if (selection.frontier and entry_gate["signed"]) else None
     current_idx: int | None = None
     if frontier_id is not None:
@@ -1698,8 +1820,20 @@ def build_board_snapshot(
     rc_reports = _collect_rc_reports(st)
     bake_reports = _collect_bake_reports(st)
 
+    rel_kind = getattr(st, "release_kind", "monthly") or "monthly"
+    rel_targets = list(getattr(st, "targets", None) or ["sdk", "authenticator"])
+    capabilities = {
+        "has_rc_report": orch.workflow.step("build_verify", "rc_report_generate") is not None,
+        "has_rollout_report": orch.workflow.phase("monitor") is not None,
+        "can_change_ccd": rel_kind == "monthly",
+    }
+
     return {
         "release_id": st.release_id,
+        "release_kind": rel_kind,
+        "targets": rel_targets,
+        "hotfix": deepcopy(st.hotfix),
+        "capabilities": capabilities,
         "target_month": st.target_month,
         "target_month_label": schedule.target_month_label(st),
         "ccd": st.ccd,
