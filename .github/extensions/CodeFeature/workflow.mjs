@@ -3738,14 +3738,16 @@ function parseFlexibleBuilderOutput(raw) {
                 }
             }
         }
+        const selectedBlocked = typeof merged.verdict === "string" && merged.verdict.trim().toLowerCase() === "blocked";
         const jsonBlocking = extractBlockers(merged);
         const mergedBlocking = mergeUniqueStrings([...earlierBlocking, jsonBlocking, md?.blockingUnknowns]);
         if (mergedBlocking.length > 0) {
             merged.blockingUnknowns = mergedBlocking;
             if (!Array.isArray(merged.targets)) merged.verdict = "blocked";
-        } else if (md?.verdict === "blocked" || earlierBlocked) {
+        } else if (md?.verdict === "blocked" || earlierBlocked || selectedBlocked) {
             merged.blockingUnknowns = [
                 earlierBlockedSummary ||
+                (selectedBlocked && nonempty(merged.summary) ? merged.summary.trim() : "") ||
                 md?.summary ||
                 (nonempty(merged.summary) ? merged.summary.trim() : "") ||
                 prose ||
@@ -4198,6 +4200,13 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
             actual.testsAddedOrUpdated = reconciled.testsAddedOrUpdated;
         }
         defaultEmptyTraceabilityLocations(rawImpl, task);
+        if (typeof rawImpl.verdict === "string" && rawImpl.verdict.trim().toLowerCase() === "blocked" &&
+            (!Array.isArray(rawImpl.blockingUnknowns) || rawImpl.blockingUnknowns.filter(nonempty).length === 0)) {
+            rawImpl = {
+                ...rawImpl,
+                blockingUnknowns: [nonempty(rawImpl.summary) ? rawImpl.summary.trim() : "Builder reported blocked verdict."],
+            };
+        }
         return reconcileImplementationWithTask(rawImpl, task);
     }
 
@@ -4289,8 +4298,8 @@ export function normalizeImplementationResponse(rawImpl, task, { workspaceRoot =
 
     const blockingUnknowns = Array.isArray(rawImpl.blockingUnknowns) ? rawImpl.blockingUnknowns.filter(nonempty) : [];
     const assumptions = Array.isArray(rawImpl.assumptions) ? rawImpl.assumptions.filter(nonempty) : [];
-    if (effectiveVerdict === "blocked" && blockingUnknowns.length === 0 && nonempty(rawImpl.summary)) {
-        assumptions.push(rawImpl.summary);
+    if (effectiveVerdict === "blocked" && blockingUnknowns.length === 0) {
+        blockingUnknowns.push(nonempty(rawImpl.summary) ? rawImpl.summary.trim() : "Builder reported blocked verdict.");
     }
 
     return reconcileImplementationWithTask({

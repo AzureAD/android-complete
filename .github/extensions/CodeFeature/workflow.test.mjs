@@ -4302,6 +4302,21 @@ test("review prose headings tolerate whitespace before colon and around bold mar
     const normMultiBuilderSummary = normalizeImplementationResponse(multiBuilderBlockedSummaryOnly, t);
     assert.deepEqual(normMultiBuilderSummary.blockingUnknowns, ["Missing spec"]);
 
+    // Selected builder JSON block (or direct object) with verdict: "blocked" and empty blockingUnknowns populates blockingUnknowns instead of assumptions.
+    const blockedEmptyPayload = {
+        verdict: "blocked",
+        summary: "Need owner decision on retry cap.",
+        blockingUnknowns: [],
+    };
+    for (const input of [
+        `\`\`\`json\n${JSON.stringify(blockedEmptyPayload)}\n\`\`\``,
+        blockedEmptyPayload,
+    ]) {
+        const normBlocked = normalizeImplementationResponse(input, t);
+        assert.deepEqual(normBlocked.blockingUnknowns, ["Need owner decision on retry cap."]);
+        assert.deepEqual(normBlocked.assumptions, []);
+    }
+
     // Partial structured review objects (only acceptanceCriteria or only criteria) fail closed instead of synthesizing passing criteria.
     const partialAcceptanceReview = {
         verdict: "pass",
