@@ -34,6 +34,28 @@ asking piecemeal.
 
 A **multi-component** case is one packet with several `components`; roll-ups count it once.
 
+## Routing and code state
+
+`scripts/route_case.py <packet> --text <materials dir> --track <authenticator|broker>` fills `product`
+and `code_state` from evidence instead of by hand:
+
+- **Routing.** Every fully qualified class or package named in the submission is looked up in the
+  tracked main source (`.java`, `.kt`, `.aidl`) of the top-level checkouts: an exact class first, then
+  the longest package prefix owned by exactly one repo. Matches set `components` and `repos`; each
+  lookup is kept in `product.routing` with its path. Identifiers that match nothing (often the
+  researcher's own PoC package) or several repos are listed as `unresolved`; nothing routed = BLOCKED.
+- **Track** comes from the IcM's product and is never inferred from code. Authenticator ships Broker,
+  Common and MSAL as libraries, so on the Authenticator track `repos[].shipped_version` records the
+  versions pinned in `PhoneFactor/gradle.properties`. A fix in those repos reaches users only through
+  that pin.
+- **Code state.** `code_state.preflight` is the `preflight.py` result (`--skip-fetch`, or a saved
+  `--preflight-json`); each routed repo records `head_sha`, `branch`, `remote_ok` (origin is the
+  canonical repo) and `pins_consistent` (nested checkouts the repo builds against match its gitlinks).
+
+Existing `components`/`repos` are kept unless `--refresh` is given. Run it in a dedicated checkout on
+each repo's default branch: a shared checkout parked on feature branches routes correctly but its
+freshness check fails, by design.
+
 ## Terminal states (`disposition.state`)
 
 | State | Required evidence (`--closure`) | Counts as |
