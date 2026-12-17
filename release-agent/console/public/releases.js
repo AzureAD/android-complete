@@ -3921,6 +3921,11 @@ export class ReleasesController {
                .join('')}</ul>
            </div>`
         : '';
+      const degSummaryForAi = degs
+        .slice(0, 4)
+        .map((d) => `${d.source || d.key || 'signal'}: ${d.detail || 'degraded'}`)
+        .join('; ');
+      const degAiPrompt = `Monitoring signal(s) on release ${this.activeReleaseId} step ${stepKey} (${step.name}) are degraded (${degSummaryForAi}). A retry did not resolve it — diagnose the root cause (VPN, az login, Key Vault / Play Console access, Kusto, or IcM connectivity) and tell me the exact steps or console action to unblock.`;
       const degList = degs.length
         ? `<div style="margin:8px 0;padding:8px 10px;border-radius:6px;background:rgba(249,115,22,0.12);border:1px solid rgba(249,115,22,0.4);font-size:12px">
              <b style="color:#fdba74">Degraded Signals (${degs.length}):</b>
@@ -3928,8 +3933,12 @@ export class ReleasesController {
                .slice(0, 4)
                .map((d) => `<li><b>${escapeHtml(d.source || d.key || 'signal')}</b>: ${escapeHtml(d.detail || '')}${d.hint ? ` <em>(${escapeHtml(d.hint)})</em>` : ''}</li>`)
                .join('')}</ul>
+             <div style="margin-top:8px;padding-top:6px;border-top:1px solid rgba(249,115,22,0.28);color:#fed7aa">
+               Try <strong>↻ Retry Bake Check</strong> first (verify MSFT VPN / <code>az login</code> if needed). If retrying doesn't clear the degradation, click <strong>✨ Ask AI to Unblock</strong> for AI-powered troubleshooting.
+             </div>
            </div>`
         : '';
+      const canRetryDegraded = degs.length > 0 && step.status !== 'done' && step.status !== 'skipped';
       bakeScorecardHtml = `
         <div class="card rc-report-banner">
           <div class="card-title" style="color:#7dd3fc">
@@ -3945,7 +3954,13 @@ export class ReleasesController {
           </div>
           ${anomList}${degList}
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-            <button type="button" class="btn btn-primary btn-sm" data-open-rollout-report="${escapeHtml(step.id)}">📊 Open Full Rollout Report</button>
+            ${
+              canRetryDegraded
+                ? `<button type="button" class="btn btn-primary btn-sm" data-bake-retry="1">↻ Retry Bake Check</button>
+                   <button type="button" class="btn btn-ai btn-sm" data-run-skill="release-orchestrator" data-skill-phase="${escapeHtml(phase.id)}" data-skill-step="${escapeHtml(step.id)}" data-skill-prompt="${escapeHtml(degAiPrompt)}">✨ Ask AI to Unblock</button>`
+                : ''
+            }
+            <button type="button" class="btn ${canRetryDegraded ? '' : 'btn-primary '}btn-sm" data-open-rollout-report="${escapeHtml(step.id)}">📊 Open Full Rollout Report</button>
             ${
               reportHref
                 ? `<a href="${escapeHtml(reportHref)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ Open HTML in Tab</a>`
@@ -6873,6 +6888,19 @@ export class ReleasesController {
       const { phase, step } = sel;
       const stepKey = step.key || `${phase.id}.${step.id}`;
       const cacheKey = `${this.activeReleaseId}:${stepKey}`;
+
+      // Retry degraded bake check directly from the Live Bake Health Scorecard (single re-poll, no duplicate drain)
+      const bakeRetryBtn = e.target.closest('[data-bake-retry]');
+      if (bakeRetryBtn) {
+        this.setOutputConsoleOpen(true);
+        await this.runAction(
+          'retry_step',
+          { phase: phase.id, step: step.id, auto_drain: false },
+          `Retried bake health check (${stepKey})`,
+          { triggerBtn: bakeRetryBtn, busyLabel: `Retrying ${stepKey} signals…` }
+        );
+        return;
+      }
 
       // Retry / resume step directly from unified Action Required or Interrupted Execution card
       const remedRetryBtn = e.target.closest('[data-remed-retry-step]');

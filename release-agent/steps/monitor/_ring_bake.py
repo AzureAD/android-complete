@@ -152,13 +152,32 @@ def _agency_or_rest_kusto_query(
     return RS.run_kusto_with_retry(_attempt)
 
 
+def _retry_once_on_degraded(fn, *, non_retryable_statuses: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Run a monitoring connector once and automatically retry once if it returns a degraded status."""
+    import os as _os
+    import time as _time
+
+    res = fn()
+    if (
+        isinstance(res, dict)
+        and res.get("status") != "ok"
+        and res.get("status") not in non_retryable_statuses
+    ):
+        if not _os.environ.get("PYTEST_CURRENT_TEST"):
+            _time.sleep(1.5)
+        res = fn()
+    return res
+
+
 def _eval_icms(context: StepContext, app_ver: str | None, broker_ver: str | None) -> dict[str, Any]:
     injected = context.input("icms", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
         return thaw(injected)
     from orchestrator import agency_mcp
-    return RS.query_active_release_icms(
-        app_ver, broker_version=broker_ver, mcp_caller=agency_mcp.call_mcp_tool
+    return _retry_once_on_degraded(
+        lambda: RS.query_active_release_icms(
+            app_ver, broker_version=broker_ver, mcp_caller=agency_mcp.call_mcp_tool
+        )
     )
 
 
@@ -171,8 +190,11 @@ def _eval_play(
     injected = context.input("play", MISSING)
     if injected is not MISSING and isinstance(injected, dict):
         return thaw(injected)
-    return PC.collect_play_signals(
-        track, version_name=app_ver, baseline_version_name=baseline_ver
+    return _retry_once_on_degraded(
+        lambda: PC.collect_play_signals(
+            track, version_name=app_ver, baseline_version_name=baseline_ver
+        ),
+        non_retryable_statuses=("unconfigured", "permission_pending"),
     )
 
 
@@ -1096,10 +1118,10 @@ def bake_remediation_hint(
             system=f"Rollout Monitoring Degraded — {stage_name}",
             headline=f"{stage_name} bake window met, but one or more monitoring signals are degraded.",
             steps=(
-                "Check MSFT VPN, `az login`, and Agency MCP sign-in (`kusto`, `icm`, Google Play Console).",
-                "Click **Retry Step** to re-poll live signals once connectivity is restored, or click **✓ Mark Completed Manually** if rollout health was verified externally.",
+                "Check MSFT VPN, `az login`, and Agency MCP sign-in (`kusto`, `icm`, Google Play Console), then click **Retry Step** to re-poll live signals.",
+                "If retrying does not clear the degradation, click **Diagnose with AI** (AI Assistance) to troubleshoot and unblock — or click **✓ Mark Completed Manually** if rollout health was verified externally.",
             ),
-            recommended_actions=("open_link", "retry_step", "complete_manually", "diagnose_ai"),
+            recommended_actions=("open_link", "retry_step", "diagnose_ai", "complete_manually"),
         )
     if connector_error:
         return None

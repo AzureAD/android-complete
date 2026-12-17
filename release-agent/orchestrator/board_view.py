@@ -961,6 +961,14 @@ def _available_step_actions(pid: str, sid: str, s_def, rec, type_meta: dict[str,
             actions.add("retry_step")
         if pid == "build_verify" and sid == "auth_ecs_ui":
             actions.add("queue_auth_ui_tests")
+    elif (
+        rec.status == "in_flight"
+        and pid == "monitor"
+        and sid.startswith("bake_")
+        and str((rec.data or {}).get("verdict") or "").lower() == "degraded"
+    ):
+        actions.add("retry_step")
+        actions.add("diagnose_ai")
     if pid == "preflight" and sid == "lockdown":
         actions.add("set_ccd")
     if pid == "bug_bash" and sid == "activate_chat":

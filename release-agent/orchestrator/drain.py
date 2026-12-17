@@ -995,9 +995,14 @@ def render_cta_messages(
                 )
                 vpn_note = (
                     '<div style="background:#FFFAEB;border:1px solid #FDE68A;border-radius:6px;'
-                    'padding:8px 10px;margin-top:8px;"><b>VPN Action Needed:</b> Google Play Console Key Vault '
-                    'signing requires <b>MSFT VPN</b> (corpnet) and an active <code>az login</code>.</div>'
-                    if has_vpn else ""
+                    'padding:8px 10px;margin-top:8px;"><b>Next Step:</b> Google Play Console Key Vault '
+                    'signing requires <b>MSFT VPN</b> (corpnet) and an active <code>az login</code>. '
+                    'Try <b>↻ Retry Bake Check</b> in Release Console first; if that does not clear the degradation, '
+                    'open <b>✨ AI Assistance</b> to diagnose and unblock.</div>'
+                    if has_vpn else
+                    '<div style="background:#FFFAEB;border:1px solid #FDE68A;border-radius:6px;'
+                    'padding:8px 10px;margin-top:8px;"><b>Next Step:</b> Try <b>↻ Retry Bake Check</b> in Release Console first. '
+                    'If retrying does not resolve the degradation, open <b>✨ AI Assistance</b> to diagnose and unblock.</div>'
                 )
                 deg_html = f'<p style="margin:8px 0 4px;"><b>Degraded Signals ({len(degraded)}):</b></p><ul style="margin:4px 0 4px 18px;">{d_rows}</ul>{vpn_note}'
             ai_html = ""

@@ -422,7 +422,7 @@ def render_bake_report_html(
             '<div class="card-head"><h2>🔌 Degraded / Unavailable Signals (Blocking Day-2 Auto-Complete)</h2>'
             f'{_pill("degraded", f"{len(degraded)} Degraded")}</div>'
             f"<ul>{items}</ul>"
-            '<p class="muted">Ensure MSFT VPN is connected and <code>az login</code> / Agency MCP are active, then click <b>↻ Refresh Now</b>.</p>'
+            '<p class="muted">Ensure MSFT VPN is connected and <code>az login</code> / Agency MCP are active, then try <b>↻ Retry Bake Check</b> / <b>↻ Refresh Now</b>. If retrying does not resolve the degradation, use <b>✨ AI Assistance</b> in Release Console to diagnose and unblock.</p>'
             "</section>"
         )
     if warnings:

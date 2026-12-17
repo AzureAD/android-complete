@@ -1762,6 +1762,55 @@ def test_kusto_transient_503_retry_cached_baseline_fallback_and_accurate_hints()
     assert all("no action needed on `az login`" in d["hint"] for d in deg)
 
 
+def test_degraded_signals_retry_once_and_surface_ai_assistance_guidance(monkeypatch):
+    """Transient degraded Play/IcM signals retry once automatically (while non-retryable statuses
+    do not), and degraded remediation/report callouts direct owners to retry first then use AI Assistance."""
+    from steps.monitor import _bake_report as BR, _ring_bake as RB
+
+    calls = {"play": 0, "perm": 0}
+
+    def fake_play_flaky(*_a, **_kw):
+        calls["play"] += 1
+        if calls["play"] == 1:
+            return {"status": "error", "detail": "Key Vault remote RS256 sign failed (HTTP 403)"}
+        return {"status": "ok", "release_name": "6.2612.8000", "vitals_status": "ok"}
+
+    monkeypatch.setattr(PC, "collect_play_signals", fake_play_flaky)
+    res_ok = RB._eval_play(context(_state()), "production", "6.2612.8000", "6.2611.7583")
+    assert res_ok["status"] == "ok"
+    assert calls["play"] == 2
+
+    def fake_play_perm(*_a, **_kw):
+        calls["perm"] += 1
+        return {"status": "permission_pending", "detail": "403 PERMISSION_DENIED"}
+
+    monkeypatch.setattr(PC, "collect_play_signals", fake_play_perm)
+    res_perm = RB._eval_play(context(_state()), "production", "6.2612.8000", "6.2611.7583")
+    assert res_perm["status"] == "permission_pending"
+    assert calls["perm"] == 1
+
+    spec = RB.bake_remediation_hint(
+        "5% Production - Play Store",
+        "Progress_Prod_5",
+        "bake_prod_5: Bake window met, but auto-completion is HELD because 1 signal(s) are degraded (play_console).",
+    )
+    assert spec is not None
+    assert "retry_step" in spec.recommended_actions and "diagnose_ai" in spec.recommended_actions
+    joined_steps = " ".join(spec.steps)
+    assert "Retry Step" in joined_steps and "AI Assistance" in joined_steps
+
+    html = BR.render_bake_report_html({
+        "release_id": "2026-12-07",
+        "step_id": "bake_prod_5",
+        "stage_name": "5% Production - Play Store",
+        "app_version": "6.2612.8000",
+        "verdict": "degraded",
+        "degraded": [{"source": "play_console", "detail": "HTTP 403", "hint": "Connect to MSFT VPN"}],
+    }, [])
+    assert "Retry Bake Check" in html and "AI Assistance" in html
+
+
+
 
 
 
