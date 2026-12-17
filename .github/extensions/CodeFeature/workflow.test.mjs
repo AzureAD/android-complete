@@ -3259,8 +3259,8 @@ test("structured Repository evidence uses native Markdown + metadata fence while
     const packet = await runCodeFeature(ctx, { verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }) });
 
     assert.equal("schema" in ctx.calls[0].options, false, "Repository evidence omits JSON schema in structured mode");
-    assert.ok(ctx.calls[1].options.schema, "Code builder keeps compact JSON schema");
-    assert.ok(ctx.calls[2].options.schema, "Independent code reviewer keeps compact JSON schema");
+    assert.equal("schema" in ctx.calls[1].options, false, "Code builder omits legacy rigid JSON schema when slimSchemas is off");
+    assert.equal("schema" in ctx.calls[2].options, false, "Independent code reviewer omits legacy rigid JSON schema when slimSchemas is off");
     assert.equal(packet.recommendation, "GO to PR Review");
     assert.equal(packet.implementation.taskRevision, "plan-v2");
     assert.equal(packet.evidence.approvalVerification.verified, true);
@@ -3827,6 +3827,697 @@ test("valid zero-byte files pass validateImplementation, write to disk, and repl
         applyTargetFiles(repoDir, zeroByteImpl.targets[0].files, replayBackups);
         assert.equal(existsSync(keepPath), true);
         assert.equal(readFileSync(keepPath, "utf8"), "");
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("standalone non-slim prepareCodeFeature omits rigid schemas and accepts forgiving Markdown builder and review outputs", async () => {
+    const { prepareCodeFeature } = await import("./workflow.mjs");
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-standalone-md-"));
+    try {
+        const repoDir = path.join(tmp, "common");
+        mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "test"), { recursive: true });
+        writeFileSync(path.join(repoDir, "src", "main", "Feature.kt"), "class Feature\n", "utf8");
+        writeFileSync(path.join(repoDir, "src", "test", "FeatureTest.kt"), "class FeatureTest\n", "utf8");
+
+        const t = task();
+        t.targets = [{ ...t.targets[0], localPath: "common" }];
+        const fakeGitExec = (_cmd, args) => {
+            if (args.includes("--porcelain")) return "?? src/main/Feature.kt\n?? src/test/FeatureTest.kt\n";
+            if (args.includes("rev-parse")) return "a".repeat(40);
+            return "";
+        };
+        const builderMarkdown = [
+            "Implemented Feature.kt and FeatureTest.kt directly in the target worktree.",
+            "",
+            "```json",
+            JSON.stringify({
+                verdict: "pass",
+                testsAddedOrUpdated: ["src/test/FeatureTest.kt"],
+                pr: {
+                    title: "Add Feature",
+                    summary: "Adds Feature behind default-off flight.",
+                    testPlan: "JVM unit tests authored in FeatureTest.kt; CI executes full suite.",
+                    breakingChanges: "None",
+                    rolloutAndFlag: "Guarded behind default-off flight.",
+                },
+            }),
+            "```",
+        ].join("\n");
+        const reviewMarkdown = "VERDICT: GO\n\nAll requirements and unit tests are verified.\n\n## Findings\n- None\n";
+
+        const ctx = context([evidence(t), builderMarkdown, reviewMarkdown], t, {
+            workspaceRoot: tmp,
+            slimSchemas: false,
+            verifyPrerequisites: false,
+            applyToWorkspace: false,
+            manageWorkspace: false,
+        });
+        const result = await prepareCodeFeature(ctx, {
+            exec: fakeGitExec,
+            verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }),
+        });
+
+        assert.equal(result.recommendation, "publication-ready");
+        assert.equal("schema" in ctx.calls[1].options, false, "Standalone builder omits rigid JSON schema");
+        assert.equal("schema" in ctx.calls[2].options, false, "Standalone reviewer omits rigid JSON schema");
+        assert.deepEqual(
+            result.implementation.targets[0].files.map((f) => f.path).sort(),
+            ["src/main/Feature.kt", "src/test/FeatureTest.kt"],
+        );
+        assert.deepEqual(result.implementation.targets[0].testsAddedOrUpdated, ["src/test/FeatureTest.kt"]);
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("review parsing fails closed when rejecting prose conflicts with fenced passing JSON (tilde, backtick, full-schema) while allowing consistent GO + pass", async () => {
+    const { prepareCodeFeature } = await import("./workflow.mjs");
+    const t = task();
+
+    // 1. Conflicting prose VERDICT: REVISE + Findings followed by tilde-fenced and backtick-fenced passing JSON.
+    for (const fence of ["~~~json", "```json"]) {
+        const close = fence.slice(0, 3);
+        const conflictingReview = [
+            "VERDICT: REVISE",
+            "",
+            "## Findings",
+            "- Missing flight-off guard in Feature.kt",
+            "",
+            fence,
+            "{\"verdict\":\"pass\",\"findings\":[]}",
+            close,
+        ].join("\n");
+        const normalized = normalizeReviewResponse(conflictingReview, t);
+        assert.equal(validateReview(normalized, t), true);
+        assert.equal(normalized.criteria.every((c) => c.pass), false);
+        assert.equal(normalized.findings.length, 1);
+        assert.match(normalized.findings[0].evidence, /Missing flight-off guard/);
+    }
+
+    // 2. Full-schema passing JSON preceded by conflicting VERDICT: REVISE + Findings fails closed.
+    const fullPassing = review(t);
+    const conflictingFullSchema = [
+        "## Verdict: REVISE",
+        "",
+        "## Blocking Findings",
+        "- Unbounded retry loop in CommandDispatcher.java",
+        "",
+        "```json",
+        JSON.stringify(fullPassing),
+        "```",
+    ].join("\n");
+    const normalizedFull = normalizeReviewResponse(conflictingFullSchema, t);
+    assert.equal(validateReview(normalizedFull, t), true);
+    assert.equal(normalizedFull.criteria.every((c) => c.pass), false);
+    assert.ok(normalizedFull.findings.some((f) => /Unbounded retry loop/.test(f.evidence)));
+
+    // 3. Matching prose VERDICT: GO + Findings: - None + fenced passing JSON passes cleanly.
+    const consistentPass = [
+        "VERDICT: GO",
+        "",
+        "## Findings",
+        "- None",
+        "",
+        "```json",
+        "{\"verdict\":\"pass\",\"findings\":[]}",
+        "```",
+    ].join("\n");
+    const normalizedPass = normalizeReviewResponse(consistentPass, t);
+    assert.equal(validateReview(normalizedPass, t), true);
+    assert.equal(normalizedPass.criteria.every((c) => c.pass), true);
+    assert.equal(normalizedPass.findings.length, 0);
+
+    // 3b. Bare section labels (Findings:, Blocking Unknowns:, **Findings:**) fail closed on non-trivial bullets and pass on None.
+    const bareFindingsReview = normalizeReviewResponse(
+        "VERDICT: GO\nFindings:\n- Missing empty-cache handling\n",
+        t,
+    );
+    assert.equal(validateReview(bareFindingsReview, t), true);
+    assert.equal(bareFindingsReview.criteria.every((c) => c.pass), false);
+    assert.equal(bareFindingsReview.findings.length, 1);
+    assert.match(bareFindingsReview.findings[0].evidence, /Missing empty-cache handling/);
+
+    const boldColonFindingsReview = normalizeReviewResponse(
+        "VERDICT: GO\n**Findings:**\n- Missing null check in retry handler\n",
+        t,
+    );
+    assert.equal(validateReview(boldColonFindingsReview, t), true);
+    assert.equal(boldColonFindingsReview.criteria.every((c) => c.pass), false);
+    assert.equal(boldColonFindingsReview.findings.length, 1);
+    assert.match(boldColonFindingsReview.findings[0].evidence, /Missing null check in retry handler/);
+
+    const bareBlockingReview = normalizeReviewResponse(
+        "VERDICT: GO\nBlocking Unknowns:\n- Need confirmation on retry cap\n",
+        t,
+    );
+    assert.equal(validateReview(bareBlockingReview, t), true);
+    assert.equal(bareBlockingReview.criteria.every((c) => c.pass), false);
+    assert.deepEqual(bareBlockingReview.blockingUnknowns, ["Need confirmation on retry cap"]);
+
+    const bareNoneReview = normalizeReviewResponse(
+        "VERDICT: GO\nFindings:\n- None\nBlocking Unknowns:\n- None\n",
+        t,
+    );
+    assert.equal(validateReview(bareNoneReview, t), true);
+    assert.equal(bareNoneReview.criteria.every((c) => c.pass), true);
+    assert.deepEqual(bareNoneReview.findings, []);
+    assert.deepEqual(bareNoneReview.blockingUnknowns, []);
+
+    // 3c. Trailing unrelated fenced JSON example cannot shadow an earlier rejecting review JSON block.
+    const shadowedReview = [
+        "VERDICT: GO",
+        "",
+        "```json",
+        "{\"verdict\":\"repair\",\"findings\":[\"Missing empty-cache check\"]}",
+        "```",
+        "",
+        "Example config snippet:",
+        "```json",
+        "{\"retryDelay\":1000}",
+        "```",
+    ].join("\n");
+    const normalizedShadowed = normalizeReviewResponse(shadowedReview, t);
+    assert.equal(validateReview(normalizedShadowed, t), true);
+    assert.equal(normalizedShadowed.criteria.every((c) => c.pass), false);
+    assert.equal(normalizedShadowed.findings.length, 1);
+    assert.match(normalizedShadowed.findings[0].evidence, /Missing empty-cache check/);
+
+    // 3d. Multiple conflicting review-shaped JSON blocks fail closed.
+    const conflictingBlocks = [
+        "```json",
+        "{\"verdict\":\"repair\",\"findings\":[\"A\"]}",
+        "```",
+        "",
+        "```json",
+        "{\"verdict\":\"pass\",\"findings\":[]}",
+        "```",
+    ].join("\n");
+    assert.equal(validateReview(normalizeReviewResponse(conflictingBlocks, t), t), false);
+
+    // 3e. Unrelated trailing fenced JSON example cannot shadow an earlier blocked builder JSON block.
+    const shadowedBuilder = [
+        "```json",
+        "{\"verdict\":\"blocked\",\"blockingUnknowns\":[\"Missing API spec\"]}",
+        "```",
+        "",
+        "```json",
+        "{\"retryDelay\":1000}",
+        "```",
+    ].join("\n");
+    const normalizedShadowedBuilder = normalizeImplementationResponse(shadowedBuilder, t);
+    assert.deepEqual(normalizedShadowedBuilder.blockingUnknowns, ["Missing API spec"]);
+
+    // 3f. Prose VERDICT: BLOCKED with fenced builder JSON containing empty blockingUnknowns (with or without verdict: "pass") still populates blockingUnknowns.
+    for (const jsonPayload of [
+        { summary: "Need key", blockingUnknowns: [] },
+        { verdict: "pass", summary: "Need key", blockingUnknowns: [] },
+    ]) {
+        const blockedWithFencedJson = `VERDICT: BLOCKED\n\n\`\`\`json\n${JSON.stringify(jsonPayload)}\n\`\`\``;
+        const normalizedBlocked = normalizeImplementationResponse(blockedWithFencedJson, t);
+        assert.ok(
+            Array.isArray(normalizedBlocked.blockingUnknowns) && normalizedBlocked.blockingUnknowns.length > 0,
+            `Expected non-empty blockingUnknowns for payload ${JSON.stringify(jsonPayload)}`,
+        );
+        assert.match(normalizedBlocked.blockingUnknowns[0], /Need key/);
+    }
+
+    // 3g. Unsupported findings / blockingUnknowns shapes fail closed (direct objects and fenced JSON strings); pass: false never passes.
+    for (const invalidPayload of [
+        { verdict: "pass", findings: "Missing empty-cache check" },
+        { verdict: "pass", findings: { issue: "Missing empty-cache check" } },
+        { verdict: "pass", findings: [{ detail: "Broken import" }] },
+        { verdict: "pass", findings: [{}] },
+        { verdict: "pass", findings: [null] },
+        { verdict: "pass", findings: [42] },
+        { verdict: "pass", findings: true },
+        { verdict: "pass", blockingUnknowns: "Need approval" },
+    ]) {
+        assert.equal(
+            validateReview(normalizeReviewResponse(invalidPayload, t), t),
+            false,
+            `Expected direct object payload to fail closed: ${JSON.stringify(invalidPayload)}`,
+        );
+        const fenced = `VERDICT: GO\n\n\`\`\`json\n${JSON.stringify(invalidPayload)}\n\`\`\``;
+        assert.equal(
+            validateReview(normalizeReviewResponse(fenced, t), t),
+            false,
+            `Expected fenced JSON payload to fail closed: ${JSON.stringify(invalidPayload)}`,
+        );
+    }
+    for (const input of [
+        { verdict: "pass", pass: false, findings: [] },
+        "VERDICT: GO\n\n```json\n{\"verdict\":\"pass\",\"pass\":false,\"findings\":[]}\n```",
+    ]) {
+        const downgraded = normalizeReviewResponse(input, t);
+        assert.equal(validateReview(downgraded, t), true);
+        assert.equal(downgraded.criteria.every((c) => c.pass), false);
+        assert.equal(downgraded.acceptanceCriteria.every((a) => a.passed), false);
+    }
+
+    // 4. End-to-end prepareCodeFeature must not publish when reviewer prose rejects despite tilde-fenced passing JSON.
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-review-conflict-"));
+    try {
+        const repoDir = path.join(tmp, "common");
+        mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "test"), { recursive: true });
+        writeFileSync(path.join(repoDir, "src", "main", "Feature.kt"), "class Feature\n", "utf8");
+        writeFileSync(path.join(repoDir, "src", "test", "FeatureTest.kt"), "class FeatureTest\n", "utf8");
+
+        const scopedTask = task();
+        scopedTask.targets = [{ ...scopedTask.targets[0], localPath: "common" }];
+        const fakeGitExec = (_cmd, args) => {
+            if (args.includes("--porcelain")) return "?? src/main/Feature.kt\n?? src/test/FeatureTest.kt\n";
+            if (args.includes("rev-parse")) return "a".repeat(40);
+            return "";
+        };
+        const conflictingTildeReview = [
+            "VERDICT: REVISE",
+            "",
+            "## Findings",
+            "- Missing null check on empty token cache",
+            "",
+            "~~~json",
+            "{\"verdict\":\"pass\",\"findings\":[]}",
+            "~~~",
+        ].join("\n");
+        const ctx = context(
+            [evidence(scopedTask), "Implemented Feature.kt and FeatureTest.kt.", conflictingTildeReview],
+            scopedTask,
+            {
+                workspaceRoot: tmp,
+                slimSchemas: false,
+                maxFixIterations: 0,
+                verifyPrerequisites: false,
+                applyToWorkspace: false,
+                manageWorkspace: false,
+            },
+        );
+        const result = await prepareCodeFeature(ctx, {
+            exec: fakeGitExec,
+            verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }),
+        });
+        assert.equal(result.recommendation, "NO-GO");
+        assert.equal(result.reviews.length, 1);
+        assert.ok(result.reviews[0].review.findings.some((f) => /Missing null check/.test(f.evidence)));
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("plain Markdown standalone builder preserves blockingUnknowns, testsAddedOrUpdated, testPlan, breakingChanges, and rollout", async () => {
+    const { prepareCodeFeature } = await import("./workflow.mjs");
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-md-builder-meta-"));
+    try {
+        const repoDir = path.join(tmp, "common");
+        mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(repoDir, "src", "test"), { recursive: true });
+        writeFileSync(path.join(repoDir, "src", "main", "Feature.kt"), "class Feature\n", "utf8");
+        writeFileSync(path.join(repoDir, "src", "test", "FeatureTest.kt"), "class FeatureTest\n", "utf8");
+
+        const scopedTask = task();
+        scopedTask.targets = [{ ...scopedTask.targets[0], localPath: "common" }];
+        const fakeGitExec = (_cmd, args) => {
+            if (args.includes("--porcelain")) return "?? src/main/Feature.kt\n?? src/test/FeatureTest.kt\n";
+            if (args.includes("rev-parse")) return "a".repeat(40);
+            return "";
+        };
+
+        const plainMarkdownBuilder = [
+            "## Summary",
+            "Implemented Feature behind the new flight and updated public API signature.",
+            "",
+            "## Tests Added / Updated",
+            "- `src/test/FeatureTest.kt` — covers flight-on and flight-off behavior",
+            "- `src/test/ExtraMigrationTest.kt`",
+            "",
+            "## Test Plan",
+            "Run `./gradlew :common:testLocalDebugUnitTest --tests \"*FeatureTest\"` in CI.",
+            "",
+            "## Breaking Changes",
+            "Removes deprecated `legacyAcquire()` overload from `PublicClient`.",
+            "",
+            "## Rollout",
+            "Staged rollout via `EnableFeatureV2` flight (1% -> 10% -> 100%).",
+            "",
+            "## Blocking Unknowns",
+            "- Confirm whether legacy tenants require a 30-day fallback grace period.",
+        ].join("\n");
+
+        const normalized = normalizeImplementationResponse(plainMarkdownBuilder, scopedTask, {
+            workspaceRoot: tmp,
+            exec: fakeGitExec,
+        });
+        assert.deepEqual(normalized.blockingUnknowns, [
+            "Confirm whether legacy tenants require a 30-day fallback grace period.",
+        ]);
+        assert.deepEqual(normalized.targets[0].testsAddedOrUpdated, [
+            "src/test/FeatureTest.kt",
+            "src/test/ExtraMigrationTest.kt",
+        ]);
+        assert.equal(
+            normalized.targets[0].pr.breakingChanges,
+            "Removes deprecated `legacyAcquire()` overload from `PublicClient`.",
+        );
+        assert.match(normalized.targets[0].pr.testPlan, /testLocalDebugUnitTest/);
+        assert.match(normalized.targets[0].pr.rolloutAndFlag, /EnableFeatureV2/);
+
+        // End-to-end prepareCodeFeature must block publication with needs clarification rather than silently continuing.
+        const ctx = context([evidence(scopedTask), plainMarkdownBuilder], scopedTask, {
+            workspaceRoot: tmp,
+            slimSchemas: false,
+            pauseOnBlocker: false,
+            verifyPrerequisites: false,
+            applyToWorkspace: false,
+            manageWorkspace: false,
+        });
+        const result = await prepareCodeFeature(ctx, {
+            exec: fakeGitExec,
+            verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }),
+        });
+        assert.equal(result.recommendation, "needs clarification");
+        assert.deepEqual(result.questions, [
+            "Confirm whether legacy tenants require a 30-day fallback grace period.",
+        ]);
+        assert.deepEqual(result.implementation.blockingUnknowns, [
+            "Confirm whether legacy tenants require a 30-day fallback grace period.",
+        ]);
+        assert.equal(ctx.calls.length, 2, "Reviewer must not run when builder reports Markdown blockingUnknowns");
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("review prose headings tolerate whitespace before colon and around bold markers", () => {
+    const t = task();
+    for (const [heading, bullet] of [
+        ["Findings :", "Missing empty-cache guard"],
+        ["**Findings** :", "Missing null check"],
+        ["**Findings :**", "Missing timeout guard"],
+        ["## Findings :", "Missing retry cap"],
+    ]) {
+        const res = normalizeReviewResponse(`VERDICT: GO\n${heading}\n- ${bullet}\n`, t);
+        assert.equal(validateReview(res, t), true, `Expected valid review for ${heading}`);
+        assert.equal(res.criteria.every((c) => c.pass), false, `Expected failing criteria for ${heading}`);
+        assert.equal(res.findings.length, 1);
+        assert.match(res.findings[0].evidence, new RegExp(bullet));
+    }
+
+    for (const heading of ["Blocking Unknowns :", "**Blocking Unknowns** :"]) {
+        const res = normalizeReviewResponse(`VERDICT: GO\n${heading}\n- Need retry limit\n`, t);
+        assert.equal(validateReview(res, t), true, `Expected valid review for ${heading}`);
+        assert.equal(res.criteria.every((c) => c.pass), false, `Expected failing criteria for ${heading}`);
+        assert.deepEqual(res.blockingUnknowns, ["Need retry limit"]);
+    }
+
+    // Bold file subheadings and deeper ATX subheadings inside ## Findings preserve findings section;
+    // explicit non-finding sections (e.g. ## Suggestions) still cleanly end findings.
+    for (const subheading of ["**Feature.kt:42**", "### Feature.kt:42"]) {
+        const res = normalizeReviewResponse(`VERDICT: GO\n## Findings\n${subheading}\n- Missing null guard\n`, t);
+        assert.equal(validateReview(res, t), true, `Expected valid review for subheading ${subheading}`);
+        assert.equal(res.criteria.every((c) => c.pass), false, `Expected failing criteria for subheading ${subheading}`);
+        assert.equal(res.findings.length, 1);
+        assert.match(res.findings[0].evidence, /Missing null guard/);
+    }
+    const withSuggestions = normalizeReviewResponse(
+        "VERDICT: GO\n## Findings\n- None\n## Suggestions\n- Consider renaming helper\n",
+        t,
+    );
+    assert.equal(validateReview(withSuggestions, t), true);
+    assert.equal(withSuggestions.criteria.every((c) => c.pass), true);
+    assert.deepEqual(withSuggestions.findings, []);
+
+    // Contradictory full-schema review objects (all criteria passing + verdict: "repair" or pass: false)
+    // fail closed both standalone and when followed by a passing compact JSON block.
+    for (const contradictoryFlag of [{ verdict: "repair" }, { pass: false }]) {
+        const contradictoryFull = { ...review(t), ...contradictoryFlag };
+        assert.equal(
+            validateReview(normalizeReviewResponse(contradictoryFull, t), t),
+            false,
+            `Single contradictory full-schema review must fail closed (${JSON.stringify(contradictoryFlag)})`,
+        );
+        const multiBlock = [
+            "```json",
+            JSON.stringify(contradictoryFull),
+            "```",
+            "",
+            "```json",
+            "{\"verdict\":\"pass\",\"findings\":[]}",
+            "```",
+        ].join("\n");
+        assert.equal(
+            validateReview(normalizeReviewResponse(multiBlock, t), t),
+            false,
+            `Multi-block contradictory full-schema review followed by passing compact JSON must fail closed (${JSON.stringify(contradictoryFlag)})`,
+        );
+    }
+
+    // Earlier matching builder JSON block with verdict: "blocked" / blockingUnknowns cannot be dropped by a trailing summary/PR JSON block.
+    const multiBuilderWithBlockers = [
+        "```json",
+        "{\"verdict\":\"blocked\",\"blockingUnknowns\":[\"Need API decision\"]}",
+        "```",
+        "",
+        "```json",
+        "{\"summary\":\"Updated files\",\"pr\":{\"title\":\"T\"}}",
+        "```",
+    ].join("\n");
+    const normMultiBuilderBlockers = normalizeImplementationResponse(multiBuilderWithBlockers, t);
+    assert.deepEqual(normMultiBuilderBlockers.blockingUnknowns, ["Need API decision"]);
+
+    const multiBuilderBlockedSummaryOnly = [
+        "```json",
+        "{\"verdict\":\"blocked\",\"summary\":\"Missing spec\",\"blockingUnknowns\":[]}",
+        "```",
+        "",
+        "```json",
+        "{\"summary\":\"Updated files\",\"pr\":{\"title\":\"T\"}}",
+        "```",
+    ].join("\n");
+    const normMultiBuilderSummary = normalizeImplementationResponse(multiBuilderBlockedSummaryOnly, t);
+    assert.deepEqual(normMultiBuilderSummary.blockingUnknowns, ["Missing spec"]);
+
+    // Selected builder JSON block (or direct object) with verdict: "blocked" and empty blockingUnknowns populates blockingUnknowns instead of assumptions.
+    const blockedEmptyPayload = {
+        verdict: "blocked",
+        summary: "Need owner decision on retry cap.",
+        blockingUnknowns: [],
+    };
+    for (const input of [
+        `\`\`\`json\n${JSON.stringify(blockedEmptyPayload)}\n\`\`\``,
+        blockedEmptyPayload,
+    ]) {
+        const normBlocked = normalizeImplementationResponse(input, t);
+        assert.deepEqual(normBlocked.blockingUnknowns, ["Need owner decision on retry cap."]);
+        assert.deepEqual(normBlocked.assumptions, []);
+    }
+
+    // Partial structured review objects (only acceptanceCriteria or only criteria) fail closed instead of synthesizing passing criteria.
+    const partialAcceptanceReview = {
+        verdict: "pass",
+        acceptanceCriteria: [{
+            targetId: t.targets[0].id,
+            criterion: t.targets[0].acceptanceCriteria[0],
+            passed: false,
+            evidence: "Removed a public overload",
+        }],
+        findings: [],
+    };
+    const partialCriteriaReview = {
+        verdict: "pass",
+        criteria: [{ id: "correctnessAndEdgeCases", pass: false }],
+        findings: [],
+    };
+    for (const partial of [partialAcceptanceReview, partialCriteriaReview]) {
+        assert.equal(validateReview(normalizeReviewResponse(partial, t), t), false);
+        assert.equal(
+            validateReview(normalizeReviewResponse(`VERDICT: GO\n\n\`\`\`json\n${JSON.stringify(partial)}\n\`\`\``, t), t),
+            false,
+        );
+    }
+
+    // Inline trivial list-marker values ("Findings: - None", "Blocking Unknowns: - None") pass cleanly.
+    for (const inlineClean of [
+        "VERDICT: GO\nFindings: - None\n",
+        "VERDICT: GO\nFindings: - None\nBlocking Unknowns: - None\n",
+    ]) {
+        const res = normalizeReviewResponse(inlineClean, t);
+        assert.equal(validateReview(res, t), true);
+        assert.equal(res.criteria.every((c) => c.pass), true);
+        assert.deepEqual(res.findings, []);
+        assert.deepEqual(res.blockingUnknowns, []);
+    }
+});
+
+test("multi-target standalone non-slim prepareCodeFeature prompts for compact per-target metadata and scopes flat fallback per repo", async () => {
+    const { prepareCodeFeature } = await import("./workflow.mjs");
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "code-feature-multi-target-"));
+    try {
+        const commonDir = path.join(tmp, "common");
+        const brokerDir = path.join(tmp, "broker");
+        mkdirSync(path.join(commonDir, ".git"), { recursive: true });
+        mkdirSync(path.join(commonDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(commonDir, "src", "test"), { recursive: true });
+        mkdirSync(path.join(brokerDir, ".git"), { recursive: true });
+        mkdirSync(path.join(brokerDir, "src", "main"), { recursive: true });
+        mkdirSync(path.join(brokerDir, "src", "test"), { recursive: true });
+
+        writeFileSync(path.join(commonDir, "src", "main", "IpcContract.kt"), "class IpcContract\n", "utf8");
+        writeFileSync(path.join(commonDir, "src", "test", "IpcContractTest.kt"), "class IpcContractTest\n", "utf8");
+        writeFileSync(path.join(brokerDir, "src", "main", "BrokerHandler.kt"), "class BrokerHandler\n", "utf8");
+        writeFileSync(path.join(brokerDir, "src", "test", "BrokerHandlerTest.kt"), "class BrokerHandlerTest\n", "utf8");
+
+        const multiTask = {
+            ...task(),
+            requirements: [
+                { id: "R1", text: "Add IPC flag in Common." },
+                { id: "R2", text: "Handle IPC flag in Broker." },
+            ],
+            targets: [
+                {
+                    ...task().targets[0],
+                    id: "T-COMMON",
+                    repository: "common",
+                    localPath: "common",
+                    title: "Common IPC flag",
+                    acceptanceCriteria: ["Common passes IPC flag"],
+                },
+                {
+                    ...task().targets[0],
+                    id: "T-BROKER",
+                    repository: "broker",
+                    localPath: "broker",
+                    slug: "security/ad-accounts-for-android",
+                    hostname: "msft.ghe.com",
+                    title: "Broker IPC handler",
+                    acceptanceCriteria: ["Broker handles IPC flag"],
+                },
+            ],
+        };
+
+        const fakeGitExec = (_cmd, args, opts = {}) => {
+            const cwd = String(opts.cwd || "");
+            if (args.includes("--porcelain")) {
+                if (cwd.endsWith("common")) return "?? src/main/IpcContract.kt\n?? src/test/IpcContractTest.kt\n";
+                if (cwd.endsWith("broker")) return "?? src/main/BrokerHandler.kt\n?? src/test/BrokerHandlerTest.kt\n";
+            }
+            if (args.includes("rev-parse")) return "a".repeat(40);
+            return "";
+        };
+
+        const compactMultiTargetBuilder = [
+            "Implemented Common IPC contract and Broker handler directly on disk.",
+            "",
+            "```json",
+            JSON.stringify({
+                targets: [
+                    {
+                        targetId: "T-COMMON",
+                        repository: "common",
+                        summary: "Added IPC contract flag in Common.",
+                        testsAddedOrUpdated: ["src/test/IpcContractTest.kt"],
+                        pr: {
+                            title: "Add IPC flag in Common",
+                            summary: "Common IPC changes.",
+                            testPlan: "IpcContractTest covers flag on/off.",
+                            breakingChanges: "None",
+                            rolloutAndFlag: "Default-off CommonFlight.",
+                        },
+                    },
+                    {
+                        targetId: "T-BROKER",
+                        repository: "broker",
+                        summary: "Handled IPC contract flag in Broker.",
+                        testsAddedOrUpdated: ["src/test/BrokerHandlerTest.kt"],
+                        pr: {
+                            title: "Handle IPC flag in Broker",
+                            summary: "Broker handler changes.",
+                            testPlan: "BrokerHandlerTest covers handler path.",
+                            breakingChanges: "None",
+                            rolloutAndFlag: "Default-off BrokerFlight.",
+                        },
+                    },
+                ],
+                traceability: [
+                    {
+                        requirementId: "R1",
+                        targetIds: ["T-COMMON"],
+                        filePaths: ["src/main/IpcContract.kt"],
+                        testLocations: ["src/test/IpcContractTest.kt"],
+                        verification: "Verified by IpcContractTest.",
+                    },
+                    {
+                        requirementId: "R2",
+                        targetIds: ["T-BROKER"],
+                        filePaths: ["src/main/BrokerHandler.kt"],
+                        testLocations: ["src/test/BrokerHandlerTest.kt"],
+                        verification: "Verified by BrokerHandlerTest.",
+                    },
+                ],
+                blockingUnknowns: [],
+            }),
+            "```",
+        ].join("\n");
+
+        const multiEvidence = evidence(multiTask);
+        const ctx = context(
+            [multiEvidence, compactMultiTargetBuilder, "VERDICT: GO\n\n## Findings\n- None\n"],
+            multiTask,
+            {
+                workspaceRoot: tmp,
+                slimSchemas: false,
+                verifyPrerequisites: false,
+                applyToWorkspace: false,
+                manageWorkspace: false,
+            },
+        );
+        const result = await prepareCodeFeature(ctx, {
+            exec: fakeGitExec,
+            verifyLocal: () => ({ ok: true, errors: [], deferredWarnings: [], commandsAttempted: [] }),
+        });
+
+        assert.equal(result.recommendation, "publication-ready");
+        const builderPrompt = ctx.calls[1].prompt;
+        assert.match(builderPrompt, /targets:\s*\[\{\s*targetId,\s*repository/);
+        assert.match(builderPrompt, /traceability:\s*\[\{\s*requirementId,\s*targetIds/);
+        assert.match(builderPrompt, /do NOT dump full-file content/i);
+
+        const commonTarget = result.implementation.targets.find((item) => item.targetId === "T-COMMON");
+        const brokerTarget = result.implementation.targets.find((item) => item.targetId === "T-BROKER");
+        assert.deepEqual(commonTarget.testsAddedOrUpdated, ["src/test/IpcContractTest.kt"]);
+        assert.deepEqual(brokerTarget.testsAddedOrUpdated, ["src/test/BrokerHandlerTest.kt"]);
+        assert.equal(commonTarget.pr.title, "Add IPC flag in Common");
+        assert.equal(brokerTarget.pr.title, "Handle IPC flag in Broker");
+        assert.deepEqual(result.implementation.traceability.map((row) => row.targetIds), [["T-COMMON"], ["T-BROKER"]]);
+        assert.deepEqual(validateImplementation(result.implementation, normalizeTask({ task: multiTask }), { workspaceRoot: tmp }), []);
+
+        // Flat compact summary fallback scopes reportedTests per target repo and traces all changed targets.
+        const flatNormalized = normalizeImplementationResponse(
+            {
+                verdict: "pass",
+                summary: "Updated both Common and Broker on disk.",
+                testsAddedOrUpdated: ["src/test/IpcContractTest.kt", "src/test/BrokerHandlerTest.kt"],
+            },
+            normalizeTask({ task: multiTask }),
+            { workspaceRoot: tmp, exec: fakeGitExec },
+        );
+        const flatCommon = flatNormalized.targets.find((item) => item.targetId === "T-COMMON");
+        const flatBroker = flatNormalized.targets.find((item) => item.targetId === "T-BROKER");
+        assert.deepEqual(flatCommon.testsAddedOrUpdated, ["src/test/IpcContractTest.kt"]);
+        assert.deepEqual(flatBroker.testsAddedOrUpdated, ["src/test/BrokerHandlerTest.kt"]);
+        for (const row of flatNormalized.traceability) {
+            assert.deepEqual(row.targetIds, ["T-COMMON", "T-BROKER"]);
+            assert.ok(row.filePaths.includes("src/main/IpcContract.kt"));
+            assert.ok(row.filePaths.includes("src/main/BrokerHandler.kt"));
+            assert.ok(row.testLocations.includes("src/test/IpcContractTest.kt"));
+            assert.ok(row.testLocations.includes("src/test/BrokerHandlerTest.kt"));
+        }
+        assert.deepEqual(validateImplementation(flatNormalized, normalizeTask({ task: multiTask }), { workspaceRoot: tmp }), []);
     } finally {
         rmSync(tmp, { recursive: true, force: true });
     }
