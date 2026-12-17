@@ -58,9 +58,9 @@ REQUIRED_SUBMODULES = [
 # frozen snapshot, which is exactly why this check exists. See docs/broker-remote-migration.md.
 EXPECTED_REMOTES = {
     "broker": ("msft.ghe.com", "security/ad-accounts-for-android"),
-    "common": ("github.com", "microsoft-authentication-library-common-for-android"),
-    "msal": ("github.com", "microsoft-authentication-library-for-android"),
-    "adal": ("github.com", "azure-activedirectory-library-for-android"),
+    "common": ("github.com", "AzureAD/microsoft-authentication-library-common-for-android"),
+    "msal": ("github.com", "AzureAD/microsoft-authentication-library-for-android"),
+    "adal": ("github.com", "AzureAD/azure-activedirectory-library-for-android"),
 }
 
 # Nested submodules: a parent repo can build against its OWN copy of a library rather than the
