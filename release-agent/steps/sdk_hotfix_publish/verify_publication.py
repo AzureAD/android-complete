@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from orchestrator.authority import OwnStepData
 from orchestrator.evidence import StepData
 from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import MISSING, StepContext, thaw
@@ -16,6 +17,7 @@ NAME = "Verify GitHub releases & Maven Central publication"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+EVIDENCE = (OwnStepData(),)
 
 # Maven Central artifacts keyed by which patched SDK component triggers them.
 # Broker is internal-only (Azure Artifacts), so Broker-only hotfixes skip Maven Central automatically.

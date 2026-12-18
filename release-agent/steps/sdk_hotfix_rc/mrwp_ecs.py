@@ -2,6 +2,7 @@
 """Step: `sdk_hotfix_rc.mrwp_ecs` — monitor `HF<N>-ECS` MRWP (#2519) run triggered by #3033 Stage 4."""
 from __future__ import annotations
 
+from orchestrator.authority import OwnStepData
 from orchestrator.step_context import StepContext
 from steps.lib import sdk_hotfix_helpers as H
 
@@ -11,6 +12,7 @@ NAME = "Monitor MRWP HF-ECS validation (#2519)"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+EVIDENCE = (OwnStepData(),)
 
 
 def build(context: StepContext):

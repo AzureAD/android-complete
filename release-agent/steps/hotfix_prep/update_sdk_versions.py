@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from orchestrator.authority import OwnStepData
 from orchestrator.outcomes import Blocked, Done, NeedsSkill
 from orchestrator.evidence import StepData
 from orchestrator.step_context import MISSING, StepContext
@@ -16,6 +17,7 @@ NAME = "Update Authenticator PhoneFactor/gradle.properties with hotfix SDK versi
 REQUIRED_TOOLS = ("az",)
 REPEATABLE = True
 WRITE_COMMAND = "update-auth-sdk-versions"
+EVIDENCE = (OwnStepData(),)
 
 
 def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dict]]:

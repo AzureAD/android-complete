@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from orchestrator.evidence import PipelineEvidence, StepData
+from orchestrator.authority import OwnStepData
+from orchestrator.evidence import StepData
 from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import MISSING, StepContext, thaw
 from steps.lib import sdk_hotfix_helpers as H
@@ -16,6 +17,7 @@ NAME = "Monitor Stages 5-9 (Publish Internal, Maven Central & Integration Branch
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+EVIDENCE = (OwnStepData(),)
 
 # Stages that may legitimately complete with result 'skipped' depending on parameters
 # (e.g. isLatestRelease=false skips UpdatePipelineVariables; Broker-only skips Maven jobs).
@@ -78,17 +80,7 @@ def build(context: StepContext):
     if timeline_health:
         step_data["timeline_health"] = timeline_health
 
-    updates = (
-        StepData(step_data),
-        PipelineEvidence({
-            "sdk_hotfix": {
-                "run_id": run_id,
-                "url": P.sdk_hotfix_build_url(run_id),
-                "def_id": P.SDK_HOTFIX_DEF,
-                "stage": pending[0] if pending else (failed[0] if failed else "CreateBranchesForAutomatedPRs"),
-            }
-        }),
-    )
+    updates = (StepData(step_data),)
 
     if failed:
         return Blocked(

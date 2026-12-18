@@ -16,6 +16,7 @@ from typing import Mapping
 class PipelineSlot(str, Enum):
     CHECKER = "checker"
     ORCHESTRATOR = "orchestrator"
+    SDK_HOTFIX = "sdk_hotfix"
     FINAL = "final"
     FINAL_AUTH = "final_auth"
     ECS = "ecs"
@@ -46,6 +47,7 @@ class PipelineLaneSpec:
 PIPELINE_LANE_SPECS: Mapping[PipelineSlot, PipelineLaneSpec] = MappingProxyType({
     PipelineSlot.CHECKER: PipelineLaneSpec(PipelineSlot.CHECKER),
     PipelineSlot.ORCHESTRATOR: PipelineLaneSpec(PipelineSlot.ORCHESTRATOR),
+    PipelineSlot.SDK_HOTFIX: PipelineLaneSpec(PipelineSlot.SDK_HOTFIX),
     PipelineSlot.FINAL: PipelineLaneSpec(PipelineSlot.FINAL),
     PipelineSlot.FINAL_AUTH: PipelineLaneSpec(PipelineSlot.FINAL_AUTH),
     PipelineSlot.ECS: PipelineLaneSpec(

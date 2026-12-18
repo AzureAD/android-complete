@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from orchestrator.authority import OwnStepData, PipelineScope, PipelineSlot, VersionEvidence
 from orchestrator.evidence import PipelineEvidence, ReleaseVersions, StepData
 from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import MISSING, StepContext, thaw
@@ -16,6 +17,11 @@ NAME = "Monitor Stages 1-3 (Version Resolution, Validation & Branch Setup)"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+EVIDENCE = (
+    OwnStepData(),
+    PipelineScope(PipelineSlot.SDK_HOTFIX),
+    VersionEvidence(keys=("common", "msal", "broker")),
+)
 
 
 def build(context: StepContext):
@@ -80,17 +86,17 @@ def build(context: StepContext):
         "stages": {sid: stage_map.get(sid) for sid in P.SDK_HOTFIX_PREP_STAGE_IDS},
         "versions": versions,
     }
+    runs = dict(thaw(context.evidence.pipeline_runs) or {})
+    runs["sdk_hotfix"] = {
+        "run_id": run_id,
+        "url": P.sdk_hotfix_build_url(run_id),
+        "def_id": P.SDK_HOTFIX_DEF,
+        "versions": versions,
+        "stage": "BranchSetup" if not pending and not failed else (pending[0] if pending else failed[0]),
+    }
     updates = [
         StepData(step_data),
-        PipelineEvidence({
-            "sdk_hotfix": {
-                "run_id": run_id,
-                "url": P.sdk_hotfix_build_url(run_id),
-                "def_id": P.SDK_HOTFIX_DEF,
-                "versions": versions,
-                "stage": "BranchSetup" if not pending and not failed else (pending[0] if pending else failed[0]),
-            }
-        }),
+        PipelineEvidence(runs),
     ]
     if versions:
         updates.append(ReleaseVersions(versions))

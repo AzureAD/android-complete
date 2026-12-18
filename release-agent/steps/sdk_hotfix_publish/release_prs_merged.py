@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from orchestrator.authority import OwnStepData
 from orchestrator.evidence import StepData
 from orchestrator.outcomes import Blocked, Done, InProgress
 from orchestrator.step_context import MISSING, StepContext, thaw
@@ -17,6 +18,7 @@ NAME = "Verify all SDK hotfix PRs (Freeze + Integration) are merged"
 REQUIRED_TOOLS = ("gh",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+EVIDENCE = (OwnStepData(),)
 
 
 def _check_pr_state(repo_key: str, head: str, base: str, pr_number: int | None) -> tuple[bool, str, str]:

@@ -6,14 +6,19 @@ payload, or a human prompt), plus its knobs / knowledge / config. There is NO
 hand-maintained registry — steps are AUTO-DISCOVERED by scanning the package, so
 adding a step can never "forget" to register it.
 
-Contract a step module exposes:
-    ID: str                     # step id (matches config/phases.yaml)
-    KIND: str                   # 'agent' | 'external' | 'human' | 'attest' | 'gate'
+Contract a step module exposes (see `docs/creating-a-step.md` for full templates):
+    ID: str                     # step id (matches config/phases.yaml or workflow_composer.py)
+    KIND: str                   # 'auto_step' | 'auto_write' | 'auto_notify' | 'approval_write' | 'human_action' | 'approval_gate'
+    NAME: str                   # human-friendly display name
+    REQUIRED_TOOLS: tuple       # e.g. ('az',), ('gh',), ('workiq',), or ()
     def build(context: StepContext) -> Outcome # immutable inputs, typed evidence updates
-    # agent steps also declare EFFECT_MODE; effectful agents declare EFFECT_RECOVERY,
-    # prepare_effect and execute; transactional agents additionally declare reconcile.
-    # optional: NAME, KNOWLEDGE, CONFIG
-    # Auto build/execute/reconcile return Done, Blocked, or InProgress directly.
+    # auto_step also declares EFFECT_MODE ('read_only' | 'idempotent' | 'transactional')
+    # ANY step returning StepData / PipelineEvidence / ReleaseVersions / BrokerResource /
+    # UIFailureReminder in `updates=(...)` MUST declare `EVIDENCE = (...)` (enforced by
+    # `tests/test_contract.py::test_every_step_declares_required_evidence_authority`).
+    # Shared scopes (PipelineScope, VersionEvidence) may have at most ONE producer per workflow.
+    # Effectful auto_step handlers declare WRITES, EFFECT_RECOVERY, prepare_effect, execute, (reconcile).
+    # optional: RECHECK_WHEN_BLOCKED, REPEATABLE, KNOWLEDGE, CONFIG, PARAMETERS, remediation_hint()
 
 `discover()` returns {"<phase>.<step>": module} for every step module found.
 `get_step(phase, step)` returns the module or None; the handler catalog decides

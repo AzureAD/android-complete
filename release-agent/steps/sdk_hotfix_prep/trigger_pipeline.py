@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from orchestrator.authority import OwnStepData
 from orchestrator.outcomes import Blocked, Done, NeedsSkill
-from orchestrator.evidence import PipelineEvidence, StepData
+from orchestrator.evidence import StepData
 from orchestrator.step_context import MISSING, StepContext
 from tools import pipelines as P
 
@@ -15,6 +16,7 @@ NAME = "Trigger SDK Hotfix pipeline (Engineering #3033)"
 REQUIRED_TOOLS = ("az",)
 REPEATABLE = True
 WRITE_COMMAND = "trigger-sdk-hotfix"
+EVIDENCE = (OwnStepData(),)
 
 
 def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dict]]:
@@ -125,7 +127,6 @@ def build(context: StepContext):
             links=links,
             updates=(
                 StepData({"run_id": run_id, "url": url, "mode": "attach"}),
-                PipelineEvidence({"sdk_hotfix": {"run_id": run_id, "url": url, "def_id": P.SDK_HOTFIX_DEF}}),
             ),
         )
 

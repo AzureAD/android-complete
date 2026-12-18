@@ -237,4 +237,113 @@ def test_external_steps_forbid_obsolete_requires_approval_flag_and_bound_error_m
     assert len(md) < 5_000
 
 
+def test_every_step_declares_required_evidence_authority():
+    """Static AST guardrail: any step emitting StepData/PipelineEvidence/ReleaseVersions/etc.
+    MUST declare the matching EVIDENCE scope so runtime apply_evidence() can never crash."""
+    import ast
+    import inspect
+    import steps as steps_pkg
+    from orchestrator.authority import (
+        BrokerPlanEvidence,
+        OwnStepData,
+        PipelineScope,
+        UIFailureContribution,
+        VersionEvidence,
+    )
+
+    constructor_to_scope = {
+        "StepData": OwnStepData,
+        "PipelineEvidence": PipelineScope,
+        "ReleaseVersions": VersionEvidence,
+        "BrokerResource": BrokerPlanEvidence,
+        "UIFailureReminder": UIFailureContribution,
+    }
+
+    def _constructed_evidence_types(filepath: str) -> set[str]:
+        with open(filepath, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=filepath)
+        found: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if name in constructor_to_scope:
+                    found.add(name)
+        return found
+
+    # Map known internal helper modules that construct evidence on behalf of step modules.
+    helper_evidence_by_call = {
+        "check_sdk_mrwp_provider": {"StepData"},
+        "evaluate_ring_bake": {"StepData"},
+        "check_mrwp_lane": {"PipelineEvidence"},
+    }
+
+    discovered = steps_pkg.discover(force=True)
+    assert discovered, "step discovery returned empty catalog"
+    offenders: list[str] = []
+    for key, mod in sorted(discovered.items()):
+        path = inspect.getsourcefile(mod)
+        if not path or not os.path.isfile(path):
+            continue
+        used = _constructed_evidence_types(path)
+        with open(path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        for helper_fn, helper_types in helper_evidence_by_call.items():
+            if helper_fn in src:
+                used |= helper_types
+        if not used:
+            continue
+        declared = tuple(getattr(mod, "EVIDENCE", ()) or ())
+        declared_types = {type(s) for s in declared}
+        for ev_name in sorted(used):
+            req_scope = constructor_to_scope[ev_name]
+            if req_scope not in declared_types:
+                offenders.append(
+                    f"{key} ({os.path.relpath(path, ROOT)}): emits {ev_name}(...) without declaring {req_scope.__name__} in EVIDENCE"
+                )
+    assert not offenders, (
+        "Step EVIDENCE contract violation (would crash engine.apply_evidence() at runtime):\n  "
+        + "\n  ".join(offenders)
+    )
+
+
+def test_run_drain_records_error_entry_in_journal_on_step_exception(tmp_path, monkeypatch):
+    """If a step raises an unexpected error during drain, run_drain() writes status='error' to drain-runs.jsonl."""
+    import pytest
+    from orchestrator import drain as drain_mod
+    from orchestrator import m365_capabilities as M
+
+    runs_root = str(tmp_path / "runs")
+    os.makedirs(runs_root, exist_ok=True)
+    st = ReleaseState(
+        release_id="2026-12-18-err-test",
+        ccd="2026-12-18",
+        release_kind="hotfix",
+        targets=["sdk"],
+        owner_email="owner@microsoft.com",
+        timezone="America/Los_Angeles",
+        hotfix={"sdk_components": {"broker": "14.2.0", "common": "skip", "msal": "skip"}, "sdk_hotfix_run_id": "1747069"},
+    )
+    for item_id in ("build_access", "mcp_servers", "m365_access", "teams_notify"):
+        extra = {"capability_binding": M.binding(st)} if item_id == "m365_access" else {}
+        st.readiness_items[item_id] = {"status": "pass", "at": "2026-12-18T00:00:00+00:00", **extra}
+    for item_id in ("saw_ame", "yubikey"):
+        st.readiness_items[item_id] = {"status": "attested", "at": "2026-12-18T00:00:00+00:00"}
+    st.set_step("sdk_hotfix_prep", "trigger_pipeline", StepState(status="done", data={"run_id": "1747069"}))
+    st.save(os.path.join(runs_root, st.release_id, "release-state.json"))
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("simulated handler crash")
+
+    monkeypatch.setattr(drain_mod, "_drain_python_loop", _boom)
+    with pytest.raises(RuntimeError, match="simulated handler crash"):
+        drain_mod.run_drain(runs_root, st.release_id, CONFIG, trigger="interactive", deliver=False)
+
+    records = drain_mod.read_drain_runs(runs_root, st.release_id)
+    assert len(records) == 1
+    assert records[0]["status"] == "error"
+    assert "RuntimeError: simulated handler crash" in records[0]["error"]
+
+
+
 

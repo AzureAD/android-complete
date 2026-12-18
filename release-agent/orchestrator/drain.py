@@ -1887,19 +1887,56 @@ def run_drain(
         prior_ms = 0
 
     reconciled_this_pass: set[str] = set()
-    st, orch = _drain_python_loop(
-        runs_root,
-        release,
-        config_path,
-        now=now,
-        as_of=as_of,
-        deliver=deliver,
-        mcp_caller=mcp_caller,
-        defer_rc_report_for_ai_diagnosis=bool(deliver and not finalize_run),
-        interactive=(trigger == "interactive"),
-        skip_reconcile_keys=skip_reconcile_keys,
-        reconciled_out=reconciled_this_pass,
-    )
+    try:
+        st, orch = _drain_python_loop(
+            runs_root,
+            release,
+            config_path,
+            now=now,
+            as_of=as_of,
+            deliver=deliver,
+            mcp_caller=mcp_caller,
+            defer_rc_report_for_ai_diagnosis=bool(deliver and not finalize_run),
+            interactive=(trigger == "interactive"),
+            skip_reconcile_keys=skip_reconcile_keys,
+            reconciled_out=reconciled_this_pass,
+        )
+    except Exception as exc:
+        err_elapsed = prior_ms + max(1, int((_monotonic.monotonic() - t_mono_start) * 1000))
+        err_msg = f"{type(exc).__name__}: {exc}"
+        err_rec = {
+            "schema_version": DRAIN_SCHEMA_VERSION,
+            "run_id": run_id,
+            "release_id": release,
+            "trigger": trigger,
+            "expected_slot": expected_slot,
+            "started_at": started_at,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": err_elapsed,
+            "status": "error",
+            "error": err_msg,
+            "missed_slots": missed_slots,
+            "missed_slot_count": len(missed_slots),
+            "entered": entered,
+            "exited": entered,
+            "executed_steps": [],
+            "waiting": classify_waiting(orch_initial, now_utc),
+            "risk": {
+                "level": "normal",
+                "unattended_business_hours": 0.0,
+                "external_cutoff": None,
+                "reason": "drain_exception",
+            },
+            "notification": {"sent": False, "due": False, "reason": "drain_exception", "channels": []},
+        }
+        try:
+            _append_drain_record(runs_root, release, err_rec)
+            C.elog(runs_root, release).log(
+                "drain_error", run_id=run_id, trigger=trigger, error=err_msg[:500]
+            )
+        except Exception:
+            pass
+        raise
     elapsed_ms = prior_ms + max(1, int((_monotonic.monotonic() - t_mono_start) * 1000))
     pending_host_work = (
         []

@@ -573,3 +573,91 @@ def test_fail_fast_rejects_nonexistent_sdk_tag_and_auth_branch(tmp_path, monkeyp
     assert res_skip["ok"] is False
     assert "at least one base version" in res_skip["error"]
     assert not os.path.exists(C.state_path(runs_root, "2026-12-21-empty-sdk"))
+
+
+def test_sdk_hotfix_engine_run_until_gate_applies_all_evidence_scopes():
+    """Exercise every SDK hotfix auto_step through Orchestrator.run_until_gate() so EVIDENCE authority is verified end-to-end."""
+    from orchestrator import m365_capabilities as M
+
+    st = _sdk_state(run_id="1747069")
+    # Sign readiness gate so phase steps are eligible
+    for item_id in ("build_access", "mcp_servers", "m365_access", "teams_notify"):
+        extra = {"capability_binding": M.binding(st)} if item_id == "m365_access" else {}
+        st.readiness_items[item_id] = {"status": "pass", "at": "2026-12-18T00:00:00+00:00", **extra}
+    for item_id in ("saw_ame", "yubikey"):
+        st.readiness_items[item_id] = {"status": "attested", "at": "2026-12-18T00:00:00+00:00"}
+
+    # 1. trigger_pipeline (attach mode) + branch_setup -> stops at human commit_changes
+    defaults = {
+        "sdk_hotfix_prep.branch_setup": {
+            "build": {"id": 1747069, "tags": ["HotfixBrokerVersion-14.2.1"]},
+            "stages": {
+                "VersionResolution": {"state": "completed", "result": "succeeded"},
+                "ValidateBranchesAndLibraries": {"state": "completed", "result": "succeeded"},
+                "BranchSetup": {"state": "completed", "result": "succeeded"},
+            },
+        },
+        "sdk_hotfix_rc.mrwp_ecs": {
+            "mrwp_build": {"id": 9101, "rc": 1, "status": "completed", "result": "succeeded"},
+            "test_summary": {"passed": 100, "total": 100, "pass_rate_pct": 100.0},
+        },
+        "sdk_hotfix_rc.mrwp_local": {
+            "mrwp_build": {"id": 9102, "rc": 1, "status": "completed", "result": "succeeded"},
+            "test_summary": {"passed": 100, "total": 100, "pass_rate_pct": 100.0},
+        },
+        "sdk_hotfix_publish.publish_and_branches": {
+            "stages": {
+                "RemoveRC": {"state": "completed", "result": "succeeded"},
+                "PublishInternal": {"state": "completed", "result": "succeeded"},
+                "PublishToMavenCentral": {"state": "completed", "result": "skipped"},
+                "UpdatePipelineVariables": {"state": "completed", "result": "skipped"},
+                "CreateBranchesForAutomatedPRs": {"state": "completed", "result": "succeeded"},
+            },
+        },
+        "sdk_hotfix_publish.release_prs_merged": {
+            "prs": [
+                {"repo": "broker", "kind": "freeze", "number": 601, "url": "https://msft.ghe.com/security/ad-accounts-for-android/pull/601"},
+                {"repo": "broker", "kind": "integration", "number": 602, "url": "https://msft.ghe.com/security/ad-accounts-for-android/pull/602"},
+            ],
+            "pr_states": {"broker:freeze": "MERGED", "broker:integration": "MERGED"},
+        },
+        "sdk_hotfix_publish.verify_publication": {
+            "stage_state": {"state": "completed", "result": "succeeded", "build_id": "1747069"},
+        },
+    }
+    # 1. trigger_pipeline (auto_write) completed by trigger-sdk-hotfix -> branch_setup runs via run_until_gate
+    st.set_step("sdk_hotfix_prep", "trigger_pipeline", StepState(status="done", data={"run_id": "1747069"}))
+    orch = Orchestrator(CONFIG, st, step_defaults=defaults)
+    orch.run_until_gate()
+    assert st.get_step("sdk_hotfix_prep", "branch_setup").status == "done"
+    assert st.versions["broker"] == "14.2.1"
+    assert st.pipeline_runs["sdk_hotfix"]["run_id"] == "1747069"
+
+    # 2. Complete commit_changes & Gate 1 -> mrwp_ecs & mrwp_local run through engine and hold at rc_gate
+    st.set_step("sdk_hotfix_prep", "commit_changes", StepState(status="done"))
+    st.set_step("sdk_hotfix_rc", "approve_rc_testing", StepState(status="done"))
+    st.gate_decisions.append({"step": "sdk_hotfix_rc.approve_rc_testing", "decision": "approved", "at": "2026-12-18T00:01:00+00:00"})
+    orch.run_until_gate()
+    assert st.get_step("sdk_hotfix_rc", "mrwp_ecs").status == "done"
+    assert st.get_step("sdk_hotfix_rc", "mrwp_local").status == "done"
+    assert st.get_step("sdk_hotfix_rc", "mrwp_ecs").data["build_id"] == "9101"
+
+    # 3. Approve rc_gate & Gate 2 -> publish_and_branches runs and holds at release_prs
+    st.set_step("sdk_hotfix_rc", "rc_gate", StepState(status="done"))
+    st.gate_decisions.append({"step": "sdk_hotfix_rc.rc_gate", "decision": "approved", "at": "2026-12-18T00:02:00+00:00"})
+    st.set_step("sdk_hotfix_publish", "approve_publish", StepState(status="done"))
+    st.gate_decisions.append({"step": "sdk_hotfix_publish.approve_publish", "decision": "approved", "at": "2026-12-18T00:03:00+00:00"})
+    orch.run_until_gate()
+    assert st.get_step("sdk_hotfix_publish", "publish_and_branches").status == "done"
+
+    # 4. Mark release_prs done -> release_prs_merged runs and holds at Gate 3
+    st.set_step("sdk_hotfix_publish", "release_prs", StepState(status="done"))
+    orch.run_until_gate()
+    assert st.get_step("sdk_hotfix_publish", "release_prs_merged").status == "done"
+
+    # 5. Mark Gate 3 done -> verify_publication runs and completes Phase 3
+    st.set_step("sdk_hotfix_publish", "approve_release_notes", StepState(status="done"))
+    st.gate_decisions.append({"step": "sdk_hotfix_publish.approve_release_notes", "decision": "approved", "at": "2026-12-18T00:04:00+00:00"})
+    orch.run_until_gate()
+    assert st.get_step("sdk_hotfix_publish", "verify_publication").status == "done"
+
