@@ -764,3 +764,87 @@ def test_canonical_yaml_identifiers_survive_display_title_changes():
         info = A._signoff_info({"id": 777}, auth_records, match_basis="release_branch", stage_name=stage_id)
         assert info is not None and info["stage_ref"] == stage_id
 
+
+def test_find_final_auth_build_flags_newer_post_merge_commit_mismatch(monkeypatch):
+    from tools import pipelines as P_pkg
+    from tools.pipelines import auth_app as A
+
+    # 1. Only a pre-merge branch-cut build exists -> still None (keep polling)
+    monkeypatch.setattr(
+        P_pkg, "_az_json",
+        lambda args, timeout=90: (True, [
+            {
+                "id": 355246001,
+                "reason": "individualCI",
+                "sourceBranch": "refs/heads/release/2026/09/10",
+                "sourceVersion": "aaaaaaa111111111111111111111111111111111",
+                "queueTime": "2026-09-10T10:00:00Z",
+                "status": "completed",
+                "result": "succeeded",
+                "tags": ["6.2609.5999"],
+            },
+        ], ""),
+    )
+    ok, info, _ = A.find_final_auth_build(
+        "release/2026/09/10",
+        commit=COMMIT,
+        merged_at="2026-09-10T12:00:00Z",
+    )
+    assert ok is True and info is None
+
+    # 2. A newer post-merge batched build exists with a different SHA -> commit_mismatch alert
+    monkeypatch.setattr(
+        P_pkg, "_az_json",
+        lambda args, timeout=90: (True, [
+            {
+                "id": 355246002,
+                "reason": "batchedCI",
+                "sourceBranch": "refs/heads/release/2026/09/10",
+                "sourceVersion": "bbbbbbb222222222222222222222222222222222",
+                "queueTime": "2026-09-10T12:05:00Z",
+                "status": "completed",
+                "result": "succeeded",
+                "tags": ["6.2609.6001"],
+                "buildNumber": "20260910.6",
+            },
+        ], ""),
+    )
+    ok2, info2, _ = A.find_final_auth_build(
+        "release/2026/09/10",
+        commit=COMMIT,
+        merged_at="2026-09-10T12:00:00Z",
+    )
+    assert ok2 is True and info2["commit_mismatch"] is True
+    assert info2["build_id"] == 355246002
+    assert info2["expected_commit"] == COMMIT
+
+
+def test_identify_auth_build_blocks_loudly_on_post_freeze_commit_mismatch():
+    st = _state()
+    ctx = context(st, model=identify_auth_build.BuildParameters)
+    pipelines = replace(
+        ctx.services.pipelines,
+        find_auth_freeze_pr=lambda branch, pr_id=None: (True, {
+            "pr_id": 18385040,
+            "url": "https://msazure.visualstudio.com/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18385040",
+            "status": "merged",
+            "merge_commit": COMMIT,
+            "closed_at": "2026-09-10T12:00:00Z",
+        }, ""),
+        find_final_auth_build=lambda branch, **kwargs: (True, {
+            "commit_mismatch": True,
+            "build_id": 355246002,
+            "version": "6.2609.6001",
+            "commit": "bbbbbbb222222222222222222222222222222222",
+            "expected_commit": COMMIT,
+            "status": "completed",
+            "result": "succeeded",
+        }, "commit mismatch"),
+    )
+    res = identify_auth_build.build(replace(ctx, services=replace(ctx.services, pipelines=pipelines)))
+    assert isinstance(res, Blocked)
+    assert "355246002" in res.reason
+    assert "build_id=355246002" in res.reason
+    assert any("355246002" in l["url"] for l in res.links)
+
+

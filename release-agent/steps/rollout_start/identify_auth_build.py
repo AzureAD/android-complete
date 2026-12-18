@@ -84,7 +84,7 @@ def _resolve_freeze_pr(context: StepContext, branch: str | None, *, build_only_i
         return finder(branch)
 
 
-def _resolve_build_info(context: StepContext, branch: str | None, *, merge_commit: str | None):
+def _resolve_build_info(context: StepContext, branch: str | None, *, merge_commit: str | None, merged_at: str | None = None):
     param_bid = getattr(context.parameters, "build_id", None)
     injected = context.input("build", MISSING)
     if param_bid is None and injected is not MISSING:
@@ -96,9 +96,12 @@ def _resolve_build_info(context: StepContext, branch: str | None, *, merge_commi
         return finder(branch or "", build_id=param_bid)
     if merge_commit:
         try:
-            return finder(branch, commit=merge_commit)
+            return finder(branch, commit=merge_commit, merged_at=merged_at)
         except TypeError:
-            return finder(branch)
+            try:
+                return finder(branch, commit=merge_commit)
+            except TypeError:
+                return finder(branch)
     return finder(branch)
 
 
@@ -142,6 +145,7 @@ def build(context: StepContext):
     # Skip when the release owner explicitly pinned `build_id` via step rerun parameters.
     pr_info = None
     merge_commit = None
+    merged_at = None
     if param_bid is None:
         ok_pr, pr_info, pr_detail = _resolve_freeze_pr(context, branch, build_only_injected=build_only_injected)
         if not ok_pr:
@@ -164,15 +168,34 @@ def build(context: StepContext):
                     links=links,
                 )
             merge_commit = str(pr_info.get("merge_commit") or "").strip() or None
+            merged_at = str(pr_info.get("closed_at") or "").strip() or None
 
     # Artifact 2: Official `AndroidBuild-1ES` (def 355246) CI run for the merged Freeze commit
-    ok_b, info, detail = _resolve_build_info(context, branch, merge_commit=merge_commit)
+    ok_b, info, detail = _resolve_build_info(context, branch, merge_commit=merge_commit, merged_at=merged_at)
     if not ok_b:
         return Blocked(
             "identify_auth_build: could not inspect final Authenticator build "
             f"for {branch or 'the release branch'} in pipeline {AUTH_RELEASE_APP_DEF} ({detail}). "
             "Investigate the release branch/build; the release digest will notify the owner "
             "by email and Release Console.",
+            links=links,
+        )
+    if isinstance(info, Mapping) and info.get("commit_mismatch"):
+        nbid = info.get("build_id")
+        nsha = str(info.get("commit") or "")[:10]
+        esha = str(info.get("expected_commit") or merge_commit or "")[:10]
+        nver = info.get("version") or info.get("build_number") or ""
+        if nbid:
+            links.append({
+                "name": f"Newer AndroidBuild-1ES #{nbid}" + (f" ({nver})" if nver else ""),
+                "url": auth_build_url(nbid),
+            })
+        return Blocked(
+            f"identify_auth_build: AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) build #{nbid} "
+            f"ran on {branch or 'the release branch'} after the Freeze PR merged, but its commit "
+            f"({nsha or 'unknown'}) differs from the Freeze PR merge commit ({esha or 'unknown'}) — "
+            "likely due to `batch: True` or an extra post-freeze commit on the release branch. "
+            f"Verify the extra commit(s) are intended; if so, rerun this step with `build_id={nbid}`.",
             links=links,
         )
     if not info:

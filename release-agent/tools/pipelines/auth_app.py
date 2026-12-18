@@ -337,18 +337,20 @@ def find_auth_freeze_pr(auth_branch, *, pr_id=None, timeout=60):
     raw_status = str(pr.get("status") or "").lower()
     norm_status = "merged" if raw_status == "completed" else ("open" if raw_status == "active" else "closed")
     merge_commit = ((pr.get("lastMergeCommit") or {}).get("commitId") or "").strip() or None
+    closed_at = str(pr.get("closedDate") or "").strip() or None
     pr_url = f"{org}/{quote(project, safe='')}/_git/{quote(repo_name, safe='')}/pullrequest/{pid}"
     return (True, {
         "pr_id": pid,
         "url": pr_url,
         "status": norm_status,
         "merge_commit": merge_commit,
+        "closed_at": closed_at,
         "source_ref": pr.get("sourceRefName"),
         "target_ref": pr.get("targetRefName"),
     }, "")
 
 
-def find_final_auth_build(auth_branch, timeout=90, *, build_id=None, commit=None):
+def find_final_auth_build(auth_branch, timeout=90, *, build_id=None, commit=None, merged_at=None):
     """Find/read the official final Authenticator build from `AndroidBuild-1ES` (def 355246)
     on `refs/heads/release/YYYY/MM/DD`.
 
@@ -384,7 +386,42 @@ def find_final_auth_build(auth_branch, timeout=90, *, build_id=None, commit=None
     ]
     if commit and build_id is None:
         want = str(commit).strip().lower()
-        valid = [b for b in valid if str(b.get("sourceVersion") or "").strip().lower() == want]
+        exact = [b for b in valid if str(b.get("sourceVersion") or "").strip().lower() == want]
+        if exact:
+            valid = exact
+        else:
+            # Check if a newer non-PR build was queued on `release/*` after the Freeze PR merged
+            # (e.g. `batch: True` or a post-freeze commit) so callers can alert loudly instead of polling forever.
+            from tools.pipelines.orchestrator import _parse_ado_iso
+            post_merge = []
+            merged_dt = _parse_ado_iso(merged_at) if merged_at else None
+            if merged_dt is not None:
+                for b in valid:
+                    if str(b.get("result") or "").lower() == "canceled":
+                        continue
+                    q_dt = _parse_ado_iso(b.get("queueTime"))
+                    if q_dt is not None and q_dt >= merged_dt:
+                        post_merge.append(b)
+            if post_merge:
+                newer = max(post_merge, key=lambda item: int(item["id"]))
+                return (
+                    True,
+                    {
+                        "commit_mismatch": True,
+                        "build_id": newer.get("id"),
+                        "version": _build_version_from_tags_or_number(newer),
+                        "commit": newer.get("sourceVersion"),
+                        "expected_commit": commit,
+                        "build_number": newer.get("buildNumber"),
+                        "status": newer.get("status"),
+                        "result": newer.get("result"),
+                        "queue_time": newer.get("queueTime"),
+                        "url": auth_build_url(newer.get("id")),
+                    },
+                    f"newer build #{newer.get('id')} queued after Freeze PR merge has commit "
+                    f"{str(newer.get('sourceVersion') or '')[:10]} != {want[:10]}",
+                )
+            valid = []
     if not valid:
         suffix = f" for commit {str(commit)[:10]}" if commit else ""
         return (True, None, f"no final Authenticator build found on {ref or 'pinned build'}{suffix} in def {AUTH_RELEASE_APP_DEF}")
