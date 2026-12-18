@@ -260,7 +260,7 @@ export async function unadmittedGitlinkRoots(
     const key = `${normalize(root)}\0${commitRevision}`;
     let linkRelPaths = descendantGitlinkCache.get(key);
     if (linkRelPaths === undefined) {
-        const tree = await systemRunner.run("git", ["ls-tree", "-r", "-d", "-z", "HEAD"], { cwd: root });
+        const tree = await systemRunner.run("git", ["ls-tree", "-r", "-d", "-z", commitRevision], { cwd: root });
         linkRelPaths = [];
         for (const item of tree.split("\0")) {
             const match = gitlinkEntryPattern.exec(item);

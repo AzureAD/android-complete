@@ -780,8 +780,9 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
     assert.equal(parsedPreambleTruncated.markdown, "");
     assert.ok(validateDesign(parsedPreambleTruncated).length > 0);
 
-    // 2a. Inline JSON example inside multiline review string must NOT overwrite verdict: NO-GO
-    const multilineReviewWithInlineJson = [
+    // 2a. Unescaped inline JSON inside multiline review string fails closed (never overwrites verdict to GO);
+    // valid escaped inline JSON parses cleanly with NO-GO and findings preserved.
+    const multilineReviewWithUnescapedInlineJson = [
         "{",
         '  "verdict": "NO-GO",',
         '  "summary": "Blocking issue found.",',
@@ -796,13 +797,82 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
         '  "reviewMarkdown": "See inline example {"verdict": "GO", "summary": "fake"} in doc."',
         "}",
     ].join("\n");
-    const parsedMultilineReview = parseReviewOutput(multilineReviewWithInlineJson);
-    assert.equal(parsedMultilineReview.unparseable, false);
-    assert.equal(parsedMultilineReview.verdict, "NO-GO");
-    assert.equal(parsedMultilineReview.pass, false);
-    assert.equal(parsedMultilineReview.findings.length, 1);
+    const parsedMultilineUnescaped = parseReviewOutput(multilineReviewWithUnescapedInlineJson);
+    assert.equal(parsedMultilineUnescaped.unparseable, true);
+    assert.equal(parsedMultilineUnescaped.verdict, "NO-GO");
+    assert.equal(parsedMultilineUnescaped.pass, false);
 
-    // 2b. Inline JSON example inside single-line review string must fail closed (never overwrite verdict to GO)
+    const multilineReviewWithEscapedInlineJson = JSON.stringify({
+        verdict: "NO-GO",
+        summary: "Blocking issue found.",
+        findings: [{
+            severity: "blocking",
+            area: "Contract",
+            issue: 'Design claims {"verdict": "GO", "pass": true} is accepted.',
+            recommendation: "Reject invalid payload.",
+        }],
+        reviewMarkdown: 'See inline example {"verdict": "GO", "summary": "fake"} in doc.',
+    }, null, 2);
+    const parsedMultilineEscaped = parseReviewOutput(multilineReviewWithEscapedInlineJson);
+    assert.equal(parsedMultilineEscaped.unparseable, false);
+    assert.equal(parsedMultilineEscaped.verdict, "NO-GO");
+    assert.equal(parsedMultilineEscaped.pass, false);
+    assert.equal(parsedMultilineEscaped.findings.length, 1);
+
+    // 2b. Multiline object with same-line summary + findings fails closed (never swallows findings into summary)
+    const multilineSameLineProps = [
+        "{",
+        '  "verdict": "GO",',
+        '  "summary": "Looks "good"", "findings": [{"severity": "blocking", "issue": "Bug"}]',
+        "}",
+    ].join("\n");
+    const parsedSameLineProps = parseReviewOutput(multilineSameLineProps);
+    assert.equal(parsedSameLineProps.unparseable, true);
+    assert.equal(parsedSameLineProps.verdict, "NO-GO");
+    assert.equal(parsedSameLineProps.pass, false);
+
+    // 2c. Missing summary terminator in multiline review fails closed at root close
+    const missingTerminatorRootClose = [
+        "{",
+        '  "verdict": "GO",',
+        '  "summary": "Missing closing quote',
+        '  "findings": [{"severity": "blocking", "issue": "Token leak"}]',
+        "}",
+    ].join("\n");
+    const parsedMissingTerminator = parseReviewOutput(missingTerminatorRootClose);
+    assert.equal(parsedMissingTerminator.unparseable, true);
+    assert.equal(parsedMissingTerminator.verdict, "NO-GO");
+    assert.equal(parsedMissingTerminator.pass, false);
+
+    // 2d. Multiline array with same-line items fails closed (never merges blocking item into suggestion)
+    const multilineArraySameLineItems = [
+        "{",
+        '  "verdict": "GO",',
+        '  "summary": "Review complete.",',
+        '  "findings": [',
+        '    "[suggestion] Minor", "Token "leak" exposes credentials"',
+        "  ]",
+        "}",
+    ].join("\n");
+    const parsedSameLineArray = parseReviewOutput(multilineArraySameLineItems);
+    assert.equal(parsedSameLineArray.unparseable, true);
+    assert.equal(parsedSameLineArray.verdict, "NO-GO");
+    assert.equal(parsedSameLineArray.pass, false);
+
+    // 2e. Zero-whitespace adjacent keys before findings + later reviewMarkdown fails closed
+    const adjacentKeysReview = [
+        "{",
+        '  "verdict": "GO",',
+        '  "summary":"Looks good""findings":[{"severity":"blocking","issue":"Token leak"}],',
+        '  "reviewMarkdown": "Notes."',
+        "}",
+    ].join("\n");
+    const parsedAdjacentKeys = parseReviewOutput(adjacentKeysReview);
+    assert.equal(parsedAdjacentKeys.unparseable, true);
+    assert.equal(parsedAdjacentKeys.verdict, "NO-GO");
+    assert.equal(parsedAdjacentKeys.pass, false);
+
+    // 2f. Inline JSON example inside single-line review string must fail closed (never overwrite verdict to GO)
     const compactReviewWithInlineJson = '{"verdict":"NO-GO","summary":"Bad","findings":[{"severity":"blocking","issue":"Bug"}],"reviewMarkdown":"See {"verdict":"GO","summary":"ok"}"}';
     const parsedCompactReview = parseReviewOutput(compactReviewWithInlineJson);
     assert.equal(parsedCompactReview.unparseable, true);
@@ -897,4 +967,127 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
         markdown: "# Valid Design\n\nConcrete details.",
         briefMarkdown: "# Brief",
     }).length > 0);
+
+    // 6. Multi-block fence matching: evidence with leading JSON example + trailing blocked metadata preserves blocked status
+    const multiBlockBlockedEvidence = [
+        "```json",
+        '{"sample": 1}',
+        "```",
+        "",
+        "Inspected partial files before hitting missing checkout.",
+        "",
+        "```json",
+        JSON.stringify({ status: "blocked", blockingReason: "Missing authenticator checkout" }),
+        "```",
+    ].join("\n");
+    const parsedBlockedEv = parseEvidenceOutput(multiBlockBlockedEvidence, [{ repository: "authenticator", revision: revA }]);
+    assert.equal(parsedBlockedEv.status, "blocked");
+    assert.match(parsedBlockedEv.blockingReason, /Missing authenticator checkout/);
+    assert.ok(validateEvidence(parsedBlockedEv).length > 0);
+
+    // 7. Prose review with earlier fenced JSON example and final Kotlin block preserves verdict
+    const proseReviewWithJsonAndKotlin = [
+        "Verdict: GO",
+        "",
+        "Example telemetry event:",
+        "```json",
+        '{"event": "start"}',
+        "```",
+        "",
+        "Optional helper:",
+        "```kotlin",
+        "fun ok() = true",
+        "```",
+    ].join("\n");
+    const parsedJsonAndKotlin = parseReviewOutput(proseReviewWithJsonAndKotlin);
+    assert.equal(parsedJsonAndKotlin.unparseable, false);
+    assert.equal(parsedJsonAndKotlin.verdict, "GO");
+    assert.equal(parsedJsonAndKotlin.pass, true);
+
+    // 8. Fenced NO-GO review followed by illustrative fenced GO review combines conservatively
+    const conflictingFencedReviews = [
+        "Primary assessment:",
+        "```json",
+        JSON.stringify({
+            verdict: "NO-GO",
+            summary: "Missing rollback gate.",
+            findings: [{ severity: "blocking", area: "Rollout", issue: "No kill switch.", recommendation: "Add ECS flight." }],
+        }),
+        "```",
+        "",
+        "Illustrative passing format:",
+        "```json",
+        JSON.stringify({ verdict: "GO", summary: "Example pass.", findings: [] }),
+        "```",
+    ].join("\n");
+    const parsedConflictingFences = parseReviewOutput(conflictingFencedReviews);
+    assert.equal(parsedConflictingFences.verdict, "NO-GO");
+    assert.equal(parsedConflictingFences.pass, false);
+    assert.ok(parsedConflictingFences.findings.some((f) => f.severity === "blocking" && /kill switch/i.test(f.issue)));
+
+    // 9. Heading + Verdict: GO before malformed fenced NO-GO review fails closed; heading before malformed design metadata fails closed
+    const headingBeforeMalformedReview = [
+        "# Independent Review",
+        "Verdict: GO",
+        "",
+        "```json",
+        '{"verdict": "NO-GO", "summary": "Broken',
+        "```",
+    ].join("\n");
+    const parsedHeadingMalformedReview = parseReviewOutput(headingBeforeMalformedReview);
+    assert.equal(parsedHeadingMalformedReview.unparseable, true);
+    assert.equal(parsedHeadingMalformedReview.verdict, "NO-GO");
+    assert.equal(parsedHeadingMalformedReview.pass, false);
+
+    const headingBeforeMalformedDesignMeta = [
+        "# Feature Design",
+        "",
+        "## Architecture",
+        "Details.",
+        "",
+        "```json",
+        '{"targetRepos": ["authenticator", "broken',
+        "```",
+    ].join("\n");
+    const parsedHeadingMalformedDesign = parseDesignOutput(headingBeforeMalformedDesignMeta);
+    assert.ok(validateDesign(parsedHeadingMalformedDesign).length > 0);
+
+    // 10. Markdown design opening with fenced JSON example skips the fence for firstSummaryLine
+    const designStartingWithFence = [
+        "```json",
+        '{"event": "passkey_started"}',
+        "```",
+        "",
+        "This design adds passkey-only 1st-MFA registration behind an ECS flight.",
+    ].join("\n");
+    const parsedFenceLead = parseDesignOutput(designStartingWithFence);
+    assert.deepEqual(validateDesign(parsedFenceLead), []);
+    assert.equal(parsedFenceLead.summary, "This design adds passkey-only 1st-MFA registration behind an ECS flight.");
+
+    // 11. Inline JSON inside valid prose and summaries is preserved (not flagged as corrupted JSON envelope)
+    for (const sentence of [
+        'Emits {"event":"start"} once per session.',
+        'Send {"enabled":true} only when the flight is on.',
+    ]) {
+        const parsedInlineProse = parseDesignOutput(sentence, { title: "Inline Prose" });
+        assert.deepEqual(validateDesign(parsedInlineProse), [], `expected valid design for: ${sentence}`);
+        assert.equal(parsedInlineProse.markdown, sentence);
+        assert.equal(parsedInlineProse.summary, sentence);
+    }
+
+    // 12. Bounded JSON example with common keys (title/summary only) is NOT stripped as design metadata
+    const boundedTitleSummaryExample = [
+        "Event schema:",
+        "",
+        "```json",
+        '{"title":"Sign-in","summary":"Started"}',
+        "```",
+        "",
+        "This payload is emitted when the user opens the flow.",
+    ].join("\n");
+    const parsedCommonExample = parseDesignOutput(boundedTitleSummaryExample, { title: "Real Feature" });
+    assert.deepEqual(validateDesign(parsedCommonExample), []);
+    assert.equal(parsedCommonExample.title, "Real Feature");
+    assert.ok(parsedCommonExample.markdown.includes('{"title":"Sign-in","summary":"Started"}'));
+    assert.ok(parsedCommonExample.markdown.includes("This payload is emitted"));
 });
