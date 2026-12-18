@@ -21,6 +21,7 @@ STEPS = [("intake", "Intake"), ("materials", "Materials"), ("routing", "Routing"
          ("investigate", "Investigate"), ("decide", "Decide"), ("fix", "Fix and PR"),
          ("poa", "Plan of Action"), ("closure", "Closure package")]
 STEP_IDS = [s for s, _ in STEPS]
+PHASES = [("Gather", 0, 4), ("Analyze", 4, 6), ("Deliver", 6, 9)]
 STATES = {"fix": ("Fix", "fix"), "no-fix": ("No fix", "nofix"), "duplicate": ("Duplicate", "dup"),
           "blocked": ("Blocked", "blocked")}
 RESULT_TAGS = {"Confirmed": "ok", "Partly true": "dup", "Overstated": "dup", "Not true": "nofix",
@@ -58,10 +59,23 @@ grid-template-columns:96px 1fr 230px 14px;padding:10px 4px}
 .reported{border-left:4px solid var(--ink);padding:2px 0 2px 14px;margin:0 0 16px;max-width:78ch}
 .reported h2,.answer h2{font-size:12px;color:var(--muted);margin:0 0 2px}.reported p{margin:0;font-size:16px}
 .answer{background:var(--soft);border-radius:6px;padding:10px 14px;margin:0 0 20px;max-width:80ch}.answer p{margin:0}
-.steps{display:flex;flex-wrap:wrap;gap:4px;list-style:none;padding:0;margin:0 0 18px;font-size:12px}
-.steps li{border:1px solid var(--rule);border-radius:4px;padding:2px 8px;color:var(--muted)}
-.steps .done{color:var(--ok);border-color:var(--ok)}.steps .now{color:#fff;background:var(--ink);border-color:var(--ink);font-weight:600}
-.steps .skip{text-decoration:line-through}
+.pipe{margin:0 0 22px}.phases,.steps{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));column-gap:3px}
+.phases{font-size:12px;color:var(--muted);margin-bottom:5px}
+.phases span{border-bottom:3px solid var(--rule);padding:0 0 3px 2px}.phases .done{border-color:#8CC198;color:#1E5426}
+.phases .now{border-color:var(--ink);color:var(--ink);font-weight:600}
+.ph-gather{grid-column:1/5}.ph-analyze{grid-column:5/7}.ph-deliver{grid-column:7/10}
+.steps{list-style:none;padding:0;margin:0;font-size:12px;line-height:1.2}
+.steps li{display:flex;flex-direction:column;justify-content:center;align-items:center;min-height:42px;
+padding:4px 8px 4px 16px;text-align:center;background:#EDF0F3;color:var(--muted);
+clip-path:polygon(0 0,calc(100% - 10px) 0,100% 50%,calc(100% - 10px) 100%,0 100%,10px 50%)}
+.steps li:first-child{padding-left:10px;clip-path:polygon(0 0,calc(100% - 10px) 0,100% 50%,calc(100% - 10px) 100%,0 100%)}
+.steps li:last-child{clip-path:polygon(0 0,100% 0,100% 100%,0 100%,10px 50%)}
+.steps .done{background:#D7EBDA;color:#1E5426}.steps .ic{font-weight:700;margin-right:3px}
+.steps .now{background:var(--ink);color:#fff;font-weight:600}.steps .now.wait{background:var(--blocked)}
+.steps .skip{background:repeating-linear-gradient(135deg,#F4F6F8 0 6px,#E4E8EC 6px 12px);color:#7D8790}
+.steps .skip b{font-weight:400;text-decoration:line-through}.steps small{font-size:11px;color:inherit}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media (forced-colors:active){.steps li{clip-path:none;border:1px solid CanvasText}.steps .now{border-width:3px}}
 table{width:100%;border-collapse:collapse}th{text-align:left;font-size:12px;font-weight:600;color:var(--muted);
 padding:6px 8px;border-bottom:1px solid var(--ink)}td{padding:8px;border-bottom:1px solid var(--rule);vertical-align:top}
 .tag{font-size:12px;font-weight:600;border-radius:4px;padding:1px 7px;color:var(--c);border:1px solid currentColor}
@@ -72,7 +86,8 @@ details.block>summary{cursor:pointer;padding:10px 14px;font-weight:600}.inner{pa
 .poa p{margin:0;max-width:80ch;white-space:pre-wrap}
 button.copy{font:inherit;font-size:12px;border:1px solid var(--rule);background:#fff;border-radius:4px;padding:1px 9px;cursor:pointer}
 .links{margin-top:26px;padding-top:12px;border-top:1px solid var(--rule);font-size:13px;display:flex;gap:20px;flex-wrap:wrap}
-@media (max-width:760px){.tiles{grid-template-columns:repeat(2,1fr)}.case summary{grid-template-columns:84px 1fr 14px}
+@media (max-width:760px){.phases{display:none}.steps{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:4px}
+.tiles{grid-template-columns:repeat(2,1fr)}.case summary{grid-template-columns:84px 1fr 14px}
 .next{grid-column:2/3}.more{padding-left:4px}}
 @media (max-width:420px){.tiles{grid-template-columns:1fr}.case summary{grid-template-columns:1fr 14px}
 .chip{justify-self:start}.next{grid-column:1/2}main{padding:16px 12px 32px}
@@ -124,22 +139,45 @@ def state_of(packet):
     return STATES.get(state, ("In progress", "run"))
 
 
-def steps_html(packet):
+def step_states(packet):
     now = current_step(packet)
-    finished = get(packet, "disposition.state") in ("fix", "no-fix", "duplicate") and now == "closure"
-    skip_fix = get(packet, "disposition.state") in ("no-fix", "duplicate")
-    out = []
-    for i, (sid, label) in enumerate(STEPS):
-        if sid == "fix" and skip_fix:
-            cls, note = "skip", " (not needed)"
+    state = get(packet, "disposition.state")
+    finished = state in ("fix", "no-fix", "duplicate") and now == "closure"
+    states = []
+    for i, sid in enumerate(STEP_IDS):
+        if sid == "fix" and state in ("no-fix", "duplicate"):
+            states.append("skip")
         elif i < STEP_IDS.index(now) or (finished and sid == now):
-            cls, note = "done", ""
-        elif sid == now:
-            cls, note = "now", ""
+            states.append("done")
         else:
-            cls, note = "", ""
-        out.append(f'<li class="{cls}"{" aria-current=step" if cls == "now" else ""}>{esc(label)}{note}</li>')
-    return '<ol class="steps" aria-label="Progress">' + "".join(out) + "</ol>"
+            states.append("now" if sid == now else "todo")
+    return states
+
+
+def steps_html(packet):
+    states = step_states(packet)
+    waiting = get(packet, "progress.waiting_on")
+    stuck = get(packet, "disposition.state") == "blocked" or (isinstance(waiting, str) and waiting.strip())
+    phases = []
+    for name, start, end in PHASES:
+        span = states[start:end]
+        cls = "done" if all(s in ("done", "skip") for s in span) else "now" if "now" in span else ""
+        phases.append(f'<span class="ph-{name.lower()} {cls}">{name}</span>')
+    out = []
+    for (sid, label), st in zip(STEPS, states):
+        if st == "skip":
+            out.append(f'<li class="skip"><b>{esc(label)}</b><small>not needed</small></li>')
+        elif st == "done":
+            out.append(f'<li class="done"><span><span class="ic" aria-hidden="true">✓</span>'
+                       f'<span class="sr">Done: </span>{esc(label)}</span></li>')
+        elif st == "now":
+            wait = " wait" if stuck else ""
+            note = '<small>waiting</small>' if stuck else ""
+            out.append(f'<li class="now{wait}" aria-current="step">{esc(label)}{note}</li>')
+        else:
+            out.append(f'<li>{esc(label)}</li>')
+    return ('<div class="pipe"><div class="phases" aria-hidden="true">' + "".join(phases) + '</div>'
+            '<ol class="steps" aria-label="Progress">' + "".join(out) + "</ol></div>")
 
 
 def step_label(packet):

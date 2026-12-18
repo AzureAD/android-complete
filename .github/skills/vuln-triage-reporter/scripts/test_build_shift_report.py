@@ -68,14 +68,22 @@ class ShiftReportTests(unittest.TestCase):
         page = self.read("case-100001.html")
         self.assertNotIn("<script>alert(1)", page)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
-        self.assertIn("Fix and PR (not needed)", page)
+        self.assertIn('<li class="skip"><b>Fix and PR</b><small>not needed</small></li>', page)
+        self.assertIn('<span class="ph-deliver done">Deliver</span>', page)
         self.assertLess(page.index("What's reported"), page.index("Our answer"))
 
         self.write(packet("100001", progress={"current_step": "investigate"}))
         self.run_report()
         page = self.read("case-100001.html")
-        self.assertIn('<li class="now" aria-current=step>Investigate</li>', page)
-        self.assertIn('<li class="done">History</li>', page)
+        self.assertIn('<li class="now" aria-current="step">Investigate</li>', page)
+        self.assertIn('<span class="sr">Done: </span>History</span></li>', page)
+        self.assertIn('<span class="ph-gather done">Gather</span>', page)
+        self.assertIn('<span class="ph-analyze now">Analyze</span>', page)
+
+        self.write(packet("100001", progress={"current_step": "materials", "waiting_on": "bundle password"}))
+        self.run_report()
+        self.assertIn('<li class="now wait" aria-current="step">Materials<small>waiting</small></li>',
+                      self.read("case-100001.html"))
 
     def test_missing_fields_show_a_visible_gap_and_poa_needs_confirmation(self):
         p = packet("100001", "fix", poa={"fix_plan": "Ship behind a flight."})
