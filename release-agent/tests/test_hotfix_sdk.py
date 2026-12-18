@@ -661,3 +661,93 @@ def test_sdk_hotfix_engine_run_until_gate_applies_all_evidence_scopes():
     orch.run_until_gate()
     assert st.get_step("sdk_hotfix_publish", "verify_publication").status == "done"
 
+
+def test_patchable_versions_and_feed_collision_guard(tmp_path, monkeypatch):
+    """Discover only latest patch per minor line (merging AndroidADAL feed) and block colliding targets."""
+    # Build synthetic workspace changelogs where dev's broker/changes.txt has 16.2.0 (missing 16.2.1!)
+    (tmp_path / "common").mkdir()
+    (tmp_path / "msal").mkdir()
+    (tmp_path / "broker").mkdir()
+    (tmp_path / "common" / "changelog.txt").write_text("vNext\nVersion 25.1.0\nVersion 25.0.0\n", encoding="utf-8")
+    (tmp_path / "msal" / "changelog").write_text("vNext\nVersion 8.7.0\nVersion 8.6.0\n", encoding="utf-8")
+    (tmp_path / "broker" / "changes.txt").write_text(
+        "vNext\nVersion 16.8.1\nVersion 16.2.0\nVersion 16.1.0\n", encoding="utf-8"
+    )
+
+    fake_feed = {
+        "common": {"25.1.1", "25.1.0", "25.0.0"},
+        "msal": {"8.7.0", "8.6.0", "21.0.0"},  # rogue test major version 21.0.0 should be ignored
+        "broker": {"16.8.1", "16.2.1", "16.2.0", "16.1.0", "21.0.0"},
+    }
+    patchable = P.discover_patchable_sdk_versions(
+        str(tmp_path),
+        include_live_feed=True,
+        feed_fetcher=lambda comp: (True, fake_feed[comp], ""),
+    )
+    # Broker 16.2.x line advances to 16.2.1 -> 16.2.2; 16.2.0 is NOT offered; rogue 21.0.0 excluded
+    broker_vers = [item["version"] for item in patchable["broker"]]
+    assert broker_vers == ["16.8.1", "16.2.1", "16.1.0"]
+    assert patchable["broker"][0] == {"version": "16.8.1", "next_version": "16.8.2", "is_latest": True}
+    assert patchable["broker"][1] == {"version": "16.2.1", "next_version": "16.2.2", "is_latest": False}
+    # Common 25.1.x advances to 25.1.1 from feed
+    assert patchable["common"][0]["version"] == "25.1.1"
+    # MSAL excludes rogue 21.0.0
+    assert [item["version"] for item in patchable["msal"]] == ["8.7.0", "8.6.0"]
+
+    # Pre-flight validation blocks broker=16.2.0 because 16.2.1 already exists in AndroidADAL feed
+    ok_bad, errs_bad = P.validate_sdk_base_versions_exist(
+        {"broker": "16.2.0", "common": "skip", "msal": "skip"},
+        check_fn=lambda comp, ver: (True, ver == "16.2.0", ""),
+        feed_fn=lambda comp: (True, fake_feed[comp], ""),
+    )
+    assert ok_bad is False
+    assert "16.2.1" in errs_bad[0] and "broker.hot.fix.version=16.2.2" in errs_bad[0]
+
+    # Same base with explicit override 16.2.2 passes cleanly
+    ok_ov, errs_ov = P.validate_sdk_base_versions_exist(
+        {"broker": "16.2.0", "common": "skip", "msal": "skip"},
+        check_fn=lambda comp, ver: (True, ver == "16.2.0", ""),
+        feed_fn=lambda comp: (True, fake_feed[comp], ""),
+        version_overrides={"broker": "16.2.2"},
+    )
+    assert ok_ov is True and errs_ov == []
+
+
+def test_trigger_pipeline_override_var_names_and_rerun_queue_new(monkeypatch):
+    """Verify #3033 receives exact `*.hot.fix.version` variable names and rerun queues a fresh run instead of re-attaching failed run."""
+    captured = {}
+
+    def fake_send(url, method, body, timeout=60):
+        captured["body"] = body
+        return (True, {"id": 1749999, "_links": {"web": {"href": "https://ado/1749999"}}}, "")
+
+    monkeypatch.setattr(P, "_ado_rest_send", fake_send)
+    ok, info, det = P.queue_sdk_hotfix_run(
+        broker_version="16.2.0",
+        is_latest_release=False,
+        version_overrides={"broker": "16.2.2"},
+    )
+    assert ok is True and det == "" and info["run_id"] == "1749999"
+    assert captured["body"]["variables"] == {
+        "broker.hot.fix.version": {"value": "16.2.2", "isSecret": False}
+    }
+
+    # Simulate a previous failed run #1747587 pinned on state.hotfix after trigger_pipeline already ran once
+    st = _sdk_state(sdk_components={"broker": "16.2.0", "common": "skip", "msal": "skip"}, run_id="1747587")
+    st.set_step("sdk_hotfix_prep", "trigger_pipeline", StepState(
+        status="done",
+        data={"run_id": "1747587", "last_write_review": {"hash": "abc"}},
+    ))
+    orch = Orchestrator(CONFIG, st, step_defaults={})
+    # Rerunning with flat override param `broker_override=16.2.2` MUST plan a fresh queue, NOT attach #1747587
+    ctx = orch.context(
+        "sdk_hotfix_prep",
+        "trigger_pipeline",
+        parameters=trigger_pipeline.TriggerParameters(broker_override="16.2.2"),
+    )
+    ok_p, plan, det_p, _ = trigger_pipeline.inspect_plan(ctx)
+    assert ok_p is True and det_p == ""
+    assert plan["mode"] == "queue"
+    assert plan["version_overrides"] == {"broker": "16.2.2"}
+
+

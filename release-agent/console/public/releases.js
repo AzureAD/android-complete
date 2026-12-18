@@ -6093,10 +6093,11 @@ export class ReleasesController {
 
     if (isHotfix && hasSdk) {
       const latest = this.hotfixDefaults?.latest_sdk_versions || {};
+      const patchable = this.hotfixDefaults?.patchable_sdk_versions || {};
       const pairs = [
-        ['Common', this.els.initSdkCommonCheck, this.els.initSdkCommonInput, latest.common],
-        ['MSAL', this.els.initSdkMsalCheck, this.els.initSdkMsalInput, latest.msal],
-        ['Broker', this.els.initSdkBrokerCheck, this.els.initSdkBrokerInput, latest.broker],
+        ['common', 'Common', this.els.initSdkCommonCheck, this.els.initSdkCommonInput, latest.common],
+        ['msal', 'MSAL', this.els.initSdkMsalCheck, this.els.initSdkMsalInput, latest.msal],
+        ['broker', 'Broker', this.els.initSdkBrokerCheck, this.els.initSdkBrokerInput, latest.broker],
       ];
       const parseSemver = (v) => {
         const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
@@ -6105,23 +6106,46 @@ export class ReleasesController {
       const cmpSemver = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
       const older = [];
       const selected = [];
-      for (const [label, chk, inp, suggestion] of pairs) {
+      for (const [compKey, label, chk, inp, suggestion] of pairs) {
         if (!chk || !inp) continue;
-        if (suggestion && !inp.placeholder.includes(suggestion)) {
-          inp.placeholder = `e.g. ${suggestion}`;
+        const optionsList = Array.isArray(patchable[compKey]) && patchable[compKey].length
+          ? patchable[compKey]
+          : suggestion
+            ? [{ version: suggestion, next_version: null, is_latest: true }]
+            : [];
+        if (inp.tagName === 'SELECT') {
+          const sig = optionsList.map((o) => `${o.version}:${o.next_version || ''}`).join(',');
+          if (inp.dataset.optionsSig !== sig) {
+            const prevVal = inp.value;
+            inp.innerHTML = optionsList.length
+              ? optionsList
+                  .map((o) => {
+                    const nextTxt = o.next_version ? ` → ${o.next_version}` : '';
+                    const tagTxt = o.is_latest ? ' (Latest)' : '';
+                    return `<option value="${escapeHtml(o.version)}">${escapeHtml(o.version + tagTxt + nextTxt)}</option>`;
+                  })
+                  .join('')
+              : `<option value="">Loading versions…</option>`;
+            inp.dataset.optionsSig = sig;
+            if (prevVal && optionsList.some((o) => o.version === prevVal)) {
+              inp.value = prevVal;
+            } else if (optionsList[0]?.version) {
+              inp.value = optionsList[0].version;
+            }
+          }
         }
         inp.disabled = !chk.checked || this.initInProgress;
-        if (chk.checked && !inp.value.trim() && suggestion) {
-          inp.value = suggestion;
-        }
         if (chk.checked) {
           const val = inp.value.trim();
           if (val) {
-            selected.push(`${label} ${val}`);
+            const entry = optionsList.find((o) => o.version === val);
+            const arrow = entry?.next_version ? ` → ${entry.next_version}` : '';
+            selected.push(`${label} ${val}${arrow}`);
             const curT = parseSemver(val);
-            const latT = parseSemver(suggestion);
+            const latVer = optionsList[0]?.version || suggestion;
+            const latT = parseSemver(latVer);
             if (curT && latT && cmpSemver(curT, latT) < 0) {
-              older.push(`${label} ${val} &lt; latest ${suggestion}`);
+              older.push(`${label} ${val} &lt; latest ${latVer}`);
             }
           }
         }
@@ -6134,8 +6158,8 @@ export class ReleasesController {
         const latestHtml = older.length
           ? `<span class="mini-chip warn">Older release</span> <code>isLatestRelease=false</code> (${older.join(', ')}; MRWP prod vars untouched)`
           : selected.length
-            ? `<span class="mini-chip ok">Latest release</span> <code>isLatestRelease=true</code> (updates MRWP prod tracking vars)`
-            : `<span class="mini-chip">Auto-detected</span> <code>isLatestRelease</code> inferred from selected base version(s) vs changelogs`;
+            ? `<span class="mini-chip ok">Latest release</span> <code>isLatestRelease=true</code> (${escapeHtml(selected.join(' · '))})`
+            : `<span class="mini-chip">Auto-detected</span> <code>isLatestRelease</code> inferred from selected base version(s)`;
         const ridLine = !hasAuth ? `<div><strong>Release ID:</strong> <code>${escapeHtml(autoRid)}</code></div>` : '';
         this.els.hotfixSdkLatestPreview.innerHTML = `${ridLine}<div>${latestHtml}</div>`;
       }
@@ -6295,10 +6319,13 @@ export class ReleasesController {
     for (const el of [this.els.initSdkCommonCheck, this.els.initSdkMsalCheck, this.els.initSdkBrokerCheck]) {
       if (el) el.checked = false;
     }
+    for (const el of [this.els.initSdkCommonInput, this.els.initSdkMsalInput, this.els.initSdkBrokerInput]) {
+      if (el) {
+        delete el.dataset.optionsSig;
+        if (el.tagName !== 'SELECT') el.value = '';
+      }
+    }
     for (const el of [
-      this.els.initSdkCommonInput,
-      this.els.initSdkMsalInput,
-      this.els.initSdkBrokerInput,
       this.els.initSdkReleaseIdInput,
       this.els.initSdkRunIdInput,
       this.els.initSdkCommonOverride,
@@ -6603,6 +6630,7 @@ export class ReleasesController {
       this.els.initSdkReleaseIdInput,
     ]) {
       inp?.addEventListener('input', () => this._syncNewReleaseModalMode());
+      inp?.addEventListener('change', () => this._syncNewReleaseModalMode());
     }
 
     this.els.newReleaseForm.addEventListener('submit', async (e) => {

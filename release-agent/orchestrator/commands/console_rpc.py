@@ -206,6 +206,7 @@ def _refresh_rc_report_html_in_place(runs_root: str, release: str, config_path: 
 
 
 _HOTFIX_BRANCH_CACHE: dict[str, Any] = {"ts": 0.0, "branches": []}
+_HOTFIX_SDK_VERSIONS_CACHE: dict[str, Any] = {"ts": 0.0, "patchable": {}}
 
 
 def _hotfix_defaults() -> dict[str, Any]:
@@ -245,16 +246,37 @@ def _hotfix_defaults() -> dict[str, Any]:
         }
         for b in branches[:10]
     ]
-    latest_sdk = {}
+    patchable_sdk: dict[str, list[dict[str, Any]]] = {}
+    latest_sdk: dict[str, str | None] = {}
     try:
-        latest_sdk = P.discover_latest_sdk_versions()
+        now_t2 = _time.monotonic()
+        use_live_feed = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        if (
+            use_live_feed
+            and now_t2 - float(_HOTFIX_SDK_VERSIONS_CACHE.get("ts") or 0.0) < 300.0
+            and _HOTFIX_SDK_VERSIONS_CACHE.get("patchable")
+        ):
+            patchable_sdk = dict(_HOTFIX_SDK_VERSIONS_CACHE["patchable"])
+        else:
+            patchable_sdk = P.discover_patchable_sdk_versions(include_live_feed=use_live_feed)
+            if use_live_feed and patchable_sdk:
+                _HOTFIX_SDK_VERSIONS_CACHE["ts"] = now_t2
+                _HOTFIX_SDK_VERSIONS_CACHE["patchable"] = dict(patchable_sdk)
+        latest_sdk = {
+            k: (v[0]["version"] if v else None)
+            for k, v in patchable_sdk.items()
+        }
     except Exception:  # noqa: BLE001
-        latest_sdk = {}
+        try:
+            latest_sdk = P.discover_latest_sdk_versions()
+        except Exception:  # noqa: BLE001
+            latest_sdk = {}
     return {
         "date": today_iso,
         "source_branch": source_branch,
         "recent_release_branches": recent_items,
         "latest_sdk_versions": latest_sdk,
+        "patchable_sdk_versions": patchable_sdk,
     }
 
 

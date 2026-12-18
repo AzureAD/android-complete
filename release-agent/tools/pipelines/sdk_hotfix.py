@@ -69,7 +69,24 @@ _GRADLE_PROP_KEYS = {
 }
 _AUTH_GRADLE_PROPS_PATH = "/PhoneFactor/gradle.properties"
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
+_STRICT_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _CHANGELOG_VER_RE = re.compile(r"^(?:Version|v)\s+(\d+\.\d+\.\d+)\b", re.IGNORECASE)
+
+# Azure Artifacts feed checked by #3033 Stage 2 (`check-version-exists-in-feed.ps1`).
+_ARTIFACTS_ORG = "identitydivision"
+_ARTIFACTS_FEED_ID = "721ea09d-097d-4c5f-b8d3-56d4b5ff53ec"
+_ARTIFACTS_FEED_URL = "https://identitydivision.visualstudio.com/Engineering/_artifacts/feed/AndroidADAL"
+_SDK_FEED_PACKAGES: dict[str, tuple[str, ...]] = {
+    "common": ("com.microsoft.identity:common", "com.microsoft.identity:common4j"),
+    "msal": ("com.microsoft.identity.client:msal",),
+    "broker": ("com.microsoft.workplace:ad-accounts-for-android", "com.microsoft.identity:broker4j"),
+}
+# Exact ADO pipeline variable names on def #3033 (verified via `az pipelines variable list --pipeline-id 3033`).
+_SDK_OVERRIDE_VAR_NAMES: dict[str, str] = {
+    "broker": "broker.hot.fix.version",
+    "common": "common.hot.fix.version",
+    "msal": "msal.hot.fix.version",
+}
 
 
 def sdk_hotfix_build_url(build_id: int | str) -> str:
@@ -170,13 +187,8 @@ def queue_sdk_hotfix_run(
         },
     }
     overrides = version_overrides or {}
-    var_map = {
-        "broker": "broker.hotfix.version",
-        "common": "common.hotfix.version",
-        "msal": "msal.hotfix.version",
-    }
     variables: dict[str, dict] = {}
-    for k, var_name in var_map.items():
+    for k, var_name in _SDK_OVERRIDE_VAR_NAMES.items():
         val = str(overrides.get(k) or "").strip()
         if val:
             variables[var_name] = {"value": val, "isSecret": False}
@@ -516,31 +528,245 @@ def check_sdk_base_tag_exists(
     return (False, False, f"could not verify {meta['label']} tag `{tag}` ({err[:200]})")
 
 
+def increment_patch_version(version: str) -> str | None:
+    """Increment the patch segment of `X.Y.Z` -> `X.Y.(Z+1)` (matching `version-helper.sh`)."""
+    t = _parse_semver_tuple(version)
+    if t is None:
+        return None
+    return f"{t[0]}.{t[1]}.{t[2] + 1}"
+
+
+def fetch_feed_package_versions(
+    package_name: str,
+    *,
+    timeout: int = 30,
+) -> tuple[bool, set[str], str]:
+    """Query Azure Artifacts (`AndroidADAL`) for all published strict `X.Y.Z` versions of `package_name`."""
+    url = (
+        f"https://feeds.dev.azure.com/{_ARTIFACTS_ORG}/_apis/packaging/feeds/{_ARTIFACTS_FEED_ID}/packages"
+        f"?protocolType=maven&packageNameQuery={quote(package_name, safe='')}"
+        "&includeAllVersions=true&api-version=7.1-preview.1"
+    )
+    ok, data, detail = _pp._ado_rest_get(url, timeout)
+    if not ok:
+        return (False, set(), detail)
+    found: set[str] = set()
+    for entry in ((data or {}).get("value") or ()):
+        if not isinstance(entry, Mapping) or entry.get("name") != package_name:
+            continue
+        for v in (entry.get("versions") or ()):
+            raw = str((v or {}).get("version") or "").strip()
+            if _STRICT_SEMVER_RE.fullmatch(raw):
+                found.add(raw)
+    return (True, found, "")
+
+
+def fetch_published_sdk_versions(
+    component: str,
+    *,
+    timeout: int = 30,
+    pkg_fetcher=None,
+) -> tuple[bool, set[str], str]:
+    """Return the union of strict `X.Y.Z` versions published in `AndroidADAL` across all packages of `component`."""
+    pkgs = _SDK_FEED_PACKAGES.get(str(component or "").strip().lower())
+    if not pkgs:
+        return (False, set(), f"unknown SDK component {component!r}")
+    fetcher = pkg_fetcher or fetch_feed_package_versions
+    union: set[str] = set()
+    for pkg in pkgs:
+        ok, vers, detail = fetcher(pkg, timeout=timeout)
+        if not ok:
+            return (False, set(), f"{pkg}: {detail}")
+        union |= vers
+    return (True, union, "")
+
+
+def _all_versions_from_changelog(path: str) -> list[str]:
+    if not os.path.isfile(path):
+        return []
+    out: list[str] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = _CHANGELOG_VER_RE.match(line.strip())
+                if m:
+                    out.append(m.group(1))
+    except OSError:
+        return []
+    return out
+
+
+def discover_patchable_sdk_versions(
+    workspace_root: str | None = None,
+    *,
+    include_live_feed: bool = True,
+    feed_fetcher=None,
+    top_lines: int = 12,
+) -> dict[str, list[dict]]:
+    """Discover ONLY the latest unpatched base version per `major.minor` release line for each SDK.
+
+    Combines changelog release lines (filtering out test/rogue major versions) with live
+    `AndroidADAL` Azure Artifacts versions so any minor line that already had a hotfix
+    published (e.g. `16.2.1` or `25.1.1`) surfaces that latest patch as the ONLY selectable
+    base for that line — preventing `16.2.0 -> 16.2.1` collisions in #3033 Stage 2.
+
+    Returns `{component: [{"version": "16.8.1", "next_version": "16.8.2", "is_latest": True}, ...]}`.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = workspace_root or os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
+    changelog_paths = {
+        "common": os.path.join(root, "common", "changelog.txt"),
+        "msal": os.path.join(root, "msal", "changelog"),
+        "broker": os.path.join(root, "broker", "changes.txt"),
+    }
+
+    feed_versions: dict[str, set[str]] = {k: set() for k in SDK_COMPONENT_ORDER}
+    if include_live_feed:
+        fetcher = feed_fetcher or fetch_published_sdk_versions
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = {comp: pool.submit(fetcher, comp) for comp in SDK_COMPONENT_ORDER}
+            for comp, fut in futs.items():
+                try:
+                    ok, vers, _ = fut.result()
+                    if ok and vers:
+                        feed_versions[comp] = set(vers)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    result: dict[str, list[dict]] = {}
+    for comp in SDK_COMPONENT_ORDER:
+        changelog_vers = _all_versions_from_changelog(changelog_paths[comp])
+        known_minor_lines: set[tuple[int, int]] = set()
+        by_minor: dict[tuple[int, int], tuple[int, int, int]] = {}
+
+        for raw in changelog_vers:
+            t = _parse_semver_tuple(raw)
+            if t is None:
+                continue
+            mm = (t[0], t[1])
+            known_minor_lines.add(mm)
+            if mm not in by_minor or t > by_minor[mm]:
+                by_minor[mm] = t
+
+        # Advance any known minor line (or newer release line within 1 major of changelog max)
+        # using live Azure Artifacts versions so published hotfixes (like 16.2.1 / 25.1.1) win.
+        max_changelog_major = max((t[0] for t in by_minor.values()), default=0)
+        for raw in feed_versions.get(comp) or ():
+            t = _parse_semver_tuple(raw)
+            if t is None:
+                continue
+            mm = (t[0], t[1])
+            if mm in known_minor_lines or (
+                max_changelog_major > 0 and t[0] <= max_changelog_major and mm in by_minor
+            ):
+                if mm not in by_minor or t > by_minor[mm]:
+                    by_minor[mm] = t
+
+        ordered = sorted(by_minor.values(), reverse=True)[:top_lines]
+        items: list[dict] = []
+        for idx, t in enumerate(ordered):
+            ver_str = f"{t[0]}.{t[1]}.{t[2]}"
+            next_str = f"{t[0]}.{t[1]}.{t[2] + 1}"
+            items.append({
+                "version": ver_str,
+                "next_version": next_str,
+                "is_latest": idx == 0,
+            })
+        result[comp] = items
+    return result
+
+
 def validate_sdk_base_versions_exist(
     sdk_components: Mapping[str, str] | None,
     *,
     check_fn=None,
+    feed_fn=None,
+    version_overrides: Mapping[str, str] | None = None,
     latest_versions: Mapping[str, str | None] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify every non-'skip' SDK base version corresponds to an existing release tag."""
+    """Verify every non-'skip' SDK base version exists AND its target hotfix version is free.
+
+    Checks:
+      1. Base tag `v<base>` exists on GitHub / MSFT GHE.
+      2. Target hotfix version `X.Y.(Z+1)` (or explicit override) does NOT already exist
+         in the `AndroidADAL` Azure Artifacts feed (exact mirror of #3033 Stage 2) or as a GitHub tag.
+    """
     if not isinstance(sdk_components, Mapping):
         return (True, [])
     checker = check_fn or check_sdk_base_tag_exists
+    overrides = version_overrides or {}
     latest = dict(latest_versions) if isinstance(latest_versions, Mapping) else discover_latest_sdk_versions()
     errors: list[str] = []
+
     for key in SDK_COMPONENT_ORDER:
         val = str(sdk_components.get(key) or "skip").strip()
         if not val or val.lower() == "skip":
             continue
+        # 1. Base release tag must exist
         ok, exists, detail = checker(key, val)
-        if ok and exists:
+        if not (ok and exists):
+            lat = latest.get(key)
+            hint = f" Latest released: `{lat}`." if lat else ""
+            if ok and not exists:
+                errors.append(f"{detail}{hint}")
+            else:
+                errors.append(f"{detail} (check `gh auth status` / network connectivity).")
             continue
-        lat = latest.get(key)
-        hint = f" Latest released: `{lat}`." if lat else ""
-        if ok and not exists:
-            errors.append(f"{detail}{hint}")
-        else:
-            errors.append(f"{detail} (check `gh auth status` / network connectivity).")
+
+        # 2. Target hotfix version (auto-increment or explicit override) must NOT already exist
+        override_v = str(overrides.get(key) or "").strip()
+        target_v = override_v or increment_patch_version(val)
+        if not target_v:
+            continue
+
+        # 2a. Check live Azure Artifacts feed (catches versions like broker4j 16.2.1 even if untagged/unmerged)
+        published_set: set[str] = set()
+        if feed_fn is not None:
+            ok_f, vers_f, _ = feed_fn(key)
+            if ok_f and vers_f:
+                published_set = set(vers_f)
+        elif not os.environ.get("PYTEST_CURRENT_TEST"):
+            ok_f, vers_f, _ = fetch_published_sdk_versions(key)
+            if ok_f and vers_f:
+                published_set = set(vers_f)
+
+        base_t = _parse_semver_tuple(val)
+        if target_v in published_set:
+            # Find highest published patch on this major.minor line to suggest the exact valid base
+            highest = target_v
+            if base_t is not None:
+                same_line = [
+                    t for t in (_parse_semver_tuple(v) for v in published_set)
+                    if t is not None and t[0] == base_t[0] and t[1] == base_t[1]
+                ]
+                if same_line:
+                    ht = max(same_line)
+                    highest = f"{ht[0]}.{ht[1]}.{ht[2]}"
+            next_free = increment_patch_version(highest) or target_v
+            var_name = _SDK_OVERRIDE_VAR_NAMES[key]
+            label = _SDK_REPO_REFS[key]["label"]
+            errors.append(
+                f"{label} hotfix target `{target_v}` (from base `{val}`) ALREADY exists in Azure Artifacts "
+                f"(`AndroidADAL` feed: {_ARTIFACTS_FEED_URL}). "
+                f"Select the latest version on that release line (`{highest}` -> `{next_free}`), "
+                f"or set `{var_name}={next_free}`."
+            )
+            continue
+
+        # 2b. Also check if GitHub/GHE tag v<target_v> already exists
+        ok_n, exists_n, _ = checker(key, target_v)
+        if ok_n and exists_n:
+            next_free = increment_patch_version(target_v) or target_v
+            var_name = _SDK_OVERRIDE_VAR_NAMES[key]
+            label = _SDK_REPO_REFS[key]["label"]
+            errors.append(
+                f"{label} `{val}` has already been patched (tag `v{target_v}` already exists). "
+                f"Select `{target_v}` (-> `{next_free}`) instead, or set `{var_name}={next_free}`."
+            )
+
     return (not errors, errors)
 
 

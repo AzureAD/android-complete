@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from orchestrator.authority import OwnStepData
 from orchestrator.outcomes import Blocked, Done, NeedsSkill
@@ -19,16 +20,58 @@ WRITE_COMMAND = "trigger-sdk-hotfix"
 EVIDENCE = (OwnStepData(),)
 
 
+@dataclass(frozen=True)
+class TriggerParameters:
+    run_id: str | None = None
+    broker_version: str | None = None
+    common_version: str | None = None
+    msal_version: str | None = None
+    broker_override: str | None = None
+    common_override: str | None = None
+    msal_override: str | None = None
+    queue_new: str | None = None
+
+
+PARAMETERS = {"build": TriggerParameters}
+
+
+def _param_or_input(context: StepContext, name: str):
+    p_val = getattr(context.parameters, name, None)
+    if p_val is not None and str(p_val).strip():
+        return str(p_val).strip()
+    in_val = context.input(name, MISSING)
+    if in_val is not MISSING and in_val is not None and str(in_val).strip():
+        return str(in_val).strip()
+    return None
+
+
 def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dict]]:
     """Build a deterministic queue/attach plan for Engineering #3033 from release hotfix config."""
     hf = getattr(context.release, "hotfix", None) or {}
     if not isinstance(hf, Mapping):
         hf = {}
 
-    # Support attaching an already-queued #3033 build ID (set via --sdk-run-id or step input).
-    attach_id = context.input("run_id", MISSING)
-    if attach_id is MISSING:
-        attach_id = hf.get("sdk_hotfix_run_id")
+    # Flat rerun parameters / inputs override stored hotfix components or version overrides cleanly.
+    param_run_id = _param_or_input(context, "run_id")
+    queue_new_flag = str(_param_or_input(context, "queue_new") or "").lower() in ("1", "true", "yes")
+    flat_comp_overrides = {
+        k: _param_or_input(context, f"{k}_version")
+        for k in ("broker", "common", "msal")
+    }
+    flat_ver_overrides = {
+        k: _param_or_input(context, f"{k}_override") or _param_or_input(context, f"{k}_hotfix_version")
+        for k in ("broker", "common", "msal")
+    }
+    has_rerun_mutation = queue_new_flag or any(flat_comp_overrides.values()) or any(flat_ver_overrides.values())
+
+    # Only attach an existing run_id if explicitly provided via rerun param/input, OR if the
+    # run was initialized with `--sdk-run-id` and has not yet been re-queued with new params.
+    attach_id = param_run_id
+    if attach_id is None and not has_rerun_mutation:
+        if hf.get("sdk_hotfix_attached_at_init") or (
+            hf.get("sdk_hotfix_run_id") and not (context.evidence.step("sdk_hotfix_prep", ID).data or {}).get("last_write_review")
+        ):
+            attach_id = hf.get("sdk_hotfix_run_id")
     if attach_id is not None and str(attach_id).strip().isdigit():
         rid_str = str(int(str(attach_id).strip()))
         return (
@@ -45,7 +88,13 @@ def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dic
 
     raw_comps = context.input("sdk_components", MISSING)
     if raw_comps is MISSING or not isinstance(raw_comps, Mapping):
-        raw_comps = hf.get("sdk_components") if isinstance(hf.get("sdk_components"), Mapping) else {}
+        raw_comps = dict(hf.get("sdk_components") or {}) if isinstance(hf.get("sdk_components"), Mapping) else {}
+    else:
+        raw_comps = dict(raw_comps)
+    for k, v in flat_comp_overrides.items():
+        if v is not None:
+            raw_comps[k] = v
+
     try:
         norm = P.normalize_sdk_component_inputs(
             broker_version=raw_comps.get("broker"),
@@ -65,7 +114,20 @@ def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dic
             [{"name": "Hot-fix Pipeline (#3033)", "url": P.SDK_HOTFIX_PIPELINE_YAML_URL}],
         )
 
-    # Defense-in-depth: verify every requested base release tag exists before queueing #3033.
+    is_latest = hf.get("is_latest_release", True)
+    if context.input("is_latest_release", MISSING) is not MISSING:
+        is_latest = bool(context.input("is_latest_release"))
+    raw_ov = dict(hf.get("sdk_version_overrides") or {}) if isinstance(hf.get("sdk_version_overrides"), Mapping) else {}
+    for k, v in flat_ver_overrides.items():
+        if v is not None:
+            raw_ov[k] = v
+    overrides = {
+        k: str(v).strip()
+        for k, v in raw_ov.items()
+        if k in P.SDK_COMPONENT_ORDER and str(v or "").strip()
+    }
+
+    # Defense-in-depth: verify base release tags exist AND target hotfix versions don't collide in Azure Artifacts / GitHub.
     import os as _os
     tag_fn = P.check_sdk_base_tag_exists
     is_live_pytest = (
@@ -73,7 +135,9 @@ def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dic
         and getattr(tag_fn, "__module__", "") == "tools.pipelines.sdk_hotfix"
     )
     if not is_live_pytest:
-        tags_ok, tag_errors = P.validate_sdk_base_versions_exist(norm, check_fn=tag_fn)
+        tags_ok, tag_errors = P.validate_sdk_base_versions_exist(
+            norm, check_fn=tag_fn, version_overrides=overrides
+        )
         if not tags_ok:
             return (
                 False,
@@ -81,16 +145,6 @@ def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dic
                 f"trigger_pipeline: {' '.join(tag_errors)}",
                 [{"name": "Hot-fix Pipeline (#3033)", "url": P.SDK_HOTFIX_PIPELINE_YAML_URL}],
             )
-
-    is_latest = hf.get("is_latest_release", True)
-    if context.input("is_latest_release", MISSING) is not MISSING:
-        is_latest = bool(context.input("is_latest_release"))
-    raw_ov = hf.get("sdk_version_overrides") if isinstance(hf.get("sdk_version_overrides"), Mapping) else {}
-    overrides = {
-        k: str(v).strip()
-        for k, v in raw_ov.items()
-        if k in P.SDK_COMPONENT_ORDER and str(v or "").strip()
-    }
     plan = {
         "mode": "queue",
         "pipeline_id": P.SDK_HOTFIX_DEF,

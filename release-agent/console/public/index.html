@@ -432,7 +432,7 @@
           </div>
 
           <div id="hotfixSdkBox" class="hotfix-branch-box hidden">
-            <div class="field-label">SDK Hotfix Parameters (Engineering <code>#3033</code> — select base version(s) to patch)</div>
+            <div class="field-label">SDK Hotfix Parameters (Engineering <code>#3033</code> — only latest patch per release line is selectable)</div>
             <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
               <div style="display:flex;flex-direction:column;gap:4px;font-size:12px">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
@@ -442,7 +442,7 @@
                   </label>
                   <a href="https://github.com/AzureAD/microsoft-authentication-library-common-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available Common releases on GitHub">Releases ↗</a>
                 </div>
-                <input id="initSdkCommonInput" type="text" class="input" placeholder="e.g. 25.1.0" autocomplete="off" disabled />
+                <select id="initSdkCommonInput" class="input" disabled></select>
               </div>
               <div style="display:flex;flex-direction:column;gap:4px;font-size:12px">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
@@ -452,7 +452,7 @@
                   </label>
                   <a href="https://github.com/AzureAD/microsoft-authentication-library-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available MSAL releases on GitHub">Releases ↗</a>
                 </div>
-                <input id="initSdkMsalInput" type="text" class="input" placeholder="e.g. 8.7.0" autocomplete="off" disabled />
+                <select id="initSdkMsalInput" class="input" disabled></select>
               </div>
               <div style="display:flex;flex-direction:column;gap:4px;font-size:12px">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
@@ -462,8 +462,11 @@
                   </label>
                   <a href="https://msft.ghe.com/security/ad-accounts-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available Broker releases on MSFT GHE">Releases ↗</a>
                 </div>
-                <input id="initSdkBrokerInput" type="text" class="input" placeholder="e.g. 16.8.0" autocomplete="off" disabled />
+                <select id="initSdkBrokerInput" class="input" disabled></select>
               </div>
+            </div>
+            <div class="toolbar-hint" style="margin-top:4px">
+              Verified against live <code>AndroidADAL</code> Azure Artifacts feed — already-patched base versions (whose <code>+0.0.1</code> target already exists) are excluded automatically.
             </div>
             <div id="hotfixSdkCascadeNote" class="toolbar-hint hidden" style="color:var(--warning);margin-top:4px">
               ⚠️ Patching <strong>Common</strong> automatically cascades hotfix versions, branches, PRs, and releases to <strong>Broker</strong> and <strong>MSAL</strong> too.

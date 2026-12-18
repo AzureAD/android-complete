@@ -158,7 +158,9 @@ def cmd_init(args):
                     and getattr(tag_fn, "__module__", "") == "tools.pipelines.sdk_hotfix"
                 )
                 if not is_live_pytest:
-                    tags_ok, tag_errors = P.validate_sdk_base_versions_exist(sdk_comps, check_fn=tag_fn)
+                    tags_ok, tag_errors = P.validate_sdk_base_versions_exist(
+                        sdk_comps, check_fn=tag_fn, version_overrides=sdk_overrides
+                    )
                     if not tags_ok:
                         err = " ".join(tag_errors)
                         if getattr(args, "json", False):
@@ -179,7 +181,7 @@ def cmd_init(args):
                 "is_latest_release": is_latest,
                 "is_latest_reason": is_latest_reason,
                 **({"sdk_version_overrides": sdk_overrides} if sdk_overrides else {}),
-                **({"sdk_hotfix_run_id": raw_run_id} if raw_run_id else {}),
+                **({"sdk_hotfix_run_id": raw_run_id, "sdk_hotfix_attached_at_init": True} if raw_run_id else {}),
             }
     else:
         if explicit_ccd:
