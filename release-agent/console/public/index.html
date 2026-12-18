@@ -386,19 +386,17 @@
               <span class="hotfix-target-copy">
                 <span class="hotfix-target-head">
                   <strong>SDK Libraries (<code>Broker / MSAL / Common</code>)</strong>
-                  <span class="mini-chip warn">TODO</span>
                 </span>
                 <span class="toolbar-hint">
-                  Scaffolds a <code>[TODO]</code> placeholder phase block on the board for manual <code>hot-fix.yml</code> SDK orchestration.
+                  Queues Engineering <code>#3033</code> (<code>hot-fix.yml</code>), tracks MRWP <code>HF-ECS</code>/<code>HF-Local</code>, manages all 3 ADO approval gates, opens/merges Freeze &amp; Integration PRs, and verifies Maven Central + GitHub releases.
                 </span>
               </span>
             </label>
             <label class="hotfix-target-card">
-              <input type="checkbox" id="hotfixTargetAuth" value="authenticator" checked />
+              <input type="checkbox" id="hotfixTargetAuth" value="authenticator" />
               <span class="hotfix-target-copy">
                 <span class="hotfix-target-head">
                   <strong>Microsoft Authenticator (<code>com.azure.authenticator</code>)</strong>
-                  <span class="mini-chip ok">Ready</span>
                 </span>
                 <span class="toolbar-hint">
                   Cuts <code>release/*</code> &amp; <code>working-release/*</code> via ADO Git API, runs <code>475778</code> + <code>444678</code> UI tests, Freeze PR, and Play Store staged rollout.
@@ -412,7 +410,7 @@
             <div id="releaseCandidatesGrid" class="candidates-grid"></div>
           </div>
 
-          <div>
+          <div id="initCcdSection">
             <label id="initCcdLabel" class="field-label" for="initCcdInput">Code Complete Day — CCD (YYYY-MM-DD, also used as Release ID)</label>
             <div class="form-row" style="margin-top:0">
               <input
@@ -431,6 +429,71 @@
             <div id="initCcdHint" class="toolbar-hint" style="margin-top:4px">
               Owner and timezone are detected automatically. Any date in the current month or a future month is allowed.
             </div>
+          </div>
+
+          <div id="hotfixSdkBox" class="hotfix-branch-box hidden">
+            <div class="field-label">SDK Hotfix Parameters (Engineering <code>#3033</code> — select base version(s) to patch)</div>
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                    <input type="checkbox" id="initSdkCommonCheck" />
+                    <strong>Common</strong>
+                  </label>
+                  <a href="https://github.com/AzureAD/microsoft-authentication-library-common-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available Common releases on GitHub">Releases ↗</a>
+                </div>
+                <input id="initSdkCommonInput" type="text" class="input" placeholder="e.g. 25.1.0" autocomplete="off" disabled />
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                    <input type="checkbox" id="initSdkMsalCheck" />
+                    <strong>MSAL</strong>
+                  </label>
+                  <a href="https://github.com/AzureAD/microsoft-authentication-library-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available MSAL releases on GitHub">Releases ↗</a>
+                </div>
+                <input id="initSdkMsalInput" type="text" class="input" placeholder="e.g. 8.7.0" autocomplete="off" disabled />
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                    <input type="checkbox" id="initSdkBrokerCheck" />
+                    <strong>Broker</strong>
+                  </label>
+                  <a href="https://msft.ghe.com/security/ad-accounts-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available Broker releases on MSFT GHE">Releases ↗</a>
+                </div>
+                <input id="initSdkBrokerInput" type="text" class="input" placeholder="e.g. 16.8.0" autocomplete="off" disabled />
+              </div>
+            </div>
+            <div id="hotfixSdkCascadeNote" class="toolbar-hint hidden" style="color:var(--warning);margin-top:4px">
+              ⚠️ Patching <strong>Common</strong> automatically cascades hotfix versions, branches, PRs, and releases to <strong>Broker</strong> and <strong>MSAL</strong> too.
+            </div>
+            <div id="hotfixSdkLatestPreview" class="hotfix-preview-box" style="margin-top:6px"></div>
+            <details style="margin-top:6px;font-size:12px">
+              <summary style="cursor:pointer;color:var(--text-secondary)">Advanced: custom Release ID, attach existing #3033 run ID, or override hotfix versions</summary>
+              <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:6px">
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">Custom Release ID (optional)</span>
+                  <input id="initSdkReleaseIdInput" type="text" class="input" placeholder="auto (e.g. 2026-12-17-sdk-hotfix)" autocomplete="off" />
+                </label>
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">Attach existing #3033 Build ID (optional)</span>
+                  <input id="initSdkRunIdInput" type="text" class="input" placeholder="e.g. 1732725" autocomplete="off" />
+                </label>
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">Common override (optional)</span>
+                  <input id="initSdkCommonOverride" type="text" class="input" placeholder="e.g. 25.1.2" autocomplete="off" />
+                </label>
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">MSAL override (optional)</span>
+                  <input id="initSdkMsalOverride" type="text" class="input" placeholder="e.g. 8.7.2" autocomplete="off" />
+                </label>
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">Broker override (optional)</span>
+                  <input id="initSdkBrokerOverride" type="text" class="input" placeholder="e.g. 16.8.2" autocomplete="off" />
+                </label>
+              </div>
+            </details>
           </div>
 
           <div id="hotfixBranchBox" class="hotfix-branch-box hidden">

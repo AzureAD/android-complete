@@ -282,6 +282,7 @@ export class ReleasesController {
       newReleaseForm: document.getElementById('newReleaseForm'),
       initCandidatesSection: document.getElementById('initCandidatesSection'),
       releaseCandidatesGrid: document.getElementById('releaseCandidatesGrid'),
+      initCcdSection: document.getElementById('initCcdSection'),
       initCcdLabel: document.getElementById('initCcdLabel'),
       initCcdHint: document.getElementById('initCcdHint'),
       initCcdInput: document.getElementById('initCcdInput'),
@@ -292,6 +293,20 @@ export class ReleasesController {
       hotfixTargetsBox: document.getElementById('hotfixTargetsBox'),
       hotfixTargetSdk: document.getElementById('hotfixTargetSdk'),
       hotfixTargetAuth: document.getElementById('hotfixTargetAuth'),
+      hotfixSdkBox: document.getElementById('hotfixSdkBox'),
+      initSdkCommonCheck: document.getElementById('initSdkCommonCheck'),
+      initSdkCommonInput: document.getElementById('initSdkCommonInput'),
+      initSdkMsalCheck: document.getElementById('initSdkMsalCheck'),
+      initSdkMsalInput: document.getElementById('initSdkMsalInput'),
+      initSdkBrokerCheck: document.getElementById('initSdkBrokerCheck'),
+      initSdkBrokerInput: document.getElementById('initSdkBrokerInput'),
+      hotfixSdkCascadeNote: document.getElementById('hotfixSdkCascadeNote'),
+      hotfixSdkLatestPreview: document.getElementById('hotfixSdkLatestPreview'),
+      initSdkReleaseIdInput: document.getElementById('initSdkReleaseIdInput'),
+      initSdkRunIdInput: document.getElementById('initSdkRunIdInput'),
+      initSdkCommonOverride: document.getElementById('initSdkCommonOverride'),
+      initSdkMsalOverride: document.getElementById('initSdkMsalOverride'),
+      initSdkBrokerOverride: document.getElementById('initSdkBrokerOverride'),
       hotfixBranchBox: document.getElementById('hotfixBranchBox'),
       sourceBranchCombo: document.getElementById('sourceBranchCombo'),
       initSourceBranchInput: document.getElementById('initSourceBranchInput'),
@@ -5988,9 +6003,24 @@ export class ReleasesController {
     return out;
   }
 
+  _defaultHotfixReleaseId(dateIso, targets) {
+    const hasSdk = targets.includes('sdk');
+    const hasAuth = targets.includes('authenticator');
+    const suffix = hasSdk && hasAuth ? 'sdk-auth-hotfix' : hasSdk ? 'sdk-hotfix' : 'auth-hotfix';
+    const d = /^\d{4}-\d{2}-\d{2}$/.test(String(dateIso || '').trim()) ? String(dateIso).trim() : 'YYYY-MM-DD';
+    const base = `${d}-${suffix}`;
+    if (d === 'YYYY-MM-DD') return base;
+    const existing = new Set((this.releases || []).map((r) => r?.release_id).filter(Boolean));
+    if (!existing.has(base)) return base;
+    let n = 2;
+    while (existing.has(`${base}-${n}`)) n += 1;
+    return `${base}-${n}`;
+  }
+
   _syncNewReleaseModalMode() {
     const isHotfix = this.initKind === 'hotfix';
     const targets = isHotfix ? this._selectedHotfixTargets() : ['sdk', 'authenticator'];
+    const hasSdk = targets.includes('sdk');
     const hasAuth = targets.includes('authenticator');
 
     if (this.els.newReleaseModalTitle) {
@@ -6006,7 +6036,64 @@ export class ReleasesController {
     this.els.hotfixTargetsBox?.classList.toggle('hidden', !isHotfix);
     this.els.initCandidatesSection?.classList.toggle('hidden', isHotfix);
     this.els.initReconcileCcdRow?.classList.toggle('hidden', isHotfix);
+    // SDK-only hotfixes use version-based branches (no date needed); hide Hotfix Branch Date unless Monthly or Auth is selected.
+    const showDateSection = !isHotfix || hasAuth;
+    this.els.initCcdSection?.classList.toggle('hidden', !showDateSection);
+    if (this.els.initCcdInput) {
+      this.els.initCcdInput.required = Boolean(showDateSection);
+    }
+    this.els.hotfixSdkBox?.classList.toggle('hidden', !(isHotfix && hasSdk));
     this.els.hotfixBranchBox?.classList.toggle('hidden', !(isHotfix && hasAuth));
+
+    if (isHotfix && hasSdk) {
+      const latest = this.hotfixDefaults?.latest_sdk_versions || {};
+      const pairs = [
+        ['Common', this.els.initSdkCommonCheck, this.els.initSdkCommonInput, latest.common],
+        ['MSAL', this.els.initSdkMsalCheck, this.els.initSdkMsalInput, latest.msal],
+        ['Broker', this.els.initSdkBrokerCheck, this.els.initSdkBrokerInput, latest.broker],
+      ];
+      const parseSemver = (v) => {
+        const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+        return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+      };
+      const cmpSemver = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+      const older = [];
+      const selected = [];
+      for (const [label, chk, inp, suggestion] of pairs) {
+        if (!chk || !inp) continue;
+        if (suggestion && !inp.placeholder.includes(suggestion)) {
+          inp.placeholder = `e.g. ${suggestion}`;
+        }
+        inp.disabled = !chk.checked || this.initInProgress;
+        if (chk.checked && !inp.value.trim() && suggestion) {
+          inp.value = suggestion;
+        }
+        if (chk.checked) {
+          const val = inp.value.trim();
+          if (val) {
+            selected.push(`${label} ${val}`);
+            const curT = parseSemver(val);
+            const latT = parseSemver(suggestion);
+            if (curT && latT && cmpSemver(curT, latT) < 0) {
+              older.push(`${label} ${val} &lt; latest ${suggestion}`);
+            }
+          }
+        }
+      }
+      this.els.hotfixSdkCascadeNote?.classList.toggle('hidden', !Boolean(this.els.initSdkCommonCheck?.checked));
+      if (this.els.hotfixSdkLatestPreview) {
+        const d = (this.els.initCcdInput?.value || this.hotfixDefaults?.date || '').trim();
+        const customRid = (this.els.initSdkReleaseIdInput?.value || '').trim();
+        const autoRid = customRid || this._defaultHotfixReleaseId(d, targets);
+        const latestHtml = older.length
+          ? `<span class="mini-chip warn">Older release</span> <code>isLatestRelease=false</code> (${older.join(', ')}; MRWP prod vars untouched)`
+          : selected.length
+            ? `<span class="mini-chip ok">Latest release</span> <code>isLatestRelease=true</code> (updates MRWP prod tracking vars)`
+            : `<span class="mini-chip">Auto-detected</span> <code>isLatestRelease</code> inferred from selected base version(s) vs changelogs`;
+        const ridLine = !hasAuth ? `<div><strong>Release ID:</strong> <code>${escapeHtml(autoRid)}</code></div>` : '';
+        this.els.hotfixSdkLatestPreview.innerHTML = `${ridLine}<div>${latestHtml}</div>`;
+      }
+    }
 
     if (this.els.initCcdLabel) {
       this.els.initCcdLabel.textContent = isHotfix
@@ -6038,7 +6125,8 @@ export class ReleasesController {
     if (isHotfix && hasAuth && this.els.hotfixBranchPreview) {
       const d = (this.els.initCcdInput?.value || '').trim();
       const token = /^\d{4}-\d{2}-\d{2}$/.test(d) ? d.replace(/-/g, '/') : 'YYYY/MM/DD';
-      const relId = /^\d{4}-\d{2}-\d{2}$/.test(d) ? `${d}-hotfix` : 'YYYY-MM-DD-hotfix';
+      const customRid = hasSdk ? (this.els.initSdkReleaseIdInput?.value || '').trim() : '';
+      const relId = customRid || this._defaultHotfixReleaseId(d, targets);
       const src = srcVal || '(auto-discover latest release/*)';
       const tagPart = matchedEntry?.tag
         ? ` <span class="mini-chip ok" style="font-family:var(--font-mono)">🏷 ${escapeHtml(matchedEntry.tag)}</span>`
@@ -6157,7 +6245,22 @@ export class ReleasesController {
     this.els.initReleaseProgress.classList.add('hidden');
     if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.checked = true;
     if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.checked = false;
-    if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.checked = true;
+    if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.checked = false;
+    for (const el of [this.els.initSdkCommonCheck, this.els.initSdkMsalCheck, this.els.initSdkBrokerCheck]) {
+      if (el) el.checked = false;
+    }
+    for (const el of [
+      this.els.initSdkCommonInput,
+      this.els.initSdkMsalInput,
+      this.els.initSdkBrokerInput,
+      this.els.initSdkReleaseIdInput,
+      this.els.initSdkRunIdInput,
+      this.els.initSdkCommonOverride,
+      this.els.initSdkMsalOverride,
+      this.els.initSdkBrokerOverride,
+    ]) {
+      if (el) el.value = '';
+    }
     if (this.els.initSourceBranchInput) {
       this.els.initSourceBranchInput.value = this.hotfixDefaults?.source_branch || '';
     }
@@ -6444,12 +6547,21 @@ export class ReleasesController {
       this.els.initCcdInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
+    for (const chk of [this.els.initSdkCommonCheck, this.els.initSdkMsalCheck, this.els.initSdkBrokerCheck]) {
+      chk?.addEventListener('change', () => this._syncNewReleaseModalMode());
+    }
+    for (const inp of [
+      this.els.initSdkCommonInput,
+      this.els.initSdkMsalInput,
+      this.els.initSdkBrokerInput,
+      this.els.initSdkReleaseIdInput,
+    ]) {
+      inp?.addEventListener('input', () => this._syncNewReleaseModalMode());
+    }
+
     this.els.newReleaseForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (this.initInProgress) return;
-      const ccd = this.els.initCcdInput.value.trim();
-      if (!ccd) return;
-
       const isHotfix = this.initKind === 'hotfix';
       const targets = isHotfix ? this._selectedHotfixTargets() : ['sdk', 'authenticator'];
       if (isHotfix && targets.length === 0) {
@@ -6457,10 +6569,52 @@ export class ReleasesController {
         this.els.initReleaseError.classList.remove('hidden');
         return;
       }
-      const sourceBranch = isHotfix && targets.includes('authenticator')
+      const hasSdk = isHotfix && targets.includes('sdk');
+      const hasAuth = !isHotfix || targets.includes('authenticator');
+      const now = new Date();
+      const todayIso =
+        this.hotfixDefaults?.date ||
+        `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const ccd = hasAuth ? this.els.initCcdInput.value.trim() : todayIso;
+      if (!ccd) return;
+      const sdkCommon = hasSdk && this.els.initSdkCommonCheck?.checked
+        ? (this.els.initSdkCommonInput?.value || '').trim()
+        : 'skip';
+      const sdkMsal = hasSdk && this.els.initSdkMsalCheck?.checked
+        ? (this.els.initSdkMsalInput?.value || '').trim()
+        : 'skip';
+      const sdkBroker = hasSdk && this.els.initSdkBrokerCheck?.checked
+        ? (this.els.initSdkBrokerInput?.value || '').trim()
+        : 'skip';
+      const sdkRunId = hasSdk ? (this.els.initSdkRunIdInput?.value || '').trim() : '';
+      const sdkCustomRid = hasSdk ? (this.els.initSdkReleaseIdInput?.value || '').trim() : '';
+      const sdkCommonOverride = hasSdk ? (this.els.initSdkCommonOverride?.value || '').trim() : '';
+      const sdkMsalOverride = hasSdk ? (this.els.initSdkMsalOverride?.value || '').trim() : '';
+      const sdkBrokerOverride = hasSdk ? (this.els.initSdkBrokerOverride?.value || '').trim() : '';
+
+      if (hasSdk && !sdkRunId && sdkCommon === 'skip' && sdkMsal === 'skip' && sdkBroker === 'skip') {
+        this.els.initReleaseError.textContent =
+          'Select at least one SDK component (Common, MSAL, or Broker) and enter its base version, or attach an existing #3033 Run ID.';
+        this.els.initReleaseError.classList.remove('hidden');
+        return;
+      }
+      if (
+        hasSdk &&
+        ((this.els.initSdkCommonCheck?.checked && !sdkCommon) ||
+          (this.els.initSdkMsalCheck?.checked && !sdkMsal) ||
+          (this.els.initSdkBrokerCheck?.checked && !sdkBroker))
+      ) {
+        this.els.initReleaseError.textContent = 'Enter a base version (e.g. 16.8.0) for every checked SDK component.';
+        this.els.initReleaseError.classList.remove('hidden');
+        return;
+      }
+      const sourceBranch = isHotfix && hasAuth
         ? (this.els.initSourceBranchInput?.value || '').trim()
         : '';
-      const releaseId = isHotfix ? `${ccd}-hotfix` : ccd;
+      const releaseId = isHotfix
+        ? (sdkCustomRid || undefined)
+        : ccd;
+      const previewReleaseId = releaseId || this._defaultHotfixReleaseId(ccd, targets);
 
       let detectedTz;
       try {
@@ -6473,7 +6627,7 @@ export class ReleasesController {
       const reconcileCcd = !isHotfix && Boolean(this.els.initReconcileCcdCheck?.checked);
       this.els.initReleaseError.classList.add('hidden');
       this.els.initReleaseProgressText.textContent = isHotfix
-        ? `Initializing hotfix ${releaseId} and verifying Entry Gate checks…`
+        ? `Initializing hotfix ${previewReleaseId} and verifying Entry Gate checks…`
         : reconcileCcd
           ? `Initializing ${ccd}, reconciling Pipeline 3155, and running Entry Gate checks…`
           : `Initializing ${ccd} and running Entry Gate checks (ADO, Agency MCP, M365, Teams, ADX, IcM, Play Console)…`;
@@ -6501,6 +6655,13 @@ export class ReleasesController {
             release_kind: isHotfix ? 'hotfix' : 'monthly',
             targets,
             source_branch: sourceBranch || undefined,
+            broker_version: hasSdk ? sdkBroker : undefined,
+            common_version: hasSdk ? sdkCommon : undefined,
+            msal_version: hasSdk ? sdkMsal : undefined,
+            sdk_run_id: hasSdk && sdkRunId ? sdkRunId : undefined,
+            broker_override: hasSdk && sdkBrokerOverride ? sdkBrokerOverride : undefined,
+            common_override: hasSdk && sdkCommonOverride ? sdkCommonOverride : undefined,
+            msal_override: hasSdk && sdkMsalOverride ? sdkMsalOverride : undefined,
             timezone: detectedTz,
             reconcile_ccd: reconcileCcd,
           }),

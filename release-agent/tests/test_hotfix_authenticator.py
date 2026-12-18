@@ -627,7 +627,7 @@ def test_hotfix_skips_partner_notifications_before_p3_and_uses_authenticator_tem
     st_both = _signed_hotfix_state(release_id="2026-12-16-both-hotfix")
     st_both.targets = ["sdk", "authenticator"]
     assert SE.uses_auth_rollout_template(st_both, "build_verify") is True
-    assert SE.in_window(st_both, ["sdk_hotfix", "hotfix_prep", "build_verify", "finalize", "rollout_start"])[0] is False
+    assert SE.in_window(st_both, ["sdk_hotfix_prep", "sdk_hotfix_rc", "sdk_hotfix_publish", "hotfix_prep", "build_verify", "finalize", "rollout_start"])[0] is False
 
     # Advance through P1 (build_verify) and P2 (finalize) into P3 (rollout_start).
     st_p3, _ = C.load_orch(runs_root, st.release_id, CONFIG)

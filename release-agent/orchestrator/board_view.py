@@ -215,16 +215,49 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[
     )
 
     # 2. MRWP (Local & ECS) + Current Version (N)
-    ecs_chip = _pass_rate_chip(ecs_lane, "ECS")
-    local_chip = _pass_rate_chip(local_lane, "Local")
-    card_mrwp = _card_envelope(
-        "mrwp",
-        "lanes",
-        "MRWP (Local & ECS)",
-        chip={"text": f"v(N): {broker_ver}" if broker_ver else "v(N): TBD", "tone": "version"},
-        rc_iteration=rc.get("rc"),
-        lanes=[ecs_chip, local_chip],
-    )
+    if (getattr(st, "release_kind", "monthly") or "monthly") == "hotfix" and "sdk" in (getattr(st, "targets", None) or ()):
+        hf_ecs_rec = st.get_step("sdk_hotfix_rc", "mrwp_ecs")
+        hf_loc_rec = st.get_step("sdk_hotfix_rc", "mrwp_local")
+        hf_ecs_d = hf_ecs_rec.data if isinstance(hf_ecs_rec.data, dict) else {}
+        hf_loc_d = hf_loc_rec.data if isinstance(hf_loc_rec.data, dict) else {}
+
+        def _hf_mrwp_chip(rec, d: dict, label: str) -> dict[str, Any]:
+            bid = d.get("build_id")
+            url = d.get("url")
+            ts = d.get("test_summary") if isinstance(d.get("test_summary"), dict) else {}
+            pct = ts.get("pass_rate_pct")
+            if rec.status == "blocked":
+                return {"label": f"{label}: Failed" + (f" ({pct:.1f}%)" if isinstance(pct, (int, float)) else ""), "tone": "danger", "url": url}
+            if rec.status == "in_flight":
+                return {"label": f"{label}: Running" + (f" #{bid}" if bid else ""), "tone": "active", "url": url}
+            if rec.status == "done":
+                return {"label": f"{label}: Passed" + (f" ({pct:.1f}%)" if isinstance(pct, (int, float)) else ""), "tone": "ok", "url": url}
+            return {"label": f"{label}: Pending", "tone": "muted", "url": url}
+
+        ecs_chip = _hf_mrwp_chip(hf_ecs_rec, hf_ecs_d, "ECS")
+        local_chip = _hf_mrwp_chip(hf_loc_rec, hf_loc_d, "Local")
+        hf_rc_num = hf_ecs_d.get("rc") or hf_loc_d.get("rc")
+        hf_ver_badge = broker_ver or msal_ver or common_ver
+        card_mrwp = _card_envelope(
+            "mrwp",
+            "lanes",
+            "MRWP (Local & ECS)",
+            chip={"text": f"HF{hf_rc_num}" if hf_rc_num else (f"v: {hf_ver_badge}" if hf_ver_badge else "Pending"), "tone": "version"},
+            rc_iteration=hf_rc_num,
+            lanes=[local_chip, ecs_chip],
+            sub=f"Engineering #{coords.pipeline_def('mrwp')}",
+        )
+    else:
+        ecs_chip = _pass_rate_chip(ecs_lane, "ECS")
+        local_chip = _pass_rate_chip(local_lane, "Local")
+        card_mrwp = _card_envelope(
+            "mrwp",
+            "lanes",
+            "MRWP (Local & ECS)",
+            chip={"text": f"v(N): {broker_ver}" if broker_ver else "v(N): TBD", "tone": "version"},
+            rc_iteration=rc.get("rc"),
+            lanes=[ecs_chip, local_chip],
+        )
 
     # 3. Authenticator Build Pipeline for ECS
     auth_build_id = str(
@@ -465,24 +498,52 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[
         sub=f"Source: {hf_source}" if hf_source else "Awaiting branch cut",
     )
 
-    # SDK Hotfix TODO card (when "sdk" target is selected on a hotfix)
-    sdk_hf_rec = st.get_step("sdk_hotfix", "todo_sdk_hotfix")
-    if sdk_hf_rec.status in ("done", "skipped"):
-        sdk_hf_chip = {"text": "Done", "tone": "ok"}
-        sdk_hf_primary = "Completed"
+    # SDK Hotfix Pipeline card (Engineering #3033, when "sdk" target is selected on a hotfix)
+    sdk_pipe_info = (st.pipeline_runs or {}).get("sdk_hotfix") if isinstance(st.pipeline_runs, dict) else {}
+    sdk_pipe_info = sdk_pipe_info if isinstance(sdk_pipe_info, dict) else {}
+    sdk_hf_meta = st.hotfix if isinstance(st.hotfix, dict) else {}
+    sdk_run_id = str(sdk_pipe_info.get("run_id") or sdk_hf_meta.get("sdk_hotfix_run_id") or "").strip() or None
+    sdk_pub_verify = st.get_step("sdk_hotfix_publish", "verify_publication")
+    sdk_prep_trigger = st.get_step("sdk_hotfix_prep", "trigger_pipeline")
+    sdk_phase_steps = [
+        st.get_step(p_id, s_id).status
+        for p_id in ("sdk_hotfix_prep", "sdk_hotfix_rc", "sdk_hotfix_publish")
+        for s_id in ([s.id for s in (orch.workflow.phase(p_id).steps if orch.workflow.phase(p_id) else [])])
+    ]
+    if sdk_pub_verify.status == "done":
+        sdk_hf_chip = {"text": "Published", "tone": "ok"}
+    elif any(x == "blocked" for x in sdk_phase_steps):
+        sdk_hf_chip = {"text": "Attention", "tone": "danger"}
+    elif any(x == "waiting_human" for x in sdk_phase_steps):
+        sdk_hf_chip = {"text": "Gate / Action", "tone": "warn"}
+    elif any(x in ("in_flight", "running") for x in sdk_phase_steps) or sdk_run_id:
+        sdk_hf_chip = {"text": "Active", "tone": "active"}
     else:
-        sdk_hf_chip = {"text": "TODO", "tone": "warn"}
-        sdk_hf_primary = "Manual Pipeline"
-    sdk_orch_pipe = coords.pipeline("orchestrator")
-    sdk_orch_url = f"{sdk_orch_pipe['org'].rstrip('/')}/{sdk_orch_pipe['project']}/_build?definitionId={sdk_orch_pipe['def']}"
-    card_sdk_hotfix_todo = _card_envelope(
-        "sdk_hotfix_todo",
+        sdk_hf_chip = {"text": "Pending", "tone": "muted"}
+
+    sdk_comps_cfg = sdk_hf_meta.get("sdk_components") if isinstance(sdk_hf_meta.get("sdk_components"), dict) else {}
+    sdk_expected = list(P.resolve_expected_sdk_components(sdk_comps_cfg))
+    sdk_active_parts = []
+    for comp_k, comp_label in (("common", "Common"), ("msal", "MSAL"), ("broker", "Broker")):
+        v_now = st.versions.get(comp_k) if isinstance(st.versions, dict) else None
+        if v_now:
+            sdk_active_parts.append(f"{comp_label} {v_now}")
+        elif comp_k in sdk_expected:
+            sdk_active_parts.append(comp_label)
+    sdk_hf_def = coords.pipeline("sdk_hotfix")
+    sdk_hf_url = (
+        P.sdk_hotfix_build_url(sdk_run_id)
+        if sdk_run_id
+        else f"{sdk_hf_def['org'].rstrip('/')}/{sdk_hf_def['project']}/_build?definitionId={sdk_hf_def['def']}"
+    )
+    card_sdk_hotfix_pipeline = _card_envelope(
+        "sdk_hotfix_pipeline",
         "metric",
-        "SDK Hotfix",
+        "SDK Hotfix (#3033)",
         chip=sdk_hf_chip,
-        primary=sdk_hf_primary,
-        url=sdk_orch_url,
-        sub="AuthClientAndroidPipelines/production/hot-fix/hot-fix.yml",
+        primary=f"#{sdk_run_id}" if sdk_run_id else ("Ready to queue" if sdk_prep_trigger.status != "done" else "Queued"),
+        url=sdk_hf_url,
+        sub=" · ".join(sdk_active_parts) if sdk_active_parts else "Broker / MSAL / Common",
     )
 
     # 6. SDK & App Versions (Broker, MSAL, Common, Auth App)
@@ -635,7 +696,7 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[
         "auth_ui_testing": card_auth_ui,
         "bug_bash_suites": card_bug_bash,
         "hotfix_branches": card_hotfix_branches,
-        "sdk_hotfix_todo": card_sdk_hotfix_todo,
+        "sdk_hotfix_pipeline": card_sdk_hotfix_pipeline,
         "sdk_versions": card_versions,
         "release_prs": card_release_prs,
         "play_rollout": card_rollout,
@@ -745,6 +806,24 @@ def _build_release_prs_card(st) -> dict[str, Any]:
     if merged_rec.status == "done":
         for slot, entry in by_slot.items():
             if slot[0] != "oneauth":
+                entry["state"] = "merged"
+
+    # 2b. Overlay SDK hotfix PRs (`sdk_hotfix_publish.release_prs` & `release_prs_merged`)
+    sdk_prs_rec = st.get_step("sdk_hotfix_publish", "release_prs")
+    sdk_merged_rec = st.get_step("sdk_hotfix_publish", "release_prs_merged")
+    for src_rec in (sdk_prs_rec, sdk_merged_rec):
+        src_d = src_rec.data if isinstance(src_rec.data, dict) else {}
+        for entry in (src_d.get("prs") or ()):
+            if isinstance(entry, dict) and entry.get("repo") and entry.get("kind"):
+                _upsert(
+                    entry["repo"], entry["kind"],
+                    number=entry.get("number"), url=str(entry.get("url") or ""),
+                    state=str(entry.get("state") or "open"),
+                    head=str(entry.get("head") or ""), base=str(entry.get("base") or ""),
+                )
+    if sdk_merged_rec.status == "done":
+        for slot, entry in by_slot.items():
+            if slot[0] in ("common", "msal", "broker"):
                 entry["state"] = "merged"
 
     # 3. Include OneAuth Common ingestion PR if opened/recorded

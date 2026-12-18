@@ -32,17 +32,40 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 
 ## Hotfix-Only Phases (`release_kind: "hotfix"`, composed via `orchestrator/workflow_composer.py`)
 
-### `sdk_hotfix` (`[TODO] SDK Hotfix (Broker / MSAL / Common)` · 1 step, when `sdk` target selected)
+### `sdk_hotfix_prep` (`SDK Hotfix Setup & Branches` · 3 steps, when `sdk` target selected)
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|
-| `sdk_hotfix.todo_sdk_hotfix` ([TODO] Run SDK hotfix pipeline (Broker / MSAL / Common)) | `human_action` | `is_human` | Record Completed | — | — |
+| `sdk_hotfix_prep.trigger_pipeline` (Trigger SDK Hotfix pipeline (Engineering #3033)) | `auto_write` | `trigger-sdk-hotfix`, `repeatable` | Run Step (queues `#3033` or attaches existing `--sdk-run-id`) | `run_id` | `/release-helper` |
+| `sdk_hotfix_prep.branch_setup` (Monitor Stages 1-3 (Version Resolution, Validation & Branch Setup)) | `auto_step` | `read_only`, `recheck_when_blocked` | *(automatic — records `Hotfix*Version-*` tags)* | — | `/release-helper` |
+| `sdk_hotfix_prep.commit_changes` (Push SDK hotfix commits to working/release/* branches) | `human_action` | `is_human` | Record Completed | — | — |
 
-### `hotfix_prep` (`Hotfix Branch Setup & RC Trigger` · 3 steps, when `authenticator` target selected)
+### `sdk_hotfix_rc` (`SDK Hotfix RC Validation` · 4 steps, when `sdk` target selected)
+
+| Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
+|---|---|---|---|---|---|
+| `sdk_hotfix_rc.approve_rc_testing` (Approve Stage 4 ('Trigger RC Testing')) | `approval_gate` | `approve-orchestrator-gate` | Preview / Approve / Deny Gate 1 on `#3033` | — | `/release-helper` |
+| `sdk_hotfix_rc.mrwp_ecs` (Monitor MRWP HF-ECS validation (#2519)) | `auto_step` | `read_only`, `recheck_when_blocked` | *(automatic — tracks `HF<N>-ECS`)* | — | `/release-helper` |
+| `sdk_hotfix_rc.mrwp_local` (Monitor MRWP HF-Local validation (#2519)) | `auto_step` | `read_only`, `recheck_when_blocked` | *(automatic — tracks `HF<N>-Local`)* | — | `/release-helper` |
+| `sdk_hotfix_rc.rc_gate` (Review SDK Hotfix RC validation (ECS + Local)) | `approval_gate` | `is_gate` | Approve / Deny RC Gate | — | `/release-helper` |
+
+### `sdk_hotfix_publish` (`SDK Hotfix Publish & PRs` · 6 steps, when `sdk` target selected)
+
+| Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
+|---|---|---|---|---|---|
+| `sdk_hotfix_publish.approve_publish` (Approve Stage 5 ('Remove RC' & Publish)) | `approval_gate` | `approve-orchestrator-gate` | Preview / Approve / Deny Gate 2 on `#3033` | — | `/release-helper` |
+| `sdk_hotfix_publish.publish_and_branches` (Monitor Stages 5-9 (Publish Internal, Maven Central & Integration Branches)) | `auto_step` | `read_only`, `recheck_when_blocked` | *(automatic)* | — | `/release-helper` |
+| `sdk_hotfix_publish.release_prs` (Open SDK hotfix Freeze & Integration PRs) | `auto_write` | `create-sdk-hotfix-prs`, `repeatable` | Run Step (opens Freeze + Integration PRs for patched SDK repos) | — | — |
+| `sdk_hotfix_publish.release_prs_merged` (Verify all SDK hotfix PRs (Freeze + Integration) are merged) | `auto_step` | `read_only`, `recheck_when_blocked` | *(automatic — requires ALL Freeze & Integration PRs merged)* | — | — |
+| `sdk_hotfix_publish.approve_release_notes` (Approve Stage 10 ('Publish GitHub Release Notes')) | `approval_gate` | `approve-orchestrator-gate` | Preview / Approve / Deny Gate 3 on `#3033` | — | `/release-helper` |
+| `sdk_hotfix_publish.verify_publication` (Verify GitHub releases & Maven Central publication) | `auto_step` | `read_only`, `recheck_when_blocked` | *(automatic — verifies Stage 10 + Maven Central for patched Maven libs)* | — | `/release-helper` |
+
+### `hotfix_prep` (`Hotfix Branch Setup & RC Trigger` · 3 steps for Auth-only, 4 steps when combined with `sdk`)
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|
 | `hotfix_prep.cut_branches` (Cut release & working-release branches (ADO Git API)) | `auto_step` | transactional (`CREATE_AUTH_BRANCH_REFS`) | *(automatic — blocks with branch links on pre-existing collision)* | — | — |
+| `hotfix_prep.update_sdk_versions` *(combined `sdk` + `authenticator` only)* | `auto_write` | `update-auth-sdk-versions`, `repeatable` | Run Step (updates patched `broker_*Version` entries in `PhoneFactor/gradle.properties` on `working-release/*`) | — | — |
 | `hotfix_prep.commit_changes` (Commit hotfix changes to working-release branch) | `human_action` | `is_human` | Record Completed | — | — |
 | `hotfix_prep.trigger_rc_build` (Trigger Authenticator RC build & UI test suite) | `auto_write` | `trigger-auth-rc-build` | Preview Exact Write, Confirm & Execute | — | — |
 

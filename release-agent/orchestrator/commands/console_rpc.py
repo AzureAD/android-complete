@@ -245,10 +245,16 @@ def _hotfix_defaults() -> dict[str, Any]:
         }
         for b in branches[:10]
     ]
+    latest_sdk = {}
+    try:
+        latest_sdk = P.discover_latest_sdk_versions()
+    except Exception:  # noqa: BLE001
+        latest_sdk = {}
     return {
         "date": today_iso,
         "source_branch": source_branch,
         "recent_release_branches": recent_items,
+        "latest_sdk_versions": latest_sdk,
     }
 
 
@@ -359,6 +365,22 @@ def handle_rpc(
         source_branch = str(p.get("source_branch") or "").strip()
         if source_branch:
             argv.extend(["--source-branch", source_branch])
+        for arg_flag, key in (
+            ("--broker-version", "broker_version"),
+            ("--common-version", "common_version"),
+            ("--msal-version", "msal_version"),
+            ("--sdk-run-id", "sdk_run_id"),
+            ("--broker-override", "broker_override"),
+            ("--common-override", "common_override"),
+            ("--msal-override", "msal_override"),
+        ):
+            val = str(p.get(key) or "").strip()
+            if val:
+                argv.extend([arg_flag, val])
+        if p.get("is_latest_release") is False:
+            argv.append("--not-latest-release")
+        elif p.get("is_latest_release") is True:
+            argv.append("--is-latest-release")
         if p.get("owner_email"):
             argv.extend(["--owner-email", str(p["owner_email"]).strip()])
         if p.get("timezone"):

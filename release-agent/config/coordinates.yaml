@@ -84,6 +84,7 @@ monitoring:
 pipelines:
   checker:      { org: engineering, def: 3155 }     # Code Complete Calendar Checker (fires the release on the CCD)
   orchestrator: { org: engineering, def: 2828 }     # Release Orchestrator (the spine)
+  sdk_hotfix:   { org: engineering, def: 3033 }     # Hot fix — SDK hotfix pipeline (Broker / MSAL / Common)
   mrwp:         { org: engineering, def: 2519 }      # Monthly Release Work Pipeline (RC testing; ECS + Local)
   auth_build:   { org: one,         def: 475778 }    # AndroidBuildBroker1ES — RC auth-app build (ECS + Local flavors)
   auth_test:    { org: one,         def: 444678 }    # Authenticator Post-Build UI Tests (completion-triggered by the build)

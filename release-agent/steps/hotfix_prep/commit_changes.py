@@ -14,6 +14,13 @@ REQUIRED_TOOLS = ()
 def build(context: StepContext):
     rel_branch = (getattr(context.release, "versions", None) or {}).get("authenticator") or "release/YYYY/MM/DD"
     working_branch = rel_branch if rel_branch.startswith("working-") else f"working-{rel_branch}"
+    targets = list(getattr(context.release, "targets", None) or ())
+    if "sdk" in targets:
+        return NeedsHuman(
+            f"Hotfix SDK versions are already updated in `PhoneFactor/gradle.properties` on `{working_branch}`. "
+            f"Land/merge any additional Authenticator code fixes onto `{working_branch}` (do NOT push directly to `{rel_branch}`), "
+            "or mark this step done immediately to trigger the RC build."
+        )
     return NeedsHuman(
         f"Land and merge your hotfix PR/commits onto `{working_branch}` (do NOT push directly to `{rel_branch}`), "
         "then mark this step done to trigger the RC build."

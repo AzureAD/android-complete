@@ -14,6 +14,22 @@ from tools import checks, pipelines as P
 _SAFE_RELEASE_SLUG = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
+def _default_hotfix_release_id(runs_root: str, date_iso: str, targets: list[str]) -> str:
+    """Build a collision-free default hotfix release ID per target combo, auto-suffixing -2/-3 on repeats."""
+    if targets == ["sdk"]:
+        base = f"{date_iso}-sdk-hotfix"
+    elif targets == ["authenticator"]:
+        base = f"{date_iso}-auth-hotfix"
+    else:
+        base = f"{date_iso}-sdk-auth-hotfix"
+    if not os.path.exists(C.state_path(runs_root, base)):
+        return base
+    n = 2
+    while os.path.exists(C.state_path(runs_root, f"{base}-{n}")):
+        n += 1
+    return f"{base}-{n}"
+
+
 def cmd_init(args):
     release_kind = str(getattr(args, "kind", None) or "monthly").strip().lower()
     raw_targets = getattr(args, "targets", None)
@@ -47,7 +63,7 @@ def cmd_init(args):
             as_of = C.parse_as_of(args)
             chosen_ccd = as_of or schedule.now_local(schedule.get_tz(tz_hint)).date()
         if not getattr(args, "release", None):
-            args.release = f"{chosen_ccd.isoformat()}-hotfix"
+            args.release = _default_hotfix_release_id(args.runs_root, chosen_ccd.isoformat(), targets)
         elif not _SAFE_RELEASE_SLUG.fullmatch(str(args.release)):
             msg = f"Invalid release id {args.release!r}; expected letters, digits, '.', '_' or '-'."
             if getattr(args, "json", False):
@@ -73,7 +89,98 @@ def cmd_init(args):
                     else:
                         print(err)
                     return 1
+            else:
+                inspect_fn = P.inspect_auth_branch_refs
+                is_live_pytest = (
+                    bool(os.environ.get("PYTEST_CURRENT_TEST"))
+                    and getattr(inspect_fn, "__module__", "") == "tools.pipelines.auth_app"
+                )
+                if not is_live_pytest:
+                    ok_ref, refs, det_ref = inspect_fn([sb])
+                    if not ok_ref:
+                        err = f"Could not verify Authenticator source branch `{sb}` ({det_ref})."
+                    elif not (refs or {}).get(sb):
+                        err = (
+                            f"Authenticator source branch `{sb}` does not exist in "
+                            "AD-MFA-phonefactor-phoneApp-android. Pick an existing `release/*` branch."
+                        )
+                    else:
+                        err = ""
+                    if err:
+                        if getattr(args, "json", False):
+                            print(_json.dumps({"initialized": False, "release_id": args.release, "error": err}, indent=2))
+                        else:
+                            print(err)
+                        return 1
             source_branch = sb
+        sdk_hotfix_meta = None
+        if "sdk" in targets:
+            try:
+                sdk_comps = P.normalize_sdk_component_inputs(
+                    broker_version=getattr(args, "broker_version", None),
+                    common_version=getattr(args, "common_version", None),
+                    msal_version=getattr(args, "msal_version", None),
+                )
+            except ValueError as exc:
+                if getattr(args, "json", False):
+                    print(_json.dumps({"initialized": False, "release_id": args.release, "error": str(exc)}, indent=2))
+                else:
+                    print(str(exc))
+                return 1
+            sdk_overrides = {
+                k: str(getattr(args, f"{k}_override", None) or "").strip()
+                for k in ("broker", "common", "msal")
+                if str(getattr(args, f"{k}_override", None) or "").strip()
+            }
+            raw_run_id = str(getattr(args, "sdk_run_id", None) or "").strip()
+            if raw_run_id and not raw_run_id.isdigit():
+                err = f"Invalid --sdk-run-id {raw_run_id!r}; expected a numeric ADO build ID."
+                if getattr(args, "json", False):
+                    print(_json.dumps({"initialized": False, "release_id": args.release, "error": err}, indent=2))
+                else:
+                    print(err)
+                return 1
+            if not raw_run_id and all(v == "skip" for v in sdk_comps.values()):
+                err = (
+                    "SDK hotfix requires at least one base version (--common-version, --msal-version, or "
+                    "--broker-version), or an existing --sdk-run-id."
+                )
+                if getattr(args, "json", False):
+                    print(_json.dumps({"initialized": False, "release_id": args.release, "error": err}, indent=2))
+                else:
+                    print(err)
+                return 1
+            # Fail fast if any specified SDK base release tag does not exist on GitHub/GHE.
+            if not raw_run_id and any(v != "skip" for v in sdk_comps.values()):
+                tag_fn = P.check_sdk_base_tag_exists
+                is_live_pytest = (
+                    bool(os.environ.get("PYTEST_CURRENT_TEST"))
+                    and getattr(tag_fn, "__module__", "") == "tools.pipelines.sdk_hotfix"
+                )
+                if not is_live_pytest:
+                    tags_ok, tag_errors = P.validate_sdk_base_versions_exist(sdk_comps, check_fn=tag_fn)
+                    if not tags_ok:
+                        err = " ".join(tag_errors)
+                        if getattr(args, "json", False):
+                            print(_json.dumps({"initialized": False, "release_id": args.release, "error": err}, indent=2))
+                        else:
+                            print(err)
+                        return 1
+            if getattr(args, "not_latest_release", False):
+                is_latest = False
+                is_latest_reason = "Explicitly set to older release (--not-latest-release)"
+            elif getattr(args, "is_latest_release", False):
+                is_latest = True
+                is_latest_reason = "Explicitly set to latest release (--is-latest-release)"
+            else:
+                is_latest, is_latest_reason = P.infer_is_latest_release(sdk_comps)
+            sdk_hotfix_meta = {
+                "sdk_components": sdk_comps,
+                "is_latest_release": is_latest,
+                "is_latest_reason": is_latest_reason,
+                **({"sdk_version_overrides": sdk_overrides} if sdk_overrides else {}),
+                **({"sdk_hotfix_run_id": raw_run_id} if raw_run_id else {}),
+            }
     else:
         if explicit_ccd:
             as_of = C.parse_as_of(args) or schedule.today()
@@ -148,7 +255,9 @@ def cmd_init(args):
                 "branch_date": chosen_ccd.isoformat(),
             }
         else:
-            st.hotfix = {"branch_date": chosen_ccd.isoformat()}
+            st.hotfix = {}
+        if sdk_hotfix_meta:
+            st.hotfix.update(sdk_hotfix_meta)
     else:
         # CCD is canonically the 2nd Wednesday unless an explicit --ccd was elected at init.
         # We still READ the pipeline override, without silently adopting a differing date.
@@ -571,6 +680,24 @@ def register(sub):
                    help="Release target (repeatable): 'sdk' and/or 'authenticator'")
     i.add_argument("--source-branch", dest="source_branch", default=None,
                    help="Source Authenticator release branch for hotfix (e.g. release/2026/11/11; auto-discovered if omitted)")
+    i.add_argument("--broker-version", dest="broker_version", default="skip",
+                   help="SDK hotfix base Broker version to patch (e.g. 16.8.0 or 'skip')")
+    i.add_argument("--common-version", dest="common_version", default="skip",
+                   help="SDK hotfix base Common version to patch (non-'skip' cascades to Broker and MSAL)")
+    i.add_argument("--msal-version", dest="msal_version", default="skip",
+                   help="SDK hotfix base MSAL version to patch (e.g. 8.7.0 or 'skip')")
+    i.add_argument("--is-latest-release", dest="is_latest_release", action="store_true",
+                   help="Force isLatestRelease=true on #3033 (auto-detected from changelogs by default)")
+    i.add_argument("--not-latest-release", dest="not_latest_release", action="store_true",
+                   help="Force isLatestRelease=false on #3033 (auto-detected from changelogs by default)")
+    i.add_argument("--sdk-run-id", dest="sdk_run_id", default=None,
+                   help="Attach an already-queued Engineering #3033 SDK hotfix build ID instead of queueing a new run")
+    i.add_argument("--broker-override", dest="broker_override", default=None,
+                   help="Optional broker.hotfix.version override variable for #3033")
+    i.add_argument("--common-override", dest="common_override", default=None,
+                   help="Optional common.hotfix.version override variable for #3033")
+    i.add_argument("--msal-override", dest="msal_override", default=None,
+                   help="Optional msal.hotfix.version override variable for #3033")
     i.add_argument("--ccd", default=None,
                    help="Elected release/Code Complete Date as YYYY-MM-DD (default: 2nd Wednesday for monthly; today for hotfix)")
     i.add_argument("--date", default=None,

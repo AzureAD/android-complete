@@ -60,14 +60,20 @@ def test_normalize_targets_validation_and_canonical_ordering():
         (
             "hotfix",
             ["sdk"],
-            ["sdk_hotfix", "cleanup"],
-            ("sdk_hotfix_todo", "sdk_versions"),
+            ["sdk_hotfix_prep", "sdk_hotfix_rc", "sdk_hotfix_publish", "cleanup"],
+            ("sdk_hotfix_pipeline", "mrwp", "sdk_versions", "release_prs"),
         ),
         (
             "hotfix",
             ["sdk", "authenticator"],
-            ["sdk_hotfix", "hotfix_prep", "build_verify", "finalize", "rollout_start", "monitor", "partner", "cleanup"],
-            ("sdk_hotfix_todo", "hotfix_branches", "auth_build_ecs", "auth_ui_testing", "sdk_versions", "release_prs", "play_rollout"),
+            [
+                "sdk_hotfix_prep", "sdk_hotfix_rc", "sdk_hotfix_publish",
+                "hotfix_prep", "build_verify", "finalize", "rollout_start", "monitor", "partner", "cleanup",
+            ],
+            (
+                "sdk_hotfix_pipeline", "mrwp", "hotfix_branches", "auth_build_ecs", "auth_ui_testing",
+                "sdk_versions", "release_prs", "play_rollout",
+            ),
         ),
     ],
 )
@@ -90,10 +96,14 @@ def test_compose_workflow_compiles_with_full_handler_catalog(kind, targets, expe
 
     # Verify cross-phase dependencies for combined hotfix
     if kind == "hotfix" and targets == ["sdk", "authenticator"]:
-        assert wf.phase("hotfix_prep").depends_on == ("sdk_hotfix",)
-        assert wf.step("hotfix_prep", "cut_branches").depends_on == ("sdk_hotfix.todo_sdk_hotfix",)
-    if kind == "hotfix" and "authenticator" in targets:
+        assert wf.phase("hotfix_prep").depends_on == ("sdk_hotfix_publish",)
+        assert wf.step("hotfix_prep", "cut_branches").depends_on == ("sdk_hotfix_publish.verify_publication",)
+        assert [s.id for s in wf.phase("hotfix_prep").steps] == [
+            "cut_branches", "update_sdk_versions", "commit_changes", "trigger_rc_build",
+        ]
+    elif kind == "hotfix" and "authenticator" in targets:
         assert [s.id for s in wf.phase("hotfix_prep").steps] == ["cut_branches", "commit_changes", "trigger_rc_build"]
+    if kind == "hotfix" and "authenticator" in targets:
         assert [s.id for s in wf.phase("build_verify").steps] == [
             "auth_ecs", "telemetry_verify", "auth_ecs_ui",
             "rc_report_generate", "rc_report_notify", "rc_report_gate",
@@ -122,11 +132,11 @@ def test_compose_readiness_filters_items_and_build_checks():
     r_sdk = WC.compose_readiness(base, release_kind="hotfix", targets=["sdk"])
     sdk_ids = [it["id"] for it in r_sdk["items"]]
     assert sdk_ids == ["build_access", "mcp_servers", "m365_access", "teams_notify", "saw_ame", "yubikey"]
-    assert [c["id"] for c in r_sdk["items"][0]["checks"]] == [2828]
+    assert [c["id"] for c in r_sdk["items"][0]["checks"]] == [3033, 2519]
 
     r_both = WC.compose_readiness(base, release_kind="hotfix", targets=["sdk", "authenticator"])
     both_defs = [c["id"] for c in r_both["items"][0]["checks"]]
-    assert both_defs == [2828, 475778, 444678, 355246, 397224]
+    assert both_defs == [3033, 2519, 475778, 444678, 355246, 397224]
 
 
 def test_workflow_cache_isolates_monthly_and_hotfix_runs():
@@ -154,7 +164,7 @@ def test_workflow_cache_isolates_monthly_and_hotfix_runs():
     assert [p.id for p in o_monthly.workflow.phases] == [p.id for p in o_monthly_2.workflow.phases]
     assert len(o_monthly.workflow.phases) == 9
     assert len(o_auth.workflow.phases) == 7
-    assert len(o_sdk.workflow.phases) == 2
+    assert len(o_sdk.workflow.phases) == 4
     assert o_auth.gate.config["items"][0]["checks"][0]["id"] == 475778
     assert len(o_monthly.gate.checklist()["items"]) == 12
     assert len(o_auth.gate.checklist()["items"]) == 9

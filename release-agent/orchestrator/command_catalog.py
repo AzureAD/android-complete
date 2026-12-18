@@ -29,6 +29,10 @@ COMMAND_MODULES = (
     CommandModule("step_action"),
     CommandModule("notice"),
     CommandModule("hotfix_cmd", auto_writes=("trigger-auth-rc-build",)),
+    CommandModule(
+        "sdk_hotfix_cmd",
+        auto_writes=("trigger-sdk-hotfix", "create-sdk-hotfix-prs", "update-auth-sdk-versions"),
+    ),
     CommandModule("localization", auto_writes=("launch-localization",)),
     CommandModule("rc_report"),
     CommandModule("telemetry_cmd"),

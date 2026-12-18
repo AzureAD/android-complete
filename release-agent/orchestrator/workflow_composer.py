@@ -50,33 +50,60 @@ def _hotfix_phases(targets: list[str]) -> list[dict[str, Any]]:
     phases: list[dict[str, Any]] = []
 
     if has_sdk:
-        phases.append({
-            "id": "sdk_hotfix",
-            "name": "[TODO] SDK Hotfix (Broker / MSAL / Common)",
-            "depends_on": [],
-            "steps": [
-                {
-                    "id": "todo_sdk_hotfix",
-                    "name": "[TODO] Run SDK hotfix pipeline (Broker / MSAL / Common)",
-                    "kind": "human_action",
-                    "depends_on": [],
-                },
-            ],
-        })
+        phases.extend([
+            {
+                "id": "sdk_hotfix_prep",
+                "name": "SDK Hotfix Setup & Branches",
+                "depends_on": [],
+                "steps": [
+                    {"id": "trigger_pipeline", "depends_on": []},
+                    {"id": "branch_setup", "depends_on": ["trigger_pipeline"]},
+                    {"id": "commit_changes", "depends_on": ["branch_setup"]},
+                ],
+            },
+            {
+                "id": "sdk_hotfix_rc",
+                "name": "SDK Hotfix RC Validation",
+                "depends_on": ["sdk_hotfix_prep"],
+                "show_pipeline_runs": True,
+                "steps": [
+                    {"id": "approve_rc_testing", "depends_on": ["sdk_hotfix_prep.commit_changes"]},
+                    {"id": "mrwp_ecs", "depends_on": ["approve_rc_testing"]},
+                    {"id": "mrwp_local", "depends_on": ["approve_rc_testing"]},
+                    {"id": "rc_gate", "depends_on": ["mrwp_ecs", "mrwp_local"]},
+                ],
+            },
+            {
+                "id": "sdk_hotfix_publish",
+                "name": "SDK Hotfix Publish & PRs",
+                "depends_on": ["sdk_hotfix_rc"],
+                "steps": [
+                    {"id": "approve_publish", "depends_on": ["sdk_hotfix_rc.rc_gate"]},
+                    {"id": "publish_and_branches", "depends_on": ["approve_publish"]},
+                    {"id": "release_prs", "depends_on": ["publish_and_branches"]},
+                    {"id": "release_prs_merged", "depends_on": ["release_prs"]},
+                    {"id": "approve_release_notes", "depends_on": ["release_prs_merged"]},
+                    {"id": "verify_publication", "depends_on": ["approve_release_notes"]},
+                ],
+            },
+        ])
 
     if has_auth:
-        prep_phase_deps = ["sdk_hotfix"] if has_sdk else []
-        cut_step_deps = ["sdk_hotfix.todo_sdk_hotfix"] if has_sdk else []
+        prep_phase_deps = ["sdk_hotfix_publish"] if has_sdk else []
+        cut_step_deps = ["sdk_hotfix_publish.verify_publication"] if has_sdk else []
+        prep_steps = [{"id": "cut_branches", "depends_on": cut_step_deps}]
+        if has_sdk:
+            prep_steps.append({"id": "update_sdk_versions", "depends_on": ["cut_branches"]})
+            prep_steps.append({"id": "commit_changes", "depends_on": ["update_sdk_versions"]})
+        else:
+            prep_steps.append({"id": "commit_changes", "depends_on": ["cut_branches"]})
+        prep_steps.append({"id": "trigger_rc_build", "depends_on": ["commit_changes"]})
         phases.extend([
             {
                 "id": "hotfix_prep",
                 "name": "Hotfix Branch Setup & RC Trigger",
                 "depends_on": prep_phase_deps,
-                "steps": [
-                    {"id": "cut_branches", "depends_on": cut_step_deps},
-                    {"id": "commit_changes", "depends_on": ["cut_branches"]},
-                    {"id": "trigger_rc_build", "depends_on": ["commit_changes"]},
-                ],
+                "steps": prep_steps,
             },
             {
                 "id": "build_verify",
@@ -164,13 +191,13 @@ def _hotfix_phases(targets: list[str]) -> list[dict[str, Any]]:
         phases.append({
             "id": "cleanup",
             "name": "Machine Cleanup & Teardown",
-            "depends_on": ["sdk_hotfix"],
+            "depends_on": ["sdk_hotfix_publish"],
             "steps": [
                 {
                     "id": "remove_local_autostart",
                     "name": "Remove local auto-start & wake-drain tasks",
                     "kind": "human_action",
-                    "depends_on": ["sdk_hotfix.todo_sdk_hotfix"],
+                    "depends_on": ["sdk_hotfix_publish.verify_publication"],
                 },
             ],
         })
@@ -222,7 +249,10 @@ def compose_readiness(
 
     checks: list[dict[str, Any]] = []
     if has_sdk:
-        checks.append(_ado_build_check("Auth Client Android (Engineering #2828)", "orchestrator"))
+        checks.extend([
+            _ado_build_check("Hot fix Pipeline (Engineering #3033)", "sdk_hotfix"),
+            _ado_build_check("Monthly Release Work Pipeline / MRWP (Engineering #2519)", "mrwp"),
+        ])
     if has_auth:
         checks.extend([
             _ado_build_check("AndroidBuildBroker1ES (One #475778)", "auth_build"),
@@ -269,11 +299,14 @@ def top_card_ids_for(release_kind: str, targets: Iterable[str] | None = None) ->
         )
     if norm_targets == ["sdk"]:
         return (
-            "sdk_hotfix_todo",
+            "sdk_hotfix_pipeline",
+            "mrwp",
             "sdk_versions",
+            "release_prs",
         )
     return (
-        "sdk_hotfix_todo",
+        "sdk_hotfix_pipeline",
+        "mrwp",
         "hotfix_branches",
         "auth_build_ecs",
         "auth_ui_testing",

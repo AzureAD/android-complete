@@ -1357,6 +1357,7 @@ def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monke
             "ccd": "2026-12-16",
             "release_kind": "hotfix",
             "targets": ["sdk"],
+            "broker_version": "16.8.1",
             "auto_verify": False,
         },
         runs_root=runs_root,
@@ -1369,8 +1370,8 @@ def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monke
         "has_rollout_report": False,
         "can_change_ccd": False,
     }
-    assert [c["id"] for c in s_sdk["top_cards"]] == ["sdk_hotfix_todo", "sdk_versions"]
-    assert [p["id"] for p in s_sdk["phases"]] == ["sdk_hotfix", "cleanup"]
+    assert [c["id"] for c in s_sdk["top_cards"]] == ["sdk_hotfix_pipeline", "mrwp", "sdk_versions", "release_prs"]
+    assert [p["id"] for p in s_sdk["phases"]] == ["sdk_hotfix_prep", "sdk_hotfix_rc", "sdk_hotfix_publish", "cleanup"]
 
     # 3. Combined SDK + Authenticator hotfix
     r_both = console_rpc.handle_rpc(
@@ -1380,6 +1381,7 @@ def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monke
             "ccd": "2026-12-16",
             "release_kind": "hotfix",
             "targets": ["authenticator", "sdk"],
+            "broker_version": "16.8.1",
             "source_branch": "release/2026/11/11",
             "auto_verify": False,
         },
@@ -1390,11 +1392,12 @@ def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monke
     s_both = r_both["snapshot"]
     assert s_both["targets"] == ["sdk", "authenticator"]
     assert [c["id"] for c in s_both["top_cards"]] == [
-        "sdk_hotfix_todo", "hotfix_branches", "auth_build_ecs", "auth_ui_testing",
+        "sdk_hotfix_pipeline", "mrwp", "hotfix_branches", "auth_build_ecs", "auth_ui_testing",
         "sdk_versions", "release_prs", "play_rollout",
     ]
     assert [p["id"] for p in s_both["phases"]] == [
-        "sdk_hotfix", "hotfix_prep", "build_verify", "finalize",
+        "sdk_hotfix_prep", "sdk_hotfix_rc", "sdk_hotfix_publish",
+        "hotfix_prep", "build_verify", "finalize",
         "rollout_start", "monitor", "partner", "cleanup",
     ]
 
