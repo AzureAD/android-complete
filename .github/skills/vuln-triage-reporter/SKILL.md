@@ -722,6 +722,10 @@ to emit the inventory table (ID, tag, title, vuln class, component, sev, state, 
 Before spending a two-pass investigation, check whether this finding (or one very like it) has been seen
 or **already resolved** before — it may be a duplicate, a regression, or have a known fix to cite:
 - **IcM similar incidents:** call the IcM MCP `get_similar_incidents` on the finding's IcM id.
+- **Pattern library + historical index:** run `python scripts/match_history.py <packet.json> --index
+  $VULN_TRIAGE_WORKSPACE/npf-inventory/historical-cases.csv --write` to set `history.category` and rank
+  prior MSRC, NightWatch and ITD cases. Read the category's checks and fix pattern in
+  [references/vulnerability-patterns.md](references/vulnerability-patterns.md). Candidates are leads only.
 - **Past incidents + TSGs:** query the `android-dri-search` MCP (`get_incident` / `batch_search` /
   `search_tsgs`) for the vuln class / component / key API names.
 - **Prior shifts on disk:** grep the workspace's earlier shift folders
