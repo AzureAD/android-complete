@@ -1417,24 +1417,98 @@ def handle_rpc(
         if not action:
             return {"ok": False, "error": "Unsupported or invalid unblock action"}
         kind = action["type"]
+        if kind == "sequence":
+            notes: list[str] = []
+            last_res: dict[str, Any] = {"ok": True}
+            for sub in action["steps"]:
+                sub_res = handle_rpc(
+                    "execute_unblock",
+                    {"release": release, "action": sub, "auto_drain": False},
+                    runs_root=runs_root,
+                    config_path=config_path,
+                )
+                last_res = sub_res if isinstance(sub_res, dict) else {"ok": False, "error": str(sub_res)}
+                notes.append(f"{sub.get('label') or sub['type']}: {'OK' if last_res.get('ok', True) else last_res.get('error', 'failed')}")
+                if last_res.get("ok") is False:
+                    last_res["notes"] = notes
+                    return last_res
+            last_res["notes"] = notes
+            return last_res
         if kind == "rerun_step":
+            rerun_payload: dict[str, Any] = {
+                "release": release,
+                "phase": action["phase"],
+                "step": action["step"],
+                "reason": action.get("reason") or "Unblocked via AI Assistance",
+                "prior_writer_stopped": bool(action.get("prior_writer_stopped")),
+                "auto_drain": bool(action.get("auto_drain", p.get("auto_drain", True))),
+            }
+            if action.get("params"):
+                rerun_payload["params"] = dict(action["params"])
             res = handle_rpc(
                 "rerun_step",
-                {
-                    "release": release,
-                    "phase": action["phase"],
-                    "step": action["step"],
-                    "reason": action.get("reason") or "Unblocked via AI Assistance",
-                    "prior_writer_stopped": bool(action.get("prior_writer_stopped")),
-                    "auto_drain": bool(p.get("auto_drain", True)),
-                },
+                rerun_payload,
                 runs_root=runs_root,
                 config_path=config_path,
             )
         elif kind == "retry_step":
             res = handle_rpc(
                 "retry_step",
-                {"release": release, "phase": action["phase"], "step": action["step"]},
+                {
+                    "release": release,
+                    "phase": action["phase"],
+                    "step": action["step"],
+                    "auto_drain": bool(action.get("auto_drain", p.get("auto_drain", True))),
+                },
+                runs_root=runs_root,
+                config_path=config_path,
+            )
+        elif kind == "complete_manually":
+            res = handle_rpc(
+                "complete_manually",
+                {
+                    "release": release,
+                    "phase": action["phase"],
+                    "step": action["step"],
+                    "note": action.get("note") or "Completed manually via AI Assistance",
+                },
+                runs_root=runs_root,
+                config_path=config_path,
+            )
+            if res.get("ok") is not False and bool(action.get("auto_drain", p.get("auto_drain", True))):
+                res = handle_rpc(
+                    "drain",
+                    {"release": release, "deliver": True},
+                    runs_root=runs_root,
+                    config_path=config_path,
+                )
+        elif kind == "skip_step":
+            res = handle_rpc(
+                "skip_step",
+                {
+                    "release": release,
+                    "phase": action["phase"],
+                    "step": action["step"],
+                    "reason": action.get("reason") or "Skipped via AI Assistance",
+                },
+                runs_root=runs_root,
+                config_path=config_path,
+            )
+            if res.get("ok") is not False and bool(action.get("auto_drain", p.get("auto_drain", True))):
+                res = handle_rpc(
+                    "drain",
+                    {"release": release, "deliver": True},
+                    runs_root=runs_root,
+                    config_path=config_path,
+                )
+        elif kind == "retry_failed_pipeline_stages":
+            res = handle_rpc(
+                "retry_failed_pipeline_stages",
+                {
+                    "release": release,
+                    "phase": action["phase"],
+                    "step": action["step"],
+                },
                 runs_root=runs_root,
                 config_path=config_path,
             )

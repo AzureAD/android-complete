@@ -1280,6 +1280,35 @@ test('ReleaseBridge executeUnblock enforces strict allowlist and supports reload
   const restartedOnly = await bridge.executeUnblock('2026-12-07', { type: 'restart_worker' });
   assert.equal(restartedOnly.ok, true);
 
+  // Expanded unblock bus: rerun_step preserves params, sensitive actions require confirmation, and sequence chains steps
+  const rerunWithParams = bridge._sanitizeUnblockAction({
+    type: 'rerun_step',
+    phase: 'rollout_start',
+    step: 'identify_auth_build',
+    params: { build_id: '190967730', release_run_id: '196562345' },
+  });
+  assert.deepEqual(rerunWithParams.params, { build_id: '190967730', release_run_id: '196562345' });
+
+  const manualSan = bridge._sanitizeUnblockAction({
+    type: 'complete_manually',
+    phase: 'rollout_start',
+    step: 'signoff_start',
+    note: 'Already completed on run',
+  });
+  assert.equal(manualSan.requires_confirmation, true);
+  assert.ok(manualSan.warning && manualSan.warning.length > 10);
+
+  const seqRes = await bridge.executeUnblock('2026-12-07', {
+    type: 'sequence',
+    steps: [
+      { type: 'rerun_step', phase: 'rollout_start', step: 'identify_auth_build', params: { build_id: '190967730' } },
+      { type: 'drain' },
+    ],
+  });
+  assert.equal(seqRes.ok, true);
+  assert.ok(calls.some((c) => c.method === 'execute_unblock' && c.params.action.params?.build_id === '190967730'));
+  assert.ok(calls.some((c) => c.method === 'drain'));
+
   const rejected = await bridge.executeUnblock('2026-12-07', { type: 'shell', cmd: 'bad' });
   assert.equal(rejected.ok, false);
   await bridge.shutdown();

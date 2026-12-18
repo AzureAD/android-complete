@@ -1596,22 +1596,62 @@ export class ReleaseBridge extends EventEmitter {
     }
   }
 
-  _sanitizeUnblockAction(action) {
+  _sanitizeUnblockAction(action, depth = 0) {
     if (!action || typeof action !== 'object') return null;
     const type = String(action.type || '').trim();
     const allowed = new Set([
       'rerun_step',
       'retry_step',
+      'complete_manually',
+      'skip_step',
+      'retry_failed_pipeline_stages',
       'verify_readiness',
       'queue_auth_ui_tests',
       'drain',
       'restart_worker',
+      'sequence',
       'open_url',
     ]);
     if (!allowed.has(type)) return null;
     const label = String(action.label || '').trim();
     const description = String(action.description || '').trim();
+    const warning = String(action.warning || '').trim().slice(0, 400);
     const reloadFirst = Boolean(action.reload_worker_first);
+    const explicitConfirm = Boolean(action.requires_confirmation || action.irreversible);
+
+    if (type === 'sequence') {
+      if (depth > 0 || !Array.isArray(action.steps) || action.steps.length === 0 || action.steps.length > 5) {
+        return null;
+      }
+      const steps = [];
+      let anySensitive = explicitConfirm;
+      const subWarnings = [];
+      for (const sub of action.steps) {
+        const cleanSub = this._sanitizeUnblockAction(sub, depth + 1);
+        if (!cleanSub || cleanSub.type === 'sequence' || cleanSub.type === 'open_url') return null;
+        steps.push(cleanSub);
+        if (cleanSub.requires_confirmation) {
+          anySensitive = true;
+          if (cleanSub.warning) subWarnings.push(cleanSub.warning);
+        }
+      }
+      const out = {
+        type: 'sequence',
+        steps,
+        label: label || `Run ${steps.length}-Step Recovery Plan`,
+        description: description || steps.map((s) => s.label || s.type).join(' → '),
+      };
+      if (reloadFirst) out.reload_worker_first = true;
+      if (anySensitive) {
+        out.requires_confirmation = true;
+        out.warning =
+          warning ||
+          subWarnings[0] ||
+          'This recovery plan includes sensitive or external actions that cannot be automatically undone.';
+      }
+      return out;
+    }
+
     if (type === 'rerun_step' || type === 'retry_step') {
       const phase = String(action.phase || '').trim();
       const step = String(action.step || '').trim();
@@ -1624,12 +1664,91 @@ export class ReleaseBridge extends EventEmitter {
         description: description || `Execute ${type} on ${phase}.${step}.`,
       };
       if (reloadFirst) out.reload_worker_first = true;
+      if (typeof action.auto_drain === 'boolean') out.auto_drain = action.auto_drain;
       if (type === 'rerun_step') {
         if (action.reason) out.reason = String(action.reason).trim().slice(0, 300);
         if (action.prior_writer_stopped) out.prior_writer_stopped = true;
+        if (action.params && typeof action.params === 'object' && !Array.isArray(action.params)) {
+          const cleanParams = {};
+          for (const [k, v] of Object.entries(action.params)) {
+            const ks = String(k || '').trim();
+            if (!ks || ks.length > 64 || v === null || v === undefined) continue;
+            const vs = String(v).trim();
+            if (vs) cleanParams[ks] = vs.slice(0, 300);
+          }
+          if (Object.keys(cleanParams).length) out.params = cleanParams;
+        }
+      }
+      if (explicitConfirm) {
+        out.requires_confirmation = true;
+        out.warning = warning || 'Confirm before re-running this step.';
       }
       return out;
     }
+
+    if (type === 'complete_manually') {
+      const phase = String(action.phase || '').trim();
+      const step = String(action.step || '').trim();
+      if (!phase || !step) return null;
+      const note = String(action.note || '').trim().slice(0, 300) || 'Completed manually via AI Assistance';
+      const out = {
+        type,
+        phase,
+        step,
+        note,
+        auto_drain: action.auto_drain !== false,
+        requires_confirmation: true,
+        warning:
+          warning ||
+          `Marks ${phase}.${step} completed manually and unlocks downstream steps immediately. Confirm this step was genuinely satisfied — this cannot be automatically undone.`,
+        label: label || `Mark ${step} Completed Manually`,
+        description: description || `Record ${phase}.${step} as completed manually (${note}).`,
+      };
+      if (reloadFirst) out.reload_worker_first = true;
+      return out;
+    }
+
+    if (type === 'skip_step') {
+      const phase = String(action.phase || '').trim();
+      const step = String(action.step || '').trim();
+      if (!phase || !step) return null;
+      const reason = String(action.reason || '').trim().slice(0, 300) || 'Skipped via AI Assistance';
+      const out = {
+        type,
+        phase,
+        step,
+        reason,
+        auto_drain: action.auto_drain !== false,
+        requires_confirmation: true,
+        warning:
+          warning ||
+          `Skips ${phase}.${step} and unlocks downstream steps. Confirm skipping this check is safe.`,
+        label: label || `Skip ${step}`,
+        description: description || `Skip ${phase}.${step} (${reason}).`,
+      };
+      if (reloadFirst) out.reload_worker_first = true;
+      return out;
+    }
+
+    if (type === 'retry_failed_pipeline_stages') {
+      const phase = String(action.phase || '').trim();
+      const step = String(action.step || '').trim();
+      if (!phase || !step) return null;
+      const out = {
+        type,
+        phase,
+        step,
+        requires_confirmation: true,
+        warning:
+          warning ||
+          `Re-triggers failed Azure DevOps pipeline stage(s) for ${phase}.${step}. External ADO jobs cannot be undone once started.`,
+        label: label || `Retry Failed ADO Stage(s) (${step})`,
+        description: description || `Retry failed Azure DevOps stage(s) for ${phase}.${step} and re-poll.`,
+      };
+      if (reloadFirst) out.reload_worker_first = true;
+      return out;
+    }
+
     if (type === 'verify_readiness') {
       const item = String(action.item || '').trim();
       const out = {
@@ -1643,15 +1762,21 @@ export class ReleaseBridge extends EventEmitter {
       if (reloadFirst) out.reload_worker_first = true;
       return out;
     }
+
     if (type === 'queue_auth_ui_tests') {
       const out = {
         type,
+        requires_confirmation: true,
+        warning:
+          warning ||
+          'Queues a new Azure DevOps pipeline 444678 (Firebase UI Tests) run in msazure/One. Cannot be undone once queued.',
         label: label || 'Queue Auth UI Tests (444678) for RC APK',
         description: description || 'Queue pipeline 444678 pinned to the RC working branch and exact RC APK.',
       };
       if (reloadFirst) out.reload_worker_first = true;
       return out;
     }
+
     if (type === 'drain') {
       const out = {
         type,
@@ -1661,6 +1786,7 @@ export class ReleaseBridge extends EventEmitter {
       if (reloadFirst) out.reload_worker_first = true;
       return out;
     }
+
     if (type === 'restart_worker') {
       return {
         type,
@@ -1670,6 +1796,7 @@ export class ReleaseBridge extends EventEmitter {
           'Restarts the warm Python console-rpc worker so updated code/modules take effect immediately.',
       };
     }
+
     if (type === 'open_url') {
       const url = String(action.url || '').trim();
       if (!/^https?:\/\//i.test(url)) return null;
@@ -1699,6 +1826,18 @@ export class ReleaseBridge extends EventEmitter {
           snapshot: snapRes?.snapshot || null,
         };
       }
+    }
+    if (clean.type === 'sequence') {
+      let lastRes = { ok: true };
+      for (const sub of clean.steps) {
+        const subRes = await this.executeUnblock(release, sub);
+        lastRes = subRes || { ok: false, error: 'Empty action result' };
+        notes.push(`${sub.label || sub.type}: ${lastRes.ok === false ? lastRes.error || 'failed' : 'OK'}`);
+        if (lastRes.ok === false) {
+          return { ...lastRes, notes };
+        }
+      }
+      return { ...lastRes, notes };
     }
     if (clean.type === 'drain') {
       const drainRes = await this.call('drain', { release, deliver: true, trigger: 'interactive' });

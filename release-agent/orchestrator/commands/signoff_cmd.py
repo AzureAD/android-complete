@@ -246,6 +246,23 @@ def _cmd_start_stage(args, step):
             _validate_owner_execution_policy(state, step, plan)
         return plan
     phase = _step_phase(step)
+    if not _is_checked_write(step) and args.execute:
+        # Idempotency guard: if an auto_write stage (e.g. Sign_Off / Upload_Alpha / Upload_Whats_New)
+        # already started or succeeded on the pinned run before execution, record pass instead of blocking.
+        ok_pre, info_pre, _ = step.resolve_target(
+            orch.context(phase, step.ID, inputs=W.step_defaults(orch, phase, step.ID))
+        )
+        if ok_pre and info_pre and step.stage_started(info_pre) and not step.stage_failed(info_pre):
+            bid_pre = info_pre.get("build_id")
+            url_pre = info_pre.get("url")
+            note_pre = (
+                f"{step.STAGE_NAME} already {info_pre.get('stage_state') or 'started'} on build {bid_pre}"
+                + (f" ({info_pre.get('stage_result')})" if info_pre.get("stage_result") else "")
+                + " (idempotent)."
+            )
+            _record(orch, args, step, "pass", note_pre, url=url_pre)
+            print(json.dumps({"ok": True, "already_started": True, "build_id": bid_pre, "url": url_pre, "summary": note_pre}))
+            return 0
     try:
         if args.dry_run and args.execute:
             raise ValueError("--dry-run cannot be combined with --execute.")

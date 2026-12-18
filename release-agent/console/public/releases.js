@@ -1616,10 +1616,14 @@ export class ReleasesController {
     const allowed = new Set([
       'rerun_step',
       'retry_step',
+      'complete_manually',
+      'skip_step',
+      'retry_failed_pipeline_stages',
       'verify_readiness',
       'queue_auth_ui_tests',
       'drain',
       'restart_worker',
+      'sequence',
       'open_url',
     ]);
     const actions = [];
@@ -1655,12 +1659,47 @@ export class ReleasesController {
     return null;
   }
 
+  _isSensitiveUnblockAction(action) {
+    if (!action || typeof action !== 'object') return false;
+    const sensitiveTypes = new Set([
+      'complete_manually',
+      'skip_step',
+      'retry_failed_pipeline_stages',
+      'queue_auth_ui_tests',
+    ]);
+    if (action.requires_confirmation || action.irreversible || sensitiveTypes.has(action.type)) {
+      return true;
+    }
+    if (action.type === 'sequence' && Array.isArray(action.steps)) {
+      return action.steps.some((sub) => this._isSensitiveUnblockAction(sub));
+    }
+    return false;
+  }
+
   async _runUnblockAction(action, { busyKey = null, msgIdx = null, actIdx = null } = {}) {
     const rid = this.activeReleaseId;
     if (!rid || !action) return;
     if (action.type === 'open_url' && action.url) {
       window.open(action.url, '_blank', 'noopener,noreferrer');
       return;
+    }
+    if (this._isSensitiveUnblockAction(action)) {
+      const warnText =
+        action.warning ||
+        'This is a sensitive or external action that cannot be automatically undone once executed.';
+      const details = [
+        `⚠️ CONFIRM SENSITIVE ACTION`,
+        '',
+        `Action: ${action.label || action.type}`,
+        action.description ? `What this does: ${action.description}` : '',
+        '',
+        `Warning: ${warnText}`,
+        '',
+        'Proceed and execute now?',
+      ]
+        .filter((line, i, arr) => !(line === '' && arr[i - 1] === ''))
+        .join('\n');
+      if (!window.confirm(details)) return;
     }
     this.setOutputConsoleOpen(true);
     this.unblockBusyId = busyKey;
@@ -3275,16 +3314,23 @@ export class ReleasesController {
                     </div>
                   `;
                 }
+                const isSensitive = this._isSensitiveUnblockAction(act);
+                const warnLine = isSensitive
+                  ? `<div class="toolbar-hint" style="color:var(--warning);margin-top:4px">⚠️ <strong>Sensitive / cannot be undone:</strong> ${escapeHtml(
+                      act.warning || 'Requires your explicit confirmation before executing.'
+                    )}</div>`
+                  : '';
                 return `
                   <div class="acp-action-card">
                     ${act.description ? `<div class="audit-what"><strong>What this does:</strong> ${escapeHtml(act.description)}</div>` : ''}
-                    <button type="button" class="btn btn-sm btn-primary audit-unblock-btn"
+                    ${warnLine}
+                    <button type="button" class="btn btn-sm ${isSensitive ? 'btn-warn' : 'btn-primary'} audit-unblock-btn"
                             data-chat-unblock="${encoded}"
                             data-chat-unblock-key="${escapeHtml(key)}"
                             data-chat-msg-idx="${msgIdx}"
                             data-chat-act-idx="${idx}"
                             ${isBusy ? 'disabled' : ''}>
-                      ${isBusy ? '<span class="btn-spinner"></span> Running…' : `⚡ ${escapeHtml(act.label || 'Run Action')}`}
+                      ${isBusy ? '<span class="btn-spinner"></span> Running…' : `${isSensitive ? '⚠️ ' : '⚡ '}${escapeHtml(act.label || 'Run Action')}`}
                     </button>
                   </div>
                 `;
