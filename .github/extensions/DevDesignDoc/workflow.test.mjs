@@ -766,3 +766,135 @@ test("parseReviewOutput parses fenced JSON verdicts containing backticks, unesca
     assert.equal(parsedBroken.verdict, "NO-GO");
     assert.equal(parsedBroken.pass, false);
 });
+
+test("JSON parsing and design validation fail closed on ambiguous repairs, arbitrary-key truncated JSON, adjacent fences, bounded examples, and corrupted summaries", () => {
+    // 1. Truncated JSON with arbitrary first property and short prose preamble before truncated fenced JSON must block
+    const arbitraryFirstKeyTruncated = '{"version":1,"title":"Feature","designMarkdown":"# Unfinished';
+    const parsedArbitrary = parseDesignOutput(arbitraryFirstKeyTruncated, { title: "Stage 0" });
+    assert.equal(parsedArbitrary.markdown, "");
+    assert.ok(validateDesign(parsedArbitrary).length > 0);
+    assert.ok(validateDesign({ title: "T", summary: "ok", markdown: arbitraryFirstKeyTruncated }).length > 0);
+
+    const preambleTruncatedFence = 'Here is the updated design:\n\n```json\n{"version":1,"title":"Feature","designMarkdown":"# Unfinished';
+    const parsedPreambleTruncated = parseDesignOutput(preambleTruncatedFence, { title: "Stage 0" });
+    assert.equal(parsedPreambleTruncated.markdown, "");
+    assert.ok(validateDesign(parsedPreambleTruncated).length > 0);
+
+    // 2a. Inline JSON example inside multiline review string must NOT overwrite verdict: NO-GO
+    const multilineReviewWithInlineJson = [
+        "{",
+        '  "verdict": "NO-GO",',
+        '  "summary": "Blocking issue found.",',
+        '  "findings": [',
+        "    {",
+        '      "severity": "blocking",',
+        '      "area": "Contract",',
+        '      "issue": "Design claims {"verdict": "GO", "pass": true} is accepted.",',
+        '      "recommendation": "Reject invalid payload."',
+        "    }",
+        "  ],",
+        '  "reviewMarkdown": "See inline example {"verdict": "GO", "summary": "fake"} in doc."',
+        "}",
+    ].join("\n");
+    const parsedMultilineReview = parseReviewOutput(multilineReviewWithInlineJson);
+    assert.equal(parsedMultilineReview.unparseable, false);
+    assert.equal(parsedMultilineReview.verdict, "NO-GO");
+    assert.equal(parsedMultilineReview.pass, false);
+    assert.equal(parsedMultilineReview.findings.length, 1);
+
+    // 2b. Inline JSON example inside single-line review string must fail closed (never overwrite verdict to GO)
+    const compactReviewWithInlineJson = '{"verdict":"NO-GO","summary":"Bad","findings":[{"severity":"blocking","issue":"Bug"}],"reviewMarkdown":"See {"verdict":"GO","summary":"ok"}"}';
+    const parsedCompactReview = parseReviewOutput(compactReviewWithInlineJson);
+    assert.equal(parsedCompactReview.unparseable, true);
+    assert.equal(parsedCompactReview.verdict, "NO-GO");
+    assert.equal(parsedCompactReview.pass, false);
+
+    // 2c. Missing comma before findings must fail closed (never swallow findings and pass GO)
+    const missingCommaReview = [
+        "{",
+        '  "verdict": "GO",',
+        '  "summary": "Has a blocking concern"',
+        '  "findings": [',
+        '    { "severity": "blocking", "area": "Security", "issue": "Token leak", "recommendation": "Fix" }',
+        "  ]",
+        "}",
+    ].join("\n");
+    const parsedMissingComma = parseReviewOutput(missingCommaReview);
+    assert.equal(parsedMissingComma.unparseable, true);
+    assert.equal(parsedMissingComma.verdict, "NO-GO");
+    assert.equal(parsedMissingComma.pass, false);
+
+    // 2d. Inline JSON inside single-line designMarkdown must fail closed (never silently truncate designMarkdown)
+    const compactDesignWithInlineJson = '{"title":"T","designMarkdown":"Payload {"a":"b","c":"d"} end","briefMarkdown":"B"}';
+    const parsedCompactDesign = parseDesignOutput(compactDesignWithInlineJson);
+    assert.equal(parsedCompactDesign.markdown, "");
+    assert.ok(validateDesign(parsedCompactDesign).length > 0);
+
+    // 2e. Single-line array with unescaped quote in second element must fail closed (never merge list items)
+    const ambiguousSingleLineArray = '{\n  "title": "T",\n  "assumptions": ["Item 1", "Item 2 says "hello" here"],\n  "designMarkdown": "# Design"\n}';
+    const parsedAmbiguousArray = parseDesignOutput(ambiguousSingleLineArray);
+    assert.equal(parsedAmbiguousArray.markdown, "");
+    assert.ok(validateDesign(parsedAmbiguousArray).length > 0);
+
+    // 2f. Truncated raw review JSON fails closed
+    const truncatedRawReview = '{"verdict":"GO","summary":"Looks ok","findings":[{"severity":"blocking","issue":"cut off';
+    const parsedTruncatedRawReview = parseReviewOutput(truncatedRawReview);
+    assert.equal(parsedTruncatedRawReview.unparseable, true);
+    assert.equal(parsedTruncatedRawReview.verdict, "NO-GO");
+    assert.equal(parsedTruncatedRawReview.pass, false);
+
+    // 3. Adjacent code fences (closing example fence immediately followed by trailing JSON opener) preserve metadata
+    const adjacentFencesDesign = [
+        "# Feature Design",
+        "",
+        "## Sample Code",
+        "```kotlin",
+        "val enabled = false",
+        "```",
+        "```json",
+        JSON.stringify({
+            title: "Feature Design",
+            summary: "Adds default-off toggle.",
+            targetRepos: ["authenticator"],
+            featureFlags: [{ name: "enable_feature", repo: "authenticator", defaultState: "false" }],
+            briefMarkdown: "# Brief\n\nDefault-off toggle.",
+        }),
+        "```",
+    ].join("\n");
+    const parsedAdjacent = parseDesignOutput(adjacentFencesDesign);
+    assert.deepEqual(validateDesign(parsedAdjacent), []);
+    assert.deepEqual(parsedAdjacent.targetRepos, ["authenticator"]);
+    assert.equal(parsedAdjacent.featureFlags.length, 1);
+    assert.equal(parsedAdjacent.briefMarkdown, "# Brief\n\nDefault-off toggle.");
+    assert.ok(parsedAdjacent.markdown.includes("val enabled = false"));
+
+    // 4. Short Markdown design with bounded non-metadata JSON example retains the example untouched
+    const boundedExampleDesign = [
+        "Event schema:",
+        "",
+        "```json",
+        '{"event":"start"}',
+        "```",
+        "",
+        "This fires once per session.",
+    ].join("\n");
+    const parsedBoundedExample = parseDesignOutput(boundedExampleDesign);
+    assert.deepEqual(validateDesign(parsedBoundedExample), []);
+    assert.ok(parsedBoundedExample.markdown.includes('{"event":"start"}'));
+    assert.ok(parsedBoundedExample.markdown.includes("Event schema:"));
+    assert.ok(parsedBoundedExample.markdown.includes("This fires once per session."));
+
+    // 5. Corrupted summary fragments (e.g., "{") fail validateDesign even with valid Markdown
+    assert.ok(validateDesign({
+        title: "Valid Title",
+        summary: "{",
+        markdown: "# Valid Design\n\nConcrete details.",
+        briefMarkdown: "# Brief",
+    }).length > 0);
+    assert.ok(validateDesign({
+        title: "Valid Title",
+        summary: "```",
+        markdown: "# Valid Design\n\nConcrete details.",
+        briefMarkdown: "# Brief",
+    }).length > 0);
+});

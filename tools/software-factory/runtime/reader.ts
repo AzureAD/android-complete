@@ -13,7 +13,7 @@ import type { Application } from "../core/application.ts";
 import { exactKeys, FactoryError, object, text } from "../core/contracts.ts";
 import { jsonValue, type Execution } from "../core/lifecycle-contracts.ts";
 import { workerGuidance } from "./guidance.ts";
-import { deniedOptionalReferenceRoots, sourceInventory, sourceReceipt } from "./sources.ts";
+import { deniedOptionalReferenceRoots, sourceInventory, sourceReceipt, unadmittedGitlinkRoots } from "./sources.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 export const MAX_WORKER_VIEW_LINES = 2000;
@@ -1345,16 +1345,44 @@ export function createReaderTools(application: () => Application, host: () => Re
             const after = targetInActiveCoderScope ? null : await sourceReceipt(app.lifecycle, freshExec, target, featureId);
             if (!targetInActiveCoderScope && JSON.stringify(before) !== JSON.stringify(after)) throw new FactoryError("source_drift", "Source changed during the native read. Its result was discarded; no stale attestation was returned.", 409);
             const rawOutput = typeof result === "string" ? result : result.textResultForLlm;
-            const output = !targetInActiveCoderScope && (definition.native === "glob" || definition.native === "grep")
-                ? filterExcludedSearchOutput(
+            let output = rawOutput;
+            if (!targetInActiveCoderScope && (definition.native === "glob" || definition.native === "grep")) {
+                const pinnedRoots = new Set(Object.keys(freshExec.sourcePins));
+                const deniedRoots = deniedOptionalReferenceRoots(app.lifecycle, pinnedRoots);
+                const isWithinPath = (rootDir: string, candidatePath: string) => {
+                    const normRoot = normalize(rootDir);
+                    const normCandidate = normalize(candidatePath);
+                    return normCandidate === normRoot || normCandidate.startsWith(normRoot + path.sep);
+                };
+                const gitlinkScopes = new Map<string, { root: string; revision: string; allowedPins: Set<string> }>();
+                for (const [pinRoot, pinValue] of Object.entries(freshExec.sourcePins)) {
+                    const revision = pinValue.split(":")[0];
+                    if (!revision) continue;
+                    if (isWithinPath(pinRoot, target) || isWithinPath(target, pinRoot)) {
+                        gitlinkScopes.set(normalize(pinRoot), { root: pinRoot, revision, allowedPins: pinnedRoots });
+                    }
+                }
+                if (after && !gitlinkScopes.has(normalize(after.checkoutRoot))) {
+                    gitlinkScopes.set(normalize(after.checkoutRoot), {
+                        root: after.checkoutRoot,
+                        revision: after.revision,
+                        allowedPins: new Set([...pinnedRoots, after.checkoutRoot]),
+                    });
+                }
+                for (const scopeEntry of gitlinkScopes.values()) {
+                    for (const gitlinkRoot of await unadmittedGitlinkRoots(scopeEntry.root, scopeEntry.revision, scopeEntry.allowedPins)) {
+                        deniedRoots.add(gitlinkRoot);
+                    }
+                }
+                output = filterExcludedSearchOutput(
                     rawOutput,
                     definition.native,
                     target,
                     realpathSync(workspace),
-                    new Set(Object.keys(freshExec.sourcePins)),
-                    deniedOptionalReferenceRoots(app.lifecycle, new Set(Object.keys(freshExec.sourcePins))),
-                )
-                : rawOutput;
+                    pinnedRoots,
+                    deniedRoots,
+                );
+            }
             const bounded = output.length <= MAX_WORKER_OUTPUT_CHARS ? output : `${output.slice(0, MAX_WORKER_OUTPUT_CHARS)}\n[Output truncated; narrow the search or read a smaller range.]`;
             const rangeSuffix = Array.isArray(args.view_range) ? `:${args.view_range[0]}-${args.view_range[1]}` : "";
             const patternSuffix = typeof args.pattern === "string" ? ` — pattern "${args.pattern}"${typeof args.glob === "string" ? ` (${args.glob})` : ""}` : "";

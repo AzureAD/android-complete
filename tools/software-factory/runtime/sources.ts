@@ -233,6 +233,7 @@ const hasNormalizedRoot = (roots: Set<string>, candidate: string): boolean => {
 const contains = (root: string, value: string) => normalize(value) === normalize(root) || normalize(value).startsWith(normalize(root) + path.sep);
 const emptyFingerprint = createHash("sha256").digest("hex");
 const gitlinkTreeCache = new Map<string, boolean>();
+const descendantGitlinkCache = new Map<string, string[]>();
 const gitlinkEntryPattern = /^160000 commit [a-f0-9]{40}(?:[a-f0-9]{24})?\t([\s\S]+)$/;
 
 async function hasGitlinkInTree(root: string, commitRevision: string, prefixes: string[]): Promise<boolean> {
@@ -249,6 +250,44 @@ async function hasGitlinkInTree(root: string, commitRevision: string, prefixes: 
     if (gitlinkTreeCache.size > 4096) gitlinkTreeCache.clear();
     gitlinkTreeCache.set(key, found);
     return found;
+}
+
+export async function unadmittedGitlinkRoots(
+    root: string,
+    commitRevision: string,
+    pinnedRoots: Set<string>,
+): Promise<Set<string>> {
+    const key = `${normalize(root)}\0${commitRevision}`;
+    let linkRelPaths = descendantGitlinkCache.get(key);
+    if (linkRelPaths === undefined) {
+        const tree = await systemRunner.run("git", ["ls-tree", "-r", "-d", "-z", "HEAD"], { cwd: root });
+        linkRelPaths = [];
+        for (const item of tree.split("\0")) {
+            const match = gitlinkEntryPattern.exec(item);
+            if (match?.[1]) linkRelPaths.push(match[1]);
+        }
+        if (descendantGitlinkCache.size > 256) descendantGitlinkCache.clear();
+        descendantGitlinkCache.set(key, linkRelPaths);
+    }
+    const denied = new Set<string>();
+    for (const relPath of linkRelPaths) {
+        const lexical = path.resolve(root, relPath);
+        if (!contains(root, lexical)) continue;
+        let canonical: string | null = null;
+        try {
+            if (existsSync(lexical)) {
+                const resolved = realpathSync(lexical);
+                if (contains(root, resolved)) canonical = resolved;
+            }
+        } catch {
+            canonical = null;
+        }
+        const admitted = hasNormalizedRoot(pinnedRoots, lexical) || (canonical !== null && hasNormalizedRoot(pinnedRoots, canonical));
+        if (admitted) continue;
+        denied.add(lexical);
+        if (canonical) denied.add(canonical);
+    }
+    return denied;
 }
 
 export async function sourceReceipt(factory: Lifecycle, execution: Execution, target: string, featureId?: string) {

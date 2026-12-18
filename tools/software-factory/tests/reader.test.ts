@@ -1606,3 +1606,110 @@ test("tracked files under directories containing sibling gitlinks remain readabl
         );
     } finally { f.cleanup(); }
 });
+
+test("recursive parent searches filter files from unadmitted descendant gitlinks even without nested .git directories", async () => {
+    const f = fixture();
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    try {
+        git(f.workspace, "init", "--quiet", "-b", "master");
+        git(f.workspace, "config", "user.name", "Fixture");
+        git(f.workspace, "config", "user.email", "fixture@example.invalid");
+        writeFileSync(path.join(f.workspace, ".gitignore"), "/authenticator/\n");
+        writeFileSync(path.join(f.workspace, "README.md"), "Workspace\n");
+        git(f.workspace, "add", ".gitignore", "README.md");
+        git(f.workspace, "commit", "--quiet", "-m", "workspace init");
+
+        const auth = path.join(f.workspace, "authenticator");
+        const appSrc = path.join(auth, "PhoneFactor", "app", "src");
+        mkdirSync(appSrc, { recursive: true });
+        git(auth, "init", "--quiet", "-b", "working");
+        git(auth, "config", "user.name", "Fixture");
+        git(auth, "config", "user.email", "fixture@example.invalid");
+        const trackedFile = path.join(appSrc, "TokenConstants.kt");
+        writeFileSync(trackedFile, "object TokenConstants\n");
+        git(auth, "add", ".");
+        git(auth, "commit", "--quiet", "-m", "add tracked source");
+        const baseCommit = git(auth, "rev-parse", "HEAD");
+
+        // Declare two unadmitted gitlinks: one sibling under PhoneFactor/, one nested directly below PhoneFactor/app/.
+        const descendantGitlink = "PhoneFactor/app/embedded-sdk";
+        const siblingGitlink = "PhoneFactor/WalletLibrary";
+        git(auth, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},${descendantGitlink}`);
+        git(auth, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},${siblingGitlink}`);
+        git(auth, "commit", "--quiet", "-m", "add descendant gitlinks");
+
+        // Populate files inside both unadmitted gitlinks WITHOUT creating any nested .git directory.
+        const hiddenAppFile = path.join(auth, descendantGitlink, "Hidden.kt");
+        const hiddenWalletFile = path.join(auth, siblingGitlink, "WalletSecret.kt");
+        mkdirSync(path.dirname(hiddenAppFile), { recursive: true });
+        mkdirSync(path.dirname(hiddenWalletFile), { recursive: true });
+        writeFileSync(hiddenAppFile, "object HiddenToken\n");
+        writeFileSync(hiddenWalletFile, "object WalletSecretToken\n");
+        assert.equal(existsSync(path.join(auth, descendantGitlink, ".git")), false);
+        assert.equal(existsSync(path.join(auth, siblingGitlink, ".git")), false);
+
+        // Configure authenticator with an admitted snapshot (untracked files inside gitlinks stay ignored by git status/ls-files).
+        f.app.lifecycle.configure({
+            repositories: {
+                authenticator: { provider: "ado", hostname: "dev.azure.com", slug: "msazure/One/AD-MFA-phonefactor-phoneApp-android", baseBranch: "working", account: "", localPath: "authenticator" },
+            },
+            boards: { organization: "example", project: "Engineering", workItemType: "Product Backlog Item", areaPath: "", iterationPath: "", assignee: "", parentId: null },
+        }, actor);
+
+        const feature = f.app.execute({ kind: "create_feature", requestId: "descendant-gitlink-search", input: requirements() }, actor);
+        f.app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        const pins = await sourcePins(f.app.lifecycle);
+        const execution = f.app.lifecycle.begin(feature.id, "design", actor, pins);
+        const scope = { featureId: feature.id, executionId: execution.id };
+
+        const session = {
+            sessionId: execution.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async (call: Parameters<CopilotSession["rpc"]["tools"]["execute"]>[0]) => {
+                        if (call.name === "glob") {
+                            return [
+                                trackedFile,
+                                hiddenAppFile,
+                                hiddenWalletFile,
+                            ].join("\n");
+                        }
+                        if (call.name === "grep") {
+                            return [
+                                `${trackedFile}:1:object TokenConstants`,
+                                `${hiddenAppFile}:1:object HiddenToken`,
+                                `${hiddenWalletFile}:1:object WalletSecretToken`,
+                            ].join("\n");
+                        }
+                        return "object TokenConstants";
+                    },
+                },
+            },
+        };
+        const tools = createReaderTools(() => f.app, () => session);
+        const findTool = tools.find((t) => t.name === "software_factory_find")!;
+        const searchTool = tools.find((t) => t.name === "software_factory_search")!;
+
+        // Recursive glob & grep on PhoneFactor/app must keep tracked files and omit unadmitted descendant gitlink files.
+        const appGlob = String(await findTool.handler({ ...scope, path: path.join(auth, "PhoneFactor", "app"), pattern: "**/*.kt" }));
+        assert.match(appGlob, /TokenConstants\.kt/);
+        assert.doesNotMatch(appGlob, /Hidden\.kt|embedded-sdk/);
+        assert.doesNotMatch(appGlob, /WalletSecret\.kt|WalletLibrary/);
+        assert.match(appGlob, /Omitted 2 paths/);
+
+        const appGrep = String(await searchTool.handler({ ...scope, path: path.join(auth, "PhoneFactor", "app"), pattern: "Token" }));
+        assert.match(appGrep, /TokenConstants\.kt:1:object TokenConstants/);
+        assert.doesNotMatch(appGrep, /HiddenToken|Hidden\.kt|embedded-sdk/);
+        assert.doesNotMatch(appGrep, /WalletSecretToken|WalletSecret\.kt|WalletLibrary/);
+        assert.match(appGrep, /Omitted 2 matches/);
+
+        // Workspace-rooted recursive grep must also omit files from unadmitted descendant gitlinks under nested pinned repos.
+        const rootGrep = String(await searchTool.handler({ ...scope, path: f.workspace, pattern: "Token" }));
+        assert.match(rootGrep, /TokenConstants\.kt:1:object TokenConstants/);
+        assert.doesNotMatch(rootGrep, /HiddenToken|WalletSecretToken/);
+        assert.match(rootGrep, /Omitted 2 matches/);
+    } finally { f.cleanup(); }
+});
