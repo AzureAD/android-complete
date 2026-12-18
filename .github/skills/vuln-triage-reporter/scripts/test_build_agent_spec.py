@@ -64,6 +64,16 @@ class AgentSpecTests(unittest.TestCase):
         self.assertIn('status: "ready-to-fix"', self.generate(
             REPORT.replace("Must fix", "Optional hardening")))
 
+    def test_one_go_policy_approves_only_must_fix_with_high_confidence(self):
+        report = REPORT.replace("Remediation approval:** Approved", "Remediation approval:** One-go policy")
+        output = self.generate(report)
+        self.assertIn('status: "ready-to-fix"', output)
+        self.assertIn('remediation_approval: "One-go policy"', output)
+        for variant in (report.replace("Must fix", "Optional hardening"),
+                        report.replace("Confidence:** High", "Confidence:** Medium")):
+            with self.subTest(variant=variant):
+                self.assert_blocked(variant)
+
     def test_missing_or_pending_approvals_block_dispatch(self):
         for label in ("Remediation approval", "Existing work approval"):
             line = next(line for line in REPORT.splitlines() if line.startswith(f"**{label}:**"))
