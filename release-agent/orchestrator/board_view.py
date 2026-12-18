@@ -1883,6 +1883,39 @@ def build_board_snapshot(
                 except Exception:  # noqa: BLE001
                     gate_extra = None
 
+            step_links = list(rec.links or [])
+            if pid == "sdk_hotfix_prep" and sid == "commit_changes":
+                existing_urls = {str(l.get("url") or "") for l in step_links if isinstance(l, dict)}
+                sdk_repo_web = {
+                    "common": ("Common", "https://github.com/AzureAD/microsoft-authentication-library-common-for-android"),
+                    "msal": ("MSAL", "https://github.com/AzureAD/microsoft-authentication-library-for-android"),
+                    "broker": ("Broker", "https://msft.ghe.com/security/ad-accounts-for-android"),
+                }
+                for comp_key in ("common", "msal", "broker"):
+                    ver = str((st.versions or {}).get(comp_key) or "").strip()
+                    if not ver or ver.lower() == "skip":
+                        continue
+                    label, web = sdk_repo_web[comp_key]
+                    br_url = f"{web}/tree/working/release/{ver}"
+                    if br_url not in existing_urls:
+                        step_links.append({"name": f"{label} working/release/{ver}", "url": br_url})
+                        existing_urls.add(br_url)
+                sdk_run_id = (
+                    ((st.pipeline_runs or {}).get("sdk_hotfix") or {}).get("run_id")
+                    or (st.hotfix or {}).get("sdk_hotfix_run_id")
+                )
+                if sdk_run_id:
+                    run_url = P.sdk_hotfix_build_url(sdk_run_id)
+                    if run_url not in existing_urls:
+                        step_links.append({"name": f"SDK Hotfix #{sdk_run_id}", "url": run_url})
+            elif pid == "hotfix_prep" and sid == "commit_changes":
+                rel_br = str((st.versions or {}).get("authenticator") or "").strip()
+                if rel_br:
+                    wrk_br = rel_br if rel_br.startswith("working-") else f"working-{rel_br}"
+                    wrk_url = P.auth_branch_url(wrk_br)
+                    if not any(isinstance(l, dict) and l.get("url") == wrk_url for l in step_links):
+                        step_links.append({"name": wrk_br, "url": wrk_url})
+
             steps_list.append({
                 "key": s_def.key,
                 "phase": pid,
@@ -1914,7 +1947,7 @@ def build_board_snapshot(
                 "completed_at": rec.completed_at,
                 "by": rec.by,
                 "note": rec.note or "",
-                "links": list(rec.links or []),
+                "links": step_links,
                 "data": dict(rec.data or {}),
                 "execution": orch.step_execution(pid, sid) if not s_ready.complete else {},
                 "gate_view": gate_extra,

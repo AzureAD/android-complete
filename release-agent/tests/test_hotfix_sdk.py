@@ -168,7 +168,17 @@ def test_branch_setup_records_versions_and_commit_changes_scopes_branches():
     assert out_commit.kind == "needs_human"
     assert "msal: `working/release/8.7.1`" in out_commit.prompt
     assert "broker: `working/release/16.8.1`" in out_commit.prompt
+    assert "https://msft.ghe.com/security/ad-accounts-for-android/tree/working/release/16.8.1" in out_commit.prompt
     assert "common:" not in out_commit.prompt
+
+    # board_view also exposes clickable working/release/* branch links directly on sdk_hotfix_prep.commit_changes
+    from orchestrator import board_view
+    snap = board_view.build_board_snapshot(orch)
+    prep_phase = next(p for p in snap["phases"] if p["id"] == "sdk_hotfix_prep")
+    commit_step = next(s for s in prep_phase["steps"] if s["id"] == "commit_changes")
+    link_urls = [l["url"] for l in commit_step["links"]]
+    assert "https://github.com/AzureAD/microsoft-authentication-library-for-android/tree/working/release/8.7.1" in link_urls
+    assert "https://msft.ghe.com/security/ad-accounts-for-android/tree/working/release/16.8.1" in link_urls
 
 
 # ── 3. Phase 2: sdk_hotfix_rc (Gate 1 + MRWP ECS/Local + RC Gate) ────────────
