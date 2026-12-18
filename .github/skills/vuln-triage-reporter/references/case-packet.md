@@ -24,7 +24,7 @@ asking piecemeal.
 | `product` | `track` (`authenticator` \| `broker`; broker = Broker/Common/MSAL), `components[]`, `entry_point`, `repos[]` (`name`, `branch`, `shipped_version`) | `track`, `components`, `repos` | Submission + code |
 | `code_state` | `preflight` (`PASS`/`FAIL`), `repos[]` (`name`, `head_sha`, `remote_ok`, `pins_consistent`) | `preflight` = PASS; `repos` non-empty, each with `head_sha` and `remote_ok` = `pins_consistent` = true | `scripts/preflight.py` |
 | `shipping` | `in_current_release` (true/false/null), `fixed_in_version`, `evidence_ref` | warn if unknown | Release branches/tags |
-| `history` | `searched`, `candidates[]` (`icm_id`, `similarity`, `proven_same_root_cause`, `evidence_ref`) | `searched` = true | Step 1.5, historical inventory |
+| `history` | `searched`, `category`, `index_ref`, `candidates[]` (`icm_id`, `similarity`, `matched_on`, `proven_same_root_cause`, `evidence_ref`) | `searched` = true | Step 1.5, `scripts/match_history.py` ([vulnerability-patterns.md](vulnerability-patterns.md)) |
 | `controls` | `reviewed`, `notes_ref` | – | Code + flight config |
 | `closure_rules` | `documented`, `form_fields_ref` | warn if not documented | MSRC guidance (open) |
 | `tracking` | `parent_feature`, `work_item`, `existing_prs[]` | warn if no `work_item` (required at closure for `fix`) | ADO |
