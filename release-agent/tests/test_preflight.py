@@ -903,10 +903,12 @@ def test_flight_reminder_keeps_original_deadline_on_late_delivery(sent_at):
     assert "November" in html and "10/14/2026" in html
     assert "today" not in html.lower()
     assert "&lt;Owner &amp; reviewer&gt;" in html
-    assert html.count("<li>") == 4
-    for reminder in ("Update local flights", "Flight pre-mortem docs",
-                     "Merge user-facing strings", "Feature-flag freeze"):
+    assert html.count("<li>") == 3
+    assert "<ul>" in html and "<ol>" not in html
+    assert "Flight pre-mortem docs" not in html
+    for reminder in ("Merge user-facing strings", "Update local flights", "Feature-flag freeze"):
         assert reminder in html
+    assert html.index("Merge user-facing strings") < html.index("Update local flights") < html.index("Feature-flag freeze")
     for url in flight_reminder.CONFIG["links"].values():
         assert url in html
     assert st == before and out.updates == ()
