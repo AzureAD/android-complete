@@ -53,10 +53,27 @@ function toStringList(value) {
 }
 
 function firstSummaryLine(markdown) {
+    let openFenceChar = "";
+    let openFenceLen = 0;
     for (const rawLine of String(markdown || "").split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith("#") || line.startsWith("```") || line.startsWith("---")) continue;
-        return line.replace(/^[-*]\s+/, "").slice(0, 320);
+        const trimmed = rawLine.trim();
+        if (!openFenceChar) {
+            const fenceOpen = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(rawLine);
+            if (fenceOpen && (fenceOpen[1][0] !== "`" || !fenceOpen[2].includes("`"))) {
+                openFenceChar = fenceOpen[1][0];
+                openFenceLen = fenceOpen[1].length;
+                continue;
+            }
+        } else {
+            const closeRe = openFenceChar === "`" ? /^`{3,}$/ : /^~{3,}$/;
+            if (closeRe.test(trimmed) && trimmed.length >= openFenceLen) {
+                openFenceChar = "";
+                openFenceLen = 0;
+            }
+            continue;
+        }
+        if (!trimmed || trimmed.startsWith("#") || /^(?:[-*_]){3,}$/.test(trimmed) || /^[{}\[\],]+$/.test(trimmed)) continue;
+        return trimmed.replace(/^[-*]\s+/, "").slice(0, 320);
     }
     return "";
 }
@@ -66,53 +83,838 @@ function extractFirstHeading(markdown) {
     return match ? match[1].trim() : "";
 }
 
+const JSON_OBJECT_START_RE = /^\{\s*"(?:[^"\\\r\n]|\\.)*"\s*:/;
+const TRUNCATED_JSON_OBJECT_START_RE = /^\{\s*"(?:[^"\\\r\n]|\\.)*(?:"\s*(?::[\s\S]*)?)?$/;
+const startsLikeJsonObject = (text) => JSON_OBJECT_START_RE.test(text) || TRUNCATED_JSON_OBJECT_START_RE.test(text);
+
+const DESIGN_STRICT_METADATA_KEYS = [
+    "designMarkdown", "detailedDesignMarkdown",
+    "briefMarkdown", "humanReviewBriefMarkdown", "humanReviewBrief",
+    "targetRepos", "repositories", "assumptions", "openDecisions", "blockingUnknowns",
+    "featureFlags", "sections",
+];
+const EVIDENCE_STRICT_METADATA_KEYS = [
+    "evidenceMarkdown", "summaryMarkdown",
+    "verifiedRepos", "unverifiedRepos", "sourceVerification",
+    "blockingReason", "blockedReason", "references", "facts", "scenarioTraces",
+];
+const REVIEW_STRICT_METADATA_KEYS = ["verdict", "pass", "findings", "reviewMarkdown", "markdown"];
+const REVIEW_UNAMBIGUOUS_INLINE_KEYS = ["verdict", "findings", "reviewMarkdown"];
+const ALL_STRICT_METADATA_KEYS = [...new Set([...DESIGN_STRICT_METADATA_KEYS, ...EVIDENCE_STRICT_METADATA_KEYS, ...REVIEW_STRICT_METADATA_KEYS, "status"])];
+
+const isDesignMetadataRecord = (obj) => record(obj) && DESIGN_STRICT_METADATA_KEYS.some((key) => Object.hasOwn(obj, key));
+const isEvidenceMetadataRecord = (obj) => record(obj) && (
+    EVIDENCE_STRICT_METADATA_KEYS.some((key) => Object.hasOwn(obj, key)) ||
+    (typeof obj.status === "string" && obj.status.trim().length > 0)
+);
+const isReviewMetadataRecord = (obj) => record(obj) && REVIEW_STRICT_METADATA_KEYS.some((key) => Object.hasOwn(obj, key));
+const isUnambiguousInlineReviewRecord = (obj) => record(obj) && (
+    Object.hasOwn(obj, "verdict") ||
+    Object.hasOwn(obj, "reviewMarkdown") ||
+    (Object.hasOwn(obj, "findings") && Array.isArray(obj.findings))
+);
+const isAnyKnownMetadataRecord = (obj) => isDesignMetadataRecord(obj) || isEvidenceMetadataRecord(obj) || isReviewMetadataRecord(obj);
+
+const METADATA_MARKER_LINE_RE = /^(?:#{1,6}[ \t]+(?:(?:design|evidence|review)[ \t]+)?metadata[ \t]*:?[ \t]*#*|(?:\*{1,2})?(?:(?:design|evidence|review)[ \t]+)?metadata(?:\*{1,2})?[ \t]*:?)$/i;
+const DESIGN_METADATA_TEXT_RE = /"(?:designMarkdown|detailedDesignMarkdown|briefMarkdown|humanReviewBriefMarkdown|humanReviewBrief|targetRepos|repositories|assumptions|openDecisions|blockingUnknowns|featureFlags|sections)"\s*:/;
+const EVIDENCE_METADATA_TEXT_RE = /"(?:evidenceMarkdown|summaryMarkdown|verifiedRepos|unverifiedRepos|sourceVerification|blockingReason|blockedReason|references|facts|scenarioTraces|status)"\s*:/;
+const REVIEW_METADATA_TEXT_RE = /"(?:verdict|pass|findings|reviewMarkdown|markdown)"\s*:/;
+const REVIEW_UNAMBIGUOUS_TEXT_RE = /"(?:verdict|findings|reviewMarkdown)"\s*:/;
+const ANY_METADATA_TEXT_RE = new RegExp(`"(?:${ALL_STRICT_METADATA_KEYS.join("|")})"\\s*:`);
+
+function looksLikeExpectedMetadataText(text, kind) {
+    if (!startsLikeJsonObject(text)) return false;
+    if (kind === "design") return DESIGN_METADATA_TEXT_RE.test(text);
+    if (kind === "evidence") return EVIDENCE_METADATA_TEXT_RE.test(text);
+    if (kind === "review") return REVIEW_METADATA_TEXT_RE.test(text);
+    if (kind === "review-inline") return REVIEW_UNAMBIGUOUS_TEXT_RE.test(text);
+    return ANY_METADATA_TEXT_RE.test(text);
+}
+
+function hasExplicitMetadataMarkerBefore(text, offset) {
+    const before = text.slice(0, offset).trimEnd();
+    if (!before) return false;
+    const lastNl = before.lastIndexOf("\n");
+    const lastLine = before.slice(lastNl + 1).trim();
+    return METADATA_MARKER_LINE_RE.test(lastLine);
+}
+
+function isShortNonHeadingText(text) {
+    return text.length < 300 && !/^#{1,6}\s/m.test(text);
+}
+
+function isJsonFenceInfo(info) {
+    return info === "" || info === "json";
+}
+
+// CommonMark-aware sequential fenced code block scanner. Each opener pairs only with its own closer.
+function scanFencedBlocks(text) {
+    const blocks = [];
+    const n = text.length;
+    let pos = 0;
+    let open = null;
+
+    while (pos < n) {
+        let lineEnd = text.indexOf("\n", pos);
+        let nextPos;
+        if (lineEnd === -1) {
+            lineEnd = n;
+            nextPos = n;
+        } else {
+            nextPos = lineEnd + 1;
+            if (lineEnd > pos && text[lineEnd - 1] === "\r") lineEnd--;
+        }
+        const line = text.slice(pos, lineEnd);
+
+        if (!open) {
+            const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+            if (m) {
+                const fence = m[1];
+                const info = m[2].trim();
+                if (fence[0] !== "`" || !info.includes("`")) {
+                    open = {
+                        start: pos,
+                        bodyStart: nextPos,
+                        fenceChar: fence[0],
+                        fenceLen: fence.length,
+                        info: info.split(/\s+/)[0].toLowerCase(),
+                    };
+                }
+            }
+        } else {
+            const trimmed = line.trim();
+            const closeRe = open.fenceChar === "`" ? /^`{3,}$/ : /^~{3,}$/;
+            if (closeRe.test(trimmed) && trimmed.length >= open.fenceLen) {
+                const bodyEnd = pos > open.bodyStart
+                    ? (text[pos - 1] === "\n" ? (pos - 2 >= open.bodyStart && text[pos - 2] === "\r" ? pos - 2 : pos - 1) : pos)
+                    : open.bodyStart;
+                blocks.push({
+                    start: open.start,
+                    end: nextPos,
+                    bodyStart: open.bodyStart,
+                    bodyEnd,
+                    info: open.info,
+                    body: text.slice(open.bodyStart, bodyEnd),
+                    closed: true,
+                });
+                open = null;
+            }
+        }
+        pos = nextPos;
+    }
+
+    if (open) {
+        blocks.push({
+            start: open.start,
+            end: n,
+            bodyStart: open.bodyStart,
+            bodyEnd: n,
+            info: open.info,
+            body: text.slice(open.bodyStart, n),
+            closed: false,
+        });
+    }
+    return blocks;
+}
+
+function findBalancedJsonObjectEnd(text, start) {
+    if (text[start] !== "{") return -1;
+    let depth = 0;
+    let inString = false;
+    for (let i = start; i < text.length; i++) {
+        const ch = text[i];
+        if (inString) {
+            if (ch === "\\") {
+                i++;
+                continue;
+            }
+            if (ch === '"') inString = false;
+            continue;
+        }
+        if (ch === '"') {
+            inString = true;
+        } else if (ch === "{") {
+            depth++;
+        } else if (ch === "}") {
+            depth--;
+            if (depth === 0) return i;
+        }
+    }
+    return -1;
+}
+
+function looksLikeUnparsedJsonShape(text, kind = "design") {
+    const trimmed = clean(text);
+    if (!trimmed) return false;
+
+    if (startsLikeJsonObject(trimmed)) {
+        const balancedEnd = findBalancedJsonObjectEnd(trimmed, 0);
+        if (balancedEnd === -1) return true;
+        const suffix = trimmed.slice(balancedEnd + 1).trim();
+        if (!suffix) return true;
+        if (isShortNonHeadingText(suffix)) {
+            const candidate = trimmed.slice(0, balancedEnd + 1);
+            const parsed = tryParseJsonObject(candidate);
+            if (parsed) {
+                return kind === "design" ? isDesignMetadataRecord(parsed) : isAnyKnownMetadataRecord(parsed);
+            }
+            return looksLikeExpectedMetadataText(candidate, kind);
+        }
+        return false;
+    }
+
+    const blocks = scanFencedBlocks(trimmed);
+    if (blocks.length === 1 && isJsonFenceInfo(blocks[0].info)) {
+        const block = blocks[0];
+        const preamble = trimmed.slice(0, block.start).trim();
+        const epilogue = trimmed.slice(block.end).trim();
+        const body = block.body.trim();
+        if (startsLikeJsonObject(body) && isShortNonHeadingText(preamble)) {
+            if (!block.closed) return true;
+            if (isShortNonHeadingText(epilogue)) {
+                const parsed = tryParseJsonObject(body);
+                if (!parsed) return true;
+                if ((kind === "design" ? isDesignMetadataRecord(parsed) : isAnyKnownMetadataRecord(parsed)) ||
+                    hasExplicitMetadataMarkerBefore(trimmed, block.start)) {
+                    return true;
+                }
+                return !preamble && !epilogue;
+            }
+        }
+    }
+
+    const braceStart = trimmed.indexOf("{");
+    if (braceStart > 0 && blocks.length === 0) {
+        const rawPrefix = trimmed.slice(0, braceStart);
+        const preamble = rawPrefix.trim();
+        const rest = trimmed.slice(braceStart);
+        if (isShortNonHeadingText(preamble) && (rawPrefix.includes("\n") || preamble.endsWith(":")) && startsLikeJsonObject(rest)) {
+            const balancedEnd = findBalancedJsonObjectEnd(rest, 0);
+            if (balancedEnd === -1) return true;
+            const suffix = rest.slice(balancedEnd + 1).trim();
+            if (!suffix) return true;
+            if (isShortNonHeadingText(suffix)) {
+                const candidate = rest.slice(0, balancedEnd + 1);
+                const parsed = tryParseJsonObject(candidate);
+                if (parsed) {
+                    return kind === "design" ? isDesignMetadataRecord(parsed) : isAnyKnownMetadataRecord(parsed);
+                }
+                return looksLikeExpectedMetadataText(candidate, kind);
+            }
+        }
+    }
+    return false;
+}
+
+function isCorruptedSummary(summary) {
+    const trimmed = clean(summary);
+    if (!trimmed) return false;
+    return /^[{}\[\],:`"]+$/u.test(trimmed) || looksLikeUnparsedJsonShape(trimmed);
+}
+
+function isJsonValueStart(ch) {
+    return ch === '"' || ch === "{" || ch === "[" || ch === "t" || ch === "f" || ch === "n" || ch === "-" || (ch >= "0" && ch <= "9");
+}
+
+function scanJsonStringEnd(input, startQuote) {
+    const n = input.length;
+    let i = startQuote + 1;
+    while (i < n) {
+        const ch = input[i];
+        if (ch === "\\") {
+            i += 2;
+            continue;
+        }
+        if (ch === '"') return i;
+        if (ch === "\n" || ch === "\r") return -1;
+        i++;
+    }
+    return -1;
+}
+
+// Repairs common LLM JSON formatting defects inside string values (unescaped interior quotes,
+// invalid backslash escapes, trailing commas) while preserving field and item boundaries.
+// Returns null whenever a boundary is ambiguous (duplicate keys, missing commas, inline JSON
+// inside single-line containers, or unparseable single-line arrays) so callers fail closed.
+function repairJsonStrings(input) {
+    const n = input.length;
+    const nextNonWs = (pos) => {
+        let j = pos;
+        while (j < n && (input[j] === " " || input[j] === "\t" || input[j] === "\r" || input[j] === "\n")) j++;
+        return j;
+    };
+
+    const readObjectKeyAt = (pos) => {
+        if (input[pos] !== '"') return null;
+        const end = scanJsonStringEnd(input, pos);
+        if (end === -1) return null;
+        const colon = nextNonWs(end + 1);
+        if (input[colon] !== ":") return null;
+        const valPos = nextNonWs(colon + 1);
+        if (valPos >= n || !isJsonValueStart(input[valPos])) return null;
+        try {
+            const key = JSON.parse(input.slice(pos, end + 1));
+            return typeof key === "string" ? key : null;
+        } catch {
+            return null;
+        }
+    };
+
+    const canCloseContainerAt = (closePos, parentFrame, stack) => {
+        const k = nextNonWs(closePos + 1);
+        if (stack.length === 1) return k >= n;
+        if (k >= n) return false;
+        const nextAfterClose = input[k];
+        const grandParent = stack.at(-2);
+        if (nextAfterClose === "}" || nextAfterClose === "]") {
+            if (grandParent.multiline && !input.slice(closePos + 1, k).includes("\n") && stack.length > 2) return false;
+            return (nextAfterClose === "}" && grandParent.type === "{") || (nextAfterClose === "]" && grandParent.type === "[");
+        }
+        if (nextAfterClose === ",") {
+            const m = nextNonWs(k + 1);
+            if (grandParent.multiline && !input.slice(k + 1, m).includes("\n")) return false;
+            if (grandParent.type === "{") {
+                if (input[m] === "}") return true;
+                const nextKey = readObjectKeyAt(m);
+                return nextKey !== null && !grandParent.keys.has(nextKey);
+            }
+            return input[m] === "]" || isJsonValueStart(input[m]);
+        }
+        return false;
+    };
+
+    const looksLikeMalformedPropertyAt = (pos) => {
+        if (pos >= n) return false;
+        // Unquoted property key followed by colon (e.g. `findings:[...]`)
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*[ \t]*:/.test(input.slice(pos, Math.min(n, pos + 80)))) {
+            return true;
+        }
+        // Quoted property key missing its colon before a value (e.g. `"findings" [...]` or `"findings" "x"`)
+        if (input[pos] === '"') {
+            const end = scanJsonStringEnd(input, pos);
+            if (end !== -1) {
+                const afterKey = nextNonWs(end + 1);
+                if (afterKey < n && (input[afterKey] === "[" || input[afterKey] === "{" || input[afterKey] === '"')) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    const isCleanSingleLineArrayTail = (startPos, parentFrame, currentStack) => {
+        let pos = startPos;
+        let inStr = false;
+        let depth = 0;
+        let expectValue = true;
+        while (pos < n) {
+            const c = input[pos];
+            if (c === "\n" || c === "\r") return false;
+            if (inStr) {
+                if (c === "\\") { pos += 2; continue; }
+                if (c === '"') { inStr = false; pos++; continue; }
+                pos++;
+                continue;
+            }
+            if (c === " " || c === "\t") { pos++; continue; }
+            if (depth === 0) {
+                if (c === "]") {
+                    return !expectValue && canCloseContainerAt(pos, parentFrame, currentStack);
+                }
+                if (expectValue) {
+                    if (c === '"') {
+                        const end = scanJsonStringEnd(input, pos);
+                        if (end === -1) return false;
+                        pos = end + 1;
+                        expectValue = false;
+                        continue;
+                    }
+                    if (c === "{" || c === "[") {
+                        depth++;
+                        pos++;
+                        expectValue = false;
+                        continue;
+                    }
+                    const lit = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=[\s,\]])/.exec(input.slice(pos));
+                    if (!lit) return false;
+                    pos += lit[0].length;
+                    expectValue = false;
+                    continue;
+                }
+                if (c === ",") {
+                    pos++;
+                    expectValue = true;
+                    continue;
+                }
+                return false;
+            }
+            if (c === '"') { inStr = true; pos++; continue; }
+            if (c === "{" || c === "[") { depth++; pos++; continue; }
+            if (c === "}" || c === "]") { depth--; pos++; continue; }
+            pos++;
+        }
+        return false;
+    };
+
+    let out = "";
+    let inString = false;
+    let stringIsKey = false;
+    let expectKey = false;
+    let keyBuffer = "";
+    let inlineBraceDepth = 0;
+    let escapedQuotesInValue = 0;
+    const stack = [];
+    let i = 0;
+
+    while (i < n) {
+        const ch = input[i];
+        if (!inString) {
+            if (ch === ",") {
+                const nextPos = nextNonWs(i + 1);
+                if (nextPos < n && (input[nextPos] === "}" || input[nextPos] === "]")) {
+                    i++;
+                    continue;
+                }
+                expectKey = stack.at(-1)?.type === "{";
+                out += ch;
+                i++;
+                continue;
+            }
+            out += ch;
+            if (ch === "{") {
+                const nextPos = nextNonWs(i + 1);
+                stack.push({ type: "{", multiline: input.slice(i + 1, nextPos).includes("\n"), keys: new Set() });
+                expectKey = true;
+            } else if (ch === "[") {
+                const nextPos = nextNonWs(i + 1);
+                stack.push({ type: "[", multiline: input.slice(i + 1, nextPos).includes("\n"), keys: null });
+                expectKey = false;
+            } else if (ch === "}" || ch === "]") {
+                const expected = ch === "}" ? "{" : "[";
+                if (!stack.length || stack.at(-1).type !== expected) return null;
+                stack.pop();
+                expectKey = false;
+            } else if (ch === ":") {
+                expectKey = false;
+            } else if (ch === '"') {
+                inString = true;
+                stringIsKey = expectKey;
+                keyBuffer = '"';
+                inlineBraceDepth = 0;
+                escapedQuotesInValue = 0;
+            }
+            i++;
+            continue;
+        }
+
+        if (ch === "\\") {
+            const next = input[i + 1];
+            if (next === undefined) return null;
+            if ('"\\/bfnrt'.includes(next)) {
+                out += ch + next;
+                if (stringIsKey) keyBuffer += ch + next;
+                i += 2;
+                continue;
+            }
+            if (next === "u" && /^[0-9a-fA-F]{4}$/.test(input.slice(i + 2, i + 6))) {
+                const seq = input.slice(i, i + 6);
+                out += seq;
+                if (stringIsKey) keyBuffer += seq;
+                i += 6;
+                continue;
+            }
+            out += "\\\\";
+            if (stringIsKey) keyBuffer += "\\\\";
+            i++;
+            continue;
+        }
+
+        if (ch === "\n" || ch === "\r") {
+            // Raw newlines inside JSON strings frequently indicate an unterminated string swallowing sibling fields.
+            return null;
+        }
+        if (ch === "\t") { out += "\\t"; if (stringIsKey) keyBuffer += "\\t"; i++; continue; }
+        if (ch.charCodeAt(0) < 0x20) {
+            const esc = "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0");
+            out += esc;
+            if (stringIsKey) keyBuffer += esc;
+            i++;
+            continue;
+        }
+
+        if (ch === '"') {
+            const j = nextNonWs(i + 1);
+            const after = j < n ? input[j] : "";
+            const parent = stack.at(-1);
+
+            if (stringIsKey) {
+                if (after !== ":") return null;
+                keyBuffer += '"';
+                let parsedKey;
+                try {
+                    parsedKey = JSON.parse(keyBuffer);
+                } catch {
+                    return null;
+                }
+                if (typeof parsedKey !== "string" || !parent || parent.type !== "{" || parent.keys.has(parsedKey)) {
+                    return null;
+                }
+                parent.keys.add(parsedKey);
+                out += '"';
+                inString = false;
+                stringIsKey = false;
+                i++;
+                continue;
+            }
+
+            let closes = false;
+
+            if (after === "") {
+                if (stack.length !== 0) return null;
+                closes = true;
+            } else if ((after === "}" && parent?.type === "{") || (after === "]" && parent?.type === "[")) {
+                const k = nextNonWs(j + 1);
+                const hasNewlineBeforeClose = input.slice(i + 1, j).includes("\n");
+                if (stack.length === 1 && k >= n) {
+                    if (parent.multiline && !hasNewlineBeforeClose) return null;
+                    if (!parent.multiline && inlineBraceDepth > 0) return null;
+                    closes = true;
+                } else if (parent.multiline) {
+                    if (hasNewlineBeforeClose && canCloseContainerAt(j, parent, stack)) {
+                        closes = true;
+                    }
+                } else if (canCloseContainerAt(j, parent, stack)) {
+                    if (inlineBraceDepth > 0) return null;
+                    closes = true;
+                }
+            } else if (after === ",") {
+                const k = nextNonWs(j + 1);
+                const afterComma = k < n ? input[k] : "";
+                const commaHasNewline = input.slice(j + 1, k).includes("\n");
+
+                if (parent?.type === "{") {
+                    if (parent.multiline) {
+                        if (commaHasNewline) {
+                            if (afterComma === "}") {
+                                if (canCloseContainerAt(k, parent, stack)) {
+                                    closes = true;
+                                }
+                            } else {
+                                const nextKey = readObjectKeyAt(k);
+                                if (nextKey !== null) {
+                                    if (parent.keys.has(nextKey)) return null;
+                                    closes = true;
+                                } else {
+                                    // Malformed key after `,\n` in a multiline object (e.g. unquoted key or missing colon).
+                                    return null;
+                                }
+                            }
+                        } else if (readObjectKeyAt(k) !== null || looksLikeMalformedPropertyAt(k)) {
+                            // Ambiguous same-line property boundary in a multiline object (e.g. `"summary": "...", "findings": [...]`).
+                            return null;
+                        }
+                    } else if (afterComma === "}") {
+                        if (canCloseContainerAt(k, parent, stack)) {
+                            if (inlineBraceDepth > 0) return null;
+                            closes = true;
+                        }
+                    } else {
+                        const nextKey = readObjectKeyAt(k);
+                        if (nextKey !== null) {
+                            if (parent.keys.has(nextKey) || inlineBraceDepth > 0) return null;
+                            closes = true;
+                        } else if (looksLikeMalformedPropertyAt(k)) {
+                            return null;
+                        }
+                    }
+                } else if (parent?.type === "[") {
+                    if (parent.multiline) {
+                        if (commaHasNewline) {
+                            if (afterComma === "]" || isJsonValueStart(afterComma)) {
+                                closes = true;
+                            }
+                        } else if (afterComma === "]" || isJsonValueStart(afterComma)) {
+                            // Ambiguous same-line item boundary in a multiline array (risk of merging two list items).
+                            return null;
+                        }
+                    } else if (afterComma === "]") {
+                        if (canCloseContainerAt(k, parent, stack)) {
+                            if (inlineBraceDepth > 0) return null;
+                            closes = true;
+                        }
+                    } else if (isJsonValueStart(afterComma)) {
+                        if (isCleanSingleLineArrayTail(k, parent, stack)) {
+                            if (inlineBraceDepth > 0 || escapedQuotesInValue % 2 === 1) return null;
+                            closes = true;
+                        } else if (escapedQuotesInValue % 2 === 0) {
+                            // Ambiguous in a single-line array: could be a second item containing an unescaped quote.
+                            return null;
+                        }
+                        // Odd interior quote count with a non-JSON tail (e.g. `"on", "off", or "auto"`): escape this interior quote.
+                    }
+                } else {
+                    closes = true;
+                }
+            }
+
+            if (closes) {
+                out += '"';
+                inString = false;
+                stringIsKey = false;
+            } else {
+                // Fail closed on missing commas between object properties or array items rather than swallowing fields.
+                if (parent?.type === "{" && readObjectKeyAt(j) !== null) {
+                    return null;
+                }
+                if (parent?.type === "[") {
+                    const gap = input.slice(i + 1, j);
+                    if (gap.includes("\n") && j < n && isJsonValueStart(input[j])) {
+                        return null;
+                    }
+                    if (after === '"') {
+                        const endNext = scanJsonStringEnd(input, j);
+                        const afterNext = endNext !== -1 ? input[nextNonWs(endNext + 1)] : "";
+                        if (afterNext === "," || afterNext === "]") return null;
+                    }
+                }
+                out += '\\"';
+                escapedQuotesInValue++;
+            }
+            i++;
+            continue;
+        }
+
+        if (!stringIsKey) {
+            if (ch === "{") inlineBraceDepth++;
+            else if (ch === "}" && inlineBraceDepth > 0) inlineBraceDepth--;
+        } else {
+            keyBuffer += ch;
+        }
+        out += ch;
+        i++;
+    }
+
+    if (inString || stack.length !== 0) return null;
+    return out;
+}
+
 function tryParseJsonObject(text) {
+    if (typeof text !== "string") return null;
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("{")) return null;
     try {
-        const parsed = JSON.parse(text);
+        const parsed = JSON.parse(trimmed);
+        if (record(parsed)) return parsed;
+    } catch {
+        // Fall through to string-repair pass for LLM-emitted JSON with unescaped quotes or control characters.
+    }
+    const repaired = repairJsonStrings(trimmed);
+    if (!repaired) return null;
+    try {
+        const parsed = JSON.parse(repaired);
         return record(parsed) ? parsed : null;
     } catch {
         return null;
     }
 }
 
-export function splitMarkdownAndMetadata(raw) {
-    if (record(raw)) return { data: raw, markdown: "" };
-    if (typeof raw !== "string") return { data: null, markdown: "" };
-    const trimmed = raw.trim();
-    if (!trimmed) return { data: null, markdown: "" };
+function metadataPredicateForKind(kind, explicitPredicate) {
+    if (typeof explicitPredicate === "function") return explicitPredicate;
+    if (kind === "design") return isDesignMetadataRecord;
+    if (kind === "evidence") return isEvidenceMetadataRecord;
+    if (kind === "review") return isReviewMetadataRecord;
+    return null;
+}
+
+function extractUnfencedJsonEnvelope(trimmed, kind, isMetadata) {
+    const metadataCheck = isMetadata ?? isAnyKnownMetadataRecord;
+    const trySpan = (start, rawPrefix, atLineStart) => {
+        const rest = trimmed.slice(start);
+        if (!startsLikeJsonObject(rest)) return null;
+        const prefix = rawPrefix.trim();
+        const atStart = start === 0;
+        const validPreamble = atStart || (isShortNonHeadingText(prefix) && (rawPrefix.includes("\n") || prefix.endsWith(":")));
+
+        if (atStart) {
+            const direct = tryParseJsonObject(rest);
+            if (direct) return { data: direct, markdown: "", jsonParseFailed: false };
+        }
+
+        const balancedEnd = findBalancedJsonObjectEnd(trimmed, start);
+        if (balancedEnd !== -1) {
+            const candidate = trimmed.slice(start, balancedEnd + 1);
+            const suffix = trimmed.slice(balancedEnd + 1).trim();
+            if (!suffix) {
+                const parsed = tryParseJsonObject(candidate);
+                if (parsed) {
+                    if (atStart || prefix.length < 160) {
+                        return { data: parsed, markdown: atStart ? "" : prefix, jsonParseFailed: false };
+                    }
+                    if (atLineStart && metadataCheck(parsed)) {
+                        return { data: parsed, markdown: prefix, jsonParseFailed: false };
+                    }
+                } else if (validPreamble || (atLineStart && looksLikeExpectedMetadataText(candidate, kind))) {
+                    return { data: null, markdown: trimmed, jsonParseFailed: true };
+                }
+                return null;
+            }
+            if (isShortNonHeadingText(suffix) && (validPreamble || atLineStart)) {
+                const parsed = tryParseJsonObject(candidate);
+                if (parsed) {
+                    if (metadataCheck(parsed)) {
+                        return { data: parsed, markdown: atStart ? "" : prefix, jsonParseFailed: false };
+                    }
+                    return null;
+                }
+                if (looksLikeExpectedMetadataText(candidate, kind)) {
+                    return { data: null, markdown: trimmed, jsonParseFailed: true };
+                }
+            }
+            return null;
+        }
+
+        // Unbalanced root `{`: attempt repair up to the last `}` only if trailing suffix is short non-heading
+        // (covers strings with unescaped quotes wrapping `{` followed by a short closing remark).
+        const lastBrace = trimmed.lastIndexOf("}");
+        if (lastBrace > start && (validPreamble || atLineStart)) {
+            const suffix = trimmed.slice(lastBrace + 1).trim();
+            if (!suffix || isShortNonHeadingText(suffix)) {
+                const candidate = trimmed.slice(start, lastBrace + 1);
+                const parsed = tryParseJsonObject(candidate);
+                if (parsed && (!suffix || metadataCheck(parsed))) {
+                    return { data: parsed, markdown: atStart ? "" : prefix, jsonParseFailed: false };
+                }
+            }
+        }
+
+        if (validPreamble || (atLineStart && looksLikeExpectedMetadataText(rest, kind))) {
+            return { data: null, markdown: trimmed, jsonParseFailed: true };
+        }
+        return null;
+    };
 
     if (trimmed.startsWith("{")) {
-        const direct = tryParseJsonObject(trimmed);
-        if (direct) return { data: direct, markdown: "" };
+        return trySpan(0, "", true);
     }
 
-    const wholeFence = trimmed.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
-    if (wholeFence) {
-        const parsed = tryParseJsonObject(wholeFence[1].trim());
-        if (parsed) return { data: parsed, markdown: "" };
+    // Check line-start `{` positions first (e.g. `Verdict: GO\n\n{"verdict":...}` or `Here is the design:\n{"title":...}`),
+    // then fall back to the first `{` after a short colon-ending preamble.
+    const lineBraceRe = /^[ \t]*\{/gm;
+    let match;
+    while ((match = lineBraceRe.exec(trimmed)) !== null) {
+        const bracePos = match.index + match[0].length - 1;
+        const result = trySpan(bracePos, trimmed.slice(0, bracePos), true);
+        if (result) return result;
     }
 
-    const trailingFence = trimmed.match(/\r?\n```(?:json)?\s*\r?\n(\{[\s\S]*?\})\r?\n```\s*$/i);
-    if (trailingFence) {
-        const parsed = tryParseJsonObject(trailingFence[1].trim());
-        if (parsed) {
-            const body = trimmed.slice(0, trailingFence.index).trim();
-            return { data: parsed, markdown: body };
+    const firstBrace = trimmed.indexOf("{");
+    if (firstBrace > 0) {
+        const rawPrefix = trimmed.slice(0, firstBrace);
+        if (rawPrefix.trim().endsWith(":") || rawPrefix.length < 160) {
+            const result = trySpan(firstBrace, rawPrefix, false);
+            if (result) return result;
+        }
+    }
+    return null;
+}
+
+export function splitMarkdownAndMetadata(raw, options = {}) {
+    const kind = typeof options?.kind === "string" ? options.kind : "";
+    const isMetadata = metadataPredicateForKind(kind, options?.isMetadata);
+    if (record(raw)) return { data: raw, markdown: "", jsonParseFailed: false };
+    if (typeof raw !== "string") return { data: null, markdown: "", jsonParseFailed: false };
+    const trimmed = raw.trim();
+    if (!trimmed) return { data: null, markdown: "", jsonParseFailed: false };
+
+    if (trimmed.startsWith("{")) {
+        const directEnvelope = extractUnfencedJsonEnvelope(trimmed, kind, isMetadata);
+        if (directEnvelope) return directEnvelope;
+    }
+
+    const blocks = scanFencedBlocks(trimmed);
+
+    // 1. Whole-response single fenced JSON block (closed or truncated).
+    if (blocks.length === 1 && isJsonFenceInfo(blocks[0].info)) {
+        const block = blocks[0];
+        const before = trimmed.slice(0, block.start).trim();
+        const after = trimmed.slice(block.end).trim();
+        const body = block.body.trim();
+        if (!before && !after) {
+            if (!block.closed) {
+                if (startsLikeJsonObject(body)) {
+                    return { data: null, markdown: trimmed, jsonParseFailed: true };
+                }
+                return { data: null, markdown: trimmed, jsonParseFailed: false };
+            }
+            if (body.startsWith("{")) {
+                const parsed = tryParseJsonObject(body);
+                if (parsed) return { data: parsed, markdown: "", jsonParseFailed: false };
+                if (startsLikeJsonObject(body)) {
+                    return { data: null, markdown: trimmed, jsonParseFailed: true };
+                }
+            }
         }
     }
 
-    const braceStart = trimmed.indexOf("{");
-    const braceEnd = trimmed.lastIndexOf("}");
-    if (braceStart > 0 && braceEnd > braceStart) {
-        const prefix = trimmed.slice(0, braceStart).trim();
-        const suffix = trimmed.slice(braceEnd + 1).trim();
-        if (!suffix && prefix.length < 160) {
-            const parsed = tryParseJsonObject(trimmed.slice(braceStart, braceEnd + 1));
-            if (parsed) return { data: parsed, markdown: "" };
+    // 2. Trailing fenced block (last block reaches end of document, closed or unclosed).
+    if (blocks.length > 0) {
+        const last = blocks.at(-1);
+        const afterLast = trimmed.slice(last.end).trim();
+        const beforeLast = trimmed.slice(0, last.start).trim();
+        const body = last.body.trim();
+        if (!afterLast && isJsonFenceInfo(last.info) && body.startsWith("{")) {
+            const hasMarker = hasExplicitMetadataMarkerBefore(trimmed, last.start);
+            if (!last.closed) {
+                if (looksLikeExpectedMetadataText(body, kind) || hasMarker || (blocks.length === 1 && isShortNonHeadingText(beforeLast) && startsLikeJsonObject(body))) {
+                    return { data: null, markdown: trimmed, jsonParseFailed: true };
+                }
+            } else {
+                const parsed = tryParseJsonObject(body);
+                if (parsed) {
+                    if (!isMetadata || isMetadata(parsed) || hasMarker) {
+                        return { data: parsed, markdown: beforeLast, jsonParseFailed: false };
+                    }
+                } else if (looksLikeExpectedMetadataText(body, kind) || hasMarker || (blocks.length === 1 && isShortNonHeadingText(beforeLast) && startsLikeJsonObject(body))) {
+                    return { data: null, markdown: trimmed, jsonParseFailed: true };
+                }
+            }
         }
     }
 
-    return { data: null, markdown: trimmed };
+    // 3. Single bounded fenced JSON block with short preamble/epilogue (e.g. "Here is the review:\n```json\n...\n```\nNote.").
+    if (blocks.length === 1 && isJsonFenceInfo(blocks[0].info)) {
+        const block = blocks[0];
+        const preamble = trimmed.slice(0, block.start).trim();
+        const epilogue = trimmed.slice(block.end).trim();
+        const body = block.body.trim();
+        const hasMarker = hasExplicitMetadataMarkerBefore(trimmed, block.start);
+        if (body.startsWith("{") && isShortNonHeadingText(preamble) && isShortNonHeadingText(epilogue)) {
+            if (!block.closed) {
+                if (startsLikeJsonObject(body)) {
+                    return { data: null, markdown: trimmed, jsonParseFailed: true };
+                }
+            } else {
+                const parsed = tryParseJsonObject(body);
+                if (parsed) {
+                    const metadataCheck = isMetadata ?? isAnyKnownMetadataRecord;
+                    if (metadataCheck(parsed) || hasMarker) {
+                        const outer = [preamble, epilogue].filter(Boolean).join("\n\n").trim();
+                        return { data: parsed, markdown: outer, jsonParseFailed: false };
+                    }
+                } else if (looksLikeExpectedMetadataText(body, kind) || hasMarker || startsLikeJsonObject(body)) {
+                    return { data: null, markdown: trimmed, jsonParseFailed: true };
+                }
+            }
+        }
+    }
+
+    // 4. Short preamble or trailing unfenced JSON metadata object (outside fenced blocks).
+    if (blocks.length === 0) {
+        const unfenced = extractUnfencedJsonEnvelope(trimmed, kind, isMetadata);
+        if (unfenced) return unfenced;
+    }
+
+    return { data: null, markdown: trimmed, jsonParseFailed: false };
 }
 
 function renderLegacyEvidenceMarkdown(raw) {
@@ -180,7 +982,18 @@ function extractFailureDetail(entry) {
 }
 
 export function parseEvidenceOutput(raw, sourceManifest = []) {
-    const { data, markdown } = splitMarkdownAndMetadata(raw);
+    const { data, markdown, jsonParseFailed } = splitMarkdownAndMetadata(raw, { kind: "evidence" });
+    if (jsonParseFailed) {
+        const blockingReason = "Repository evidence returned malformed or truncated JSON metadata.";
+        return {
+            status: "blocked",
+            summary: `Blocked: ${blockingReason}`,
+            summaryMarkdown: "",
+            verifiedRepos: [],
+            unverifiedRepos: [],
+            blockingReason,
+        };
+    }
     const meta = data ?? {};
 
     let summaryMarkdown = clean(meta.evidenceMarkdown || meta.summaryMarkdown || meta.markdown) || markdown;
@@ -369,16 +1182,39 @@ function synthesizeBrief(title, summary, markdown, targetRepos, openDecisions) {
 }
 
 export function parseDesignOutput(raw, stage0 = {}) {
-    const { data, markdown } = splitMarkdownAndMetadata(raw);
-    const meta = data ?? {};
+    let { data, markdown, jsonParseFailed } = splitMarkdownAndMetadata(raw, { kind: "design" });
 
-    let designMarkdown = clean(meta.designMarkdown || meta.markdown || meta.detailedDesignMarkdown) || markdown;
-    if (!designMarkdown && record(meta.sections)) {
+    // Unwrap a previously persisted corrupted object whose markdown field itself holds raw design JSON.
+    if (data && !clean(data.designMarkdown || data.detailedDesignMarkdown)) {
+        const embedded = clean(data.markdown);
+        if (looksLikeUnparsedJsonShape(embedded)) {
+            const unwrapped = splitMarkdownAndMetadata(embedded, { kind: "design" });
+            if (unwrapped.data) {
+                data = unwrapped.data;
+                markdown = unwrapped.markdown;
+                jsonParseFailed = false;
+            } else {
+                data = { ...data, markdown: "" };
+                jsonParseFailed = true;
+            }
+        }
+    }
+
+    const meta = data ?? {};
+    const rawUnparsedJson = jsonParseFailed || (!data && looksLikeUnparsedJsonShape(markdown));
+
+    let designMarkdown = rawUnparsedJson
+        ? ""
+        : (clean(meta.designMarkdown || meta.markdown || meta.detailedDesignMarkdown) || markdown);
+    if (!designMarkdown && !rawUnparsedJson && record(meta.sections)) {
         designMarkdown = renderLegacySectionsMarkdown(meta);
+    }
+    if (looksLikeUnparsedJsonShape(designMarkdown)) {
+        designMarkdown = "";
     }
 
     const title = clean(meta.title) || extractFirstHeading(designMarkdown) || clean(stage0?.title) || "Feature Design";
-    const summary = clean(meta.summary) || firstSummaryLine(designMarkdown);
+    const summary = rawUnparsedJson ? "" : (clean(meta.summary) || firstSummaryLine(designMarkdown));
     const targetRepos = toStringList(meta.targetRepos || meta.repositories);
     const assumptions = toStringList(meta.assumptions);
     const openDecisions = toStringList(meta.openDecisions);
@@ -395,7 +1231,7 @@ export function parseDesignOutput(raw, stage0 = {}) {
         ].filter(Boolean);
         briefMarkdown = parts.join("\n\n");
     }
-    if (!briefMarkdown) {
+    if (!briefMarkdown && (designMarkdown || (summary && !isCorruptedSummary(summary)))) {
         briefMarkdown = extractBriefFromMarkdown(designMarkdown) || synthesizeBrief(title, summary, designMarkdown, targetRepos, openDecisions);
     }
 
@@ -414,13 +1250,16 @@ export function parseDesignOutput(raw, stage0 = {}) {
 
 export function validateDesign(design) {
     if (!record(design) || !nonempty(design.markdown)) {
-        return ["Design author returned empty designMarkdown."];
+        return ["Design author returned empty or unparseable designMarkdown."];
+    }
+    if (looksLikeUnparsedJsonShape(design.markdown)) {
+        return ["Design author returned raw unparsed JSON instead of designMarkdown."];
+    }
+    if (isCorruptedSummary(design.summary)) {
+        return ["Design author returned a corrupted JSON fragment as summary."];
     }
     return [];
 }
-
-const REVIEW_METADATA_KEYS = ["verdict", "pass", "findings", "summary", "reviewMarkdown", "markdown"];
-const isReviewMetadataRecord = (obj) => record(obj) && REVIEW_METADATA_KEYS.some((key) => Object.hasOwn(obj, key));
 
 const VERDICT_RANK = { GO: 0, REVISE: 1, "NO-GO": 2 };
 
@@ -643,41 +1482,166 @@ export function parseReviewOutput(raw) {
         return unparseableReview("Independent reviewer returned empty or unparseable output.");
     }
 
-    let meta = null;
+    const metaList = [];
     let outerMarkdown = "";
     if (record(raw)) {
-        meta = raw;
+        metaList.push(raw);
     } else {
         const trimmed = raw.trim();
         if (!trimmed) {
             return unparseableReview("Independent reviewer returned empty or unparseable output.");
         }
-        const split = splitMarkdownAndMetadata(trimmed);
-        if (split.data && isReviewMetadataRecord(split.data)) {
-            meta = split.data;
-            outerMarkdown = split.markdown;
-        } else if (split.data && !split.markdown) {
-            return unparseableReview("Independent reviewer returned JSON without a recognizable verdict.");
+        const blocks = scanFencedBlocks(trimmed);
+        if (blocks.length === 0) {
+            const split = splitMarkdownAndMetadata(trimmed, { kind: "review" });
+            if (split.jsonParseFailed) {
+                return unparseableReview("Independent reviewer returned malformed or truncated JSON.", trimmed);
+            }
+            if (split.data && isReviewMetadataRecord(split.data)) {
+                metaList.push(split.data);
+                outerMarkdown = split.markdown;
+            } else if (split.data && !split.markdown) {
+                return unparseableReview("Independent reviewer returned JSON without a recognizable verdict.");
+            } else {
+                outerMarkdown = trimmed;
+            }
         } else {
-            outerMarkdown = trimmed;
+            const matchedSpans = [];
+            for (let idx = 0; idx < blocks.length; idx++) {
+                const block = blocks[idx];
+                if (!isJsonFenceInfo(block.info)) continue;
+                const body = block.body.trim();
+                if (!body.startsWith("{")) continue;
+                const before = trimmed.slice(0, block.start).trim();
+                const after = trimmed.slice(block.end).trim();
+                const isWholeResponse = blocks.length === 1 && !before && !after;
+                const isSoleWrappedBlock = blocks.length === 1
+                    && isShortNonHeadingText(before)
+                    && (!block.closed || isShortNonHeadingText(after));
+                const isTrailing = idx === blocks.length - 1 && !after;
+                const hasMarker = hasExplicitMetadataMarkerBefore(trimmed, block.start);
+                const isPositionedMetadata = isWholeResponse || isTrailing || hasMarker;
+
+                if (!block.closed) {
+                    const failKind = isPositionedMetadata ? "review" : "review-inline";
+                    if (looksLikeExpectedMetadataText(body, failKind) || hasMarker || (isSoleWrappedBlock && startsLikeJsonObject(body))) {
+                        return unparseableReview("Independent reviewer returned malformed or truncated JSON.", trimmed);
+                    }
+                    continue;
+                }
+
+                const parsed = tryParseJsonObject(body);
+                if (!parsed) {
+                    const failKind = isPositionedMetadata ? "review" : "review-inline";
+                    if (looksLikeExpectedMetadataText(body, failKind) || hasMarker || (isSoleWrappedBlock && startsLikeJsonObject(body))) {
+                        return unparseableReview("Independent reviewer returned malformed or truncated JSON.", trimmed);
+                    }
+                    continue;
+                }
+
+                const accept = isPositionedMetadata ? isReviewMetadataRecord(parsed) : isUnambiguousInlineReviewRecord(parsed);
+                if (accept) {
+                    matchedSpans.push({ start: block.start, end: block.end, data: parsed });
+                } else if (blocks.length === 1 && !before && !after) {
+                    return unparseableReview("Independent reviewer returned JSON without a recognizable verdict.");
+                }
+            }
+
+            // Also scan non-fenced text segments for unfenced review JSON objects (e.g. prose + kotlin fence + trailing unfenced JSON).
+            const nonFencedRanges = [];
+            let segStart = 0;
+            for (const block of blocks) {
+                if (block.start > segStart) nonFencedRanges.push({ start: segStart, end: block.start });
+                segStart = block.end;
+            }
+            if (segStart < trimmed.length) nonFencedRanges.push({ start: segStart, end: trimmed.length });
+
+            for (const range of nonFencedRanges) {
+                const segment = trimmed.slice(range.start, range.end);
+                const lineBraceRe = /^[ \t]*\{/gm;
+                let m;
+                let scannedUpTo = 0;
+                while ((m = lineBraceRe.exec(segment)) !== null) {
+                    const localStart = m.index + m[0].length - 1;
+                    if (localStart < scannedUpTo) continue;
+                    const rest = segment.slice(localStart);
+                    if (!startsLikeJsonObject(rest)) continue;
+                    const globalStart = range.start + localStart;
+                    const balancedEnd = findBalancedJsonObjectEnd(segment, localStart);
+                    const hasMarker = hasExplicitMetadataMarkerBefore(trimmed, globalStart);
+                    if (balancedEnd !== -1) {
+                        const candidate = segment.slice(localStart, balancedEnd + 1);
+                        const afterLocal = segment.slice(balancedEnd + 1).trim();
+                        const isTrailingEnd = range.end === trimmed.length && !afterLocal;
+                        const parsed = tryParseJsonObject(candidate);
+                        if (parsed) {
+                            const accept = (isTrailingEnd || hasMarker)
+                                ? isReviewMetadataRecord(parsed)
+                                : isUnambiguousInlineReviewRecord(parsed);
+                            if (accept) {
+                                matchedSpans.push({ start: globalStart, end: range.start + balancedEnd + 1, data: parsed });
+                                scannedUpTo = balancedEnd + 1;
+                            }
+                        } else if (looksLikeExpectedMetadataText(candidate, (isTrailingEnd || hasMarker) ? "review" : "review-inline") || hasMarker) {
+                            return unparseableReview("Independent reviewer returned malformed or truncated JSON.", trimmed);
+                        }
+                    } else {
+                        const lastBrace = segment.lastIndexOf("}");
+                        if (lastBrace > localStart) {
+                            const afterLast = segment.slice(lastBrace + 1).trim();
+                            if (!afterLast || isShortNonHeadingText(afterLast)) {
+                                const candidate = segment.slice(localStart, lastBrace + 1);
+                                const parsed = tryParseJsonObject(candidate);
+                                if (parsed && isReviewMetadataRecord(parsed)) {
+                                    matchedSpans.push({ start: globalStart, end: range.start + lastBrace + 1, data: parsed });
+                                    scannedUpTo = lastBrace + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (looksLikeExpectedMetadataText(rest, "review") || hasMarker) {
+                            return unparseableReview("Independent reviewer returned malformed or truncated JSON.", trimmed);
+                        }
+                    }
+                }
+            }
+
+            if (matchedSpans.length > 0) {
+                matchedSpans.sort((a, b) => a.start - b.start);
+                let cursor = 0;
+                const kept = [];
+                for (const { start, end, data } of matchedSpans) {
+                    const chunk = trimmed.slice(cursor, start).trim();
+                    if (chunk) kept.push(chunk);
+                    cursor = end;
+                    metaList.push(data);
+                }
+                const tail = trimmed.slice(cursor).trim();
+                if (tail) kept.push(tail);
+                outerMarkdown = kept.join("\n\n").trim();
+            } else {
+                outerMarkdown = trimmed;
+            }
         }
     }
 
     const proseSources = [...new Set([
         outerMarkdown,
-        meta ? clean(meta.reviewMarkdown) : "",
-        meta ? clean(meta.markdown) : "",
+        ...metaList.map((meta) => clean(meta.reviewMarkdown)),
+        ...metaList.map((meta) => clean(meta.markdown)),
     ].filter(Boolean))];
     const reviewMarkdown = proseSources.join("\n\n");
 
     let verdict = "";
-    let summary = meta ? clean(meta.summary) : "";
+    let summary = "";
+    let summaryVerdictRank = -1;
     const jsonFindings = [];
 
-    if (meta) {
+    for (const meta of metaList) {
         if (meta.pass !== undefined && meta.pass !== null && typeof meta.pass !== "boolean") {
             return unparseableReview("Independent reviewer returned non-boolean pass value.", reviewMarkdown);
         }
+        let blockVerdict = "";
         if (meta.verdict !== undefined && meta.verdict !== null) {
             if (typeof meta.verdict !== "string") {
                 return unparseableReview("Independent reviewer returned non-string verdict value.", reviewMarkdown);
@@ -688,12 +1652,21 @@ export function parseReviewOutput(raw) {
                 if (!normalized) {
                     return unparseableReview(`Independent reviewer returned unrecognized verdict "${rawVerdictText}".`, reviewMarkdown);
                 }
-                verdict = normalized;
+                blockVerdict = normalized;
             }
         }
         if (typeof meta.pass === "boolean") {
             const passVerdict = meta.pass ? "GO" : "REVISE";
-            verdict = verdict ? stricterVerdict(verdict, passVerdict) : passVerdict;
+            blockVerdict = blockVerdict ? stricterVerdict(blockVerdict, passVerdict) : passVerdict;
+        }
+        if (blockVerdict) {
+            verdict = stricterVerdict(verdict, blockVerdict);
+        }
+        const metaSummary = clean(meta.summary);
+        const blockRank = blockVerdict ? VERDICT_RANK[blockVerdict] : -1;
+        if (metaSummary && (!summary || blockRank > summaryVerdictRank)) {
+            summary = metaSummary;
+            summaryVerdictRank = blockRank;
         }
         if (meta.findings !== undefined && meta.findings !== null) {
             if (!Array.isArray(meta.findings)) {
