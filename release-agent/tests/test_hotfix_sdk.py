@@ -239,6 +239,43 @@ def test_sdk_hotfix_rc_gate_and_mrwp_steps():
 
 # ── 4. Phase 3: sdk_hotfix_publish (Gates 2 & 3, ALL PRs merged, Maven skip) ─
 
+def test_find_sdk_hotfix_pending_approval_unpacks_checkpoint_tuple_and_returns_int_build_id(monkeypatch):
+    from orchestrator.approvals import ApprovalRequest
+    from steps.finalize._orchestrator_gate import ApprovalParameters
+
+    timeline = [
+        {"id": "stage-4", "type": "Stage", "name": "Trigger RC Testing", "identifier": "TriggerRCTesting", "state": "pending"},
+        {"id": "cp-4", "parentId": "stage-4", "type": "Checkpoint", "name": "Checkpoint", "state": "inProgress"},
+        {"id": "appr-rec-4", "parentId": "cp-4", "type": "Checkpoint.Approval", "name": "Checkpoint.Approval", "state": "inProgress"},
+    ]
+    monkeypatch.setattr(P, "get_timeline", lambda org, proj, bid, timeout=60: (True, timeline, ""))
+    monkeypatch.setattr(P, "_pending_approval_for_build", lambda org, proj, bid, timeout=90: (True, "appr-guid-1", ""))
+
+    ok, info, detail = P.find_sdk_hotfix_pending_approval("1747701")
+    assert ok, detail
+    assert info is not None
+    assert type(info["build_id"]) is int and info["build_id"] == 1747701
+    assert info["stage_id"] == "TriggerRCTesting"
+    assert info["stage"] == "Trigger RC Testing"
+    assert info["approval_id"] == "appr-guid-1"
+
+    st = _sdk_state(run_id="1747701", versions={"msal": "8.2.4"})
+    orch = Orchestrator(CONFIG, st, step_defaults={})
+    req = approve_rc_testing.prepare_approval(
+        orch.context(
+            "sdk_hotfix_rc",
+            "approve_rc_testing",
+            role="prepare_approval",
+            inputs={"approval": info},
+            parameters=ApprovalParameters(comment="test"),
+        )
+    )
+    assert isinstance(req, ApprovalRequest)
+    assert req.build_id == 1747701
+    assert req.approval_id == "appr-guid-1"
+    assert req.stage == "Trigger RC Testing"
+
+
 def test_approve_publish_blocks_if_mrwp_in_flight():
     st = _sdk_state(run_id="1732725", versions={"broker": "16.8.1"})
     st.set_step("sdk_hotfix_rc", "mrwp_ecs", StepState(status="in_flight", data={"build_id": "9001", "status": "inProgress"}))

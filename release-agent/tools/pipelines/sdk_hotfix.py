@@ -375,13 +375,13 @@ def find_sdk_hotfix_pending_approval(
     checked3, current_cp, dc3 = _pending_checkpoint(current_recs)
     if not checked3 or current_cp != checkpoint:
         return (False, None, dc3 or "approval checkpoint changed during discovery; inspect the ADO gate")
-    stage_id = checkpoint.get("stage_id") or checkpoint.get("stage")
-    stage_label = SDK_HOTFIX_STAGE_LABELS.get(str(stage_id), str(checkpoint.get("stage") or stage_id))
+    stage_id = checkpoint[3] if len(checkpoint) > 3 and checkpoint[3] else checkpoint[2]
+    stage_label = SDK_HOTFIX_STAGE_LABELS.get(str(stage_id), str(checkpoint[2] or stage_id))
     return (
         True,
         {
             "approval_id": approval_id,
-            "build_id": str(bid),
+            "build_id": bid,
             "stage_id": stage_id,
             "stage": stage_label,
             "build_url": sdk_hotfix_build_url(bid),
