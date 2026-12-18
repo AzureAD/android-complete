@@ -71,6 +71,7 @@ _AUTH_GRADLE_PROPS_PATH = "/PhoneFactor/gradle.properties"
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
 _STRICT_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _CHANGELOG_VER_RE = re.compile(r"^(?:Version|v)\s+(\d+\.\d+\.\d+)\b", re.IGNORECASE)
+_COMMON_DEP_RE = re.compile(r"Update\s+common\s*@\s*v?(\d+\.\d+\.\d+)", re.IGNORECASE)
 
 # Azure Artifacts feed checked by #3033 Stage 2 (`check-version-exists-in-feed.ps1`).
 _ARTIFACTS_ORG = "identitydivision"
@@ -679,6 +680,196 @@ def discover_patchable_sdk_versions(
     return result
 
 
+def _parse_common_deps_from_changelog(path: str) -> tuple[dict[str, str], dict[tuple[int, int], str]]:
+    """Parse `Update common @X.Y.Z` lines from `msal/changelog` or `broker/changes.txt`.
+
+    Returns `(by_version, by_minor_line)` where `by_version["8.7.0"] = "25.1.0"` and
+    `by_minor_line[(8, 7)] = "25.1.0"` (fallback for patch releases that omit repeating the line).
+    """
+    by_ver: dict[str, str] = {}
+    by_mm: dict[tuple[int, int], str] = {}
+    if not os.path.isfile(path):
+        return (by_ver, by_mm)
+    cur_ver: str | None = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = _CHANGELOG_VER_RE.match(line.strip())
+                if m:
+                    cur_ver = m.group(1)
+                    continue
+                if cur_ver and cur_ver not in by_ver:
+                    cm = _COMMON_DEP_RE.search(line)
+                    if cm:
+                        dep = cm.group(1)
+                        by_ver[cur_ver] = dep
+                        t = _parse_semver_tuple(cur_ver)
+                        if t is not None:
+                            mm = (t[0], t[1])
+                            if mm not in by_mm:
+                                by_mm[mm] = dep
+    except OSError:
+        pass
+    return (by_ver, by_mm)
+
+
+def discover_sdk_release_trains(
+    workspace_root: str | None = None,
+    *,
+    include_live_feed: bool = True,
+    feed_fetcher=None,
+    top_trains: int = 12,
+) -> list[dict]:
+    """Build coherent, compatible SDK Release Trains anchored by Common's `major.minor` lines.
+
+    Each train pairs the latest unpatched version (merging changelogs + live `AndroidADAL` feed)
+    of Common, MSAL, and Broker that share the same Common dependency line, so selecting a train
+    makes cross-month version mismatches and already-published patch collisions impossible.
+    """
+    root = workspace_root or os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
+    patchable = discover_patchable_sdk_versions(
+        root,
+        include_live_feed=include_live_feed,
+        feed_fetcher=feed_fetcher,
+        top_lines=max(top_trains * 2, 24),
+    )
+    msal_by_ver, msal_by_mm = _parse_common_deps_from_changelog(os.path.join(root, "msal", "changelog"))
+    broker_by_ver, broker_by_mm = _parse_common_deps_from_changelog(os.path.join(root, "broker", "changes.txt"))
+
+    def _common_mm(ver: str | None) -> tuple[int, int] | None:
+        t = _parse_semver_tuple(ver)
+        return (t[0], t[1]) if t is not None else None
+
+    # Map Common major.minor -> newest MSAL / Broker version built on that Common line
+    # (indexed by Common major.minor directly, because MSAL occasionally ships multiple
+    # monthly trains as patch bumps on the same MSAL major.minor, e.g. 8.4.0 / 8.4.1 / 8.4.2).
+    def _index_by_common_mm(
+        comp_key: str,
+        by_ver: dict[str, str],
+        by_mm: dict[tuple[int, int], str],
+    ) -> dict[tuple[int, int], dict]:
+        best: dict[tuple[int, int], tuple[int, int, int]] = {}
+        # Seed from every changelog version that declares a Common dependency
+        for ver_str, dep_ver in by_ver.items():
+            vt = _parse_semver_tuple(ver_str)
+            cmm = _common_mm(dep_ver)
+            if vt and cmm and (cmm not in best or vt > best[cmm]):
+                best[cmm] = vt
+        # Advance with any newer patchable version from AndroidADAL on the same minor line
+        for entry in patchable.get(comp_key) or ():
+            v = entry["version"]
+            vt = _parse_semver_tuple(v)
+            if not vt:
+                continue
+            dep = by_ver.get(v) or by_mm.get((vt[0], vt[1]))
+            cmm = _common_mm(dep)
+            if cmm and (cmm not in best or vt > best[cmm]):
+                best[cmm] = vt
+        out: dict[tuple[int, int], dict] = {}
+        for cmm, vt in best.items():
+            v_str = f"{vt[0]}.{vt[1]}.{vt[2]}"
+            out[cmm] = {"version": v_str, "next_version": f"{vt[0]}.{vt[1]}.{vt[2] + 1}"}
+        return out
+
+    msal_by_common_mm = _index_by_common_mm("msal", msal_by_ver, msal_by_mm)
+    broker_by_common_mm = _index_by_common_mm("broker", broker_by_ver, broker_by_mm)
+
+    trains: list[dict] = []
+    for idx, c_entry in enumerate((patchable.get("common") or ())[:top_trains]):
+        c_ver = c_entry["version"]
+        cmm = _common_mm(c_ver)
+        if cmm is None:
+            continue
+        m_entry = msal_by_common_mm.get(cmm)
+        b_entry = broker_by_common_mm.get(cmm)
+        is_latest = idx == 0
+        parts = [f"Common {c_ver}"]
+        if m_entry:
+            parts.append(f"MSAL {m_entry['version']}")
+        if b_entry:
+            parts.append(f"Broker {b_entry['version']}")
+        prefix = "Latest · " if is_latest else ""
+        trains.append({
+            "id": f"{cmm[0]}.{cmm[1]}",
+            "is_latest": is_latest,
+            "common": c_ver,
+            "common_next": c_entry["next_version"],
+            "msal": m_entry["version"] if m_entry else None,
+            "msal_next": m_entry["next_version"] if m_entry else None,
+            "broker": b_entry["version"] if b_entry else None,
+            "broker_next": b_entry["next_version"] if b_entry else None,
+            "label": f"{prefix}{' · '.join(parts)}",
+        })
+    return trains
+
+
+def validate_sdk_version_compatibility(
+    sdk_components: Mapping[str, str] | None,
+    *,
+    workspace_root: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify selected non-'skip' SDK versions share a compatible Common major.minor line.
+
+    Mirrors #3033 Stage 2 (`validate-version-compatibility.sh`) so cross-month combinations
+    (e.g., May Common + October MSAL) are blocked immediately before queueing #3033.
+    """
+    if not isinstance(sdk_components, Mapping):
+        return (True, [])
+    root = workspace_root or os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
+    c_raw = str(sdk_components.get("common") or "skip").strip()
+    m_raw = str(sdk_components.get("msal") or "skip").strip()
+    b_raw = str(sdk_components.get("broker") or "skip").strip()
+
+    chosen_count = sum(1 for v in (c_raw, m_raw, b_raw) if v and v.lower() != "skip")
+    if chosen_count < 2:
+        return (True, [])
+
+    msal_by_ver, msal_by_mm = _parse_common_deps_from_changelog(os.path.join(root, "msal", "changelog"))
+    broker_by_ver, broker_by_mm = _parse_common_deps_from_changelog(os.path.join(root, "broker", "changes.txt"))
+
+    def _mm_str(ver: str | None) -> str | None:
+        t = _parse_semver_tuple(ver)
+        return f"{t[0]}.{t[1]}" if t is not None else None
+
+    def _dep_for(ver: str, by_ver: dict[str, str], by_mm: dict[tuple[int, int], str]) -> str | None:
+        if ver in by_ver:
+            return by_ver[ver]
+        t = _parse_semver_tuple(ver)
+        return by_mm.get((t[0], t[1])) if t is not None else None
+
+    resolved_lines: dict[str, tuple[str, str]] = {}
+    if c_raw and c_raw.lower() != "skip":
+        cmm = _mm_str(c_raw)
+        if cmm:
+            resolved_lines["Common"] = (c_raw, cmm)
+    if m_raw and m_raw.lower() != "skip":
+        m_dep = _dep_for(m_raw, msal_by_ver, msal_by_mm)
+        m_cmm = _mm_str(m_dep)
+        if m_dep and m_cmm:
+            resolved_lines["MSAL"] = (f"{m_raw} (uses Common {m_dep})", m_cmm)
+    if b_raw and b_raw.lower() != "skip":
+        b_dep = _dep_for(b_raw, broker_by_ver, broker_by_mm)
+        b_cmm = _mm_str(b_dep)
+        if b_dep and b_cmm:
+            resolved_lines["Broker"] = (f"{b_raw} (uses Common {b_dep})", b_cmm)
+
+    distinct_lines = {mm for _, mm in resolved_lines.values()}
+    if len(distinct_lines) > 1:
+        summary = "; ".join(f"{name} {desc}" for name, (desc, _) in resolved_lines.items())
+        return (
+            False,
+            [
+                f"Incompatible SDK component versions selected: {summary}. "
+                "All components in a single hotfix MUST belong to the same Common release train."
+            ],
+        )
+    return (True, [])
+
+
 def validate_sdk_base_versions_exist(
     sdk_components: Mapping[str, str] | None,
     *,
@@ -766,6 +957,11 @@ def validate_sdk_base_versions_exist(
                 f"{label} `{val}` has already been patched (tag `v{target_v}` already exists). "
                 f"Select `{target_v}` (-> `{next_free}`) instead, or set `{var_name}={next_free}`."
             )
+
+    if not errors:
+        compat_ok, compat_errors = validate_sdk_version_compatibility(sdk_components)
+        if not compat_ok:
+            errors.extend(compat_errors)
 
     return (not errors, errors)
 

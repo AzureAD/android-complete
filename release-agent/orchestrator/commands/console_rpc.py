@@ -206,7 +206,7 @@ def _refresh_rc_report_html_in_place(runs_root: str, release: str, config_path: 
 
 
 _HOTFIX_BRANCH_CACHE: dict[str, Any] = {"ts": 0.0, "branches": []}
-_HOTFIX_SDK_VERSIONS_CACHE: dict[str, Any] = {"ts": 0.0, "patchable": {}}
+_HOTFIX_SDK_VERSIONS_CACHE: dict[str, Any] = {"ts": 0.0, "patchable": {}, "trains": []}
 
 
 def _hotfix_defaults() -> dict[str, Any]:
@@ -246,7 +246,7 @@ def _hotfix_defaults() -> dict[str, Any]:
         }
         for b in branches[:10]
     ]
-    patchable_sdk: dict[str, list[dict[str, Any]]] = {}
+    sdk_trains: list[dict[str, Any]] = []
     latest_sdk: dict[str, str | None] = {}
     try:
         now_t2 = _time.monotonic()
@@ -254,18 +254,17 @@ def _hotfix_defaults() -> dict[str, Any]:
         if (
             use_live_feed
             and now_t2 - float(_HOTFIX_SDK_VERSIONS_CACHE.get("ts") or 0.0) < 300.0
-            and _HOTFIX_SDK_VERSIONS_CACHE.get("patchable")
+            and _HOTFIX_SDK_VERSIONS_CACHE.get("trains")
         ):
-            patchable_sdk = dict(_HOTFIX_SDK_VERSIONS_CACHE["patchable"])
+            sdk_trains = list(_HOTFIX_SDK_VERSIONS_CACHE["trains"])
         else:
-            patchable_sdk = P.discover_patchable_sdk_versions(include_live_feed=use_live_feed)
-            if use_live_feed and patchable_sdk:
+            sdk_trains = P.discover_sdk_release_trains(include_live_feed=use_live_feed)
+            if use_live_feed and sdk_trains:
                 _HOTFIX_SDK_VERSIONS_CACHE["ts"] = now_t2
-                _HOTFIX_SDK_VERSIONS_CACHE["patchable"] = dict(patchable_sdk)
-        latest_sdk = {
-            k: (v[0]["version"] if v else None)
-            for k, v in patchable_sdk.items()
-        }
+                _HOTFIX_SDK_VERSIONS_CACHE["trains"] = list(sdk_trains)
+        if sdk_trains:
+            top = sdk_trains[0]
+            latest_sdk = {"common": top.get("common"), "msal": top.get("msal"), "broker": top.get("broker")}
     except Exception:  # noqa: BLE001
         try:
             latest_sdk = P.discover_latest_sdk_versions()
@@ -276,7 +275,7 @@ def _hotfix_defaults() -> dict[str, Any]:
         "source_branch": source_branch,
         "recent_release_branches": recent_items,
         "latest_sdk_versions": latest_sdk,
-        "patchable_sdk_versions": patchable_sdk,
+        "sdk_release_trains": sdk_trains,
     }
 
 

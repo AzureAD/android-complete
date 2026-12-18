@@ -294,12 +294,13 @@ export class ReleasesController {
       hotfixTargetSdk: document.getElementById('hotfixTargetSdk'),
       hotfixTargetAuth: document.getElementById('hotfixTargetAuth'),
       hotfixSdkBox: document.getElementById('hotfixSdkBox'),
+      initSdkTrainSelect: document.getElementById('initSdkTrainSelect'),
       initSdkCommonCheck: document.getElementById('initSdkCommonCheck'),
-      initSdkCommonInput: document.getElementById('initSdkCommonInput'),
+      initSdkCommonVersionLabel: document.getElementById('initSdkCommonVersionLabel'),
       initSdkMsalCheck: document.getElementById('initSdkMsalCheck'),
-      initSdkMsalInput: document.getElementById('initSdkMsalInput'),
+      initSdkMsalVersionLabel: document.getElementById('initSdkMsalVersionLabel'),
       initSdkBrokerCheck: document.getElementById('initSdkBrokerCheck'),
-      initSdkBrokerInput: document.getElementById('initSdkBrokerInput'),
+      initSdkBrokerVersionLabel: document.getElementById('initSdkBrokerVersionLabel'),
       hotfixSdkCascadeNote: document.getElementById('hotfixSdkCascadeNote'),
       hotfixSdkLatestPreview: document.getElementById('hotfixSdkLatestPreview'),
       initSdkReleaseIdInput: document.getElementById('initSdkReleaseIdInput'),
@@ -6092,74 +6093,78 @@ export class ReleasesController {
     this.els.hotfixBranchBox?.classList.toggle('hidden', !(isHotfix && hasAuth));
 
     if (isHotfix && hasSdk) {
-      const latest = this.hotfixDefaults?.latest_sdk_versions || {};
-      const patchable = this.hotfixDefaults?.patchable_sdk_versions || {};
-      const pairs = [
-        ['common', 'Common', this.els.initSdkCommonCheck, this.els.initSdkCommonInput, latest.common],
-        ['msal', 'MSAL', this.els.initSdkMsalCheck, this.els.initSdkMsalInput, latest.msal],
-        ['broker', 'Broker', this.els.initSdkBrokerCheck, this.els.initSdkBrokerInput, latest.broker],
-      ];
-      const parseSemver = (v) => {
-        const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
-        return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-      };
-      const cmpSemver = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
-      const older = [];
-      const selected = [];
-      for (const [compKey, label, chk, inp, suggestion] of pairs) {
-        if (!chk || !inp) continue;
-        const optionsList = Array.isArray(patchable[compKey]) && patchable[compKey].length
-          ? patchable[compKey]
-          : suggestion
-            ? [{ version: suggestion, next_version: null, is_latest: true }]
-            : [];
-        if (inp.tagName === 'SELECT') {
-          const sig = optionsList.map((o) => `${o.version}:${o.next_version || ''}`).join(',');
-          if (inp.dataset.optionsSig !== sig) {
-            const prevVal = inp.value;
-            inp.innerHTML = optionsList.length
-              ? optionsList
-                  .map((o) => {
-                    const nextTxt = o.next_version ? ` → ${o.next_version}` : '';
-                    const tagTxt = o.is_latest ? ' (Latest)' : '';
-                    return `<option value="${escapeHtml(o.version)}">${escapeHtml(o.version + tagTxt + nextTxt)}</option>`;
-                  })
-                  .join('')
-              : `<option value="">Loading versions…</option>`;
-            inp.dataset.optionsSig = sig;
-            if (prevVal && optionsList.some((o) => o.version === prevVal)) {
-              inp.value = prevVal;
-            } else if (optionsList[0]?.version) {
-              inp.value = optionsList[0].version;
-            }
+      const trains = Array.isArray(this.hotfixDefaults?.sdk_release_trains)
+        ? this.hotfixDefaults.sdk_release_trains
+        : [];
+      const trainSel = this.els.initSdkTrainSelect;
+      if (trainSel) {
+        const sig = trains.map((t) => `${t.id}:${t.common}:${t.msal}:${t.broker}`).join('|');
+        if (trainSel.dataset.optionsSig !== sig) {
+          const prev = trainSel.value;
+          trainSel.innerHTML = trains.length
+            ? trains
+                .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.label)}</option>`)
+                .join('')
+            : `<option value="">Loading compatible SDK release trains…</option>`;
+          trainSel.dataset.optionsSig = sig;
+          if (prev && trains.some((t) => t.id === prev)) {
+            trainSel.value = prev;
+          } else if (trains[0]?.id) {
+            trainSel.value = trains[0].id;
           }
         }
-        inp.disabled = !chk.checked || this.initInProgress;
-        if (chk.checked) {
-          const val = inp.value.trim();
-          if (val) {
-            const entry = optionsList.find((o) => o.version === val);
-            const arrow = entry?.next_version ? ` → ${entry.next_version}` : '';
-            selected.push(`${label} ${val}${arrow}`);
-            const curT = parseSemver(val);
-            const latVer = optionsList[0]?.version || suggestion;
-            const latT = parseSemver(latVer);
-            if (curT && latT && cmpSemver(curT, latT) < 0) {
-              older.push(`${label} ${val} &lt; latest ${latVer}`);
-            }
+        trainSel.disabled = this.initInProgress || !trains.length;
+      }
+      const activeTrain = trains.find((t) => t.id === trainSel?.value) || trains[0] || null;
+      const commonChecked = Boolean(this.els.initSdkCommonCheck?.checked);
+
+      const compDefs = [
+        ['common', 'Common', this.els.initSdkCommonCheck, this.els.initSdkCommonVersionLabel],
+        ['msal', 'MSAL', this.els.initSdkMsalCheck, this.els.initSdkMsalVersionLabel],
+        ['broker', 'Broker', this.els.initSdkBrokerCheck, this.els.initSdkBrokerVersionLabel],
+      ];
+      const patchedSummary = [];
+      for (const [key, label, chk, verEl] of compDefs) {
+        const baseVer = activeTrain?.[key] || null;
+        const nextVer = activeTrain?.[`${key}_next`] || null;
+        if (chk) {
+          if (key !== 'common' && commonChecked) {
+            chk.disabled = true;
+          } else {
+            chk.disabled = this.initInProgress || !baseVer;
+            if (!baseVer) chk.checked = false;
           }
+        }
+        const willPatch = Boolean(baseVer) && (commonChecked || Boolean(chk?.checked));
+        if (verEl) {
+          if (!baseVer) {
+            verEl.innerHTML = '<span style="color:var(--text-muted)">N/A on this train</span>';
+          } else if (willPatch) {
+            const cascadeBadge = key !== 'common' && commonChecked && !chk?.checked ? ' <em>(cascaded)</em>' : '';
+            verEl.innerHTML = `<strong style="color:var(--text-primary)">${escapeHtml(baseVer)} → ${escapeHtml(nextVer || '?')}</strong>${cascadeBadge}`;
+          } else {
+            verEl.innerHTML = `${escapeHtml(baseVer)} <span style="color:var(--text-muted)">(skip)</span>`;
+          }
+        }
+        if (willPatch) {
+          patchedSummary.push(`${label} ${baseVer} → ${nextVer || '?'}`);
         }
       }
-      this.els.hotfixSdkCascadeNote?.classList.toggle('hidden', !Boolean(this.els.initSdkCommonCheck?.checked));
+
+      this.els.hotfixSdkCascadeNote?.classList.toggle('hidden', !commonChecked);
       if (this.els.hotfixSdkLatestPreview) {
         const d = (this.els.initCcdInput?.value || this.hotfixDefaults?.date || '').trim();
         const customRid = (this.els.initSdkReleaseIdInput?.value || '').trim();
         const autoRid = customRid || this._defaultHotfixReleaseId(d, targets);
-        const latestHtml = older.length
-          ? `<span class="mini-chip warn">Older release</span> <code>isLatestRelease=false</code> (${older.join(', ')}; MRWP prod vars untouched)`
-          : selected.length
-            ? `<span class="mini-chip ok">Latest release</span> <code>isLatestRelease=true</code> (${escapeHtml(selected.join(' · '))})`
-            : `<span class="mini-chip">Auto-detected</span> <code>isLatestRelease</code> inferred from selected base version(s)`;
+        const latestHtml = !activeTrain
+          ? `<span class="mini-chip">Loading</span> Fetching compatible SDK release trains…`
+          : activeTrain.is_latest
+            ? `<span class="mini-chip ok">Latest release</span> <code>isLatestRelease=true</code>${
+                patchedSummary.length ? ` · ${escapeHtml(patchedSummary.join(' · '))}` : ''
+              }`
+            : `<span class="mini-chip warn">Older release</span> <code>isLatestRelease=false</code> (MRWP prod vars untouched)${
+                patchedSummary.length ? ` · ${escapeHtml(patchedSummary.join(' · '))}` : ''
+              }`;
         const ridLine = !hasAuth ? `<div><strong>Release ID:</strong> <code>${escapeHtml(autoRid)}</code></div>` : '';
         this.els.hotfixSdkLatestPreview.innerHTML = `${ridLine}<div>${latestHtml}</div>`;
       }
@@ -6319,11 +6324,8 @@ export class ReleasesController {
     for (const el of [this.els.initSdkCommonCheck, this.els.initSdkMsalCheck, this.els.initSdkBrokerCheck]) {
       if (el) el.checked = false;
     }
-    for (const el of [this.els.initSdkCommonInput, this.els.initSdkMsalInput, this.els.initSdkBrokerInput]) {
-      if (el) {
-        delete el.dataset.optionsSig;
-        if (el.tagName !== 'SELECT') el.value = '';
-      }
+    if (this.els.initSdkTrainSelect) {
+      delete this.els.initSdkTrainSelect.dataset.optionsSig;
     }
     for (const el of [
       this.els.initSdkReleaseIdInput,
@@ -6623,15 +6625,8 @@ export class ReleasesController {
     for (const chk of [this.els.initSdkCommonCheck, this.els.initSdkMsalCheck, this.els.initSdkBrokerCheck]) {
       chk?.addEventListener('change', () => this._syncNewReleaseModalMode());
     }
-    for (const inp of [
-      this.els.initSdkCommonInput,
-      this.els.initSdkMsalInput,
-      this.els.initSdkBrokerInput,
-      this.els.initSdkReleaseIdInput,
-    ]) {
-      inp?.addEventListener('input', () => this._syncNewReleaseModalMode());
-      inp?.addEventListener('change', () => this._syncNewReleaseModalMode());
-    }
+    this.els.initSdkTrainSelect?.addEventListener('change', () => this._syncNewReleaseModalMode());
+    this.els.initSdkReleaseIdInput?.addEventListener('input', () => this._syncNewReleaseModalMode());
 
     this.els.newReleaseForm.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -6651,14 +6646,17 @@ export class ReleasesController {
         `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
       const ccd = hasAuth ? this.els.initCcdInput.value.trim() : todayIso;
       if (!ccd) return;
-      const sdkCommon = hasSdk && this.els.initSdkCommonCheck?.checked
-        ? (this.els.initSdkCommonInput?.value || '').trim()
+      const trains = Array.isArray(this.hotfixDefaults?.sdk_release_trains)
+        ? this.hotfixDefaults.sdk_release_trains
+        : [];
+      const activeTrain = trains.find((t) => t.id === this.els.initSdkTrainSelect?.value) || trains[0] || null;
+      const commonChecked = Boolean(this.els.initSdkCommonCheck?.checked);
+      const sdkCommon = hasSdk && commonChecked && activeTrain?.common ? activeTrain.common : 'skip';
+      const sdkMsal = hasSdk && (commonChecked || this.els.initSdkMsalCheck?.checked) && activeTrain?.msal
+        ? activeTrain.msal
         : 'skip';
-      const sdkMsal = hasSdk && this.els.initSdkMsalCheck?.checked
-        ? (this.els.initSdkMsalInput?.value || '').trim()
-        : 'skip';
-      const sdkBroker = hasSdk && this.els.initSdkBrokerCheck?.checked
-        ? (this.els.initSdkBrokerInput?.value || '').trim()
+      const sdkBroker = hasSdk && (commonChecked || this.els.initSdkBrokerCheck?.checked) && activeTrain?.broker
+        ? activeTrain.broker
         : 'skip';
       const sdkRunId = hasSdk ? (this.els.initSdkRunIdInput?.value || '').trim() : '';
       const sdkCustomRid = hasSdk ? (this.els.initSdkReleaseIdInput?.value || '').trim() : '';
@@ -6668,17 +6666,7 @@ export class ReleasesController {
 
       if (hasSdk && !sdkRunId && sdkCommon === 'skip' && sdkMsal === 'skip' && sdkBroker === 'skip') {
         this.els.initReleaseError.textContent =
-          'Select at least one SDK component (Common, MSAL, or Broker) and enter its base version, or attach an existing #3033 Run ID.';
-        this.els.initReleaseError.classList.remove('hidden');
-        return;
-      }
-      if (
-        hasSdk &&
-        ((this.els.initSdkCommonCheck?.checked && !sdkCommon) ||
-          (this.els.initSdkMsalCheck?.checked && !sdkMsal) ||
-          (this.els.initSdkBrokerCheck?.checked && !sdkBroker))
-      ) {
-        this.els.initReleaseError.textContent = 'Enter a base version (e.g. 16.8.0) for every checked SDK component.';
+          'Select at least one SDK component (Common, MSAL, or Broker) to patch, or attach an existing #3033 Run ID.';
         this.els.initReleaseError.classList.remove('hidden');
         return;
       }

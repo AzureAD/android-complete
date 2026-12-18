@@ -751,3 +751,53 @@ def test_trigger_pipeline_override_var_names_and_rerun_queue_new(monkeypatch):
     assert plan["version_overrides"] == {"broker": "16.2.2"}
 
 
+def test_release_trains_and_cross_month_compatibility_guard(tmp_path):
+    """Release trains group compatible Common/MSAL/Broker versions; incompatible mixes are rejected."""
+    (tmp_path / "common").mkdir()
+    (tmp_path / "msal").mkdir()
+    (tmp_path / "broker").mkdir()
+    (tmp_path / "common" / "changelog.txt").write_text(
+        "vNext\nVersion 25.1.0\nVersion 25.0.0\nVersion 24.5.0\n", encoding="utf-8"
+    )
+    (tmp_path / "msal" / "changelog").write_text(
+        "vNext\nVersion 8.7.0\n- Update common @25.1.0\nVersion 8.6.0\n- Update common @25.0.0\nVersion 8.4.1\n- Update common @24.5.0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "broker" / "changes.txt").write_text(
+        "vNext\nVersion 16.8.1\n- Update common @25.1.1\nVersion 16.7.0\n- Update common @25.0.0\nVersion 16.4.0\n- Update common @24.5.0\n",
+        encoding="utf-8",
+    )
+    fake_feed = {
+        "common": {"25.1.1", "25.1.0", "25.0.0", "24.5.0"},
+        "msal": {"8.7.1", "8.7.0", "8.6.0", "8.4.1"},
+        "broker": {"16.8.1", "16.7.0", "16.4.1", "16.4.0"},
+    }
+    trains = P.discover_sdk_release_trains(
+        str(tmp_path),
+        include_live_feed=True,
+        feed_fetcher=lambda comp: (True, fake_feed[comp], ""),
+    )
+    assert len(trains) == 3
+    assert trains[0]["is_latest"] is True
+    assert (trains[0]["common"], trains[0]["msal"], trains[0]["broker"]) == ("25.1.1", "8.7.1", "16.8.1")
+    assert (trains[1]["common"], trains[1]["msal"], trains[1]["broker"]) == ("25.0.0", "8.6.0", "16.7.0")
+    assert (trains[2]["common"], trains[2]["msal"], trains[2]["broker"]) == ("24.5.0", "8.4.1", "16.4.1")
+
+    # Compatible pair passes
+    ok_good, errs_good = P.validate_sdk_version_compatibility(
+        {"common": "25.0.0", "msal": "8.6.0", "broker": "skip"},
+        workspace_root=str(tmp_path),
+    )
+    assert ok_good is True and errs_good == []
+
+    # Cross-month pair (May Common 24.5.0 + October MSAL 8.6.0) is rejected
+    ok_bad, errs_bad = P.validate_sdk_version_compatibility(
+        {"common": "24.5.0", "msal": "8.6.0", "broker": "skip"},
+        workspace_root=str(tmp_path),
+    )
+    assert ok_bad is False
+    assert "Incompatible SDK component versions" in errs_bad[0]
+    assert "24.5.0" in errs_bad[0] and "8.6.0" in errs_bad[0]
+
+
+

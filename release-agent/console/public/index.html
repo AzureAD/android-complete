@@ -432,9 +432,16 @@
           </div>
 
           <div id="hotfixSdkBox" class="hotfix-branch-box hidden">
-            <div class="field-label">SDK Hotfix Parameters (Engineering <code>#3033</code> — only latest patch per release line is selectable)</div>
+            <div>
+              <label class="field-label" for="initSdkTrainSelect">SDK Release Train (Engineering <code>#3033</code> — compatible triplets, latest patch per line)</label>
+              <select id="initSdkTrainSelect" class="input" style="margin-top:4px"></select>
+              <div class="toolbar-hint" style="margin-top:4px">
+                Verified against live <code>AndroidADAL</code> Azure Artifacts feed &amp; changelogs — prevents incompatible cross-month versions and already-published patch collisions.
+              </div>
+            </div>
+            <div class="field-label" style="margin-top:8px">Components to Patch</div>
             <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
-              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px">
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:rgba(148,163,184,0.05)">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
                   <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
                     <input type="checkbox" id="initSdkCommonCheck" />
@@ -442,9 +449,9 @@
                   </label>
                   <a href="https://github.com/AzureAD/microsoft-authentication-library-common-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available Common releases on GitHub">Releases ↗</a>
                 </div>
-                <select id="initSdkCommonInput" class="input" disabled></select>
+                <div id="initSdkCommonVersionLabel" class="toolbar-hint" style="font-family:var(--font-mono);font-size:11.5px">—</div>
               </div>
-              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px">
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:rgba(148,163,184,0.05)">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
                   <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
                     <input type="checkbox" id="initSdkMsalCheck" />
@@ -452,9 +459,9 @@
                   </label>
                   <a href="https://github.com/AzureAD/microsoft-authentication-library-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available MSAL releases on GitHub">Releases ↗</a>
                 </div>
-                <select id="initSdkMsalInput" class="input" disabled></select>
+                <div id="initSdkMsalVersionLabel" class="toolbar-hint" style="font-family:var(--font-mono);font-size:11.5px">—</div>
               </div>
-              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px">
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:rgba(148,163,184,0.05)">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
                   <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
                     <input type="checkbox" id="initSdkBrokerCheck" />
@@ -462,11 +469,8 @@
                   </label>
                   <a href="https://msft.ghe.com/security/ad-accounts-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available Broker releases on MSFT GHE">Releases ↗</a>
                 </div>
-                <select id="initSdkBrokerInput" class="input" disabled></select>
+                <div id="initSdkBrokerVersionLabel" class="toolbar-hint" style="font-family:var(--font-mono);font-size:11.5px">—</div>
               </div>
-            </div>
-            <div class="toolbar-hint" style="margin-top:4px">
-              Verified against live <code>AndroidADAL</code> Azure Artifacts feed — already-patched base versions (whose <code>+0.0.1</code> target already exists) are excluded automatically.
             </div>
             <div id="hotfixSdkCascadeNote" class="toolbar-hint hidden" style="color:var(--warning);margin-top:4px">
               ⚠️ Patching <strong>Common</strong> automatically cascades hotfix versions, branches, PRs, and releases to <strong>Broker</strong> and <strong>MSAL</strong> too.
