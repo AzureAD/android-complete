@@ -81,3 +81,30 @@ Links: Fix spec for agents | Full evidence
   impact or affected-software values.
 - A status shown elsewhere (for example "Fixed" on a portal) is not evidence of a shipped fix; cite the
   release that contains it or say unverified.
+
+## Rendering the shift report
+
+`scripts/build_shift_report.py <workspace>/msrc/<shift>` renders `report/index.html` (the shift inbox)
+and one `report/case-<icm>.html` per packet in `packets/`, following the template above. It refuses to
+write inside a Git checkout, escapes all text, and shows **not recorded** for a missing field rather
+than inventing one. Re-run it whenever a packet changes; never edit the HTML.
+
+The inbox groups cases by who must act next: **Needs you** (any action owner containing "on-call"),
+**Waiting on others** (a state but no on-call action) and **In progress** (no disposition yet). Each
+row shows the title, state, filed tier and next action or step; detail opens on the case page.
+
+Report fields in the packet (all optional; the generator shows the gap):
+
+| Field | Renders as |
+|---|---|
+| `summary.title` | Page and row title, 2–5 words |
+| `summary.reported` | **What's reported**, first on the page |
+| `summary.answer`, `summary.state_note` | **Our answer**; short status under the decision |
+| `summary.tiles.{severity,confidence,release}` | Decision tiles |
+| `summary.highlights[]` | At most three bullets in the inbox row |
+| `summary.actions[]{action,detail,owner}` | **Needs action** table and inbox grouping |
+| `summary.claims[]{text,result}` | **Claims**, using the result tags above |
+| `summary.poa{ownership,fix_plan,fix_tracking,affected_software}` | **Plan of Action draft** with copy buttons; a missing field shows **needs human confirmation** |
+| `summary.open_questions[]{question,owner}`, `summary.why[]` | Collapsed sections (`why` capped at three) |
+| `progress{current_step,waiting_on}` | Nine-step tracker: intake, materials, routing, history, investigate, decide, fix, poa, closure. Fix is struck through for no-fix and duplicate |
+| `links{agent_spec,evidence}` | Links to the agent spec and evidence appendix |
