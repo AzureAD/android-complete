@@ -1447,7 +1447,8 @@ export function createReaderTools(application: () => Application, host: () => Re
                 for (const pinRoot of Object.keys(exec.sourcePins).sort()) {
                     const normPin = normalize(pinRoot);
                     if (receipts.has(normPin)) continue;
-                    if (isWithinPath(pinRoot, target) || isWithinPath(target, pinRoot)) {
+                    // Primary receipt already covers the containing checkout; only verify pinned descendants inside target.
+                    if (isWithinPath(target, pinRoot)) {
                         const nestedReceipt = await sourceReceipt(app.lifecycle, exec, pinRoot, featureId);
                         if (nestedReceipt) receipts.set(normalize(nestedReceipt.checkoutRoot), nestedReceipt);
                     }
@@ -1477,7 +1478,7 @@ export function createReaderTools(application: () => Application, host: () => Re
                 const deniedRoots = deniedOptionalReferenceRoots(app.lifecycle, pinnedRoots);
                 for (const receipt of afterOverlapping?.values() ?? []) {
                     const allowedPins = new Set([...pinnedRoots, receipt.checkoutRoot]);
-                    for (const gitlinkRoot of await unadmittedGitlinkRoots(receipt.checkoutRoot, receipt.revision, allowedPins)) {
+                    for (const gitlinkRoot of await unadmittedGitlinkRoots(receipt.checkoutRoot, receipt.currentPin, allowedPins)) {
                         deniedRoots.add(gitlinkRoot);
                     }
                 }

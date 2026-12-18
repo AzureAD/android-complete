@@ -1090,4 +1090,160 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
     assert.equal(parsedCommonExample.title, "Real Feature");
     assert.ok(parsedCommonExample.markdown.includes('{"title":"Sign-in","summary":"Started"}'));
     assert.ok(parsedCommonExample.markdown.includes("This payload is emitted"));
+
+    // 13. Non-allowlisted evidence status ("partial") and truncated status value both fail closed (never treated as verified)
+    const partialStatusEvidence = [
+        "## Inspected Files",
+        "Checked common only.",
+        "",
+        "```json",
+        '{"status":"partial","summary":"Could not inspect broker"}',
+        "```",
+    ].join("\n");
+    const parsedPartialEv = parseEvidenceOutput(partialStatusEvidence, [{ repository: "common", revision: revA }]);
+    assert.equal(parsedPartialEv.status, "blocked");
+    assert.ok(validateEvidence(parsedPartialEv).length > 0);
+
+    const truncatedStatusEvidence = [
+        "## Inspected Files",
+        "Checked common.",
+        "",
+        "```json",
+        '{"status":"blocked',
+        "```",
+    ].join("\n");
+    const parsedTruncatedStatusEv = parseEvidenceOutput(truncatedStatusEvidence, [{ repository: "common", revision: revA }]);
+    assert.equal(parsedTruncatedStatusEv.status, "blocked");
+    assert.ok(validateEvidence(parsedTruncatedStatusEv).length > 0);
+
+    // 14. Malformed property boundaries (unquoted key or missing colon) fail closed instead of swallowing findings
+    const unquotedKeyReview = '{"verdict":"GO","summary":"OK", findings:[{"severity":"blocking","issue":"Token leak"}]}';
+    const parsedUnquotedKey = parseReviewOutput(unquotedKeyReview);
+    assert.equal(parsedUnquotedKey.unparseable, true);
+    assert.equal(parsedUnquotedKey.verdict, "NO-GO");
+    assert.equal(parsedUnquotedKey.pass, false);
+
+    const missingColonReview = '{"verdict":"GO","summary":"OK", "findings" [{"severity":"blocking","issue":"Token leak"}]}';
+    const parsedMissingColon = parseReviewOutput(missingColonReview);
+    assert.equal(parsedMissingColon.unparseable, true);
+    assert.equal(parsedMissingColon.verdict, "NO-GO");
+    assert.equal(parsedMissingColon.pass, false);
+
+    // 15. Single-line array string containing quoted list `"on", "off", or "auto"` is NOT split into fabricated blocking findings
+    const quotedListSuggestionReview = [
+        "{",
+        '  "verdict": "GO",',
+        '  "summary": "Looks good.",',
+        '  "findings": ["[suggestion] Supports "on", "off", or "auto" values."]',
+        "}",
+    ].join("\n");
+    const parsedQuotedList = parseReviewOutput(quotedListSuggestionReview);
+    assert.equal(parsedQuotedList.unparseable, false);
+    assert.equal(parsedQuotedList.verdict, "GO");
+    assert.equal(parsedQuotedList.pass, true);
+    assert.equal(parsedQuotedList.findings.length, 1);
+    assert.equal(parsedQuotedList.findings[0].severity, "suggestion");
+
+    // 16. Metadata JSON followed by short trailing prose ("Thanks.") extracts metadata for evidence and design (and unwraps persisted objects)
+    const evidenceWithThanks = '{"status":"blocked","blockingReason":"Missing broker checkout"}\n\nThanks.';
+    const parsedEvThanks = parseEvidenceOutput(evidenceWithThanks, [{ repository: "broker", revision: revB }]);
+    assert.equal(parsedEvThanks.status, "blocked");
+    assert.match(parsedEvThanks.blockingReason, /Missing broker checkout/);
+
+    const designWithThanks = `${JSON.stringify(sampleDesignJson)}\n\nThanks.`;
+    const parsedDesignThanks = parseDesignOutput(designWithThanks);
+    assert.deepEqual(validateDesign(parsedDesignThanks), []);
+    assert.equal(parsedDesignThanks.title, sampleDesignJson.title);
+    assert.deepEqual(parsedDesignThanks.targetRepos, ["common", "broker"]);
+    assert.ok(validateDesign({ title: "T", summary: "ok", markdown: designWithThanks }).length > 0);
+
+    // 17. Wrapped JSON truncated after an inner object fails closed (both review and evidence)
+    const wrappedTruncatedInnerReview = 'Verdict: GO\n\n{"verdict":"NO-GO","findings":[{"issue":"Token leak"}]';
+    const parsedWrappedInnerReview = parseReviewOutput(wrappedTruncatedInnerReview);
+    assert.equal(parsedWrappedInnerReview.unparseable, true);
+    assert.equal(parsedWrappedInnerReview.verdict, "NO-GO");
+    assert.equal(parsedWrappedInnerReview.pass, false);
+
+    const wrappedTruncatedInnerEv = 'Evidence:\n\n{"status":"blocked","verifiedRepos":[{"repository":"common"}]';
+    const parsedWrappedInnerEv = parseEvidenceOutput(wrappedTruncatedInnerEv, [{ repository: "common", revision: revA }]);
+    assert.equal(parsedWrappedInnerEv.status, "blocked");
+    assert.ok(validateEvidence(parsedWrappedInnerEv).length > 0);
+
+    // 18. Unfenced review JSON after a fenced Kotlin block is reconciled conservatively with prose Verdict: GO
+    const proseKotlinAndUnfencedReview = [
+        "Verdict: GO",
+        "",
+        "```kotlin",
+        "val ok = true",
+        "```",
+        "",
+        JSON.stringify({
+            verdict: "NO-GO",
+            summary: "Unfenced blocking review.",
+            findings: [{ severity: "blocking", area: "Security", issue: "Missing flight gate.", recommendation: "Gate behind ECS." }],
+        }),
+    ].join("\n");
+    const parsedKotlinAndUnfenced = parseReviewOutput(proseKotlinAndUnfencedReview);
+    assert.equal(parsedKotlinAndUnfenced.unparseable, false);
+    assert.equal(parsedKotlinAndUnfenced.verdict, "NO-GO");
+    assert.equal(parsedKotlinAndUnfenced.pass, false);
+    assert.ok(parsedKotlinAndUnfenced.findings.some((f) => f.severity === "blocking" && /flight gate/i.test(f.issue)));
+
+    // 19. Inline fenced example {"pass":true} followed by prose does NOT bypass missing-verdict gate
+    const inlinePassExampleNoVerdict = [
+        "API response example:",
+        "",
+        "```json",
+        '{"pass": true}',
+        "```",
+        "",
+        "Confirm whether this contract needs versioning.",
+    ].join("\n");
+    const parsedInlinePassExample = parseReviewOutput(inlinePassExampleNoVerdict);
+    assert.equal(parsedInlinePassExample.unparseable, true);
+    assert.equal(parsedInlinePassExample.verdict, "NO-GO");
+    assert.equal(parsedInlinePassExample.pass, false);
+
+    // 20. Response truncated before first property colon (`{\n  "title"`) fails design validation
+    const truncatedBeforeColon = '{\n  "title"';
+    const parsedTruncatedBeforeColon = parseDesignOutput(truncatedBeforeColon, { title: "Stage 0" });
+    assert.equal(parsedTruncatedBeforeColon.markdown, "");
+    assert.ok(validateDesign(parsedTruncatedBeforeColon).length > 0);
+
+    // 21. Serialized review using `markdown` alias (`{"markdown":"Verdict: GO"}`) preserves its verdict
+    const parsedMarkdownAliasRaw = parseReviewOutput('{"markdown":"Verdict: GO"}');
+    assert.equal(parsedMarkdownAliasRaw.unparseable, false);
+    assert.equal(parsedMarkdownAliasRaw.verdict, "GO");
+    assert.equal(parsedMarkdownAliasRaw.pass, true);
+
+    const parsedMarkdownAliasFenced = parseReviewOutput('```json\n{"markdown":"Verdict: GO"}\n```');
+    assert.equal(parsedMarkdownAliasFenced.unparseable, false);
+    assert.equal(parsedMarkdownAliasFenced.verdict, "GO");
+    assert.equal(parsedMarkdownAliasFenced.pass, true);
+
+    // 22. `## Telemetry Metadata` heading is NOT treated as an explicit metadata marker
+    const telemetryMetadataHeadingDesign = [
+        "# Passkey Telemetry",
+        "",
+        "## Telemetry Metadata",
+        "```json",
+        '{"title":"Sign-in","summary":"Started"}',
+        "```",
+    ].join("\n");
+    const parsedTelemetryHeading = parseDesignOutput(telemetryMetadataHeadingDesign);
+    assert.deepEqual(validateDesign(parsedTelemetryHeading), []);
+    assert.equal(parsedTelemetryHeading.title, "Passkey Telemetry");
+    assert.ok(parsedTelemetryHeading.markdown.includes('{"title":"Sign-in","summary":"Started"}'));
+
+    // 23. Document consisting of `Event schema:` + trailing fenced `{"event":"start"}` (no trailing prose) stays valid
+    const trailingNonMetadataExample = [
+        "Event schema:",
+        "",
+        "```json",
+        '{"event":"start"}',
+        "```",
+    ].join("\n");
+    const parsedTrailingNonMeta = parseDesignOutput(trailingNonMetadataExample, { title: "Schema Doc" });
+    assert.deepEqual(validateDesign(parsedTrailingNonMeta), []);
+    assert.ok(parsedTrailingNonMeta.markdown.includes('{"event":"start"}'));
 });

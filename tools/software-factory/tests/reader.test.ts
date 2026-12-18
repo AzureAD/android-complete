@@ -1793,15 +1793,17 @@ test("directory view filters unadmitted gitlinks, workspace searches catch moved
                     getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
                     execute: async (call: Parameters<CopilotSession["rpc"]["tools"]["execute"]>[0]) => {
                         if (call.name === "view") return viewResponse;
+                        const searchRoot = String((call.arguments as Record<string, unknown>)?.paths || "").toLowerCase();
+                        const withinSearch = (filePath: string) => !searchRoot || filePath.toLowerCase().startsWith(searchRoot);
                         if (call.name === "glob") {
-                            return [trackedFile, hiddenAppFile, hiddenWalletFile, admittedNestedFile].join("\n");
+                            return [trackedFile, hiddenAppFile, hiddenWalletFile, admittedNestedFile].filter(withinSearch).join("\n");
                         }
                         return [
-                            `${trackedFile}:1:object TokenConstants`,
-                            `${hiddenAppFile}:1:object HiddenToken`,
-                            `${hiddenWalletFile}:1:object WalletSecretToken`,
-                            `${admittedNestedFile}:1:object AdmittedChildToken`,
-                        ].join("\n");
+                            [trackedFile, `${trackedFile}:1:object TokenConstants`],
+                            [hiddenAppFile, `${hiddenAppFile}:1:object HiddenToken`],
+                            [hiddenWalletFile, `${hiddenWalletFile}:1:object WalletSecretToken`],
+                            [admittedNestedFile, `${admittedNestedFile}:1:object AdmittedChildToken`],
+                        ].filter(([filePath]) => withinSearch(filePath!)).map(([, line]) => line!).join("\n");
                     },
                 },
             },
@@ -1829,12 +1831,89 @@ test("directory view filters unadmitted gitlinks, workspace searches catch moved
         assert.doesNotMatch(parentGrep, /WalletSecret\.kt|Hidden\.kt/);
         assert.match(parentGrep, /Omitted 2 matches/);
 
-        // 4. Moving an overlapping pinned checkout's HEAD (adding a new unadmitted gitlink) causes workspace-root search to fail with source_drift.
+        // 4. Unrelated edits in the ancestor workspace must NOT cause source_drift when searching inside an independently pinned child checkout.
+        writeFileSync(path.join(f.workspace, "README.md"), "Unrelated parent edit\n");
+        const childSearchAfterParentEdit = String(await searchTool.handler({ ...scope, path: path.join(auth, "PhoneFactor", "app"), pattern: "Token" }));
+        assert.match(childSearchAfterParentEdit, /TokenConstants\.kt/);
+        assert.doesNotMatch(childSearchAfterParentEdit, /HiddenToken/);
+        writeFileSync(path.join(f.workspace, "README.md"), "Workspace\n");
+
+        // 5. Moving an overlapping pinned checkout's HEAD (adding a new unadmitted gitlink) causes workspace-root search to fail with source_drift.
         git(auth, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},PhoneFactor/app/newly-added-link`);
         git(auth, "commit", "--quiet", "-m", "move HEAD after admission");
         await assert.rejects(
             () => searchTool.handler({ ...scope, path: f.workspace, pattern: "Token" }),
             (error: unknown) => error instanceof FactoryError && error.code === "source_drift",
         );
+
+        // 6. Attempted read while HEAD drifted to a commit without the gitlink must NOT poison the gitlink cache after HEAD is restored.
+        f.app.lifecycle.store.updateExecution(feature.id, execution.id, { status: "completed" });
+        const savedHead = git(auth, "rev-parse", "HEAD");
+        const cleanPins = await sourcePins(f.app.lifecycle);
+        const driftExec = f.app.lifecycle.begin(feature.id, "design", actor, cleanPins);
+        const driftScope = { featureId: feature.id, executionId: driftExec.id };
+        const driftSession = {
+            sessionId: driftExec.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async () => "object HiddenToken",
+                },
+            },
+        };
+        const driftRead = createReaderTools(() => f.app, () => driftSession).find((t) => t.name === "software_factory_read")!;
+        git(auth, "checkout", "--quiet", baseCommit);
+        await assert.rejects(
+            () => driftRead.handler({ ...driftScope, path: hiddenAppFile }),
+            (error: unknown) => error instanceof FactoryError && error.code === "source_drift",
+        );
+        git(auth, "checkout", "--quiet", savedHead);
+        await assert.rejects(
+            () => driftRead.handler({ ...driftScope, path: hiddenAppFile }),
+            (error: unknown) => error instanceof FactoryError && error.code === "worker_source_unpinned",
+        );
+
+        // 7. Newly staged 160000 gitlink in an admitted dirty snapshot is blocked on direct read and filtered from recursive searches.
+        f.app.lifecycle.store.updateExecution(feature.id, driftExec.id, { status: "completed" });
+        const stagedGitlink = "PhoneFactor/app/staged-sdk";
+        const stagedFile = path.join(auth, stagedGitlink, "StagedSecret.kt");
+        mkdirSync(path.dirname(stagedFile), { recursive: true });
+        writeFileSync(stagedFile, "object StagedSecretToken\n");
+        git(auth, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},${stagedGitlink}`);
+
+        const dirtyPins = await sourcePins(f.app.lifecycle);
+        const dirtyExec = f.app.lifecycle.begin(feature.id, "design", actor, dirtyPins);
+        const dirtyScope = { featureId: feature.id, executionId: dirtyExec.id };
+        const dirtySession = {
+            sessionId: dirtyExec.sessionId,
+            rpc: {
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                    execute: async (call: Parameters<CopilotSession["rpc"]["tools"]["execute"]>[0]) => {
+                        if (call.name === "grep") {
+                            return [
+                                `${trackedFile}:1:object TokenConstants`,
+                                `${stagedFile}:1:object StagedSecretToken`,
+                            ].join("\n");
+                        }
+                        return "object TokenConstants";
+                    },
+                },
+            },
+        };
+        const dirtyTools = createReaderTools(() => f.app, () => dirtySession);
+        const dirtyRead = dirtyTools.find((t) => t.name === "software_factory_read")!;
+        const dirtySearch = dirtyTools.find((t) => t.name === "software_factory_search")!;
+
+        await assert.rejects(
+            () => dirtyRead.handler({ ...dirtyScope, path: stagedFile }),
+            (error: unknown) => error instanceof FactoryError && error.code === "worker_source_unpinned",
+        );
+        const dirtySearchOut = String(await dirtySearch.handler({ ...dirtyScope, path: path.join(auth, "PhoneFactor", "app"), pattern: "Token" }));
+        assert.match(dirtySearchOut, /TokenConstants\.kt/);
+        assert.doesNotMatch(dirtySearchOut, /StagedSecretToken|staged-sdk/);
+        assert.match(dirtySearchOut, /Omitted 1 match/);
     } finally { f.cleanup(); }
 });
