@@ -80,7 +80,9 @@ class RouteCaseTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(packet["product"]["components"], ["broker", "common"])
         repos = {r["name"]: r for r in packet["product"]["repos"]}
-        self.assertEqual(repos["common"]["shipped_version"], "4.5.6 (in Authenticator)")
+        self.assertEqual(repos["common"]["shipped_version"], "4.5.6")
+        self.assertIsNone(repos["common"]["shipped_tag"])
+        self.assertEqual(packet["product"]["shipped"]["release_ref"], "working tree")
         self.assertEqual(repos["broker"]["branch"], "dev")
         self.assertEqual(packet["code_state"]["preflight"], "PASS")
         state = {r["name"]: r for r in packet["code_state"]["repos"]}
@@ -94,7 +96,22 @@ class RouteCaseTests(unittest.TestCase):
         matches = {r["id"]: r["match"] for r in packet["product"]["routing"]["identifiers"]}
         self.assertEqual(matches, {"com.example.lib.IRemote": "class", "com.example.app.ui": "package"})
         self.assertEqual(packet["product"]["components"], ["authenticator", "common"])
-        self.assertIsNone({r["name"]: r for r in packet["product"]["repos"]}["common"]["shipped_version"])
+        self.assertIsNone({r["name"]: r for r in packet["product"]["repos"]}["common"].get("shipped_version"))
+
+    def test_release_ref_pins_shipped_library_tags(self):
+        auth = self.root / "authenticator"
+        git(auth, "tag", "6.1.0")
+        (auth / "PhoneFactor" / "gradle.properties").write_text("broker_commonVersion=9.9.9\n", encoding="utf-8")
+        git(auth, "commit", "-qam", "bump on dev")
+        git(self.root / "common", "tag", "v4.5.6")
+        rc, packet, out = self.run_route({}, "com.example.lib.Widget", "--track", "authenticator",
+                                         "--release-ref", "6.1.0")
+        self.assertEqual(rc, 2, out)  # broker 1.2.3 has no tag in the fixture
+        libs = packet["product"]["shipped"]["libraries"]
+        self.assertEqual(libs["common"]["version"], "4.5.6")
+        self.assertEqual(libs["common"]["sha"], git(self.root / "common", "rev-parse", "HEAD"))
+        self.assertEqual({r["name"]: r for r in packet["product"]["repos"]}["common"]["shipped_tag"], "v4.5.6")
+        self.assertIn("broker 1.2.3", out)
 
     def test_pin_mismatch_and_drifted_remote_are_recorded(self):
         (self.root / "broker" / "common" / "x.txt").write_text("moved", encoding="utf-8")

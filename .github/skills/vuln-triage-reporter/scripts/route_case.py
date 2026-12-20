@@ -143,17 +143,34 @@ def resolve(ident, classes, packages):
     return {"id": ident, "match": "none", "repos": []}
 
 
-def shipped_versions(root, track):
+def read_properties(text):
+    values = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key.strip()] = value.strip()
+    return values
+
+
+def shipped_versions(root, track, release_ref=None):
+    """Library versions an Authenticator build ships, from `release_ref` (tag/branch) or the working tree."""
     if track != "authenticator":
         return {}
-    props = root / "authenticator" / "PhoneFactor" / "gradle.properties"
-    values = {}
-    if props.exists():
-        for line in props.read_text(encoding="utf-8", errors="replace").splitlines():
-            key, sep, value = line.partition("=")
-            if sep:
-                values[key.strip()] = value.strip()
-    return {repo: f"{values[key]} (in Authenticator)" for repo, key in AUTH_VERSION_KEYS.items() if key in values}
+    auth = root / "authenticator"
+    if release_ref:
+        text = git(auth, "show", f"{release_ref}:PhoneFactor/gradle.properties") or ""
+    else:
+        props = auth / "PhoneFactor" / "gradle.properties"
+        text = props.read_text(encoding="utf-8", errors="replace") if props.exists() else ""
+    values = read_properties(text)
+    return {repo: values[key] for repo, key in AUTH_VERSION_KEYS.items() if key in values}
+
+
+def shipped_pin(root, repo, version):
+    """Resolve a library version to its release tag and commit in our checkout (`v<version>`)."""
+    tag = f"v{version}"
+    sha = git(root / REPOS[repo][0], "rev-list", "-n", "1", tag)
+    return {"version": version, "tag": tag if sha else None, "sha": sha}
 
 
 def repo_state(root, name):
@@ -203,6 +220,7 @@ def main():
     ap.add_argument("--identifier", action="append", default=[])
     ap.add_argument("--track", choices=sorted(TRACKS))
     ap.add_argument("--root", default=r"C:\src\android-complete")
+    ap.add_argument("--release-ref", help="Authenticator release tag/branch to read shipped library versions from")
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--skip-fetch", action="store_true", help="pass --skip-fetch to preflight")
     group.add_argument("--preflight-json", help="use a saved `preflight.py --json` result")
@@ -242,12 +260,26 @@ def main():
         asks.append("product.repos: no identifier in the submission resolves to our code; add one with "
                     "--identifier or route by hand")
     else:
-        versions = shipped_versions(root, track)
         if args.refresh or not product.get("components"):
             product["components"] = repos
         if args.refresh or not product.get("repos"):
-            product["repos"] = [{"name": r, "branch": git(root / REPOS[r][0], "rev-parse", "--abbrev-ref", "HEAD"),
-                                 "shipped_version": versions.get(r)} for r in repos]
+            product["repos"] = [{"name": r, "branch": git(root / REPOS[r][0], "rev-parse", "--abbrev-ref", "HEAD")}
+                                for r in repos]
+
+    versions = shipped_versions(root, track, args.release_ref)
+    if versions:
+        shipped = {repo: shipped_pin(root, repo, v) for repo, v in versions.items()}
+        product["shipped"] = {"release_ref": args.release_ref or "working tree", "libraries": shipped}
+        for entry in product.get("repos") or []:
+            pin = shipped.get(entry.get("name"))
+            if pin:
+                entry.update(shipped_version=pin["version"], shipped_tag=pin["tag"], shipped_sha=pin["sha"])
+        missing = [f"{repo} {pin['version']}" for repo, pin in shipped.items() if not pin["sha"]]
+        if missing and args.release_ref:
+            asks.append("product.shipped: no release tag in our checkout for " + ", ".join(missing)
+                        + "; fetch tags or review the shipped code by hand")
+    elif track == "authenticator" and args.release_ref:
+        asks.append(f"product.shipped: cannot read shipped library versions at {args.release_ref}")
 
     routed = [r.get("name") for r in product.get("repos") or [] if r.get("name") in REPOS]
     if routed:

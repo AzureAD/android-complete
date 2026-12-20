@@ -21,7 +21,7 @@ asking piecemeal.
 |---|---|---|---|
 | `case` | `icm_id`, `msrc_case_id`, `severity`, `filed_tier`, `created`, `due`, `owning_team`, `linked_icms` | `icm_id`, `severity`, `filed_tier`, `created`, `owning_team` | IcM |
 | `submission` | `claims[]` (`id` per researcher sub-claim), `affected_version`, `poc_source_available`, `bundle_ref` | `claims`, `affected_version` | MSRC bundle intake ([msrc-bundle-intake.md](msrc-bundle-intake.md)) |
-| `product` | `track` (`authenticator` \| `broker`; broker = Broker/Common/MSAL), `components[]`, `entry_point`, `repos[]` (`name`, `branch`, `shipped_version`) | `track`, `components`, `repos` | Submission + code |
+| `product` | `track` (`authenticator` \| `broker`; broker = Broker/Common/MSAL), `components[]`, `entry_point`, `repos[]` (`name`, `branch`, `shipped_version`, `shipped_tag`, `shipped_sha`), `shipped` (`release_ref`, `libraries`) | `track`, `components`, `repos` | Submission + code |
 | `code_state` | `preflight` (`PASS`/`FAIL`), `repos[]` (`name`, `head_sha`, `remote_ok`, `pins_consistent`) | `preflight` = PASS; `repos` non-empty, each with `head_sha` and `remote_ok` = `pins_consistent` = true | `scripts/preflight.py` |
 | `shipping` | `in_current_release` (true/false/null), `fixed_in_version`, `evidence_ref` | warn if unknown | Release branches/tags |
 | `history` | `searched`, `candidates[]` (`icm_id`, `similarity`, `proven_same_root_cause`, `evidence_ref`) | `searched` = true | Step 1.5, historical inventory |
@@ -45,9 +45,13 @@ and `code_state` from evidence instead of by hand:
   lookup is kept in `product.routing` with its path. Identifiers that match nothing (often the
   researcher's own PoC package) or several repos are listed as `unresolved`; nothing routed = BLOCKED.
 - **Track** comes from the IcM's product and is never inferred from code. Authenticator ships Broker,
-  Common and MSAL as libraries, so on the Authenticator track `repos[].shipped_version` records the
-  versions pinned in `PhoneFactor/gradle.properties`. A fix in those repos reaches users only through
-  that pin.
+  Common and MSAL as libraries pinned in `PhoneFactor/gradle.properties`; a fix in those repos reaches
+  users only through that pin. Pass `--release-ref <Authenticator release tag>` to read the pins at the
+  release under review: `product.shipped` then records each library's version, release tag (`v<version>`)
+  and commit, and every routed repo gets `shipped_version`, `shipped_tag` and `shipped_sha`. Review the
+  code at `shipped_sha`, not at the checkout's branch head. A pin with no matching tag in our checkout is
+  BLOCKED with an ask. Without `--release-ref` the working tree's pins are recorded, unresolved tags are
+  left as null, and the result is a lead only.
 - **Code state.** `code_state.preflight` is the `preflight.py` result (`--skip-fetch`, or a saved
   `--preflight-json`); each routed repo records `head_sha`, `branch`, `remote_ok` (origin is the
   canonical repo) and `pins_consistent` (nested checkouts the repo builds against match its gitlinks).
