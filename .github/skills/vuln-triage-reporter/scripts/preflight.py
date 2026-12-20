@@ -405,7 +405,8 @@ def check_workspace(rep: Report):
 
 def main():
     ap = argparse.ArgumentParser(description="Preflight gate for vuln-triage-reporter.")
-    ap.add_argument("--root", default=r"C:\src\android-complete")
+    ap.add_argument("--root", default=os.environ.get("VULN_TRIAGE_SOURCE_ROOT", r"C:\src\android-complete"),
+                    help="source checkout root (default: $VULN_TRIAGE_SOURCE_ROOT, else C:\\src\\android-complete)")
     ap.add_argument(
         "--ests",
         default=os.environ.get("ESTS_ROOT", r"C:\src\ESTS-Main"),
@@ -433,6 +434,7 @@ def main():
         check_app_freshness(root, rep)
     check_ests(ests, rep)
     check_workspace(rep)
+    rep.add("PASS", f"source root: {root.resolve()}")
 
     if args.json:
         print(json.dumps(rep.items, indent=2))

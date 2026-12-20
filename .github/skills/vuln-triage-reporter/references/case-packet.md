@@ -58,7 +58,11 @@ and `code_state` from evidence instead of by hand:
 
 Existing `components`/`repos` are kept unless `--refresh` is given. Run it in a dedicated checkout on
 each repo's default branch: a shared checkout parked on feature branches routes correctly but its
-freshness check fails, by design.
+freshness check fails, by design. For a dedicated triage checkout, set `VULN_TRIAGE_SOURCE_ROOT` to its
+root once per session so every `preflight.py` and `route_case.py` call uses it; both default to
+`C:\src\android-complete` otherwise, and preflight reports the root it checked. `--release-ref` works on
+either track (Broker-track cases still reach Authenticator users through its pins), and the
+Authenticator remote is accepted in both its `msazure.visualstudio.com` and `dev.azure.com` forms.
 
 ## Terminal states (`disposition.state`)
 

@@ -42,6 +42,8 @@ REPOS = {
                                         "DefaultCollection/One/_git/AD-MFA-phonefactor-phoneApp-android")),
     **{name: (name, remote) for name, remote in preflight.EXPECTED_REMOTES.items()},
 }
+# Equivalent canonical remotes (the Azure DevOps repo is served under both URL forms).
+ALT_REMOTES = {"authenticator": [("dev.azure.com", "msazure/One/_git/AD-MFA-phonefactor-phoneApp-android")]}
 # Nested checkouts each parent builds against (parent repo -> nested dirs). Indexing skips them.
 NESTED = {"broker": ["common"], "msal": ["common"]}
 # Versions the Authenticator app ships, from PhoneFactor/gradle.properties (Broker = ad-accounts).
@@ -153,8 +155,12 @@ def read_properties(text):
 
 
 def shipped_versions(root, track, release_ref=None):
-    """Library versions an Authenticator build ships, from `release_ref` (tag/branch) or the working tree."""
-    if track != "authenticator":
+    """Library versions an Authenticator build ships, from `release_ref` (tag/branch) or the working tree.
+
+    An explicit release ref applies on either track: Broker-track (MSAL/Common) cases still reach
+    Authenticator users through these pins. Without one, only the Authenticator track reads them.
+    """
+    if track != "authenticator" and not release_ref:
         return {}
     auth = root / "authenticator"
     if release_ref:
@@ -179,7 +185,8 @@ def repo_state(root, name):
     state = {"name": name, "head_sha": git(repo_dir, "rev-parse", "HEAD"),
              "branch": git(repo_dir, "rev-parse", "--abbrev-ref", "HEAD")}
     url = git(repo_dir, "remote", "get-url", "origin")
-    state["remote_ok"] = bool(url) and preflight._remote_matches(url, host, slug)
+    state["remote_ok"] = bool(url) and any(preflight._remote_matches(url, h, s)
+                                           for h, s in [(host, slug), *ALT_REMOTES.get(name, [])])
     pins_ok = True
     for nested in NESTED.get(name, []):
         if not (repo_dir / nested).exists():
@@ -219,7 +226,8 @@ def main():
     ap.add_argument("--text", action="append", default=[], help="submission text file or materials dir")
     ap.add_argument("--identifier", action="append", default=[])
     ap.add_argument("--track", choices=sorted(TRACKS))
-    ap.add_argument("--root", default=r"C:\src\android-complete")
+    ap.add_argument("--root", default=os.environ.get("VULN_TRIAGE_SOURCE_ROOT", r"C:\src\android-complete"),
+                    help="source checkout root (default: $VULN_TRIAGE_SOURCE_ROOT, else C:\\src\\android-complete)")
     ap.add_argument("--release-ref", help="Authenticator release tag/branch to read shipped library versions from")
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--skip-fetch", action="store_true", help="pass --skip-fetch to preflight")
@@ -278,7 +286,7 @@ def main():
         if missing and args.release_ref:
             asks.append("product.shipped: no release tag in our checkout for " + ", ".join(missing)
                         + "; fetch tags or review the shipped code by hand")
-    elif track == "authenticator" and args.release_ref:
+    elif args.release_ref:
         asks.append(f"product.shipped: cannot read shipped library versions at {args.release_ref}")
 
     routed = [r.get("name") for r in product.get("repos") or [] if r.get("name") in REPOS]

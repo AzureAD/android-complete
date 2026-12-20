@@ -113,6 +113,19 @@ class RouteCaseTests(unittest.TestCase):
         self.assertEqual({r["name"]: r for r in packet["product"]["repos"]}["common"]["shipped_tag"], "v4.5.6")
         self.assertIn("broker 1.2.3", out)
 
+    def test_release_ref_applies_on_broker_track_and_accepts_dev_azure_remote(self):
+        auth = self.root / "authenticator"
+        git(auth, "tag", "6.1.0")
+        git(auth, "remote", "set-url", "origin",
+            "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android")
+        git(self.root / "common", "tag", "v4.5.6")
+        rc, packet, out = self.run_route({}, "com.example.lib.Widget com.example.app.MainScreen",
+                                         "--track", "broker", "--release-ref", "6.1.0")
+        self.assertEqual(packet["product"]["track"], "broker")
+        self.assertEqual(packet["product"]["shipped"]["libraries"]["common"]["tag"], "v4.5.6")
+        state = {r["name"]: r for r in packet["code_state"]["repos"]}
+        self.assertTrue(state["authenticator"]["remote_ok"], out)
+
     def test_pin_mismatch_and_drifted_remote_are_recorded(self):
         (self.root / "broker" / "common" / "x.txt").write_text("moved", encoding="utf-8")
         git(self.root / "broker" / "common", "commit", "-q", "-am", "move")
