@@ -370,10 +370,13 @@ def canonical_repo(component):
 def compute_assignment(our_tier, component, disposition=""):
     """Gate 0 disposition. Prefers the report's explicit **Disposition:**/**Assignment:** field when present,
     falling back to the tier text. Returns one of:
-    'Won't-Fix (Already-Covered)' | "Won't-Fix (Fixed-Since-Filed)" | 'Not-Fixable (By-Design)' | 'Keep'."""
+    'Won't-Fix (Already-Covered)' | "Won't-Fix (Fixed-Since-Filed)" | 'Not-Fixable (By-Design)' |
+    'Not a Vulnerability' | 'Keep'."""
     d = (disposition or "").strip().lower()
     t = (our_tier or "").strip().lower()
     hay = d + " " + t
+    if "not a vulnerability" in hay:
+        return "Not a Vulnerability"
     if ("fixed-since-filed" in hay) or ("fixed since filed" in hay):
         return "Won't-Fix (Fixed-Since-Filed)"
     if ("not-fixable" in hay) or ("not fixable" in hay) or ("by-design" in hay) or ("by design" in hay):

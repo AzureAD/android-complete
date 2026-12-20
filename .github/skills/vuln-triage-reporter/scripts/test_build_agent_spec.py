@@ -119,12 +119,22 @@ class AgentSpecTests(unittest.TestCase):
 
     def test_closed_out_findings_remain_closed(self):
         for disposition in ("Won't-Fix (Already-Covered)", "Won't-Fix (Fixed-Since-Filed)",
-                            "Not-Fixable (By-Design)"):
+                            "Not-Fixable (By-Design)", "Not a Vulnerability"):
             with self.subTest(disposition=disposition):
                 output = self.generate(REPORT.replace("Disposition:** Keep",
                                                      f"Disposition:** {disposition}"))
                 self.assertIn('status: "closed-out (no fix)"', output)
                 self.assertIn("blocked_on: []", output)
+
+    def test_non_security_disposition_is_neither_covered_nor_kept(self):
+        from build_research_pages import compute_assignment
+        from rollup import derive_assignment
+
+        disposition = "Not a Vulnerability"
+        self.assertEqual(disposition, compute_assignment(disposition, "MSAL", disposition))
+        self.assertEqual(disposition, derive_assignment(disposition, assignment=disposition))
+        self.assertIn('status: "closed-out (no fix)"', self.generate(
+            REPORT.replace("Disposition:** Keep", f"Disposition:** {disposition}")))
 
     def test_new_report_scaffold_preserves_assessment_and_evidence_gates(self):
         with tempfile.TemporaryDirectory() as directory:

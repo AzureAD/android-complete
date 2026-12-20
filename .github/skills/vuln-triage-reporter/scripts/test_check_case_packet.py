@@ -31,6 +31,13 @@ READY_PACKET = {
     "summary": {"reported": "A local app could reach an internal screen.",
                 "answer": "Fix it; the gap is confirmed in source.",
                 "actions": [{"action": "Review the PR", "owner": "reviewers"}]},
+    "investigation": {
+        "rungs": {r: {"status": "done", "ref": f"notes.md#{r}"} for r in (
+            "bundle", "shipped_client_code", "service_source", "documented_contract", "standards",
+            "history", "telemetry", "own_check", "challenger")},
+        "claims": {c: {"verdict": "not-vulnerable", "confidence": "high", "deciding_evidence": "notes.md#c"}
+                   for c in ("C1", "C2")},
+        "explainer": {"summary": ["Plain answer."], "terms": [], "attack_walkthrough": "No step works."}},
 }
 
 
@@ -129,6 +136,39 @@ class CasePacketTests(unittest.TestCase):
         _, out = self.run_check(p, "--closure")
         self.assertTrue(any(a.startswith("summary.reported") for a in out["asks"]))
         self.assertTrue(any("summary.actions[1]" in a for a in out["asks"]))
+
+    def test_closure_needs_exhausted_ladder_and_explainer(self):
+        p = self.packet(state="no-fix", claims={"C1": "no-fix", "C2": "no-fix"},
+                        evidence_refs=["ref"], rationale_ref="ref")
+        inv = p.pop("investigation")
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any(a.startswith("investigation:") for a in out["asks"]))
+
+        p["investigation"] = inv
+        inv["rungs"]["service_source"] = {"status": "unavailable"}
+        del inv["rungs"]["telemetry"]
+        inv["explainer"]["summary"] = ["line"] * 6
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any("rungs.service_source: say why" in a for a in out["asks"]))
+        self.assertTrue(any("rungs.telemetry: work this rung" in a for a in out["asks"]))
+        self.assertTrue(any("explainer.summary" in a for a in out["asks"]))
+
+    def test_open_claim_needs_precise_next_step(self):
+        p = self.packet(state="no-fix", claims={"C1": "no-fix", "C2": "no-fix"},
+                        evidence_refs=["ref"], rationale_ref="ref")
+        for c in p["investigation"]["claims"].values():
+            c.update(verdict="undetermined", confidence="low", would_change="service log",
+                     next_step={"fact": "route used", "system": "token service", "owner": "service owner"})
+        _, out = self.run_check(p, "--closure")
+        self.assertTrue(any("give question, if_yes, if_no" in a for a in out["asks"]))
+        self.assertTrue(any("every claim is undetermined" in a for a in out["asks"]))
+
+        p["disposition"] = {"state": "blocked", "missing_input": "route used", "owner": "service owner",
+                            "partial_evidence_ref": "notes.md"}
+        for c in p["investigation"]["claims"].values():
+            c["next_step"].update(question="Which route served request X?", if_yes="vulnerable",
+                                  if_no="not-vulnerable")
+        self.assertEqual(self.run_check(p, "--closure")[0], 0)
 
     def test_blocked_is_never_a_resolution(self):
         p = self.packet(state="blocked", missing_input="x", owner="y", partial_evidence_ref="z")

@@ -231,7 +231,8 @@ def main():
 
         a_l = assignment.lower()
         is_closed = ("already-covered" in a_l or "already covered" in a_l or "won't" in a_l
-                     or "wont" in a_l or "not-fixable" in a_l or "not fixable" in a_l)
+                     or "wont" in a_l or "not-fixable" in a_l or "not fixable" in a_l
+                     or a_l == "not a vulnerability")
         if is_closed:
             status = "closed-out (no fix)"
             blockers = []

@@ -30,6 +30,7 @@ asking piecemeal.
 | `tracking` | `parent_feature`, `work_item`, `existing_prs[]` | warn if no `work_item` (required at closure for `fix`) | ADO |
 | `ownership` | `pr_reviewers[]`, `escalation_contact` | `escalation_contact` | Team config |
 | `summary` | `reported` (plain, no repro steps), `answer`, `actions[]` (`action`, `owner`) | closure check only | The run; feeds the case page |
+| `investigation` | `rungs` (evidence ladder), `claims` (verdict, confidence, deciding evidence, next step), `explainer` | closure check only; required unless the case is blocked before analysis | [investigation-completeness.md](investigation-completeness.md) |
 | `disposition` | see below | closure check only | The run |
 
 A **multi-component** case is one packet with several `components`; roll-ups count it once.

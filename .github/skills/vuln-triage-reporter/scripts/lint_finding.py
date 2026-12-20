@@ -143,7 +143,8 @@ def lint(path):
         if re.search(r"^\*\*Assignment:\*\*", text, re.MULTILINE):
             issues.append((REQ, "uses the retired '**Assignment:**' field — rename it to "
                                 "'**Disposition:**' (Keep | Won't-Fix (Already-Covered) | "
-                                "Won't-Fix (Fixed-Since-Filed) | Not-Fixable (By-Design))"))
+                                "Won't-Fix (Fixed-Since-Filed) | Not-Fixable (By-Design) | "
+                                "Not a Vulnerability)"))
         else:
             issues.append((REQ, "missing '**Disposition:**' — the Gate 0 outcome drives the master-report "
                                 "row and the HTML tile"))

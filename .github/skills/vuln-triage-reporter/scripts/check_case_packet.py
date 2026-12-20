@@ -23,6 +23,12 @@ SCHEMA_VERSION = 1
 TRACKS = {"authenticator", "broker"}
 TERMINAL_STATES = {"fix", "no-fix", "duplicate", "blocked"}
 CLAIM_OUTCOMES = {"fix", "no-fix", "duplicate", "out-of-scope"}
+RUNGS = ("bundle", "shipped_client_code", "service_source", "documented_contract", "standards", "history",
+         "telemetry", "own_check", "challenger")
+RUNG_STATUSES = {"done", "not-applicable", "unavailable"}
+VERDICTS = {"vulnerable", "not-vulnerable", "likely-not", "undetermined"}
+CONFIDENCE = {"high", "medium", "low"}
+NEXT_STEP_FIELDS = ("fact", "system", "owner", "question", "if_yes", "if_no")
 
 # (dotted path, ask shown to the human when missing). Order = order of the asks.
 READINESS_FIELDS = [
@@ -130,6 +136,63 @@ def check_readiness(packet):
     return asks, warnings
 
 
+def check_investigation(packet, ids, state, asks):
+    """Evidence ladder, per-claim verdicts and explainer pack (references/investigation-completeness.md)."""
+    if not check_shape(packet, "investigation", dict, asks):
+        return
+    rungs = get(packet, "investigation.rungs")
+    rungs = rungs if isinstance(rungs, dict) else {}
+    for rung in RUNGS:
+        entry = rungs.get(rung)
+        status = entry.get("status") if isinstance(entry, dict) else None
+        if status not in RUNG_STATUSES:
+            asks.append(f"investigation.rungs.{rung}: work this rung and record a status in {sorted(RUNG_STATUSES)}")
+        elif status == "done" and missing(entry.get("ref")):
+            asks.append(f"investigation.rungs.{rung}: a done rung needs an evidence ref")
+        elif status != "done" and missing(entry.get("reason")):
+            asks.append(f"investigation.rungs.{rung}: say why it is {status} (what was tried, who controls access)")
+
+    claims = get(packet, "investigation.claims")
+    claims = claims if isinstance(claims, dict) else {}
+    verdicts = []
+    for cid in ids:
+        c = claims.get(cid)
+        if not isinstance(c, dict) or c.get("verdict") not in VERDICTS:
+            asks.append(f"investigation.claims[{cid}].verdict: one of {sorted(VERDICTS)}")
+            continue
+        verdict, confidence = c["verdict"], c.get("confidence")
+        verdicts.append(verdict)
+        if confidence not in CONFIDENCE:
+            asks.append(f"investigation.claims[{cid}].confidence: one of {sorted(CONFIDENCE)}")
+        if missing(c.get("deciding_evidence")):
+            asks.append(f"investigation.claims[{cid}].deciding_evidence: reference the evidence that decides it")
+        if confidence != "high" and missing(c.get("would_change")):
+            asks.append(f"investigation.claims[{cid}].would_change: the single fact that would change the verdict")
+        if verdict == "undetermined" or (verdict == "likely-not" and confidence == "low"):
+            step = c.get("next_step") if isinstance(c.get("next_step"), dict) else {}
+            gaps = [f for f in NEXT_STEP_FIELDS if missing(step.get(f))]
+            if gaps:
+                asks.append(f"investigation.claims[{cid}].next_step: the claim is still open; give "
+                            f"{', '.join(gaps)}")
+    if verdicts and all(v == "undetermined" for v in verdicts) and state != "blocked":
+        asks.append(f"disposition.state: every claim is undetermined, so '{state}' cannot close the case "
+                    "(use blocked)")
+    if state == "no-fix" and "vulnerable" in verdicts:
+        asks.append("disposition.state: a claim is vulnerable; no-fix needs a separate, evidenced rationale "
+                    "(already fixed, or accepted risk) recorded as the claim outcome")
+
+    explainer = get(packet, "investigation.explainer")
+    explainer = explainer if isinstance(explainer, dict) else {}
+    summary = explainer.get("summary")
+    if (not isinstance(summary, list) or not 1 <= len(summary) <= 5
+            or any(missing(s) or not isinstance(s, str) for s in summary)):
+        asks.append("investigation.explainer.summary: one to five plain lines a manager can forward")
+    if not isinstance(explainer.get("terms"), list):
+        asks.append("investigation.explainer.terms: plain definitions of the terms used (may be empty)")
+    if missing(explainer.get("attack_walkthrough")):
+        asks.append("investigation.explainer.attack_walkthrough: the attack step by step, or why no step works")
+
+
 def check_closure(packet):
     asks, warnings = [], []
     if not check_shape(packet, "disposition", dict, asks):
@@ -148,6 +211,8 @@ def check_closure(packet):
                            ("partial_evidence_ref", "where the partial evidence is stored")):
             if missing(disp.get(field)):
                 asks.append(f"disposition.{field}: {ask}")
+        if get(packet, "investigation") is not None:
+            check_investigation(packet, claim_ids(packet, asks), state, asks)
         warnings.append("blocked is not a resolution: the case stays open and is not counted as closed")
         return asks, warnings
 
@@ -171,6 +236,11 @@ def check_closure(packet):
         claim_outcomes.append(outcome)
     if missing(disp.get("evidence_refs")):
         asks.append("disposition.evidence_refs: link the evidence behind the decision")
+    if get(packet, "investigation") is None:
+        asks.append("investigation: record the evidence ladder, per-claim verdicts and explainer pack "
+                    "(references/investigation-completeness.md)")
+    else:
+        check_investigation(packet, ids, state, asks)
     if state != "fix" and "fix" in claim_outcomes:
         asks.append(f"disposition.state: a claim needs a fix, so '{state}' cannot close the case "
                     "(use fix, or blocked)")

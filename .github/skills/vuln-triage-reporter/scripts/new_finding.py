@@ -59,7 +59,7 @@ SKELETON = """\
 **Verdict:** TODO — AGREE | DOWN-CLASSIFY | UP-CLASSIFY | RE-ROOTED
 **Confidence:** TODO — High | Medium | Low
 **IcM Severity:** TODO — Sev2 | Sev2.5 | Sev3 | Sev4
-**Disposition:** TODO — Keep | Won't-Fix (Already-Covered) | Won't-Fix (Fixed-Since-Filed) | Not-Fixable (By-Design)
+**Disposition:** TODO — Keep | Won't-Fix (Already-Covered) | Won't-Fix (Fixed-Since-Filed) | Not-Fixable (By-Design) | Not a Vulnerability
 **Shipped-release exposure:** TODO — did any SHIPPED release lack the control? Name the first release
 containing it and the last release without it, or "N/A (not a fixed-since-filed finding)". This is what
 decides whether a customer/SIR response is owed.

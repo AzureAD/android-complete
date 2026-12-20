@@ -45,8 +45,11 @@ def canonical_repo(component):
 def derive_assignment(our_tier, icm_sev="", component="", assignment=""):
     """Gate 0 disposition. Prefers an explicit `assignment`/`disposition` column when the CSV carries one
     (build_master_report.py emits it), falling back to the tier text for hand-written CSVs. Returns:
-    'Won't-Fix (Already-Covered)' | "Won't-Fix (Fixed-Since-Filed)" | 'Not-Fixable (By-Design)' | 'Keep'."""
+    'Won't-Fix (Already-Covered)' | "Won't-Fix (Fixed-Since-Filed)" | 'Not-Fixable (By-Design)' |
+    'Not a Vulnerability' | 'Keep'."""
     hay = ((assignment or "") + " " + (our_tier or "")).strip().lower()
+    if "not a vulnerability" in hay:
+        return "Not a Vulnerability"
     if ("fixed-since-filed" in hay) or ("fixed since filed" in hay):
         return "Won't-Fix (Fixed-Since-Filed)"
     if ("not-fixable" in hay) or ("not fixable" in hay) or ("by-design" in hay) or ("by design" in hay):
@@ -170,6 +173,7 @@ def main():
     covered = [r for r in rows if "already-covered" in _asn(r)]
     fixed_since = [r for r in rows if "fixed-since-filed" in _asn(r)]
     not_fixable = [r for r in rows if "not-fixable" in _asn(r)]
+    not_security = [r for r in rows if _asn(r) == "not a vulnerability"]
     keep = [r for r in rows if _asn(r) == "keep"]
 
     eng_days_keep = sum(float(r.get("eng_days", 0) or 0) for r in keep if (r.get("eng_days") or "").strip())
@@ -202,6 +206,14 @@ def main():
     else:
         emit("_None this period._")
 
+    emit(f"\n## Not a Vulnerability  ·  {len(not_security)} finding(s)  ·  0 security eng-days\n")
+    emit("> The observed behavior does not meet the security bug bar. Preserve any reliability issue "
+         "as a separate product decision; do not describe it as already covered.\n")
+    if not_security:
+        print_table(not_security)
+    else:
+        emit("_None this period._")
+
     emit(f"\n## Kept — needs remediation  ·  {len(keep)} finding(s), ~{eng_days_keep:g} eng-days\n")
     if keep:
         print_table(keep)
@@ -213,8 +225,8 @@ def main():
     else:
         emit("_None._")
 
-    emit("\n> The four sections above ARE the action split: **Already Covered**, **Fixed Since Filed** and "
-         "**Not-Fixable** all close out (no change shipped, but each needs a *different* reply to the "
+    emit("\n> The five sections above ARE the action split: **Already Covered**, **Fixed Since Filed**, "
+         "**Not-Fixable**, and **Not a Vulnerability** close out (no security change shipped; each needs its own reply to the "
          "security team), while **Kept** = we own it and solution it. External-validation "
          "gating (server/downstream we can't statically verify) is flagged per-finding in the HTML report's "
          "⚗ signal.")

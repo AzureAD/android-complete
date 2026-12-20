@@ -606,12 +606,17 @@ machine-checked gates and ends in exactly one terminal state: **fix**, **no-fix*
 1. Build the case packet and run `scripts/check_case_packet.py`. BLOCKED = stop with its asks, in one
    message ([references/case-packet.md](references/case-packet.md)).
 2. Run Steps 1.5 → 4 as usual, recording the outcome per claim. Similarity to a past case is a lead;
-   a duplicate needs the same root cause proven on current code.
+   a duplicate needs the same root cause proven on current code. **Exhaust before stopping:** work
+   every rung of the evidence ladder in
+   [references/investigation-completeness.md](references/investigation-completeness.md) and record a
+   verdict per claim. Low confidence is never a reason to hand back; an open claim hands back one
+   precise next step (fact, system, owner, ready-to-send question, and the verdict for each answer).
 3. For **fix**, follow Step 4.6/4.7 under the pre-declared fix policy in
    [references/remediation-execution.md](references/remediation-execution.md), which authorizes up to
    a draft PR only.
 4. Run `check_case_packet.py --closure`, then write the closure package
-   ([references/closure-package.md](references/closure-package.md)). The run never resolves the IcM.
+   ([references/closure-package.md](references/closure-package.md)), leading with the explainer pack
+   (five-line summary, plain terms, attack walkthrough). The run never resolves the IcM.
 
 The intake confirmation ("Go?") is still required once at the start. Uncertainty at any gate means
 Blocked, not a guess.
@@ -936,6 +941,11 @@ Collapsing these is how a run produces the wrong recommendation. Each demands so
 | **Fixed since filed** | Accurate when filed; the control shipped **after** the filing date | Close as `Won't-Fix (Fixed-Since-Filed)`. **Name the first release containing the control**, and answer the release-exposure question below |
 | **Not fixable by us** | A real weakness that **no client-side change can close** (protocol/platform constraint) | Close as `Not-Fixable (By-Design)`; ask MSRC to withdraw. Cite the standard — see [references/protocol-constraints.md](references/protocol-constraints.md) |
 
+These are coverage/fix-state outcomes, not a substitute for the security bug-bar decision. A real
+crash or other robustness defect can fall below that bar: use **`Not a Vulnerability`** when its
+demonstrated impact does not establish a security issue. Preserve the observed defect and the
+remaining uncertainty; never label it `Already-Covered` without an actual covering control.
+
 > 🛑 **ALWAYS record the existing work, even when the verdict is "not covered."** "No control on the
 > shipping branch" and "the fix is written, reviewed and sitting on `dev` waiting for a train" are the
 > **same Gate-0 outcome but completely different asks** — one needs an engineer to design a fix, the other
@@ -1031,6 +1041,8 @@ Then set the **Disposition** (only for findings that survive Gate 0):
 - **`Not-Fixable (By-Design)`** — a real weakness no client-side change can close. Cite the standard and the
   compensating control we implement instead; ask MSRC to withdraw the sub-claim.
   See [references/protocol-constraints.md](references/protocol-constraints.md).
+- **`Not a Vulnerability`** — the observed behavior does not meet the security bug bar; record any
+  product-reliability follow-up separately without asserting that the behavior is already covered.
 - **`Keep`** — assess the remaining risk and record the decision; enter Step 4.5 only when remediation
   planning was requested. An open finding is not automatic permission to write a fix.
 
@@ -1424,6 +1436,7 @@ an exploit path" is not evidence — show the control, or show the searches prov
 | **🛑 GATE 0: sink already neutralized by an existing control (cited `file:line` on the shipping ref)** | `Won't-Fix (Already-Covered)` | **Close it out — no fix.** The safest outcome; a redundant change only adds regression risk. Recommend Won't-Fix/down-classify to the IcM, citing the covering control. |
 | **Accurate when filed; control shipped after the filing date** | `Won't-Fix (Fixed-Since-Filed)` | Close, naming the first release containing the control — **and** answer whether any shipped release lacked it. |
 | **No client-side change can close it (protocol/platform constraint)** | `Not-Fixable (By-Design)` | Cite the standard + the compensating control we implement instead; ask MSRC to withdraw. |
+| **Real behavior, but no demonstrated security impact meeting the bug bar** | `Not a Vulnerability` | Agree with the security disposition; retain any robustness issue as a separate product decision. Do not call it already covered. |
 | **Fix exists on a branch but not on the release** | `Keep` | Verify live PR/ref state and owner intent first. Unmerged work is a candidate, not an accepted solution; record approval before recommending reuse/landing. |
 | **Landed then reverted** | `Keep` | Find out **why** before re-landing. |
 | **No control anywhere** | `Keep` | Record the risk decision; produce a gated Remediation Spec only when planning is requested (Step 4.5). |

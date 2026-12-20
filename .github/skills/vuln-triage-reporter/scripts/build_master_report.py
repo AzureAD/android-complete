@@ -183,6 +183,7 @@ def main():
     keep = [f for f in findings if f["assignment"] == "Keep"]
     fixed_since = [f for f in findings if "fixed-since-filed" in f["assignment"].lower()]
     not_fixable = [f for f in findings if "not-fixable" in f["assignment"].lower()]
+    not_security = [f for f in findings if f["assignment"] == "Not a Vulnerability"]
     # Buckets must be mutually exclusive: "Won't-Fix (Fixed-Since-Filed)" also starts with "won't",
     # so exclude the more specific buckets or a single finding gets counted twice.
     covered = [f for f in findings
@@ -209,6 +210,8 @@ def main():
              f"~{sum(f['eng_days'] for f in keep):g} eng-days · remediation specs"),
         card("c-teal", "Fixed since filed / Not-fixable", f"{len(fixed_since)} / {len(not_fixable)}",
              "shipped after filing · protocol or platform constraint"),
+        card("c-green", "Not a Vulnerability", str(len(not_security)),
+             "no security remediation; reliability follow-up is separate"),
         card("c-rose", "Needs external validation", str(len(ext_needed)),
              "verdict leans on a server/downstream control we can't statically prove"),
         card("c-slate", "Est. eng-days", f"{total_days:g}", "summed across all findings (estimate)"),
@@ -223,7 +226,7 @@ def main():
     <tr><td><span class="chip s-moderate">Moderate</span></td><td><span class="chip sev-Sev3">Sev3</span>/<span class="chip sev-Sev4">Sev4</span></td><td>Soon → hygiene</td><td>Defense-in-depth gap; needs unlikely preconditions</td></tr>
     <tr><td><span class="chip s-low">Low</span></td><td><span class="chip sev-Sev4">Sev4</span></td><td>Low priority / hygiene</td><td>Not reachable in shipping config, or gated off</td></tr>
     </tbody></table>
-    <p class="muted" style="font-size:.8rem;margin-bottom:0">Sev2.5+ is a rare, high bar (High confidence + proven reachable + no safeguard + not boundary-dependent). <strong>Disposition</strong> comes from Gate 0: <em>Already-Covered</em> (a cited control already neutralizes the sink), <em>Fixed-Since-Filed</em> (accurate when filed; control shipped later), <em>Not-Fixable (By-Design)</em> (no client-side change can close it — cite the standard), or <em>Keep</em> (we own it and solution it).</p></section>
+    <p class="muted" style="font-size:.8rem;margin-bottom:0">Sev2.5+ is a rare, high bar (High confidence + proven reachable + no safeguard + not boundary-dependent). <strong>Disposition</strong>: <em>Already-Covered</em> (a cited control neutralizes the sink), <em>Fixed-Since-Filed</em> (control shipped later), <em>Not-Fixable (By-Design)</em> (a protocol constraint), <em>Not a Vulnerability</em> (observed behavior is below the security bug bar), or <em>Keep</em> (we own the security fix).</p></section>
     """
 
     # ---- master table ----
@@ -255,7 +258,7 @@ def main():
     rows = []
     for f in findings:
         base_tier, tier_note = split_tier(f["our_tier"])
-        tier_cls = "s-" + (base_tier.lower() if base_tier.lower() in ("critical", "important", "moderate", "low") else "moderate")
+        tier_cls = "s-" + (base_tier.lower() if base_tier.lower() in ("critical", "important", "moderate", "low") else "low")
         ours_cell = chip(tier_cls, base_tier) + (
             f' <span class="muted" style="font-size:.7rem">↻ {htmllib.escape(tier_note)}</span>' if tier_note else "")
         v_cls, v_txt = verdict_short(f["verdict"])
@@ -267,6 +270,8 @@ def main():
             a_cls, a_txt = "a-intern", "FIXED"
         elif "not-fixable" in asn_l:
             a_cls, a_txt = "a-intern", "BY-DESIGN"
+        elif asn == "Not a Vulnerability":
+            a_cls, a_txt = "a-intern", "NOT SECURITY"
         else:
             a_cls, a_txt = "a-intern", "COVERED"
         tag_cls = "tag-msrc" if f["tag"] == "MSRC" else "tag-itd"
@@ -309,7 +314,8 @@ def main():
         '<span class="chip a-eng">KEEP</span> we own it — solution it · '
         '<span class="chip a-intern">COVERED</span> already neutralized by a cited control · '
         '<span class="chip a-intern">FIXED</span> accurate when filed, control shipped later · '
-        '<span class="chip a-intern">BY-DESIGN</span> no client-side change can close it</span>'
+        '<span class="chip a-intern">BY-DESIGN</span> no client-side change can close it · '
+        '<span class="chip a-intern">NOT SECURITY</span> below the security bug bar</span>'
         '<span><span class="chip ext-yes">⚗ ext</span> = severity confirmation still needs a server/downstream '
         'check we can\'t statically verify (the fix may still proceed — see the finding\'s '
         '"can proceed now vs. blocked").</span>'
@@ -382,7 +388,8 @@ Each row links to a self-contained research evidence page; each evidence page ha
     print("  +", csv_path)
 
     print(f"\nDone. {n} findings · {len(keep)} kept · {len(covered)} already-covered · "
-          f"{len(fixed_since)} fixed-since-filed · {len(not_fixable)} not-fixable.")
+          f"{len(fixed_since)} fixed-since-filed · {len(not_fixable)} not-fixable · "
+          f"{len(not_security)} not a vulnerability.")
 
 
 if __name__ == "__main__":
