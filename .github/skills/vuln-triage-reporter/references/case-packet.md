@@ -64,6 +64,12 @@ A **multi-component** case is one packet with several `components`; roll-ups cou
    case number), or run the script in a terminal to be prompted. Never pass the password as an
    argument or type it into a recorded command, and never commit the templates.
 
+   **Ask for the password once per case.** The one materials check extracts every non-executable entry
+   (nested ZIPs included), so investigators and reviewers read `_intake/<icm-id>/materials/` and never
+   reopen the bundle. If a later step needs something that stayed inside the ZIP, rerun the materials
+   check once with the broader need instead of prompting again ad hoc. Never run, install or sideload
+   the PoC or any other executable.
+
 The initial packet is not a complete investigation input. IcM severity is not the filed tier,
 MSRC parent case IDs are not linked IcM IDs, and `ResolveBy` is kept as supplied because the
 source may not include a time zone. The reported product is not a verified repo route. Add
