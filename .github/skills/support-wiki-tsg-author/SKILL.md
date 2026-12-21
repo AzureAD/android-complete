@@ -35,13 +35,7 @@ live destination.
 2. **Find:** Read [authoring and validation](references/authoring-and-validation.md).
    Inspect repository guidance and search for the canonical document. Return
    the verified document link/path; do not edit for a find-only request.
-3. **Create or update:** Before drafting, if the current session is not already
-   using a Gemini model, briefly suggest switching to a Gemini model via `/model`
-   and explicitly explain why — Gemini models tend to produce cleaner, clearer,
-   and more human-readable support documentation — then ask whether to switch
-   first or continue with the current model; skip this prompt if already on a
-   Gemini model. For new or changed troubleshooting
-   guidance, apply the
+3. **Create or update:** For new or changed troubleshooting guidance, apply the
    [incident evidence gate](references/authoring-and-validation.md#collect-incident-evidence-before-drafting)
    before drafting: collect the IcM discussion (or sanitized investigation and
    mitigation summary) and ask upfront whether there are any other details the

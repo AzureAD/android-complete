@@ -57,12 +57,18 @@ def apply_operations(text, operations):
         if old == new:
             raise ValueError(f"Operation {index}: replacement does not change the anchor")
         matches = sum(1 for _ in re.finditer(r"(?=" + re.escape(old) + r")", text))
-        if matches != count or matches != text.count(old):
+        non_overlapping = text.count(old)
+        if matches != non_overlapping:
             raise ValueError(
-                f"Operation {index}: expected {count} non-overlapping matches, found {matches}"
+                f"Operation {index}: anchor has overlapping matches "
+                f"({matches} total, {non_overlapping} non-overlapping)"
+            )
+        if non_overlapping != count:
+            raise ValueError(
+                f"Operation {index}: expected {count} non-overlapping matches, found {non_overlapping}"
             )
         text = text.replace(old, new)
-        counts.append(matches)
+        counts.append(non_overlapping)
     return text, counts
 
 
