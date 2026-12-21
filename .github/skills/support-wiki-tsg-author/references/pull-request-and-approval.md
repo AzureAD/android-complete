@@ -159,7 +159,7 @@ Provide the PR URL, validation status, and a compact contact table:
 
 | Contact | Role and reason | Evidence | State |
 |---|---|---|---|
-| Verified identity/group | Required policy reviewer, content SME, or access/owner-routing fallback | Policy/path/service link | Assigned, suggested, or unresolved |
+| Verified identity/group | Optional content SME, visible policy note, or access/owner-routing fallback | Policy/path/service link | Suggested, assigned (optional), or unresolved |
 
 Draft a short message with the PR link, requested review, summary, and remaining
 question. Do not send it without confirmation. Explain any separate publishing

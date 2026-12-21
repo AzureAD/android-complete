@@ -96,9 +96,10 @@ Once the drafting prerequisites are met, return this preview without being asked
    say to create the PR.
 
 After confirmed writes, report the verified PR URL, changed paths, and
-validation. Name the required reviewers and recommended contacts with their
-evidence and roles; distinguish reviewers already assigned from people merely
-suggested. Report unresolved evidence or access gaps.
+validation. Name any visible repository policy notes and suggested optional SME
+contacts with their evidence and roles; distinguish reviewers already assigned
+(if explicitly requested) from people merely suggested. Report unresolved
+evidence or access gaps.
 
 If blocked, stop the blocked operation. If the incident evidence gate is met,
 offer session-local drafting from available approved sources, but do not claim
