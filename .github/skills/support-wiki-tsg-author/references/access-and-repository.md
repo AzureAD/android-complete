@@ -10,7 +10,8 @@ Re-read the service page with authenticated internal retrieval when available.
 | Item | Discovery anchor |
 |---|---|
 | Service | Support Wiki |
-| Permissions page | https://eng.ms/docs/initiatives/1es-permissions-service/perms/_services/1/13c0191f-6c15-467b-bcc7-3c3945f3b223 |
+| Minimum `Supportability/AzureAD` entitlement (Contributors) | https://coreidentity.microsoft.com/manage/entitlement/entitlement/azrureadwiki-zfmi |
+| Broader Support Wiki permissions page (alternative) | https://eng.ms/docs/initiatives/1es-permissions-service/perms/_services/1/13c0191f-6c15-467b-bcc7-3c3945f3b223 |
 | Platform repository inventory | https://eng.ms/docs/initiatives/1es-permissions-service/perms/supportability/supportwikidocumentation/repositories |
 | ADO organization | `Supportability` |
 | Platform guidance project | https://dev.azure.com/Supportability/SupportWikiDocumentation |
@@ -24,21 +25,33 @@ Do not assume the listed branch, content paths, or publishing behavior are curre
 
 ## Guide the access request
 
-1. Open the permissions page and locate **Request Access**.
-2. For an engineer outside the owning team using a corporate identity, recommend
-   **External Contributors -> Corp Tenant**. Follow the live package label/link;
-   do not invent a MyAccess URL or package ID.
-3. Explain that Readers is view-only; External Contributors is the routine
-   contribution choice; Team Contributors is broader team access; Service
-   Administrators is unnecessary for normal documentation changes. Verify the
-   selected package's actual permissions; membership is not proof of merge rights.
-4. Have the engineer submit the identity-bound request. The previously retrieved
-   service guidance requires Dev/PM owner approval and renewal every 180 days;
-   prefer current terms shown on the request page.
+For scanning `Supportability/AzureAD` and creating documentation branches/PRs,
+**only one** of the following is needed (do not request both):
+
+1. **Already covered (check first):** Members of the **`Azure Identity Android SDK`**
+   security group are already in `Supportability/AzureAD` `Contributors` and do
+   not need an additional entitlement.
+2. **Minimum entitlement for `Supportability/AzureAD` (recommended):** Request
+   the **Contributors** role on CoreIdentity entitlement
+   [azrureadwiki-zfmi](https://coreidentity.microsoft.com/manage/entitlement/entitlement/azrureadwiki-zfmi)
+   (maps to `CRG-azrureadwiki-zfmi-Contributors-3vuk` in project `Contributors`).
+   This alone is sufficient to read/scan `Supportability/AzureAD`, create
+   documentation branches, and submit PRs. (Its Reader role is view-only.)
+3. **Alternative for broader Support Wiki access:** Only if you also need access
+   to `SupportWikiDocumentation` or other Support Wiki projects, open the 1ES
+   Support Wiki permissions page, locate **Request Access**, and select
+   **External Contributors -> Corp Tenant** (`TSG Wiki-EC`). Follow the live
+   package label/link; do not invent a MyAccess URL or package ID. Explain that
+   Readers is view-only, External Contributors is the routine contribution
+   choice, Team Contributors is broader team access, and Service Administrators
+   is unnecessary for normal documentation changes.
+4. Have the engineer submit the identity-bound request and follow the current
+   approval/renewal terms shown on the request page.
 5. After approval, verify repository read access and the permissions needed for
    the intended operation. Do not test write access by creating a branch.
    Distinguish access to the Support Wiki program from product-project read
    access, branch/push/PR permissions, and authority to approve product content.
+   Membership is not proof of merge rights.
 
 Offer this justification with only the engineer's actual purpose filled in:
 
