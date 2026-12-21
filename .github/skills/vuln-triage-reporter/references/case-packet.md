@@ -47,7 +47,8 @@ A **multi-component** case is one packet with several `components`; roll-ups cou
    discussion entry can be referenced by its opaque ID using `--discussion-entry-id`.
 2. The on-call engineer downloads the bundle from the IcM's MSRC tab (Repro & Proof of Concept) to
    `$VULN_TRIAGE_WORKSPACE/msrc/<window>/_intake/<icm-id>/bundle.zip`, where `<window>` is the shift
-   containing the IcM creation date. The builder records a shift-relative reference only. It does not
+   containing the IcM creation date, and nowhere else. Browsers save to Downloads by default: save
+   straight to this path or move the file at once. The builder records a shift-relative reference only. It does not
    download, open, extract, or execute the bundle.
 3. Pipe the metadata-only JSON to `python scripts/build_case_packet.py <icm-id>` (optionally
    `--date YYYY-MM-DD` to pick a different shift than the IcM creation date). The builder writes
@@ -62,7 +63,10 @@ A **multi-component** case is one packet with several `components`; roll-ups cou
    tab. Store the documented password templates once in the private
    `$VULN_TRIAGE_WORKSPACE/config/bundle-passwords.json` (a JSON list; `{case}` becomes the MSRC
    case number), or run the script in a terminal to be prompted. Never pass the password as an
-   argument or type it into a recorded command, and never commit the templates.
+   argument or type it into a recorded command, and never commit the templates. The check also looks
+   for byte-identical copies of the bundle in download folders (`~/Downloads`, or
+   `VULN_TRIAGE_DOWNLOAD_DIRS`) and blocks while any remain; `--remove-strays` deletes them and records
+   what it removed, so cleanup is proven rather than asserted.
 
    **Ask for the password once per case.** The one materials check extracts every non-executable entry
    (nested ZIPs included), so investigators and reviewers read `_intake/<icm-id>/materials/` and never

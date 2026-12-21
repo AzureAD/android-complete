@@ -308,14 +308,15 @@ class IcMIntakeTests(unittest.TestCase):
                               capture_output=True, text=True, encoding="utf-8")
         return proc.returncode, json.loads(proc.stdout)
 
-    def materials(self, templates=("synthetic-{case}",)):
+    def materials(self, *flags, templates=("synthetic-{case}",)):
         # Synthetic, non-secret templates; real ones live only in the private workspace config.
         config = self.workspace / "config" / "bundle-passwords.json"
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps(list(templates)), encoding="utf-8")
-        proc = subprocess.run([sys.executable, str(MATERIALS), str(self.packet_path)],
+        proc = subprocess.run([sys.executable, str(MATERIALS), str(self.packet_path), *flags],
                               capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL,
-                              env=dict(os.environ, VULN_TRIAGE_WORKSPACE=str(self.workspace)))
+                              env=dict(os.environ, VULN_TRIAGE_WORKSPACE=str(self.workspace),
+                                       VULN_TRIAGE_DOWNLOAD_DIRS=str(self.workspace / "downloads")))
         return proc.returncode, json.loads(proc.stdout) if proc.stdout else proc.stderr
 
     def write_bundle(self, case_text="Case 2001 submission", password="synthetic-2001"):
@@ -391,7 +392,7 @@ class IcMIntakeTests(unittest.TestCase):
     def test_wrong_password_or_another_cases_bundle_blocks_materials(self):
         self.write_bundle()
         self.build()
-        code, result = self.materials(("wrong-{case}",))
+        code, result = self.materials(templates=("wrong-{case}",))
         self.assertEqual((code, result["status"]), (2, "MATERIALS_BLOCKED"))
         self.assertTrue(result["asks"][0].startswith("password:"))
         self.assertFalse((self.bundle_path.parent / "materials").exists())
@@ -406,6 +407,28 @@ class IcMIntakeTests(unittest.TestCase):
         code, result = self.materials()
         self.assertEqual(code, 2)
         self.assertTrue(result["asks"][0].startswith("bundle:"))
+
+        self.bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        self.bundle_path.write_bytes(b"<!DOCTYPE html><html><body>Sign in</body></html>")
+        code, result = self.materials()
+        self.assertEqual((code, result["checks"]["is_zip"]), (2, False))
+        self.assertIn("sign-in web page", result["asks"][0])
+
+    def test_stray_download_copy_blocks_until_removed(self):
+        self.write_bundle()
+        self.build()
+        downloads = self.workspace / "downloads"
+        downloads.mkdir()
+        stray = downloads / "msrcfs_copy.zip"
+        stray.write_bytes(self.bundle_path.read_bytes())
+        code, result = self.materials()
+        self.assertEqual((code, result["checks"]["confined_to_private_folder"]), (2, False))
+        self.assertTrue(any(str(stray) in a for a in result["asks"]))
+        code, result = self.materials("--remove-strays")
+        self.assertEqual((code, result["status"]), (0, "MATERIALS_OK"))
+        self.assertEqual(result["strays_removed"], [str(stray)])
+        self.assertFalse(stray.exists())
+        self.assertTrue(self.bundle_path.is_file())
 
     def test_week_folder_defaults_to_icm_creation_date(self):
         proc = self.build(date=None)

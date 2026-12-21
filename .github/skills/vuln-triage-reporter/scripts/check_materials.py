@@ -18,6 +18,7 @@ import getpass
 import hashlib
 import io
 import json
+import os
 import sys
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -30,7 +31,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 KEEP_IN_ZIP = {".apk", ".aab", ".dex", ".exe", ".dll", ".jar", ".so", ".msi", ".ipa"}
 SOURCE_EXT = {".kt", ".java", ".js", ".ts", ".py", ".c", ".cpp", ".swift", ".cs", ".html"}
 MAX_TOTAL_BYTES = 500 * 1024 * 1024
-REQUIRED = ("password_ok", "submission_text_readable", "matches_case")
+REQUIRED = ("password_ok", "submission_text_readable", "matches_case", "confined_to_private_folder")
 
 
 def sha256(path):
@@ -106,7 +107,24 @@ def extract(zf, password, out, entries, prefix=()):
         target.write_bytes(data)
 
 
-def check(packet, packet_path):
+def stray_copies(bundle, digest):
+    """Byte-identical copies of the bundle in browser download folders (VULN_TRIAGE_DOWNLOAD_DIRS)."""
+    dirs = os.environ.get("VULN_TRIAGE_DOWNLOAD_DIRS", str(Path.home() / "Downloads"))
+    size, found = bundle.stat().st_size, []
+    for d in filter(None, dirs.split(os.pathsep)):
+        folder = Path(d)
+        if not folder.is_dir():
+            continue
+        for p in folder.iterdir():
+            try:
+                if p.is_file() and p.stat().st_size == size and p.resolve() != bundle.resolve() and sha256(p) == digest:
+                    found.append(p)
+            except OSError:
+                continue
+    return found
+
+
+def check(packet, packet_path, remove_strays=False):
     icm_id = numeric_id(get(packet, "case.icm_id"))
     case_number = numeric_id(get(packet, "case.msrc_case_id"))
     if not icm_id or not case_number or packet_path.parent.name != "packets":
@@ -120,7 +138,26 @@ def check(packet, packet_path):
         result["asks"].append(f"bundle: on-call engineer downloads it from the MSRC tab to _intake/{icm_id}/bundle.zip")
         return result, intake
     result["bundle_sha256"] = sha256(bundle)
-
+    strays = stray_copies(bundle, result["bundle_sha256"])
+    if remove_strays:
+        for p in strays:
+            p.unlink()
+        result["strays_removed"] = [str(p) for p in strays if not p.exists()]
+        strays = [p for p in strays if p.exists()]
+    result["checks"]["confined_to_private_folder"] = not strays
+    for p in strays:
+        result["asks"].append(f"bundle: a copy of this case's ZIP is outside the private folder at {p}; "
+                              "re-run with --remove-strays (the private copy is kept)")
+    if not zipfile.is_zipfile(bundle):
+        with bundle.open("rb") as fh:
+            head = fh.read(512).lstrip().lower()
+        signin = head.startswith((b"<!doctype html", b"<html")) or b"<html" in head
+        result["checks"]["is_zip"] = False
+        result["asks"].append(
+            f"bundle: the download is {'a sign-in web page' if signin else 'not a ZIP file'}; download it again "
+            f"from the IcM's MSRC tab in a signed-in browser to _intake/{icm_id}/bundle.zip")
+        return result, intake
+    result["checks"]["is_zip"] = True
     with zipfile.ZipFile(bundle) as zf:
         text, password = open_with(zf, candidate_passwords(case_number))
         checks = result["checks"]
@@ -150,11 +187,13 @@ def check(packet, packet_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("packet")
+    parser.add_argument("--remove-strays", action="store_true",
+                        help="delete byte-identical copies of the bundle found in download folders")
     args = parser.parse_args()
     try:
         packet_path = Path(args.packet).resolve(strict=True)
         packet = json.loads(packet_path.read_text(encoding="utf-8"))
-        result, intake = check(packet, packet_path)
+        result, intake = check(packet, packet_path, args.remove_strays)
         intake.mkdir(parents=True, exist_ok=True)
         (intake / "materials.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     except (OSError, ValueError, zipfile.BadZipFile, json.JSONDecodeError) as err:
