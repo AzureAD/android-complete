@@ -116,7 +116,7 @@ def test_board_snapshot_top_cards_octagon_gate_and_phase_colors():
     tc = {c["id"]: c for c in snap["top_cards"]}
     assert tc["orchestrator_pipeline"]["primary"] == "#1084421"
     assert tc["orchestrator_pipeline"]["chip"]["text"] == "Parked (Remove RC Tags)"
-    assert tc["mrwp"]["chip"]["text"] == "v(N): 14.2.0"
+    assert tc["mrwp"]["chip"] == {"text": "RC1", "tone": "active"}
     mrwp_labels = [ln["label"] for ln in tc["mrwp"]["lanes"]]
     assert any("ECS #1084810" in lbl for lbl in mrwp_labels)
     assert any("Local #1084814" in lbl for lbl in mrwp_labels)

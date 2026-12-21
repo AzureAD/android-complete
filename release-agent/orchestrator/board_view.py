@@ -250,12 +250,13 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[
     else:
         ecs_chip = _pass_rate_chip(ecs_lane, "ECS")
         local_chip = _pass_rate_chip(local_lane, "Local")
+        rc_num = rc.get("rc")
         card_mrwp = _card_envelope(
             "mrwp",
             "lanes",
             "MRWP (Local & ECS)",
-            chip={"text": f"v(N): {broker_ver}" if broker_ver else "v(N): TBD", "tone": "version"},
-            rc_iteration=rc.get("rc"),
+            chip={"text": f"RC{rc_num}", "tone": "active"} if rc_num is not None else {"text": "Pending", "tone": "muted"},
+            rc_iteration=rc_num,
             lanes=[ecs_chip, local_chip],
         )
 
