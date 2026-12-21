@@ -773,6 +773,25 @@ def test_hotfix_rc_triage_omits_mrwp_and_retry_failed_pipeline_stages_rpc(tmp_pa
     reloaded = C.load_state(runs_root, st.release_id)
     assert reloaded.get_step("build_verify", "auth_ecs_ui").status == "in_flight"
 
+    # 3. `execute_unblock` with `retry_failed_pipeline_stages` must auto-preview + confirm (not return a preview no-op)
+    retried_calls.clear()
+    reloaded.set_step("build_verify", "auth_ecs_ui", StepState(status="blocked"))
+    reloaded.pipeline_runs["rcs"][-1]["auth"]["test"] = {"run_id": "197205284", "complete": False}
+    C.save_state(reloaded, runs_root, st.release_id)
+    unblocked = console_rpc.handle_rpc(
+        "execute_unblock",
+        {
+            "release": st.release_id,
+            "action": {"type": "retry_failed_pipeline_stages", "phase": "build_verify", "step": "auth_ecs_ui"},
+        },
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert unblocked["ok"] is True
+    assert "preview" not in unblocked
+    assert retried_calls == [("197205284", "uiAutomatorE2e")]
+    assert C.load_state(runs_root, st.release_id).get_step("build_verify", "auth_ecs_ui").status == "in_flight"
+
 
 def test_gate_decision_with_threshold_override_round_trips_through_state_load(tmp_path):
     """Approving a gate with `--override-threshold` records `threshold_override: True`, which must

@@ -1523,16 +1523,27 @@ def handle_rpc(
                     config_path=config_path,
                 )
         elif kind == "retry_failed_pipeline_stages":
-            res = handle_rpc(
+            base_params = {
+                "release": release,
+                "phase": action["phase"],
+                "step": action["step"],
+            }
+            prev = handle_rpc(
                 "retry_failed_pipeline_stages",
-                {
-                    "release": release,
-                    "phase": action["phase"],
-                    "step": action["step"],
-                },
+                {**base_params, "confirm": False},
                 runs_root=runs_root,
                 config_path=config_path,
             )
+            review_hash = (prev.get("preview") or {}).get("review_hash") if isinstance(prev, dict) else None
+            if prev.get("ok") and review_hash:
+                res = handle_rpc(
+                    "retry_failed_pipeline_stages",
+                    {**base_params, "confirm": True, "review_hash": review_hash},
+                    runs_root=runs_root,
+                    config_path=config_path,
+                )
+            else:
+                res = prev
         elif kind == "verify_readiness":
             verify_params: dict[str, Any] = {"release": release}
             if action.get("item"):
@@ -1544,12 +1555,22 @@ def handle_rpc(
                 config_path=config_path,
             )
         elif kind == "queue_auth_ui_tests":
-            res = handle_rpc(
+            prev = handle_rpc(
                 "queue_auth_ui_tests",
-                {"release": release},
+                {"release": release, "confirm": False},
                 runs_root=runs_root,
                 config_path=config_path,
             )
+            review_hash = (prev.get("preview") or {}).get("review_hash") if isinstance(prev, dict) else None
+            if prev.get("ok") and review_hash:
+                res = handle_rpc(
+                    "queue_auth_ui_tests",
+                    {"release": release, "confirm": True, "review_hash": review_hash},
+                    runs_root=runs_root,
+                    config_path=config_path,
+                )
+            else:
+                res = prev
         elif kind == "drain":
             res = handle_rpc(
                 "drain",
