@@ -1,6 +1,6 @@
 ---
 name: support-wiki-tsg-author
-description: Help engineers obtain Support Wiki access, find canonical troubleshooting guides, draft new TSGs or update existing docs, prepare or create Azure DevOps documentation PRs, and identify reviewers or approval contacts. Use for requests such as "get Support Wiki access", "find the support TSG", "write or update a troubleshooting guide", "create a Support Wiki PR", or "who should I ping for approval". Not for automatically granting access, publishing, or merging changes.
+description: Help engineers obtain Support Wiki access, find canonical troubleshooting guides, draft new TSGs or update existing docs, prepare or create Azure DevOps documentation PRs, and identify reviewers or approval contacts. Use for requests such as "get Support Wiki access", "find the support TSG", "write or update a troubleshooting guide", or "create a Support Wiki PR". Not for automatically granting access, publishing, or merging changes.
 ---
 
 <!-- Copyright (c) Microsoft Corporation. All rights reserved. -->
