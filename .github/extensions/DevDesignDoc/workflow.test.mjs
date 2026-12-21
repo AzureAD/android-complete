@@ -1246,4 +1246,171 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
     const parsedTrailingNonMeta = parseDesignOutput(trailingNonMetadataExample, { title: "Schema Doc" });
     assert.deepEqual(validateDesign(parsedTrailingNonMeta), []);
     assert.ok(parsedTrailingNonMeta.markdown.includes('{"event":"start"}'));
+
+    // 24. Headed review containing `Verdict: GO` + fenced `{"verdict"` (truncated expected key before colon) fails closed
+    const headedTruncatedVerdictKey = [
+        "# Independent Review",
+        "Verdict: GO",
+        "",
+        "```json",
+        '{"verdict"',
+        "```",
+    ].join("\n");
+    const parsedHeadedTruncatedKey = parseReviewOutput(headedTruncatedVerdictKey);
+    assert.equal(parsedHeadedTruncatedKey.unparseable, true);
+    assert.equal(parsedHeadedTruncatedKey.verdict, "NO-GO");
+    assert.equal(parsedHeadedTruncatedKey.pass, false);
+
+    // 25. Raw GO review followed by `Verdict: NO-GO` + blocking bullet OR a second unfenced NO-GO object reconciles to NO-GO
+    const rawGoThenProseNoGo = [
+        '{"verdict":"GO","summary":"Initial note","findings":[]}',
+        "",
+        "Verdict: NO-GO",
+        "- Blocking: Missing rollback kill switch.",
+    ].join("\n");
+    const parsedRawGoProseNoGo = parseReviewOutput(rawGoThenProseNoGo);
+    assert.equal(parsedRawGoProseNoGo.verdict, "NO-GO");
+    assert.equal(parsedRawGoProseNoGo.pass, false);
+    assert.ok(parsedRawGoProseNoGo.findings.some((f) => f.severity === "blocking" && /kill switch/i.test(f.issue)));
+
+    const rawGoThenSecondNoGo = [
+        '{"verdict":"GO","summary":"Initial note","findings":[]}',
+        '{"verdict":"NO-GO","summary":"Blocking gap","findings":[{"severity":"blocking","area":"Auth","issue":"Token leak","recommendation":"Fix"}]}',
+    ].join("\n");
+    const parsedTwoUnfenced = parseReviewOutput(rawGoThenSecondNoGo);
+    assert.equal(parsedTwoUnfenced.verdict, "NO-GO");
+    assert.equal(parsedTwoUnfenced.pass, false);
+    assert.ok(parsedTwoUnfenced.findings.some((f) => f.severity === "blocking" && /Token leak/i.test(f.issue)));
+
+    // 26. Multi-block evidence response with short epilogue ("Thanks.") after final fenced blocked block preserves blocked status
+    const multiBlockBlockedWithThanks = [
+        "```json",
+        '{"sample": 1}',
+        "```",
+        "",
+        "Partial notes.",
+        "",
+        "```json",
+        '{"status":"blocked","blockingReason":"Missing broker checkout"}',
+        "```",
+        "",
+        "Thanks.",
+    ].join("\n");
+    const parsedMultiBlockedThanks = parseEvidenceOutput(multiBlockBlockedWithThanks, [{ repository: "broker", revision: revB }]);
+    assert.equal(parsedMultiBlockedThanks.status, "blocked");
+    assert.match(parsedMultiBlockedThanks.blockingReason, /Missing broker checkout/);
+    assert.ok(validateEvidence(parsedMultiBlockedThanks).length > 0);
+
+    // 27. Code fence preceding unfenced evidence or design metadata still extracts metadata (and propagates parse failures)
+    const fenceBeforeUnfencedEvidence = [
+        "Checked snippet:",
+        "```kotlin",
+        "val x = 1",
+        "```",
+        "",
+        '{"status":"blocked","blockingReason":"Missing broker checkout"}',
+    ].join("\n");
+    const parsedFenceThenUnfencedEv = parseEvidenceOutput(fenceBeforeUnfencedEvidence, [{ repository: "broker", revision: revB }]);
+    assert.equal(parsedFenceThenUnfencedEv.status, "blocked");
+    assert.match(parsedFenceThenUnfencedEv.blockingReason, /Missing broker checkout/);
+
+    const fenceBeforeUnfencedDesign = [
+        "# Passkey Design",
+        "",
+        "```kotlin",
+        "val enabled = false",
+        "```",
+        "",
+        JSON.stringify({
+            targetRepos: ["authenticator"],
+            featureFlags: [{ name: "passkey_only_mfa", repo: "authenticator", defaultState: "false" }],
+        }),
+    ].join("\n");
+    const parsedFenceThenUnfencedDesign = parseDesignOutput(fenceBeforeUnfencedDesign);
+    assert.deepEqual(validateDesign(parsedFenceThenUnfencedDesign), []);
+    assert.deepEqual(parsedFenceThenUnfencedDesign.targetRepos, ["authenticator"]);
+    assert.equal(parsedFenceThenUnfencedDesign.featureFlags.length, 1);
+
+    const fenceBeforeMalformedUnfencedEv = [
+        "```kotlin",
+        "val x = 1",
+        "```",
+        "",
+        '{"status":"blocked","blockingReason":"cut off',
+    ].join("\n");
+    const parsedFenceThenBrokenEv = parseEvidenceOutput(fenceBeforeMalformedUnfencedEv, [{ repository: "broker", revision: revB }]);
+    assert.equal(parsedFenceThenBrokenEv.status, "blocked");
+    assert.ok(validateEvidence(parsedFenceThenBrokenEv).length > 0);
+
+    // 28. Mid-document illustrative JSON example {"verdict":"GO","findings":[]} does NOT satisfy missing verdict requirement
+    const midDocGoExampleNoVerdict = [
+        "Notes on expected reviewer output:",
+        "",
+        "```json",
+        '{"verdict":"GO","findings":[]}',
+        "```",
+        "",
+        "Still waiting on verification of the caching eviction limits.",
+    ].join("\n");
+    const parsedMidDocGo = parseReviewOutput(midDocGoExampleNoVerdict);
+    assert.equal(parsedMidDocGo.unparseable, true);
+    assert.equal(parsedMidDocGo.verdict, "NO-GO");
+    assert.equal(parsedMidDocGo.pass, false);
+
+    // 29. Unescaped quote preceding `}` never accepts a truncated GO prefix leaving blocking findings unparsed
+    const unescapedQuoteBeforeBraceValidPrefix = '{"verdict":"GO","summary":"See "},"findings":[{"severity":"blocking","issue":"Token leak"}]}';
+    const parsedBrokenPrefixReview = parseReviewOutput(unescapedQuoteBeforeBraceValidPrefix);
+    assert.equal(parsedBrokenPrefixReview.unparseable, true);
+    assert.equal(parsedBrokenPrefixReview.verdict, "NO-GO");
+    assert.equal(parsedBrokenPrefixReview.pass, false);
+
+    const unescapedQuoteBeforeBraceRepairable = '{"verdict":"GO","summary":"See "foo} bar","findings":[{"severity":"blocking","issue":"Token leak"}]}';
+    const parsedRepairedFullReview = parseReviewOutput(unescapedQuoteBeforeBraceRepairable);
+    assert.equal(parsedRepairedFullReview.pass, false);
+    assert.ok(parsedRepairedFullReview.verdict === "REVISE" || parsedRepairedFullReview.verdict === "NO-GO");
+
+    const unescapedQuoteBeforeBraceDesign = '{"title":"T","designMarkdown":"Body "},"targetRepos":["authenticator"]}';
+    const parsedBrokenPrefixDesign = parseDesignOutput(unescapedQuoteBeforeBraceDesign);
+    assert.equal(parsedBrokenPrefixDesign.markdown, "");
+    assert.ok(validateDesign(parsedBrokenPrefixDesign).length > 0);
+
+    // 30. Bounded config example {"repositories":["personal"]} followed by prose is NOT stripped as design metadata
+    const boundedRepositoriesExample = [
+        "Example workspace configuration:",
+        "",
+        "```json",
+        '{"repositories":["personal"]}',
+        "```",
+        "",
+        "This configures a personal repository list.",
+    ].join("\n");
+    const parsedBoundedRepos = parseDesignOutput(boundedRepositoriesExample, { title: "Config Feature" });
+    assert.deepEqual(validateDesign(parsedBoundedRepos), []);
+    assert.deepEqual(parsedBoundedRepos.targetRepos, []);
+    assert.ok(parsedBoundedRepos.markdown.includes('{"repositories":["personal"]}'));
+
+    // 31. Preamble + fenced JSON using `markdown` alias decodes design and evidence cleanly
+    const wrappedDesignMarkdownAlias = [
+        "Here is the design:",
+        "",
+        "```json",
+        JSON.stringify({ title: "Alias Design", markdown: "# Alias Design\n\nConcrete details." }),
+        "```",
+    ].join("\n");
+    const parsedWrappedDesignAlias = parseDesignOutput(wrappedDesignMarkdownAlias);
+    assert.deepEqual(validateDesign(parsedWrappedDesignAlias), []);
+    assert.equal(parsedWrappedDesignAlias.title, "Alias Design");
+    assert.equal(parsedWrappedDesignAlias.markdown, "# Alias Design\n\nConcrete details.");
+
+    const wrappedEvidenceMarkdownAlias = [
+        "Here is the evidence:",
+        "",
+        "```json",
+        JSON.stringify({ summary: "Verified common", markdown: "## Verified Pins\n- common" }),
+        "```",
+    ].join("\n");
+    const parsedWrappedEvidenceAlias = parseEvidenceOutput(wrappedEvidenceMarkdownAlias, [{ repository: "common", revision: revA }]);
+    assert.equal(parsedWrappedEvidenceAlias.status, "verified");
+    assert.equal(parsedWrappedEvidenceAlias.summary, "Verified common");
+    assert.equal(parsedWrappedEvidenceAlias.summaryMarkdown, "## Verified Pins\n- common");
 });
