@@ -1,0 +1,24 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+# Never send build-time secrets to the Docker daemon or into image layers.
+feed_token.txt
+*.pat
+
+# Local / dev noise (keep the build context small). NOTE: wheels/ is intentionally
+# NOT ignored — the vendored mise wheel must be in the build context so the
+# Dockerfile can install it offline.
+.git
+.gitignore
+.env
+.env.*
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.misedbg/
+.misedbg_test.py
+.pytest_cache/
+*.pem
+*.key
+*.pfx
+*.p12

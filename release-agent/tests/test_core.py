@@ -145,7 +145,10 @@ def test_render_is_consistent_and_has_links():
     out = render.readiness_table(orch.gate.checklist(), "t")
     assert "[auto" in out and "[attest" in out
     assert "🔒" not in out  # lock marker removed (was confusing)
-    assert "aka.ms/saw" in out and "play.google.com" in out  # attest links included
+    import re
+    from urllib.parse import urlparse
+    hosts = {urlparse(u).hostname for u in re.findall(r"https://[^\s)\]>]+", out)}
+    assert "aka.ms" in hosts and "play.google.com" in hosts  # attest links included
     assert "definitionId=2828" in out  # build-def check rendered as a link to the endpoint
 
 

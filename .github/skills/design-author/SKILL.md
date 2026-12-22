@@ -1,217 +1,207 @@
 ---
 name: design-author
-description: Create detailed design specs for Android Auth features and open them as PRs in the AuthLibrariesApiReview ADO repo. Use this skill when a developer describes a feature at a high level and wants a detailed design document / implementation spec created before coding begins. Triggers include "design this feature", "create a design spec", "write a design doc", "create an implementation plan", "I need a design review for", or any request to produce a formal design document for team review before implementation.
+description: Start or continue Software Factory's guarded Android feature design. Use for "design this feature", "create a design spec", "write a design doc", or preparing a feature for design review.
 ---
 
-# Design Author
+<!-- Copyright (c) Microsoft Corporation. All rights reserved. -->
 
-Create detailed design specs for Android Auth features, save them locally in `design-docs/`,
-and open PRs in the `AuthLibrariesApiReview` ADO repo for team review.
+# Software Factory Design
 
-## Prerequisites
+Follow `.github/agents/software-factory.agent.md`. Software Factory is the single
+feature lifecycle; this skill is an entry point, not a phase coordinator.
 
-- `design-docs/` repo cloned locally (run `git droidSetup` or clone manually from
-  `https://dev.azure.com/IdentityDivision/DevEx/_git/AuthLibrariesApiReview`)
-- ADO MCP Server running with `repositories` domain enabled (configured in `.vscode/mcp.json`)
+1. Read the actual host capabilities and resolve the stable feature ID, or save
+   the new brief with `software_factory_create_feature`.
+2. Review requirements and engineering design tasks. Save chosen criteria and
+   explicitly publish via `publish_feature` (exact keys: `kind`, `featureId`,
+   `target`, optional `approve`, `startDesign`, `limits` — no `expectedRevision`
+   or `requestId`). If the user has not already supplied an ADO Feature ID, ask
+   **one single-field `ask_user` string question** (never split into two
+   properties such as a radio selector plus a separate `existing_feature_id`
+   field, because `ask_user` paginates each property onto its own screen) with
+   `oneOf: [{ const: "create_new", title: "Create a new ADO Feature (Recommended)" }]`
+   and `default: "create_new"`, so the user can either click to create a new ADO
+   Feature (`target: { create: true }`) or enter an existing numeric ADO Feature
+   ID (`target: { workItemId, ... }`) in `ask_user`'s custom-answer input on that
+   same screen. When publishing a design-ready draft, **default to `approve: true,
+   startDesign: true`** on `publish_feature` (unless the user explicitly asked to
+   only publish without approving or starting design) so Factory immediately
+   presents ONE combined confirmation card (`"Publish, approve scope, and start
+   design?"`) instead of back-to-back `publish_feature` -> `approve_requirements`
+   -> `start_workflow` cards; **never ask a separate `"Publish, approve scope, and
+   start design in one step?"` Yes/No question via `ask_user`** (the combined
+   confirmation card itself lets the user confirm, request changes, or decline).
+   Only if the user explicitly asked for publish-only should you publish first and
+   separately request approval with the requirements approval tool.
+3. If design was not started via combined `publish_feature`, preview
+   `start_workflow` with `workflow: "design"` and obtain the separate execution
+   confirmation. Continue only through the owning native run.
+4. The design run ends before approval. Present its saved ADO-backed artifact and
+   genuine design approval gate. Approval allows a separate planning run, not resume.
 
-## Design Docs Context
+Never manually launch a research/design agent, write a local spec as the canonical
+artifact, open an ADO design PR, or infer approval from chat. Report missing host
+capabilities instead of falling back to another orchestrator.
 
-The `design-docs/` folder contains ~150+ design specs for the Android Auth platform.
+**No self-mutation during feature runs:** NEVER edit Software Factory source files
+(`tools/software-factory/**`, `.github/extensions/SoftwareFactory/**`,
+`.github/extensions/DevDesignDoc/**`, or `.github/agents/software-factory.agent.md`)
+to work around Factory errors, tool denials, or schema rejections during a feature
+run. Stop and report the exact error code and blocker so Software Factory can be
+fixed in its own dedicated change.
 
-**Important caveats about existing designs:**
-- Designs on `main` may be outdated — last-minute PR discussions often cause code to deviate.
-  Always verify proposed patterns against the **current codebase**, not just existing designs.
-- Some designs exist only as unmerged PRs. Check open PRs in the repo for in-progress thinking.
-- Use existing designs as **style reference and historical context**, not as ground truth for current behavior.
+The workflow's workers use [design standards](references/design-standards.md).
+Those standards are domain guidance, not an alternative execution workflow.
 
-## Design Spec Template
+## Mandatory Design Contracts
 
-Follow the repo's template at `design-docs/Template/template.md`. Key sections:
+Software Factory's design workflow enforces these required Android-complete
+contracts alongside `references/design-standards.md`:
 
-1. **Title** — Feature name
-2. **Applicable to and priority** — Platform table (focus on Android column)
-3. **Components** — Which repos/modules (MSAL, Common, Broker, etc.)
-4. **Problem description** — User problem, business context, examples
-5. **Requirements (Must)** — Key functional requirements
-6. **System Qualities (Must)** — Performance, telemetry, security, supportability
-7. **Goals & Principles (Desired)** — Aspirational design goals
-8. **Solution options** — Multiple options with pseudo code, pros/cons
-9. **Solution Decision** — Recommended option with reasoning
+### Human design approval surface
 
-For Android-specific designs, also include:
-- **API surface** — Public/internal classes, methods, parameters
-- **Data flow** — Request/response flow across repos (MSAL → Common → Broker → eSTS)
-- **IPC contract changes** — Any AIDL/Bundle schema changes
-- **Feature flag** — Flag name and gating strategy
-- **Telemetry** — Span names, attributes, success/failure signals
-- **Testing strategy** — Unit test approach, instrumented test needs, E2E coverage
-- **Rollout plan** — Feature flag stages, ECS configuration
-- **Cross-repo impact** — Which repos need changes and in what order
+For the Android-complete Dev Design Dynamic Workflow, generate a clean Markdown
+engineering design (`designMarkdown`) paired with a concise executive
+**Human Design Review Brief** (`briefMarkdown`, ~1–2 pages) and lightweight
+metadata (`title`, `summary`, `targetRepos`, `assumptions`, `openDecisions`,
+`blockingUnknowns`, optional `featureFlags`) as documented in
+[DevDesignDoc/README.md](../../extensions/DevDesignDoc/README.md).
 
-## Workflow
+Lead the brief with the proposal, tradeoffs, repositories touched, rollout/flag
+posture, and open questions so reviewers can evaluate the design quickly and
+drill into `designMarkdown` for component-level contracts and evidence. Keep
+no hard word-count or character-count ceilings; independent review evaluates
+engineering quality, correctness, compatibility, safety, and consistency across
+up to 2 bounded revision rounds.
 
-### Step 1: Understand the Feature
+Successful independent review (`verdict: "GO"`) ends at **Ready for human review**,
+with human approval pending and planning not yet authorized; only a genuine
+separately recorded exact-revision human approval authorizes planning.
+Design approval is not rollout permission. This human brief is distinct from
+the later post-implementation pre-mortem.
 
-Gather from the developer:
-1. What the feature does and why it's needed
-2. Which auth flows it affects
-3. Scope boundaries (in/out)
-4. Any existing designs to reference (check `design-docs/` for related specs)
+### Required default-off feature flags
 
-### Step 2: Research the Codebase
+Every runtime feature, including small and single-repo features, needs the
+[default-off contract](../feature-planner/references/pbi-template.md#required-default-off-feature-contract)
+and must follow the **Android Auth Flighting Standard (Team Defaults)** in
+[design-standards.md](references/design-standards.md#android-auth-flighting-standard-team-defaults):
 
-Use the `codebase-researcher` skill to:
-- Understand how related functionality currently works
-- Identify which repos/files would be affected
-- Find existing patterns to follow (feature flags, error handling, telemetry, IPC contracts)
-- Check for any existing design docs in `design-docs/` on the same topic
+- **Single controlling-boundary flag by default:** Use one default-off Boolean
+  flag owned by the initiating/controlling boundary (e.g., `Broker` for
+  Broker→Authenticator flows, in its source-verified framework such as
+  `BrokerFlight`, `CommonFlight`, or `EcsFlight`) unless a concrete
+  cross-boundary safety/isolation requirement justifies a second flag.
+- **Default-off everywhere:** Code default, configuration-failure fallback, and
+  production default are all Boolean `false`.
+- **Single boundary evaluation (local state, no per-request network fetch):**
+  Evaluate the latest locally received/cached ECS/flight value once at the
+  converging entry boundary. Extract non-trivial flight-on logic into a
+  dedicated helper and avoid redundant nested/mid-flow re-checks or per-request
+  network fetches.
+- **Immediate OFF on new/uncommitted boundaries (zero grace buffer):** Receiving
+  an `OFF` update takes effect immediately for new/uncommitted boundaries with
+  no grace period or TTL buffer (already-dispatched requests cannot be recalled),
+  with zero new allocations, callbacks, navigation changes, state writes, or
+  telemetry on the disabled path.
+- **Exception-only human escalation:** Apply these team defaults automatically
+  without asking the human to reconfirm standard flighting mechanics. Only raise
+  a human flighting decision/question when a feature intentionally deviates from
+  the standard (for example: needing a second flag across process boundaries,
+  intentionally running compatibility/sanitization logic such as reserved-header
+  stripping while disabled, or requiring a custom staleness/TTL cap), and
+  document the deviation explicitly in **Feature flags and isolation** and the
+  **Human Design Review Brief**.
 
-### Step 3: Research Existing Designs
+Retain a **Feature flags and isolation** section: source-verified owning framework,
+flag key/owner, Boolean `false` code/configuration-failure/production defaults,
+all guarded entry points, zero new off-path side effects, override/cache behavior,
+approved enabled E2E cohort, rollback including active attempts, and owned
+verification. Map each runtime change to its flag(s); documentation,
+regression-only, or deferred work needs an explicit no-runtime-impact reason.
+Carry the contract into coding PBI acceptance criteria. Do not invent APIs or
+inspect/change live production configuration; design approval is not code
+verification or activation permission.
 
-Search the `design-docs/` folder for related designs:
-```
-# Look for related designs
-ls design-docs/ | grep -i "<keyword>"
-# Read relevant designs for patterns and prior art
-```
+### Required pre-mortem and PBI linkage
 
-Android-specific designs are prefixed with `[Android]`. Pay attention to:
-- Similar feature designs for structural patterns
-- The level of detail expected
-- How they handle cross-repo concerns
+For every Android-complete feature, including non-runtime features, add a
+**Pre-mortem and operational readiness** section containing a design-time authoring
+brief, not the pre-mortem draft. Capture feature-specific requirements/source
+evidence, known risks, telemetry/rollback inputs, open gaps, and proposed owners
+for the later authoring PBI. Follow the content and acceptance contract in
+[Required Feature Pre-mortem PBI](../feature-planner/references/pbi-template.md#required-feature-pre-mortem-pbi):
+plan coverage of failure scenarios/customer impact; prevention/detection/response;
+monitoring signals and later KQL drafts with contracts, cohorts, denominators, and
+coverage gaps; monitoring owner/cadence/stop criteria; rollback including active
+attempts; and validation and release prerequisites with owners.
 
-### Step 4: Write the Design Spec
+Seed **Healthy operation and failure detection** with feature-specific customer
+completion and known measurement inputs. Inline the linked contract's requirement
+for post-implementation happy-path/failure scenarios and actual scenario-mapped
+Kusto drafts: eligibility/exposure, attempts/completions, cancellation/abandonment,
+latency, denominators/cohorts, missing telemetry, and owned investigation/stop/
+rollback actions. API success or absence of errors alone does not establish
+customer success; preserve coverage gaps and per-measure non-runtime applicability
+with alternative verification.
 
-Create the spec following the template. The file should be created at:
-```
-design-docs/[Android] <Feature Name>/<spec-name>.md
-```
+Include a **Pre-mortem child PBI** field (`Pending feature planning` before
+backlog creation, or the existing AB# ID and durable URL when available) and record
+**Pre-mortem artifact: Pending implementation completion and PBI dispatch**.
+Feature planning includes (or reuses) a dedicated child PBI dependent on all
+feature implementation PBIs. Only after all feature implementation is complete may
+that PBI be dispatched for agent drafting against implemented, pinned sources,
+followed by named human review before release/production enablement. Agent
+completion or design approval is not pre-mortem authoring/review acceptance.
+Separate document review from query validation (against an approved enabled E2E
+test cohort) and release approval.
 
-Use the standard template sections. For the **Solution options** section:
-- Always provide at least 2 options
-- Include pseudo code / API signatures for each
-- List concrete pros/cons
-- Make a clear recommendation in the Solution Decision section
+### Accessibility design (required)
 
-### Step 5: Present Design for Review
+Retain an **Accessibility design** section in every spec, including when an
+external template lacks it. For new or changed Authenticator UI, map the stable
+requirement IDs from `docs/Templates/requirements-template.md` section 3.6 and
+section 4 to concrete design decisions. For features without affected
+Authenticator UI, retain the section and mark it N/A with a reason.
 
-After writing the spec, **STOP and present choices to the developer**. Do NOT auto-create
-a PR or auto-proceed. Present the design summary and these explicit options:
+Use Authenticator's `.github/skills/android-ui-development/SKILL.md` and
+`.github/skills/android-ui-development/references/accessibility.md` in the owning
+checkout as mandatory baselines. Record missing access as an evidence gap.
+Resolve only ambiguous feature-specific behavior with the owner; do not reconfirm
+established standards as optional choices or invent missing requirements.
 
-```markdown
-## Design Spec Written: [Feature Name]
+Cover TalkBack (localized names, roles, states, headings, dynamic values,
+nonduplicated semantics, reading order, focus placement/announcements/restoration),
+Keyboard/D-pad reachability and visible focus from entry without touch, text
+scaling/reflow across font/display sizes, short viewports, landscape, and
+light/dark themes, at least 48dp by 48dp touch targets for every interactive
+control, and contrast/non-color cues across applicable loading, error, success,
+cancellation, Back/Close, handoff/return, retry/re-entry, and rotation states
+(including feature-on/off paths). Cite inspected revisions for reused components
+and include a **Testing strategy** verification matrix referenced from **Rollout
+plan**. Missing applicable design coverage blocks readiness; planned runtime
+evidence remains explicitly `Unverified` during design, and design approval never
+establishes runtime accessibility acceptance or rollout approval.
 
-**Local file**: `design-docs/[Android] <Feature Name>/<spec-name>.md`
+### Tiered UI & automation test strategy
 
-### Summary
-[2-3 sentence summary of the proposed design]
+Whenever UI or E2E flows are in scope, structure **Testing strategy** (`testsAndEvals`)
+into three explicit tiers (aligned with `references/design-standards.md`):
 
-### Recommended Solution
-[Brief description of the recommended option and why]
-
----
-
-### What would you like to do?
-
-1. **Review locally first** — I'll open the spec in the editor for you. Use the **+
-   icons in the gutter** to add review comments on specific lines, then click the
-   **status bar button** (bottom right) to submit them.
-
-2. **Approve and skip PR** — Move directly to PBI planning without creating a design PR.
-   Say: **"design approved, plan the PBIs"**
-
-3. **Approve and open draft PR** — Push to AuthLibrariesApiReview repo as a **draft** PR
-   for team review.
-   Say: **"open a draft PR"**
-
-4. **Approve and publish PR** — Push and open a **published** (non-draft) PR for team review.
-   Say: **"open and publish the PR"**
-
-5. **Request changes** — Tell me what to change and I'll update the spec.
-```
-
-**MANDATORY**: Wait for the developer to explicitly choose one of these options.
-Do NOT auto-select any option.
-
-### Step 5a: Local Review Workflow (if developer chooses option 1)
-
-Open the spec file in the editor for the developer:
-```powershell
-code "design-docs/[Android] <Feature Name>/<spec-name>.md"
-```
-
-Then tell the developer:
-> "The spec is open in the editor. Here's how to review:
-> 1. Click the **+ icon** in the gutter next to any line to add a comment
-> 2. Type your comment and click **Add Comment**
-> 3. Comments auto-collapse — click the line indicator to expand
-> 4. When done, click the **status bar button** at the bottom right
->    (it shows ‘💬 N Review Comments — Click to Submit’)
-> 5. This sends your comments to chat and I'll address each one"
-
-When the developer submits review comments (via the status bar), the design-reviewer
-skill will be triggered automatically. After addressing, return to Step 5
-(present choices again).
-
-### Step 5b: Push and Create PR (if developer chooses option 3 or 4)
-
-**Branch naming**: Use the developer's alias (discovered from `git config user.email` or
-`.github/developer-local.json`) as the branch prefix:
-```powershell
-$alias = (git config user.email) -replace '@.*', ''
-git checkout -b "$alias/design-<feature-name-kebab-case>"
-```
-
-```bash
-cd design-docs/
-git add "[Android] <Feature Name>"
-git commit -m "Add design spec: <Feature Name>"
-git push origin $BRANCH_NAME
-```
-
-**Create PR via ADO MCP Server** (if `repositories` tools are available):
-- Set `isDraft: true` for option 3 (draft), `isDraft: false` for option 4 (published)
-- **PR description**: Use actual line breaks or HTML formatting, NOT literal `\n` escape sequences
-- Target branch: `main` (or `dev` depending on the repo's default)
-
-Present the PR link and review instructions:
-```markdown
-### PR Created
-**PR**: [link to PR]
-**Status**: Draft / Published
-
-### How to Review
-1. Open the PR link above
-2. Use ADO's inline commenting to leave feedback
-3. When done, say: **"address my design review comments"**
-4. I'll read the PR comments via the ADO MCP server and update the spec
-
-When the team approves, say: **"design approved, plan the PBIs"**
-```
-
-### Step 6: Address PR Review Comments
-
-When the developer asks to address review comments (from ADO PR):
-
-1. Use the ADO MCP Server repository tools to read PR thread comments
-2. For each comment:
-   - Understand the feedback
-   - Edit the local design spec to address it
-   - Reply to the PR thread confirming the resolution
-3. Commit and push the updates to the same branch
-4. Report a summary of changes made
-5. Return to Step 5 (present choices again)
-
-### Step 7: Proceed to Implementation (on approval)
-
-When the developer confirms the design is approved:
-1. The PR can be completed/merged in ADO
-2. Hand off to the `feature-planner` skill for PBI decomposition
-
-## Integration with Feature Planner
-
-When the developer confirms the design is approved, the `feature-planner` skill should:
-1. Read the approved design spec from `design-docs/`
-2. Use it as the primary source for PBI decomposition
-3. Reference the design doc PR link in each PBI description
-4. Ensure PBI acceptance criteria align with the design's requirements
+1. **Tier 1 — JVM / Robolectric Unit Tests (Mandatory):** Business logic, ViewModels,
+   state reducers, IPC contracts, flight-on + flight-off paths, configuration-failure
+   defaults, and failure/edge cases.
+2. **Tier 2 — Hermetic In-Process UI Tests (`androidTest` Compose / Espresso with
+   fakes/mocks — Mandatory for UI/navigation changes):** Concrete `androidTest` test
+   class/screen targets for any added or modified Android UI (Compose composables,
+   Activities, Fragments, Dialogs, Views, XML layouts, or navigation graphs) covering
+   key user flows, flight-on vs. flight-off UI states, and accessibility/interaction
+   semantics using local fakes/mocks (no Lab API / live tenant dependency; compile-verified
+   locally via `compile*AndroidTestKotlin` / `assemble*AndroidTest` and run in CI).
+3. **Tier 3 — Live E2E / Lab-API UI Automation (`msalautomationapp` /
+   `brokerautomationapp` / Authenticator E2E — Best-Effort with Structured Gap Reporting):**
+   Explicitly declare whether existing Lab API fixtures and test accounts support
+   automating each E2E scenario. When ephemeral tenants, external/non-rotatable IdP
+   credentials, or missing fixtures prevent automated E2E, do not silently omit it or
+   assume automation — record a structured **E2E automation gap** (reason, missing
+   Lab/tenant fixture, owner, and manual/staging verification alternative).

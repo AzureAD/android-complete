@@ -360,7 +360,8 @@ def test_board_snapshot_hydrates_readiness_evidence_and_task_guides():
     assert pca["verify"] == "attest"
     assert pca["message"] == ""
     assert pca["knowledge"] and pca["knowledge"].get("how")
-    assert any("play.google.com" in ln["url"] or "eng.ms" in ln["url"] for ln in pca["links"])
+    from urllib.parse import urlparse
+    assert any(urlparse(ln["url"]).hostname in ("play.google.com", "eng.ms") for ln in pca["links"])
 
     # Workflow steps also receive hydrated knowledge from orchestrator.knowledge.get_knowledge
     p0 = next(p for p in snap["phases"] if p["id"] == "preflight")

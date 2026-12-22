@@ -1,6 +1,6 @@
 # Remediation Execution (implement the fix & open the PR)
 
-The rest of this skill stops at a **dispatch-ready spec** — handing the work to an engineer or the Copilot
+Requested remediation planning stops at a **gated spec** — handing the work to an engineer or the Copilot
 coding agent. But the skill can also **execute the fix itself**: implement the change, write tests, build,
 and open the PR. This doc captures the hard-won rules for doing that **safely on a PUBLIC repo**.
 
@@ -10,6 +10,52 @@ and open the PR. This doc captures the hard-won rules for doing that **safely on
 > never like a vulnerability writeup. Treat this as non-negotiable, same as the skill's commit banner.
 
 ---
+
+## Authorization: assess risk before choosing or executing a fix
+
+Read the source report's **Risk decision**, **Remediation approval**, and **Existing work approval**
+before this execution workflow. `Keep` alone is not authorization. Proceed only after an evidence-backed
+Must fix/Optional hardening decision, an engineer-selected approach (or, in one-go mode, the pre-declared
+fix policy below), and resolved dispatch gates.
+A generated `.agent.md` marked blocked is not executable; never bypass it by interpreting the prose.
+
+An unmerged or reverted change is candidate work. Verify its live PR/ref state and shipping coverage,
+then obtain the owner's confirmation of intended scope, completeness and blockers before recommending
+reuse or landing. Missing confirmation stays Pending. Never treat a candidate as a shipped control.
+
+### Pre-declared fix policy (one-go mode only)
+
+When the engineer **explicitly starts a run in one-go mode** (see
+[case-packet.md](case-packet.md)), this policy is the standing approval for the approach selection
+and the go/no-go before a push. It covers implementation up to and including a **draft** PR, and
+nothing beyond. Every condition must hold. If any does not, the run ends **Blocked** with the reason
+and asks the human, exactly as in interactive mode.
+
+1. The case packet passed the readiness check, the risk decision is **Must fix** (Optional hardening
+   ends Blocked for an engineer decision), and the decision is `fix` with **High** confidence after the
+   adversarial pass. Medium or Low confidence means Blocked.
+2. The finding is re-verified as live on the current base-branch HEAD (pre-flight below).
+3. The approach is the **smallest diff** that closes the gap, reuses an existing control where one
+   exists, and sits behind a **default-OFF flight** (flight-off = legacy behavior). When options
+   differ in behavior, not only in size, the policy does not choose: the run ends Blocked.
+4. Build and tests pass, with flag ON and OFF verified (SKILL Step 4.7), including rollback and
+   legit-flow regression tests.
+5. The public-token sweep and `safety_check.py`-style review of branch name, commit message and diff
+   are clean.
+6. The PR is opened as a **draft**, linked to the case work item, through the platform and identity
+   the repo requires (matrix below). Review, merge and any un-drafting stay with humans. If the case
+   has no work item yet, the run ends Blocked and asks for one (never auto-created, Non-Negotiable #14).
+7. At most a bounded number of repair attempts (default 3) for build or test failures; then Blocked.
+
+Once conditions 1–3 hold, the run records `**Remediation approval:** One-go policy` in the finding
+report (never `Approved`, which means a human chose the approach) and regenerates the agent spec.
+`scripts/build_agent_spec.py` treats `One-go policy` as approval only for Must fix with High confidence;
+every other dispatch gate still applies, so a spec that stays blocked ends the run Blocked.
+
+Out of scope for the policy (always ask): any unresolved `blocked_on` / external-validation (⚗) gate or
+an agent spec marked blocked, changes to `OneAuthSharedFunctions` or other cross-team contracts, changes
+without a flight, multi-repo changes whose landing order matters, and anything the engineer excluded at
+intake.
 
 ## Pre-flight: re-verify the finding is STILL LIVE on the current base branch (do this FIRST)
 
@@ -103,7 +149,8 @@ sanitize. (The unavoidable exception: the WI link in the commit body, which is a
 
 ## Process discipline (learned from a real run)
 
-1. **Always present the diff and ask go/no-go before any push.** The user wants to verify the skill can
+1. **Always present the diff and ask go/no-go before any push** (interactive mode; in one-go mode the
+   pre-declared fix policy above is the approval, and only for a draft PR). The user wants to verify the skill can
    execute one item end-to-end before trusting it. Default to **commit locally only**; never push or open a
    PR without explicit approval. "Share the branch" usually means *push the branch*, **not** *open a PR* —
    confirm which.
@@ -199,7 +246,8 @@ this content."* So:
   repo commit guidelines for the exact address).
 - After a sanctioned change to an already-pushed branch, prefer `git push --force-with-lease` (safe overwrite).
 - Pushing a branch ≠ opening a PR. GitHub prints a "create a PR" link on push; that does **not** open one.
-  Only open the PR on explicit approval, and keep the PR title/body under the same public-safe rules (vague
+  Only open the PR on explicit approval (or, in one-go mode, under the pre-declared fix policy, as a draft),
+  and keep the PR title/body under the same public-safe rules (vague
   title, WI link, surface any `external_validation_needed` "do NOT close until confirmed" question in the body).
 - Open security PRs as **draft** so reviewers aren't auto-requested before the external-validation answers land.
 

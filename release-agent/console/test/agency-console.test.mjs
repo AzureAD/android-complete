@@ -62,11 +62,11 @@ test('discoverWorkspaceCatalog finds skills and agents in WORKSPACE_ROOT and han
 test('parseAgencyToml parses [mcps.builtins] from android-complete agency.toml', async () => {
   const raw = await fs.readFile(path.join(WORKSPACE_ROOT, 'agency.toml'), 'utf8');
   const servers = parseAgencyToml(raw);
-  const names = servers.map((s) => s.name);
+  const types = servers.map((s) => s.config?.type || s.name);
   for (const expected of ['ado', 'es-chat', 'workiq', 'm365-user', 's360-breeze', 'kusto', 'icm']) {
-    assert.ok(names.includes(expected), `Missing expected MCP server ${expected}`);
+    assert.ok(types.includes(expected), `Missing expected MCP server type ${expected}`);
   }
-  const ado = servers.find((s) => s.name === 'ado');
+  const ado = servers.find((s) => (s.config?.type || s.name) === 'ado');
   assert.equal(ado.config.organization, 'IdentityDivision');
 });
 

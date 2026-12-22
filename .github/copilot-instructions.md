@@ -1,5 +1,9 @@
 # GitHub Copilot Custom Instructions for Android Multi-Repo Project
 
+Start with the root [AGENTS.md](../AGENTS.md) for workspace setup, repository
+boundaries, and actionable build/test verification. The guidance below remains
+the source for domain architecture and coding conventions.
+
 These instructions guide GitHub Copilot to provide suggestions and responses aligned with our Android project's conventions, architecture, and coding style, specifically addressing our multi-repository setup and language transition.
 
 ---
@@ -126,10 +130,14 @@ For complex investigation tasks, use these skills (read the skill file for detai
 | **vuln-triage-reporter** | `.github/skills/vuln-triage-reporter/SKILL.md` | `[MSRC]`/`[ITD]` vulnerability triage, classify/right-size severity, FireWatch findings, on-call security report |
 | **aria-alert-investigator** | `.github/skills/aria-alert-investigator/SKILL.md` | "Aria detected an incident", "investigate Aria alert", "health metric incident", telemetry threshold breach |
 | **kusto-analyst** | `.github/skills/kusto-analyst/SKILL.md` | "query Kusto", "analyze telemetry", "check android_spans", eSTS correlation, latency investigation |
+| **dashboard-materialized-views** | `.github/skills/dashboard-materialized-views/SKILL.md` | Broker/Authenticator dashboard MV inventory, reuse/create/update, SAW/AME/JIT access, database connections and retention; excludes Funnel UX |
 | **feature-planner** | `.github/skills/feature-planner/SKILL.md` | "plan this feature", "break this down into PBIs", "decompose this into tasks", feature decomposition |
 | **pbi-creator** | `.github/skills/pbi-creator/SKILL.md` | "create the PBIs", "create work items", "push PBIs to ADO", approved plan → ADO work items |
 | **design-author** | `.github/skills/design-author/SKILL.md` | "design this feature", "create a design spec", "write a design doc", "create an implementation plan" |
 | **design-reviewer** | `.github/skills/design-reviewer/SKILL.md` | "address review comments", "handle my review", "review comments on" |
+| **code-author** | `.github/skills/code-author/SKILL.md` | Ordinary implementation, bug fixes, PBIs, tests and PR authoring; coding standards, not an automatic dynamic-workflow launch |
+| **code-simplifier** | `.github/skills/code-simplifier/SKILL.md` | "simplify", "any opportunity to simplify", "lots of code changes", "make this simpler and smaller", shrink bloated diffs/PRs and enforce 100% flight isolation |
+| **code-feature** | `.github/skills/code-feature/SKILL.md` | Experimental opt-in only: `/code-feature` or an explicit request to use the coding/dynamic/coding-and-PR workflow; not normal coding prompts, questions or quoted examples |
 | **pbi-dispatcher** | `.github/skills/pbi-dispatcher/SKILL.md` | "dispatch PBIs to agent", "assign to Copilot", "send work items to coding agent" |
 | **test-planner** | `.github/skills/test-planner/SKILL.md` | "create test plan", "write test cases", "add tests to ADO", "export test plan", "E2E tests for" |
 | **threat-modeler** | `.github/skills/threat-modeler/SKILL.md` | "create a threat model", "threat model for", "threat model diagram", "STRIDE analysis for", "security diagram for" |
@@ -138,19 +146,36 @@ For complex investigation tasks, use these skills (read the skill file for detai
 | **oncall-weekly-telemetry-report** | `.github/skills/oncall-weekly-telemetry-report/SKILL.md` | "produce the OCE report", "weekly on-call report", "WoW telemetry report", "weekly broker health report", "generate this week's on-call summary" |
 | **release-monitoring-report** | `.github/skills/release-monitoring-report/SKILL.md` | "monitor this release", "release health report", "is this release safe to widen", version-over-version Kusto + App Center + Play Console Vitals |
 | **release-agent** *(orchestrator)* | `release-agent/AGENTS.md` & `release-agent/skill/SKILL.md` | Monthly Android release orchestration (`Phases 0–7`), `/release-agent`, `orchestrator.cli`, readiness gate, Bug Bash, and Play Store staged rollout |
+| **support-wiki-tsg-author** | `.github/skills/support-wiki-tsg-author/SKILL.md` | "get Support Wiki access", "find the support TSG", "write or update a troubleshooting guide", "create a Support Wiki PR" |
 
 ## 13. Azure DevOps Integration
 
 This project uses Azure DevOps (`IdentityDivision/Engineering`). The **Azure DevOps MCP Server** is configured in `.vscode/mcp.json` for work item management. Always check to see if the Azure DevOps MCP server has a tool relevant to the user's request.
 
-### 13.1 AI-Driven Development Pipeline
-This project supports an AI-driven development workflow:
-1. **Design**: Use the `design-author` skill to create a detailed design spec in the `AuthLibrariesApiReview` ADO repo and open a PR for team review
-2. **Plan**: After design approval, use the `feature-planner` skill to decompose the approved design into repo-targeted PBIs. Developer reviews and approves the plan.
-3. **Backlog**: After plan approval, use the `pbi-creator` skill to discover ADO defaults (area path, iteration) and create work items in ADO with dependency links.
-4. **Dispatch**: Use the `pbi-dispatcher` skill or `scripts/agent-pipeline/orchestrate.py` to assign PBIs to GitHub Copilot coding agent
-5. **Implement**: Copilot coding agent creates PRs in the target repos (`msal`, `common`, `broker`, `adal`)
-6. **Review**: Use `@copilot` in PR comments for automated feedback iteration
+### 13.1 Software Factory
+Software Factory is the single feature-development lifecycle. Run Software Factory
+directly in the **top-level chat** using the shared `software_factory_*` tools —
+**never delegate `software-factory` to a subagent via `task`**, because interactive
+confirmation and approval forms require the top-level chat. When loading deferred
+`software_factory_*` tools via `tool_search_tool`, use a short query such as
+`"software_factory"` with `limit: 20` instead of concatenating many tool names
+(which exceeds `tool_search_tool`'s 200-character query limit). Follow
+`.github/agents/software-factory.agent.md` and use the shared `software_factory_*`
+tools, ADO-backed shared authority, local drafts/run records, and native Dynamic Workflows. Feature skills and prompt
+commands route to the same core; they do not coordinate phase agents themselves.
+
+1. Capture the brief, review/save criteria and engineering design tasks, and obtain exact scope approval.
+2. Separately authorize the native design workflow, then review its saved design and approval gate.
+3. Use the separate `plan` workflow for planning and independent review. Stage runs end before human approval; `create_backlog` and `dispatch_work` are separate guarded commands. Before approval, publish local drafts via `publish_feature` — when the user has not already provided an ADO Feature ID, always offer the choice (via `ask_user`) to either supply an existing ADO Feature ID (`target: { workItemId, ... }`) or have Software Factory create a new ADO Feature (`target: { create: true }`); record the authenticated ADO editor and exact revision.
+4. Let guarded provider adapters create/link work items and dispatch dependency-ready coding tasks with durable receipts.
+5. Monitor actual runs/PRs; post feedback only through the exact confirmed command.
+
+**Flight retirement.** For a mechanical flag removal ("Retire `<flight>` in `<repository>` using Factory's flight-retirement flow"), use the route in `.github/agents/software-factory.agent.md` and `tools/software-factory/README.md`: a short human-approved retirement note replaces the design and plan phases (no `plan_required`), while backlog/dispatch approvals, independent code review, monitoring and release controls are unchanged. Exceptions (API/IPC contract change, behavior beyond removing the switch, unresolved material decisions) use the standard route.
+Workers use domain references and schema-bound read-only contracts, never the
+user-facing entry skills. Do not run mutation subagents, legacy state writers,
+the retired plugin/VS Code extension, or a parallel dispatch script for a Factory
+feature. Historical JSON requires explicit preview/import; it is not approval.
+ADO MCP remains appropriate for unrelated ADO tasks, not bypassing Factory gates.
 
 ### 13.2 Design Docs
 The `design-docs/` folder contains the `AuthLibrariesApiReview` ADO repo (cloned via `git droidSetup`). It holds ~150+ design specs for the Android Auth platform. **Designs may be outdated** — always verify against the current codebase. Use them as historical context and style reference.

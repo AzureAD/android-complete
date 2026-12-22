@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 import yaml
@@ -503,8 +504,10 @@ def test_play_console_client_missing_403_and_live_200(tmp_path):
         "private_key": "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n",
     }), encoding="utf-8")
 
+    from urllib.parse import urlparse
+
     def fake_403(url, **kwargs):
-        if "oauth2.googleapis.com" in url:
+        if urlparse(url).hostname == "oauth2.googleapis.com":
             return (200, {"access_token": "tok-123"}, "")
         return (403, {"error": {"message": "PERMISSION_DENIED"}}, "HTTP 403")
 
@@ -515,7 +518,7 @@ def test_play_console_client_missing_403_and_live_200(tmp_path):
 
     # Valid SA JSON + 200 -> ok with lifecycle_state + ANR/crash percentages
     def fake_200(url, **kwargs):
-        if "oauth2.googleapis.com" in url:
+        if urlparse(url).hostname == "oauth2.googleapis.com":
             return (200, {"access_token": "tok-123"}, "")
         if "tracks/production/releases" in url:
             return (200, {
@@ -568,7 +571,7 @@ def test_play_console_key_vault_remote_signing(tmp_path):
             body = json.loads(kwargs["body"].decode("utf-8"))
             assert body["alg"] == "RS256" and body["value"]
             return (200, {"value": "kv-remote-sig"}, "")
-        if "oauth2.googleapis.com" in url:
+        if urlparse(url).hostname == "oauth2.googleapis.com":
             return (200, {"access_token": "tok-kv-123"}, "")
         if "tracks/production/releases" in url:
             return (200, {
@@ -617,7 +620,7 @@ def test_play_console_coordinates_yaml_fallback_works_without_local_files(tmp_pa
         seen_urls.append(url)
         if "/sign?api-version=7.4" in url:
             return (200, {"value": "kv-coord-sig"}, "")
-        if "oauth2.googleapis.com" in url:
+        if urlparse(url).hostname == "oauth2.googleapis.com":
             return (200, {"access_token": "tok-coord-123"}, "")
         return (403, {"error": {"message": "PERMISSION_DENIED"}}, "HTTP 403")
 
@@ -1194,7 +1197,7 @@ def test_play_console_beta_cross_track_production_baseline_and_bake_override(tmp
     }), encoding="utf-8")
 
     def fake_beta_http(url, **kwargs):
-        if "oauth2.googleapis.com" in url:
+        if urlparse(url).hostname == "oauth2.googleapis.com":
             return (200, {"access_token": "tok"}, "")
         if "tracks/beta/releases" in url:
             return (200, {
@@ -1351,7 +1354,7 @@ def test_play_console_and_kusto_partial_failures_fail_closed_and_block_day2(tmp_
 
     # 1. Version not found on track -> never falls back to monitoring last month's release
     def fake_old_release_only(url, **_kw):
-        if "oauth2.googleapis.com" in url:
+        if urlparse(url).hostname == "oauth2.googleapis.com":
             return (200, {"access_token": "tok"}, "")
         if "tracks/production/releases" in url:
             return (200, {
@@ -1377,7 +1380,7 @@ def test_play_console_and_kusto_partial_failures_fail_closed_and_block_day2(tmp_
 
     # 2. crashRateMetricSet failure fails fetch_vitals_rates instead of silently returning crash_rate=None
     def fake_crash_500(url, **_kw):
-        if "oauth2.googleapis.com" in url:
+        if urlparse(url).hostname == "oauth2.googleapis.com":
             return (200, {"access_token": "tok"}, "")
         if "tracks/production/releases" in url:
             return (200, {

@@ -1,0 +1,206 @@
+{
+  "schemaVersion": 1,
+  "description": "Anonymized golden replay fixtures modeled on Pilot 2 failure modes for Software Factory.",
+  "feature": {
+    "id": "feature-passkey-upgrade",
+    "title": "Passkey upgrade across shared broker flows",
+    "stage0Revision": "requirements-passkey-v1",
+    "approvalReference": "approval-evidence/feature-passkey-upgrade-rev-1.json",
+    "requirements": [
+      {
+        "id": "R1",
+        "text": "Preserve existing passkey fallback contract while supporting upgraded assertion dispatch."
+      }
+    ]
+  },
+  "repositories": {
+    "common": {
+      "alias": "repo-common",
+      "slug": "example-org/repo-common",
+      "hostname": "github.com",
+      "revision": "1111111111111111111111111111111111111111",
+      "localPath": "/workspace/pilot-a/repo-common",
+      "account": "acct-common"
+    },
+    "broker": {
+      "alias": "repo-broker",
+      "slug": "example-org/repo-broker",
+      "hostname": "ghe.example.test",
+      "revision": "2222222222222222222222222222222222222222",
+      "localPath": "/workspace/pilot-a/repo-broker",
+      "account": "acct-broker"
+    },
+    "msal": {
+      "alias": "repo-msal",
+      "slug": "example-org/repo-msal",
+      "hostname": "github.com",
+      "revision": "3333333333333333333333333333333333333333",
+      "localPath": "/workspace/pilot-a/repo-msal",
+      "account": "acct-msal"
+    },
+    "authenticator": {
+      "alias": "repo-authenticator",
+      "slug": "example-org/example-proj/repo-authenticator",
+      "hostname": "dev.azure.com",
+      "revision": "4444444444444444444444444444444444444444",
+      "localPath": "/workspace/pilot-b/repo-authenticator",
+      "account": ""
+    }
+  },
+  "cases": {
+    "pilot2_864f6be7": {
+      "summary": "Messy Stage-1 output with object-shaped assumptions, sec-* sectionIds, and a Stage-1 design-acceptance decision DR-3.",
+      "messyAssumptions": [
+        {
+          "id": "A1",
+          "statement": "Credential Manager delegates assertion requests through the existing IPC envelope."
+        },
+        {
+          "text": "Legacy clients continue receiving the unchanged error schema when passkey upgrade is off."
+        }
+      ],
+      "invalidDecision": {
+        "id": "DR-3",
+        "category": "design-acceptance",
+        "status": "open",
+        "question": "Should Stage 2 gate upgraded assertion dispatch behind a default-off flight?",
+        "owner": "Feature lead",
+        "requirementIds": ["R1"],
+        "changeIds": [],
+        "sectionIds": ["sec-architecture", "sec-feature-flags"],
+        "evidenceIds": ["E1"],
+        "recommendation": "Keep upgraded dispatch default-off until separate release sign-off.",
+        "rejectedAlternatives": ["Enable unconditionally in first release."],
+        "tradeoffs": "Adds flag lifecycle overhead while preserving compatibility.",
+        "resolution": "",
+        "resolutionReference": ""
+      },
+      "repairedDecision": {
+        "id": "DR-3",
+        "category": "release-check",
+        "status": "open",
+        "question": "Verify flight rollout metrics before enabling upgraded passkey dispatch in production.",
+        "owner": "Release owner",
+        "requirementIds": ["R1"],
+        "changeIds": [],
+        "sectionIds": ["sec-feature-flags"],
+        "evidenceIds": ["E1"],
+        "recommendation": "Validate canary telemetry before widening the release ring.",
+        "rejectedAlternatives": ["Skip canary verification."],
+        "tradeoffs": "Adds a release verification step before broad enablement.",
+        "resolution": "",
+        "resolutionReference": ""
+      }
+    },
+    "pilot2_45c4282a": {
+      "summary": "Stage-1 worker fails or omits approvalVerification while host supplies verified hostProvenance.",
+      "workerApprovalVerification": {
+        "verified": false,
+        "revision": "requirements-passkey-v1",
+        "reference": "approval-evidence/feature-passkey-upgrade-rev-1.json",
+        "rationale": "Worker could not locate the approval record directly in repository files."
+      }
+    },
+    "pilot2_e2844e33": {
+      "summary": "Stage-1 worker gathers 42 pinned references and 9 verified traces, but emits resolved D1/D3 without valid resolutionReference.",
+      "referenceCount": 42,
+      "traceCount": 9,
+      "malformedDecisions": [
+        {
+          "id": "D1",
+          "category": "missing-requirement",
+          "status": "resolved",
+          "question": "Is IPC payload serialization backward-compatible with older callers?",
+          "owner": "Common maintainer",
+          "requirementIds": ["R1"],
+          "changeIds": [],
+          "sectionIds": ["componentsInterfacesCompatibility"],
+          "evidenceIds": ["E1"],
+          "recommendation": "Keep additive optional fields only.",
+          "rejectedAlternatives": ["Break existing positional encoding."],
+          "tradeoffs": "Preserves cross-version compatibility.",
+          "resolution": "Confirmed additive field encoding preserves existing callers.",
+          "resolutionReference": ""
+        },
+        {
+          "id": "D3",
+          "category": "source-uncertainty",
+          "status": "resolved",
+          "question": "Does broker fallback preserve existing timeout telemetry?",
+          "owner": "Broker maintainer",
+          "requirementIds": ["R1"],
+          "changeIds": [],
+          "sectionIds": ["stateFailuresRecoveryReversibility"],
+          "evidenceIds": ["E2"],
+          "recommendation": "Retain existing timeout span attributes.",
+          "rejectedAlternatives": ["Drop legacy span attribute."],
+          "tradeoffs": "Maintains dashboard continuity.",
+          "resolution": "Existing timeout attributes stay unchanged.",
+          "resolutionReference": "   "
+        }
+      ],
+      "repairedDecisions": [
+        {
+          "id": "D1",
+          "category": "missing-requirement",
+          "status": "resolved",
+          "question": "Is IPC payload serialization backward-compatible with older callers?",
+          "owner": "Common maintainer",
+          "requirementIds": ["R1"],
+          "changeIds": [],
+          "sectionIds": ["componentsInterfacesCompatibility"],
+          "evidenceIds": ["E1"],
+          "recommendation": "Keep additive optional fields only.",
+          "rejectedAlternatives": ["Break existing positional encoding."],
+          "tradeoffs": "Preserves cross-version compatibility.",
+          "resolution": "Confirmed additive field encoding preserves existing callers.",
+          "resolutionReference": "approval-evidence/feature-passkey-upgrade-rev-1.json"
+        },
+        {
+          "id": "D3",
+          "category": "source-uncertainty",
+          "status": "resolved",
+          "question": "Does broker fallback preserve existing timeout telemetry?",
+          "owner": "Broker maintainer",
+          "requirementIds": ["R1"],
+          "changeIds": [],
+          "sectionIds": ["stateFailuresRecoveryReversibility"],
+          "evidenceIds": ["E2"],
+          "recommendation": "Retain existing timeout span attributes.",
+          "rejectedAlternatives": ["Drop legacy span attribute."],
+          "tradeoffs": "Maintains dashboard continuity.",
+          "resolution": "Existing timeout attributes stay unchanged.",
+          "resolutionReference": "E2"
+        }
+      ]
+    },
+    "pilot2_90c59290_reuse": {
+      "summary": "Prior run persisted valid Stage-1 evidence with legacy object-shaped assumptions; subsequent designRun wires native continuation without re-running Stage-1 research.",
+      "legacyAssumptions": [
+        {
+          "id": "A-LEGACY-1",
+          "statement": "Passkey dispatcher reuses the pinned IPC contract in repo-common."
+        }
+      ]
+    },
+    "pilot2_mixed_config_bindings": {
+      "summary": "Feature A designed under Config 1 (repo-common, repo-broker, repo-msal); user switches Settings to Config 2 (repo-common, repo-broker, repo-authenticator).",
+      "boards": {
+        "organization": "example-org",
+        "project": "example-proj",
+        "workItemType": "Product Backlog Item",
+        "areaPath": "example-proj\\Auth",
+        "iterationPath": "example-proj\\Sprint1",
+        "assignee": "",
+        "parentId": null
+      },
+      "config2Paths": {
+        "common": "/workspace/pilot-b/repo-common",
+        "commonAccount": "acct-common-b",
+        "broker": "/workspace/pilot-b/repo-broker",
+        "brokerAccount": "acct-broker-b",
+        "authenticator": "/workspace/pilot-b/repo-authenticator"
+      }
+    }
+  }
+}

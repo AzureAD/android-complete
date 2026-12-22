@@ -253,8 +253,49 @@ const READ_ONLY_DISPLAY_TITLE_RE =
 const MUTATING_TOOL_PATTERN =
   /(?:^|[_.\-\s])(write|edit|delete|remove|create|update|upsert|send|post|reply|submit|approve|merge|push|commit|queue|trigger|halt|upload|patch|put|set|cancel|resolve|mitigate|acknowledge|transfer|declare|rename|archive|install|uninstall)(?:$|[_.\-\s])/i;
 
-const SAFE_READ_ONLY_SHELL_RE =
-  /^\s*(?:git\s+(?:(?:-C\s+(?:"[^"]+"|'[^']+'|[^\s;&|><`$()]+)|--no-pager)\s+)*(?:log|show|diff|tag|status|rev-parse|rev-list|describe|ls-tree|remote\s+-v|branch\s+(?:-a|--list))\b|(?:(?:pwsh|powershell(?:\.exe)?)\s+(?:-(?:NoProfile|NonInteractive)\s+|-(?:ExecutionPolicy)\s+\w+\s+)*-File\s+)?(?:"|\')?(?:\.[\\/])?\.github[\\/]skills[\\/]release-monitoring-report[\\/]assets[\\/]scripts[\\/](?:find-suspect-prs|run-kql)\.ps1(?:"|\')?(?:\s|$))/i;
+const SAFE_GIT_READ_SUBCOMMAND_RE =
+  /^(?:log|show|diff|tag|status|rev-parse|rev-list|describe|ls-tree|remote\s+-v|branch\s+(?:-a|--list))\b/i;
+
+const SAFE_MONITORING_SCRIPT_RE =
+  /^(?:"|')?(?:\.[\\/])?\.github[\\/]skills[\\/]release-monitoring-report[\\/]assets[\\/]scripts[\\/](?:find-suspect-prs|run-kql)\.ps1(?:"|')?(?:\s|$)/i;
+
+function isSafeReadOnlyShellCommand(cmd) {
+  let rest = String(cmd || '').trim();
+  if (/^git\s+/i.test(rest)) {
+    rest = rest.replace(/^git\s+/i, '');
+    // Linear-time option consumption (avoids nested-quantifier ReDoS on repeated `-c` / `-C` flags)
+    for (let i = 0; i < 16; i++) {
+      const noPager = rest.match(/^--no-pager\s+/i);
+      if (noPager) {
+        rest = rest.slice(noPager[0].length);
+        continue;
+      }
+      const cFlag = rest.match(/^-C\s+(?:"[^"]+"|'[^']+'|[^\s;&|><`$()]+)\s+/);
+      if (cFlag) {
+        rest = rest.slice(cFlag[0].length);
+        continue;
+      }
+      break;
+    }
+    return SAFE_GIT_READ_SUBCOMMAND_RE.test(rest);
+  }
+  const psHead = rest.match(/^(?:pwsh|powershell(?:\.exe)?)\s+/i);
+  if (psHead) {
+    rest = rest.slice(psHead[0].length);
+    for (let i = 0; i < 16; i++) {
+      const flag = rest.match(/^-(?:NoProfile|NonInteractive)\s+/i) || rest.match(/^-ExecutionPolicy\s+\w+\s+/i);
+      if (flag) {
+        rest = rest.slice(flag[0].length);
+        continue;
+      }
+      break;
+    }
+    const fileFlag = rest.match(/^-File\s+/i);
+    if (!fileFlag) return false;
+    rest = rest.slice(fileFlag[0].length);
+  }
+  return SAFE_MONITORING_SCRIPT_RE.test(rest);
+}
 
 const UNSAFE_UNQUOTED_SHELL_META_RE = /[;&|><`\r\n]|(?:\$\()/;
 const UNSAFE_EXPANSION_OUTSIDE_SINGLE_QUOTES_RE = /[`\r\n]|(?:\$\()/;
@@ -320,7 +361,7 @@ export function isReadOnlyToolPermission(params) {
     if (!cmd) return false;
     if (UNSAFE_EXPANSION_OUTSIDE_SINGLE_QUOTES_RE.test(stripSingleQuoted(cmd))) return false;
     if (UNSAFE_UNQUOTED_SHELL_META_RE.test(stripQuotedForShellScan(cmd))) return false;
-    return SAFE_READ_ONLY_SHELL_RE.test(cmd);
+    return isSafeReadOnlyShellCommand(cmd);
   }
 
   if (kind === 'read' || kind === 'search' || kind === 'fetch') {

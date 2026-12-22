@@ -1,0 +1,25 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+# Build-time secrets — never commit.
+# feed_token.txt holds the Azure Artifacts (IdentityDivision/IDDP) PAT used as a
+# BuildKit secret to install the `mise` package. See Dockerfile.
+feed_token.txt
+*.pat
+.env
+.env.*
+
+# Vendored native wheels (mise) — downloaded locally for the ACR build context.
+# Kept out of git to avoid committing a native .so binary into the repo.
+wheels/
+
+# local MISE debug artifacts
+.misedbg/
+.misedbg_test.py
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.pem
+*.key
+*.pfx
+*.p12

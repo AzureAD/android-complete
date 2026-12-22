@@ -3,13 +3,96 @@
 
 This repository contains a build gradle and git alias commands for building ADAL, MSAL, Authentication Broker, Common and test apps.  This project is intended for use by developers building and verifying integration primarily between ADAL, MSAL and the Android Authentication Broker.
 
+## Development and verification
+
+Start with [AGENTS.md](AGENTS.md) for repository boundaries, setup, and build/test
+commands. After provisioning the independent checkouts, SDK, and feed access,
+run `pwsh -File .\scripts\verify.ps1` on Windows for core local-debug builds,
+unit tests, and lint. Device/UI and optional-project checks are separate.
+
 ## AI-Driven Feature Development
 
-This repo supports an AI-driven development pipeline powered by GitHub Copilot agents. Design, plan, create work items, dispatch to coding agents, and monitor PRs — all from VS Code.
+Software Factory supports AI-driven feature development through native Copilot
+Dynamic Workflows from Copilot app chat, Copilot CLI chat, or an optional local UI.
 
-**Get started**: See the [AI Driven Development Guide](AI%20Driven%20Development%20Guide.md) for full instructions, or run:
+**Quick Start (dashboard + chat)**: Follow the
+[5-minute Quick Start](AI%20Driven%20Development%20Guide.md#quick-start-5-minutes),
+or run the one-time setup from the repository root:
 ```powershell
-.\scripts\setup-ai-orchestrator.ps1
+.\tools\software-factory\install.ps1
+# Open a new PowerShell window (or run `. $PROFILE`), then launch from anywhere:
+sf-dashboard
+```
+
+`install.ps1` automatically checks/installs Node.js 24+ (via `winget`), installs
+Software Factory + Web Studio, and registers `sf-dashboard` and `sf-doctor` in
+your PowerShell `$PROFILE`. For opt-out flags (`-NoWebUI`, `-NoProfile`,
+`-NoNodeInstall`), direct launch without modifying `$PROFILE`
+(`.\tools\software-factory\sf-dashboard.ps1`), and full documentation, see
+[Software Factory](tools/software-factory/README.md).
+
+The shared core covers requirements, guarded design, reviewed planning, separate
+backlog/dispatch approvals, provider operations, monitoring, and native recovery.
+See the [implementation plan](docs/software-factory-implementation-plan.md).
+See the [migration guide](AI%20Driven%20Development%20Guide.md) for retired
+Feature Orchestrator entry points. The Software Factory guide includes the new
+VS Code MCP adapter setup and its host-acceptance limits; the retired extension
+is not a fallback.
+
+For guided human input in the GitHub Copilot app, use the shared
+[Requirements Builder canvas](.github/extensions/RequirementsBuilder/README.md).
+It provides examples, reviewable AI suggestions, private saved drafts and
+Markdown export using the existing version-3 requirements template. It does
+not create work items or start workflows automatically.
+
+### Shared MCP configuration
+
+The repository declares the same ten integrations for each supported client:
+`mcp-ado-identitydivision`, `azure-mcp-server`, `workiq`, `s360-breeze-mcp`,
+`android-dri-search`, `es-chat`, `m365-user`, `kusto`, `bluebird`, and `icm`.
+
+| Client | Repository configuration |
+| --- | --- |
+| GitHub Copilot app / CLI | [`.github/mcp.json`](.github/mcp.json), using `mcpServers` |
+| VS Code | [`.vscode/mcp.json`](.vscode/mcp.json), using `servers` |
+| Agency | [`agency.toml`](agency.toml), using native built-ins and custom servers |
+
+Keep these declarations in sync when adding, removing, or changing an integration.
+Agency retains its native ADO, WorkIQ, S360, Kusto, IcM, ES Chat, M365 User, and
+Bluebird integrations. JSON clients use `agency mcp <name>` stdio adapters for
+Kusto, IcM, ES Chat, M365 User, and Bluebird.
+These adapters require the [Agency CLI](https://aka.ms/agency) on `PATH`. They are
+not standalone, Agency-free servers. Azure MCP also includes Kusto tools, but is
+not a replacement for the native Kusto tool surface used by the investigation skills.
+Node.js / `npx` is required for the ADO, Azure MCP, and WorkIQ JSON declarations.
+Bluebird explicitly targets `IdentityDivision` / `Engineering` across all
+configurations because this workspace's GitHub remote cannot supply its ADO
+scope. No repository or branch is pinned, so the project-wide indexed
+repositories and server-selected branches remain available.
+
+Trust the checkout/configuration in the client and complete per-user sign-in and
+service permissions. Shared JSON ADO uses Azure CLI authentication (`az login`
+with an authorized account); VS Code retains its organization prompt and existing
+ADO authentication behavior. Agency manages authentication for its built-ins.
+No tokens, credentials, or authorization headers belong in these files.
+
+The [Copilot CLI discovery documentation](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers#adding-per-repository-mcp-servers)
+lists `.github/mcp.json` and checkout-local `.mcp.json`; it does not read
+`.vscode/mcp.json`. No redundant root `.mcp.json` is checked in here: a local file
+can take precedence over the shared file. The legacy Feature Orchestrator plugin
+and its bundled `.mcp.json` are retired (see
+[`feature-orchestrator-plugin/README.md`](feature-orchestrator-plugin/README.md)).
+Personal/global settings are intentionally not changed. The app's
+`.github/github-app.yml` configures instructions/scripts/automation, not MCP
+server definitions. Unrelated user-installed MCPs are not added without an
+approved server definition.
+
+Configuration parity does not guarantee startup or connectivity: missing Agency,
+Node.js, Azure CLI, client trust, sign-in, or service access remains a per-user
+setup requirement. Validate Agency's repository file without contacting services:
+
+```powershell
+agency config check --skip-remotes .\agency.toml
 ```
 
 ## Pre-requisites
