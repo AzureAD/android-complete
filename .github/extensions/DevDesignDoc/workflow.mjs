@@ -312,14 +312,14 @@ function looksLikeUnparsedJsonShape(text, kind = "design") {
             const balancedEnd = findBalancedJsonObjectEnd(rest, 0);
             if (balancedEnd === -1) return true;
             const suffix = rest.slice(balancedEnd + 1).trim();
-            if (!suffix) return true;
-            if (isShortNonHeadingText(suffix)) {
+            if (!suffix || isShortNonHeadingText(suffix)) {
                 const candidate = rest.slice(0, balancedEnd + 1);
                 const parsed = tryParseJsonObject(candidate);
                 if (parsed) {
-                    return kind === "design" ? isDesignMetadataRecord(parsed) : isAnyKnownMetadataRecord(parsed);
+                    return (kind === "design" ? isDesignMetadataRecord(parsed) : isAnyKnownMetadataRecord(parsed))
+                        || hasExplicitMetadataMarkerBefore(trimmed, braceStart);
                 }
-                return looksLikeExpectedMetadataText(candidate, kind);
+                return !suffix || looksLikeExpectedMetadataText(candidate, kind);
             }
         }
     }
@@ -664,13 +664,12 @@ function repairJsonStrings(input) {
                         }
                     } else if (isJsonValueStart(afterComma)) {
                         if (isCleanSingleLineArrayTail(k, parent, stack)) {
-                            if (inlineBraceDepth > 0 || escapedQuotesInValue % 2 === 1) return null;
+                            if (inlineBraceDepth > 0 || escapedQuotesInValue > 0) return null;
                             closes = true;
-                        } else if (escapedQuotesInValue % 2 === 0) {
-                            // Ambiguous in a single-line array: could be a second item containing an unescaped quote.
+                        } else {
+                            // Ambiguous in a single-line array (could be a second item with unescaped quotes or inline quoted list): fail closed.
                             return null;
                         }
-                        // Odd interior quote count with a non-JSON tail (e.g. `"on", "off", or "auto"`): escape this interior quote.
                     }
                 } else {
                     closes = true;
@@ -746,30 +745,49 @@ function metadataPredicateForKind(kind, explicitPredicate) {
     return null;
 }
 
+function stripMarkdownCodeSpans(text) {
+    let out = "";
+    let i = 0;
+    const n = text.length;
+    while (i < n) {
+        if (text[i] === "`") {
+            let ticks = 0;
+            while (i + ticks < n && text[i + ticks] === "`") ticks++;
+            const closeIdx = text.indexOf("`".repeat(ticks), i + ticks);
+            if (closeIdx !== -1) {
+                i = closeIdx + ticks;
+                continue;
+            }
+            out += text.slice(i, i + ticks);
+            i += ticks;
+            continue;
+        }
+        out += text[i];
+        i++;
+    }
+    return out;
+}
+
 function suffixLooksLikeBrokenJsonTail(suffix) {
     if (!suffix) return false;
     if (/^[,:\]\}"]/.test(suffix)) return true;
+    const stripped = stripMarkdownCodeSpans(suffix);
     let rawBraces = 0;
     let rawBrackets = 0;
-    let unescapedQuotes = 0;
-    for (let i = 0; i < suffix.length; i++) {
-        const ch = suffix[i];
+    for (let i = 0; i < stripped.length; i++) {
+        const ch = stripped[i];
         if (ch === "\\") {
             i++;
             continue;
         }
-        if (ch === '"') unescapedQuotes++;
-        else if (ch === "{") rawBraces++;
-        else if (ch === "}") {
-            rawBraces--;
-            if (rawBraces < 0) return true;
-        } else if (ch === "[") rawBrackets++;
-        else if (ch === "]") {
-            rawBrackets--;
-            if (rawBrackets < 0) return true;
-        }
+        if (ch === "{") rawBraces++;
+        else if (ch === "}") rawBraces--;
+        else if (ch === "[") rawBrackets++;
+        else if (ch === "]") rawBrackets--;
     }
-    return rawBraces < 0 || rawBrackets < 0 || (unescapedQuotes % 2 === 1 && /[\}\]]/.test(suffix));
+    if (rawBraces >= 0 && rawBrackets >= 0) return false;
+    // Unmatched `}` or `]` outside code spans is only a broken JSON tail when paired with JSON string/key delimiters.
+    return /"(?:[ \t\r\n]*[,:\}\]]|$)/.test(stripped);
 }
 
 function resolveUnfencedObjectSpan(text, start) {
@@ -832,10 +850,10 @@ function extractUnfencedJsonEnvelope(trimmed, kind, isMetadata, options = {}) {
         if (parsed && end !== -1) {
             const suffix = trimmed.slice(end + 1).trim();
             if (!suffix) {
-                if (!requireMetadata && (atStart || prefix.length < 160)) {
-                    return { data: parsed, markdown: atStart ? "" : prefix, jsonParseFailed: false };
+                if (atStart && !requireMetadata) {
+                    return { data: parsed, markdown: "", jsonParseFailed: false };
                 }
-                if (atLineStart && (metadataCheck(parsed) || hasMarker)) {
+                if ((atLineStart || validPreamble) && (metadataCheck(parsed) || hasMarker)) {
                     return { data: parsed, markdown: atStart ? "" : prefix, jsonParseFailed: false };
                 }
                 return null;
@@ -863,7 +881,7 @@ function extractUnfencedJsonEnvelope(trimmed, kind, isMetadata, options = {}) {
     }
 
     // Check line-start `{` positions first (e.g. `Verdict: GO\n\n{"verdict":...}` or `Here is the design:\n{"title":...}`),
-    // then fall back to the first `{` after a short colon-ending preamble.
+    // then fall back to the first `{` after a short colon-ending non-heading preamble.
     const lineBraceRe = /^[ \t]*\{/gm;
     let match;
     while ((match = lineBraceRe.exec(trimmed)) !== null) {
@@ -876,7 +894,8 @@ function extractUnfencedJsonEnvelope(trimmed, kind, isMetadata, options = {}) {
         const firstBrace = trimmed.indexOf("{");
         if (firstBrace > 0) {
             const rawPrefix = trimmed.slice(0, firstBrace);
-            if (rawPrefix.trim().endsWith(":") || rawPrefix.length < 160) {
+            const prefix = rawPrefix.trim();
+            if (isShortNonHeadingText(prefix) && prefix.endsWith(":")) {
                 const result = trySpan(firstBrace, rawPrefix, false);
                 if (result) return result;
             }

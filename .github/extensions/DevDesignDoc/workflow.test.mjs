@@ -1129,7 +1129,7 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
     assert.equal(parsedMissingColon.verdict, "NO-GO");
     assert.equal(parsedMissingColon.pass, false);
 
-    // 15. Single-line array string containing quoted list `"on", "off", or "auto"` is NOT split into fabricated blocking findings
+    // 15. Ambiguous single-line array boundaries (quoted list `"on", "off", or "auto"` and odd-quote two-item findings) fail closed
     const quotedListSuggestionReview = [
         "{",
         '  "verdict": "GO",',
@@ -1138,11 +1138,15 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
         "}",
     ].join("\n");
     const parsedQuotedList = parseReviewOutput(quotedListSuggestionReview);
-    assert.equal(parsedQuotedList.unparseable, false);
-    assert.equal(parsedQuotedList.verdict, "GO");
-    assert.equal(parsedQuotedList.pass, true);
-    assert.equal(parsedQuotedList.findings.length, 1);
-    assert.equal(parsedQuotedList.findings[0].severity, "suggestion");
+    assert.equal(parsedQuotedList.unparseable, true);
+    assert.equal(parsedQuotedList.verdict, "NO-GO");
+    assert.equal(parsedQuotedList.pass, false);
+
+    const oddQuoteTwoItemFindingsReview = '{"verdict":"GO","summary":"Review complete.","findings":["[suggestion] Document the " character.", "Token "leak" exposes credentials"]}';
+    const parsedOddQuoteTwoItems = parseReviewOutput(oddQuoteTwoItemFindingsReview);
+    assert.equal(parsedOddQuoteTwoItems.unparseable, true);
+    assert.equal(parsedOddQuoteTwoItems.verdict, "NO-GO");
+    assert.equal(parsedOddQuoteTwoItems.pass, false);
 
     // 16. Metadata JSON followed by short trailing prose ("Thanks.") extracts metadata for evidence and design (and unwraps persisted objects)
     const evidenceWithThanks = '{"status":"blocked","blockingReason":"Missing broker checkout"}\n\nThanks.';
@@ -1413,4 +1417,35 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
     assert.equal(parsedWrappedEvidenceAlias.status, "verified");
     assert.equal(parsedWrappedEvidenceAlias.summary, "Verified common");
     assert.equal(parsedWrappedEvidenceAlias.summaryMarkdown, "## Verified Pins\n- common");
+
+    // 32. Inline JSON at the end of short Markdown is preserved intact (never stripped as metadata)
+    const inlineTerminalPayloadDesign = '# Event Design\n\nEmit the payload {"event":"start"}';
+    const parsedInlineTerminal = parseDesignOutput(inlineTerminalPayloadDesign);
+    assert.deepEqual(validateDesign(parsedInlineTerminal), []);
+    assert.equal(parsedInlineTerminal.title, "Event Design");
+    assert.equal(parsedInlineTerminal.markdown, inlineTerminalPayloadDesign);
+
+    const colonInlinePayloadDesign = 'Payload: {"event":"start"}';
+    const parsedColonInline = parseDesignOutput(colonInlinePayloadDesign, { title: "Event Design" });
+    assert.deepEqual(validateDesign(parsedColonInline), []);
+    assert.equal(parsedColonInline.markdown, colonInlinePayloadDesign);
+
+    // 33. Complete metadata JSON followed by trailing Markdown prose mentioning `}` parses cleanly for review, evidence, and design
+    const trailingBraceNote = "The Kotlin block ends with `}`.";
+    const reviewWithTrailingBraceProse = `{"verdict":"GO","findings":[]}\n\n${trailingBraceNote}`;
+    const parsedReviewBraceProse = parseReviewOutput(reviewWithTrailingBraceProse);
+    assert.equal(parsedReviewBraceProse.unparseable, false);
+    assert.equal(parsedReviewBraceProse.verdict, "GO");
+    assert.equal(parsedReviewBraceProse.pass, true);
+
+    const evidenceWithTrailingBraceProse = `{"status":"blocked","blockingReason":"Missing broker checkout"}\n\n${trailingBraceNote}`;
+    const parsedEvidenceBraceProse = parseEvidenceOutput(evidenceWithTrailingBraceProse, [{ repository: "broker", revision: revB }]);
+    assert.equal(parsedEvidenceBraceProse.status, "blocked");
+    assert.match(parsedEvidenceBraceProse.blockingReason, /Missing broker checkout/);
+
+    const designWithTrailingBraceProse = `${JSON.stringify(sampleDesignJson)}\n\n${trailingBraceNote}`;
+    const parsedDesignBraceProse = parseDesignOutput(designWithTrailingBraceProse);
+    assert.deepEqual(validateDesign(parsedDesignBraceProse), []);
+    assert.equal(parsedDesignBraceProse.title, sampleDesignJson.title);
+    assert.deepEqual(parsedDesignBraceProse.targetRepos, ["common", "broker"]);
 });
