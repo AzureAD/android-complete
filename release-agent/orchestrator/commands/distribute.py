@@ -753,11 +753,17 @@ def build_human_preview_summary(preview_obj: dict) -> dict | None:
                 if isinstance(upd, dict):
                     point_updates += len(upd.get("point_ids") or [])
 
+    triage_reassignments = pre.get("triage_reassignments") or {}
     return {
         "broker_manual_total": broker_manual,
         "auth_manual_total": auth_manual,
         "manual_total": broker_manual + auth_manual,
         "triage_total": triage_cases,
+        "triage_reassignments": [
+            {"case_id": cid, **row}
+            for cid, row in sorted(triage_reassignments.items())
+            if isinstance(row, dict)
+        ],
         "point_updates_count": point_updates,
         "already_valid": point_updates == 0,
         "participants": sorted(per_user.values(), key=lambda r: (r["name"].lower(), r["upn"])),

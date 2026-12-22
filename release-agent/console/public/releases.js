@@ -4902,6 +4902,24 @@ export class ReleasesController {
               (hs.participants || []).length
             } eligible engineers participating)</div>`;
 
+      const triageReassignments = Array.isArray(hs.triage_reassignments) ? hs.triage_reassignments : [];
+      const triageReassignBanner = triageReassignments.length
+        ? `<div class="toolbar-hint" style="margin-top:8px;padding:8px 10px;border-left:3px solid var(--warning);background:rgba(210,153,34,0.08);border-radius:4px">
+            <strong>Automation Failure Reassignments (${triageReassignments.length}):</strong>
+            If an automated test owner is not available (not on the current team roster, OOF, OCE, or excluded), it is reassigned to the Release Owner.
+            <ul style="margin:4px 0 0 18px;padding:0">
+              ${triageReassignments
+                .map(
+                  (r) =>
+                    `<li><code>${escapeHtml(String(r.case_key || r.case_id || ''))}</code>: <s>${escapeHtml(
+                      r.original_name || r.original_upn || ''
+                    )}</s> → <strong>Release Owner</strong> (${escapeHtml(r.reason || 'unavailable')})</li>`
+                )
+                .join('')}
+            </ul>
+          </div>`
+        : '';
+
       previewSectionHtml = `
         <div class="dist-preview-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
@@ -4928,6 +4946,7 @@ export class ReleasesController {
             </thead>
             <tbody>${rowsHtml}</tbody>
           </table>
+          ${triageReassignBanner}
           <details style="margin-top:8px">
             <summary style="cursor:pointer;font-size:11px;color:var(--text-muted);user-select:none">
               Technical audit digest (<code>${escapeHtml(reviewHash.slice(0, 18))}…</code>)

@@ -1489,3 +1489,130 @@ def test_on_demand_bugbash_updates_force_send_after_owner_rerun_preserves_valid_
     assert upd.status == "in_flight"
     assert upd.execution is None
     assert upd.data["posts_sent"] == 3
+
+
+def test_owner_triage_reassigns_unavailable_owners_to_release_owner():
+    """Automation failures owned by non-roster, OOF, OCE, or excluded engineers are
+    reassigned to the Release Owner with original_assignee + reassigned_reason recorded;
+    available team members and the Release Owner keep their own failures."""
+    from types import SimpleNamespace
+    from steps.bug_bash import distribute_tests as DT
+
+    ui_data = {
+        "fill_status": "completed",
+        "broker": {
+            "failed_case_ids": [101, 102, 103, 104, 105, 106],
+            "assigned_testers": {
+                "101": "active@microsoft.com",
+                "102": "former@microsoft.com",
+                "103": "oof_dev@microsoft.com",
+                "104": "oce_dev@microsoft.com",
+                "105": "mgr@microsoft.com",
+                "106": "owner@microsoft.com",
+            },
+        },
+        "auth": {
+            "failed_case_ids": [201],
+            "automated_case_ids": [201],
+            "target": {"layout": "partitioned"},
+            "assigned_testers": {"201": "former@microsoft.com"},
+        },
+    }
+    ctx = SimpleNamespace(
+        release=SimpleNamespace(owner_email="owner@microsoft.com"),
+        input=lambda name, default=None: default,
+        evidence=SimpleNamespace(step=lambda p, s: SimpleNamespace(data=ui_data)),
+    )
+    # Patch completed_result lookup on the lightweight context via direct monkeypatch
+    orig_completed = DT.completed_result
+    DT.completed_result = lambda _c: ui_data
+    try:
+        triage = DT._owner_triage(
+            ctx,
+            cases=[{"id": 201, "tags": []}],
+            cfg={"authenticator": {"triage_tags": ["Blocked"]}},
+            roster_upns={"active@microsoft.com", "oof_dev@microsoft.com", "oce_dev@microsoft.com", "owner@microsoft.com"},
+            always_excluded={"mgr@microsoft.com"},
+            oce="oce_dev@microsoft.com",
+            oof={"oof_dev@microsoft.com"},
+        )
+    finally:
+        DT.completed_result = orig_completed
+
+    # Available team member + Release Owner keep their own failures
+    assert triage["B:101"]["assignee"] == "active@microsoft.com"
+    assert "original_assignee" not in triage["B:101"]
+    assert triage["B:106"]["assignee"] == "owner@microsoft.com"
+    assert "original_assignee" not in triage["B:106"]
+
+    # Unavailable owners are reassigned to Release Owner with provenance
+    assert triage["B:102"]["assignee"] == "owner@microsoft.com"
+    assert triage["B:102"]["original_assignee"] == "former@microsoft.com"
+    assert triage["B:102"]["reassigned_reason"] == "not on current team roster"
+
+    assert triage["B:103"]["assignee"] == "owner@microsoft.com"
+    assert triage["B:103"]["original_assignee"] == "oof_dev@microsoft.com"
+    assert triage["B:103"]["reassigned_reason"] == "OOF"
+
+    assert triage["B:104"]["assignee"] == "owner@microsoft.com"
+    assert triage["B:104"]["original_assignee"] == "oce_dev@microsoft.com"
+    assert triage["B:104"]["reassigned_reason"] == "OCE"
+
+    assert triage["B:105"]["assignee"] == "owner@microsoft.com"
+    assert triage["B:105"]["original_assignee"] == "mgr@microsoft.com"
+    assert triage["B:105"]["reassigned_reason"] == "excluded"
+
+    assert triage["A:201"]["assignee"] == "owner@microsoft.com"
+    assert triage["A:201"]["original_assignee"] == "former@microsoft.com"
+    assert triage["A:201"]["reassigned_reason"] == "not on current team roster"
+
+
+def test_render_update_flaky_guidance_and_strikethrough_reassigned_owner():
+    """Automation Failure Triage copy documents flaky-test fix + manual execution,
+    notes unavailable-owner fallback to Release Owner, and strikes through original owners."""
+    from tools import bugbash as BB
+
+    prog = {
+        "total": 1,
+        "done": 0,
+        "remaining": 1,
+        "auto_failed_remaining_by_product": {"Broker": 1},
+        "owners": {
+            "owner@microsoft.com": {
+                "name": "Pedro",
+                "total": 1,
+                "done": 0,
+                "remaining": 1,
+                "tests": [
+                    {
+                        "id": "1400731",
+                        "name": "Broker Sign-In",
+                        "url": "https://ado/1400731",
+                        "state": "failed",
+                        "products": ["Broker"],
+                        "auto_failed": True,
+                    }
+                ],
+            }
+        },
+    }
+    html, _ = BB.render_update(
+        prog,
+        "August 2026",
+        [{"name": "Broker test plan", "url": "https://ado/plan"}],
+        {"owner@microsoft.com": {"id": "11111111-1111-1111-1111-111111111111", "name": "Pedro"}},
+        triage_reassignments={
+            "1400731": {
+                "case_key": "B:1400731",
+                "original_upn": "former@microsoft.com",
+                "original_name": "Former Engineer",
+                "assigned_upn": "owner@microsoft.com",
+                "reason": "not on current team roster",
+            }
+        },
+    )
+    assert "flaky" in html
+    assert "execute the test manually on a device" in html
+    assert "reassigned to the Release Owner" in html
+    assert "<s>Former Engineer</s> (not on current team roster → Release Owner)" in html
+

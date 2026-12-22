@@ -137,16 +137,62 @@ def _auth_cases(context):
             raise ValueError(f"Couldn't read Authenticator bug-bash cases: {detail}")
     return cases
 
-def _owner_triage(context, cases, cfg):
+def _triage_availability_reason(
+    upn: str,
+    *,
+    default_owner: str,
+    roster_upns: set[str] | None = None,
+    always_excluded: set[str] | None = None,
+    oce: str | None = None,
+    oof: set[str] | None = None,
+) -> str | None:
+    """Return why an automated test owner cannot triage this Bug Bash, or None if available."""
+    norm = D._identity(upn)
+    if not norm or norm == default_owner:
+        return None
+    if always_excluded and norm in always_excluded:
+        return "excluded"
+    if oce and norm == oce:
+        return "OCE"
+    if oof and norm in oof:
+        return "OOF"
+    if roster_upns is not None and norm not in roster_upns:
+        return "not on current team roster"
+    return None
+
+
+def _owner_triage(
+    context,
+    cases,
+    cfg,
+    *,
+    roster_upns: set[str] | None = None,
+    always_excluded: set[str] | None = None,
+    oce: str | None = None,
+    oof: set[str] | None = None,
+):
     result = None if context.input("auth_automated", MISSING) is not MISSING else completed_result(context)
     failed = context.input("auth_failed", []) if result is None else result["auth"]["failed_case_ids"]
     ui_step = context.evidence.step("bug_bash", "ui_test_status") if result is not None else None
     ui_data = (ui_step.data or {}) if ui_step else {}
     default_owner = context.release.owner_email.strip().casefold()
 
-    def _assigned(mapping, cid):
-        upn = (mapping or {}).get(str(cid))
-        return upn.strip().casefold() if isinstance(upn, str) and upn.strip() else default_owner
+    def _assigned_with_availability(mapping, cid):
+        raw = (mapping or {}).get(str(cid))
+        orig = raw.strip().casefold() if isinstance(raw, str) and raw.strip() else ""
+        if not orig:
+            return default_owner, None, None
+        reason = _triage_availability_reason(
+            orig,
+            default_owner=default_owner,
+            roster_upns=roster_upns,
+            always_excluded=always_excluded,
+            oce=oce,
+            oof=oof,
+        )
+        if reason:
+            return default_owner, orig, reason
+        return orig, None, None
 
     auth_assigned = (ui_data.get("auth") or {}).get("assigned_testers")
     broker_assigned = (ui_data.get("broker") or {}).get("assigned_testers")
@@ -163,21 +209,33 @@ def _owner_triage(context, cases, cfg):
         if int(case["id"]) in failed:
             reasons.append("failed_automation")
         if reasons:
-            assignee = (_assigned(auth_assigned, case["id"])
-                        if "failed_automation" in reasons and "blocked" not in reasons
-                        else default_owner)
-            triage[f"A:{case['id']}"] = {"assignee": assignee, "reasons": reasons}
+            if "failed_automation" in reasons and "blocked" not in reasons:
+                assignee, orig, reason = _assigned_with_availability(auth_assigned, case["id"])
+            else:
+                assignee, orig, reason = default_owner, None, None
+            entry = {"assignee": assignee, "reasons": reasons}
+            if orig and reason:
+                entry["original_assignee"] = orig
+                entry["reassigned_reason"] = reason
+            triage[f"A:{case['id']}"] = entry
     if result is not None:
         if "monthly" in result:
             for group in _monthly_groups(context, result):
                 for point in group["points"]:
                     if point.get("outcome", "").casefold() not in ("passed", "notapplicable"):
-                        triage[f"A:{point['case_id']}"] = {
-                            "assignee": _assigned(monthly_assigned, point["case_id"]),
-                            "reasons": ["monthly_investigation"]}
+                        assignee, orig, reason = _assigned_with_availability(monthly_assigned, point["case_id"])
+                        entry = {"assignee": assignee, "reasons": ["monthly_investigation"]}
+                        if orig and reason:
+                            entry["original_assignee"] = orig
+                            entry["reassigned_reason"] = reason
+                        triage[f"A:{point['case_id']}"] = entry
         for cid in result["broker"]["failed_case_ids"]:
-            triage[f"B:{cid}"] = {
-                "assignee": _assigned(broker_assigned, cid), "reasons": ["failed_automation"]}
+            assignee, orig, reason = _assigned_with_availability(broker_assigned, cid)
+            entry = {"assignee": assignee, "reasons": ["failed_automation"]}
+            if orig and reason:
+                entry["original_assignee"] = orig
+                entry["reassigned_reason"] = reason
+            triage[f"B:{cid}"] = entry
     return dict(sorted(triage.items()))
 
 def _monthly_groups(context, completed):
@@ -384,7 +442,39 @@ def _inspect(context, report, oof, data, roster_file=None):
         if not ok:
             raise ValueError(f"couldn't read Broker manual tests: {detail}")
     acases = _auth_cases(context)
-    triage = _owner_triage(context, acases, cfg)
+    roster_upns = {D._identity(m["upn"]) for m in roster if m.get("upn")}
+    roster_names = {D._identity(m["upn"]): m.get("name") or m["upn"] for m in roster if m.get("upn")}
+    always_excluded_set = {D._identity(x) for x in (cfg.get("always_excluded") or []) if x}
+    oce_norm = D._identity(oce) if oce else None
+    oof_set = {D._identity(x) for x in (excluded or []) if x}
+    triage = _owner_triage(
+        context,
+        acases,
+        cfg,
+        roster_upns=roster_upns,
+        always_excluded=always_excluded_set,
+        oce=oce_norm,
+        oof=oof_set,
+    )
+    triage_reassignments = {}
+    for key, row in triage.items():
+        orig = row.get("original_assignee")
+        reason = row.get("reassigned_reason")
+        if orig and reason:
+            parts = key.split(":")
+            cid = parts[1] if len(parts) > 1 else key
+            orig_label = roster_names.get(orig) or orig.split("@", 1)[0]
+            triage_reassignments[cid] = {
+                "case_key": key,
+                "original_upn": orig,
+                "original_name": orig_label,
+                "assigned_upn": row["assignee"],
+                "reason": reason,
+            }
+    if triage_reassignments:
+        data["triage_reassignments"] = triage_reassignments
+    else:
+        data.pop("triage_reassignments", None)
     monthly = fill.get("binding", {}).get("auth", {}).get("monthly", {})
     monthly_ids = {b["case_id"] for b in monthly.get("bindings", [])}
     manual_auth = [c for c in acases if int(c["id"]) not in set(automated) | monthly_ids
@@ -439,7 +529,12 @@ def _inspect(context, report, oof, data, roster_file=None):
     result = D.distribute([{"id": key, "assignee": current[key]["assignee"]} for key in keys], eligible)
     targets = {**result["assignments"], **{key: row["assignee"] for key, row in triage.items()}}
     case_changes = [{"case": key, "from": current[key]["assignee"], "to": target,
-                     "reason": ", ".join(triage[key]["reasons"]) if key in triage else "eligibility/workload balance"}
+                     "reason": (
+                         f"{', '.join(triage[key]['reasons'])} ({triage[key]['original_assignee']} "
+                         f"{triage[key]['reassigned_reason']} -> release owner)"
+                         if key in triage and triage[key].get("original_assignee")
+                         else (", ".join(triage[key]["reasons"]) if key in triage else "eligibility/workload balance")
+                     )}
                     for key, target in targets.items()
                     if D._identity(current[key]["assignee"]) != D._identity(target)]
     point_changes = []
@@ -456,6 +551,7 @@ def _inspect(context, report, oof, data, roster_file=None):
         broker_total=len(manual_broker), auth_total=len(manual_auth),
         auth_excluded_automated=sum(int(c["id"]) in automated for c in acases),
         owner_triage=triage,
+        triage_reassignments=triage_reassignments,
         current_counts={upn: sum(D._identity(current[key]["assignee"]) == upn for key in keys) for upn in eligible},
         proposed_counts=result["counts"], case_changes=case_changes, point_changes=point_changes,
         valid=not case_changes and not point_changes,
@@ -474,6 +570,7 @@ def _inspect(context, report, oof, data, roster_file=None):
             key: {"assignee": D._identity(row["assignee"]), "identity_id": row["identity_id"]}
             for key, row in current.items()},
         "targets": targets, "points": groups,
+        "triage_reassignments": triage_reassignments,
     }
 
 @dataclass(frozen=True)
@@ -502,7 +599,10 @@ KNOWLEDGE = {'summary': 'Validate live Current Tester distribution and apply onl
          "cross-platform 'Automated' tag. Cases with a configured triage tag (Blocked) remain "
          'explicit owner-triage work, not silently discarded or treated as runnable. Applied '
          'automated failures stay in triage assigned to their test owner from ui_test_status '
-         '(falling back to the release owner when unowned). The remaining manual cases are '
+         'when that owner is on the current team roster and available; if the automated test '
+         'owner is unavailable (not on the current team roster, OOF, primary OCE, or excluded), '
+         'the failure is reassigned to the release owner with the original owner struck through '
+         'for visibility. The remaining manual cases are '
          'evenly distributed; triage is not counted in the manual workload. Eligible = the '
          "roster DL 'androididentity@microsoft.com' MINUS the always-excluded people (jialh, "
          'moghosh, veenasoman), the release owner, the current on-call engineer (OCE), and '

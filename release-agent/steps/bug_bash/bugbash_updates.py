@@ -178,6 +178,8 @@ def prepare_update(context, progress, members_file=None):
     )
     people = context.input("people", MISSING) if members_file is None else MISSING
     cc_mode = env.announcement_cc_mode()
+    dist_data = context.evidence.step("bug_bash", "distribute_tests").data or {}
+    triage_reassignments = thaw(dist_data.get("triage_reassignments")) if isinstance(dist_data.get("triage_reassignments"), dict) else None
     if people is MISSING and members_file is None and (redirected_self or cc_mode == "off"):
         # When redirected to self-chat OR when announcement_cc_mode is 'off' (test profile,
         # where the bound [TEST] meeting chat only invited @owner), render full owner names
@@ -189,6 +191,7 @@ def prepare_update(context, progress, members_file=None):
                 plan_links(context),
                 {},
                 mention_pending=False,
+                triage_reassignments=triage_reassignments,
             )
         except ValueError as exc:
             return False, None, str(exc)
@@ -217,8 +220,13 @@ def prepare_update(context, progress, members_file=None):
         if not ok:
             return False, None, detail
     try:
-        content, mentions = BB.render_update(progress, schedule.target_month_label(context.release) or "Bug Bash",
-                                             plan_links(context), people)
+        content, mentions = BB.render_update(
+            progress,
+            schedule.target_month_label(context.release) or "Bug Bash",
+            plan_links(context),
+            people,
+            triage_reassignments=triage_reassignments,
+        )
     except ValueError as exc:
         return False, None, str(exc)
     return True, {
@@ -509,9 +517,11 @@ KNOWLEDGE = {
             'q': 'How are Manual Test Pass vs. Automation Failure Triage separated?',
             'a': '**🧪 Manual Test Pass** lists test points testers execute on devices; '
                  '**🔬 Automation Failure Triage** groups Broker and Authenticator CI failures '
-                 'recorded by `ui_test_status` (assigned to test owners, falling back to the '
-                 'release owner) so engineers investigate pipeline logs rather than re-running '
-                 'the full suite manually.',
+                 'recorded by `ui_test_status` (assigned to available team test owners, or '
+                 'reassigned to the release owner with the original owner struck through when '
+                 'the test owner is not on the current team roster, OOF, OCE, or excluded). '
+                 'If a failed automated test is flaky, it must be fixed so it does not fail '
+                 'again; in the meantime, execute the test manually so the Bug Bash can proceed.',
         },
         {
             'q': "Why group by the release point's Current Tester instead of AssignedTo?",

@@ -540,7 +540,15 @@ def resolve_mention_people(chat_id, owners, timeout=90, *, member_observation=No
     return True, people, ""
 
 
-def render_update(progress, month_year, plan_links, people=None, *, mention_pending=True):
+def render_update(
+    progress,
+    month_year,
+    plan_links,
+    people=None,
+    *,
+    mention_pending=True,
+    triage_reassignments=None,
+):
     """(html, mentions) for the Teams chat update.
 
     Splits work into two dedicated sections (`🧪 Manual Test Pass` and
@@ -583,6 +591,8 @@ def render_update(progress, month_year, plan_links, people=None, *, mention_pend
         })
         return f'<b><at id="{mi}">{escape(who)}</at></b>'
 
+    reassigned_map = triage_reassignments if isinstance(triage_reassignments, dict) else {}
+
     def _render_test_row(t: dict) -> str:
         products = t.get("products")
         if (
@@ -593,10 +603,20 @@ def render_update(progress, month_year, plan_links, people=None, *, mention_pend
             raise ValueError(f"Missing/invalid source product for test {t['id']}; gather fresh progress")
         badge = " / ".join(dict.fromkeys(products))
         icon = _STATE_ICON.get(t["state"], "⬜")
+        reassign_html = ""
+        if t.get("auto_failed"):
+            info = reassigned_map.get(str(t["id"]))
+            if isinstance(info, dict) and (info.get("original_name") or info.get("original_upn")):
+                orig_label = str(info.get("original_name") or info.get("original_upn"))
+                reason = str(info.get("reason") or "unavailable")
+                reassign_html = (
+                    f' <span style="color:#605e5c;font-size:12px;">'
+                    f'— <s>{escape(orig_label)}</s> ({escape(reason)} → Release Owner)</span>'
+                )
         return (
             f'<li>{icon} <b>[{escape(badge)}]</b> '
             f'<a href="{escape(t["url"], quote=True)}">'
-            f'{escape(str(t["id"]))}</a> — {escape(t["name"])}</li>'
+            f'{escape(str(t["id"]))}</a> — {escape(t["name"])}{reassign_html}</li>'
         )
 
     def _collect_section_entries(*, triage: bool) -> tuple[list[dict], int, int]:
@@ -686,8 +706,12 @@ def render_update(progress, month_year, plan_links, people=None, *, mention_pend
             f'<div style="font-size:15px;font-weight:700;color:{triage_border};margin:0 0 2px;">'
             f'🔬 Automation Failure Triage &nbsp;·&nbsp; {t_done}/{t_total} resolved ({t_rem} remaining){prod_suffix}</div>'
             f'<div style="font-size:12.5px;color:#605e5c;margin:0 0 8px;">'
-            f'Investigate RC pipeline failure logs — mark <b>Passed / N/A</b> in ADO if transient or environmental, '
-            f'or file &amp; link a bug if product regression <i>(not a manual device re-run)</i>.</div>'
+            f'Investigate RC pipeline failure logs — if a test case is <b>flaky</b>, it must be fixed '
+            f'to prevent it from failing again; in the meantime, <b>execute the test manually on a device</b> '
+            f'so this Bug Bash can proceed (mark <b>Passed / Failed</b> in ADO). '
+            f'If it is a product regression, file &amp; link a bug. '
+            f'<i>(If an automated test owner is not available — not on the current team, OOF, OCE, or excluded — '
+            f'it is reassigned to the Release Owner.)</i></div>'
             f'{triage_blocks}'
             f'</div>'
         )
