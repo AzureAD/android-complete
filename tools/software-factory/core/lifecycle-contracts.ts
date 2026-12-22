@@ -245,7 +245,7 @@ export interface FactoryFeature extends Feature {
     sessionOwnerOnline?: boolean | null;
     activity: ActivityEntry[];
     currentProgress: ChatProgress | null;
-    currentArtifacts: { intake: string | null; design: string | null; plan: string | null; monitor: string | null; retirement?: string | null };
+    currentArtifacts: { intake: string | null; design: string | null; plan: string | null; monitor: string | null; retirement?: string | null; planningAttempt?: string | null };
     recovery?: {
         code: "shared_completion_reconciliation_required"; message: string;
         command: { kind: "reconcile_shared_completion"; featureId: string };

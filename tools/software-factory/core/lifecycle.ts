@@ -455,9 +455,18 @@ export class Lifecycle {
         });
     }
 
-    feedback(featureId: string, stage: "design" | "plan", expectedArtifactId: string, feedback: string) {
+    revisionTarget(featureId: string, stage: "design" | "plan", expectedArtifactId: string): Artifact {
         const artifact = this.store.latest(featureId, stage);
-        if (!artifact || artifact.id !== expectedArtifactId) throw new FactoryError("stale_artifact", "Review the current artifact before requesting a revision.", 409);
+        if (artifact && artifact.id === expectedArtifactId) return artifact;
+        if (stage === "plan") {
+            const attempt = this.store.latest(featureId, "planning_attempt");
+            if (attempt && attempt.id === expectedArtifactId) return attempt;
+        }
+        throw new FactoryError("stale_artifact", "Review the current artifact before requesting a revision.", 409);
+    }
+
+    feedback(featureId: string, stage: "design" | "plan", expectedArtifactId: string, feedback: string) {
+        const artifact = this.revisionTarget(featureId, stage, expectedArtifactId);
         this.store.change(featureId, (state) => {
             state.feedback.push({ id: randomUUID(), stage, revision: artifact.requirementsRevision, text: text(feedback, "Revision feedback"), createdAt: now() });
             state.completed = null;

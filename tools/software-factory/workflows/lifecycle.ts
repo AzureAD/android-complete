@@ -595,58 +595,162 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
             phase("Plan and independent review");
             const config = factory.configuration();
             const requirements = factory.store.registry.get(featureId).current;
+            const requirementIds = requirements.requirements.map((entry) => entry.id);
             const feedback = factory.store.state(featureId).feedback.filter((entry) => entry.stage === "plan" && entry.revision === requirements.id);
+            const currentAnalysisHash = hash(analysisConfiguration(config));
             let plan: unknown = null;
             const findings: string[] = [];
             const priorResolvedFindings: string[] = [];
             const reviewHistory: Json[] = [];
+            let carriedFromPriorAttempt = false;
+
+            const priorPlanArtifact = factory.store.state(featureId).artifacts.filter((item) =>
+                (item.kind === "planning_attempt" || item.kind === "plan") &&
+                item.requirementsRevision === execution.requirementsRevision &&
+                item.parentId === design.id &&
+                item.analysisHash === currentAnalysisHash,
+            ).at(-1);
+            if (priorPlanArtifact?.kind === "planning_attempt" && priorPlanArtifact.content && typeof priorPlanArtifact.content === "object" && !Array.isArray(priorPlanArtifact.content)) {
+                const attemptContent = priorPlanArtifact.content as Record<string, Json>;
+                const priorHistory = Array.isArray(attemptContent.reviewHistory) ? attemptContent.reviewHistory : [];
+                let lastValidPlan: ReturnType<typeof parsePlanOutput> | null = null;
+                let latestReviewFindings: string[] = [];
+                let latestValidationError: string | null = null;
+                let lastReviewFailed = false;
+                const resolvedFromHistory: string[] = [];
+                for (const rawEntry of priorHistory) {
+                    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+                    const entry = rawEntry as Record<string, Json>;
+                    if ("candidate" in entry && entry.candidate !== undefined && entry.candidate !== null) {
+                        try {
+                            lastValidPlan = parsePlanOutput(entry.candidate, config, requirementIds);
+                        } catch {
+                            // Unparseable candidate; keep any earlier valid candidate.
+                        }
+                    }
+                    const reviewObj = entry.review && typeof entry.review === "object" && !Array.isArray(entry.review)
+                        ? entry.review as Record<string, Json>
+                        : null;
+                    if (reviewObj) {
+                        if (latestReviewFindings.length) resolvedFromHistory.push(...latestReviewFindings);
+                        latestReviewFindings = Array.isArray(reviewObj.findings)
+                            ? reviewObj.findings.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
+                            : [];
+                        lastReviewFailed = reviewObj.pass === false;
+                        latestValidationError = null;
+                    } else if (typeof entry.validationError === "string" && entry.validationError.trim()) {
+                        latestValidationError = entry.validationError.trim();
+                    }
+                }
+                const seededFindings = [...new Set([
+                    ...latestReviewFindings,
+                    ...(latestValidationError ? [latestValidationError] : []),
+                ])];
+                if (!seededFindings.length && lastReviewFailed) {
+                    seededFindings.push("Independent review did not pass; verify every approved requirement and criterion.");
+                }
+                const seededActive = new Set(seededFindings);
+                const seededResolved = [...new Set(resolvedFromHistory)].filter((item) => !seededActive.has(item));
+                if (lastValidPlan) plan = lastValidPlan;
+                if (seededFindings.length) findings.push(...seededFindings);
+                if (seededResolved.length) priorResolvedFindings.push(...seededResolved);
+                if (lastValidPlan || seededFindings.length) {
+                    carriedFromPriorAttempt = true;
+                    ctx.log(lastValidPlan
+                        ? "Carrying forward prior planning_attempt candidate and review findings"
+                        : "Carrying forward prior planning_attempt findings");
+                }
+            } else if (priorPlanArtifact?.kind === "plan") {
+                try {
+                    plan = parsePlanOutput(priorPlanArtifact.content, config, requirementIds);
+                    carriedFromPriorAttempt = true;
+                    ctx.log("Carrying forward prior plan artifact for human-directed revision");
+                } catch {
+                    // Ignore malformed prior plan and start fresh.
+                }
+            }
+
+            const MAX_REVIEW_ROUNDS = 2;
+            const MAX_FORMAT_REPAIRS = 2;
             const allowedTargets = Object.keys(config.repositories);
             const referenceNote = `Only aliases in configuration.repositories (${allowedTargets.join(", ")}) are valid PBI repository targets; configuration.referenceRepositories are read-only evidence sources and must never be targeted by a PBI or flagged as missing target PBIs. `;
-            for (let attempt = 0; attempt <= 2; attempt++) {
+            const verticalSlicingNote =
+                "Slice by shippable vertical capability, independent flight, or repository boundary. " +
+                "Keep each flight declaration, its consuming logic, telemetry, tightly coupled UI fixes, and Tier 1/Tier 2 tests in the same vertical PBI/PR. " +
+                "Do not create standalone dead flag-declaration PBIs, telemetry-only PBIs, or artificial horizontal layer splits (flags vs. use-cases vs. ViewModel vs. UI/tests). " +
+                "For single-repo features, default to 1 implementation PBI per independent flight (or 1-2 cohesive vertical PBIs) plus the mandatory pre-mortem PBI. ";
+            for (let attempt = 0; attempt <= MAX_REVIEW_ROUNDS; attempt++) {
                 factory.assertFresh(featureId, executionId);
                 const activeFindings = new Set(findings);
                 const resolvedFindings = [...new Set(priorResolvedFindings)].filter((item) => !activeFindings.has(item));
-                const plannerGuidance = attempt === 0
-                    ? "Before finalizing the plan, use your read-only repository tools to verify each target repository's build/Gradle flavors, blocking PR/governance checks, and exact source and test file paths. "
+                const basePlannerGuidance = attempt === 0
+                    ? (carriedFromPriorAttempt && plan !== null
+                        ? "A prior planning attempt on this approved design already produced priorPlan. Before finalizing the updated plan, use your read-only repository tools to verify any changed target repository build/Gradle flavors, blocking PR/governance checks, and exact source and test file paths. Surgically update priorPlan to resolve every finding in findings and incorporate all human guidance in feedback while preserving all unaffected PBIs, exact code signatures/constants, verified file paths, telemetry schemas, and previously resolved fixes verbatim; do not rewrite unaffected sections from scratch. "
+                        : carriedFromPriorAttempt
+                            ? "A prior planning attempt on this approved design failed with the issues in findings. Before finalizing the plan, use your read-only repository tools to verify each target repository's build/Gradle flavors, blocking PR/governance checks, and exact source and test file paths, and resolve every issue in findings and all human guidance in feedback. "
+                            : "Before finalizing the plan, use your read-only repository tools to verify each target repository's build/Gradle flavors, blocking PR/governance checks, and exact source and test file paths. ")
                     : "Surgically update priorPlan to resolve every finding in findings while preserving all unaffected PBIs, exact code signatures/constants, verified file paths, telemetry schemas, and previously resolved fixes verbatim; do not rewrite unaffected sections from scratch. ";
-                const generated = await ctx.step(`${executionId}:planner:${attempt}`, async () => {
-                    const raw = await agent(
-                        `${boundaries}\nProduce a complete repo-targeted implementation plan. Each PBI targets exactly one configured target repository. ` +
-                        referenceNote +
-                        plannerGuidance +
-                        "Include self-contained implementation details, acceptance criteria, tests, exact requirement IDs, and a valid dependency DAG. " +
-                        "Do not reference local design-docs paths. Do not remove requirements or waive review findings. " +
-                        "Respond with a concise Markdown plan narrative (rollout waves, cross-repo ordering, verification strategy) followed by a single trailing fenced ```json block with { summary, items: [{ id, title, repository, description, requirementIds, acceptanceCriteria, dependsOn, files, tests }], blockingUnknowns }.\nDATA:\n" +
-                        JSON.stringify({
-                            requirements,
-                            design: compactDesign,
-                            configuration: analysisConfiguration(config),
-                            allowedTargetRepositories: allowedTargets,
-                            feedback,
-                            priorPlan: plan,
-                            findings,
-                            ...(resolvedFindings.length ? { priorResolvedFindings: resolvedFindings } : {}),
-                        }),
-                        { label: `Factory:planner:${attempt}`, agent: "feature-planner" },
-                    );
-                    return raw === undefined ? null : jsonValue(raw);
-                });
-                if (generated === null) throw new FactoryError("planner_failed", "The planner returned no usable output; no downstream action was taken.", 502);
-                let parsed: ReturnType<typeof parsePlanOutput>;
-                try { parsed = parsePlanOutput(generated, config, requirements.requirements.map((entry) => entry.id)); }
-                catch (error) {
-                    if (!(error instanceof FactoryError)) throw error;
-                    reviewHistory.push({ attempt, validationError: error.message, candidate: jsonValue(generated) });
-                    if (attempt === 2) {
-                        factory.store.artifact(featureId, "planning_attempt", execution.requirementsRevision, { recommendation: "NO-GO", reviewHistory }, design.id, executionId);
-                        await app.shared.finishRun(featureId, executionId);
-                        throw new FactoryError("plan_no_go", "Plan semantics still failed after two fixes; inspect the saved attempt history.", 409);
+
+                let parsed: ReturnType<typeof parsePlanOutput> | null = null;
+                let formatError: string | null = null;
+                let invalidCandidate: Json | null = null;
+                for (let formatAttempt = 0; formatAttempt <= MAX_FORMAT_REPAIRS; formatAttempt++) {
+                    factory.assertFresh(featureId, executionId);
+                    const stepKey = formatAttempt === 0
+                        ? `${executionId}:planner:${attempt}`
+                        : `${executionId}:planner:${attempt}:format:${formatAttempt}`;
+                    const label = formatAttempt === 0
+                        ? `Factory:planner:${attempt}`
+                        : `Factory:planner:${attempt}:format:${formatAttempt}`;
+                    const plannerGuidance = formatAttempt === 0
+                        ? basePlannerGuidance
+                        : "Your previous response failed plan output parsing/validation with the exact error in formatError. Fix the JSON/schema/contract violation in invalidCandidate while preserving all intended PBIs and addressing every item in findings and feedback; return concise Markdown followed by a single trailing fenced ```json block matching the required schema. ";
+                    const generated = await ctx.step(stepKey, async () => {
+                        const raw = await agent(
+                            `${boundaries}\nProduce a complete repo-targeted implementation plan. Each PBI targets exactly one configured target repository. ` +
+                            referenceNote +
+                            verticalSlicingNote +
+                            plannerGuidance +
+                            "Include self-contained implementation details, acceptance criteria, tests, exact requirement IDs, and a valid dependency DAG. " +
+                            "Do not reference local design-docs paths. Do not remove requirements or waive review findings. " +
+                            "Respond with a concise Markdown plan narrative (rollout waves, cross-repo ordering, verification strategy) followed by a single trailing fenced ```json block with { summary, items: [{ id, title, repository, description, requirementIds, acceptanceCriteria, dependsOn, files, tests }], blockingUnknowns }.\nDATA:\n" +
+                            JSON.stringify({
+                                requirements,
+                                design: compactDesign,
+                                configuration: analysisConfiguration(config),
+                                allowedTargetRepositories: allowedTargets,
+                                feedback,
+                                priorPlan: plan,
+                                findings,
+                                ...(resolvedFindings.length ? { priorResolvedFindings: resolvedFindings } : {}),
+                                ...(formatError ? { formatError, invalidCandidate } : {}),
+                            }),
+                            { label, agent: "feature-planner" },
+                        );
+                        return raw === undefined ? null : jsonValue(raw);
+                    });
+                    if (generated === null) throw new FactoryError("planner_failed", "The planner returned no usable output; no downstream action was taken.", 502);
+                    try {
+                        parsed = parsePlanOutput(generated, config, requirementIds);
+                        break;
+                    } catch (error) {
+                        if (!(error instanceof FactoryError)) throw error;
+                        reviewHistory.push({
+                            attempt,
+                            ...(formatAttempt > 0 ? { formatAttempt } : {}),
+                            validationError: error.message,
+                            candidate: jsonValue(generated),
+                        });
+                        if (formatAttempt === MAX_FORMAT_REPAIRS) {
+                            factory.store.artifact(featureId, "planning_attempt", execution.requirementsRevision, { recommendation: "NO-GO", reviewHistory }, design.id, executionId);
+                            await app.shared.finishRun(featureId, executionId);
+                            throw new FactoryError("plan_no_go", "Plan semantics still failed after two format repairs; inspect the saved attempt history.", 409);
+                        }
+                        formatError = error.message;
+                        invalidCandidate = generated;
                     }
-                    plan = generated;
-                    if (findings.length) priorResolvedFindings.push(...findings);
-                    findings.splice(0, findings.length, error.message);
-                    continue;
                 }
+                if (!parsed) throw new FactoryError("planner_failed", "The planner returned no usable output; no downstream action was taken.", 502);
                 plan = parsed;
                 if (parsed.blockingUnknowns.length) throw new FactoryError("planning_blocked", parsed.blockingUnknowns.join("\n"), 409);
                 factory.assertFresh(featureId, executionId);
@@ -658,9 +762,19 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                         "Treat design.design as authoritative; design.evidence is metadata only and never overrides design.design or plan. " +
                         "verifiedPlanPaths is host-verified directly from plan.items[].files and plan.items[].tests against the pinned repository checkouts: do not report a path marked status \"exists\" as missing or miswritten, and do flag any \"invalid_path\" entry or genuine \"suggestedExistingPath\" mismatch when an existing file was intended. " +
                         "Before emitting any finding claiming a PBI has an incorrect file path, command, symbol, or omission, verify the exact verbatim text inside plan (distinct from design or adjacent PBIs) and quote the exact offending substring from plan. " +
+                        "Flag standalone dead flag-declaration PBIs, telemetry-only PBIs, or unnecessary horizontal layer splits (such as separating flags, use-cases, ViewModels, UI, or tests for the same flight across separate PBIs); keep each flight declaration with its consuming logic, telemetry, tightly coupled UI fixes, and Tier 1/Tier 2 tests in the same vertical PBI, and do not demand unnecessary splitting of cohesive vertical slices. " +
+                        (feedback.length ? "When feedback is present, verify that the plan incorporates the human revision guidance without violating approved requirements. " : "") +
                         "Check repository routing, dependencies, completeness, tests, cloud self-containment, and scope. " +
                         "Respond in concise Markdown starting with `VERDICT: GO` (only if all checks pass with zero findings) or `VERDICT: REVISE` followed by a `## Findings` bullet list (or JSON `{ \"pass\": boolean, \"findings\": string[] }`).\nDATA:\n" +
-                        JSON.stringify({ requirements, design: compactDesign, configuration: analysisConfiguration(config), allowedTargetRepositories: allowedTargets, plan, verifiedPlanPaths }),
+                        JSON.stringify({
+                            requirements,
+                            design: compactDesign,
+                            configuration: analysisConfiguration(config),
+                            allowedTargetRepositories: allowedTargets,
+                            ...(feedback.length ? { feedback } : {}),
+                            plan,
+                            verifiedPlanPaths,
+                        }),
                         { label: `Factory:plan-review:${attempt}` },
                     );
                     return raw === undefined ? null : jsonValue(raw);
@@ -669,7 +783,7 @@ export async function planRun(ctx: Context, dependencies?: { provider: Provider 
                 const issues = checked.findings;
                 reviewHistory.push({ attempt, candidate: jsonValue(parsed), review: jsonValue(checked) });
                 if (checked.pass && !issues.length) { plan = { ...parsed, reviewHistory }; break; }
-                if (attempt === 2) {
+                if (attempt === MAX_REVIEW_ROUNDS) {
                     factory.store.artifact(featureId, "planning_attempt", execution.requirementsRevision, { recommendation: "NO-GO", reviewHistory }, design.id, executionId);
                     await app.shared.finishRun(featureId, executionId);
                     throw new FactoryError("plan_no_go", "Independent planning review still failed after two fixes; inspect its saved history.", 409);

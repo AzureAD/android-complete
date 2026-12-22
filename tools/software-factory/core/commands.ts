@@ -172,19 +172,22 @@ export function prepare(app: Application, input: unknown): PreparedCommand {
             confirm = !(command.approved === true && preview.approved);
             break;
         }
-        case "request_revision":
+        case "request_revision": {
             exactKeys(command, ["kind", "featureId", "stage", "expectedArtifactId", "feedback"], "Command");
             if (!["design", "plan"].includes(String(command.stage))) throw new FactoryError("invalid_stage", "Only design or plan revisions can be requested.");
-            if (app.lifecycle.store.onRetirementRoute(text(command.featureId, "Feature ID"))) {
+            const featureId = text(command.featureId, "Feature ID");
+            if (app.lifecycle.store.onRetirementRoute(featureId)) {
                 throw new FactoryError("retirement_route_active", "A retirement note has no revision workflow. Save a corrected note instead.", 409);
             }
+            app.lifecycle.revisionTarget(featureId, command.stage as "design" | "plan", text(command.expectedArtifactId, "Artifact ID"));
             text(command.feedback, "Feedback");
             scope = {
                 command: jsonValue(command),
-                outstandingEffects: jsonValue(app.lifecycle.store.state(text(command.featureId, "Feature ID")).operations),
+                outstandingEffects: jsonValue(app.lifecycle.store.state(featureId).operations),
                 effect: "Supersede future work and invalidate downstream approvals. Existing remote artifacts/tasks are not deleted or cancelled.",
             }; confirm = true;
             break;
+        }
         case "confirm_operation_not_sent": {
             exactKeys(command, ["kind", "featureId", "operationKey", "reason"], "Command");
             const operation = app.lifecycle.store.state(text(command.featureId, "Feature ID")).operations.find((entry) => entry.key === command.operationKey);

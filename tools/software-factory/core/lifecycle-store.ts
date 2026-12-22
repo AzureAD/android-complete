@@ -351,6 +351,18 @@ export class LifecycleStore {
             const parent = kind === "plan" ? this.latest(featureId, "design")?.id : null;
             return candidates.filter((item) => item.generation === generation && item.parentId === parent).at(-1) || null;
         }
+        if (kind === "planning_attempt") {
+            const parent = this.latest(featureId, "design")?.id;
+            const latestAttempt = candidates.filter((item) => item.parentId === parent).at(-1) || null;
+            if (!latestAttempt) return null;
+            const latestSavedPlan = state.artifacts.filter((item) =>
+                item.kind === "plan" && item.requirementsRevision === feature.current.id &&
+                item.analysisHash === analysisHash && item.parentId === parent).at(-1) || null;
+            if (!latestSavedPlan) return latestAttempt;
+            const attemptIndex = state.artifacts.findLastIndex((item) => item.id === latestAttempt.id);
+            const planIndex = state.artifacts.findLastIndex((item) => item.id === latestSavedPlan.id);
+            return attemptIndex > planIndex ? latestAttempt : null;
+        }
         if (kind === "monitor") {
             const parent = this.basis(featureId)?.id;
             return candidates.filter((item) => item.parentId === parent).at(-1) || null;
@@ -509,12 +521,14 @@ export class LifecycleStore {
         if (factory.executions.some((item) => ["starting", "running"].includes(item.status))) lifecycleStatus = "running";
         if (factory.completed?.revision === feature.current.id) lifecycleStatus = "completed";
         if (factory.cancelled) lifecycleStatus = "cancelled";
+        const planningAttempt = this.latest(featureId, "planning_attempt");
         return { ...feature, factory, lifecycleStatus,
             ...this.sharedSummary(featureId),
             sessionOwnerOnline: factory.sessionBinding?.kind === "chat" ? this.ownerOnline(factory.sessionBinding.sessionId) : null,
             activity: featureActivity(feature, factory), currentProgress: currentChatProgress(feature, factory), currentArtifacts: {
             intake: this.latest(featureId, "intake")?.id || null, design: design?.id || null, plan: plan?.id || null, monitor: this.latest(featureId, "monitor")?.id || null,
             ...(currentRetirement ? { retirement: currentRetirement.id } : {}),
+            ...(planningAttempt ? { planningAttempt: planningAttempt.id } : {}),
         } };
     }
 
