@@ -753,6 +753,7 @@ export class ReleaseBridge extends EventEmitter {
     this.keepAwakeProc = null;
     this.inFlightDrains = new Map();
     this._lastProgressAt = 0;
+    this._lastProgressText = '';
     this.schedulerState = {
       enabled: true,
       window: DEFAULT_SCHEDULE_WINDOW,
@@ -940,14 +941,23 @@ export class ReleaseBridge extends EventEmitter {
         if (!line) continue;
         const progMatch = line.match(/^\[progress(?::(info|ok|warn|error))?\]\s+(.+)$/i);
         if (progMatch) {
+          const progText = progMatch[2].trim();
           this._lastProgressAt = Date.now();
+          if (/^Finished\s+/i.test(progText)) {
+            this._lastProgressText = '';
+          } else {
+            this._lastProgressText = progText
+              .replace(/^Starting\s+/i, '')
+              .replace(/(?:\.\.\.|…)+$/, '')
+              .trim();
+          }
           for (const [, pendingEntry] of this.pending) {
             pendingEntry.resetWatchdog?.();
           }
           this.emitLog(
             (progMatch[1] || 'info').toLowerCase(),
             'progress',
-            progMatch[2].trim()
+            progText
           );
           continue;
         }
@@ -1175,10 +1185,17 @@ export class ReleaseBridge extends EventEmitter {
     }
     let heartbeat = null;
     if (!noisy) {
+      if (!useReadLane && this.pending.size === 0) {
+        this._lastProgressText = '';
+      }
       heartbeat = setInterval(() => {
         if (Date.now() - (this._lastProgressAt || 0) < 10_000) return;
         const secs = ((Date.now() - t0) / 1000).toFixed(0);
-        this.emitLog('info', 'heartbeat', `Still running ${method}${targetTag} (${secs}s elapsed)…`);
+        const activeLabel =
+          !useReadLane && this._lastProgressText && (this._lastProgressAt || 0) >= t0
+            ? this._lastProgressText
+            : `${method}${targetTag}`;
+        this.emitLog('info', 'heartbeat', `Still running ${activeLabel} (${secs}s elapsed)…`);
       }, 15_000);
       heartbeat.unref?.();
     }
