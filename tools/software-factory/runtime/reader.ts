@@ -13,7 +13,7 @@ import type { Application } from "../core/application.ts";
 import { exactKeys, FactoryError, object, text } from "../core/contracts.ts";
 import { jsonValue, type Execution } from "../core/lifecycle-contracts.ts";
 import { workerGuidance } from "./guidance.ts";
-import { deniedOptionalReferenceRoots, sourceInventory, sourceReceipt } from "./sources.ts";
+import { deniedOptionalReferenceRoots, sourceInventory, sourceReceipt, unadmittedGitlinkRoots } from "./sources.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 export const MAX_WORKER_VIEW_LINES = 2000;
@@ -1106,7 +1106,7 @@ function createCoderWriteTools(application: () => Application, host: () => Reade
 
 function filterExcludedSearchOutput(
     output: string,
-    mode: "glob" | "grep",
+    mode: "glob" | "grep" | "view_dir",
     target: string,
     workspace: string,
     pinnedRoots: Set<string>,
@@ -1118,14 +1118,58 @@ function filterExcludedSearchOutput(
         const normCandidate = normalize(candidate);
         return normCandidate === normRoot || normCandidate.startsWith(normRoot + path.sep);
     };
-    const normalizedPinned = new Set([...pinnedRoots].map((r) => normalize(path.resolve(r))));
+    const isStrictlyWithin = (root: string, candidate: string) => {
+        const normRoot = normalize(root);
+        const normCandidate = normalize(candidate);
+        return normCandidate !== normRoot && normCandidate.startsWith(normRoot + path.sep);
+    };
+    const resolvedPinnedList: string[] = [];
+    const normalizedPinned = new Set<string>();
+    for (const root of pinnedRoots) {
+        const resolved = path.resolve(root);
+        const normResolved = normalize(resolved);
+        if (!normalizedPinned.has(normResolved)) {
+            normalizedPinned.add(normResolved);
+            resolvedPinnedList.push(resolved);
+        }
+        try {
+            if (existsSync(resolved)) {
+                const canonical = realpathSync(resolved);
+                const normCanonical = normalize(canonical);
+                if (!normalizedPinned.has(normCanonical)) {
+                    normalizedPinned.add(normCanonical);
+                    resolvedPinnedList.push(canonical);
+                }
+            }
+        } catch {
+            // Keep lexical pinned root.
+        }
+    }
     const normalizedTarget = normalize(target);
     const normalizedDenied = [...deniedRoots].map((r) => path.resolve(r));
     const nestedGitCache = new Map<string, boolean>();
 
-    const isUnpinnedNestedGitDir = (dir: string): boolean => {
+    const deepestContaining = (roots: string[], candidate: string): string | null => {
+        let deepest: string | null = null;
+        let deepestLen = -1;
+        for (const root of roots) {
+            if (isWithin(root, candidate)) {
+                const len = normalize(root).length;
+                if (len > deepestLen) {
+                    deepest = root;
+                    deepestLen = len;
+                }
+            }
+        }
+        return deepest;
+    };
+
+    const hasPinnedDescendant = (dir: string): boolean =>
+        resolvedPinnedList.some((pinned) => isStrictlyWithin(dir, pinned));
+
+    const isUnpinnedNestedGitDir = (dir: string, stopBoundary: string): boolean => {
         const normDir = normalize(dir);
-        if (normDir === normalizedTarget) return false;
+        if (normDir === normalize(stopBoundary)) return false;
         const cached = nestedGitCache.get(normDir);
         if (cached !== undefined) return cached;
         let excluded = false;
@@ -1145,10 +1189,16 @@ function filterExcludedSearchOutput(
     };
 
     const pathInsideExcluded = (resolved: string): boolean => {
-        for (const denied of normalizedDenied) {
-            if (isWithin(denied, resolved)) return true;
+        const deepestDenied = deepestContaining(normalizedDenied, resolved);
+        const deepestPinned = deepestContaining(resolvedPinnedList, resolved);
+        if (deepestDenied !== null) {
+            if (deepestPinned === null || normalize(deepestPinned).length <= normalize(deepestDenied).length) {
+                return true;
+            }
         }
-        if (isWithin(target, resolved) && normalize(resolved) !== normalizedTarget) {
+        // Walk up to the deepest admitted boundary (either the deepest pinned checkout inside target, or target itself).
+        const stopBoundary = deepestPinned !== null && isWithin(target, deepestPinned) ? deepestPinned : target;
+        if (isWithin(stopBoundary, resolved) && normalize(resolved) !== normalize(stopBoundary)) {
             let current = resolved;
             try {
                 if (existsSync(current) && !lstatSync(current).isDirectory()) {
@@ -1157,8 +1207,8 @@ function filterExcludedSearchOutput(
             } catch {
                 current = path.dirname(current);
             }
-            while (isWithin(target, current) && normalize(current) !== normalizedTarget) {
-                if (isUnpinnedNestedGitDir(current)) return true;
+            while (isWithin(stopBoundary, current) && normalize(current) !== normalize(stopBoundary)) {
+                if (isUnpinnedNestedGitDir(current, stopBoundary)) return true;
                 const parent = path.dirname(current);
                 if (normalize(parent) === normalize(current)) break;
                 current = parent;
@@ -1167,19 +1217,23 @@ function filterExcludedSearchOutput(
         return false;
     };
 
-    const isExcludedCandidate = (rawCandidate: string): boolean => {
+    const resolveCandidates = (rawCandidate: string, baseDir: string): string[] => {
         const cleaned = rawCandidate.trim().replace(/^["'`]|["'`]$/g, "");
-        if (!cleaned) return false;
+        if (!cleaned) return [];
         const candidates: string[] = [];
-        const resolvedFromTarget = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(target, cleaned);
-        candidates.push(resolvedFromTarget);
-        if (!path.isAbsolute(cleaned)) {
+        const resolvedFromBase = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(baseDir, cleaned);
+        candidates.push(resolvedFromBase);
+        if (!path.isAbsolute(cleaned) && normalize(baseDir) === normalizedTarget) {
             const resolvedFromWorkspace = path.resolve(workspace, cleaned);
-            if (normalize(resolvedFromWorkspace) !== normalize(resolvedFromTarget) && existsSync(resolvedFromWorkspace)) {
+            if (normalize(resolvedFromWorkspace) !== normalize(resolvedFromBase) && existsSync(resolvedFromWorkspace)) {
                 candidates.push(resolvedFromWorkspace);
             }
         }
-        for (const candidate of candidates) {
+        return candidates;
+    };
+
+    const isExcludedCandidate = (rawCandidate: string, baseDir = target): boolean => {
+        for (const candidate of resolveCandidates(rawCandidate, baseDir)) {
             if (pathInsideExcluded(candidate)) return true;
             try {
                 if (existsSync(candidate)) {
@@ -1197,7 +1251,40 @@ function filterExcludedSearchOutput(
     const kept: string[] = [];
     let omitted = 0;
 
-    if (mode === "glob") {
+    if (mode === "view_dir") {
+        const stack: Array<{ indent: number; dirPath: string; excluded: boolean }> = [];
+        for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) {
+                kept.push(line);
+                continue;
+            }
+            const prefixMatch = /^([ \t│├└─]*)(?:[-*][ \t]+)?(.*)$/.exec(line);
+            const indent = prefixMatch?.[1]?.length ?? 0;
+            const rawEntry = (prefixMatch?.[2] ?? trimmed).trim();
+            while (stack.length && stack.at(-1)!.indent >= indent) stack.pop();
+            if (stack.at(-1)?.excluded) {
+                omitted++;
+                continue;
+            }
+            const parentDir = stack.at(-1)?.dirPath ?? target;
+            const entryPath = rawEntry.replace(/\/+$/, "");
+            const candidates = resolveCandidates(entryPath, parentDir);
+            const primary = candidates[0];
+            const excluded = isExcludedCandidate(entryPath, parentDir);
+            const hasAdmittedChild = primary !== undefined && hasPinnedDescendant(primary);
+            if (excluded && !hasAdmittedChild) {
+                omitted++;
+                if (primary) stack.push({ indent, dirPath: primary, excluded: true });
+                continue;
+            }
+            kept.push(line);
+            const looksDir = rawEntry.endsWith("/") || (primary !== undefined && existsSync(primary) && lstatSync(primary).isDirectory());
+            if (looksDir && primary) {
+                stack.push({ indent, dirPath: primary, excluded: false });
+            }
+        }
+    } else if (mode === "glob") {
         for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) {
@@ -1257,7 +1344,12 @@ function filterExcludedSearchOutput(
 
     if (omitted === 0) return output;
     const body = kept.join("\n").trimEnd();
-    const note = `[Omitted ${omitted} ${mode === "glob" ? "path" : "match"}${omitted === 1 ? "" : mode === "glob" ? "s" : "es"} from unpinned or excluded subtrees.]`;
+    const unit = mode === "glob"
+        ? (omitted === 1 ? "path" : "paths")
+        : mode === "view_dir"
+            ? (omitted === 1 ? "entry" : "entries")
+            : (omitted === 1 ? "match" : "matches");
+    const note = `[Omitted ${omitted} ${unit} from unpinned or excluded subtrees.]`;
     return body ? `${body}\n${note}` : note;
 }
 
@@ -1335,7 +1427,36 @@ export function createReaderTools(application: () => Application, host: () => Re
                 normalize(target) === normalize(coderScope.repoRoot) ||
                 normalize(target).startsWith(normalize(coderScope.repoRoot) + path.sep)
             );
+            const isWithinPath = (rootDir: string, candidatePath: string) => {
+                const normRoot = normalize(rootDir);
+                const normCandidate = normalize(candidatePath);
+                return normCandidate === normRoot || normCandidate.startsWith(normRoot + path.sep);
+            };
+            const targetIsDir = lstatSync(target).isDirectory();
+            const filterMode: "glob" | "grep" | "view_dir" | null =
+                definition.native === "glob" ? "glob"
+                    : definition.native === "grep" ? "grep"
+                        : targetIsDir ? "view_dir" : null;
+            const collectOverlappingReceipts = async (
+                exec: Execution,
+                primary: Awaited<ReturnType<typeof sourceReceipt>>,
+            ) => {
+                const receipts = new Map<string, NonNullable<Awaited<ReturnType<typeof sourceReceipt>>>>();
+                if (primary) receipts.set(normalize(primary.checkoutRoot), primary);
+                if (!filterMode) return receipts;
+                for (const pinRoot of Object.keys(exec.sourcePins).sort()) {
+                    const normPin = normalize(pinRoot);
+                    if (receipts.has(normPin)) continue;
+                    // Primary receipt already covers the containing checkout; only verify pinned descendants inside target.
+                    if (isWithinPath(target, pinRoot)) {
+                        const nestedReceipt = await sourceReceipt(app.lifecycle, exec, pinRoot, featureId);
+                        if (nestedReceipt) receipts.set(normalize(nestedReceipt.checkoutRoot), nestedReceipt);
+                    }
+                }
+                return receipts;
+            };
             const before = targetInActiveCoderScope ? null : await sourceReceipt(app.lifecycle, execution, target, featureId);
+            const beforeOverlapping = targetInActiveCoderScope ? null : await collectOverlappingReceipts(execution, before);
             const name = definition.native === "grep" ? pipeline.grep : definition.native;
             const result = await session.rpc.tools.execute({ name, arguments: jsonValue(nativeArgs) });
             if (typeof result !== "string" && result.resultType !== "success") {
@@ -1343,18 +1464,34 @@ export function createReaderTools(application: () => Application, host: () => Re
             }
             const freshExec = app.lifecycle.assertFresh(featureId, executionId);
             const after = targetInActiveCoderScope ? null : await sourceReceipt(app.lifecycle, freshExec, target, featureId);
-            if (!targetInActiveCoderScope && JSON.stringify(before) !== JSON.stringify(after)) throw new FactoryError("source_drift", "Source changed during the native read. Its result was discarded; no stale attestation was returned.", 409);
+            const afterOverlapping = targetInActiveCoderScope ? null : await collectOverlappingReceipts(freshExec, after);
+            if (!targetInActiveCoderScope && (
+                JSON.stringify(before) !== JSON.stringify(after) ||
+                JSON.stringify([...(beforeOverlapping?.entries() ?? [])]) !== JSON.stringify([...(afterOverlapping?.entries() ?? [])])
+            )) {
+                throw new FactoryError("source_drift", "Source changed during the native read. Its result was discarded; no stale attestation was returned.", 409);
+            }
             const rawOutput = typeof result === "string" ? result : result.textResultForLlm;
-            const output = !targetInActiveCoderScope && (definition.native === "glob" || definition.native === "grep")
-                ? filterExcludedSearchOutput(
+            let output = rawOutput;
+            if (!targetInActiveCoderScope && filterMode) {
+                const pinnedRoots = new Set(Object.keys(freshExec.sourcePins));
+                const deniedRoots = deniedOptionalReferenceRoots(app.lifecycle, pinnedRoots);
+                for (const receipt of afterOverlapping?.values() ?? []) {
+                    const allowedPins = new Set([...pinnedRoots, receipt.checkoutRoot]);
+                    const verifyPin = async () => (await sourceReceipt(app.lifecycle, freshExec, receipt.checkoutRoot, featureId))?.currentPin ?? "";
+                    for (const gitlinkRoot of await unadmittedGitlinkRoots(receipt.checkoutRoot, receipt.currentPin, allowedPins, verifyPin)) {
+                        deniedRoots.add(gitlinkRoot);
+                    }
+                }
+                output = filterExcludedSearchOutput(
                     rawOutput,
-                    definition.native,
+                    filterMode,
                     target,
                     realpathSync(workspace),
-                    new Set(Object.keys(freshExec.sourcePins)),
-                    deniedOptionalReferenceRoots(app.lifecycle, new Set(Object.keys(freshExec.sourcePins))),
-                )
-                : rawOutput;
+                    pinnedRoots,
+                    deniedRoots,
+                );
+            }
             const bounded = output.length <= MAX_WORKER_OUTPUT_CHARS ? output : `${output.slice(0, MAX_WORKER_OUTPUT_CHARS)}\n[Output truncated; narrow the search or read a smaller range.]`;
             const rangeSuffix = Array.isArray(args.view_range) ? `:${args.view_range[0]}-${args.view_range[1]}` : "";
             const patternSuffix = typeof args.pattern === "string" ? ` — pattern "${args.pattern}"${typeof args.glob === "string" ? ` (${args.glob})` : ""}` : "";
