@@ -87,12 +87,21 @@ def _split_release(release_id: str):
 
 def broker_plan_name(release_id: str) -> str:
     """The Broker clone's destination plan name, e.g. 'Android Monthly Release - Aug 2026'
-    (prefixed by `artifacts.broker_plan_prefix` from `config/environment.yaml` in test profile)."""
+    (prefixed by `artifacts.broker_plan_prefix` from `config/environment.yaml` in test profile).
+
+    When a non-empty artifact prefix is active (e.g. `test` profile) and `release_id` carries
+    a date/suffix beyond `YYYY-MM` (e.g. `2026-12-18`), append `(<release_id>)` so separate
+    sandbox runs in the same month never collide on an existing plan owned by another
+    `release-agent:broker-plan:<id>` identity."""
     from tools._primitives import artifact_prefix
 
-    y, m = _split_release(release_id)
+    raw = str(release_id).strip()
+    y, m = _split_release(raw)
     prefix = artifact_prefix("broker_plan_prefix")
-    return f"{prefix}Android Monthly Release - {_MONTHS[m - 1]} {y}"
+    base = f"{prefix}Android Monthly Release - {_MONTHS[m - 1]} {y}"
+    if prefix and len(raw.split("-")) >= 3:
+        return f"{base} ({raw})"
+    return base
 
 
 def auth_suite_name(ccd: str) -> str:

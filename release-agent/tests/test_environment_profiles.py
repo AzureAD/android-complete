@@ -109,6 +109,7 @@ def test_test_vs_prod_profiles_route_all_communications_and_artifact_names(monke
 
     # Artifact prefixes -> [TEST]
     assert T.broker_plan_name("2026-11") == "[TEST] Android Monthly Release - Nov 2026"
+    assert T.broker_plan_name("2026-11-20") == "[TEST] Android Monthly Release - Nov 2026 (2026-11-20)"
     assert T.auth_suite_name("2026-11-20") == "[TEST] Android release/11/20/2026"
     assert wiki_payload.page_name(_ctx(st)) == "[TEST] November 2026 Release"
 
@@ -147,6 +148,7 @@ def test_test_vs_prod_profiles_route_all_communications_and_artifact_names(monke
     assert "redirected_to" not in prod_na.notification["completion"]["data"]
 
     assert T.broker_plan_name("2026-11") == "Android Monthly Release - Nov 2026"
+    assert T.broker_plan_name("2026-11-20") == "Android Monthly Release - Nov 2026"
     assert T.auth_suite_name("2026-11-20") == "Android release/11/20/2026"
     assert wiki_payload.page_name(_ctx(st)) == "November 2026 Release"
 
