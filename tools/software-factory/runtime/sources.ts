@@ -253,55 +253,73 @@ async function stagedGitlinkPaths(root: string, commitRevision: string): Promise
     return paths;
 }
 
-async function hasGitlinkInTree(root: string, snapshotPin: string, prefixes: string[]): Promise<boolean> {
+async function hasGitlinkInTree(
+    root: string,
+    snapshotPin: string,
+    prefixes: string[],
+    verifyPin: () => Promise<string>,
+): Promise<boolean> {
     if (!prefixes.length) return false;
-    const key = `${normalize(root)}\0${snapshotPin}\0${prefixes.join("\0")}`;
-    const cached = gitlinkTreeCache.get(key);
-    if (cached !== undefined) return cached;
     const [commitRevision, fingerprint] = snapshotPin.split(":");
     const revision = commitRevision!;
-    const tree = await systemRunner.run("git", ["--literal-pathspecs", "ls-tree", "-z", revision, "--", ...prefixes], { cwd: root });
-    const prefixSet = new Set(prefixes.map(normalize));
-    let found = tree.split("\0").some((item) => {
-        const match = gitlinkEntryPattern.exec(item);
-        return match !== null && prefixSet.has(normalize(match[1]!));
-    });
-    if (!found && fingerprint !== emptyFingerprint) {
-        const staged = await stagedGitlinkPaths(root, revision);
-        found = staged.some((entryPath) => prefixSet.has(normalize(entryPath)));
+    const key = `${normalize(root)}\0${revision}\0${prefixes.join("\0")}`;
+    let found = gitlinkTreeCache.get(key);
+    if (found === undefined) {
+        const tree = await systemRunner.run("git", ["--literal-pathspecs", "ls-tree", "-z", revision, "--", ...prefixes], { cwd: root });
+        const prefixSet = new Set(prefixes.map(normalize));
+        found = tree.split("\0").some((item) => {
+            const match = gitlinkEntryPattern.exec(item);
+            return match !== null && prefixSet.has(normalize(match[1]!));
+        });
+        if (gitlinkTreeCache.size > 4096) gitlinkTreeCache.clear();
+        gitlinkTreeCache.set(key, found);
     }
-    if (gitlinkTreeCache.size > 4096) gitlinkTreeCache.clear();
-    gitlinkTreeCache.set(key, found);
-    return found;
+    if (found) return true;
+    if (fingerprint !== emptyFingerprint) {
+        const prefixSet = new Set(prefixes.map(normalize));
+        const staged = await stagedGitlinkPaths(root, revision);
+        const revalidatedPin = await verifyPin();
+        if (revalidatedPin !== snapshotPin) {
+            throw new FactoryError("source_drift", "The source snapshot changed while inspecting staged gitlinks.", 409);
+        }
+        return staged.some((entryPath) => prefixSet.has(normalize(entryPath)));
+    }
+    return false;
 }
 
 export async function unadmittedGitlinkRoots(
     root: string,
     snapshotPin: string,
     pinnedRoots: Set<string>,
+    verifyPin?: () => Promise<string>,
 ): Promise<Set<string>> {
-    const key = `${normalize(root)}\0${snapshotPin}`;
-    let linkRelPaths = descendantGitlinkCache.get(key);
-    if (linkRelPaths === undefined) {
-        const [commitRevision, fingerprint] = snapshotPin.split(":");
-        const revision = commitRevision!;
+    const [commitRevision, fingerprint] = snapshotPin.split(":");
+    const revision = commitRevision!;
+    const key = `${normalize(root)}\0${revision}`;
+    let committedRelPaths = descendantGitlinkCache.get(key);
+    if (committedRelPaths === undefined) {
         const tree = await systemRunner.run("git", ["ls-tree", "-r", "-d", "-z", revision], { cwd: root });
         const pathSet = new Set<string>();
         for (const item of tree.split("\0")) {
             const match = gitlinkEntryPattern.exec(item);
             if (match?.[1]) pathSet.add(match[1]);
         }
-        if (fingerprint !== emptyFingerprint) {
-            for (const entryPath of await stagedGitlinkPaths(root, revision)) {
-                pathSet.add(entryPath);
-            }
-        }
-        linkRelPaths = [...pathSet];
+        committedRelPaths = [...pathSet];
         if (descendantGitlinkCache.size > 256) descendantGitlinkCache.clear();
-        descendantGitlinkCache.set(key, linkRelPaths);
+        descendantGitlinkCache.set(key, committedRelPaths);
+    }
+    const allRelPaths = new Set<string>(committedRelPaths);
+    if (fingerprint !== emptyFingerprint) {
+        for (const entryPath of await stagedGitlinkPaths(root, revision)) {
+            allRelPaths.add(entryPath);
+        }
+        const revalidatedPin = verifyPin ? await verifyPin() : await sourcePin(root, pinnedRoots);
+        if (revalidatedPin !== snapshotPin) {
+            throw new FactoryError("source_drift", "The source snapshot changed while inspecting staged gitlinks.", 409);
+        }
     }
     const denied = new Set<string>();
-    for (const relPath of linkRelPaths) {
+    for (const relPath of allRelPaths) {
         const lexical = path.resolve(root, relPath);
         if (!contains(root, lexical)) continue;
         let canonical: string | null = null;
@@ -355,7 +373,7 @@ export async function sourceReceipt(factory: Lifecycle, execution: Execution, ta
         const relative = path.relative(repairRoot, target).split(path.sep).filter(Boolean);
         if (relative.length) {
             const prefixes = relative.map((_, index) => relative.slice(0, index + 1).join("/"));
-            if (await hasGitlinkInTree(repairRoot, currentPin, prefixes)) {
+            if (await hasGitlinkInTree(repairRoot, currentPin, prefixes, () => sourcePin(repairRoot, new Set([repairRoot])))) {
                 throw new FactoryError("worker_source_unpinned", "The requested repair path is inside a gitlink without a separately admitted checkout pin.", 409);
             }
         }
@@ -422,7 +440,7 @@ export async function sourceReceipt(factory: Lifecycle, execution: Execution, ta
     const relative = path.relative(root, target).split(path.sep).filter(Boolean);
     if (relative.length) {
         const prefixes = relative.map((_, index) => relative.slice(0, index + 1).join("/"));
-        if (await hasGitlinkInTree(root, currentPin, prefixes)) {
+        if (await hasGitlinkInTree(root, currentPin, prefixes, () => sourcePin(root, pinnedSet, skippedOptionalRoots))) {
             throw new FactoryError("worker_source_unpinned", "The requested path is inside a gitlink without a separately admitted checkout pin. Inspect software_factory_sources; a sibling repository is not an implicit substitute.", 409);
         }
     }

@@ -21,7 +21,7 @@ import { workerGuidance, workerGuidanceFiles } from "../runtime/guidance.ts";
 import { Application } from "../core/application.ts";
 import { sessionConfiguration } from "../runtime/host.ts";
 import { FactoryError } from "../core/contracts.ts";
-import { sourcePin, sourcePins, sourceReceipt } from "../runtime/sources.ts";
+import { sourcePin, sourcePins, sourceReceipt, unadmittedGitlinkRoots } from "../runtime/sources.ts";
 
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
@@ -1915,5 +1915,19 @@ test("directory view filters unadmitted gitlinks, workspace searches catch moved
         assert.match(dirtySearchOut, /TokenConstants\.kt/);
         assert.doesNotMatch(dirtySearchOut, /StagedSecretToken|staged-sdk/);
         assert.match(dirtySearchOut, /Omitted 1 match/);
+
+        // 8. Temporarily unstaging the gitlink must fail with source_drift and never cache a false negative once restored.
+        git(auth, "rm", "--cached", "-f", "--quiet", stagedGitlink);
+        await assert.rejects(
+            () => unadmittedGitlinkRoots(auth, dirtyPins[auth]!, new Set(Object.keys(dirtyPins))),
+            (error: unknown) => error instanceof FactoryError && error.code === "source_drift",
+        );
+        git(auth, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},${stagedGitlink}`);
+        const restoredDenied = await unadmittedGitlinkRoots(auth, dirtyPins[auth]!, new Set(Object.keys(dirtyPins)));
+        assert.ok([...restoredDenied].some((p) => p.toLowerCase().endsWith("staged-sdk")));
+        await assert.rejects(
+            () => dirtyRead.handler({ ...dirtyScope, path: stagedFile }),
+            (error: unknown) => error instanceof FactoryError && error.code === "worker_source_unpinned",
+        );
     } finally { f.cleanup(); }
 });

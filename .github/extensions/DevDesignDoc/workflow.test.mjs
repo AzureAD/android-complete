@@ -1448,4 +1448,193 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
     assert.deepEqual(validateDesign(parsedDesignBraceProse), []);
     assert.equal(parsedDesignBraceProse.title, sampleDesignJson.title);
     assert.deepEqual(parsedDesignBraceProse.targetRepos, ["common", "broker"]);
+
+    // 34. Non-example labels (`format`, `payload`, `schema`) do NOT discard real reviews (both pass:false and GO)
+    const formatReviewRejection = [
+        "Verdict: GO",
+        "",
+        "Here is my review in the requested format:",
+        "```json",
+        '{"pass": false, "summary": "Missing kill switch."}',
+        "```",
+    ].join("\n");
+    const parsedFormatRejection = parseReviewOutput(formatReviewRejection);
+    assert.equal(parsedFormatRejection.pass, false);
+    assert.equal(parsedFormatRejection.verdict, "REVISE");
+
+    const formatReviewGo = [
+        "Here is my review in the requested format:",
+        "```json",
+        '{"verdict": "GO", "summary": "All good.", "findings": []}',
+        "```",
+    ].join("\n");
+    const parsedFormatGo = parseReviewOutput(formatReviewGo);
+    assert.equal(parsedFormatGo.unparseable, false);
+    assert.equal(parsedFormatGo.verdict, "GO");
+    assert.equal(parsedFormatGo.pass, true);
+
+    const payloadReviewRejection = [
+        "Verdict: GO",
+        "",
+        "Review of the payload:",
+        "```json",
+        '{"pass": false, "summary": "Missing rollback gate."}',
+        "```",
+    ].join("\n");
+    const parsedPayloadRejection = parseReviewOutput(payloadReviewRejection);
+    assert.equal(parsedPayloadRejection.pass, false);
+    assert.equal(parsedPayloadRejection.verdict, "REVISE");
+
+    // 35. Explicit `pass: false` is retained even after an illustrative cue, while `e.g.:` blocks approval
+    const illustrativePassFalse = [
+        "Verdict: GO",
+        "",
+        "Example failure case:",
+        "```json",
+        '{"pass": false, "summary": "Missing rollback gate."}',
+        "```",
+    ].join("\n");
+    const parsedIllustrativePassFalse = parseReviewOutput(illustrativePassFalse);
+    assert.equal(parsedIllustrativePassFalse.pass, false);
+
+    const egGoExampleNoVerdict = [
+        "Reviewer output, e.g.:",
+        "```json",
+        '{"verdict": "GO", "findings": []}',
+        "```",
+    ].join("\n");
+    const parsedEgGo = parseReviewOutput(egGoExampleNoVerdict);
+    assert.equal(parsedEgGo.unparseable, true);
+    assert.equal(parsedEgGo.verdict, "NO-GO");
+    assert.equal(parsedEgGo.pass, false);
+
+    // 36. JSON fence cut off mid-key (`{"statu`, `{"verdi`) after a heading fails closed for evidence and review
+    const headedMidKeyEvidence = [
+        "# Repository Evidence",
+        "Checked common.",
+        "",
+        "```json",
+        '{"statu',
+        "```",
+    ].join("\n");
+    const parsedHeadedMidKeyEv = parseEvidenceOutput(headedMidKeyEvidence, [{ repository: "common", revision: revA }]);
+    assert.equal(parsedHeadedMidKeyEv.status, "blocked");
+    assert.ok(validateEvidence(parsedHeadedMidKeyEv).length > 0);
+
+    const headedMidKeyReview = [
+        "# Independent Review",
+        "Verdict: GO",
+        "",
+        "```json",
+        '{"verdi',
+        "```",
+    ].join("\n");
+    const parsedHeadedMidKeyReview = parseReviewOutput(headedMidKeyReview);
+    assert.equal(parsedHeadedMidKeyReview.unparseable, true);
+    assert.equal(parsedHeadedMidKeyReview.verdict, "NO-GO");
+    assert.equal(parsedHeadedMidKeyReview.pass, false);
+
+    // 37. Missing comma before same-line non-string array item & missing quote before compact property fail closed
+    const missingCommaObjArrayItem = '{"verdict":"GO","findings":["[suggestion] Minor" {"issue":"Token leak"}, "[suggestion] Final note"]}';
+    const parsedMissingCommaObj = parseReviewOutput(missingCommaObjArrayItem);
+    assert.equal(parsedMissingCommaObj.unparseable, true);
+    assert.equal(parsedMissingCommaObj.verdict, "NO-GO");
+    assert.equal(parsedMissingCommaObj.pass, false);
+
+    const compactMissingQuoteBeforeProp = '{"verdict":"GO","summary":"OK, "findings":["Token leak"],"reviewMarkdown":"Notes"}';
+    const parsedCompactMissingQuote = parseReviewOutput(compactMissingQuoteBeforeProp);
+    assert.equal(parsedCompactMissingQuote.unparseable, true);
+    assert.equal(parsedCompactMissingQuote.verdict, "NO-GO");
+    assert.equal(parsedCompactMissingQuote.pass, false);
+
+    // 38. Unescaped quote before `}` with later `{` in summary fails closed (never accepts truncated GO prefix)
+    const unescapedBraceThenOpenBrace = '{"verdict":"GO","summary":"A `"}` token followed by `{` confuses the parser.","findings":[{"severity":"blocking","issue":"Token leak"}]}';
+    const parsedBraceThenOpen = parseReviewOutput(unescapedBraceThenOpenBrace);
+    assert.equal(parsedBraceThenOpen.unparseable, true);
+    assert.equal(parsedBraceThenOpen.verdict, "NO-GO");
+    assert.equal(parsedBraceThenOpen.pass, false);
+
+    // 39. Labeled correction envelope (`Final review: {"verdict":"NO-GO",...}`) is reconciled on same line and next line
+    for (const sep of [" ", "\n"]) {
+        const labeledCorrection = `{"verdict":"GO","findings":[]}${sep}Final review: {"verdict":"NO-GO","findings":[{"issue":"Missing rollback gate"}]}`;
+        const parsedLabeled = parseReviewOutput(labeledCorrection);
+        assert.equal(parsedLabeled.verdict, "NO-GO", `expected NO-GO for sep=${JSON.stringify(sep)}`);
+        assert.equal(parsedLabeled.pass, false);
+        assert.ok(parsedLabeled.findings.some((f) => f.severity === "blocking" && /rollback gate/i.test(f.issue)));
+    }
+
+    // 40. Non-final JSON review with blocking Markdown inside `reviewMarkdown` or `markdown` is never discarded
+    for (const field of ["reviewMarkdown", "markdown"]) {
+        const nonFinalMarkdownBlocking = [
+            "Verdict: GO",
+            "",
+            "```json",
+            JSON.stringify({ [field]: "Verdict: NO-GO\n\n- Blocking: Breaks OneAuth IPC." }),
+            "```",
+            "",
+            "Additional summary notes.",
+        ].join("\n");
+        const parsedNonFinalMd = parseReviewOutput(nonFinalMarkdownBlocking);
+        assert.equal(parsedNonFinalMd.verdict, "NO-GO", `expected NO-GO for ${field}`);
+        assert.equal(parsedNonFinalMd.pass, false);
+        assert.ok(parsedNonFinalMd.findings.some((f) => f.severity === "blocking" && /OneAuth IPC/i.test(f.issue)));
+    }
+
+    // 41. Bold marker with colon inside emphasis (`**Metadata:**`, `**Review Metadata:**`) is recognized
+    const boldReviewMetadata = [
+        "**Review Metadata:**",
+        "```json",
+        '{"verdict": "GO", "summary": "Clean design.", "findings": []}',
+        "```",
+        "",
+        "Additional background notes.",
+    ].join("\n");
+    const parsedBoldReview = parseReviewOutput(boldReviewMetadata);
+    assert.equal(parsedBoldReview.unparseable, false);
+    assert.equal(parsedBoldReview.verdict, "GO");
+    assert.equal(parsedBoldReview.pass, true);
+
+    const boldDesignMetadata = [
+        "# Feature Design",
+        "",
+        "Body details.",
+        "",
+        "**Metadata:**",
+        "```json",
+        '{"title": "Explicit Title", "summary": "Explicit summary."}',
+        "```",
+    ].join("\n");
+    const parsedBoldDesign = parseDesignOutput(boldDesignMetadata);
+    assert.equal(parsedBoldDesign.title, "Explicit Title");
+    assert.equal(parsedBoldDesign.summary, "Explicit summary.");
+
+    // 42. Bounded example with real metadata keys (`Example configuration:` + `{"featureFlags":[...]}`) is NOT stripped
+    const exampleFeatureFlagsDesign = [
+        "Example configuration:",
+        "",
+        "```json",
+        '{"featureFlags":[{"name":"sample_flag","defaultState":"false"}]}',
+        "```",
+        "",
+        "This illustrates how ECS flags are structured.",
+    ].join("\n");
+    const parsedExampleFlags = parseDesignOutput(exampleFeatureFlagsDesign, { title: "Real Design" });
+    assert.deepEqual(validateDesign(parsedExampleFlags), []);
+    assert.deepEqual(parsedExampleFlags.featureFlags, []);
+    assert.ok(parsedExampleFlags.markdown.includes("sample_flag"));
+
+    // 43. Valid fenced GO review followed by short closing epilogue (`Thanks.`) preserves GO verdict
+    const fencedGoWithThanks = [
+        "Here is my review:",
+        "",
+        "```json",
+        '{"verdict": "GO", "summary": "Looks solid.", "findings": []}',
+        "```",
+        "",
+        "Thanks.",
+    ].join("\n");
+    const parsedFencedGoThanks = parseReviewOutput(fencedGoWithThanks);
+    assert.equal(parsedFencedGoThanks.unparseable, false);
+    assert.equal(parsedFencedGoThanks.verdict, "GO");
+    assert.equal(parsedFencedGoThanks.pass, true);
 });

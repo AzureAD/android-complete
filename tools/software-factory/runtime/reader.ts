@@ -1478,7 +1478,8 @@ export function createReaderTools(application: () => Application, host: () => Re
                 const deniedRoots = deniedOptionalReferenceRoots(app.lifecycle, pinnedRoots);
                 for (const receipt of afterOverlapping?.values() ?? []) {
                     const allowedPins = new Set([...pinnedRoots, receipt.checkoutRoot]);
-                    for (const gitlinkRoot of await unadmittedGitlinkRoots(receipt.checkoutRoot, receipt.currentPin, allowedPins)) {
+                    const verifyPin = async () => (await sourceReceipt(app.lifecycle, freshExec, receipt.checkoutRoot, featureId))?.currentPin ?? "";
+                    for (const gitlinkRoot of await unadmittedGitlinkRoots(receipt.checkoutRoot, receipt.currentPin, allowedPins, verifyPin)) {
                         deniedRoots.add(gitlinkRoot);
                     }
                 }
