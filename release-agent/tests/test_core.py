@@ -148,7 +148,7 @@ def test_render_is_consistent_and_has_links():
     import re
     from urllib.parse import urlparse
     hosts = {urlparse(u).hostname for u in re.findall(r"https://[^\s)\]>]+", out)}
-    assert "aka.ms" in hosts and "play.google.com" in hosts  # attest links included
+    assert {"aka.ms", "play.google.com"}.issubset(hosts)  # attest links included
     assert "definitionId=2828" in out  # build-def check rendered as a link to the endpoint
 
 
