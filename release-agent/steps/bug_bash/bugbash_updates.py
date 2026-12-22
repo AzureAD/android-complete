@@ -180,6 +180,7 @@ def prepare_update(context, progress, members_file=None):
     cc_mode = env.announcement_cc_mode()
     dist_data = context.evidence.step("bug_bash", "distribute_tests").data or {}
     triage_reassignments = thaw(dist_data.get("triage_reassignments")) if isinstance(dist_data.get("triage_reassignments"), dict) else None
+    blocked_triage_ids = thaw(dist_data.get("blocked_triage_ids")) if isinstance(dist_data.get("blocked_triage_ids"), (list, tuple)) else None
     if people is MISSING and members_file is None and (redirected_self or cc_mode == "off"):
         # When redirected to self-chat OR when announcement_cc_mode is 'off' (test profile,
         # where the bound [TEST] meeting chat only invited @owner), render full owner names
@@ -192,6 +193,7 @@ def prepare_update(context, progress, members_file=None):
                 {},
                 mention_pending=False,
                 triage_reassignments=triage_reassignments,
+                blocked_triage_ids=blocked_triage_ids,
             )
         except ValueError as exc:
             return False, None, str(exc)
@@ -226,6 +228,7 @@ def prepare_update(context, progress, members_file=None):
             plan_links(context),
             people,
             triage_reassignments=triage_reassignments,
+            blocked_triage_ids=blocked_triage_ids,
         )
     except ValueError as exc:
         return False, None, str(exc)

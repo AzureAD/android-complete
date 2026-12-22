@@ -754,11 +754,13 @@ def build_human_preview_summary(preview_obj: dict) -> dict | None:
                     point_updates += len(upd.get("point_ids") or [])
 
     triage_reassignments = pre.get("triage_reassignments") or {}
+    blocked_triage_ids = [str(cid) for cid in (pre.get("blocked_triage_ids") or [])]
     return {
         "broker_manual_total": broker_manual,
         "auth_manual_total": auth_manual,
         "manual_total": broker_manual + auth_manual,
         "triage_total": triage_cases,
+        "blocked_triage_ids": sorted(set(blocked_triage_ids)),
         "triage_reassignments": [
             {"case_id": cid, **row}
             for cid, row in sorted(triage_reassignments.items())

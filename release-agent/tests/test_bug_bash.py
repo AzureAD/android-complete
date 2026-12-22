@@ -1616,3 +1616,57 @@ def test_render_update_flaky_guidance_and_strikethrough_reassigned_owner():
     assert "reassigned to the Release Owner" in html
     assert "<s>Former Engineer</s> (not on current team roster → Release Owner)" in html
 
+
+def test_render_update_separates_blocked_tagged_owner_review_section():
+    """Blocked-tagged manual cases render in their own Release Owner Review section,
+    separate from Manual Test Pass and Automation Failure Triage, without duplicate @mentions."""
+    from tools import bugbash as BB
+
+    prog = {
+        "total": 2,
+        "done": 0,
+        "remaining": 2,
+        "auto_failed_remaining_by_product": {"Broker": 1},
+        "owners": {
+            "owner@microsoft.com": {
+                "name": "Pedro",
+                "total": 2,
+                "done": 0,
+                "remaining": 2,
+                "tests": [
+                    {
+                        "id": "1400731",
+                        "name": "Broker Sign-In",
+                        "url": "https://ado/1400731",
+                        "state": "failed",
+                        "products": ["Broker"],
+                        "auto_failed": True,
+                    },
+                    {
+                        "id": "1579394",
+                        "name": "[USGov] Add MFA via QR code",
+                        "url": "https://ado/1579394",
+                        "state": "notrun",
+                        "products": ["Authenticator"],
+                        "auto_failed": False,
+                    },
+                ],
+            }
+        },
+    }
+    html, mentions = BB.render_update(
+        prog,
+        "August 2026",
+        [{"name": "Broker test plan", "url": "https://ado/plan"}],
+        {"owner@microsoft.com": {"id": "11111111-1111-1111-1111-111111111111", "name": "Pedro"}},
+        blocked_triage_ids=["1579394"],
+    )
+    assert "Manual Test Pass" not in html
+    assert "Automation Failure Triage" in html
+    assert "Blocked-Tagged Cases (Release Owner Review)" in html
+    assert "Blocked Review: <b>0/1</b>" in html
+    assert "[USGov] Add MFA via QR code" in html
+    # Owner is mentioned at most once across Triage + Blocked Review sections
+    assert len(mentions) == 1
+
+

@@ -457,12 +457,16 @@ def _inspect(context, report, oof, data, roster_file=None):
         oof=oof_set,
     )
     triage_reassignments = {}
+    blocked_triage_ids = []
     for key, row in triage.items():
+        parts = key.split(":")
+        cid = parts[1] if len(parts) > 1 else key
+        reasons = row.get("reasons") or []
+        if "blocked" in reasons and "failed_automation" not in reasons:
+            blocked_triage_ids.append(cid)
         orig = row.get("original_assignee")
         reason = row.get("reassigned_reason")
         if orig and reason:
-            parts = key.split(":")
-            cid = parts[1] if len(parts) > 1 else key
             orig_label = roster_names.get(orig) or orig.split("@", 1)[0]
             triage_reassignments[cid] = {
                 "case_key": key,
@@ -471,10 +475,15 @@ def _inspect(context, report, oof, data, roster_file=None):
                 "assigned_upn": row["assignee"],
                 "reason": reason,
             }
+    blocked_triage_ids = sorted(set(blocked_triage_ids))
     if triage_reassignments:
         data["triage_reassignments"] = triage_reassignments
     else:
         data.pop("triage_reassignments", None)
+    if blocked_triage_ids:
+        data["blocked_triage_ids"] = blocked_triage_ids
+    else:
+        data.pop("blocked_triage_ids", None)
     monthly = fill.get("binding", {}).get("auth", {}).get("monthly", {})
     monthly_ids = {b["case_id"] for b in monthly.get("bindings", [])}
     manual_auth = [c for c in acases if int(c["id"]) not in set(automated) | monthly_ids
@@ -552,6 +561,7 @@ def _inspect(context, report, oof, data, roster_file=None):
         auth_excluded_automated=sum(int(c["id"]) in automated for c in acases),
         owner_triage=triage,
         triage_reassignments=triage_reassignments,
+        blocked_triage_ids=blocked_triage_ids,
         current_counts={upn: sum(D._identity(current[key]["assignee"]) == upn for key in keys) for upn in eligible},
         proposed_counts=result["counts"], case_changes=case_changes, point_changes=point_changes,
         valid=not case_changes and not point_changes,
@@ -571,6 +581,7 @@ def _inspect(context, report, oof, data, roster_file=None):
             for key, row in current.items()},
         "targets": targets, "points": groups,
         "triage_reassignments": triage_reassignments,
+        "blocked_triage_ids": blocked_triage_ids,
     }
 
 @dataclass(frozen=True)

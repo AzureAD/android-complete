@@ -548,6 +548,7 @@ def render_update(
     *,
     mention_pending=True,
     triage_reassignments=None,
+    blocked_triage_ids=None,
 ):
     """(html, mentions) for the Teams chat update.
 
@@ -619,11 +620,19 @@ def render_update(
             f'{escape(str(t["id"]))}</a> — {escape(t["name"])}{reassign_html}</li>'
         )
 
-    def _collect_section_entries(*, triage: bool) -> tuple[list[dict], int, int]:
+    blocked_set = {str(cid) for cid in (blocked_triage_ids or [])}
+
+    def _collect_section_entries(*, kind: str) -> tuple[list[dict], int, int]:
         entries = []
         sec_total = sec_done = 0
         for upn, o in owners.items():
-            subset = [t for t in (o.get("tests") or []) if bool(t.get("auto_failed")) is triage]
+            tests = o.get("tests") or []
+            if kind == "triage":
+                subset = [t for t in tests if bool(t.get("auto_failed"))]
+            elif kind == "blocked_review":
+                subset = [t for t in tests if not bool(t.get("auto_failed")) and str(t.get("id")) in blocked_set]
+            else:
+                subset = [t for t in tests if not bool(t.get("auto_failed")) and str(t.get("id")) not in blocked_set]
             if not subset:
                 continue
             s_tot = len(subset)
@@ -672,12 +681,14 @@ def render_update(
             )
         return "".join(blocks)
 
-    manual_entries, m_done, m_total = _collect_section_entries(triage=False)
-    triage_entries, t_done, t_total = _collect_section_entries(triage=True)
+    manual_entries, m_done, m_total = _collect_section_entries(kind="manual")
+    triage_entries, t_done, t_total = _collect_section_entries(kind="triage")
+    blocked_entries, b_done, b_total = _collect_section_entries(kind="blocked_review")
     m_rem = m_total - m_done
     t_rem = t_total - t_done
+    b_rem = b_total - b_done
 
-    # Render Manual section first, then Automation Failure Triage section (preserving single-@mention order)
+    # Render Manual section first, then Automation Failure Triage, then Blocked-Tagged Owner Review
     sections_html = []
     if manual_entries:
         manual_blocks = _render_owner_blocks(manual_entries, verb_done="done")
@@ -716,6 +727,20 @@ def render_update(
             f'</div>'
         )
 
+    if blocked_entries:
+        blocked_border = "#107c10" if b_rem == 0 else "#8a8886"
+        blocked_blocks = _render_owner_blocks(blocked_entries, verb_done="reviewed")
+        sections_html.append(
+            f'<div style="border-left:4px solid {blocked_border};padding:2px 0 2px 14px;margin:14px 0 10px;">'
+            f'<div style="font-size:15px;font-weight:700;color:{blocked_border};margin:0 0 2px;">'
+            f'🚫 Blocked-Tagged Cases (Release Owner Review) &nbsp;·&nbsp; {b_done}/{b_total} reviewed ({b_rem} remaining)</div>'
+            f'<div style="font-size:12.5px;color:#605e5c;margin:0 0 8px;">'
+            f'Manual cases tagged <b>Blocked</b> in ADO (not automated) — confirm still blocked and mark '
+            f'<b>N/A</b> in ADO, or remove the <code>Blocked</code> tag if runnable.</div>'
+            f'{blocked_blocks}'
+            f'</div>'
+        )
+
     links = " &nbsp;·&nbsp; ".join(
         f'<a href="{escape(l["url"], quote=True)}" style="color:#0f6cbd;font-weight:600;text-decoration:underline;">'
         f'{escape(l["name"])}</a>'
@@ -731,6 +756,8 @@ def render_update(
         split_pills.append(f"🧪 Manual: <b>{m_done}/{m_total}</b>")
     if t_total:
         split_pills.append(f"🔬 Automation Triage: <b>{t_done}/{t_total}</b>")
+    if b_total:
+        split_pills.append(f"🚫 Blocked Review: <b>{b_done}/{b_total}</b>")
     split_line = (
         f'<div style="font-size:12.5px;color:#323130;margin-top:4px;">'
         f'{" &nbsp;&middot;&nbsp; ".join(split_pills)}</div>'

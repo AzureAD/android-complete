@@ -4902,6 +4902,15 @@ export class ReleasesController {
               (hs.participants || []).length
             } eligible engineers participating)</div>`;
 
+      const blockedTriageIds = Array.isArray(hs.blocked_triage_ids) ? hs.blocked_triage_ids : [];
+      const blockedTriageBanner = blockedTriageIds.length
+        ? `<div class="toolbar-hint" style="margin-top:8px;padding:7px 10px;border-left:3px solid var(--text-muted);background:rgba(138,136,134,0.08);border-radius:4px">
+            <strong>🚫 Blocked-Tagged Manual Cases (${blockedTriageIds.length} → Release Owner Review):</strong>
+            Tagged <code>Blocked</code> in ADO (not automated) — kept out of team distribution so the Release Owner can confirm still blocked / mark N/A:
+            ${blockedTriageIds.map((id) => `<code>#${escapeHtml(String(id))}</code>`).join(', ')}
+          </div>`
+        : '';
+
       const triageReassignments = Array.isArray(hs.triage_reassignments) ? hs.triage_reassignments : [];
       const triageReassignBanner = triageReassignments.length
         ? `<div class="toolbar-hint" style="margin-top:8px;padding:8px 10px;border-left:3px solid var(--warning);background:rgba(210,153,34,0.08);border-radius:4px">
@@ -4946,6 +4955,7 @@ export class ReleasesController {
             </thead>
             <tbody>${rowsHtml}</tbody>
           </table>
+          ${blockedTriageBanner}
           ${triageReassignBanner}
           <details style="margin-top:8px">
             <summary style="cursor:pointer;font-size:11px;color:var(--text-muted);user-select:none">
