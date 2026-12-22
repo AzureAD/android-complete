@@ -155,6 +155,92 @@ def extract_sdk_hotfix_versions(build: Mapping | None) -> dict[str, str]:
     return out
 
 
+def find_active_matching_sdk_hotfix_run(
+    *,
+    template_parameters: Mapping[str, str],
+    branch: str = "refs/heads/main",
+    min_queue_time: str | None = None,
+    exclude_run_ids: set[str] | frozenset[str] | None = None,
+    timeout: int = 60,
+    org: str = ENGINEERING_ORG,
+    project: str = ENGINEERING_PROJECT,
+    def_id: int = SDK_HOTFIX_DEF,
+) -> tuple[bool, dict | None, str]:
+    """Check ADO for an already-running #3033 Hot fix run with identical `templateParameters`
+    queued in the current attempt window so interrupted retries adopt rather than double-queue."""
+    from datetime import datetime, timedelta, timezone
+
+    ref = str(branch or "refs/heads/main").strip()
+    if not ref.startswith("refs/"):
+        ref = f"refs/heads/{ref}"
+    ok, builds, detail = _pp._az_json(
+        [
+            "pipelines", "build", "list",
+            "--definition-ids", str(def_id),
+            "--org", org,
+            "--project", project,
+            "--branch", ref,
+            "--top", "15",
+        ],
+        timeout,
+    )
+    if not ok:
+        return (False, None, detail)
+    excluded = {str(x).strip() for x in (exclude_run_ids or ()) if str(x).strip()}
+    min_dt = None
+    if min_queue_time:
+        try:
+            min_dt = datetime.fromisoformat(str(min_queue_time).replace("Z", "+00:00")).astimezone(timezone.utc) - timedelta(seconds=60)
+        except ValueError:
+            min_dt = None
+    expected_tp = {
+        k: str(template_parameters.get(k) or "").strip()
+        for k in ("brokerVersion", "commonVersion", "msalVersion", "isLatestRelease")
+    }
+    for b in (builds if isinstance(builds, list) else []):
+        if not isinstance(b, Mapping):
+            continue
+        bid = _numeric_build_id(b.get("id"))
+        if bid is None or str(bid) in excluded:
+            continue
+        status_low = str(b.get("status") or "").strip().lower()
+        if status_low not in ("inprogress", "notstarted"):
+            continue
+        tp = b.get("templateParameters") if isinstance(b.get("templateParameters"), Mapping) else {}
+        actual_tp = {
+            k: str(tp.get(k) or "").strip()
+            for k in ("brokerVersion", "commonVersion", "msalVersion", "isLatestRelease")
+        }
+        if actual_tp["isLatestRelease"]:
+            actual_tp["isLatestRelease"] = actual_tp["isLatestRelease"].lower()
+        if expected_tp["isLatestRelease"]:
+            expected_tp["isLatestRelease"] = expected_tp["isLatestRelease"].lower()
+        if actual_tp != expected_tp:
+            continue
+        if min_dt is not None:
+            raw_qt = b.get("queueTime") or b.get("startTime")
+            if raw_qt:
+                try:
+                    q_dt = datetime.fromisoformat(str(raw_qt).replace("Z", "+00:00")).astimezone(timezone.utc)
+                    if q_dt < min_dt:
+                        continue
+                except ValueError:
+                    pass
+        return (
+            True,
+            {
+                "run_id": str(bid),
+                "build_id": str(bid),
+                "url": sdk_hotfix_build_url(bid),
+                "state": b.get("status"),
+                "template_parameters": dict(tp),
+                "adopted_existing": True,
+            },
+            "",
+        )
+    return (True, None, "")
+
+
 def queue_sdk_hotfix_run(
     *,
     broker_version: str = "skip",

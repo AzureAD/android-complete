@@ -688,6 +688,9 @@ export class ReleaseBridge extends EventEmitter {
     aiDiagnoser = null,
     aiDiagnosisTimeoutMs = 600_000,
     bakeAiTimeoutMs = Number(process.env.RELEASE_CONSOLE_BAKE_AI_TIMEOUT_MS || 0),
+    scheduledBakeAiTimeoutMs = Number(process.env.RELEASE_CONSOLE_SCHEDULED_BAKE_AI_TIMEOUT_MS || 720_000),
+    bakeAiIdleTimeoutMs = Number(process.env.RELEASE_CONSOLE_BAKE_AI_IDLE_TIMEOUT_MS || 300_000),
+    schedulerStaleLockMs = Number(process.env.RELEASE_CONSOLE_SCHEDULER_STALE_MS || 1_800_000),
     spawnImpl = spawn,
     schedulerIntervalMs = 60_000,
     watchDebounceMs = 180,
@@ -701,6 +704,12 @@ export class ReleaseBridge extends EventEmitter {
     this.aiDiagnoser = aiDiagnoser;
     this.aiDiagnosisTimeoutMs = aiDiagnosisTimeoutMs;
     this.bakeAiTimeoutMs = Number.isFinite(bakeAiTimeoutMs) && bakeAiTimeoutMs > 0 ? bakeAiTimeoutMs : 0;
+    this.scheduledBakeAiTimeoutMs =
+      Number.isFinite(scheduledBakeAiTimeoutMs) && scheduledBakeAiTimeoutMs > 0 ? scheduledBakeAiTimeoutMs : 0;
+    this.bakeAiIdleTimeoutMs =
+      Number.isFinite(bakeAiIdleTimeoutMs) && bakeAiIdleTimeoutMs > 0 ? bakeAiIdleTimeoutMs : 0;
+    this.schedulerStaleLockMs =
+      Number.isFinite(schedulerStaleLockMs) && schedulerStaleLockMs > 0 ? schedulerStaleLockMs : 1_800_000;
     this.activeUserActions = 0;
     this.activeActionsByRelease = new Map();
     this.activeBakeAiTriageByRelease = new Map();
@@ -739,6 +748,8 @@ export class ReleaseBridge extends EventEmitter {
 
     this.schedulerTimer = null;
     this.schedulerTickInFlight = false;
+    this.schedulerTickStartedAt = null;
+    this._activeSchedulerTick = null;
     this.keepAwakeProc = null;
     this.inFlightDrains = new Map();
     this._lastProgressAt = 0;
@@ -1363,7 +1374,7 @@ export class ReleaseBridge extends EventEmitter {
    * verification report. `record_diagnosis` refreshes the persisted HTML report in-place
    * without invalidating `build_verify.rc_report_gate`.
    */
-  async _runSingleBakeAiTriage(bakeSnapshot, item, history = []) {
+  async _runSingleBakeAiTriage(bakeSnapshot, item, history = [], { isScheduled = false } = {}) {
     if (typeof this.aiDiagnoser === 'function') {
       return this.aiDiagnoser({
         kind: 'bake_ai_triage',
@@ -1380,6 +1391,25 @@ export class ReleaseBridge extends EventEmitter {
     let stopReason = null;
     const deniedTools = [];
     let timer = null;
+    let idleTimer = null;
+    let rejectIdle = null;
+    const wallCapMs =
+      this.bakeAiTimeoutMs > 0
+        ? this.bakeAiTimeoutMs
+        : isScheduled
+          ? this.scheduledBakeAiTimeoutMs
+          : 0;
+    const idleCapMs = this.bakeAiIdleTimeoutMs;
+
+    const armIdleTimer = () => {
+      if (!(idleCapMs > 0)) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (sessionId) this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
+        rejectIdle?.(new Error(`Bake AI deep-dive idle timeout after ${idleCapMs}ms without activity`));
+      }, idleCapMs);
+    };
+
     const runWork = (async () => {
       const mcps = ['kusto', 'icm', 'ado'];
       const session =
@@ -1388,12 +1418,15 @@ export class ReleaseBridge extends EventEmitter {
           : await this.acpBridge.createSession();
       sessionId = session?.sessionId || null;
       if (!sessionId) return;
+      armIdleTimer();
       const promptRes = await this.acpBridge.streamPrompt({
         sessionId,
         text: promptText,
         mcpIds: mcps,
         readOnly: true,
+        idleTimeoutMs: idleCapMs,
         onEvent: (evt) => {
+          armIdleTimer();
           if (evt?.type === 'session_update' && evt.update?.sessionUpdate === 'agent_message_chunk') {
             collected += evt.update.content?.text || '';
           } else if (evt?.type === 'chunk' && typeof evt.text === 'string') {
@@ -1408,19 +1441,33 @@ export class ReleaseBridge extends EventEmitter {
       stopReason = promptRes?.stopReason || null;
     })();
     try {
-      if (this.bakeAiTimeoutMs > 0) {
-        const timeoutPromise = new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            if (sessionId) this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
-            reject(new Error(`Bake AI deep-dive timed out after ${this.bakeAiTimeoutMs}ms`));
-          }, this.bakeAiTimeoutMs);
-        });
-        await Promise.race([runWork, timeoutPromise]);
+      const racers = [runWork];
+      if (wallCapMs > 0) {
+        racers.push(
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              if (sessionId) this.acpBridge.cancelPrompt?.(sessionId).catch(() => {});
+              reject(new Error(`Bake AI deep-dive timed out after ${wallCapMs}ms`));
+            }, wallCapMs);
+          })
+        );
+      }
+      if (idleCapMs > 0) {
+        racers.push(
+          new Promise((_, reject) => {
+            rejectIdle = reject;
+            armIdleTimer();
+          })
+        );
+      }
+      if (racers.length > 1) {
+        await Promise.race(racers);
       } else {
         await runWork;
       }
     } finally {
       if (timer) clearTimeout(timer);
+      if (idleTimer) clearTimeout(idleTimer);
     }
     if (!sessionId) return null;
     const parsed = parseBakeAiTriageResponse(collected);
@@ -1441,7 +1488,7 @@ export class ReleaseBridge extends EventEmitter {
     return this.activeBakeAiTriageByRelease.get(releaseId) || null;
   }
 
-  async _resolveBakeAiTriageHostWork(release, pendingHostWork = []) {
+  async _resolveBakeAiTriageHostWork(release, pendingHostWork = [], { isScheduled = false } = {}) {
     const items = (Array.isArray(pendingHostWork) ? pendingHostWork : [])
       .filter((w) => w && w.scope === 'bake_ai_triage' && (w.step_id || w.step))
       .slice(0, 2);
@@ -1482,7 +1529,7 @@ export class ReleaseBridge extends EventEmitter {
             'ai',
             `Running Tier 2 AI Rollout Deep-Dive for monitor.${stepId} (${item.trigger_reason || 'auto'})…`
           );
-          const parsed = await this._runSingleBakeAiTriage(bakeSnap, item, history);
+          const parsed = await this._runSingleBakeAiTriage(bakeSnap, item, history, { isScheduled });
           if (!parsed) {
             failureReason = 'Copilot/Agency returned an empty or invalid JSON rollout triage response.';
           } else {
@@ -1667,7 +1714,13 @@ export class ReleaseBridge extends EventEmitter {
       if (typeof action.auto_drain === 'boolean') out.auto_drain = action.auto_drain;
       if (type === 'rerun_step') {
         if (action.reason) out.reason = String(action.reason).trim().slice(0, 300);
-        if (action.prior_writer_stopped) out.prior_writer_stopped = true;
+        if (action.prior_writer_stopped) {
+          out.prior_writer_stopped = true;
+          out.requires_confirmation = true;
+          out.warning =
+            warning ||
+            `Clears active/uncertain writer ownership on ${phase}.${step} before re-running. Confirm the previous writer has stopped.`;
+        }
         if (action.params && typeof action.params === 'object' && !Array.isArray(action.params)) {
           const cleanParams = {};
           for (const [k, v] of Object.entries(action.params)) {
@@ -2010,7 +2063,9 @@ export class ReleaseBridge extends EventEmitter {
       res?.result?.run_id
     ) {
       await this._resolveAiDiagnosisHostWork(params.release, res.result.pending_host_work);
-      await this._resolveBakeAiTriageHostWork(params.release, res.result.pending_host_work);
+      await this._resolveBakeAiTriageHostWork(params.release, res.result.pending_host_work, {
+        isScheduled: params?.trigger === 'scheduled',
+      });
       res = await this._invokeRpc('finalize_drain', {
         release: params.release,
         run_id: res.result.run_id,
@@ -2361,6 +2416,28 @@ export class ReleaseBridge extends EventEmitter {
    * non-halted releases and persist `lastRunAt` & `nextSlot`.
    */
   async checkAndRunScheduledDrain(now = this.nowFn()) {
+    const nowMs = now instanceof Date ? now.getTime() : Date.now();
+    if (
+      this.schedulerTickInFlight &&
+      this.activeUserActions === 0 &&
+      this.schedulerTickStartedAt !== null &&
+      nowMs - this.schedulerTickStartedAt >= this.schedulerStaleLockMs
+    ) {
+      const staleMin = Math.round((nowMs - this.schedulerTickStartedAt) / 60_000);
+      this.emitLog(
+        'error',
+        'scheduler',
+        `Detected wedged scheduled drain lock (${staleMin}m stale); clearing lock and recycling workers to self-heal.`
+      );
+      this.schedulerTickInFlight = false;
+      this.schedulerTickStartedAt = null;
+      this._activeSchedulerTick = null;
+      this.inFlightDrains.clear();
+      this.activeBakeAiTriageByRelease.clear();
+      await this.stopWorker();
+      await this.acpBridge?.shutdown?.().catch(() => {});
+    }
+
     if (!this.schedulerState.enabled || this.schedulerTickInFlight || this.activeUserActions > 0) {
       return {
         ran: false,
@@ -2380,7 +2457,10 @@ export class ReleaseBridge extends EventEmitter {
       return { ran: false, scheduler: this.getSchedulerState(), drainedReleases: [] };
     }
 
+    const tickToken = Symbol('scheduler-tick');
     this.schedulerTickInFlight = true;
+    this.schedulerTickStartedAt = nowMs;
+    this._activeSchedulerTick = tickToken;
     try {
       const listRes = await this.call('list_releases', {}, { emitUpdates: false });
       const releases = Array.isArray(listRes?.releases) ? listRes.releases : [];
@@ -2421,7 +2501,11 @@ export class ReleaseBridge extends EventEmitter {
 
       return { ran: true, slot: timing.dueSlot, scheduler: updated, drainedReleases };
     } finally {
-      this.schedulerTickInFlight = false;
+      if (this._activeSchedulerTick === tickToken) {
+        this.schedulerTickInFlight = false;
+        this.schedulerTickStartedAt = null;
+        this._activeSchedulerTick = null;
+      }
     }
   }
 

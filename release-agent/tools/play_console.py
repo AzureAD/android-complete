@@ -245,6 +245,7 @@ def _http_json(
     max_attempts = max(1, 1 + int(retries))
     last: tuple[int, Any, str] = (0, None, "Network error: no attempts")
     for attempt in range(max_attempts):
+        retry_after_sec: float | None = None
         req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -256,6 +257,15 @@ def _http_json(
                 raw = exc.read().decode("utf-8", "replace")
             except Exception:
                 pass
+            if getattr(exc, "headers", None):
+                ra_hdr = exc.headers.get("Retry-After")
+                if ra_hdr is not None:
+                    try:
+                        val_ra = float(str(ra_hdr).strip())
+                        if val_ra >= 0:
+                            retry_after_sec = min(30.0, val_ra)
+                    except ValueError:
+                        pass
             parsed = None
             if raw.strip():
                 try:
@@ -269,8 +279,11 @@ def _http_json(
             last = (0, None, f"Network error: {exc}")
             if attempt + 1 >= max_attempts:
                 return last
-        if backoff_sec > 0:
-            time.sleep(backoff_sec * (2 ** attempt))
+        delay = backoff_sec * (2 ** attempt) if backoff_sec > 0 else 0.0
+        if retry_after_sec is not None:
+            delay = max(delay, retry_after_sec)
+        if delay > 0:
+            time.sleep(delay)
     return last
 
 

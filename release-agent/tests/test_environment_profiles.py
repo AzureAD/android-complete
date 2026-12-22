@@ -261,3 +261,94 @@ def test_test_profile_fences_unsandboxed_prod_writers_and_syncs_local_profile(tm
     assert E.allow_prod_writes_in_test() is True
 
 
+def test_per_release_profile_isolates_concurrent_releases_without_mutating_environment_yaml(tmp_path, monkeypatch):
+    """Switching a release to `prod` via Console/CLI updates only that release's `state.profile`,
+    leaves `config/environment.yaml` untouched, logs `profile_changed`, and isolates sibling `test` runs."""
+    from orchestrator.commands import console_rpc
+    from orchestrator.delivery_runner import deliver_one_step
+
+    env_copy = tmp_path / "environment.yaml"
+    copyfile(E.environment_path(), env_copy)
+    local_copy = tmp_path / "environment.local.yaml"
+    local_copy.write_text("profiles:\n  test:\n    allow_prod_writes_in_test: true\n", encoding="utf-8")
+    monkeypatch.setenv("RELEASE_AGENT_ENVIRONMENT_FILE", str(env_copy))
+    monkeypatch.setenv("RELEASE_AGENT_LOCAL_ENVIRONMENT_FILE", str(local_copy))
+    monkeypatch.delenv("RELEASE_AGENT_PROFILE", raising=False)
+
+    runs_root = str(tmp_path / "runs")
+    before_yaml = env_copy.read_text(encoding="utf-8")
+
+    st_rehearsal = ReleaseState(
+        release_id="2026-12-rehearsal",
+        ccd="2026-12-09",
+        ccd_source="confirmed",
+        owner_email="pedroro@microsoft.com",
+        timezone="America/Los_Angeles",
+        # Legacy run on disk with `profile=None` falls back to environment.yaml ('test')
+    )
+    st_live = ReleaseState(
+        release_id="2026-12-live",
+        ccd="2026-12-09",
+        ccd_source="confirmed",
+        owner_email="pedroro@microsoft.com",
+        timezone="America/Los_Angeles",
+        profile="test",
+    )
+    for st_obj in (st_rehearsal, st_live):
+        orch_tmp = fresh_orchestrator(C.DEFAULT_CONFIG, st_obj)
+        for item in orch_tmp.gate.config["items"]:
+            st_obj.readiness_items[item["id"]] = {
+                "status": "pass" if item["verify"] == "auto" else "attested",
+                "at": "2026-12-02T00:00:00Z",
+            }
+        from orchestrator.m365_capabilities import binding
+        st_obj.readiness_items["m365_access"]["capability_binding"] = binding(st_obj)
+        C.save_state(st_obj, runs_root, st_obj.release_id)
+
+    # Switch ONLY `2026-12-live` to `prod` through Console RPC
+    sw = console_rpc.handle_rpc(
+        "set_profile",
+        {"release": "2026-12-live", "profile": "prod"},
+        runs_root=runs_root,
+        config_path=C.DEFAULT_CONFIG,
+    )
+    assert sw["ok"] is True
+    assert sw["snapshot"]["active_profile"] == "prod"
+    assert sw["snapshot"]["allow_prod_writes_in_test"] is False
+    # Tracked environment.yaml is completely untouched!
+    assert env_copy.read_text(encoding="utf-8") == before_yaml
+
+    # Audit log captured `profile_changed`
+    events = C.elog(runs_root, "2026-12-live").read()
+    assert any(e.get("event") == "profile_changed" and e.get("profile") == "prod" for e in events)
+
+    # Sibling rehearsal snapshot remains `test` and surfaces `allow_prod_writes_in_test`
+    snap_reh = console_rpc.handle_rpc(
+        "snapshot",
+        {"release": "2026-12-rehearsal"},
+        runs_root=runs_root,
+        config_path=C.DEFAULT_CONFIG,
+    )
+    assert snap_reh["ok"] is True
+    assert snap_reh["snapshot"]["active_profile"] == "test"
+    assert snap_reh["snapshot"]["allow_prod_writes_in_test"] is True
+
+    # Delivering `preflight.notice` on both releases routes each strictly to its own profile
+    sent_reh: list[tuple] = []
+    sent_live: list[tuple] = []
+    r1 = deliver_one_step(
+        runs_root, "2026-12-rehearsal", C.DEFAULT_CONFIG, "preflight", "notice",
+        mcp_caller=lambda s, t, a: (sent_reh.append((s, t, a)) or {"id": "m-reh"}),
+    )
+    r2 = deliver_one_step(
+        runs_root, "2026-12-live", C.DEFAULT_CONFIG, "preflight", "notice",
+        mcp_caller=lambda s, t, a: (sent_live.append((s, t, a)) or {"id": "m-live"}),
+    )
+    assert r1["status"] == "done" and r2["status"] == "done"
+    assert sent_reh[0][2]["to"] == ["pedroro@microsoft.com"]
+    assert sent_reh[0][2]["subject"].startswith("[TEST] ")
+    assert "authsdkrelease@microsoft.com" in sent_live[0][2]["to"]
+    assert not sent_live[0][2]["subject"].startswith("[TEST]")
+
+
+

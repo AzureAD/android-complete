@@ -19,6 +19,7 @@ from orchestrator import notifications as notif
 from orchestrator import schedule
 from orchestrator.agency_mcp import MCPCaller
 from orchestrator.effects import EffectMode
+from orchestrator.locking import file_lock
 from orchestrator.workflow import StepKind
 
 DRAIN_SCHEMA_VERSION = 1
@@ -33,11 +34,14 @@ def active_run_path(runs_root: str, release: str) -> str:
     return os.path.join(os.path.dirname(C.state_path(runs_root, release)), "drain-active.json")
 
 
-def read_drain_runs(runs_root: str, release: str, *, limit: Optional[int] = None) -> list[dict[str, Any]]:
+def _read_drain_runs_with_stats(
+    runs_root: str, release: str, *, limit: Optional[int] = None
+) -> tuple[list[dict[str, Any]], int]:
     path = journal_path(runs_root, release)
     if not os.path.isfile(path):
-        return []
+        return [], 0
     records: list[dict[str, Any]] = []
+    corrupted = 0
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
             txt = line.strip()
@@ -46,19 +50,30 @@ def read_drain_runs(runs_root: str, release: str, *, limit: Optional[int] = None
             try:
                 obj = json.loads(txt)
             except json.JSONDecodeError:
+                corrupted += 1
                 continue
             if isinstance(obj, dict):
                 records.append(obj)
+            else:
+                corrupted += 1
     if limit is not None and limit >= 0:
-        return records[-limit:] if limit > 0 else []
+        return (records[-limit:] if limit > 0 else []), corrupted
+    return records, corrupted
+
+
+def read_drain_runs(runs_root: str, release: str, *, limit: Optional[int] = None) -> list[dict[str, Any]]:
+    records, _ = _read_drain_runs_with_stats(runs_root, release, limit=limit)
     return records
 
 
 def _append_drain_record(runs_root: str, release: str, record: dict[str, Any]) -> None:
     path = journal_path(runs_root, release)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    with file_lock(f"{path}.lock", timeout=10.0):
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
 
 
 def _write_active_run(runs_root: str, release: str, data: dict[str, Any]) -> None:
@@ -1821,7 +1836,38 @@ def run_drain(
     mcp_caller: MCPCaller | None = None,
 ) -> dict[str, Any]:
     """Execute or finalize one unified Release Drainer pass and record `drain-runs.jsonl`."""
+    from orchestrator import environment as env_mod
+
     t_mono_start = _monotonic.monotonic()
+    st_pre = C.load_state(runs_root, release)
+    with env_mod.scoped_release_profile(getattr(st_pre, "profile", None)):
+        return _run_drain_inner(
+            runs_root,
+            release,
+            config_path,
+            t_mono_start=t_mono_start,
+            trigger=trigger,
+            finalize_run=finalize_run,
+            deliver=deliver,
+            now=now,
+            as_of=as_of,
+            mcp_caller=mcp_caller,
+        )
+
+
+def _run_drain_inner(
+    runs_root: str,
+    release: str,
+    config_path: str,
+    *,
+    t_mono_start: float,
+    trigger: str = "scheduled",
+    finalize_run: Optional[str] = None,
+    deliver: bool = False,
+    now: Optional[datetime] = None,
+    as_of: Optional[date] = None,
+    mcp_caller: MCPCaller | None = None,
+) -> dict[str, Any]:
     st_initial, orch_initial = C.load_orch(runs_root, release, config_path, now or as_of)
     now_local = (
         now.astimezone(orch_initial.tz)
@@ -2084,7 +2130,7 @@ def drain_log_summary(
         if (now is not None and orch.tz is not None)
         else (now or orch.now_local)
     )
-    all_runs = read_drain_runs(runs_root, release)
+    all_runs, corrupted_count = _read_drain_runs_with_stats(runs_root, release)
     _, live_missed = compute_slot_status(
         st, all_runs, now_local, trigger="audit"
     )
@@ -2094,6 +2140,7 @@ def drain_log_summary(
         "release_id": release,
         "journal_path": journal_path(runs_root, release),
         "total_runs": len(all_runs),
+        "corrupted_line_count": corrupted_count,
         "live_missed_slots": live_missed,
         "live_missed_slot_count": len(live_missed),
         "current": capture_snapshot(orch),

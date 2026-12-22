@@ -104,12 +104,12 @@ def remote_branch_exists(dir_name: str, branch: str, timeout=60):
     from tools import git_review as G
     try:
         root, remote = _resolve_repo_and_remote(dir_name)
-        env = G._transport_environment(remote)
-        p = subprocess.run(
-            ["git", "-c", "safe.bareRepository=all", "ls-remote", "--heads", remote, branch],
-            cwd=str(root), env=env, capture_output=True, text=True,
-            timeout=timeout, encoding="utf-8", errors="replace",
-        )
+        with G.transport_environment(remote) as env:
+            p = subprocess.run(
+                ["git", "-c", "safe.bareRepository=all", "ls-remote", "--heads", remote, branch],
+                cwd=str(root), env=env, capture_output=True, text=True,
+                timeout=timeout, encoding="utf-8", errors="replace",
+            )
         if p.returncode != 0:
             return (False, False, (p.stderr or "").strip() or "ls-remote failed")
         return (True, bool((p.stdout or "").strip()), "")

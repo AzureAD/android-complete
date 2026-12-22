@@ -70,6 +70,7 @@ class ReleaseState:
     release_kind: str = "monthly"         # "monthly" | "hotfix"
     targets: list = field(default_factory=lambda: ["sdk", "authenticator"])
     hotfix: Optional[dict] = None         # {"source_branch": str, "branch_date": str} when release_kind == "hotfix"
+    profile: Optional[str] = None         # per-release environment profile ("test" | "prod"); None falls back to config
     # Readiness is derived from these facts and config.
     readiness_items: dict = field(default_factory=dict)   # item_id -> {status,...}
     # persisted detail
@@ -138,6 +139,8 @@ class ReleaseState:
                 raise ValueError(f"Invalid release {name} fact")
         if obj.release_kind not in ("monthly", "hotfix"):
             raise ValueError(f"Invalid release_kind: {obj.release_kind!r}")
+        if obj.profile is not None and (not isinstance(obj.profile, str) or not obj.profile.strip()):
+            raise ValueError(f"Invalid release profile: {obj.profile!r}")
         if (
             not isinstance(obj.targets, list)
             or not obj.targets

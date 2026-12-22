@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from typing import Any
+from urllib.parse import urlsplit
 
 from orchestrator import cli_common as C
 from orchestrator import delivery as D
@@ -104,15 +105,42 @@ def _stage_for_state(state, orch) -> tuple[str, str, dict[str, Any]]:
     return build_id, app_ver, staged
 
 
+_ALLOWED_SHARE_HOST_SUFFIXES = (
+    ".sharepoint.com",
+    ".sharepoint-df.com",
+    ".blob.core.windows.net",
+)
+_ALLOWED_SHARE_EXACT_HOSTS = frozenset({
+    "1drv.ms",
+    "onedrive.live.com",
+    "onedrive.cloud.microsoft",
+})
+
+
+def validate_china_share_url(raw_url: str | None) -> str:
+    """Validate that `--share-url` is a credential-free HTTPS Microsoft OneDrive/SharePoint/Blob URL."""
+    url_txt = str(raw_url or "").strip()
+    if not url_txt:
+        raise ValueError(
+            "Pass `--share-url <https://...>` (OneDrive/SharePoint/Azure Blob sharing link) to preview and send the CodeNGo email."
+        )
+    if any(ord(ch) <= 32 for ch in url_txt):
+        raise ValueError("`--share-url` must not contain whitespace or control characters.")
+    parts = urlsplit(url_txt)
+    host = (parts.hostname or "").strip().lower()
+    if parts.scheme.lower() != "https" or not host or parts.username or parts.password:
+        raise ValueError("`--share-url` must be a valid credential-free `https://` URL.")
+    if host not in _ALLOWED_SHARE_EXACT_HOSTS and not any(host.endswith(sfx) for sfx in _ALLOWED_SHARE_HOST_SUFFIXES):
+        raise ValueError(
+            f"`--share-url` host '{host}' is not an allowed Microsoft OneDrive, SharePoint, or Azure Blob host "
+            "(expected 1drv.ms, onedrive.live.com, *.sharepoint.com, or *.blob.core.windows.net)."
+        )
+    return url_txt
+
+
 def plan_china_store_email(orch, args, *, config_path: str | None = None) -> W.WritePlan:
     """Build the deterministic reviewed `WritePlan` for `send-china-store-email`."""
-    share_url = str(getattr(args, "share_url", None) or "").strip()
-    if not share_url:
-        raise ValueError(
-            "Pass `--share-url <https://...>` (OneDrive 'Anyone can view' link) to preview and send the CodeNGo email."
-        )
-    if not share_url.lower().startswith("https://"):
-        raise ValueError("`--share-url` must start with `https://`.")
+    share_url = validate_china_share_url(getattr(args, "share_url", None))
     _build_id, _app_ver, staged = _stage_for_state(orch.state, orch)
     eff_cfg = config_path or getattr(args, "config", None) or C.DEFAULT_CONFIG
     plan, _ = _build_plan(
@@ -163,8 +191,11 @@ def cmd_send_china_store_email(args) -> int:
         return code
 
     share_url = str(getattr(args, "share_url", None) or "").strip() or None
-    if share_url and not share_url.lower().startswith("https://"):
-        return _emit({"error": "`--share-url` must start with `https://`."}, 1)
+    if share_url:
+        try:
+            share_url = validate_china_share_url(share_url)
+        except ValueError as exc:
+            return _emit({"error": str(exc)}, 1)
 
     with C.state_lock(args.runs_root, args.release):
         st, orch = C.load_orch(args.runs_root, args.release, args.config)

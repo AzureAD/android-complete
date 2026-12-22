@@ -52,8 +52,12 @@ def main(argv=None):
     # (e.g. the skill firing record-step calls at once) can't clobber each other.
     runs_root = getattr(args, "runs_root", None)
     # Machine setup & environment inspection must remain usable before init and while old releases are pinned.
-    release = (None if args.cmd in ("infra", "paths", "workiq-read", "environment", "set-profile", "console-rpc") else
-               C.effective_release(runs_root, getattr(args, "release", None)))
+    if args.cmd in ("infra", "paths", "workiq-read", "console-rpc"):
+        release = None
+    elif args.cmd in ("environment", "set-profile"):
+        release = getattr(args, "release", None) or None
+    else:
+        release = C.effective_release(runs_root, getattr(args, "release", None))
     if args.cmd == "automation":
         if args.action in ("claim-delete", "delete-result") and getattr(args, "id", None):
             from orchestrator.registry import AutomationRegistry

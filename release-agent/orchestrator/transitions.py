@@ -1744,11 +1744,13 @@ class TransitionKernel:
             )
             if t_prob:
                 return self._reject(t_prob, step.phase_id, step.id)
+        actor = (self.state.owner_email or "").strip() or "human"
         decision_entry = _gate_dict(
             GateDecision(
                 step=step.key,
                 decision="approved",
                 at=self.now(),
+                by=actor,
                 comment=comment,
             )
         )
@@ -1842,12 +1844,14 @@ class TransitionKernel:
         step = self.workflow.step(hold.phase_id, hold.step_id)
         if not step or not step.is_gate:
             return self._reject("Current hold is not a configured approval gate.")
+        actor = (self.state.owner_email or "").strip() or "human"
         self.state.gate_decisions.append(
             _gate_dict(
                 GateDecision(
                     step=step.key,
                     decision="denied",
                     at=self.now(),
+                    by=actor,
                     comment=comment,
                 )
             )
@@ -1870,6 +1874,14 @@ class TransitionKernel:
         return self._accept(
             "halted", f"Release HALTED — {reason.strip()}"
         )
+
+    def annotate_halt(self, *, play_status: dict | None = None) -> TransitionResult:
+        if not isinstance(self.state.halt, dict):
+            return self._reject("Release is not currently halted.")
+        if not isinstance(play_status, dict):
+            return self._reject("Halt play_status annotation must be a dictionary.")
+        self.state.halt = {**deepcopy(self.state.halt), "play_status": deepcopy(play_status)}
+        return self._accept("annotated", "Updated halt play_status observation.")
 
     def resume(self, reason: str = "") -> TransitionResult:
         if not self.state.halt:

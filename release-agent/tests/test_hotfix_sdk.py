@@ -236,6 +236,19 @@ def test_sdk_hotfix_rc_gate_and_mrwp_steps():
     assert out_rc.kind == "needs_human"
     assert "#9001" in out_rc.prompt and "#9002" in out_rc.prompt
 
+    # Sub-90% pass rate on HF-ECS blocks `sdk_hotfix_rc.rc_gate` unless `--override-threshold --comment` is provided
+    st.set_step(
+        "sdk_hotfix_rc",
+        "mrwp_ecs",
+        StepState(status="done", data={"build_id": "9001", "result": "succeeded", "test_summary": {"passed": 82, "total": 100, "pass_rate_pct": 82.0}}),
+    )
+    err_sub90, _ = rc_gate.validate_gate_approval(st, override_threshold=False, comment="ok")
+    assert "82.0% < 90.0%" in err_sub90 and "--override-threshold" in err_sub90
+    err_no_cmt, _ = rc_gate.validate_gate_approval(st, override_threshold=True, comment="")
+    assert "non-empty `--comment`" in err_no_cmt
+    err_ov, used_ov = rc_gate.validate_gate_approval(st, override_threshold=True, comment="Known lab device flake")
+    assert err_ov == "" and used_ov is True
+
 
 # ── 4. Phase 3: sdk_hotfix_publish (Gates 2 & 3, ALL PRs merged, Maven skip) ─
 
@@ -845,6 +858,123 @@ def test_release_trains_and_cross_month_compatibility_guard(tmp_path):
     assert ok_bad is False
     assert "Incompatible SDK component versions" in errs_bad[0]
     assert "24.5.0" in errs_bad[0] and "8.6.0" in errs_bad[0]
+
+
+def test_find_active_matching_sdk_hotfix_run_adopts_in_progress_build_and_skips_excluded(monkeypatch, tmp_path):
+    """`find_active_matching_sdk_hotfix_run` + `cmd_trigger_sdk_hotfix` adopt an in-progress #3033
+    run matching `templateParameters` in the current attempt window instead of double-queueing."""
+    from types import SimpleNamespace
+    from orchestrator import cli_common as C, environment as env_mod
+    from orchestrator.commands import sdk_hotfix_cmd
+
+    monkeypatch.setattr(
+        P,
+        "_az_json",
+        lambda *_a, **_kw: (
+            True,
+            [
+                {
+                    "id": 1750001,
+                    "status": "completed",
+                    "result": "failed",
+                    "queueTime": "2026-12-16T09:00:00+00:00",
+                    "templateParameters": {
+                        "brokerVersion": "16.8.0",
+                        "commonVersion": "skip",
+                        "msalVersion": "skip",
+                        "isLatestRelease": "true",
+                    },
+                },
+                {
+                    "id": 1750002,
+                    "status": "inProgress",
+                    "queueTime": "2026-12-16T10:05:00+00:00",
+                    "templateParameters": {
+                        "brokerVersion": "16.8.0",
+                        "commonVersion": "skip",
+                        "msalVersion": "skip",
+                        "isLatestRelease": "true",
+                    },
+                },
+            ],
+            "",
+        ),
+    )
+
+    ok_f, matched, det_f = P.find_active_matching_sdk_hotfix_run(
+        template_parameters={
+            "brokerVersion": "16.8.0",
+            "commonVersion": "skip",
+            "msalVersion": "skip",
+            "isLatestRelease": "true",
+        },
+        min_queue_time="2026-12-16T10:00:00+00:00",
+    )
+    assert ok_f is True and det_f == ""
+    assert matched is not None and matched["run_id"] == "1750002" and matched["adopted_existing"] is True
+
+    # Excluded run IDs (e.g., superseded run during rerun) are never re-adopted
+    ok_ex, none_match, _ = P.find_active_matching_sdk_hotfix_run(
+        template_parameters={
+            "brokerVersion": "16.8.0",
+            "commonVersion": "skip",
+            "msalVersion": "skip",
+            "isLatestRelease": "true",
+        },
+        min_queue_time="2026-12-16T10:00:00+00:00",
+        exclude_run_ids={"1750002"},
+    )
+    assert ok_ex is True and none_match is None
+
+    # End-to-end `cmd_trigger_sdk_hotfix` adopts #1750002 without calling `queue_sdk_hotfix_run`
+    from orchestrator.m365_capabilities import binding
+    runs_root = str(tmp_path / "runs")
+    st = _sdk_state(sdk_components={"broker": "16.8.0", "common": "skip", "msal": "skip"})
+    st.owner_email = "pedroro@microsoft.com"
+    st.timezone = "America/Los_Angeles"
+    st.created_at = "2026-12-16T10:00:00+00:00"
+    orch_sign = Orchestrator(CONFIG, st, step_defaults={})
+    for item in orch_sign.gate.config["items"]:
+        st.readiness_items[item["id"]] = {
+            "status": "pass" if item["verify"] == "auto" else "attested",
+            "at": "2026-12-16T10:00:00Z",
+        }
+    st.readiness_items["m365_access"]["capability_binding"] = binding(st)
+    C.save_state(st, runs_root, st.release_id)
+
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
+    monkeypatch.setattr(P, "validate_sdk_base_versions_exist", lambda *_a, **_kw: (True, []))
+    monkeypatch.setattr(
+        P,
+        "find_active_matching_sdk_hotfix_run",
+        lambda **kw: (
+            True,
+            {"run_id": "1750002", "build_id": "1750002", "url": P.sdk_hotfix_build_url(1750002), "adopted_existing": True},
+            "",
+        ),
+    )
+    queued_sdk: list = []
+    monkeypatch.setattr(P, "queue_sdk_hotfix_run", lambda **kw: (queued_sdk.append(kw) or (False, None, "should not queue")))
+
+    args = SimpleNamespace(
+        runs_root=runs_root,
+        release=st.release_id,
+        config=CONFIG,
+        as_of="2026-12-16",
+        dry_run=False,
+        execute=True,
+        auto_approve=True,
+        review_hash=None,
+        approved_by=None,
+        executor="sdk-hotfix-automation",
+    )
+    with C.state_lock(runs_root, st.release_id):
+        assert sdk_hotfix_cmd.cmd_trigger_sdk_hotfix(args) == 0
+    assert queued_sdk == []
+    reloaded = C.load_state(runs_root, st.release_id)
+    assert reloaded.hotfix["sdk_hotfix_run_id"] == "1750002"
+    assert "Adopted existing" in (reloaded.get_step("sdk_hotfix_prep", "trigger_pipeline").note or "")
+
 
 
 

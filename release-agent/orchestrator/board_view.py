@@ -1685,6 +1685,16 @@ def build_board_snapshot(
     config_path: str | None = None,
 ) -> dict[str, Any]:
     """Build the complete UI-ready `ReleaseBoardSnapshot` for `release-agent/console`."""
+    with env_mod.scoped_release_profile(getattr(orch.state, "profile", None)):
+        return _build_board_snapshot_inner(orch, runs_root=runs_root, config_path=config_path)
+
+
+def _build_board_snapshot_inner(
+    orch,
+    *,
+    runs_root: str | None = None,
+    config_path: str | None = None,
+) -> dict[str, Any]:
     st = orch.state
     selection = orch.scheduling()
     chk = orch.gate.checklist()
@@ -1695,6 +1705,12 @@ def build_board_snapshot(
         active_prof = env_mod.active_profile_name(orch.config_path)
     except Exception:  # noqa: BLE001
         active_prof = "test"
+    try:
+        allow_prod_writes_override = bool(
+            active_prof != "prod" and env_mod.allow_prod_writes_in_test(orch.config_path, active_prof)
+        )
+    except Exception:  # noqa: BLE001
+        allow_prod_writes_override = False
 
     # Octagonal Entry Gate
     raw_gate_items = chk.get("items") or []
@@ -2007,6 +2023,26 @@ def build_board_snapshot(
         "can_change_ccd": rel_kind == "monthly",
     }
 
+    halt_play_status = (
+        deepcopy((st.halt or {}).get("play_status"))
+        if isinstance(st.halt, dict) and isinstance((st.halt or {}).get("play_status"), dict)
+        else None
+    )
+    halt_play_warning = None
+    if st.halt and isinstance(halt_play_status, dict):
+        tr_lbl = str(halt_play_status.get("track") or "Play Store").capitalize()
+        lc_lbl = str(halt_play_status.get("lifecycle_state") or "ACTIVE")
+        if halt_play_status.get("still_live"):
+            halt_play_warning = (
+                f"Local orchestrator is paused, but Google Play {tr_lbl} track is STILL LIVE ({lc_lbl}). "
+                "Open Google Play Console and click 'Halt rollout' immediately!"
+            )
+        elif halt_play_status.get("unverified"):
+            halt_play_warning = (
+                f"Local orchestrator is paused, and Google Play {tr_lbl} status could not be verified "
+                "(check VPN / Play Console directly to confirm the rollout is halted)."
+            )
+
     return {
         "release_id": st.release_id,
         "release_kind": rel_kind,
@@ -2022,9 +2058,12 @@ def build_board_snapshot(
         "owner_name": st.owner_name,
         "timezone": st.timezone or schedule.DEFAULT_TZ,
         "active_profile": active_prof,
+        "allow_prod_writes_in_test": allow_prod_writes_override,
         "lifecycle_status": selection.status,
         "halted": bool(st.halt),
         "halt_reason": (st.halt or {}).get("reason"),
+        "halt_play_status": halt_play_status,
+        "halt_play_warning": halt_play_warning,
         "cancelled": bool(st.cancellation),
         "done": done_steps,
         "total": total_steps,

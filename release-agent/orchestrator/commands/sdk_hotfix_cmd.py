@@ -99,16 +99,40 @@ def cmd_trigger_sdk_hotfix(args):
                 )
             tp = dict(params["template_parameters"])
             ov = dict(params.get("version_overrides") or {})
-            ok, info, detail = P.queue_sdk_hotfix_run(
-                broker_version=tp["brokerVersion"],
-                common_version=tp["commonVersion"],
-                msal_version=tp["msalVersion"],
-                is_latest_release=str(tp["isLatestRelease"]).lower() == "true",
-                version_overrides=ov,
-                branch=str(params.get("branch") or "refs/heads/main"),
+            target_br = str(params.get("branch") or "refs/heads/main")
+            import os as _os
+            rec_cur = st.get_step("sdk_hotfix_prep", TP.ID)
+            min_qt = rec_cur.invalidated_at or st.created_at
+            prior_rid = str((st.hotfix or {}).get("sdk_hotfix_run_id") or "").strip()
+            excluded_ids = {prior_rid} if (prior_rid and rec_cur.invalidated_at) else set()
+            find_fn = getattr(P, "find_active_matching_sdk_hotfix_run", None)
+            is_unmocked_pytest = (
+                bool(_os.environ.get("PYTEST_CURRENT_TEST"))
+                and getattr(find_fn, "__module__", "") == "tools.pipelines.sdk_hotfix"
             )
-            if not ok or not info:
-                raise ValueError(detail or f"failed to queue pipeline {P.SDK_HOTFIX_DEF}")
+            adopted = None
+            if callable(find_fn) and not is_unmocked_pytest and not ov:
+                ok_ex, existing_info, _ = find_fn(
+                    template_parameters=tp,
+                    branch=target_br,
+                    min_queue_time=min_qt,
+                    exclude_run_ids=excluded_ids,
+                )
+                if ok_ex and isinstance(existing_info, dict) and existing_info.get("run_id"):
+                    adopted = existing_info
+            if adopted is not None:
+                info = adopted
+            else:
+                ok, info, detail = P.queue_sdk_hotfix_run(
+                    broker_version=tp["brokerVersion"],
+                    common_version=tp["commonVersion"],
+                    msal_version=tp["msalVersion"],
+                    is_latest_release=str(tp["isLatestRelease"]).lower() == "true",
+                    version_overrides=ov,
+                    branch=target_br,
+                )
+                if not ok or not info:
+                    raise ValueError(detail or f"failed to queue pipeline {P.SDK_HOTFIX_DEF}")
         authorization.validate()
     except Exception as exc:
         W.record_step_write(
@@ -128,7 +152,8 @@ def cmd_trigger_sdk_hotfix(args):
     rec.data = dict(rec.data or {})
     rec.data.update({"run_id": run_id, "url": run_url, "mode": params.get("mode", "queue")})
 
-    summary = f"Queued SDK Hotfix build #{run_id} (def {P.SDK_HOTFIX_DEF})."
+    verb_lbl = "Adopted existing" if info.get("adopted_existing") else "Queued"
+    summary = f"{verb_lbl} SDK Hotfix build #{run_id} (def {P.SDK_HOTFIX_DEF})."
     W.record_step_write(
         orch, args, "sdk_hotfix_prep", TP.ID, "pass", summary,
         link={"name": f"SDK Hotfix #{run_id}", "url": run_url},

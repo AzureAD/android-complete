@@ -265,6 +265,7 @@ export class ReleasesController {
       acpContextBadge: document.getElementById('acpContextBadge'),
       acpMcpPillBtn: document.getElementById('acpMcpPillBtn'),
       acpMcpPopover: document.getElementById('acpMcpPopover'),
+      acpEditModeBtn: document.getElementById('acpEditModeBtn'),
       acpModelSelect: document.getElementById('acpModelSelect'),
       acpHistorySelect: document.getElementById('acpHistorySelect'),
       acpQuickBar: document.getElementById('acpQuickBar'),
@@ -1232,7 +1233,8 @@ export class ReleasesController {
         this._topCardById('orchestrator_pipeline', snap)?.rc_iteration ??
         this._topCardById('mrwp', snap)?.rc_iteration;
       const rcPart = rcNum != null ? ` · RC${rcNum}` : '';
-      const haltedSuffix = snap.halted ? ` · ⏸ HALTED (${snap.halt_reason || 'Paused'})` : '';
+      const playLiveTag = snap.halted && snap.halt_play_status?.still_live ? ' · 🚨 PLAY TRACK STILL LIVE' : '';
+      const haltedSuffix = snap.halted ? ` · ⏸ HALTED (${snap.halt_reason || 'Paused'})${playLiveTag}` : '';
       const datePrefix = snap.release_kind === 'hotfix' ? 'Hotfix Date' : 'CCD';
       this.els.releaseCcdLabel.textContent = `${datePrefix} ${snap.ccd || 'TBD'}${rcPart} · ${snap.done}/${snap.total} (${snap.percent}%)${haltedSuffix}`;
     } else {
@@ -1240,10 +1242,18 @@ export class ReleasesController {
     }
 
     const isProd = String(this.activeProfile || 'test').toLowerCase() === 'prod';
-    this.els.profileBadgeBtn.className = `badge ${isProd ? 'prod' : 'test'}`;
+    const liveWritesInTest = !isProd && Boolean(snap?.allow_prod_writes_in_test);
+    this.els.profileBadgeBtn.className = `badge ${isProd ? 'prod' : liveWritesInTest ? 'warn' : 'test'}`;
     this.els.profileBadgeBtn.textContent = isProd
       ? '🟢 PROD PROFILE (Live Team Channels & DLs)'
-      : '🧪 TEST PROFILE (Owner Emails + Output Console)';
+      : liveWritesInTest
+        ? '🧪 TEST PROFILE · ⚠ LIVE WRITES ON (Owner Emails + Prod ADO/Git)'
+        : '🧪 TEST PROFILE (Owner Emails + Output Console)';
+    this.els.profileBadgeBtn.title = isProd
+      ? 'Scoped to this release only: emails, Teams announcements, and ADO/Git writes target PROD.'
+      : liveWritesInTest
+        ? 'Scoped to this release: emails/Teams route safely to you, AND allow_prod_writes_in_test: true is active in config/environment.local.yaml (live ADO/Git writes enabled).'
+        : 'Scoped to this release only: emails & Teams route to you; un-sandboxed prod ADO/Git writes are blocked.';
 
     const sched = this.scheduler || {};
     if (sched.enabled) {
@@ -4235,8 +4245,20 @@ export class ReleasesController {
       Array.isArray(step.parameter_fields) &&
       step.parameter_fields.some((f) => f.name === 'manager_approved_by');
     const isFridayLocal = new Date().getDay() === 5;
-    const previewNeedsFridayApproval = /friday|manager/i.test(String(cachedPreview?.error || step.note || ''));
-    const showFridayInput = supportsManagerOverride && (isFridayLocal || previewNeedsFridayApproval);
+    const previewNeedsManagerApproval = /friday|manager|bake/i.test(String(cachedPreview?.error || step.note || ''));
+    const prevBakeNeedsOverride = (() => {
+      if (phase.id !== 'monitor' || !supportsManagerOverride) return false;
+      const idx = (phase.steps || []).findIndex((s) => s.id === step.id);
+      const prevStep = idx > 0 ? phase.steps[idx - 1] : null;
+      if (!prevStep || !String(prevStep.id || '').startsWith('bake_')) return false;
+      const pData = prevStep.data && typeof prevStep.data === 'object' ? prevStep.data : {};
+      return (
+        prevStep.status === 'skipped' ||
+        String(pData.verdict || '').toLowerCase() === 'anomaly' ||
+        (Array.isArray(pData.anomalies) && pData.anomalies.length > 0)
+      );
+    })();
+    const showFridayInput = supportsManagerOverride && (isFridayLocal || previewNeedsManagerApproval || prevBakeNeedsOverride);
     const showShareUrlInput =
       Boolean(step.write_command) &&
       Array.isArray(step.parameter_fields) &&
@@ -4334,9 +4356,9 @@ export class ReleasesController {
           reviewHash,
         });
       } else if (isCheckedWrite) {
-        const canExecuteWrite = step.is_notification
-          ? Boolean(cachedPreview && cachedPreview.kind !== 'blocked' && !cachedPreview.error)
-          : Boolean(reviewHash);
+        const canExecuteWrite = Boolean(
+          reviewHash && (!step.is_notification || (cachedPreview && cachedPreview.kind !== 'blocked' && !cachedPreview.error))
+        );
         const previewBodyHtml = this._renderCheckedWritePreviewHtml(step, cachedPreview, reviewHash);
 
         specificControlsHtml = `
@@ -5850,6 +5872,7 @@ export class ReleasesController {
           mcpMode: this.mcpMode,
           manualMcps: this.mcpMode === 'manual' ? manualMcpList : undefined,
           requiredTools: stepRequiredTools,
+          allowEdits: Boolean(this.acpAllowEdits),
         }),
         signal: abortController.signal,
       });
@@ -6777,13 +6800,18 @@ export class ReleasesController {
       }
     });
 
-    // Profile toggle (with confirmation when switching to PROD)
+    // Profile toggle (scoped per release; confirmation when switching to PROD)
     this.els.profileBadgeBtn.addEventListener('click', async () => {
       const isProd = String(this.activeProfile || 'test').toLowerCase() === 'prod';
       const target = isProd ? 'test' : 'prod';
+      const relLabel = this.activeReleaseId ? `release ${this.activeReleaseId}` : 'default profile';
       if (target === 'prod') {
+        const hasProgress = Number(this.snapshot?.done || 0) > 0;
+        const progressWarn = hasProgress
+          ? '\n\nNote: Steps already completed in TEST keep any [TEST] artifacts (cloned plans/wiki) unless you rerun those steps.'
+          : '';
         const ok = window.confirm(
-          'Switch delivery profile to PROD?\n\nIn PROD mode, emails and Teams announcements go to live engineering DLs and channels instead of owner-only test routing.'
+          `Switch ${relLabel} to PROD?\n\nOnly ${relLabel} will switch (other releases stay isolated). In PROD mode, emails and Teams announcements go to live engineering DLs and channels.${progressWarn}`
         );
         if (!ok) return;
       }
@@ -6794,12 +6822,17 @@ export class ReleasesController {
           body: JSON.stringify({ profile: target, release: this.activeReleaseId }),
         });
         this.activeProfile = target;
+        this.previewByStepKey.clear();
         if (res.snapshot) {
           this._applySnapshot(res.snapshot, { preserveSelection: true });
         } else {
           this.renderHeader();
         }
-        showToast(`Switched active profile to ${target.toUpperCase()}`);
+        showToast(
+          this.activeReleaseId
+            ? `Switched ${this.activeReleaseId} profile to ${target.toUpperCase()}`
+            : `Switched profile to ${target.toUpperCase()}`
+        );
       } catch (err) {
         showToast(`Profile switch failed: ${err.message}`, 'danger');
       }
@@ -6862,7 +6895,10 @@ export class ReleasesController {
         isHalted ? 'Resumed by release owner in Release Console' : 'Paused by release owner in Release Console'
       );
       if (reason === null) return;
-      await this.runAction(verb, { reason }, isHalted ? 'Release resumed' : 'Release halted');
+      const res = await this.runAction(verb, { reason }, isHalted ? 'Release resumed' : 'Release halted');
+      if (verb === 'halt' && res?.snapshot?.halt_play_warning) {
+        showToast(`🚨 ${res.snapshot.halt_play_warning}`, 'danger', 16000);
+      }
     });
 
     // Sub-tab switcher: Release Board vs Drain Journal & Emails
@@ -6973,7 +7009,7 @@ export class ReleasesController {
               onAction: async () => {
                 const sendRes = await this.runAction(
                   'send_partner_update',
-                  { note: noteText, preview: false },
+                  { note: noteText, preview: false, review_hash: p.review_hash },
                   'Sent Partner Status update email'
                 );
                 if (sendRes?.ok) this.partnerNoteDraftByRelease.delete(this.activeReleaseId);
@@ -7615,6 +7651,26 @@ export class ReleasesController {
     if (this.els.acpDrawerStopBtn) {
       this.els.acpDrawerStopBtn.addEventListener('click', () => {
         this.stopScopedSkill();
+      });
+    }
+
+    if (this.els.acpEditModeBtn) {
+      const syncEditBtn = () => {
+        const allow = Boolean(this.acpAllowEdits);
+        this.els.acpEditModeBtn.setAttribute('aria-pressed', allow ? 'true' : 'false');
+        this.els.acpEditModeBtn.textContent = allow ? '🔧 Code Fixes On' : '🔒 Safe Mode';
+        this.els.acpEditModeBtn.style.borderColor = allow ? 'rgba(245, 158, 11, 0.55)' : '';
+        this.els.acpEditModeBtn.style.color = allow ? '#fde68a' : '';
+      };
+      syncEditBtn();
+      this.els.acpEditModeBtn.addEventListener('click', () => {
+        this.acpAllowEdits = !this.acpAllowEdits;
+        syncEditBtn();
+        showToast(
+          this.acpAllowEdits
+            ? '🔧 Enabled supervised workspace edits & test/unblock commands for AI Assistance'
+            : '🔒 Restored Safe Triage + Reports mode (read-only + HTML reports)'
+        );
       });
     }
 

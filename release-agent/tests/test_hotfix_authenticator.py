@@ -830,5 +830,184 @@ def test_integration_scope_respects_release_targets_for_auth_only_hotfix(monkeyp
     assert list(scope["versions"].keys()) == ["authenticator"]
 
 
+def test_trigger_auth_rc_build_adopts_existing_run_and_console_rerun_fences_active_writer(tmp_path, monkeypatch):
+    """`cmd_trigger_auth_rc_build` adopts an already-queued RC build on the same commit instead of
+    double-queueing, `rerun_step` refuses to clear an active writer without `prior_writer_stopped`,
+    and `queue_auth_ui_tests` validates state eligibility BEFORE mutating ADO."""
+    from orchestrator import environment as env_mod, health_audit as HA
+    from orchestrator.commands import console_rpc, hotfix_cmd
+
+    # 1. `sanitize_unblock_action` requires confirmation whenever `prior_writer_stopped` is true
+    sanitized = HA.sanitize_unblock_action({
+        "type": "rerun_step",
+        "phase": "hotfix_prep",
+        "step": "trigger_rc_build",
+        "prior_writer_stopped": True,
+    })
+    assert sanitized is not None
+    assert sanitized["prior_writer_stopped"] is True
+    assert sanitized["requires_confirmation"] is True
+
+    # 2. `cmd_trigger_auth_rc_build` adopts existing #475778 build on `working_commit` without calling `queue_auth_rc_build`
+    runs_root = str(tmp_path / "runs")
+    st = _signed_hotfix_state()
+    st.created_at = "2026-12-16T10:00:00+00:00"
+    st.versions["authenticator"] = "release/2026/12/16"
+    for sid in ("cut_branches", "commit_changes"):
+        st.set_step("hotfix_prep", sid, StepState(status="done"))
+    C.save_state(st, runs_root, st.release_id)
+
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        P,
+        "inspect_auth_branch_refs",
+        lambda _brs: (True, {"release/2026/12/16": "a" * 40, "working-release/2026/12/16": "b" * 40}, ""),
+    )
+    monkeypatch.setattr(
+        P,
+        "resolve_auth_rc_template_parameters",
+        lambda *_a, **_kw: (True, {"buildType": "ReleaseCandidate", "adAccountsVersion": "Default", "commonVersion": "Default", "msalVersion": "Default"}, "", None),
+    )
+    monkeypatch.setattr(
+        P,
+        "_az_json",
+        lambda *_a, **_kw: (
+            True,
+            [{
+                "id": 200777,
+                "buildNumber": "6.2612.9001-rc200777",
+                "sourceVersion": "b" * 40,
+                "status": "inProgress",
+                "queueTime": "2026-12-16T10:05:00+00:00",
+                "templateParameters": {"buildType": "ReleaseCandidate"},
+            }],
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        P,
+        "find_existing_auth_rc_build_for_commit",
+        lambda br, sha, **kw: P.find_existing_auth_rc_build_for_commit.__wrapped__(br, sha, **kw)
+        if hasattr(P.find_existing_auth_rc_build_for_commit, "__wrapped__")
+        else (
+            True,
+            {
+                "run_id": 200777,
+                "build_number": "6.2612.9001-rc200777",
+                "branch": "refs/heads/working-release/2026/12/16",
+                "url": P.auth_build_url(200777),
+                "adopted_existing": True,
+            },
+            "",
+        ),
+    )
+    queue_calls: list = []
+    monkeypatch.setattr(P, "queue_auth_rc_build", lambda *a, **kw: (queue_calls.append((a, kw)) or (False, None, "should not queue")))
+
+    args = SimpleNamespace(
+        runs_root=runs_root,
+        release=st.release_id,
+        config=CONFIG,
+        as_of="2026-12-16",
+        dry_run=False,
+        execute=True,
+        auto_approve=True,
+        review_hash=None,
+        approved_by=None,
+        executor="auth-hotfix-rc-automation",
+    )
+    with C.state_lock(runs_root, st.release_id):
+        assert hotfix_cmd.cmd_trigger_auth_rc_build(args) == 0
+    assert queue_calls == []
+    reloaded = C.load_state(runs_root, st.release_id)
+    assert "Adopted existing" in (reloaded.get_step("hotfix_prep", "trigger_rc_build").note or "")
+
+    # 3a. Active writer on `hotfix_prep.trigger_rc_build` blocks unchecked `rerun_step`, and succeeds with `prior_writer_stopped=True`
+    reloaded.set_step(
+        "hotfix_prep",
+        "trigger_rc_build",
+        StepState(
+            status="blocked",
+            execution={
+                "id": "exec-live-1",
+                "owner": "worker-1",
+                "started_at": "2026-12-16T10:10:00+00:00",
+                "write_review": {"hash": "sha256:" + ("a" * 64), "approved_by": "auth-hotfix-rc-automation"},
+            },
+        ),
+    )
+    C.save_state(reloaded, runs_root, st.release_id)
+
+    rerun_denied = console_rpc.handle_rpc(
+        "rerun_step",
+        {"release": st.release_id, "phase": "hotfix_prep", "step": "trigger_rc_build", "reason": "Try rerun", "auto_drain": False},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert rerun_denied["ok"] is False
+
+    rerun_allowed = console_rpc.handle_rpc(
+        "rerun_step",
+        {
+            "release": st.release_id,
+            "phase": "hotfix_prep",
+            "step": "trigger_rc_build",
+            "reason": "Confirmed worker stopped",
+            "prior_writer_stopped": True,
+            "auto_drain": False,
+        },
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert rerun_allowed["ok"] is True
+
+    # 3b. Active downstream transactional effect (`finalize.cut_ri_branch`) blocks `queue_auth_ui_tests` BEFORE calling ADO
+    reloaded2 = C.load_state(runs_root, st.release_id)
+    reloaded2.set_step("hotfix_prep", "trigger_rc_build", StepState(status="done"))
+    reloaded2.set_step("build_verify", "auth_ecs", StepState(status="done"))
+    reloaded2.set_step("build_verify", "auth_ecs_ui", StepState(status="done"))
+    from orchestrator import effects as eff_mod
+    cut_input = {"release": st.release_id, "source_branch": "release/2026/12/16", "branch_date": "2026-12-16", "release_branch": "release/2026/12/16", "working_branch": "working-release/2026/12/16", "ri_branch": "release-integration/2026/12/16", "dry_run": False, "__effect_defaults__": {}}
+    op_key = eff_mod.input_key("cut_ri_branch", cut_input)
+    reloaded2.set_step(
+        "finalize",
+        "cut_ri_branch",
+        StepState(
+            status="blocked",
+            execution={
+                "id": "exec-cut-ri-1",
+                "owner": "engine",
+                "started_at": "2026-12-16T10:20:00+00:00",
+                "effect_mode": "transactional",
+                "effect_recovery": "frozen",
+                "operation_key": op_key,
+                "effect_input": cut_input,
+            },
+        ),
+    )
+    reloaded2.pipeline_runs = {
+        "rcs": [{"rc": 1, "auth": {"build": {"run_id": "200777", "build_number": "6.2612.9001"}}}]
+    }
+    C.save_state(reloaded2, runs_root, st.release_id)
+
+    ui_queued: list = []
+    monkeypatch.setattr(P, "queue_auth_ui_tests", lambda *a, **kw: (ui_queued.append(a) or (True, {"run_id": 888, "url": "https://x", "branch": "refs/heads/working-release/2026/12/16", "apk_build_number": "6.2612.9001"}, "")))
+    prev_ui = console_rpc.handle_rpc(
+        "queue_auth_ui_tests",
+        {"release": st.release_id, "confirm": False},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    blocked_ui = console_rpc.handle_rpc(
+        "queue_auth_ui_tests",
+        {"release": st.release_id, "confirm": True, "review_hash": prev_ui["preview"]["review_hash"]},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert blocked_ui["ok"] is False
+    assert ui_queued == []  # ZERO ADO builds queued when downstream invalidation is blocked!
+
+
+
 
 

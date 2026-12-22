@@ -1642,6 +1642,118 @@ test('Console security & resilience: CSRF checks, report CSP, read-only ACP perm
     ]);
     assert.equal(deniedEvents.length, 1);
     assert.equal(deniedEvents[0].type, 'permission_denied');
+
+    // 10. Drawer 2-mode permission policy: 'safe' allows report HTML output but blocks repo edits & raw MCP writes;
+    //     'allow_edits' unlocks workspace edits + pytest + /unblock while still blocking raw MCP writes and .release-runs edits.
+    const { isSafeDrawerToolPermission } = await import('../src/acp-bridge.mjs');
+    const reportTarget = path.join(reportsDir, 'rollout-check.html');
+    const repoTarget = path.join(runsRoot, 'release-agent', 'steps', 'foo.py');
+    const stateTarget = path.join(runsRoot, '.release-runs', '2026-12', 'release-state.json');
+
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'write', title: 'create', rawInput: { path: reportTarget } } },
+        { allowEdits: false, workspaceRoot: runsRoot }
+      ),
+      true
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'edit', title: 'edit', rawInput: { path: repoTarget } } },
+        { allowEdits: false, workspaceRoot: runsRoot }
+      ),
+      false
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'edit', title: 'edit', rawInput: { path: repoTarget } } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      true
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'edit', title: 'edit', rawInput: { path: stateTarget } } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      false
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'execute', title: 'powershell', rawInput: { command: 'python -m pytest tests/test_core.py -q' } } },
+        { allowEdits: false, workspaceRoot: runsRoot }
+      ),
+      false
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'execute', title: 'powershell', rawInput: { command: 'python -m pytest tests/test_core.py -q' } } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      true
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'other', title: 'agency-mail-SendEmailWithAttachments' } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      false
+    );
+
+    // 11. Per-user session token (`requireAuth: true`) & workspace `.git` lock
+    const { setWorkspaceRoot, getReleaseAgentRoot } = await import('../src/config.mjs');
+    const nonGitDir = path.join(runsRoot, 'not-a-git-repo');
+    await fs.mkdir(nonGitDir, { recursive: true });
+    assert.throws(() => setWorkspaceRoot(nonGitDir), /valid Git repository root/);
+    assert.ok(getReleaseAgentRoot().endsWith('release-agent'));
+
+    const authApp = createAppServer({
+      acpBridge,
+      releaseBridge,
+      requireAuth: true,
+    });
+    await new Promise((resolve) => authApp.server.listen(0, '127.0.0.1', resolve));
+    const authPort = authApp.server.address().port;
+    const authOrigin = `http://127.0.0.1:${authPort}`;
+    try {
+      assert.match(authApp.authToken || '', /^[0-9a-f]{64}$/);
+      // Unauthenticated mutating POST without cookie or X-Release-Console-Token is rejected 401
+      const unauthRes = await fetch(`${authOrigin}/api/releases/scheduler/tick`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(unauthRes.status, 401);
+
+      // Browser GET / receives HttpOnly SameSite=Strict cookie
+      const rootRes = await fetch(`${authOrigin}/`);
+      assert.equal(rootRes.status, 200);
+      const setCookie = rootRes.headers.get('set-cookie') || '';
+      assert.match(setCookie, /release_console_auth=[0-9a-f]{64}/);
+      assert.match(setCookie, /HttpOnly/i);
+      assert.match(setCookie, /SameSite=Strict/i);
+      const cookiePair = setCookie.split(';')[0];
+
+      // Subsequent POST with cookie OR with X-Release-Console-Token succeeds
+      const cookiePost = await fetch(`${authOrigin}/api/releases/scheduler/tick`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+        body: '{}',
+      });
+      assert.equal(cookiePost.status, 200);
+
+      const headerPost = await fetch(`${authOrigin}/api/releases/scheduler/tick`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Release-Console-Token': authApp.authToken,
+        },
+        body: '{}',
+      });
+      assert.equal(headerPost.status, 200);
+    } finally {
+      await new Promise((resolve) => authApp.server.close(resolve));
+    }
   } finally {
     if (prevReportsEnv === undefined) delete process.env.RELEASE_AGENT_REPORTS_DIR;
     else process.env.RELEASE_AGENT_REPORTS_DIR = prevReportsEnv;
@@ -1742,6 +1854,102 @@ test('ReleaseBridge routes read-only snapshots to a dedicated read worker while 
     await bridge.shutdown();
   }
 });
+
+test('ReleaseBridge recovers from silent/hung Bake AI stream via idle watchdog and self-heals stale scheduler locks', async () => {
+  const scratchRoot = await resetScratchDir('bake-ai-watchdog-and-self-heal');
+  const calls = [];
+  const cancelledSessions = [];
+
+  const hungAcpBridge = {
+    async createIsolatedSession() {
+      return { sessionId: 'hung-bake-sess-1' };
+    },
+    async cancelPrompt(sid) {
+      cancelledSessions.push(sid);
+    },
+    async shutdown() {},
+    async streamPrompt() {
+      // Simulate a dead VPN / silent ACP pipe that never emits events or resolves
+      return new Promise(() => {});
+    },
+  };
+
+  const bridge = new ReleaseBridge({
+    getReleaseAgentRoot: () => scratchRoot,
+    getRunsRoot: () => scratchRoot,
+    acpBridge: hungAcpBridge,
+    bakeAiIdleTimeoutMs: 45,
+    scheduledBakeAiTimeoutMs: 500,
+    schedulerStaleLockMs: 1_000,
+    rpcHandler: async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'list_releases') {
+        return {
+          ok: true,
+          releases: [{ release_id: '2026-12-07', lifecycle_status: 'running' }],
+        };
+      }
+      if (method === 'snapshot') {
+        return { ok: true, snapshot: makeSnapshot(params.release, 'in_flight') };
+      }
+      if (method === 'drain') {
+        return {
+          ok: true,
+          result: {
+            status: 'awaiting_host_work',
+            run_id: 'run-hung-1',
+            pending_host_work: [
+              { scope: 'bake_ai_triage', phase: 'monitor', step: 'monitor.bake_beta', step_id: 'bake_beta', trigger_reason: 'anomaly', alert_signature: 'sha256:anom-hung' },
+            ],
+          },
+        };
+      }
+      if (method === 'get_bake_snapshot') {
+        return {
+          ok: true,
+          step: params.step,
+          bake_snapshot: { release_id: params.release, step_id: params.step, verdict: 'anomaly', alert_signature: 'sha256:anom-hung', anomalies: [{ code: 'anr' }] },
+          history: [],
+        };
+      }
+      if (method === 'record_bake_ai_triage') {
+        return { ok: true, ai_triage: { ...params }, snapshot: makeSnapshot(params.release, 'in_flight') };
+      }
+      if (method === 'finalize_drain') {
+        return { ok: true, result: { status: 'parked', run_id: params.run_id }, snapshot: makeSnapshot(params.release, 'in_flight') };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    // 1. Scheduled drain hits silent stream -> idle watchdog fires, cancels session, records ai_unavailable, AND still runs finalize_drain!
+    const tick1 = await bridge.checkAndRunScheduledDrain(new Date('2026-12-09T09:05:00'));
+    assert.equal(tick1.ran, true);
+    assert.deepEqual(cancelledSessions, ['hung-bake-sess-1']);
+    const unavailableRec = calls.find((c) => c.method === 'record_bake_ai_triage');
+    assert.equal(unavailableRec?.params?.source, 'ai_unavailable');
+    assert.match(unavailableRec?.params?.error || '', /idle timeout/i);
+    assert.ok(calls.some((c) => c.method === 'finalize_drain'), 'finalize_drain must still run after idle timeout');
+    assert.equal(bridge.schedulerTickInFlight, false);
+    assert.equal(bridge.inFlightDrains.size, 0);
+
+    // 2. Simulate a wedged schedulerTickInFlight older than schedulerStaleLockMs -> next due slot self-heals!
+    calls.length = 0;
+    bridge.schedulerTickInFlight = true;
+    bridge.schedulerTickStartedAt = new Date('2026-12-09T09:05:00').getTime();
+    bridge.inFlightDrains.set('2026-12-07', new Promise(() => {}));
+
+    const tick2 = await bridge.checkAndRunScheduledDrain(new Date('2026-12-09T11:05:00'));
+    assert.equal(tick2.ran, true);
+    assert.equal(tick2.slot, '11:00');
+    assert.equal(bridge.schedulerTickInFlight, false);
+    assert.ok(calls.some((c) => c.method === 'finalize_drain'));
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
 
 
 

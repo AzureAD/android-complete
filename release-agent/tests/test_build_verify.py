@@ -780,6 +780,39 @@ def test_rc_report_gate_blocks_sub_90_leg_without_override_flag(tmp_path):
     assert st.gate_decisions[-1]["threshold_override"] is True
 
 
+def test_rc_report_gate_requires_override_when_leg_is_skipped_or_rcs_missing_in_prod(monkeypatch):
+    """Skipping `auth_ecs_ui` (or empty `rcs` outside synthetic pytest positioning) cannot silently
+    bypass `rc_report_gate` — it requires `--override-threshold --comment`."""
+    from steps.build_verify import rc_report_gate
+
+    st = ReleaseState(release_id="2026-08", ccd="2026-08-26", owner_email="dev@microsoft.com")
+    _ready_for_rc_report(st)
+    _seed_rc_pipeline(st, {"total": 100, "passed": 99, "failed": 1},
+                      {"total": 100, "passed": 98, "failed": 2})
+    st.set_step("build_verify", "rc_report_notify", StepState(status="done"))
+    st.set_step("build_verify", "auth_ecs_ui", StepState(status="skipped", by="human", note="Firebase outage"))
+    st.pipeline_runs["rcs"][-1]["auth"].pop("test", None)
+
+    orch = Orchestrator(CONFIG, st, step_defaults={})
+    denied = orch.approve_gate("Approving after skipping auth_ecs_ui")
+    assert denied.kind == "idle"
+    assert "--override-threshold" in denied.message and "auth_ecs_ui" in denied.message
+    assert not st.is_done("build_verify", "rc_report_gate")
+
+    ok_act = orch.approve_gate("Waived Firebase outage per release lead", override_threshold=True)
+    assert ok_act.kind == "ran"
+    assert st.is_done("build_verify", "rc_report_gate")
+    assert st.gate_decisions[-1]["threshold_override"] is True
+
+    # Outside PYTEST_CURRENT_TEST, empty `pipeline_runs.rcs` also requires override_threshold
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    empty_st = ReleaseState(release_id="2026-09", ccd="2026-09-09", owner_email="dev@microsoft.com")
+    err_msg, _ = rc_report_gate.validate_gate_approval(empty_st, override_threshold=False, comment="ok")
+    assert "without verified RC evidence" in err_msg
+    err_ok, used_ov = rc_report_gate.validate_gate_approval(empty_st, override_threshold=True, comment="Emergency manual RC verification")
+    assert err_ok == "" and used_ov is True
+
+
 def test_rc_report_notify_includes_summary_and_pipeline_links():
     import steps as _steps
     from orchestrator.outcomes import as_dict

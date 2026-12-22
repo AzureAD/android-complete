@@ -21,6 +21,9 @@ export function setWorkspaceRoot(nextPath) {
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
     throw new Error(`Directory does not exist: ${resolved}`);
   }
+  if (!fs.existsSync(path.join(resolved, '.git'))) {
+    throw new Error(`Workspace must be a valid Git repository root (.git missing): ${resolved}`);
+  }
   activeWorkspace = resolved;
   return activeWorkspace;
 }
@@ -28,10 +31,6 @@ export function setWorkspaceRoot(nextPath) {
 export function getReleaseAgentRoot() {
   if (process.env.RELEASE_AGENT_ROOT) {
     return path.resolve(process.env.RELEASE_AGENT_ROOT);
-  }
-  const candidate = path.join(activeWorkspace, 'release-agent');
-  if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
-    return candidate;
   }
   return RELEASE_AGENT_ROOT;
 }

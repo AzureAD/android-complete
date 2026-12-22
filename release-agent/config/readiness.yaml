@@ -27,17 +27,53 @@ items:
     required_tools: [az]
     checks:
       - type: ado_build_def
+        name: "Code Complete Calendar Checker (Engineering #3155)"
+        org: "https://identitydivision.visualstudio.com/"
+        project: "Engineering"
+        id: 3155
+        url: "https://identitydivision.visualstudio.com/Engineering/_build?definitionId=3155"
+      - type: ado_build_def
         name: "Auth Client Android (Engineering #2828)"
         org: "https://identitydivision.visualstudio.com/"
         project: "Engineering"
         id: 2828
         url: "https://identitydivision.visualstudio.com/Engineering/_build?definitionId=2828"
       - type: ado_build_def
+        name: "Monthly Release Work Pipeline / MRWP (Engineering #2519)"
+        org: "https://identitydivision.visualstudio.com/"
+        project: "Engineering"
+        id: 2519
+        url: "https://identitydivision.visualstudio.com/Engineering/_build?definitionId=2519"
+      - type: ado_build_def
+        name: "AndroidBuildBroker1ES (One #475778)"
+        org: "https://msazure.visualstudio.com/"
+        project: "One"
+        id: 475778
+        url: "https://msazure.visualstudio.com/One/_build?definitionId=475778"
+      - type: ado_build_def
+        name: "Authenticator Post-Build UI Tests (One #444678)"
+        org: "https://msazure.visualstudio.com/"
+        project: "One"
+        id: 444678
+        url: "https://msazure.visualstudio.com/One/_build?definitionId=444678"
+      - type: ado_build_def
+        name: "AndroidBuild-1ES (One #355246)"
+        org: "https://msazure.visualstudio.com/"
+        project: "One"
+        id: 355246
+        url: "https://msazure.visualstudio.com/One/_build?definitionId=355246"
+      - type: ado_build_def
         name: "Android Build Release (One #397224)"
         org: "https://msazure.visualstudio.com/"
         project: "One"
         id: 397224
         url: "https://msazure.visualstudio.com/One/_build?definitionId=397224"
+      - type: ado_build_def
+        name: "OneLocBuild Localization (One #405133)"
+        org: "https://msazure.visualstudio.com/"
+        project: "One"
+        id: 405133
+        url: "https://msazure.visualstudio.com/One/_build?definitionId=405133"
 
   - id: ccd_confirmed
     label: "CCD reconciled with pipeline"

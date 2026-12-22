@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 import uuid
 from urllib.parse import unquote, urlsplit
@@ -62,10 +63,14 @@ def _ado_bearer_token() -> str | None:
     return tok
 
 
-def _transport_environment(remote: str | None, *, extra: dict[str, str] | None = None) -> dict[str, str]:
+@contextmanager
+def transport_environment(remote: str | None, *, extra: dict[str, str] | None = None):
+    """Yield an environment dict for Git HTTP operations using a short-lived `0600` include file
+    so bearer tokens are never exposed in the child process environment block (`GIT_CONFIG_VALUE_0`)."""
     env = _environment(isolated=False)
     if extra:
         env.update(extra)
+    tmp_cfg_path: str | None = None
     if isinstance(remote, str) and remote:
         try:
             ident = remote_identity(remote)
@@ -75,10 +80,25 @@ def _transport_environment(remote: str | None, *, extra: dict[str, str] | None =
             parts = urlsplit(remote)
             tok = _ado_bearer_token()
             if tok and parts.scheme == "https" and parts.hostname:
+                fd, tmp_cfg_path = tempfile.mkstemp(prefix=".git-auth-", suffix=".cfg", text=True)
+                try:
+                    os.chmod(tmp_cfg_path, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(f'[http "{parts.scheme}://{parts.hostname}/"]\n')
+                    fh.write(f"\textraheader = AUTHORIZATION: bearer {tok}\n")
                 env["GIT_CONFIG_COUNT"] = "1"
-                env["GIT_CONFIG_KEY_0"] = f"http.{parts.scheme}://{parts.hostname}/.extraheader"
-                env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: bearer {tok}"
-    return env
+                env["GIT_CONFIG_KEY_0"] = "include.path"
+                env["GIT_CONFIG_VALUE_0"] = tmp_cfg_path.replace("\\", "/")
+    try:
+        yield env
+    finally:
+        if tmp_cfg_path:
+            try:
+                os.unlink(tmp_cfg_path)
+            except OSError:
+                pass
 
 
 def _git(root, *args, env=None, data=None):
@@ -201,8 +221,8 @@ def remote_url(root):
 
 def remote_tip(root, remote, name):
     ref = "refs/heads/" + branch(name)
-    out = _git(root, "ls-remote", "--exit-code", "--refs", remote, ref,
-               env=_transport_environment(remote)).decode().splitlines()
+    with transport_environment(remote) as t_env:
+        out = _git(root, "ls-remote", "--exit-code", "--refs", remote, ref, env=t_env).decode().splitlines()
     if len(out) != 1 or out[0].split()[1] != ref:
         raise ValueError(f"Missing or ambiguous remote branch: {name}")
     return object_id(out[0].split()[0])
@@ -284,14 +304,14 @@ def scratch(root, *, remote: str | None = None, refs: tuple[str, ...] = (), oids
             refspecs = [f"+refs/heads/{r}:refs/remotes/cached/{r}" for r in clean_refs]
             if not refspecs:
                 refspecs = list(clean_oids)
-            fetch_env = _transport_environment(
-                eff_remote,
-                extra={"GIT_ALTERNATE_OBJECT_DIRECTORIES": root_objects},
-            )
             fetch_args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"]
             if shallow:
                 fetch_args.append("--deepen=500")
-            _git(cache_dir, *fetch_args, eff_remote, *refspecs, env=fetch_env)
+            with transport_environment(
+                eff_remote,
+                extra={"GIT_ALTERNATE_OBJECT_DIRECTORIES": root_objects},
+            ) as fetch_env:
+                _git(cache_dir, *fetch_args, eff_remote, *refspecs, env=fetch_env)
             if cache_objects not in alternates:
                 alternates.insert(0, cache_objects)
                 env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(dict.fromkeys(alternates))
@@ -864,13 +884,13 @@ def push_reviewed(root, remote, name, expected_tip, content, validate):
         ref = "refs/heads/" + branch(name)
         # The lease is a compare-and-swap, not permission to rewrite history:
         # the new commit's first parent is exactly expected_tip.
-        transport = _transport_environment(
+        with transport_environment(
             remote,
             extra={key: env[key] for key in ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE")},
-        )
-        validate()
-        _git(work, "push", "--porcelain", f"--force-with-lease={ref}:{expected_tip}",
-             remote, f"{oid}:{ref}", env=transport)
+        ) as transport:
+            validate()
+            _git(work, "push", "--porcelain", f"--force-with-lease={ref}:{expected_tip}",
+                 remote, f"{oid}:{ref}", env=transport)
     if remote_tip(root, remote, name) != oid:
         raise ValueError("Push result uncertain; owner must inspect the remote")
     return oid

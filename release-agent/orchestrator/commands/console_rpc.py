@@ -201,8 +201,12 @@ def _refresh_rc_report_html_in_place(runs_root: str, release: str, config_path: 
                 report_url=report_url,
                 lineage=composed["lineage"],
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        try:
+            sys.stderr.write(f"[progress:warn] Could not refresh RC HTML report in-place: {exc}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
 
 
 _HOTFIX_BRANCH_CACHE: dict[str, Any] = {"ts": 0.0, "branches": []}
@@ -279,6 +283,51 @@ def _hotfix_defaults() -> dict[str, Any]:
     }
 
 
+def _probe_play_halt_status(st) -> dict[str, Any] | None:
+    """When halting an Authenticator release with an active Play Store rollout, check live track status."""
+    from tools import play_console as PC
+    from tools.coordinates import coords
+
+    targets = getattr(st, "targets", None) or ["sdk", "authenticator"]
+    if "authenticator" not in targets:
+        return None
+    prod_started = any(
+        st.get_step("monitor", sid).status in ("done", "in_flight")
+        for sid in ("prod_5_play_store", "prod_25_play_store", "prod_50_play_store", "prod_100_play_store")
+    )
+    beta_started = st.get_step("rollout_start", "beta_play_store").status in ("done", "in_flight")
+    if not prod_started and not beta_started:
+        return None
+    track = "production" if prod_started else "beta"
+    app_ver = str(((st.pipeline_runs or {}).get("final_auth") or {}).get("authenticator_version") or "").strip() or None
+    play_url = coords.link("play_console")
+    fn = PC.collect_play_signals
+    is_unmocked_pytest = (
+        bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        and getattr(fn, "__module__", "") == "tools.play_console"
+    )
+    if is_unmocked_pytest:
+        return None
+    try:
+        sig = fn(track, version_name=app_ver)
+    except Exception as exc:  # noqa: BLE001
+        sig = {"status": "error", "detail": str(exc)}
+    status = str(sig.get("status") or "unavailable")
+    lifecycle = str(sig.get("lifecycle_state") or "").strip()
+    still_live = bool(status == "ok" and lifecycle.upper() not in ("HALTED", "DRAFT", ""))
+    unverified = status != "ok"
+    return {
+        "track": track,
+        "app_version": app_ver,
+        "status": status,
+        "lifecycle_state": lifecycle or None,
+        "still_live": still_live,
+        "unverified": unverified,
+        "play_console_url": play_url,
+        "checked_at": schedule.utc_now_iso(),
+    }
+
+
 def _load_snapshot(runs_root: str, config_path: str, release: str) -> dict[str, Any]:
     """Read-only snapshot builder using lock-free atomic reads of `release-state.json`.
 
@@ -328,14 +377,15 @@ def handle_rpc(
                             "release_id": snap["release_id"],
                             "release_kind": snap.get("release_kind", "monthly"),
                             "targets": list(snap.get("targets") or ["sdk", "authenticator"]),
+                            "profile": snap.get("active_profile", "test"),
                             "ccd": snap["ccd"],
                             "owner_email": snap["owner_email"],
                             "lifecycle_status": snap["lifecycle_status"],
                             "percent": snap["percent"],
                             "done": snap["done"],
-                                "total": snap["total"],
-                                "updated_at": snap["updated_at"],
-                            })
+                            "total": snap["total"],
+                            "updated_at": snap["updated_at"],
+                        })
                     except Exception as exc:  # noqa: BLE001
                         entries.append({"release_id": name, "lifecycle_status": "error", "error": str(exc)})
         prof_name, prof = env_mod.load_profile(config_path)
@@ -350,6 +400,7 @@ def handle_rpc(
             "profile_summary": {
                 "subject_prefix": (prof.get("emails") or {}).get("subject_prefix", ""),
                 "teams_mode": "self" if prof_name != "prod" else "live",
+                "allow_prod_writes_in_test": env_mod.allow_prod_writes_in_test(config_path, "test"),
             },
             "schedule_window": "07:00-19:00/2h",
             "schedule_slots": slots,
@@ -360,10 +411,13 @@ def handle_rpc(
 
     if method == "set_profile":
         profile = str(p.get("profile") or "").strip().lower()
-        code, out = _invoke_cli_json([*base_flags, "set-profile", "--profile", profile, "--json"])
+        rel = str(p.get("release") or C.effective_release(runs_root, None) or "").strip()
+        sp_argv = [*base_flags, "set-profile", "--profile", profile, "--json"]
+        if rel and os.path.isfile(C.state_path(runs_root, rel)):
+            sp_argv.extend(["--release", rel])
+        code, out = _invoke_cli_json(sp_argv)
         if code != 0:
             return {"ok": False, **out}
-        rel = str(p.get("release") or "").strip()
         snap = _load_snapshot(runs_root, config_path, rel) if rel and os.path.isfile(C.state_path(runs_root, rel)) else None
         return {"ok": True, "result": out, "snapshot": snap}
 
@@ -371,6 +425,8 @@ def handle_rpc(
         argv = [*base_flags, "init", "--json"]
         release_kind = str(p.get("release_kind") or p.get("kind") or "monthly").strip().lower()
         argv.extend(["--kind", release_kind])
+        if p.get("profile"):
+            argv.extend(["--profile", str(p["profile"]).strip().lower()])
         raw_targets = p.get("targets")
         if isinstance(raw_targets, (list, tuple)):
             for t in raw_targets:
@@ -941,10 +997,22 @@ def handle_rpc(
             owner_email = str(st_cur.owner_email or "").strip()
         if is_notif:
             from tools.progress_log import emit_progress
+            r_hash = str(p.get("review_hash") or "").strip()
+            if req_approval and not r_hash:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Notification step {phase}.{step} requires previewing first "
+                        "(missing review_hash). Click Preview, verify recipients and body, then send."
+                    ),
+                    "snapshot": _load_snapshot(runs_root, config_path, release),
+                }
             emit_progress(f"Reading live test outcomes & delivering {phase}.{step} notification via Agency MCP…")
             argv = [*base_flags, "deliver-step", "--release", release, "--phase", phase, "--step", step, "--json"]
             if req_approval:
                 argv.append("--approved")
+            if r_hash:
+                argv.extend(["--review-hash", r_hash])
             for k, v in (p.get("params") or {}).items():
                 if v is not None and str(v).strip() != "":
                     argv.extend(["--param", f"{k}={v}"])
@@ -1088,13 +1156,34 @@ def handle_rpc(
                     "ok": False,
                     "error": "Cannot queue pipeline 444678: waiting on prerequisites (build_verify.auth_ecs must complete first).",
                 }
+            from orchestrator.outcomes import InProgress
+            from orchestrator.transitions import TransitionIntent
+
+            # Pre-validate state reset & execution authorization BEFORE mutating Azure DevOps
+            # so a blocked/owned downstream step never leaves an unrecorded build running in ADO.
+            provisional_reason = f"Queue Authenticator Post-Build UI Tests on {ref} for RC APK {apk_build_number} (#{apk_build_id})."
+            rerun_res = orch.rerun_task(
+                "build_verify",
+                "auth_ecs_ui",
+                reason=provisional_reason,
+                confirmed_by=st.owner_email or "release-console",
+                parameters={},
+            )
+            if not rerun_res.changed:
+                return {
+                    "ok": False,
+                    "error": f"Cannot reset build_verify.auth_ecs_ui before queueing #{P.AUTH_TEST_DEF}: {rerun_res.message}",
+                }
+            try:
+                permit = orch.authorize_outcome(TransitionIntent.EXECUTE, "build_verify", "auth_ecs_ui")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
             ok, info, detail = P.queue_auth_ui_tests(
                 auth_branch, apk_build_number, apk_build_id=apk_build_id
             )
             if not ok:
                 return {"ok": False, "error": f"Could not queue pipeline {P.AUTH_TEST_DEF}: {detail}"}
-            from orchestrator.outcomes import InProgress
-            from orchestrator.transitions import TransitionIntent
 
             note = (
                 f"Queued Authenticator Post-Build UI Tests #{info['run_id']} on {info['branch']} "
@@ -1104,24 +1193,16 @@ def handle_rpc(
                 {"name": "Authenticator ECS build", "url": f"{P.AUTH_ORG.rstrip('/')}/{P.AUTH_PROJECT}/_build/results?buildId={apk_build_id}"},
                 {"name": f"Authenticator ECS UI tests #{info['run_id']}", "url": info["url"]},
             ]
-            # Reset any stale pinned test_build_id / downstream RC report through the lifecycle facade
-            # and record the newly queued 444678 run as in_flight.
-            rerun_res = orch.rerun_task(
-                "build_verify",
-                "auth_ecs_ui",
-                reason=note,
-                confirmed_by=st.owner_email or "release-console",
-                parameters={},
-            )
-            if not rerun_res.changed:
-                return {
-                    "ok": False,
-                    "error": f"Queued #{info['run_id']} but failed to reset auth_ecs_ui state: {rerun_res.message}",
-                    "result": info,
-                }
-            permit = orch.authorize_outcome(TransitionIntent.EXECUTE, "build_verify", "auth_ecs_ui")
             orch.apply_outcome(permit, InProgress(note, links=links))
             C.save_state(st, runs_root, release)
+            C.elog(runs_root, release).log(
+                "auth_ui_tests_queued",
+                phase="build_verify",
+                step="auth_ecs_ui",
+                run_id=str(info["run_id"]),
+                apk_build_id=apk_build_id,
+                review_hash=expected_hash,
+            )
         return {
             "ok": True,
             "result": info,
@@ -1226,40 +1307,75 @@ def handle_rpc(
                         "Preview again before confirming."
                     ),
                 }
-            retried = []
-            for stg in failed_stages:
-                ok_r, det_r = P.retry_build_stage(org, proj, build_id, stg["identifier"])
-                if not ok_r:
-                    return {
-                        "ok": False,
-                        "error": f"Failed to retry stage '{stg['name']}' on #{build_id}: {det_r}",
-                    }
-                retried.append(stg["name"])
-
             from orchestrator.outcomes import InProgress
             from orchestrator.transitions import TransitionIntent
 
-            stage_list_txt = ", ".join(retried)
-            note = (
-                f"Retried failed ADO stage(s) on {label} #{build_id}: {stage_list_txt}. "
+            # Pre-validate state reset & authorization BEFORE retrying any ADO stage.
+            planned_names = ", ".join(s["name"] for s in failed_stages)
+            provisional_note = (
+                f"Retried failed ADO stage(s) on {label} #{build_id}: {planned_names}. "
                 "Auto-Drain will capture the updated results when the retried stage completes."
             )
-            links = [{"name": f"{label} #{build_id}", "url": build_url}]
             rerun_res = orch.rerun_task(
                 "build_verify",
                 target_step,
-                reason=note,
+                reason=provisional_note,
                 confirmed_by=st.owner_email or "release-console",
                 parameters={},
             )
             if not rerun_res.changed:
                 return {
                     "ok": False,
-                    "error": f"Retried stage(s) on #{build_id}, but could not reopen build_verify.{target_step}: {rerun_res.message}",
+                    "error": f"Cannot reopen build_verify.{target_step} before retrying #{build_id}: {rerun_res.message}",
                 }
-            permit = orch.authorize_outcome(TransitionIntent.EXECUTE, "build_verify", target_step)
+            try:
+                permit = orch.authorize_outcome(TransitionIntent.EXECUTE, "build_verify", target_step)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
+            links = [{"name": f"{label} #{build_id}", "url": build_url}]
+            retried = []
+            for stg in failed_stages:
+                ok_r, det_r = P.retry_build_stage(org, proj, build_id, stg["identifier"])
+                if not ok_r:
+                    if retried:
+                        partial_note = (
+                            f"Partially retried stage(s) on {label} #{build_id} ({', '.join(retried)}); "
+                            f"failed on '{stg['name']}': {det_r}"
+                        )
+                        orch.apply_outcome(permit, InProgress(partial_note, links=links))
+                        C.save_state(st, runs_root, release)
+                        C.elog(runs_root, release).log(
+                            "pipeline_stages_retry_partial",
+                            phase="build_verify",
+                            step=target_step,
+                            build_id=build_id,
+                            retried_stages=retried,
+                            failed_stage=stg["name"],
+                            review_hash=expected_hash,
+                        )
+                    return {
+                        "ok": False,
+                        "error": f"Failed to retry stage '{stg['name']}' on #{build_id}: {det_r}",
+                        **({"retried_stages": retried} if retried else {}),
+                    }
+                retried.append(stg["name"])
+
+            stage_list_txt = ", ".join(retried)
+            note = (
+                f"Retried failed ADO stage(s) on {label} #{build_id}: {stage_list_txt}. "
+                "Auto-Drain will capture the updated results when the retried stage completes."
+            )
             orch.apply_outcome(permit, InProgress(note, links=links))
             C.save_state(st, runs_root, release)
+            C.elog(runs_root, release).log(
+                "pipeline_stages_retried",
+                phase="build_verify",
+                step=target_step,
+                build_id=build_id,
+                retried_stages=retried,
+                review_hash=expected_hash,
+            )
         return {
             "ok": True,
             "result": {"build_id": build_id, "build_url": build_url, "retried_stages": retried},
@@ -1272,13 +1388,14 @@ def handle_rpc(
         reason = str(p.get("reason") or "Re-run requested from Release Console").strip()
         explicit_params = {
             k: v for k, v in (p.get("params") or {}).items()
-            if v is not None and str(v).strip() != ""
+            if v not in (None, "") and str(v).strip() != ""
         }
         argv = [
             *base_flags, "rerun", "--release", release,
             "--phase", phase, "--step", step, "--reason", reason,
-            "--prior-writer-stopped",
         ]
+        if bool(p.get("prior_writer_stopped")):
+            argv.append("--prior-writer-stopped")
         for k, v in explicit_params.items():
             argv.extend(["--param", f"{k}={v}"])
         code, out = _invoke_cli_json(argv)
@@ -1362,6 +1479,13 @@ def handle_rpc(
     if method in ("halt", "resume"):
         reason = str(p.get("reason") or f"{method.title()} from Release Console").strip()
         code, out = _invoke_cli_json([*base_flags, method, "--release", release, "--reason", reason, "--json"])
+        if code == 0 and method == "halt":
+            with C.state_lock(runs_root, release):
+                st_h, orch_h = C.load_orch(runs_root, release, config_path)
+                if isinstance(st_h.halt, dict):
+                    play_st = _probe_play_halt_status(st_h)
+                    if play_st is not None and orch_h.annotate_halt(play_status=play_st).changed:
+                        C.save_state(st_h, runs_root, release)
         return {"ok": code == 0, "result": out, "snapshot": _load_snapshot(runs_root, config_path, release)}
 
     if method == "save_partner_note":
@@ -1394,6 +1518,7 @@ def handle_rpc(
 
         note_text = p.get("note")
         preview_only = bool(p.get("preview"))
+        r_hash = str(p.get("review_hash") or "").strip() or None
         with C.state_lock(runs_root, release):
             _, orch = C.load_orch(runs_root, release, config_path)
             out = SE.send_partner_update_now(
@@ -1402,6 +1527,7 @@ def handle_rpc(
                 config_path=config_path,
                 owner_note="" if note_text is None else str(note_text),
                 preview_only=preview_only,
+                review_hash=r_hash,
             )
         return {
             **out,

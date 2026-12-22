@@ -57,7 +57,15 @@ try {
         Write-Log "Release Console daemon started on port $Port."
     }
 
-    $resp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/releases/scheduler/tick" -TimeoutSec 180
+    $TokenFile = Join-Path $LogDir '.console-auth.token'
+    $ReqHeaders = @{}
+    if (Test-Path $TokenFile) {
+        $tok = (Get-Content -Path $TokenFile -Raw -ErrorAction SilentlyContinue).Trim()
+        if ($tok) {
+            $ReqHeaders['X-Release-Console-Token'] = $tok
+        }
+    }
+    $resp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/releases/scheduler/tick" -Headers $ReqHeaders -TimeoutSec 840
     $ran = [bool]$resp.ran
     $slot = $resp.slot
     $count = if ($resp.drainedReleases) { @($resp.drainedReleases).Count } else { 0 }

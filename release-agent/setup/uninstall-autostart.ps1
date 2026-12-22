@@ -3,10 +3,44 @@
 [CmdletBinding()]
 param(
     [int]$Port = 4317,
-    [switch]$StopServer
+    [switch]$StopServer,
+    [string]$RunsRoot = '',
+    [string]$IgnoreRelease = '',
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
+$ReleaseAgentRoot = Split-Path -Parent $PSScriptRoot
+$EffectiveRunsRoot = if ($RunsRoot) { $RunsRoot } else { Join-Path (Split-Path -Parent $ReleaseAgentRoot) '.release-runs' }
+
+if (-not $Force -and (Test-Path $EffectiveRunsRoot)) {
+    $activeReleases = @()
+    foreach ($dir in (Get-ChildItem -Path $EffectiveRunsRoot -Directory -ErrorAction SilentlyContinue)) {
+        if ($IgnoreRelease -and $dir.Name -eq $IgnoreRelease) { continue }
+        $stateFile = Join-Path $dir.FullName 'release-state.json'
+        if (-not (Test-Path $stateFile)) { continue }
+        try {
+            $stateObj = Get-Content -Path $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $stateObj.cancellation -or $null -ne $stateObj.halt) { continue }
+            $cleanupStep = $null
+            if ($null -ne $stateObj.steps) {
+                $cleanupProp = $stateObj.steps.PSObject.Properties['cleanup.remove_local_autostart']
+                if ($null -ne $cleanupProp) { $cleanupStep = $cleanupProp.Value }
+            }
+            $cleanupDone = ($null -ne $cleanupStep) -and ($cleanupStep.status -in @('done', 'skipped'))
+            if (-not $cleanupDone) {
+                $activeReleases += [string]($stateObj.release_id)
+            }
+        } catch {
+            continue
+        }
+    }
+    if ($activeReleases.Count -gt 0) {
+        Write-Warning ("Refusing to remove shared scheduled tasks because other active release(s) are still in progress: " + ($activeReleases -join ', ') + ". Pass -Force (or -IgnoreRelease <this-release-id> once all others finish) to override.")
+        exit 1
+    }
+}
+
 $TaskNames = @(
     'AndroidReleaseConsole-AutoStart',
     'AndroidReleaseConsole-WakeDrain'

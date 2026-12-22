@@ -1842,6 +1842,78 @@ def check_auth_pipeline_contracts(
     return out
 
 
+def find_existing_auth_rc_build_for_commit(
+    auth_branch: str,
+    working_commit: str,
+    *,
+    min_queue_time: str | None = None,
+    timeout: int = 60,
+):
+    """Find an already-queued or succeeded Authenticator RC build (def 475778) on `working_commit`
+    so interrupted retries adopt the existing run instead of queueing a duplicate RC build."""
+    from datetime import datetime, timedelta, timezone
+
+    ref = _auth_build_ref(auth_branch)
+    clean_sha = str(working_commit or "").strip().lower()
+    if not ref or not clean_sha:
+        return (True, None, "")
+    ok, builds, detail = _pp._az_json(
+        [
+            "pipelines", "build", "list",
+            "--definition-ids", str(AUTH_BUILD_DEF),
+            "--org", AUTH_ORG,
+            "--project", AUTH_PROJECT,
+            "--branch", ref,
+            "--top", "20",
+        ],
+        timeout,
+    )
+    if not ok:
+        return (False, None, detail)
+    min_dt = None
+    if min_queue_time:
+        try:
+            min_dt = datetime.fromisoformat(str(min_queue_time).replace("Z", "+00:00")).astimezone(timezone.utc) - timedelta(seconds=60)
+        except ValueError:
+            min_dt = None
+    for b in (builds if isinstance(builds, list) else []):
+        if not isinstance(b, dict) or not _positive_build_id(b.get("id")):
+            continue
+        if str(b.get("sourceVersion") or "").strip().lower() != clean_sha:
+            continue
+        status_low = str(b.get("status") or "").strip().lower()
+        result_low = str(b.get("result") or "").strip().lower()
+        if status_low == "cancelling" or result_low in ("failed", "canceled", "partiallysucceeded"):
+            continue
+        tp = b.get("templateParameters") if isinstance(b.get("templateParameters"), dict) else {}
+        tags = [str(t).strip() for t in (b.get("tags") or ())]
+        is_rc = str(tp.get("buildType") or "").strip() == "ReleaseCandidate" or "BuildType-ReleaseCandidate" in tags
+        if not is_rc:
+            continue
+        if min_dt is not None:
+            raw_qt = b.get("queueTime") or b.get("startTime")
+            if raw_qt:
+                try:
+                    q_dt = datetime.fromisoformat(str(raw_qt).replace("Z", "+00:00")).astimezone(timezone.utc)
+                    if q_dt < min_dt:
+                        continue
+                except ValueError:
+                    pass
+        run_id = int(b["id"])
+        return (
+            True,
+            {
+                "run_id": run_id,
+                "build_number": b.get("buildNumber"),
+                "branch": ref,
+                "url": auth_build_url(run_id),
+                "adopted_existing": True,
+            },
+            "",
+        )
+    return (True, None, "")
+
+
 def queue_auth_rc_build(auth_branch: str, *, template_parameters: dict[str, str] | None = None, timeout: int = 60):
     """Queue `msazure/One` def 475778 (`AndroidBuildBroker1ES`) as a pinned-GA ReleaseCandidate
     build on `refs/heads/working-release/YYYY/MM/DD` (auto-triggers def 444678 UI tests)."""
@@ -1867,4 +1939,4 @@ def queue_auth_rc_build(auth_branch: str, *, template_parameters: dict[str, str]
     }, "")
 
 
-__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_NGMS_STAGE_ID', 'AUTH_NGMS_STAGE_NAME', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_signoff_def', 'auth_ui_suite_rates', 'check_aosp_ngms_package', 'check_auth_pipeline_contracts', 'classify_release_commits', 'create_auth_branch_refs', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'inspect_auth_branch_refs', 'list_auth_release_branches', 'merged_release_prs', 'normalize_ngms_semver', 'parse_ecs_flights', 'parse_pipeline_yaml_parameters', 'parse_pipeline_yaml_stages', 'queue_auth_rc_build', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'resolve_auth_rc_template_parameters', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']
+__all__ = ['AUTH_ALPHA_STAGE_ID', 'AUTH_ALPHA_STAGE_NAME', 'AUTH_BETA_STAGE_ID', 'AUTH_BETA_STAGE_NAME', 'AUTH_BUILD_DEF', 'AUTH_NGMS_STAGE_ID', 'AUTH_NGMS_STAGE_NAME', 'AUTH_ORG', 'AUTH_PROD_100_STAGE_ID', 'AUTH_PROD_100_STAGE_NAME', 'AUTH_PROD_25_STAGE_ID', 'AUTH_PROD_25_STAGE_NAME', 'AUTH_PROD_50_STAGE_ID', 'AUTH_PROD_50_STAGE_NAME', 'AUTH_PROD_5_STAGE_ID', 'AUTH_PROD_5_STAGE_NAME', 'AUTH_PROJECT', 'AUTH_RELEASE_APP_DEF', 'AUTH_SIGNOFF_DEF', 'AUTH_SIGNOFF_STAGE_ID', 'AUTH_SIGNOFF_STAGE_NAME', 'AUTH_STAGE_LABELS', 'AUTH_TEST_DEF', 'AUTH_UI_PASS_THRESHOLD', 'AUTH_UI_SUITES', 'AUTH_WHATS_NEW_STAGE_ID', 'AUTH_WHATS_NEW_STAGE_NAME', '_AUTH_RC_VERSION', '_AUTH_RELEASE_VERSION', '_ZERO_SHA', '_auth_build_ref', '_auth_test_source_build_id', '_release_ref', 'auth_branch_url', 'auth_build_url', 'auth_signoff_def', 'auth_ui_suite_rates', 'check_aosp_ngms_package', 'check_auth_pipeline_contracts', 'classify_release_commits', 'create_auth_branch_refs', 'create_lightweight_tag', 'ecs_flight_changes', 'find_auth_ecs_build', 'find_existing_auth_rc_build_for_commit', 'find_auth_freeze_pr', 'find_auth_release_build', 'find_final_auth_build', 'find_auth_signoff_run', 'find_auth_ui_test_build', 'inspect_auth_branch_refs', 'list_auth_release_branches', 'merged_release_prs', 'normalize_ngms_semver', 'parse_ecs_flights', 'parse_pipeline_yaml_parameters', 'parse_pipeline_yaml_stages', 'queue_auth_rc_build', 'queue_auth_ui_tests', 'read_auth_signoff_run', 'release_change_manifest', 'resolve_auth_rc_template_parameters', 'signoff_stage_failed', 'signoff_stage_started', 'start_auth_signoff_stage']

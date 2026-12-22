@@ -293,6 +293,11 @@ class StatusViewMixin:
         }
 
     def status_report(self) -> dict:
+        from orchestrator import environment as _env_mod
+        with _env_mod.scoped_release_profile(getattr(self.state, "profile", None)):
+            return self._status_report_inner()
+
+    def _status_report_inner(self) -> dict:
         """Structured status — presentation layer (render.py) turns this into a view.
         Deterministic; no formatting baked in. Assembled from focused builders:
         phase map, current-phase steps, current hold, scheduled window, active phase."""

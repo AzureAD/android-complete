@@ -24,6 +24,11 @@ def _parse_params(pairs) -> dict:
 
 
 def prepare_step(args, st, orch):
+    with env_mod.scoped_release_profile(getattr(st, "profile", None)):
+        return _prepare_step_inner(args, st, orch)
+
+
+def _prepare_step_inner(args, st, orch):
     handler = orch.handler(args.phase, args.step)
     force_reopen = bool(getattr(args, "owner_force_rerun", False))
     forced_reopen = False
@@ -147,6 +152,7 @@ def prepare_step(args, st, orch):
             out["reservable"] = False
             if out["notifications"]:
                 n0 = out["notifications"][0]
+                out["review_hash"] = D.notification_review_hash(out["notifications"])
                 if not definition.requires_approval:
                     out["execute_command"] = (
                         f"deliver-step --release {args.release} --phase {args.phase} "
@@ -158,7 +164,7 @@ def prepare_step(args, st, orch):
                         "preauthorized_by_user": False,
                         "step_1_send": (
                             f"Preview `mcp_arguments` for the release owner and get explicit owner confirmation before calling "
-                            f"`deliver-step --release {args.release} --phase {args.phase} --step {args.step} --approved --json` "
+                            f"`deliver-step --release {args.release} --phase {args.phase} --step {args.step} --approved --review-hash {out['review_hash']} --json` "
                             f"(or `{n0['tool']}` + `record-step`)."
                         ),
                         "step_2_record": out["complete_command"],

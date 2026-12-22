@@ -22,6 +22,7 @@ import json
 import os
 import getpass
 
+from orchestrator.locking import file_lock
 from orchestrator.schedule import utc_now_iso as _now
 
 
@@ -45,8 +46,11 @@ class EventLog:
         rec.update({k: v for k, v in fields.items() if v is not None})
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            with open(self.path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            with file_lock(f"{self.path}.lock", timeout=5.0):
+                with open(self.path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
         except Exception:
             pass  # logging must never break the flow
         return rec
@@ -65,13 +69,19 @@ class EventLog:
                         answer=answer, phase=phase, step=step)
 
     def read(self, limit: int = None) -> list:
-        return _read_jsonl(self.path, limit)
+        records, _ = _read_jsonl_with_stats(self.path, limit)
+        return records
+
+    def corrupted_line_count(self) -> int:
+        _, bad = _read_jsonl_with_stats(self.path, None)
+        return bad
 
 
-def _read_jsonl(path: str, limit: int = None) -> list:
+def _read_jsonl_with_stats(path: str, limit: int = None) -> tuple[list, int]:
     if not os.path.isfile(path):
-        return []
+        return [], 0
     out = []
+    corrupted = 0
     with open(path, "r", encoding="utf-8") as fh:
         for ln in fh:
             ln = ln.strip()
@@ -80,11 +90,17 @@ def _read_jsonl(path: str, limit: int = None) -> list:
             try:
                 out.append(json.loads(ln))
             except Exception:
+                corrupted += 1
                 continue
-    return out[-limit:] if limit else out
+    return (out[-limit:] if limit else out), corrupted
 
 
-def summarize(events: list) -> dict:
+def _read_jsonl(path: str, limit: int = None) -> list:
+    records, _ = _read_jsonl_with_stats(path, limit)
+    return records
+
+
+def summarize(events: list, *, corrupted_lines: int = 0) -> dict:
     """Roll up a single release's events for quick debugging."""
     by_event, by_source = {}, {}
     gate_decisions, declines, interactions, qas = [], [], 0, 0
@@ -111,4 +127,5 @@ def summarize(events: list) -> dict:
         "questions_answered": qas,
         "gate_decisions": gate_decisions,
         "declines": declines,
+        "corrupted_lines": int(corrupted_lines),
     }

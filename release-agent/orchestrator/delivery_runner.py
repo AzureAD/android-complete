@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from orchestrator import cli_common as C, delivery as D
+from orchestrator import cli_common as C, delivery as D, environment as env_mod
 from orchestrator.agency_mcp import (
     AgencyAmbiguousDeliveryError,
     MCPCaller,
@@ -127,6 +127,26 @@ def deliver_descriptor_items(
     as_of=None,
 ) -> list[dict]:
     """Durably offer, claim-before-IO, send via Agency MCP, and finalize notification descriptors."""
+    if not items:
+        return []
+    st_pre = C.load_state(runs_root, release)
+    with env_mod.scoped_release_profile(getattr(st_pre, "profile", None)):
+        return _deliver_descriptor_items_inner(
+            runs_root, release, config, items,
+            executor=executor, mcp_caller=mcp_caller, as_of=as_of,
+        )
+
+
+def _deliver_descriptor_items_inner(
+    runs_root: str,
+    release: str,
+    config: str,
+    items: list[dict],
+    *,
+    executor: str = "engine-agency-mcp",
+    mcp_caller: MCPCaller | None = None,
+    as_of=None,
+) -> list[dict]:
     if mcp_caller is None:
         mcp_caller = call_mcp_tool
     results: list[dict] = []
@@ -242,11 +262,34 @@ def deliver_one_step(
     step: str,
     *,
     approved: bool = False,
+    review_hash: str | None = None,
     param: list[str] | None = None,
     executor: str = "engine-agency-mcp",
     mcp_caller: MCPCaller | None = None,
 ) -> dict:
     """Prepare, claim, send via Agency MCP, and finalize a single notification step."""
+    st_pre = C.load_state(runs_root, release)
+    with env_mod.scoped_release_profile(getattr(st_pre, "profile", None)):
+        return _deliver_one_step_inner(
+            runs_root, release, config, phase, step,
+            approved=approved, review_hash=review_hash, param=param,
+            executor=executor, mcp_caller=mcp_caller,
+        )
+
+
+def _deliver_one_step_inner(
+    runs_root: str,
+    release: str,
+    config: str,
+    phase: str,
+    step: str,
+    *,
+    approved: bool = False,
+    review_hash: str | None = None,
+    param: list[str] | None = None,
+    executor: str = "engine-agency-mcp",
+    mcp_caller: MCPCaller | None = None,
+) -> dict:
     if mcp_caller is None:
         mcp_caller = call_mcp_tool
     st, orch = C.load_orch(runs_root, release, config)
@@ -256,10 +299,18 @@ def deliver_one_step(
     handler = orch.handler(phase, step)
     if not handler.notification:
         raise ValueError(f"Step {phase}.{step} is not a notification step")
-    if definition.requires_approval and not approved:
-        raise ValueError(
-            f"Step {phase}.{step} requires explicit owner approval; preview first and pass --approved."
-        )
+    clean_hash = str(review_hash or "").strip()
+    if definition.requires_approval:
+        if not approved:
+            raise ValueError(
+                f"Step {phase}.{step} requires explicit owner approval; preview first and pass --approved --review-hash <sha256:...>."
+            )
+        if not clean_hash.startswith("sha256:") or len(clean_hash) != 71:
+            raise ValueError(
+                f"Step {phase}.{step} requires an exact --review-hash from preview before sending."
+            )
+    elif clean_hash and (not clean_hash.startswith("sha256:") or len(clean_hash) != 71):
+        raise ValueError(f"Invalid notification --review-hash {clean_hash!r}; expected sha256:<64-hex>.")
 
     record_before = st.get_step(phase, step)
     if record_before.status in ("done", "skipped"):
@@ -358,6 +409,13 @@ def deliver_one_step(
             "step": step,
             "summary": out.get("summary") or "Step requires gather inputs before sending",
         }
+
+    actual_hash = D.notification_review_hash(items)
+    if clean_hash and clean_hash != actual_hash:
+        raise ValueError(
+            f"Notification review_hash for {phase}.{step} is stale "
+            "(payload, recipients, or profile changed after preview); preview again before sending."
+        )
 
     item = items[0]
     D.offer(orch, item)

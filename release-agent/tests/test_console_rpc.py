@@ -1270,11 +1270,23 @@ def test_console_rpc_approve_gate_and_queue_auth_ui_enforce_review_hash_and_halt
             s, o = orig_load(*a, **kw)
             real_wf = o.workflow
 
+            class _WrappedStep:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                @property
+                def requires_approval(self):
+                    return True
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
             class _WrappedWf:
                 def step(self, p, sid):
-                    if (p, sid) == ("preflight", "notice"):
-                        return SimpleNamespace(requires_approval=True)
-                    return real_wf.step(p, sid)
+                    inner = real_wf.step(p, sid)
+                    if (p, sid) == ("preflight", "notice") and inner is not None:
+                        return _WrappedStep(inner)
+                    return inner
 
                 def __getattr__(self, name):
                     return getattr(real_wf, name)
@@ -1288,6 +1300,269 @@ def test_console_rpc_approve_gate_and_queue_auth_ui_enforce_review_hash_and_halt
                 tmp, "2026-12-07", CONFIG, "preflight", "notice",
                 approved=False, mcp_caller=lambda *_a: {"id": "unused"},
             )
+        # 4. approved=True without review_hash or with a stale review_hash fails BEFORE sending
+        with pytest.raises(ValueError, match="review-hash"):
+            DR.deliver_one_step(
+                tmp, "2026-12-07", CONFIG, "preflight", "notice",
+                approved=True, mcp_caller=lambda *_a: {"id": "unused"},
+            )
+        with pytest.raises(ValueError, match="stale"):
+            DR.deliver_one_step(
+                tmp, "2026-12-07", CONFIG, "preflight", "notice",
+                approved=True, review_hash="sha256:" + ("0" * 64),
+                mcp_caller=lambda *_a: {"id": "unused"},
+            )
+
+
+def test_console_rpc_notification_and_partner_update_enforce_review_hash_against_profile_drift(monkeypatch, tmp_path):
+    """Previewing a notification or partner email under `test` and switching the release to `prod`
+    invalidates the preview `review_hash`, preventing unreviewed live sends."""
+    from orchestrator import delivery_runner as DR, environment as E
+    from shutil import copyfile
+
+    env_copy = tmp_path / "environment.yaml"
+    copyfile(E.environment_path(), env_copy)
+    monkeypatch.setenv("RELEASE_AGENT_ENVIRONMENT_FILE", str(env_copy))
+    monkeypatch.setenv("RELEASE_AGENT_LOCAL_ENVIRONMENT_FILE", "")
+    monkeypatch.delenv("RELEASE_AGENT_PROFILE", raising=False)
+
+    runs_root = str(tmp_path / "runs")
+    st = _signed_state(release_id="2026-12-07", ccd="2026-12-07")
+    st.profile = "test"
+    C.save_state(st, runs_root, "2026-12-07")
+
+    # Preview notification under `test` profile
+    prev = console_rpc.handle_rpc(
+        "preview_write",
+        {"release": "2026-12-07", "phase": "preflight", "step": "notice"},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert prev["ok"] is True
+    test_hash = prev["preview"]["review_hash"]
+    assert test_hash.startswith("sha256:")
+
+    # Switch release profile to `prod`
+    sw = console_rpc.handle_rpc(
+        "set_profile",
+        {"release": "2026-12-07", "profile": "prod"},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert sw["ok"] is True and sw["snapshot"]["active_profile"] == "prod"
+
+    # Attempting to send with the stale `test` review_hash fails with zero MCP calls!
+    sent_calls = []
+    monkeypatch.setattr(DR, "call_mcp_tool", lambda *a, **kw: (sent_calls.append(a) or {"id": "msg"}))
+    stale_exec = console_rpc.handle_rpc(
+        "execute_write",
+        {"release": "2026-12-07", "phase": "preflight", "step": "notice", "review_hash": test_hash, "auto_drain": False},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert stale_exec["ok"] is False
+    assert "stale" in stale_exec["error"].lower()
+    assert sent_calls == []
+
+    # PROD partner update without review_hash or with stale hash also fails closed; fresh preview hash succeeds
+    prod_no_hash = console_rpc.handle_rpc(
+        "send_partner_update",
+        {"release": "2026-12-07", "note": "Live update", "preview": False},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert prod_no_hash["ok"] is False and "review_hash" in prod_no_hash["error"]
+
+    prod_prev = console_rpc.handle_rpc(
+        "send_partner_update",
+        {"release": "2026-12-07", "note": "Live update", "preview": True},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert prod_prev["ok"] is True and prod_prev["preview"]["review_hash"].startswith("sha256:")
+    drift_send = console_rpc.handle_rpc(
+        "send_partner_update",
+        {"release": "2026-12-07", "note": "Edited after preview!", "preview": False, "review_hash": prod_prev["preview"]["review_hash"]},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert drift_send["ok"] is False and "stale" in drift_send["error"].lower()
+
+
+def test_halt_probes_live_play_track_and_uninstall_autostart_guards_sibling_releases(monkeypatch, tmp_path):
+    """`halt` checks Google Play track status when rollout is active and surfaces `halt_play_warning`
+    if Play is still `IN_PROGRESS`, and `uninstall-autostart.ps1` refuses teardown while sibling releases run."""
+    import shutil
+    import subprocess
+    from tools import checks, play_console as PC
+
+    monkeypatch.setattr(checks, "read_pipeline_variable", lambda *_a, **_kw: (True, "", ""))
+
+    runs_root = str(tmp_path / "runs")
+    st_active = _signed_state(release_id="2026-12-monthly", ccd="2026-12-07")
+    st_active.pipeline_runs = {"final_auth": {"authenticator_version": "6.2612.8000"}}
+    st_active.set_step("monitor", "prod_5_play_store", StepState(status="done"))
+    C.save_state(st_active, runs_root, "2026-12-monthly")
+
+    st_finished = _signed_state(release_id="2026-12-hotfix", ccd="2026-12-10")
+    st_finished.set_step("cleanup", "remove_local_autostart", StepState(status="done"))
+    C.save_state(st_finished, runs_root, "2026-12-hotfix")
+
+    # 1. `uninstall-autostart.ps1` refuses to delete shared tasks while `2026-12-monthly` is still active
+    pwsh = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if pwsh:
+        script_path = os.path.join(os.path.dirname(os.path.dirname(CONFIG)), "setup", "uninstall-autostart.ps1")
+        proc = subprocess.run(
+            [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path, "-RunsRoot", runs_root, "-IgnoreRelease", "2026-12-hotfix"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 1
+        assert "2026-12-monthly" in (proc.stdout + proc.stderr)
+
+    # 2. Halting `2026-12-monthly` while Play `production` is IN_PROGRESS sets `halt_play_warning`
+    monkeypatch.setattr(
+        PC,
+        "collect_play_signals",
+        lambda track, version_name=None: {
+            "status": "ok",
+            "track": track,
+            "lifecycle_state": "IN_PROGRESS",
+            "release_name": version_name,
+        },
+    )
+    h_res = console_rpc.handle_rpc(
+        "halt",
+        {"release": "2026-12-monthly", "reason": "Investigating ANR spike"},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert h_res["ok"] is True
+    assert h_res["snapshot"]["halted"] is True
+    assert h_res["snapshot"]["halt_play_status"]["still_live"] is True
+    assert "STILL LIVE" in h_res["snapshot"]["halt_play_warning"]
+
+    # 3. Once Play Console reports HALTED, `still_live` is False and no live warning is emitted
+    console_rpc.handle_rpc("resume", {"release": "2026-12-monthly", "reason": "Re-halt test"}, runs_root=runs_root, config_path=CONFIG)
+    monkeypatch.setattr(
+        PC,
+        "collect_play_signals",
+        lambda track, version_name=None: {
+            "status": "ok",
+            "track": track,
+            "lifecycle_state": "HALTED",
+            "release_name": version_name,
+        },
+    )
+    h_halted = console_rpc.handle_rpc(
+        "halt",
+        {"release": "2026-12-monthly", "reason": "Confirmed halted in Play Console"},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert h_halted["ok"] is True
+    assert h_halted["snapshot"]["halt_play_status"]["still_live"] is False
+    assert h_halted["snapshot"]["halt_play_warning"] is None
+
+    # 4. Re-entrant `global_resource_lock` acquires `.global.lock` cleanly
+    with C.global_resource_lock(runs_root):
+        with C.global_resource_lock(runs_root):
+            assert os.path.isfile(os.path.join(runs_root, ".global.lock"))
+
+
+def test_http_pool_idle_eviction_retry_after_az_stderr_and_journal_corruption_stats(monkeypatch, tmp_path):
+    """Verify Fix #7 resilience helpers:
+      1. `_summarize_az_stderr` preserves multi-line Conditional Access / 401 errors above trailing footers.
+      2. `_retry_delay_seconds` honors HTTP `Retry-After` headers.
+      3. `_pooled_https_request` evicts stale idle connections before non-GET (`POST`/`PATCH`) writes.
+      4. `EventLog` and `drain_log_summary` count corrupted JSONL lines without crashing.
+      5. Monthly `readiness.yaml` `build_access` checks all 8 release pipelines.
+    """
+    import time as _time
+    import yaml
+    from orchestrator import drain as drain_mod, eventlog as EL
+    from tools.pipelines import _rest as R
+
+    # 1. Multi-line `az` stderr preserves line-1 auth/CAE error even when last line is a generic footer
+    multi_stderr = (
+        "ERROR: AADSTS53003: Access has been blocked by Conditional Access policies.\n"
+        "To re-authenticate, run `az login`.\n"
+        "Telemetry upload completed."
+    )
+    summarized = R._summarize_az_stderr(multi_stderr)
+    assert summarized.startswith("AUTH:")
+    assert "AADSTS53003" in summarized
+
+    # 2. Retry-After header parsing
+    assert R._retry_delay_seconds({"retry-after": "7"}, 0, cap=15.0) == 7.0
+    assert R._retry_delay_seconds({"Retry-After": "99"}, 0, cap=15.0) == 15.0
+
+    # 3. Pooled HTTPS connection evicts stale (>45s) socket before POST/PATCH
+    closed = []
+
+    class _FakeResp:
+        status = 200
+
+        def read(self):
+            return b'{"ok":true}'
+
+        def getheaders(self):
+            return [("Content-Type", "application/json")]
+
+    created_conns = []
+
+    class _FakeConn:
+        def __init__(self, host, port, timeout=None):
+            self.host = host
+            self.port = port
+            self.timeout = timeout
+            created_conns.append(self)
+
+        def request(self, method, path, body=None, headers=None):
+            pass
+
+        def getresponse(self):
+            return _FakeResp()
+
+        def close(self):
+            closed.append(self)
+
+    monkeypatch.setattr(R.http.client, "HTTPSConnection", _FakeConn)
+    old_conn = _FakeConn("dev.azure.com", 443)
+    created_conns.clear()
+    R._HTTPS_POOL.conns = {("dev.azure.com", 443): (old_conn, _time.monotonic() - 60.0)}
+    status, raw, _ = R._pooled_https_request("https://dev.azure.com/org/_apis/build", "PATCH", {}, b"{}", 30.0)
+    assert status == 200 and raw == b'{"ok":true}'
+    assert old_conn in closed and len(created_conns) == 1
+    R._HTTPS_POOL.conns = {}
+
+    # 4. JSONL corruption counters on `events.jsonl` and `drain-runs.jsonl`
+    runs_root = str(tmp_path / "runs")
+    st = _signed_state(release_id="2026-12-j", ccd="2026-12-07")
+    C.save_state(st, runs_root, "2026-12-j")
+    el = EL.EventLog(runs_root, "2026-12-j")
+    el.log("step_ran", phase="preflight", step="cg")
+    with open(el.path, "a", encoding="utf-8") as fh:
+        fh.write("{truncated-json-line\n")
+    assert len(el.read()) == 1
+    assert el.corrupted_line_count() == 1
+
+    dj_path = drain_mod.journal_path(runs_root, "2026-12-j")
+    with open(dj_path, "w", encoding="utf-8") as fh:
+        fh.write('{"run_id":"d1","trigger":"scheduled","started_at":"2026-12-07T15:00:00+00:00"}\n')
+        fh.write("corrupt-line\n")
+    d_sum = drain_mod.drain_log_summary(runs_root, "2026-12-j", CONFIG)
+    assert d_sum["total_runs"] == 1
+    assert d_sum["corrupted_line_count"] == 1
+
+    # 5. Monthly `readiness.yaml` `build_access` covers all 8 monthly pipelines
+    readiness_file = os.path.join(os.path.dirname(CONFIG), "readiness.yaml")
+    with open(readiness_file, encoding="utf-8") as fh:
+        rcfg = yaml.safe_load(fh)
+    ba = next(it for it in rcfg["items"] if it["id"] == "build_access")
+    checked_defs = {int(c["id"]) for c in ba["checks"]}
+    assert checked_defs == {3155, 2828, 2519, 475778, 444678, 355246, 397224, 405133}
 
 
 def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monkeypatch, tmp_path):

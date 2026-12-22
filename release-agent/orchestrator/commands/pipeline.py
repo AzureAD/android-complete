@@ -74,7 +74,8 @@ def cmd_set_ccd(args):
               f"({src['override_variable']}).\n  Re-run with --confirm to write it. Reason: {args.reason.strip()}")
         return 0
 
-    res = C.write_ccd_var(src, value)
+    with C.global_resource_lock(args.runs_root):
+        res = C.write_ccd_var(src, value)
     if not res.ok:
         print(f"Failed to write pipeline variable: {res.detail}")
         return 1
@@ -149,8 +150,9 @@ def cmd_skip_release(args):
         print(f"[preview] Would {verb} '{src.get('skip_variable')}' on pipeline "
               f"{src.get('pipeline_id')}.\n  Re-run with --confirm. Reason: {args.reason.strip()}")
         return 0
-    res = checks.set_pipeline_variable(
-        src["org"], src["project"], src["pipeline_id"], src["skip_variable"], value)
+    with C.global_resource_lock(args.runs_root):
+        res = checks.set_pipeline_variable(
+            src["org"], src["project"], src["pipeline_id"], src["skip_variable"], value)
     if not res.ok:
         print(f"Failed to write pipeline variable: {res.detail}")
         return 1

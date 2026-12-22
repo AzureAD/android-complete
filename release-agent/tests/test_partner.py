@@ -305,6 +305,34 @@ def test_partner_china_stage_apks_preview_and_owner_approved_email(tmp_path, mon
     reloaded_fail = C.load_state(runs_root, "china-fail")
     assert reloaded_fail.get_step("partner", "china").status == "blocked"
 
+    # Untrusted share-url domain is rejected before staging/sending
+    import pytest
+    from orchestrator.commands import china_cmd
+    with pytest.raises(ValueError, match="not an allowed Microsoft OneDrive"):
+        china_cmd.validate_china_share_url("https://evil.example.com/apk-drop")
+    assert china_cmd.validate_china_share_url("https://microsoft-my.sharepoint.com/:f:/g/personal/user/abc")
+    assert china_cmd.validate_china_share_url("https://mystorage.blob.core.windows.net/drops/auth.zip?sv=2024")
+
+
+def test_git_transport_environment_isolates_bearer_token_in_temp_include_file(monkeypatch):
+    """`transport_environment` writes ADO extraheader into a temporary 0600 gitconfig file
+    rather than exposing `AUTHORIZATION: bearer <token>` in child process env vars, and deletes it on exit."""
+    import os
+    from tools import git_review as G
+
+    monkeypatch.setattr(G, "_ado_bearer_token", lambda: "super-secret-ado-jwt-token")
+    cfg_path = None
+    with G.transport_environment("https://msazure.visualstudio.com/One/_git/AD-MFA-phonefactor-phoneApp-android") as env:
+        for val in env.values():
+            assert "super-secret-ado-jwt-token" not in str(val)
+        assert env.get("GIT_CONFIG_KEY_0") == "include.path"
+        cfg_path = env.get("GIT_CONFIG_VALUE_0")
+        assert cfg_path and os.path.isfile(cfg_path)
+        with open(cfg_path, encoding="utf-8") as fh:
+            txt = fh.read()
+        assert "AUTHORIZATION: bearer super-secret-ado-jwt-token" in txt
+    assert cfg_path and not os.path.exists(cfg_path)
+
 
 def test_partner_attestation_steps_emit_needs_human_attest():
     from orchestrator.outcomes import NeedsHuman

@@ -81,9 +81,27 @@ def cmd_trigger_auth_rc_build(args):
                 f"{P.AUTH_BUILD_DEF} on `{working_branch}`. Switch to `prod` profile or set "
                 "`allow_prod_writes_in_test: true` in `environment.local.yaml`."
             )
-        ok, info, detail = P.queue_auth_rc_build(release_branch, template_parameters=template_params)
-        if not ok or not info:
-            raise ValueError(detail or f"failed to queue pipeline {P.AUTH_BUILD_DEF}")
+        import os as _os
+        rec_cur = orch.state.get_step(PHASE, S.ID)
+        min_qt = rec_cur.invalidated_at or orch.state.created_at
+        find_fn = getattr(P, "find_existing_auth_rc_build_for_commit", None)
+        is_unmocked_pytest = (
+            bool(_os.environ.get("PYTEST_CURRENT_TEST"))
+            and getattr(find_fn, "__module__", "") == "tools.pipelines.auth_app"
+        )
+        adopted = None
+        if callable(find_fn) and not is_unmocked_pytest:
+            ok_ex, existing_info, _ = find_fn(
+                release_branch, working_commit, min_queue_time=min_qt
+            )
+            if ok_ex and isinstance(existing_info, dict) and existing_info.get("run_id"):
+                adopted = existing_info
+        if adopted is not None:
+            info = adopted
+        else:
+            ok, info, detail = P.queue_auth_rc_build(release_branch, template_parameters=template_params)
+            if not ok or not info:
+                raise ValueError(detail or f"failed to queue pipeline {P.AUTH_BUILD_DEF}")
         authorization.validate()
     except Exception as exc:
         W.record_step_write(
@@ -99,8 +117,9 @@ def cmd_trigger_auth_rc_build(args):
 
     run_id = info["run_id"]
     run_url = info.get("url") or P.auth_build_url(run_id)
+    verb_lbl = "Adopted existing" if info.get("adopted_existing") else "Queued"
     summary = (
-        f"Queued Authenticator RC build #{run_id} (def {P.AUTH_BUILD_DEF}) on "
+        f"{verb_lbl} Authenticator RC build #{run_id} (def {P.AUTH_BUILD_DEF}) on "
         f"`{working_branch}` ({working_commit[:8]})."
     )
     W.record_step_write(

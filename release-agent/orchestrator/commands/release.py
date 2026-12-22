@@ -214,6 +214,22 @@ def cmd_init(args):
                 print(msg)
             return 1
 
+    from orchestrator import environment as env_mod
+    raw_prof = getattr(args, "profile", None)
+    try:
+        chosen_profile = (
+            env_mod.validate_profile_name(raw_prof, config_path=args.config)
+            if raw_prof
+            else env_mod.active_profile_name(args.config)
+        )
+    except ValueError as exc:
+        if getattr(args, "json", False):
+            print(_json.dumps({"initialized": False, "release_id": getattr(args, "release", None),
+                               "error": str(exc)}, indent=2))
+        else:
+            print(str(exc))
+        return 1
+
     sp = C.state_path(args.runs_root, args.release)
     if os.path.exists(sp):
         message = f"Release {args.release} already exists at {sp}; initialization never replaces release history."
@@ -227,6 +243,7 @@ def cmd_init(args):
         release_id=args.release,
         release_kind=release_kind,
         targets=list(targets),
+        profile=chosen_profile,
     )
 
     # Release owner (the engineer running this release) — release metadata.
@@ -293,6 +310,7 @@ def cmd_init(args):
     C.elog(args.runs_root, args.release).log(
         "release_started", forced=bool(args.force),
         release_kind=st.release_kind, targets=list(st.targets),
+        profile=st.profile,
         ccd=st.ccd, ccd_source=st.ccd_source, ccd_conflict=st.ccd_conflict,
         owner=st.owner_email, timezone=st.timezone)
     checklist_command = f"checklist --release {args.release} --attest-prompt --json"
@@ -709,6 +727,8 @@ def register(sub):
     i.add_argument("--json", action="store_true",
                    help="Print initialization metadata and the immediate readiness handoff as JSON")
     i.add_argument("--force", action="store_true")
+    i.add_argument("--profile", default=None,
+                   help="Per-release delivery/artifact profile ('test' or 'prod'; defaults to active_profile in environment.yaml)")
     i.add_argument("--owner-email", default=None, help="Release owner email (default: signed-in az user)")
     i.add_argument("--owner-name", default=None, help="Release owner display name (optional)")
     i.add_argument("--timezone", default=None,

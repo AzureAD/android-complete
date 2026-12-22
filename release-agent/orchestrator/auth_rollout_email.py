@@ -812,9 +812,34 @@ def send_auth_rollout_update_now(
     config_path: str,
     owner_note: Optional[str] = None,
     preview_only: bool = False,
+    review_hash: Optional[str] = None,
     mcp_caller=None,
 ) -> dict[str, Any]:
     """Compose (and optionally send) an on-demand Authenticator Rollout Status email from Console."""
+    from orchestrator import environment as env
+
+    with env.scoped_release_profile(getattr(orch.state, "profile", None)):
+        return _send_auth_rollout_update_now_inner(
+            orch,
+            runs_root=runs_root,
+            config_path=config_path,
+            owner_note=owner_note,
+            preview_only=preview_only,
+            review_hash=review_hash,
+            mcp_caller=mcp_caller,
+        )
+
+
+def _send_auth_rollout_update_now_inner(
+    orch,
+    *,
+    runs_root: str,
+    config_path: str,
+    owner_note: Optional[str] = None,
+    preview_only: bool = False,
+    review_hash: Optional[str] = None,
+    mcp_caller=None,
+) -> dict[str, Any]:
     from orchestrator import cli_common as C, delivery as D, environment as env
 
     state = orch.state
@@ -842,6 +867,7 @@ def send_auth_rollout_update_now(
         now_local=orch.now_local,
         owner_note=effective_note or None,
     )
+    expected_hash = f"sha256:{D.fingerprint({'profile': profile, 'to': composed['to'], 'cc': composed['cc'], 'subject': composed['subject'], 'html': composed['html']})}"
     preview_payload = {
         "profile": profile,
         "redirected": profile != "prod",
@@ -853,9 +879,21 @@ def send_auth_rollout_update_now(
         "owner_note": effective_note,
         "html": composed["html"],
         "plain": composed["plain"],
+        "review_hash": expected_hash,
     }
     if preview_only:
         return {"ok": True, "preview": preview_payload}
+    clean_hash = str(review_hash or "").strip()
+    if profile == "prod" and not clean_hash:
+        return {
+            "ok": False,
+            "error": "PROD Authenticator rollout email send requires previewing first (missing review_hash).",
+        }
+    if clean_hash and clean_hash != expected_hash:
+        return {
+            "ok": False,
+            "error": "Rollout update preview hash is stale (recipients, profile, or body changed after preview); preview again before sending.",
+        }
 
     now_utc = datetime.now(timezone.utc)
     sig = event_signature(composed["model"]["meta"])

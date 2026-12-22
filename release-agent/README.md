@@ -1,8 +1,8 @@
 # Android Release Agent & Mission Control Console
 
-Deterministic monthly release orchestrator (`Phases 0–7`, 64 steps) for Android Auth SDKs (`Common`, `MSAL`, `Broker`) and Microsoft Authenticator, paired with a zero-dependency local-first **Release Console PWA** (`release-agent/console/`).
+Deterministic monthly & hotfix release orchestrator (`Phases 0–8`, 64 steps) for Android Auth SDKs (`Common`, `MSAL`, `Broker`) and Microsoft Authenticator, paired with a zero-dependency local-first **Release Console PWA** (`release-agent/console/`).
 
-**State standard:** state schema **5**. Runs are stored outside the repo tree in `C:\repos\android-complete\.release-runs\<release>\release-state.json` (gitignored).
+**State standard:** state schema **6**. Runs are stored outside the repo tree in `C:\repos\android-complete\.release-runs\<release>\release-state.json` (gitignored).
 
 ---
 

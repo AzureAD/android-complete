@@ -90,7 +90,41 @@ def call_mcp_tool(
     timeout: float = 300.0,
     agency_exe: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke one MCP tool on `agency.exe mcp <server>` over stdio JSON-RPC."""
+    """Invoke one MCP tool on `agency.exe mcp <server>` over stdio JSON-RPC.
+
+    Retries startup (`initialize`) once on transient cold-start failure before `tools/call`
+    is ever dispatched; never retries once `tools/call` has been written (`AgencyAmbiguousDeliveryError`).
+    """
+    last_init_err: Exception | None = None
+    for init_attempt in range(2):
+        try:
+            return _call_mcp_tool_once(
+                server, tool_name, arguments, timeout=timeout, agency_exe=agency_exe
+            )
+        except AgencyAmbiguousDeliveryError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # Only retry if the failure occurred during `initialize` (before `tools/call`).
+            if init_attempt == 0 and "initialize" in str(exc).lower() or (
+                init_attempt == 0 and "exited unexpectedly before replying" in str(exc).lower()
+            ):
+                last_init_err = exc
+                if not os.environ.get("PYTEST_CURRENT_TEST"):
+                    time.sleep(0.5)
+                continue
+            raise
+    assert last_init_err is not None
+    raise last_init_err
+
+
+def _call_mcp_tool_once(
+    server: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    timeout: float = 300.0,
+    agency_exe: str | None = None,
+) -> dict[str, Any]:
     exe = resolve_agency_exe(agency_exe)
     proc = subprocess.Popen(
         [exe, "mcp", server],

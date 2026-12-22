@@ -406,7 +406,7 @@ def test_friday_policy_blocks_prod_5_and_prod_25_but_allows_prod_50_and_prod_100
         assert res_ok.payload["plan"]["stage_id"] == stage_id
         assert res_ok.payload["plan"]["manager_approved_by"] == "moghosh@microsoft.com"
 
-    # Prod 50% & Prod 100% allowed on Friday without manager approval
+    # Prod 50% & Prod 100% allowed on Friday without manager approval when prior bake was clean
     for mod, stage_id, stage_name in (
         (prod_50_play_store, "Progress_Prod_50", "50% Production - Play Store"),
         (prod_100_play_store, "Progress_Prod_100", "100% Production - Play Store"),
@@ -420,6 +420,33 @@ def test_friday_policy_blocks_prod_5_and_prod_25_but_allows_prod_50_and_prod_100
         assert isinstance(res, NeedsSkill)
         assert res.payload["plan"]["stage_id"] == stage_id
         assert res.payload["plan"]["allow_friday"] is True
+
+    # Promoting after a skipped or anomalous bake (even on a Tuesday and even at >=50%) requires manager_approved_by!
+    tuesday = datetime(2026, 9, 15, 18, 0, tzinfo=timezone.utc)
+    state.set_step("monitor", "bake_prod_25", StepState(
+        status="done",
+        note="Owner-attested manual completion: Emergency push",
+        links=[{"name": "run", "url": BUILD_URL}],
+        data={"build_id": "397224001", "verdict": "anomaly", "anomalies": [{"code": "anr_spike"}], "elapsed_business_days": 1, "required_business_days": 2},
+    ))
+    blocked_anom = prod_50_play_store.build(context(
+        state,
+        inputs={"run": _stage_run("Progress_Prod_50", "50% Production - Play Store", state="notStarted", result=None)},
+        now=tuesday,
+        model=prod_50_play_store.PARAMETERS["build"],
+    ))
+    assert isinstance(blocked_anom, Blocked)
+    assert "--manager-approved-by" in blocked_anom.reason
+
+    approved_anom = prod_50_play_store.build(context(
+        state,
+        inputs={"run": _stage_run("Progress_Prod_50", "50% Production - Play Store", state="notStarted", result=None)},
+        now=tuesday,
+        parameters={"manager_approved_by": "moghosh@microsoft.com"},
+        model=prod_50_play_store.PARAMETERS["build"],
+    ))
+    assert isinstance(approved_anom, NeedsSkill)
+    assert approved_anom.payload["plan"]["manager_approved_by"] == "moghosh@microsoft.com"
 
 
 def test_prod_25_checked_preview_and_owner_only_execution(monkeypatch, capsys):

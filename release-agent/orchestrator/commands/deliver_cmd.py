@@ -27,6 +27,7 @@ def cmd_deliver_step(args) -> int:
             args.phase,
             args.step,
             approved=bool(getattr(args, "approved", False)),
+            review_hash=getattr(args, "review_hash", None),
             param=getattr(args, "param", None),
             executor=getattr(args, "executor", None) or "engine-agency-mcp",
         )
@@ -60,6 +61,8 @@ def register(sub) -> None:
     p.add_argument("--step", required=True)
     p.add_argument("--approved", action="store_true",
                    help="Confirm owner approval when delivering a requires_approval=true step")
+    p.add_argument("--review-hash", default=None,
+                   help="Exact sha256:<hex> digest from notification preview (required when --approved)")
     p.add_argument("--param", action="append", default=None, metavar="KEY=VALUE")
     p.add_argument("--executor", default="engine-agency-mcp")
     p.add_argument("--json", action="store_true")

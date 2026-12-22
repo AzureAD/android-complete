@@ -1,4 +1,6 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
@@ -83,6 +85,68 @@ async function readJsonBody(req) {
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const SESSION_COOKIE_NAME = 'release_console_auth';
+
+export function ensureConsoleAuthToken(runsRoot) {
+  const dir = path.resolve(runsRoot);
+  fsSync.mkdirSync(dir, { recursive: true });
+  const tokenPath = path.join(dir, '.console-auth.token');
+  let token = '';
+  if (fsSync.existsSync(tokenPath)) {
+    try {
+      const existing = fsSync.readFileSync(tokenPath, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(existing)) {
+        token = existing.toLowerCase();
+      }
+    } catch {}
+  }
+  if (!token) {
+    token = crypto.randomBytes(32).toString('hex');
+    fsSync.writeFileSync(tokenPath, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  }
+  if (process.platform === 'win32') {
+    const user = process.env.USERNAME || os.userInfo().username;
+    if (user) {
+      try {
+        spawnSync('icacls', [tokenPath, '/inheritance:r', '/grant:r', `${user}:(F)`], {
+          windowsHide: true,
+          stdio: 'ignore',
+          timeout: 5000,
+        });
+      } catch {}
+    }
+  } else {
+    try {
+      fsSync.chmodSync(tokenPath, 0o600);
+    } catch {}
+  }
+  return token;
+}
+
+export function parseCookieHeader(rawCookie = '') {
+  const out = {};
+  for (const part of String(rawCookie || '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+export function validateSessionToken(req, expectedToken) {
+  if (!expectedToken) return true;
+  const headerTok = String(req.headers['x-release-console-token'] || '').trim();
+  const cookies = parseCookieHeader(req.headers.cookie || '');
+  const candidate = headerTok || String(cookies[SESSION_COOKIE_NAME] || '').trim();
+  if (!candidate || candidate.length !== expectedToken.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(candidate, 'utf8'), Buffer.from(expectedToken, 'utf8'));
+  } catch {
+    return false;
+  }
+}
 
 function parseHostHeader(rawHost) {
   const txt = String(rawHost || '').trim();
@@ -175,6 +239,7 @@ export function createAppServer({
   releaseBridge,
   workspaceGetter = getWorkspaceRoot,
   workspaceSetter = setWorkspaceRoot,
+  requireAuth = false,
 } = {}) {
   const bridge = acpBridge || new AgencyAcpBridge({ getWorkspaceRoot: workspaceGetter });
   const releases =
@@ -184,6 +249,9 @@ export function createAppServer({
       getRunsRoot,
       acpBridge: bridge,
     });
+  const authToken = requireAuth ? ensureConsoleAuthToken(releases.getRunsRoot()) : null;
+  const buildAuthCookieHeader = () =>
+    authToken ? `${SESSION_COOKIE_NAME}=${authToken}; HttpOnly; SameSite=Strict; Path=/` : null;
 
   const releaseSseClients = new Set();
 
@@ -232,6 +300,22 @@ export function createAppServer({
     const originCheck = validateApiRequestOrigin(req);
     if (!originCheck.ok) {
       return sendJson(res, originCheck.status, { ok: false, error: originCheck.error });
+    }
+    const isMutating = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+    const isSensitiveGet = pathname === '/api/releases/report';
+    if (authToken && (isMutating || isSensitiveGet) && !validateSessionToken(req, authToken)) {
+      return sendJson(res, 401, {
+        ok: false,
+        error: 'Missing or invalid Release Console session token (reload Console tab or supply X-Release-Console-Token).',
+      });
+    }
+    if (
+      authToken &&
+      !isMutating &&
+      String(req.headers['sec-fetch-site'] || '').trim().toLowerCase() === 'same-origin' &&
+      !validateSessionToken(req, authToken)
+    ) {
+      res.setHeader('Set-Cookie', buildAuthCookieHeader());
     }
 
     // GET /api/status
@@ -309,6 +393,7 @@ export function createAppServer({
         release: body.release || undefined,
         ccd: body.ccd || body.date || undefined,
         release_kind: releaseKind,
+        profile: body.profile || undefined,
         targets,
         source_branch: body.source_branch || undefined,
         broker_version: body.broker_version || undefined,
@@ -557,6 +642,8 @@ export function createAppServer({
       const requestedSessionId = String(body.sessionId || '').trim() || null;
       const requestedModelId = String(body.modelId || '').trim() || null;
       const contextSummary = String(body.contextSummary || '').trim();
+      const allowEdits = Boolean(body.allowEdits);
+      const drawerPermissionMode = allowEdits ? 'allow_edits' : 'safe';
       const mcpMode = body.mcpMode === 'manual' ? 'manual' : 'auto';
       const requiredTools = Array.isArray(body.requiredTools) ? body.requiredTools : [];
       const targetMcps =
@@ -628,7 +715,9 @@ export function createAppServer({
 
       try {
         if (!activeSessionId) {
-          const isolatedSession = await bridge.createIsolatedSession(targetMcps);
+          const isolatedSession = await bridge.createIsolatedSession(targetMcps, {
+            permissionMode: drawerPermissionMode,
+          });
           activeSessionId = isolatedSession.sessionId;
         }
         if (clientCancelled) return;
@@ -637,6 +726,7 @@ export function createAppServer({
           modelId: requestedModelId || bridge.defaultModelId || null,
           mcpMode,
           mcpIds: targetMcps,
+          permissionMode: drawerPermissionMode,
           releaseId,
           phase,
           step,
@@ -656,6 +746,7 @@ export function createAppServer({
             skill: null, // `scopedPrompt` already starts with `/<skill> ...`
             modelId: modId,
             mcpIds: targetMcps,
+            permissionMode: drawerPermissionMode,
             onEvent: (evt) => {
               if (evt.type === 'session_switched' && evt.sessionId) {
                 activeSessionId = evt.sessionId;
@@ -705,7 +796,9 @@ export function createAppServer({
         if (!clientCancelled && isContextBudgetOverflow(firstPassText)) {
           fullText = '';
           const fallbackModel = 'claude-sonnet-5.5';
-          const freshSession = await bridge.createIsolatedSession(targetMcps);
+          const freshSession = await bridge.createIsolatedSession(targetMcps, {
+            permissionMode: drawerPermissionMode,
+          });
           activeSessionId = freshSession.sessionId;
           writeSse('session_switched', { sessionId: activeSessionId, modelId: fallbackModel });
           writeSse('chunk', {
@@ -983,6 +1076,9 @@ export function createAppServer({
     if (path.basename(filePath) === 'sw.js') {
       headers['Service-Worker-Allowed'] = '/';
     }
+    if (authToken && (ext === '.html' || ext === '.js')) {
+      headers['Set-Cookie'] = buildAuthCookieHeader();
+    }
 
     res.writeHead(200, headers);
     res.end(content);
@@ -1010,11 +1106,11 @@ export function createAppServer({
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
 
-  return { server, bridge, releaseBridge: releases };
+  return { server, bridge, releaseBridge: releases, authToken };
 }
 
 export function startServer(port = PORT, host = HOST) {
-  const { server, bridge, releaseBridge } = createAppServer();
+  const { server, bridge, releaseBridge } = createAppServer({ requireAuth: true });
 
   server.listen(port, host, () => {
     console.log(`\n🚀 Agency Release Console PWA running at http://localhost:${port}`);

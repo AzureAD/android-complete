@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import os from 'node:os';
+import path from 'node:path';
 import { resolveAgencyExecutable } from './mcp-inspector.mjs';
 
 const ALL_CLI_DISABLED_MCPS = [
@@ -335,6 +337,91 @@ export function isReadOnlyToolPermission(params) {
   return false;
 }
 
+const SAFE_REPORT_SCRIPT_RE =
+  /^\s*(?:(?:pwsh|powershell(?:\.exe)?)\s+(?:-(?:NoProfile|NonInteractive)\s+|-(?:ExecutionPolicy)\s+\w+\s+)*-File\s+)?(?:"|\')?(?:\.[\\/])?\.github[\\/]skills[\\/](?:release-monitoring-report|oncall-weekly-telemetry-report)[\\/][^\s;&|><`$()]+?\.ps1(?:"|\')?(?:\s|$)/i;
+
+const SAFE_SUPERVISED_FIX_SHELL_RE =
+  /^\s*(?:(?:python(?:\.exe)?\s+-m\s+pytest|pytest(?:\.exe)?|node(?:\.exe)?\s+--test)\b|(?:Invoke-RestMethod|curl(?:\.exe)?)\b[^\r\n;&|`$()]*https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/releases\/[^/\s"'`]+\/unblock\b)/i;
+
+function isReportOutputPathAllowed(rawTarget = '') {
+  const cleaned = String(rawTarget || '').trim().replace(/^file:\/\/\/?/i, '');
+  if (!cleaned) return false;
+  const ext = path.extname(cleaned).toLowerCase();
+  if (!['.html', '.json', '.jsonl'].includes(ext)) return false;
+  const resolved = path.resolve(cleaned.replace(/^~(?=[\\/])/, os.homedir()));
+  const norm = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const home = os.homedir();
+  const envDir = String(process.env.RELEASE_AGENT_REPORTS_DIR || '').trim();
+  const roots = [
+    path.resolve(home, 'android-release-reports'),
+    path.resolve(home, 'android-oce-reports'),
+    ...(envDir ? [path.resolve(envDir)] : []),
+  ];
+  return roots.some((r) => {
+    const nr = (process.platform === 'win32' ? r.toLowerCase() : r) + path.sep;
+    return norm.startsWith(nr);
+  });
+}
+
+function isSupervisedWorkspaceEditAllowed(rawTarget = '', workspaceRoot = '') {
+  const cleaned = String(rawTarget || '').trim().replace(/^file:\/\/\/?/i, '');
+  if (!cleaned || !workspaceRoot) return false;
+  const resolved = path.resolve(workspaceRoot, cleaned);
+  const rootResolved = path.resolve(workspaceRoot);
+  const norm = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const normRoot = (process.platform === 'win32' ? rootResolved.toLowerCase() : rootResolved) + path.sep;
+  if (!norm.startsWith(normRoot)) return false;
+  const rel = norm.slice(normRoot.length).replace(/\\/g, '/');
+  if (rel.startsWith('.git/') || rel.startsWith('.release-runs/')) return false;
+  return true;
+}
+
+/**
+ * Evaluate interactive ✨ AI Assistance (`/skill-run`) tool permissions:
+ *  - `'safe'` (default): allows read-only tools/MCPs/git/report-scripts PLUS writing `.html`/`.json`
+ *    files strictly inside `~/android-release-reports/` or `~/android-oce-reports/`.
+ *  - `'allow_edits'` (opt-in drawer toggle): also allows workspace file edits, `pytest` / `node --test`,
+ *    and localhost `/api/releases/:id/unblock` calls, while STILL blocking raw MCP email/Teams/ADO writes.
+ */
+export function isSafeDrawerToolPermission(params, { allowEdits = false, workspaceRoot = '' } = {}) {
+  if (isReadOnlyToolPermission(params)) return true;
+
+  const toolCall = params?.toolCall && typeof params.toolCall === 'object' ? params.toolCall : {};
+  const kind = String(toolCall.kind || '').trim().toLowerCase();
+  const title = String(toolCall.title || '').trim();
+  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput : {};
+
+  // Never permit raw MCP writes (email, Teams, ADO pipeline approvals/PR writes, IcM mutations) directly from ACP
+  if (/^agency[_-]/i.test(title)) {
+    return false;
+  }
+
+  const targetPath = String(
+    rawInput.path || rawInput.file_path || rawInput.filePath || rawInput.target_file || ''
+  ).trim();
+  const isFileWrite =
+    ['edit', 'write', 'create'].includes(kind) ||
+    /^(?:edit|create|write_file|edit_file|create_file)$/i.test(title);
+
+  if (isFileWrite && targetPath) {
+    if (isReportOutputPathAllowed(targetPath)) return true;
+    if (allowEdits && isSupervisedWorkspaceEditAllowed(targetPath, workspaceRoot)) return true;
+    return false;
+  }
+
+  if (kind === 'execute' || /\b(?:powershell|bash|shell|terminal|exec|run_command)\b/i.test(title)) {
+    const cmd = String(rawInput.command || rawInput.cmd || title || '').trim();
+    if (!cmd) return false;
+    if (UNSAFE_EXPANSION_OUTSIDE_SINGLE_QUOTES_RE.test(stripSingleQuoted(cmd))) return false;
+    if (UNSAFE_UNQUOTED_SHELL_META_RE.test(stripQuotedForShellScan(cmd))) return false;
+    if (SAFE_REPORT_SCRIPT_RE.test(cmd)) return true;
+    if (allowEdits && SAFE_SUPERVISED_FIX_SHELL_RE.test(cmd)) return true;
+    return false;
+  }
+
+  return false;
+}
+
 /**
  * Persistent warm bridge to `agency copilot --acp`.
  * Keeps Agency's local HTTP MCP proxies and Copilot CLI warm across turns so
@@ -353,6 +440,7 @@ export class AgencyAcpBridge extends EventEmitter {
     this.pendingRpc = new Map();
     this.loadedSessions = new Set();
     this.readOnlySessions = new Set();
+    this.drawerSessionModes = new Map();
     this.sessionMcpSignatures = new Map();
     this.sessionListeners = new Map();
     this.liveMcpProxies = {};
@@ -416,6 +504,7 @@ export class AgencyAcpBridge extends EventEmitter {
     this.warmSessionPromise = null;
     this.loadedSessions.clear();
     this.readOnlySessions.clear();
+    this.drawerSessionModes.clear();
     this.sessionMcpSignatures.clear();
     if (this.child) {
       const proc = this.child;
@@ -517,6 +606,7 @@ export class AgencyAcpBridge extends EventEmitter {
         this.status = 'stopped';
         this.loadedSessions.clear();
         this.readOnlySessions.clear();
+        this.drawerSessionModes.clear();
         this.sessionMcpSignatures.clear();
         this.warmSessionPromise = null;
         for (const [, pending] of this.pendingRpc) {
@@ -624,10 +714,15 @@ export class AgencyAcpBridge extends EventEmitter {
    * Create a clean, isolated ACP session scoped to the requested MCP server IDs.
    * When `readOnly: true`, `session/request_permission` strictly enforces read-only tools.
    */
-  async createIsolatedSession(mcpIds = ['ado', 'icm'], { readOnly = false } = {}) {
+  async createIsolatedSession(mcpIds = ['ado', 'icm'], { readOnly = false, permissionMode = null } = {}) {
     const session = await this._createRawSession(mcpIds);
-    if (readOnly && session?.sessionId) {
-      this.readOnlySessions.add(session.sessionId);
+    if (session?.sessionId) {
+      if (readOnly) {
+        this.readOnlySessions.add(session.sessionId);
+      }
+      if (permissionMode === 'safe' || permissionMode === 'allow_edits') {
+        this.drawerSessionModes.set(session.sessionId, permissionMode);
+      }
     }
     return session;
   }
@@ -717,10 +812,24 @@ export class AgencyAcpBridge extends EventEmitter {
   /**
    * Stream a prompt turn on `sessionId`, calling `onEvent(evt)` for every incremental chunk/tool update.
    */
-  async streamPrompt({ sessionId, text, skill, agent, modelId, mcpIds = null, readOnly = false, onEvent }) {
+  async streamPrompt({
+    sessionId,
+    text,
+    skill,
+    agent,
+    modelId,
+    mcpIds = null,
+    readOnly = false,
+    permissionMode = null,
+    idleTimeoutMs = 0,
+    onEvent,
+  }) {
     const activeSessionId = await this.ensureSessionLoaded(sessionId, mcpIds);
     if (readOnly && activeSessionId) {
       this.readOnlySessions.add(activeSessionId);
+    }
+    if (activeSessionId && (permissionMode === 'safe' || permissionMode === 'allow_edits')) {
+      this.drawerSessionModes.set(activeSessionId, permissionMode);
     }
     if (activeSessionId !== sessionId) {
       onEvent({ type: 'session_switched', sessionId: activeSessionId });
@@ -750,16 +859,38 @@ export class AgencyAcpBridge extends EventEmitter {
       return { sessionId: activeSessionId, ...(result || {}) };
     }
 
-    const listener = (payload) => onEvent(payload);
+    const effectiveIdleMs = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 ? idleTimeoutMs : 0;
+    let idleTimer = null;
+    let rejectIdle = null;
+    const armIdleWatchdog = () => {
+      if (!effectiveIdleMs) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        this.cancelPrompt(activeSessionId).catch(() => {});
+        for (const [rpcId, entry] of this.pendingRpc.entries()) {
+          if (entry.method === 'session/prompt' && entry.sessionId === activeSessionId) {
+            if (entry.timer) clearTimeout(entry.timer);
+            this.pendingRpc.delete(rpcId);
+          }
+        }
+        rejectIdle?.(new Error(`ACP session/prompt idle timeout after ${effectiveIdleMs}ms without activity`));
+      }, effectiveIdleMs);
+    };
+
+    const listener = (payload) => {
+      armIdleWatchdog();
+      onEvent(payload);
+    };
     if (!this.sessionListeners.has(activeSessionId)) {
       this.sessionListeners.set(activeSessionId, new Set());
     }
     this.sessionListeners.get(activeSessionId).add(listener);
 
     try {
-      // Never enforce a hard wall-clock timeout on streaming `session/prompt` turns;
-      // multi-repo MCP/Kusto/reasoning turns can run 15-30+ min and support explicit Cancel.
-      const result = await this._rpcRequest(
+      // Never enforce a short static wall-clock timeout on streaming `session/prompt` turns;
+      // multi-repo MCP/Kusto/reasoning turns can run 15-30+ min while streaming events,
+      // while optional `idleTimeoutMs` catches dead/wedged pipes that stop emitting updates.
+      const rpcPromise = this._rpcRequest(
         'session/prompt',
         {
           sessionId: activeSessionId,
@@ -767,8 +898,18 @@ export class AgencyAcpBridge extends EventEmitter {
         },
         0
       );
+      const result = effectiveIdleMs
+        ? await Promise.race([
+            rpcPromise,
+            new Promise((_, reject) => {
+              rejectIdle = reject;
+              armIdleWatchdog();
+            }),
+          ])
+        : await rpcPromise;
       return { sessionId: activeSessionId, ...result };
     } finally {
+      if (idleTimer) clearTimeout(idleTimer);
       const set = this.sessionListeners.get(activeSessionId);
       if (set) {
         set.delete(listener);
@@ -802,7 +943,7 @@ export class AgencyAcpBridge extends EventEmitter {
           }, effectiveTimeout)
         : null;
       timer?.unref?.();
-      this.pendingRpc.set(id, { resolve, reject, method, timer });
+      this.pendingRpc.set(id, { resolve, reject, method, sessionId: params?.sessionId || null, timer });
       this.child.stdin.write(payload);
     });
   }
@@ -842,8 +983,10 @@ export class AgencyAcpBridge extends EventEmitter {
       if (msg.method === 'session/request_permission') {
         const sid = msg.params?.sessionId;
         const isReadOnly = Boolean(sid && this.readOnlySessions.has(sid));
+        const drawerMode = sid ? this.drawerSessionModes.get(sid) || null : null;
+        const isScopedPolicy = isReadOnly || Boolean(drawerMode);
         const options = msg.params?.options || [];
-        const allowOpt = isReadOnly
+        const allowOpt = isScopedPolicy
           ? options.find((o) => o.kind === 'allow_once') || options.find((o) => o.kind === 'allow_always') || options[0]
           : options.find((o) => o.kind === 'allow_always') || options.find((o) => o.kind === 'allow_once') || options[0];
         const rejectOpt =
@@ -852,7 +995,12 @@ export class AgencyAcpBridge extends EventEmitter {
           null;
         const permitted = isReadOnly
           ? isReadOnlyToolPermission(msg.params)
-          : Boolean(this.autoApprove);
+          : drawerMode
+            ? isSafeDrawerToolPermission(msg.params, {
+                allowEdits: drawerMode === 'allow_edits',
+                workspaceRoot: this.getWorkspaceRoot(),
+              })
+            : Boolean(this.autoApprove);
         if (permitted && allowOpt) {
           this._sendResponse(msg.id, {
             outcome: { outcome: 'selected', optionId: allowOpt.optionId },

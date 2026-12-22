@@ -119,6 +119,12 @@ def sanitize_unblock_action(action: Any, *, _depth: int = 0) -> dict[str, Any] |
                 out["reason"] = str(action["reason"]).strip()[:300]
             if action.get("prior_writer_stopped"):
                 out["prior_writer_stopped"] = True
+                explicit_confirm = True
+                if not warning:
+                    warning = (
+                        f"Clears active/uncertain writer ownership on {phase}.{step} before re-running. "
+                        "Confirm the previous writer has stopped."
+                    )
             clean_params = _sanitize_params(action.get("params"))
             if clean_params:
                 out["params"] = clean_params

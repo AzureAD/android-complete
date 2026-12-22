@@ -42,6 +42,15 @@ def fingerprint(value):
                                      ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def notification_review_hash(items: list[dict]) -> str:
+    """Compute a canonical `sha256:...` review digest covering all prepared notification descriptors."""
+    if not items:
+        return ""
+    if len(items) == 1:
+        return f"sha256:{items[0]['hash']}"
+    return f"sha256:{fingerprint([str(it['hash']) for it in items])}"
+
+
 EXACT_PAYLOAD_RECEIPT_TOOLS = {"workiq_send_email"}
 
 

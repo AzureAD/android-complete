@@ -16,33 +16,104 @@ class BuildParameters:
     manager_approved_by: str | None = None
 
 
+def state_bake_override_reason(state, bake_step_id: str | None) -> str | None:
+    """Return a non-empty reason when `monitor.<bake_step_id>` was waived/manual, incomplete, or anomalous."""
+    if not bake_step_id or state is None:
+        return None
+    key = f"monitor.{bake_step_id}"
+    raw_steps = getattr(state, "steps", None) or {}
+    rec = raw_steps.get(key)
+    status = rec.get("status") if isinstance(rec, dict) else getattr(rec, "status", None)
+    data = (rec.get("data") if isinstance(rec, dict) else getattr(rec, "data", None)) or {}
+    attempts = getattr(state, "task_attempts", None) or {}
+    att = attempts.get(key) if isinstance(attempts, dict) else None
+    mode = att.get("mode") if isinstance(att, dict) else None
+    if status == "skipped" or mode == "skip":
+        return f"prerequisite {key} was skipped without completing its bake"
+    if mode == "manual":
+        return f"prerequisite {key} was marked completed manually"
+    if isinstance(data, dict) and data:
+        anoms = data.get("anomalies") or []
+        if (isinstance(anoms, (list, tuple)) and len(anoms) > 0) or str(data.get("verdict") or "").lower() == "anomaly":
+            return f"prerequisite {key} recorded active rollout anomalies"
+        elapsed = data.get("elapsed_business_days")
+        req = data.get("required_business_days")
+        if (
+            isinstance(elapsed, (int, float))
+            and not isinstance(elapsed, bool)
+            and isinstance(req, (int, float))
+            and not isinstance(req, bool)
+            and elapsed < req
+        ):
+            return f"prerequisite {key} elapsed {elapsed}/{req} required business days"
+    return None
+
+
+def _context_bake_override_reason(context: StepContext, bake_step_id: str | None) -> str | None:
+    if not bake_step_id:
+        return None
+    try:
+        rec = context.evidence.step("monitor", bake_step_id)
+    except Exception:  # noqa: BLE001
+        return None
+    status = getattr(rec, "status", None)
+    if status == "skipped":
+        return f"prerequisite monitor.{bake_step_id} was skipped without completing its bake"
+    if str(getattr(rec, "note", "") or "").startswith("Owner-attested manual completion"):
+        return f"prerequisite monitor.{bake_step_id} was marked completed manually"
+    data = rec.data if isinstance(getattr(rec, "data", None), dict) else {}
+    if data:
+        anoms = data.get("anomalies") or []
+        if (isinstance(anoms, (list, tuple)) and len(anoms) > 0) or str(data.get("verdict") or "").lower() == "anomaly":
+            return f"prerequisite monitor.{bake_step_id} recorded active rollout anomalies"
+        elapsed = data.get("elapsed_business_days")
+        req = data.get("required_business_days")
+        if (
+            isinstance(elapsed, (int, float))
+            and not isinstance(elapsed, bool)
+            and isinstance(req, (int, float))
+            and not isinstance(req, bool)
+            and elapsed < req
+        ):
+            return f"prerequisite monitor.{bake_step_id} elapsed {elapsed}/{req} required business days"
+    return None
+
+
 def check_friday_policy(
     context: StepContext,
     value: str | None,
     *,
     allow_friday: bool,
+    previous_bake_step: str | None = None,
     now=None,
 ) -> str | None:
-    """Enforce Phase-5.2 Friday progression policy.
+    """Enforce Phase-5.2 Friday progression policy AND clean-bake prerequisite policy.
 
     - `allow_friday=False` (`prod_5`, `prod_25`): Friday starts require manager approval
       via `--manager-approved-by`.
     - `allow_friday=True` (`prod_50`, `prod_100`): progression is allowed on Fridays once
       the release has already reached 25%.
+    - Any ring promotion whose prerequisite `monitor.<previous_bake_step>` was skipped,
+      completed manually, or recorded active anomalies requires `--manager-approved-by`.
     """
     approver = str(value or "").strip()
-    if allow_friday:
-        return approver or None
-    if (now or context.clock.now()).weekday() == 4:
-        if not approver:
-            raise ValueError(
-                "Release progression below 25% cannot start on Friday. Keep this step held, "
-                "or obtain manager approval and attest to Release Orchestrator who approved the Friday override."
-            )
-        return approver
-    if approver:
-        raise ValueError("Manager override evidence is accepted only for a Friday start.")
-    return None
+    bake_issue = _context_bake_override_reason(context, previous_bake_step)
+    is_friday = (now or context.clock.now()).weekday() == 4
+    needs_friday_override = (not allow_friday) and is_friday
+
+    if bake_issue and not approver:
+        raise ValueError(
+            f"Cannot promote to the next production ring because {bake_issue}. "
+            "Resolve the bake issue first, or obtain manager approval and supply --manager-approved-by <approver>."
+        )
+    if needs_friday_override and not approver:
+        raise ValueError(
+            "Release progression below 25% cannot start on Friday. Keep this step held, "
+            "or obtain manager approval and attest to Release Orchestrator who approved the Friday override."
+        )
+    if approver and not bake_issue and not needs_friday_override and not allow_friday:
+        raise ValueError("Manager override evidence is accepted only for a Friday start or bake-anomaly/waiver override.")
+    return approver or None
 
 
 def _bake_scorecard(context: StepContext, bake_step_id: str) -> dict:
@@ -101,7 +172,13 @@ def make_prod_promote_step(
         )
 
     def _manager_approval(context: StepContext, value: str | None, *, now=None) -> str | None:
-        return check_friday_policy(context, value, allow_friday=allow_friday, now=now)
+        return check_friday_policy(
+            context,
+            value,
+            allow_friday=allow_friday,
+            previous_bake_step=previous_bake_step,
+            now=now,
+        )
 
     def _build(context: StepContext[BuildParameters]):
         try:

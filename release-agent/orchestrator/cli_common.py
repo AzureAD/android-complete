@@ -11,6 +11,7 @@ easy to reuse and test.
 """
 from __future__ import annotations
 
+import json as _json
 import os
 from datetime import date, datetime
 from contextlib import contextmanager
@@ -21,6 +22,7 @@ from orchestrator.engine import Orchestrator
 from orchestrator import discovery, render, schedule
 from orchestrator.eventlog import EventLog
 from tools import checks
+from tools._primitives import scoped_release_profile
 from orchestrator.locking import file_lock
 import yaml as _yaml
 
@@ -35,6 +37,43 @@ DEFAULT_RUNS_ROOT = os.path.join(os.path.dirname(ROOT), ".release-runs")
 # ---- inter-process state lock ----
 _LOCK_TIMEOUT = 120.0   # max seconds to wait for a concurrent background/interactive CLI process
 _LOCKED_STATE = ContextVar("locked_release_state", default=None)
+_LOCKED_GLOBAL = ContextVar("locked_global_resource", default=None)
+
+
+@contextmanager
+def global_resource_lock(runs_root: str | None):
+    """Cross-release OS file lock (`<runs-root>/.global.lock`) serializing shared singleton writes
+    such as SDK Pipeline 3155's `CodeCompleteDateOverride` and `skipRelease` variables."""
+    if not runs_root:
+        yield
+        return
+    os.makedirs(runs_root, exist_ok=True)
+    lock_path = os.path.abspath(os.path.join(runs_root, ".global.lock"))
+    if _LOCKED_GLOBAL.get() == lock_path:
+        yield
+        return
+    try:
+        with file_lock(lock_path, _LOCK_TIMEOUT):
+            token = _LOCKED_GLOBAL.set(lock_path)
+            try:
+                yield
+            finally:
+                _LOCKED_GLOBAL.reset(token)
+    except TimeoutError as exc:
+        raise TimeoutError("Shared release pipeline resource lock (.global.lock) is held by another process") from exc
+
+
+def _peek_release_profile(abs_state_path: str) -> str | None:
+    """Best-effort read of `profile` from a persisted `release-state.json` without failing on new/corrupt files."""
+    if not abs_state_path or not os.path.isfile(abs_state_path):
+        return None
+    try:
+        with open(abs_state_path, "r", encoding="utf-8") as fh:
+            raw = _json.load(fh)
+        val = raw.get("profile") if isinstance(raw, dict) else None
+        return str(val).strip() if isinstance(val, str) and val.strip() else None
+    except Exception:
+        return None
 
 
 @contextmanager
@@ -50,7 +89,8 @@ def state_lock(runs_root: str, release):
     abs_state = os.path.abspath(state_path(runs_root, release))
     current = _LOCKED_STATE.get()
     if current is not None and current[0] == abs_state:
-        yield
+        with scoped_release_profile(_peek_release_profile(abs_state)):
+            yield
         return
     lock_dir = os.path.join(runs_root, release)
     os.makedirs(lock_dir, exist_ok=True)
@@ -59,7 +99,8 @@ def state_lock(runs_root: str, release):
         with file_lock(lock_path, _LOCK_TIMEOUT):
             token = _LOCKED_STATE.set((abs_state, object()))
             try:
-                yield
+                with scoped_release_profile(_peek_release_profile(abs_state)):
+                    yield
             finally:
                 _LOCKED_STATE.reset(token)
     except TimeoutError as exc:

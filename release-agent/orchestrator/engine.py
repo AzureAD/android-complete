@@ -126,11 +126,12 @@ class Orchestrator(StatusViewMixin):
         self.automation_entries = automation_entries
         self.gate = ReadinessGate(readiness_cfg, state)
         # Per-step defaults from config/environment.yaml (`step_defaults`), or explicit dict in tests.
-        self.step_defaults = (
-            step_defaults
-            if step_defaults is not None
-            else env_mod.load_step_defaults(self.config_path)
-        )
+        with env_mod.scoped_release_profile(getattr(state, "profile", None)):
+            self.step_defaults = (
+                step_defaults
+                if step_defaults is not None
+                else env_mod.load_step_defaults(self.config_path)
+            )
         self.gate.step_defaults = self.step_defaults
         # The simulated clock, in the OWNER's timezone (not the host's — a UTC host must
         # not roll the date early). Precedence: an explicit tz arg → the tz captured on
@@ -645,6 +646,14 @@ class Orchestrator(StatusViewMixin):
 
     def _run_auto_step(self, phase: dict, step: dict, block_holds: bool, *,
                        refresh=False, parameters=None, force_poll: bool = False) -> NextAction:
+        with env_mod.scoped_release_profile(getattr(self.state, "profile", None)):
+            return self._run_auto_step_inner(
+                phase, step, block_holds,
+                refresh=refresh, parameters=parameters, force_poll=force_poll,
+            )
+
+    def _run_auto_step_inner(self, phase: dict, step: dict, block_holds: bool, *,
+                             refresh=False, parameters=None, force_poll: bool = False) -> NextAction:
         """Run an agent step. On success → done. On failure: in sequential mode
         (block_holds=True) HOLD as action-needed and break; in parallel mode
         (block_holds=False) mark it blocked + register it, but return 'ran' so the
@@ -1157,8 +1166,9 @@ class Orchestrator(StatusViewMixin):
         if (check.allowed and definition and definition.is_human_action
                 and not self.state.is_done(phase_id, step_id)):
             permit = self.authorize_outcome(TransitionIntent.PREPARE, phase_id, step_id)
-            outcome = self.handler(phase_id, step_id).build(
-                self.context(phase_id, step_id, permit=permit))
+            with env_mod.scoped_release_profile(getattr(self.state, "profile", None)):
+                outcome = self.handler(phase_id, step_id).build(
+                    self.context(phase_id, step_id, permit=permit))
             if isinstance(outcome, Blocked):
                 if note.strip():
                     return self._next_from_transition(
@@ -1276,6 +1286,9 @@ class Orchestrator(StatusViewMixin):
     def halt(self, reason: str) -> NextAction:
         """Emergency hold — nothing advances until resume(). Reason REQUIRED (audit)."""
         return self._next_from_transition(self._transition_kernel().halt(reason))
+    def annotate_halt(self, *, play_status: dict | None = None) -> TransitionResult:
+        """Attach verified external rollout status (e.g. Google Play track state) to an active halt."""
+        return self._transition_kernel().annotate_halt(play_status=play_status)
     def resume(self, reason: str = "") -> NextAction:
         """Clear an emergency halt. Reason optional."""
         return self._next_from_transition(self._transition_kernel().resume(reason))

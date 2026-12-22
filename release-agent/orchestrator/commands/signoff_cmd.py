@@ -208,6 +208,17 @@ def _validate_owner_execution_policy(state, step, plan):
     ):
         raise ValueError(
             f"{step.STAGE_NAME} cannot start on Friday without manager approval")
+    prev_bake = (
+        getattr(step, "PREVIOUS_BAKE_STEP", None)
+        or (getattr(step, "PREVIOUS_STEP_ID", None) if _step_phase(step) == "monitor" else None)
+    )
+    if prev_bake:
+        from steps.monitor import _ring_promote as RP
+        bake_issue = RP.state_bake_override_reason(state, prev_bake)
+        if bake_issue and not str(plan.parameters.get("manager_approved_by") or "").strip():
+            raise ValueError(
+                f"{step.STAGE_NAME} cannot start without manager approval ({bake_issue})"
+            )
 
 
 def _cmd_start_stage(args, step):

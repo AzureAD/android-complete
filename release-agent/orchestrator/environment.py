@@ -22,6 +22,7 @@ from typing import Any
 import yaml
 
 from orchestrator.outcomes import Done, Blocked
+from tools._primitives import get_scoped_release_profile, scoped_release_profile
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SELF_CHAT_ID = "48:notes"
@@ -91,13 +92,28 @@ def load_raw_environment(config_path: str | None = None) -> dict[str, Any]:
     return doc
 
 
+def validate_profile_name(profile: str, config_path: str | None = None) -> str:
+    """Validate and normalize an explicit profile name against `config/environment.yaml`."""
+    name = str(profile or "").strip().lower()
+    if not name:
+        raise ValueError("Environment profile name must be non-empty")
+    raw = load_raw_environment(config_path)
+    profiles = (raw.get("profiles") if isinstance(raw, dict) else None) or {}
+    if profiles and name not in profiles:
+        raise ValueError(
+            f"Unknown environment profile {name!r}; expected one of: {', '.join(sorted(profiles))}"
+        )
+    return name
+
+
 def active_profile_name(config_path: str | None = None, doc: dict | None = None) -> str:
     """Return the active profile name (e.g. `'test'` or `'prod'`)."""
     forced = (os.environ.get("RELEASE_AGENT_PROFILE") or "").strip()
     if forced and doc is None:
         return forced
+    scoped = get_scoped_release_profile() or ""
     raw = doc if doc is not None else load_raw_environment(config_path)
-    name = forced or str(raw.get("active_profile") or "prod").strip()
+    name = forced or scoped or str(raw.get("active_profile") or "prod").strip()
     profiles = raw.get("profiles") or {}
     if profiles and name not in profiles:
         raise ValueError(

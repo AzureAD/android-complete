@@ -18,6 +18,23 @@ from tools import pipelines as _pp
 RAN_RESULTS = {"succeeded", "succeededWithIssues", "failed"}
 
 
+def _summarize_az_stderr(stderr_text: str) -> str:
+    """Extract the most actionable error line(s) from multi-line `az` stderr rather than only `err[-1]`."""
+    lines = [ln.strip() for ln in (stderr_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return "az returned non-zero"
+    signal_tokens = ("error", "401", "403", "404", "unauthor", "forbidden", "login", "claims", "token", "conditional access")
+    matched = [ln for ln in lines if any(tok in ln.lower() for tok in signal_tokens)]
+    chosen = matched[:2] if matched else lines[-2:]
+    detail = " | ".join(chosen)[:320]
+    full_low = (stderr_text or "").lower()
+    if not detail.upper().startswith("AUTH:") and any(
+        tok in full_low for tok in ("login", "401", "unauthor", "token", "claims challenge", "conditional access")
+    ):
+        detail = f"AUTH: {detail}"
+    return detail
+
+
 def _az_json(args, timeout):
     """Run `az <args> -o json` and return (ok, parsed_json, detail)."""
     az = shutil.which("az")
@@ -33,13 +50,7 @@ def _az_json(args, timeout):
     except OSError as e:
         return (False, None, f"failed to run az: {e}")
     if out.returncode != 0:
-        err = (out.stderr or "").strip().splitlines()
-        detail = (err[-1] if err else "az returned non-zero")[:200]
-        # Surface auth problems distinctly so the step can prompt `az login`.
-        low = detail.lower()
-        if "login" in low or "401" in low or "unauthor" in low or "token" in low:
-            detail = f"AUTH: {detail}"
-        return (False, None, detail)
+        return (False, None, _summarize_az_stderr(out.stderr or ""))
     try:
         return (True, _json.loads(out.stdout or "null"), "")
     except ValueError:
@@ -57,10 +68,29 @@ _ADO_RESOURCE = coords.resource_id()
 
 _DEFAULT_URLOPEN = urllib.request.urlopen
 _HTTPS_POOL = threading.local()
+_POOL_MAX_IDLE_WRITE_SECONDS = 45.0
+_POOL_MAX_IDLE_READ_SECONDS = 90.0
+
+
+def _retry_delay_seconds(headers: dict | None, attempt: int, *, base: float = 0.5, cap: float = 15.0) -> float:
+    """Compute retry sleep honoring numeric HTTP `Retry-After` headers when present."""
+    raw_ra = None
+    if headers:
+        raw_ra = headers.get("retry-after") or headers.get("Retry-After")
+    if raw_ra is not None:
+        try:
+            parsed_ra = float(str(raw_ra).strip())
+            if parsed_ra >= 0:
+                return min(cap, parsed_ra)
+        except ValueError:
+            pass
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return 0.05
+    return min(cap, base * (2 ** attempt))
 
 
 def _pooled_https_request(url: str, method: str, headers: dict, body: bytes | None, timeout: float):
-    """Send an HTTPS request reusing a thread-local Keep-Alive connection when safe."""
+    """Send an HTTPS request reusing a thread-local Keep-Alive connection when fresh and safe."""
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname:
         return None
@@ -71,11 +101,22 @@ def _pooled_https_request(url: str, method: str, headers: dict, body: bytes | No
     key = (parsed.hostname, parsed.port or 443)
     path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
     req_headers = {"Connection": "keep-alive", **headers}
+    max_idle = _POOL_MAX_IDLE_READ_SECONDS if method == "GET" else _POOL_MAX_IDLE_WRITE_SECONDS
     for attempt in range(2):
-        conn = conns.get(key)
+        entry = conns.get(key)
+        conn = None
+        if isinstance(entry, tuple) and len(entry) == 2:
+            cached_conn, last_used = entry
+            if (time.monotonic() - float(last_used)) <= max_idle:
+                conn = cached_conn
+            else:
+                try:
+                    cached_conn.close()
+                except Exception:
+                    pass
+                conns.pop(key, None)
         if conn is None:
             conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout)
-            conns[key] = conn
         else:
             conn.timeout = timeout
         try:
@@ -87,6 +128,8 @@ def _pooled_https_request(url: str, method: str, headers: dict, body: bytes | No
             if hdrs.get("connection", "").lower() == "close":
                 conn.close()
                 conns.pop(key, None)
+            else:
+                conns[key] = (conn, time.monotonic())
             return status, raw, hdrs
         except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
             try:
@@ -180,7 +223,7 @@ def _ado_rest_fetch(url, timeout, *, retries=2):
                     if status in _TRANSIENT_HTTP and attempt < retries:
                         from tools.progress_log import emit_progress
                         emit_progress(f"ADO REST transient HTTP {status} on GET (retry {attempt + 1}/{retries})…", level="warn")
-                        time.sleep(0.25 * (attempt + 1))
+                        time.sleep(_retry_delay_seconds(hdrs, attempt))
                         continue
                     return (False, None, {}, detail)
             with urllib.request.urlopen(req or urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
@@ -193,12 +236,13 @@ def _ado_rest_fetch(url, timeout, *, retries=2):
             if e.code in _TRANSIENT_HTTP and attempt < retries:
                 from tools.progress_log import emit_progress
                 emit_progress(f"ADO REST transient HTTP {e.code} on GET (retry {attempt + 1}/{retries})…", level="warn")
-                time.sleep(0.25 * (attempt + 1))
+                err_hdrs = {k.lower(): v for k, v in (e.headers.items() if getattr(e, "headers", None) else ())}
+                time.sleep(_retry_delay_seconds(err_hdrs, attempt))
                 continue
             return (False, None, {}, detail)
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             if attempt < retries:
-                time.sleep(0.25 * (attempt + 1))
+                time.sleep(_retry_delay_seconds(None, attempt))
                 continue
             return (False, None, {}, f"REST GET failed: {e}")
         except ValueError as e:

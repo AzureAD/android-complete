@@ -14,6 +14,8 @@ from __future__ import annotations
 import os
 import yaml
 
+from tools._primitives import get_scoped_release_profile
+
 _CONFIG_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "coordinates.yaml")
 _ENV_CONFIG_PATH = os.path.join(
@@ -52,7 +54,8 @@ def _active_env_pipeline_override(key: str) -> int | None:
     local = _load_yaml_cached(local_path) if local_path else {}
 
     forced = (os.environ.get("RELEASE_AGENT_PROFILE") or "").strip()
-    profile = forced or str(local.get("active_profile") or base.get("active_profile") or "prod").strip()
+    scoped = get_scoped_release_profile() or ""
+    profile = forced or scoped or str(local.get("active_profile") or base.get("active_profile") or "prod").strip()
     if profile == "prod":
         return None
     for doc in (local, base):
