@@ -85,7 +85,24 @@ function extractFirstHeading(markdown) {
 
 const JSON_OBJECT_START_RE = /^\{\s*"(?:[^"\\\r\n]|\\.)*"\s*:/;
 const TRUNCATED_JSON_OBJECT_START_RE = /^\{\s*"(?:[^"\\\r\n]|\\.)*(?:"\s*(?::[\s\S]*)?)?$/;
-const startsLikeJsonObject = (text) => JSON_OBJECT_START_RE.test(text) || TRUNCATED_JSON_OBJECT_START_RE.test(text);
+const startsLikeJsonObject = (text) => /^\{\s*$/.test(text) || JSON_OBJECT_START_RE.test(text) || TRUNCATED_JSON_OBJECT_START_RE.test(text);
+
+function trimOuterBlankLines(text) {
+    const value = String(text);
+    if (!value.trim()) return "";
+    return value.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "");
+}
+
+function isIndentedCodePosition(text, offset) {
+    const lineStart = text.lastIndexOf("\n", offset - 1) + 1;
+    const indentation = text.slice(lineStart, offset);
+    if (!/^[ \t]*$/.test(indentation)) return false;
+    let columns = 0;
+    for (const ch of indentation) {
+        columns += ch === "\t" ? 4 - (columns % 4) : 1;
+    }
+    return columns >= 4;
+}
 
 const DESIGN_STRICT_METADATA_KEYS = [
     "designMarkdown", "detailedDesignMarkdown",
@@ -127,7 +144,7 @@ const isUnambiguousInlineReviewRecord = (obj) => record(obj) && (
 const isAnyKnownMetadataRecord = (obj) => isDesignMetadataRecord(obj) || isEvidenceMetadataRecord(obj) || isReviewMetadataRecord(obj);
 
 const METADATA_MARKER_LINE_RE = /^(?:#{1,6}[ \t]+(?:(?:design|evidence|review)[ \t]+)?metadata[ \t]*:?[ \t]*#*|(?:\*{1,2}|_{1,2})?(?:(?:design|evidence|review)[ \t]+)?metadata[ \t]*:?(?:\*{1,2}|_{1,2})?[ \t]*:?)$/i;
-const ILLUSTRATIVE_CUE_LINE_RE = /(?:\b(?:example|examples|sample|samples|illustrative|mock|fixture|for\s+example)\b|\be\.g\.(?=\s|$|[:,;)\]}]))/i;
+const ILLUSTRATIVE_CUE_LINE_RE = /^(?:(?:[A-Za-z][A-Za-z0-9 /_-]{0,60}\s+)?(?:examples?|samples?|illustrative|mock|fixture)(?:\s+[A-Za-z][A-Za-z0-9 /_-]{0,40})?|[A-Za-z][A-Za-z0-9 /_-]{0,60},\s*e\.g\.)[ \t]*:[ \t]*$/i;
 const CLOSING_EPILOGUE_RE = /^(?:thanks|thank you|cheers|best|regards|hope this helps|let me know|please let me know|happy to discuss|feel free to)[^\r\n]{0,120}[.!]?$/i;
 
 const DESIGN_TEXT_KEYS = [...DESIGN_STRICT_METADATA_KEYS, "markdown"];
@@ -148,6 +165,7 @@ function hasPartialExpectedKeyAtEnd(text, keys) {
 
 function looksLikeExpectedMetadataText(text, kind) {
     if (!startsLikeJsonObject(text)) return false;
+    if (/^\{\s*$/.test(text.trim())) return true;
     if (kind === "design") return DESIGN_METADATA_TEXT_RE.test(text) || hasPartialExpectedKeyAtEnd(text, DESIGN_TEXT_KEYS);
     if (kind === "evidence") return EVIDENCE_METADATA_TEXT_RE.test(text) || hasPartialExpectedKeyAtEnd(text, EVIDENCE_TEXT_KEYS);
     if (kind === "review") return REVIEW_METADATA_TEXT_RE.test(text) || hasPartialExpectedKeyAtEnd(text, REVIEW_STRICT_METADATA_KEYS);
@@ -511,6 +529,9 @@ function repairJsonStrings(input) {
         if (!inString) {
             if (ch === ",") {
                 const nextPos = nextNonWs(i + 1);
+                let previousPos = i - 1;
+                while (previousPos >= 0 && /\s/.test(input[previousPos])) previousPos--;
+                if (input[previousPos] === "," || input[previousPos] === "{" || input[previousPos] === "[") return null;
                 if (nextPos < n && (input[nextPos] === "}" || input[nextPos] === "]")) {
                     i++;
                     continue;
@@ -586,6 +607,7 @@ function repairJsonStrings(input) {
             const j = nextNonWs(i + 1);
             const after = j < n ? input[j] : "";
             const parent = stack.at(-1);
+            if (parent?.type === "[" && after === ";") return null;
 
             if (stringIsKey) {
                 if (after !== ":") return null;
@@ -946,17 +968,18 @@ function extractUnfencedJsonEnvelope(trimmed, kind, isMetadata, options = {}) {
 
     // Check line-start `{` positions first (e.g. `Verdict: GO\n\n{"verdict":...}` or `Here is the design:\n{"title":...}`),
     // then fall back to the first `{` after a short colon-ending non-heading preamble.
-    const lineBraceRe = /^[ \t]*\{/gm;
+    const lineBraceRe = /^[ \t]{0,3}\{/gm;
     let match;
     while ((match = lineBraceRe.exec(trimmed)) !== null) {
         const bracePos = match.index + match[0].length - 1;
+        if (isIndentedCodePosition(trimmed, bracePos)) continue;
         const result = trySpan(bracePos, trimmed.slice(0, bracePos), true);
         if (result) return result;
     }
 
     if (!requireMetadata) {
         const firstBrace = trimmed.indexOf("{");
-        if (firstBrace > 0) {
+        if (firstBrace > 0 && !isIndentedCodePosition(trimmed, firstBrace)) {
             const rawPrefix = trimmed.slice(0, firstBrace);
             const prefix = rawPrefix.trim();
             if (isShortNonHeadingText(prefix) && prefix.endsWith(":")) {
@@ -973,7 +996,7 @@ export function splitMarkdownAndMetadata(raw, options = {}) {
     const isMetadata = metadataPredicateForKind(kind, options?.isMetadata);
     if (record(raw)) return { data: raw, markdown: "", jsonParseFailed: false };
     if (typeof raw !== "string") return { data: null, markdown: "", jsonParseFailed: false };
-    const trimmed = raw.trim();
+    const trimmed = trimOuterBlankLines(raw);
     if (!trimmed) return { data: null, markdown: "", jsonParseFailed: false };
 
     if (trimmed.startsWith("{")) {
@@ -1013,9 +1036,9 @@ export function splitMarkdownAndMetadata(raw, options = {}) {
         const beforeLast = trimmed.slice(0, last.start).trim();
         const body = last.body.trim();
         const isTrailing = !afterLast;
-        const hasShortEpilogue = Boolean(afterLast) && isShortNonHeadingText(afterLast);
-        if ((isTrailing || hasShortEpilogue) && isJsonFenceInfo(last.info) && body.startsWith("{")) {
-            const hasMarker = hasExplicitMetadataMarkerBefore(trimmed, last.start);
+        const hasMarker = hasExplicitMetadataMarkerBefore(trimmed, last.start);
+        const hasClosingEpilogue = Boolean(afterLast) && isClosingEpilogue(afterLast);
+        if ((isTrailing || hasClosingEpilogue || hasMarker) && isJsonFenceInfo(last.info) && body.startsWith("{")) {
             const isIllustrative = !hasMarker && Boolean(beforeLast) && hasIllustrativeCueBefore(trimmed, last.start);
             const isSingleShortWrapped = blocks.length === 1 && isShortNonHeadingText(beforeLast);
             if (!last.closed) {
@@ -1464,6 +1487,19 @@ function normalizeFinding(item) {
     };
 }
 
+function isMalformedReviewRecord(obj) {
+    if (!record(obj)) return false;
+    if (obj.verdict !== undefined && obj.verdict !== null
+        && (typeof obj.verdict !== "string" || (clean(obj.verdict) && !normalizeVerdictToken(obj.verdict)))) {
+        return true;
+    }
+    if (obj.pass !== undefined && obj.pass !== null && typeof obj.pass !== "boolean") return true;
+    if (obj.findings !== undefined && obj.findings !== null) {
+        if (!Array.isArray(obj.findings) || obj.findings.some((finding) => !normalizeFinding(finding))) return true;
+    }
+    return false;
+}
+
 function parseProseReview(markdown) {
     const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
     let verdict = "";
@@ -1491,6 +1527,10 @@ function parseProseReview(markdown) {
     };
 
     for (const line of lines) {
+        if (/^(?: {4,}|\t)/.test(line) && !/^[ \t]*(?:[-*•]|\d+[.)])[ \t]+/.test(line)) {
+            awaitingVerdictLine = false;
+            continue;
+        }
         const trimmed = line.trim();
         if (/^```/.test(trimmed)) {
             inFence = !inFence;
@@ -1655,7 +1695,7 @@ export function parseReviewOutput(raw) {
     if (record(raw)) {
         metaList.push(raw);
     } else {
-        const trimmed = raw.trim();
+        const trimmed = trimOuterBlankLines(raw);
         if (!trimmed) {
             return unparseableReview("Independent reviewer returned empty or unparseable output.");
         }
@@ -1703,7 +1743,7 @@ export function parseReviewOutput(raw) {
             const accept = isPositionedMetadata
                 ? isReviewMetadataRecord(parsed)
                 : (isUnambiguousInlineReviewRecord(parsed) && isBlockingReviewRecord(parsed));
-            if (accept) {
+            if (accept || isMalformedReviewRecord(parsed)) {
                 matchedSpans.push({ start: block.start, end: block.end, data: parsed });
             } else if (isWholeResponse) {
                 return unparseableReview("Independent reviewer returned JSON without a recognizable verdict.");
@@ -1723,18 +1763,20 @@ export function parseReviewOutput(raw) {
         for (const range of nonFencedRanges) {
             const segment = trimmed.slice(range.start, range.end);
             const candidateSet = new Set();
-            const lineBraceRe = /^[ \t]*\{/gm;
+            const lineBraceRe = /^[ \t]{0,3}\{/gm;
             let m;
             while ((m = lineBraceRe.exec(segment)) !== null) {
-                candidateSet.add(m.index + m[0].length - 1);
+                const bracePos = m.index + m[0].length - 1;
+                if (!isIndentedCodePosition(segment, bracePos)) candidateSet.add(bracePos);
             }
             const labeledBraceRe = /:[ \t]*\{/g;
             while ((m = labeledBraceRe.exec(segment)) !== null) {
-                candidateSet.add(m.index + m[0].length - 1);
+                const bracePos = m.index + m[0].length - 1;
+                if (!isIndentedCodePosition(segment, bracePos)) candidateSet.add(bracePos);
             }
             if (blocks.length === 0 && candidateSet.size === 0) {
                 const firstBrace = segment.indexOf("{");
-                if (firstBrace > 0) {
+                if (firstBrace > 0 && !isIndentedCodePosition(segment, firstBrace)) {
                     const rawPrefix = segment.slice(0, firstBrace);
                     if (isShortNonHeadingText(rawPrefix.trim()) && (rawPrefix.trim().endsWith(":") || rawPrefix.length < 160)) {
                         candidateSet.add(firstBrace);
@@ -1768,7 +1810,7 @@ export function parseReviewOutput(raw) {
                     const accept = isPositioned
                         ? isReviewMetadataRecord(parsed)
                         : (isUnambiguousInlineReviewRecord(parsed) && isBlockingReviewRecord(parsed));
-                    if (accept) {
+                    if (accept || isMalformedReviewRecord(parsed)) {
                         matchedSpans.push({ start: globalStart, end: range.start + resolvedEnd + 1, data: parsed });
                         scannedUpTo = resolvedEnd + 1;
                         // Also check for an immediately following JSON object on the same line (e.g. `{"verdict":"GO"} {"verdict":"NO-GO"}`).

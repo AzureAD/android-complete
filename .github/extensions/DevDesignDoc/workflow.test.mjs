@@ -1664,4 +1664,106 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
             assert.equal(parsedMalformedArr.pass, false);
         }
     }
+
+    // 46. Lone opening braces are truncated JSON envelopes, not valid design or review output
+    const parsedLoneBraceDesign = parseDesignOutput("{");
+    assert.ok(validateDesign(parsedLoneBraceDesign).length > 0);
+
+    const parsedLoneBraceReview = parseReviewOutput("Verdict: GO\n\n```json\n{\n```");
+    assert.equal(parsedLoneBraceReview.unparseable, true);
+    assert.equal(parsedLoneBraceReview.verdict, "NO-GO");
+    assert.equal(parsedLoneBraceReview.pass, false);
+
+    // 47. Illustrative cues must be block lead-ins, not incidental words in a sentence
+    const incidentalSampleEvidence = [
+        "Inspected common sample.",
+        "```json",
+        '{"status":"blocked","blockingReason":"The API response is blocked."}',
+        "```",
+    ].join("\n");
+    const parsedIncidentalSampleEvidence = parseEvidenceOutput(incidentalSampleEvidence, [{ repository: "common", revision: revA }]);
+    assert.equal(parsedIncidentalSampleEvidence.status, "blocked");
+    assert.match(parsedIncidentalSampleEvidence.blockingReason, /API response/);
+
+    const incidentalMockDesign = [
+        "# Real Design",
+        "",
+        "Concrete design details.",
+        "",
+        "Inspected a mock.",
+        "```json",
+        '{"title":"Example","designMarkdown":"Not the actual design.","targetRepos":["other"]}',
+        "```",
+    ].join("\n");
+    const parsedIncidentalMockDesign = parseDesignOutput(incidentalMockDesign);
+    assert.equal(parsedIncidentalMockDesign.title, "Example");
+    assert.equal(parsedIncidentalMockDesign.markdown, "Not the actual design.");
+    assert.deepEqual(parsedIncidentalMockDesign.targetRepos, ["other"]);
+
+    // 48. A short explanatory tail does not make an unmarked JSON payload metadata
+    const evidenceWithPayloadExplanation = [
+        "## Enrollment response",
+        "```json",
+        '{"status":"blocked","blockingReason":"Enrollment is suspended."}',
+        "```",
+        "The API returns this payload when an enrollment is suspended.",
+    ].join("\n");
+    const parsedPayloadExplanation = parseEvidenceOutput(evidenceWithPayloadExplanation, [{ repository: "common", revision: revA }]);
+    assert.equal(parsedPayloadExplanation.status, "verified");
+    assert.ok(parsedPayloadExplanation.summaryMarkdown.includes('"status":"blocked"'));
+    assert.ok(parsedPayloadExplanation.summaryMarkdown.includes("The API returns this payload"));
+
+    // 49. Four-space-indented JSON is Markdown code, not a review or design metadata envelope
+    const indentedReviewExample = [
+        "# Response contract",
+        "    {\"verdict\":\"GO\",\"findings\":[]}",
+    ].join("\n");
+    const parsedIndentedReviewExample = parseReviewOutput(indentedReviewExample);
+    assert.equal(parsedIndentedReviewExample.verdict, "NO-GO");
+    assert.equal(parsedIndentedReviewExample.pass, false);
+
+    const indentedVerdictExample = parseReviewOutput("# Response contract\n    Verdict: GO");
+    assert.equal(indentedVerdictExample.verdict, "NO-GO");
+    assert.equal(indentedVerdictExample.pass, false);
+
+    const tabIndentedReviewExample = parseReviewOutput("# Response contract\n\t{\"verdict\":\"GO\",\"findings\":[]}");
+    assert.equal(tabIndentedReviewExample.verdict, "NO-GO");
+    assert.equal(tabIndentedReviewExample.pass, false);
+
+    const indentedDesignExample = [
+        "# Real Design",
+        "",
+        "Concrete design details.",
+        "",
+        "    {\"title\":\"Example\",\"targetRepos\":[\"other\"],\"designMarkdown\":\"Fake design.\"}",
+    ].join("\n");
+    const parsedIndentedDesignExample = parseDesignOutput(indentedDesignExample);
+    assert.equal(parsedIndentedDesignExample.title, "Real Design");
+    assert.deepEqual(parsedIndentedDesignExample.targetRepos, []);
+    assert.ok(parsedIndentedDesignExample.markdown.includes('"title":"Example"'));
+
+    // 50. Invalid recognized review records are validated even when they are not final metadata
+    for (const variant of [
+        'Verdict: GO\n\n```json\n{"verdict":"MAYBE","findings":["[suggestion] Minor"]}\n```\n\nAdditional notes.',
+        'Verdict: GO\n\n{"verdict":"MAYBE","findings":["[suggestion] Minor"]}\n\nAdditional notes.',
+    ]) {
+        const parsedInvalidReviewRecord = parseReviewOutput(variant);
+        assert.equal(parsedInvalidReviewRecord.unparseable, true);
+        assert.equal(parsedInvalidReviewRecord.verdict, "NO-GO");
+        assert.equal(parsedInvalidReviewRecord.pass, false);
+    }
+
+    // 51. Empty array elements and ambiguous separators fail closed rather than erasing findings
+    for (const malformedReview of [
+        '{"verdict":"GO","findings":[,]}',
+        '{"verdict":"GO","findings":["[suggestion] Minor"; "Token leak"]}',
+        '{"verdict":"GO","findings":[{"issue":"Minor"} {"issue":"Token leak"}]}',
+    ]) {
+        for (const variant of [malformedReview, `\`\`\`json\n${malformedReview}\n\`\`\``]) {
+            const parsedMalformedReview = parseReviewOutput(variant);
+            assert.equal(parsedMalformedReview.unparseable, true, `expected unparseable for ${variant}`);
+            assert.equal(parsedMalformedReview.verdict, "NO-GO");
+            assert.equal(parsedMalformedReview.pass, false);
+        }
+    }
 });
