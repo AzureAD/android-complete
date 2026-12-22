@@ -1493,6 +1493,7 @@ export class ReleasesController {
         <span class="legend-swatch"><span class="swatch-dot" style="background:var(--accent)"></span>Current</span>
         <span class="legend-swatch"><span class="swatch-dot" style="background:var(--warning)"></span>Next</span>
         <span class="legend-swatch"><span class="swatch-dot" style="background:#475569"></span>Upcoming</span>
+        <span class="legend-swatch"><span class="human-required-badge" aria-hidden="true">👤</span>Requires Human</span>
       </div>
     `;
 
@@ -1523,11 +1524,16 @@ export class ReleasesController {
                       const key = `readiness.${it.id}`;
                       const selected = this.selectedKey === key ? 'selected' : '';
                       const sub = it.message || (it.verify === 'attest' ? 'Owner attestation required' : 'Automated environment check');
+                      const needsHuman = it.verify === 'attest';
+                      const isSettled = it.status === 'done' || it.status === 'pass' || it.status === 'attested' || it.status === 'skipped';
+                      const humanBadge = needsHuman
+                        ? `<span class="human-required-badge${isSettled ? ' done' : ''}" title="Requires human attestation" aria-label="Requires human attestation">👤</span>`
+                        : '';
                       return `
                         <div class="step-row ${selected}" data-select-step="${escapeHtml(key)}">
                           <div class="step-icon">${statusIconHtml(it.status)}</div>
                           <div>
-                            <div class="step-title">${escapeHtml(it.name)}</div>
+                            <div class="step-title">${humanBadge}${escapeHtml(it.name)}</div>
                             <div class="step-sub">${escapeHtml(sub)}</div>
                           </div>
                           <div class="step-id-tag">${escapeHtml(it.id)}</div>
@@ -1595,11 +1601,23 @@ export class ReleasesController {
                         const rowIcon = isRunningNow
                           ? '<span class="btn-spinner" aria-label="Running step"></span>'
                           : statusIconHtml(st.status, st.raw_status);
+                        const needsHuman = Boolean(
+                          st.is_human || st.is_gate || st.requires_approval || st.auto_drainable === false
+                        );
+                        const humanTip = st.is_gate
+                          ? 'Requires human approval decision'
+                          : st.requires_approval
+                            ? 'Requires human preview & approval'
+                            : 'Requires human action or attestation';
+                        const isSettled = st.status === 'done' || st.status === 'skipped';
+                        const humanBadge = needsHuman
+                          ? `<span class="human-required-badge${isSettled ? ' done' : ''}" title="${escapeHtml(humanTip)}" aria-label="${escapeHtml(humanTip)}">👤</span>`
+                          : '';
                         return `
                           <div class="step-row ${selected}" data-select-step="${escapeHtml(key)}">
                             <div class="step-icon">${rowIcon}</div>
                             <div>
-                              <div class="step-title">${escapeHtml(st.name)}</div>
+                              <div class="step-title">${humanBadge}${escapeHtml(st.name)}</div>
                               <div class="step-sub">${escapeHtml(sub)}</div>
                             </div>
                             <div class="step-id-tag">
