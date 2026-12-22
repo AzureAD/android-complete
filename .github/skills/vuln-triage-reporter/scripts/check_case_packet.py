@@ -110,9 +110,14 @@ def bundle_reference(shift_path, icm_id):
 
 def materials_ok(bundle):
     """True when check_materials.py passed for exactly this bundle file."""
+    receipt = bundle.parent / "materials.json"
+    materials = bundle.parent / "materials"
     try:
-        result = json.loads((bundle.parent / "materials.json").read_text(encoding="utf-8"))
-        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        if receipt.resolve() != receipt or materials.resolve() != materials or not materials.is_dir():
+            return False
+        result = json.loads(receipt.read_text(encoding="utf-8"))
+        with bundle.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
     except (OSError, ValueError):
         return False
     return (isinstance(result, dict) and result.get("status") == "MATERIALS_OK"

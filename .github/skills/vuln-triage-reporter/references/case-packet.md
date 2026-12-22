@@ -57,19 +57,23 @@ A **multi-component** case is one packet with several `components`; roll-ups cou
    input is an error (exit 1). The builder does not overwrite an existing packet.
 4. Run `python scripts/check_materials.py <packet.json>` **before any investigation**. It opens the
    bundle, confirms the submission text is readable and names this case (case number, case GUID or
-   submission number from `MsrcCaseDetails`), extracts non-executable files to
-   `_intake/<icm-id>/materials/` (compiled binaries such as APKs stay inside the ZIP), and writes
-   `_intake/<icm-id>/materials.json` with the bundle's SHA-256. The ZIP password is shown in the MSRC
+   submission number from `MsrcCaseDetails`). Each run clears stale output and publishes a fresh
+   `_intake/<icm-id>/materials/` only after successful validation and bounded extraction
+   (compiled binaries such as APKs stay inside the ZIP). It writes
+   `_intake/<icm-id>/materials.json` with the result and the bundle's SHA-256 when available.
+   The ZIP password is shown in the MSRC
    tab. Store the documented password templates once in the private
    `$VULN_TRIAGE_WORKSPACE/config/bundle-passwords.json` (a JSON list; `{case}` becomes the MSRC
-   case number), or run the script in a terminal to be prompted. Never pass the password as an
+   case number). Run the script in a terminal to allow one prompt if the templates do not open an
+   encrypted entry. Unencrypted entries do not prompt. Never pass the password as an
    argument or type it into a recorded command, and never commit the templates. The check also looks
    for byte-identical copies of the bundle in download folders (`~/Downloads`, or
    `VULN_TRIAGE_DOWNLOAD_DIRS`) and blocks while any remain; `--remove-strays` deletes them and records
    what it removed, so cleanup is proven rather than asserted.
 
-   **Ask for the password once per case.** The one materials check extracts every non-executable entry
-   (nested ZIPs included), so investigators and reviewers read `_intake/<icm-id>/materials/` and never
+   **Ask for the password once per case.** The materials check shares its extraction limit across the
+   outer ZIP and the inner ZIPs it opens, so investigators and reviewers read the validated
+   `_intake/<icm-id>/materials/` and normally do not need to
    reopen the bundle. If a later step needs something that stayed inside the ZIP, rerun the materials
    check once with the broader need instead of prompting again ad hoc. Never run, install or sideload
    the PoC or any other executable.

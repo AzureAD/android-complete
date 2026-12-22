@@ -2,13 +2,18 @@
 """Synthetic regression tests for the one-go case packet readiness and closure gates."""
 
 import copy
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
+
+import check_materials
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_case_packet.py")
 BUILDER = Path(__file__).with_name("build_case_packet.py")
@@ -275,7 +280,9 @@ class CasePacketTests(unittest.TestCase):
 class IcMIntakeTests(unittest.TestCase):
     def setUp(self):
         workspace = self.enterContext(tempfile.TemporaryDirectory())
-        self.workspace = Path(workspace)
+        self.workspace = Path(workspace).resolve()
+        self.enterContext(mock.patch.dict(os.environ,
+                                          {"VULN_TRIAGE_DOWNLOAD_DIRS": str(self.workspace / "downloads")}))
         self.shift = self.workspace / "msrc" / "2026-01-07_to_2026-01-14"
         self.packet_path = self.shift / "packets" / "100001.json"
         self.bundle_path = self.shift / "_intake" / "100001" / "bundle.zip"
@@ -328,6 +335,12 @@ class IcMIntakeTests(unittest.TestCase):
             ("submission/msrcfs_poc_source.zip", source),
             ("../escape.txt", b"zip slip"),
         ], password))
+
+    def write_plain_bundle(self, entries):
+        self.bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(self.bundle_path, "w") as archive:
+            for name, data in entries:
+                archive.writestr(name, data)
 
     def ready_packet(self):
         packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
@@ -401,6 +414,101 @@ class IcMIntakeTests(unittest.TestCase):
         code, result = self.materials()
         self.assertEqual(code, 2)
         self.assertFalse(result["checks"]["matches_case"])
+
+    def test_interactive_password_is_tried_once_after_configured_passwords(self):
+        self.build()
+        inner = zipcrypto([("notes.txt", b"sample"), ("more.txt", b"more")], "synthetic-one-off")
+        self.write_plain_bundle([("SubmissionData.txt", "Case 2001"), ("source.zip", inner)])
+        packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
+        with (mock.patch.object(check_materials, "candidate_passwords", return_value=["synthetic-other"]),
+              mock.patch.object(check_materials.sys.stdin, "isatty", return_value=True),
+              mock.patch.object(check_materials.sys.stderr, "isatty", return_value=True),
+              mock.patch.object(check_materials.getpass, "getpass", return_value="synthetic-one-off") as prompt):
+            result, intake = check_materials.check(packet, self.packet_path)
+        self.assertEqual(result["status"], "MATERIALS_OK")
+        self.assertEqual((intake / "materials" / "source" / "notes.txt").read_bytes(), b"sample")
+        prompt.assert_called_once()
+
+    def test_plain_zip_does_not_consult_passwords_and_missing_submission_has_own_error(self):
+        self.build()
+        packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
+        with mock.patch.object(check_materials, "candidate_passwords") as passwords:
+            self.write_plain_bundle([("SubmissionData.txt", "Case 2001")])
+            self.assertEqual(check_materials.check(packet, self.packet_path)[0]["status"], "MATERIALS_OK")
+            self.write_plain_bundle([("notes.txt", "sample")])
+            result, _ = check_materials.check(packet, self.packet_path)
+        passwords.assert_not_called()
+        self.assertTrue(result["asks"][0].startswith("submission text: SubmissionData.txt is missing"))
+
+    def test_wrong_case_removes_stale_output_and_replacement_publishes_only_new_files(self):
+        self.build()
+        self.write_plain_bundle([("SubmissionData.txt", "Case 2001"), ("old.txt", "old")])
+        self.assertEqual(self.materials()[0], 0)
+        output = self.bundle_path.parent / "materials"
+        self.assertTrue((output / "old.txt").exists())
+
+        self.write_plain_bundle([("SubmissionData.txt", "Case 20019; filed 2001-01-01"),
+                                 ("other.txt", "other")])
+        code, result = self.materials()
+        self.assertEqual(code, 2)
+        self.assertFalse(result["checks"]["matches_case"])
+        self.assertFalse(output.exists())
+
+        self.write_plain_bundle([("SubmissionData.txt", "Case 2001"), ("new.txt", "new")])
+        self.assertEqual(self.materials()[0], 0)
+        self.assertEqual({p.name for p in output.iterdir()}, {"SubmissionData.txt", "new.txt"})
+
+    def test_nested_zips_share_one_budget_and_leave_no_partial_output(self):
+        self.build()
+        inner = io.BytesIO()
+        notes = b"sample notes"
+        with zipfile.ZipFile(inner, "w") as archive:
+            archive.writestr("notes.txt", notes)
+        submission = "Case 2001"
+        self.write_plain_bundle([("SubmissionData.txt", submission), ("one.zip", inner.getvalue()),
+                                 ("two.zip", inner.getvalue())])
+        packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
+        exact_total = len(submission) + 2 * (len(inner.getvalue()) + len(notes))
+        with mock.patch.object(check_materials, "MAX_TOTAL_BYTES", exact_total):
+            result, intake = check_materials.check(packet, self.packet_path)
+            self.assertEqual(result["status"], "MATERIALS_OK")
+        with mock.patch.object(check_materials, "MAX_TOTAL_BYTES", exact_total - 1):
+            result, _ = check_materials.check(packet, self.packet_path)
+        self.assertEqual(result["status"], "MATERIALS_BLOCKED")
+        self.assertIn("size limit", " ".join(result["asks"]))
+        self.assertEqual(list(intake.iterdir()), [self.bundle_path])
+
+    def test_encrypted_inner_member_without_a_matching_password_blocks_cleanly(self):
+        self.build()
+        inner = zipcrypto([("notes.txt", b"sample")], "synthetic-inner")
+        self.write_plain_bundle([("SubmissionData.txt", "Case 2001"), ("source.zip", inner)])
+        code, result = self.materials()
+        self.assertEqual((code, result["status"]), (2, "MATERIALS_BLOCKED"))
+        self.assertTrue(result["asks"][0].startswith("password:"))
+        self.assertFalse((self.bundle_path.parent / "materials").exists())
+
+    def test_unsupported_archive_contents_block_without_partial_output(self):
+        self.build()
+        self.write_plain_bundle([("SubmissionData.txt", "Case 2001"), ("notes.txt", "sample")])
+        packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
+        with mock.patch.object(check_materials, "extract", side_effect=NotImplementedError):
+            result, intake = check_materials.check(packet, self.packet_path)
+        self.assertEqual(result["status"], "MATERIALS_BLOCKED")
+        self.assertIn("unsupported archive", result["asks"][0])
+        self.assertEqual(list(intake.iterdir()), [self.bundle_path])
+
+    def test_linked_materials_path_is_rejected_before_outputs_change(self):
+        self.build()
+        self.write_plain_bundle([("SubmissionData.txt", "Case 2001")])
+        packet = json.loads(self.packet_path.read_text(encoding="utf-8"))
+        output = self.bundle_path.parent / "materials"
+        resolved = Path.resolve
+        unrelated = self.workspace / "unrelated"
+        with mock.patch.object(Path, "resolve", autospec=True,
+                               side_effect=lambda path: unrelated if path == output else resolved(path)):
+            with self.assertRaisesRegex(ValueError, "must not be a link"):
+                check_materials.check(packet, self.packet_path)
+        self.assertEqual(list(self.bundle_path.parent.iterdir()), [self.bundle_path])
 
     def test_missing_bundle_blocks_materials_with_a_download_ask(self):
         self.build()

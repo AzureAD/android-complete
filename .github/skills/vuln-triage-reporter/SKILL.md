@@ -90,11 +90,12 @@ The investigation greps **real source**. The app/broker code lives in **git-igno
 - `broker/AADAuthenticator/`, `broker/broker4j/` — broker app + library
 - `common`, `msal`, `adal` must also be populated.
 
-**Any location works, and so does a worktree session.** `preflight.py` finds the checkout itself:
-`--root`, then `$VULN_TRIAGE_SOURCE_ROOT`, then the checkout containing the working directory or the
-skill, then, from a git worktree, that worktree's **main checkout** (worktrees normally lack the
-git-ignored modules), then `C:\src\android-complete`. It prints the root it chose and why. Never assume
-`C:\src\android-complete`; when it finds nothing, ask the user for their checkout path and pass `--root`.
+**A fresh worktree does not need its own module clones.** `preflight.py` uses `--root` or
+`$VULN_TRIAGE_SOURCE_ROOT` if supplied. Otherwise it starts with the checkout containing the working
+directory, then the checkout containing this skill. For either, if it's a linked worktree without the
+modules, preflight also checks its **main checkout**. Finally it checks `C:\src\android-complete`.
+It prints the selected path and its source. If none has the required modules, preflight fails; point
+`--root` at a populated checkout rather than investigating a partial tree.
 Reading the main checkout from a worktree session is part of this skill, not a reason to stop: the
 investigation only reads it, and preflight's `git fetch` updates remote-tracking refs, never branches
 or files. If the modules are missing everywhere, the user must run `git droidSetup` /

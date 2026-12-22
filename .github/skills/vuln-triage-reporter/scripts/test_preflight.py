@@ -61,6 +61,12 @@ class ResolveRootTests(unittest.TestCase):
         root, _ = preflight.resolve_root(starts=[self.main / "common"])
         self.assertEqual(root, self.main)
 
+    def test_skill_checkout_is_not_reported_as_a_worktree_fallback(self):
+        self.populate(self.main)
+        git("init", "-q", cwd=self.main / "common")
+        self.assertEqual(preflight.resolve_root(starts=[self.main / "common", self.main]),
+                         (self.main, "found automatically: skill's checkout"))
+
     def test_explicit_root_and_environment_win(self):
         self.populate(self.main)
         self.assertEqual(preflight.resolve_root("X:/chosen", starts=[self.main])[0], Path("X:/chosen"))

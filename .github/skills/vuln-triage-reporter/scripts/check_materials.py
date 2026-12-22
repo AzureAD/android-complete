@@ -16,12 +16,15 @@ Exit codes: 0 = MATERIALS_OK, 2 = MATERIALS_BLOCKED (asks listed), 1 = unreadabl
 import argparse
 import getpass
 import hashlib
-import io
 import json
 import os
+import re
+import shutil
 import sys
+import tempfile
 import zipfile
-from pathlib import Path, PurePosixPath
+import zlib
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from check_case_packet import get, numeric_id
 from shift import WORKSPACE
@@ -31,7 +34,12 @@ sys.stdout.reconfigure(encoding="utf-8")
 KEEP_IN_ZIP = {".apk", ".aab", ".dex", ".exe", ".dll", ".jar", ".so", ".msi", ".ipa"}
 SOURCE_EXT = {".kt", ".java", ".js", ".ts", ".py", ".c", ".cpp", ".swift", ".cs", ".html"}
 MAX_TOTAL_BYTES = 500 * 1024 * 1024
+MAX_SUBMISSION_BYTES = 4 * 1024 * 1024
 REQUIRED = ("password_ok", "submission_text_readable", "matches_case", "confined_to_private_folder")
+
+
+class MaterialsBlocked(ValueError):
+    """An archive cannot be safely accepted as case material."""
 
 
 def sha256(path):
@@ -49,62 +57,106 @@ def candidate_passwords(case_number):
         if not isinstance(templates, list) or not all(isinstance(t, str) and t for t in templates):
             raise ValueError("bundle-passwords.json must be a JSON list of non-empty strings")
         return [t.replace("{case}", case_number) for t in templates]
-    if sys.stdin.isatty():
-        return [getpass.getpass("Bundle password (from the MSRC tab): ")]
     return []
 
 
 def safe_parts(name):
     rel = PurePosixPath(name)
-    if "\\" in name or rel.is_absolute() or any(p in ("", "..") or ":" in p for p in rel.parts):
+    if "\\" in name or rel.is_absolute() or not rel.parts or any(
+        p == ".." or p.endswith((" ", ".")) or PureWindowsPath(p).is_reserved()
+        or re.search(r'[<>:"|?*\x00-\x1f]', p) for p in rel.parts
+    ):
         return None
     return rel.parts
 
 
-def submission_member(zf):
-    return next((n for n in zf.namelist() if n.lower().endswith("submissiondata.txt")), None)
+def private_path(path):
+    if path.resolve() != path or path.is_symlink():
+        raise ValueError(f"{path.name} must not be a link or cross a linked directory")
+    if any((p / ".git").exists() or (p / ".git").is_symlink() for p in (path, *path.parents)):
+        raise ValueError("case materials must be outside Git checkouts")
 
 
-def open_with(zf, passwords):
-    """Return the submission text with the first password that opens it, or None."""
-    member = submission_member(zf)
-    if member is None:
-        return None, None
-    for password in passwords:
+def password_source(case_number):
+    passwords = None
+    prompted = False
+
+    def candidates():
+        nonlocal passwords, prompted
+        if passwords is None:
+            passwords = [p.encode() for p in candidate_passwords(case_number)]
+        yield from passwords
+        if not prompted and sys.stdin.isatty() and sys.stderr.isatty():
+            prompted = True
+            password = getpass.getpass("Bundle password (from the MSRC tab): ").encode()
+            if password:
+                passwords.append(password)
+                yield password
+
+    return candidates
+
+
+def open_member(zf, info, passwords):
+    if not info.flag_bits & 0x1:
+        return zf.open(info)
+    for pwd in passwords():
         try:
-            return zf.read(member, pwd=password.encode()).decode("utf-8", "replace"), password
-        except (RuntimeError, zipfile.BadZipFile):
-            continue
-    if not zf.getinfo(member).flag_bits & 0x1:
-        return zf.read(member).decode("utf-8", "replace"), None
-    return None, None
+            return zf.open(info, pwd=pwd)
+        except RuntimeError as err:
+            if type(err) is not RuntimeError or not str(err).startswith("Bad password for file"):
+                raise
+    raise MaterialsBlocked("password: an encrypted member did not open; check the MSRC tab and "
+                           "private bundle-passwords.json, or run interactively")
 
 
-def extract(zf, password, out, entries, prefix=()):
-    total = 0
-    pwd = password.encode() if password else None
+def matches_case(text, ids):
+    for identity in ids:
+        left, right = r"(?<![A-Za-z0-9])", r"(?![A-Za-z0-9])"
+        if numeric_id(identity):
+            left += r"(?<![0-9][-/.])"
+            right += r"(?![-/.][0-9])"
+        if re.search(left + re.escape(identity) + right, text, re.IGNORECASE | re.ASCII):
+            return True
+    return False
+
+
+def copy_member(source, target, remaining):
+    digest, size = hashlib.sha256(), 0
+    while block := source.read(min(1 << 20, remaining - size + 1)):
+        size += len(block)
+        if size > remaining:
+            raise MaterialsBlocked("bundle: extracted data exceeds the shared outer and inner ZIP size limit")
+        target.write(block)
+        digest.update(block)
+    return size, digest.hexdigest()
+
+
+def extract(zf, passwords, out, entries, remaining, prefix=()):
     for info in zf.infolist():
         parts = safe_parts(info.filename)
         if info.is_dir() or parts is None:
             continue
-        total += info.file_size
-        if total > MAX_TOTAL_BYTES:
-            raise ValueError("bundle expands beyond the size limit; extract it manually in a scratch VM")
         name = "/".join(prefix + parts)
         ext = PurePosixPath(parts[-1]).suffix.lower()
         entry = {"name": name, "size": info.file_size, "kept_in_zip": ext in KEEP_IN_ZIP}
         entries.append(entry)
         if entry["kept_in_zip"]:
             continue
-        data = zf.read(info, pwd=pwd)
-        entry["sha256"] = hashlib.sha256(data).hexdigest()
-        if ext == ".zip" and not prefix:
-            with zipfile.ZipFile(io.BytesIO(data)) as inner:
-                extract(inner, password, out, entries, prefix + parts[:-1] + (PurePosixPath(parts[-1]).stem,))
-            continue
-        target = out.joinpath(*prefix, *parts)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        with open_member(zf, info, passwords) as source:
+            if ext == ".zip" and not prefix:
+                with tempfile.TemporaryFile(dir=out) as archive:
+                    size, entry["sha256"] = copy_member(source, archive, remaining)
+                    with zipfile.ZipFile(archive) as inner:
+                        remaining = extract(inner, passwords, out, entries, remaining - size,
+                                            parts[:-1] + (PurePosixPath(parts[-1]).stem,))
+            else:
+                target = out.joinpath(*prefix, *parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as dest:
+                    size, entry["sha256"] = copy_member(source, dest, remaining)
+                remaining -= size
+        entry["size"] = size
+    return remaining
 
 
 def stray_copies(bundle, digest):
@@ -130,9 +182,14 @@ def check(packet, packet_path, remove_strays=False):
     if not icm_id or not case_number or packet_path.parent.name != "packets":
         raise ValueError("packet needs case.icm_id and case.msrc_case_id and must live in <shift>/packets/")
     intake = packet_path.parent.parent / "_intake" / icm_id
-    if any((p / ".git").exists() for p in intake.parents):
-        raise ValueError("intake folder must be outside Git checkouts")
     bundle = intake / "bundle.zip"
+    materials = intake / "materials"
+    receipt = intake / "materials.json"
+    for path in (intake, bundle, materials, receipt):
+        private_path(path)
+    receipt.unlink(missing_ok=True)
+    if materials.exists():
+        shutil.rmtree(materials)
     result = {"status": "MATERIALS_BLOCKED", "checks": {}, "asks": [], "entries": []}
     if not bundle.is_file() or bundle.stat().st_size == 0:
         result["asks"].append(f"bundle: on-call engineer downloads it from the MSRC tab to _intake/{icm_id}/bundle.zip")
@@ -158,27 +215,52 @@ def check(packet, packet_path, remove_strays=False):
             f"from the IcM's MSRC tab in a signed-in browser to _intake/{icm_id}/bundle.zip")
         return result, intake
     result["checks"]["is_zip"] = True
-    with zipfile.ZipFile(bundle) as zf:
-        text, password = open_with(zf, candidate_passwords(case_number))
-        checks = result["checks"]
-        checks["password_ok"] = text is not None
-        checks["submission_text_readable"] = bool(text and text.strip())
-        ids = [case_number] + [str(v) for v in (get(packet, "case.msrc_case_guid"),
-                                                 get(packet, "case.msrc_submission_id")) if v]
-        checks["matches_case"] = bool(text) and any(i.lower() in text.lower() for i in ids)
-        if checks["password_ok"]:
-            extract(zf, password, intake / "materials", result["entries"])
-
+    checks = result["checks"]
+    checks.update(password_ok=False, submission_text_readable=False, matches_case=False)
+    passwords = password_source(case_number)
+    try:
+        with zipfile.ZipFile(bundle) as zf:
+            member = next((i for i in zf.infolist() if not i.is_dir() and safe_parts(i.filename)
+                           and i.filename.lower().endswith("submissiondata.txt")), None)
+            if member is None:
+                raise MaterialsBlocked("submission text: SubmissionData.txt is missing; check the MSRC bundle")
+            with open_member(zf, member, passwords) as source:
+                raw = source.read(MAX_SUBMISSION_BYTES + 1)
+            checks["password_ok"] = True
+            if len(raw) > MAX_SUBMISSION_BYTES:
+                raise MaterialsBlocked("submission text: SubmissionData.txt exceeds the size limit")
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise MaterialsBlocked("submission text: SubmissionData.txt is not readable UTF-8") from None
+            if not text.strip():
+                raise MaterialsBlocked("submission text: SubmissionData.txt is empty")
+            checks["submission_text_readable"] = True
+            ids = [case_number] + [str(v) for v in (get(packet, "case.msrc_case_guid"),
+                                                   get(packet, "case.msrc_submission_id")) if v]
+            checks["matches_case"] = matches_case(text, ids)
+            if not checks["matches_case"]:
+                raise MaterialsBlocked("bundle: submission text does not name this case; "
+                                       "re-download it from this IcM's MSRC tab")
+            if not checks["confined_to_private_folder"]:
+                return result, intake
+            with tempfile.TemporaryDirectory(dir=intake, prefix="materials-") as stage:
+                out = Path(stage) / "output"
+                out.mkdir()
+                entries = []
+                extract(zf, passwords, out, entries, MAX_TOTAL_BYTES)
+                out.rename(materials)
+                result["entries"] = entries
+    except MaterialsBlocked as err:
+        result["asks"].append(str(err))
+        return result, intake
+    except (NotImplementedError, zipfile.BadZipFile, zlib.error, EOFError,
+            FileExistsError, IsADirectoryError, NotADirectoryError):
+        result["asks"].append("bundle: damaged or unsupported archive contents; check the ZIP in the MSRC tab")
+        return result, intake
     checks["poc_source_present"] = any(PurePosixPath(e["name"]).suffix.lower() in SOURCE_EXT
                                        for e in result["entries"])
     checks["binaries_kept_in_zip"] = sum(e["kept_in_zip"] for e in result["entries"])
-    if not checks["password_ok"]:
-        result["asks"].append("password: no configured password opened the bundle; check the MSRC tab and "
-                              "the private bundle-passwords.json, or run interactively")
-    elif not checks["submission_text_readable"]:
-        result["asks"].append("submission text: the bundle has no readable submission text; ask the MSRC case manager")
-    elif not checks["matches_case"]:
-        result["asks"].append("bundle: submission text does not name this case; re-download it from this IcM's MSRC tab")
     if all(checks.get(k) for k in REQUIRED):
         result["status"] = "MATERIALS_OK"
     return result, intake
@@ -191,12 +273,16 @@ def main():
                         help="delete byte-identical copies of the bundle found in download folders")
     args = parser.parse_args()
     try:
-        packet_path = Path(args.packet).resolve(strict=True)
+        packet_path = Path(os.path.abspath(args.packet))
+        private_path(packet_path)
         packet = json.loads(packet_path.read_text(encoding="utf-8"))
         result, intake = check(packet, packet_path, args.remove_strays)
         intake.mkdir(parents=True, exist_ok=True)
-        (intake / "materials.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    except (OSError, ValueError, zipfile.BadZipFile, json.JSONDecodeError) as err:
+        receipt = intake / "materials.json"
+        private_path(receipt)
+        with receipt.open("x", encoding="utf-8") as fh:
+            fh.write(json.dumps(result, indent=2) + "\n")
+    except (OSError, ValueError, EOFError) as err:
         print(f"ERROR: materials check failed: {err}", file=sys.stderr)
         return 1
     summary = {k: v for k, v in result.items() if k != "entries"}

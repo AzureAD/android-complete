@@ -174,19 +174,20 @@ def resolve_root(explicit=None, starts=None):
     env = os.environ.get("VULN_TRIAGE_SOURCE_ROOT")
     if env:
         return Path(env), "$VULN_TRIAGE_SOURCE_ROOT"
-    candidates = []
-    for start in starts if starts is not None else (Path.cwd(), Path(__file__).resolve().parent):
-        for root in checkout_roots(start):
-            if root not in candidates:
-                candidates.append(root)
-    for root in candidates:
+    candidates = {}
+    locations = starts if starts is not None else (Path.cwd(), Path(__file__).resolve().parent)
+    for location_index, start in enumerate(locations):
+        source = "skill's" if location_index else "current"
+        for root_index, root in enumerate(checkout_roots(start)):
+            reason = f"main checkout of the {source} worktree" if root_index else f"{source} checkout"
+            candidates.setdefault(root, reason)
+    for root, reason in candidates.items():
         if populated(root):
-            how = "main checkout of the current worktree" if root != candidates[0] else "current checkout"
-            return root, f"found automatically: {how}"
+            return root, f"found automatically: {reason}"
     if populated(DEFAULT_ROOT):
         return DEFAULT_ROOT, "default location"
     if candidates:
-        return candidates[-1], "found automatically: modules missing"
+        return next(reversed(candidates)), "found automatically: modules missing"
     return DEFAULT_ROOT, "default location"
 
 
