@@ -8,6 +8,8 @@ Deterministic monthly & hotfix release orchestrator (`Phases 0–8`, 64 steps) f
 
 ## Quick Start (One-Time Corporate Windows Setup)
 
+> **New release owner?** See [docs/ONBOARDING.md](docs/ONBOARDING.md) — or just open Copilot Chat in `android-complete` and run `/release-orchestrator set up my machine for a release` to automate prerequisite checks, installs, `.venv` sync, `PROD`/`TEST` setup, and Console launch.
+
 No Docker or Scout installation is required. Dependencies are pinned in `requirements.lock` (Python `3.12`) and the Console PWA uses pure Node.js `>= 20` built-ins (`0` runtime npm packages) so behavior is identical across every corporate machine while preserving native Windows WAM/SSO access to `agency.exe`, `az`, and `gh`.
 
 ```powershell

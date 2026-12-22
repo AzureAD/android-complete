@@ -1,6 +1,6 @@
 ---
 name: release-orchestrator
-description: "Inspect, steer, or troubleshoot monthly Android Auth & Authenticator releases (Phases 0–8) via the Release Orchestrator Python engine and Release Console PWA (`release-agent/`). Use when asked to check release status, launch the Release Console, drain ready steps, inspect Phase 6 rollout health / AI code attribution, rerun/skip steps, or coordinate with repo skills (`/release-monitoring-report`, `/incident-investigator`, `/release-helper`, `/pbi-creator`)."
+description: "Inspect, steer, set up, or troubleshoot monthly Android Auth & Authenticator releases (Phases 0–8) via the Release Orchestrator Python engine and Release Console PWA (`release-agent/`). Use when asked to set up or onboard a machine for a release, install/start the Release Console, check release status, drain ready steps, inspect Phase 6 rollout health / AI code attribution, rerun/skip steps, or coordinate with repo skills (`/release-monitoring-report`, `/incident-investigator`, `/release-helper`, `/pbi-creator`)."
 ---
 
 # Android Release Orchestrator (`/release-orchestrator`)
@@ -42,4 +42,36 @@ python -m orchestrator.cli rerun --release <YYYY-MM-DD> --phase <phase> --step <
    - Bug Bash bug filing or suite inspection (`Phase 3`) → invoke `/pbi-creator` or `/test-planner`.
    - Staged rollout ring bake (`Phase 6` `Beta → 5% → 25% → 50% → 100%`) → inspect the Console's **`📊 Rollout Report`** tab & **`✨ Run AI Deep-Dive`** first; invoke `/release-monitoring-report` for standalone ad-hoc version comparisons.
    - Active IcM hold during ring bake (`Phase 6`) → invoke `/incident-investigator` or `/aria-alert-investigator`.
-3. Read `release-agent/AGENTS.md` and `release-agent/docs/phases/*.md` for detailed phase contracts and SOPs.
+3. Read `release-agent/AGENTS.md`, `release-agent/docs/ONBOARDING.md`, and `release-agent/docs/phases/*.md` for detailed phase contracts and SOPs.
+
+## Teammate Onboarding & First-Time Machine Setup Playbook
+
+When a developer asks to **set up `release-agent`**, **onboard for a release**, or **prepare their machine for a release**, execute these steps interactively (automating every non-interactive check/install and pausing only when browser sign-in or profile confirmation is required):
+
+1. **Audit prerequisites in one check:**
+   - Verify `python --version` (`>= 3.10`, prefer `3.12`), `node --version` (`>= 20`), `az --version` + `az extension list` (`azure-devops` installed), `gh auth status` (both `github.com` and `msft.ghe.com`), and `agency --version` (`%APPDATA%\agency\CurrentVersion\agency.exe`).
+2. **Install missing CLIs (with user confirmation if installing packages):**
+   - Python: `winget install Python.Python.3.12`
+   - Node.js: `winget install OpenJS.NodeJS.LTS`
+   - Azure CLI: `winget install Microsoft.AzureCLI` then `az extension add --name azure-devops`
+   - GitHub CLI: `winget install GitHub.cli`
+   - Copilot Agency CLI: direct user to `https://aka.ms/agency` (corporate installer).
+3. **Verify sign-ins (pause only for whichever auth is missing):**
+   - Azure / ADO: `az account show` → if missing, have user run `az login`.
+   - GitHub + GHE: `gh auth status` → if missing, have user run `gh auth login --hostname github.com` and/or `gh auth login --hostname msft.ghe.com`.
+   - Agency Entra WAM/SSO: confirm `agency --version` succeeds.
+4. **Provision hermetic `.venv` & Windows auto-start / 2h wake-drain tasks:**
+   - Run from `release-agent/`:
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\setup\verify-env.ps1
+     ```
+   - Confirm all checks report `[OK]` (`.venv` synced from `requirements.lock`, `AndroidReleaseConsole-AutoStart` + `AndroidReleaseConsole-WakeDrain` registered, AC wake timers enabled).
+5. **Confirm profile (`TEST` vs `PROD`) & config sanity BEFORE creating a release:**
+   - Check `release-agent/config/environment.yaml` (`active_profile`) and warn if a machine-local `release-agent/config/environment.local.yaml` exists.
+   - Ask the user whether they are starting a **real production release (`prod`)** or a **dry run (`test`)**. Because each release locks its `profile` at creation time, run `python -m orchestrator.cli set-profile --profile prod` (or `test`) *before* creating the release.
+   - Remind them to glance at `release-agent/config/distribution.yaml` (`always_excluded`) if team membership changed.
+6. **Launch & verify the Release Console:**
+   - Start `release-agent\start-console.cmd` (or verify `http://localhost:4317` is listening).
+   - Guide the user to: (a) verify the header badge shows **`PROD`** (for a real release), (b) click **New Release**, (c) run the **`⬡ Entry Gate`** (verifies all 8 ADO build definitions, Key Vault signer, IcM on-call, and `👤` human attestations), and (d) keep the laptop plugged into **AC power**, **locked** (not hibernated/shut down), and on corporate VPN for 2h auto-drains.
+   - Mention Phase 8 cleanup: `powershell -ExecutionPolicy Bypass -File .\setup\uninstall-autostart.ps1 -StopServer`.
+
