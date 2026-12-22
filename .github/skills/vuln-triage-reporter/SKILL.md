@@ -70,6 +70,7 @@ entry point above does not produce a verdict and uses its own input/privacy chec
 
 ```powershell
 python .github/skills/vuln-triage-reporter/scripts/preflight.py
+#   --root <path>  android-complete checkout (default: found automatically, incl. from a worktree)
 #   --skip-fetch   offline / no network checks
 #   --ests <path>  identity-service checkout (default %ESTS_ROOT% or C:\src\ESTS-Main)
 #   --json         machine-readable
@@ -89,9 +90,15 @@ The investigation greps **real source**. The app/broker code lives in **git-igno
 - `broker/AADAuthenticator/`, `broker/broker4j/` — broker app + library
 - `common`, `msal`, `adal` must also be populated.
 
-**Work from the main `android-complete` checkout (e.g. `C:\src\android-complete`), NOT a worktree** —
-worktrees created for skill edits typically lack the submodules. If those folders are missing/empty, the
-user must run `git droidSetup` / `git submodule update --init --recursive` **before** any triage.
+**Any location works, and so does a worktree session.** `preflight.py` finds the checkout itself:
+`--root`, then `$VULN_TRIAGE_SOURCE_ROOT`, then the checkout containing the working directory or the
+skill, then, from a git worktree, that worktree's **main checkout** (worktrees normally lack the
+git-ignored modules), then `C:\src\android-complete`. It prints the root it chose and why. Never assume
+`C:\src\android-complete`; when it finds nothing, ask the user for their checkout path and pass `--root`.
+Reading the main checkout from a worktree session is part of this skill, not a reason to stop: the
+investigation only reads it, and preflight's `git fetch` updates remote-tracking refs, never branches
+or files. If the modules are missing everywhere, the user must run `git droidSetup` /
+`git submodule update --init --recursive` **before** any triage.
 
 > **Why it's a hard gate:** a grep against a missing module returns nothing, and "no results" reads as
 > "the sink isn't there" — silently down-classifying a real finding.
@@ -211,8 +218,8 @@ This cuts both ways — never claim "safe" *or* "exploitable" about a boundary y
 
 0. **Satisfy the Requirements hard gate FIRST.** Before any discovery/investigation/reporting, run
    `python scripts/preflight.py` and verify the environment per the **"Requirements — verify BEFORE any
-   work"** section: full `android-complete` checkout **with submodules**, on the **main checkout not a
-   worktree**; **ESTS source present and current**; **every repo current AND on the correct remote**;
+   work"** section: full `android-complete` checkout **with submodules** (found automatically, wherever it
+   lives; from a worktree session, its main checkout); **ESTS source present and current**; **every repo current AND on the correct remote**;
    IcM MCP + `codebase-researcher` available; writable private workspace. If any item FAILs, **stop and
    tell the user what to fix** — do not begin work in a partial or stale environment. A missing submodule
    silently turns a real sink into a false "no sink"; a **stale or retired remote** silently turns a
