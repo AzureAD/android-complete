@@ -1671,6 +1671,42 @@ test('Console security & resilience: CSRF checks, report CSP, read-only ACP perm
       ),
       true
     );
+    // ACP often sends file paths in `toolCall.locations` with empty `rawInput` (or omits path metadata)
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'edit', title: 'Edit docs/phases/build_verify.md', rawInput: {}, locations: [{ path: repoTarget }] } },
+        { allowEdits: false, workspaceRoot: runsRoot }
+      ),
+      false
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'edit', title: 'Edit docs/phases/build_verify.md', rawInput: {}, locations: [{ path: repoTarget }] } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      true
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'edit', title: 'Edit file', rawInput: {}, locations: [] } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      true
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'edit', title: 'Edit state', rawInput: {}, locations: [{ path: stateTarget }] } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      false
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'execute', title: 'powershell', rawInput: { command: 'Set-Location release-agent; python -m pytest tests/test_drain.py -q' } } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      true
+    );
     assert.equal(
       isSafeDrawerToolPermission(
         { toolCall: { kind: 'edit', title: 'edit', rawInput: { path: stateTarget } } },
@@ -1695,6 +1731,43 @@ test('Console security & resilience: CSRF checks, report CSP, read-only ACP perm
     assert.equal(
       isSafeDrawerToolPermission(
         { toolCall: { kind: 'other', title: 'agency-mail-SendEmailWithAttachments' } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      false
+    );
+    // Human-readable ACP MCP display titles (e.g. 'Get builds', 'Get build logs') must be allowed,
+    // while human-readable mutating MCP titles ('Send email', 'Queue build', 'Create pull request') remain blocked.
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'other', title: 'Get builds' } },
+        { allowEdits: false, workspaceRoot: runsRoot }
+      ),
+      true
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'other', title: 'Get build logs' } },
+        { allowEdits: false, workspaceRoot: runsRoot }
+      ),
+      true
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'other', title: 'Search incidents' } },
+        { allowEdits: false, workspaceRoot: runsRoot }
+      ),
+      true
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'other', title: 'Send email' } },
+        { allowEdits: true, workspaceRoot: runsRoot }
+      ),
+      false
+    );
+    assert.equal(
+      isSafeDrawerToolPermission(
+        { toolCall: { kind: 'other', title: 'Create pull request' } },
         { allowEdits: true, workspaceRoot: runsRoot }
       ),
       false

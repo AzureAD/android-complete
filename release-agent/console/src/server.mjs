@@ -753,6 +753,14 @@ export function createAppServer({
                 writeSse('session_switched', { sessionId: activeSessionId });
                 return;
               }
+              if (evt.type === 'permission_denied') {
+                writeSse('permission_denied', {
+                  toolTitle: evt.toolTitle || 'tool',
+                  command: evt.command || '',
+                  permissionMode: drawerPermissionMode,
+                });
+                return;
+              }
               if (evt.type === 'session_update' && evt.update) {
                 const u = evt.update;
                 if (u.sessionUpdate === 'agent_message_chunk') {

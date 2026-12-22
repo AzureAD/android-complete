@@ -22,13 +22,22 @@ if (-not $Force -and (Test-Path $EffectiveRunsRoot)) {
         try {
             $stateObj = Get-Content -Path $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($null -ne $stateObj.cancellation -or $null -ne $stateObj.halt) { continue }
-            $cleanupStep = $null
+            $readyForTeardown = $false
             if ($null -ne $stateObj.steps) {
-                $cleanupProp = $stateObj.steps.PSObject.Properties['cleanup.remove_local_autostart']
-                if ($null -ne $cleanupProp) { $cleanupStep = $cleanupProp.Value }
+                $doneKeys = @('cleanup.remove_local_autostart', 'partner.final_notice')
+                $targets = @($stateObj.targets)
+                if (($targets.Count -eq 1) -and ($targets[0] -eq 'sdk')) {
+                    $doneKeys += 'sdk_hotfix_publish.verify_publication'
+                }
+                foreach ($k in $doneKeys) {
+                    $prop = $stateObj.steps.PSObject.Properties[$k]
+                    if (($null -ne $prop) -and ($null -ne $prop.Value) -and ($prop.Value.status -in @('done', 'skipped'))) {
+                        $readyForTeardown = $true
+                        break
+                    }
+                }
             }
-            $cleanupDone = ($null -ne $cleanupStep) -and ($cleanupStep.status -in @('done', 'skipped'))
-            if (-not $cleanupDone) {
+            if (-not $readyForTeardown) {
                 $activeReleases += [string]($stateObj.release_id)
             }
         } catch {

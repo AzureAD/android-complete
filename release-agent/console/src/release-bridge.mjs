@@ -2429,13 +2429,16 @@ export class ReleaseBridge extends EventEmitter {
         'scheduler',
         `Detected wedged scheduled drain lock (${staleMin}m stale); clearing lock and recycling workers to self-heal.`
       );
-      this.schedulerTickInFlight = false;
-      this.schedulerTickStartedAt = null;
+      // Keep `schedulerTickInFlight = true` across async worker/ACP teardown so a concurrent
+      // tick cannot spawn a new worker while shutdown is still killing the old one.
+      this.schedulerTickStartedAt = nowMs;
       this._activeSchedulerTick = null;
       this.inFlightDrains.clear();
       this.activeBakeAiTriageByRelease.clear();
       await this.stopWorker();
       await this.acpBridge?.shutdown?.().catch(() => {});
+      this.schedulerTickInFlight = false;
+      this.schedulerTickStartedAt = null;
     }
 
     if (!this.schedulerState.enabled || this.schedulerTickInFlight || this.activeUserActions > 0) {

@@ -179,8 +179,8 @@ export function buildScopedSkillRunPrompt({
     : `${consoleOrigin}/api/releases/<releaseId>/unblock`;
   const guardrail = [
     'IMPORTANT: Operate READ-ONLY by default for Tier 2/3 state mutations and code changes; follow the 3-tier safety & unblocking protocol below:',
-    '- TIER 1 (Safe / Reversible local or read-only recovery: `restart_worker`, `verify_readiness`, `retry_step` on read-only pollers, `drain`): If a failure is clearly a stale worker or transient read/timeout flake, you may either execute it directly via POST ' + unblockEndpoint + ' or emit a 1-click `console-action` button.',
-    '- TIER 2 (State or ADO pipeline recovery: `rerun_step` with optional `"params":{...}`, `complete_manually`, `skip_step`, `retry_failed_pipeline_stages`, `queue_auth_ui_tests`, or multi-step `"sequence"`): During initial diagnosis, DO NOT mutate state yet — emit an executable 1-click `console-action` JSON block (NEVER fall back to `open_url` if a real Console action or `sequence` can resolve it!). Include `"requires_confirmation": true` and a clear `"warning"` explaining what changes and whether it cannot be undone. When the user explicitly replies to execute (e.g., "do it", "fix it", "go ahead"), execute the full recovery via POST ' + unblockEndpoint + ' and confirm the step unblocked.',
+    '- TIER 1 (Safe / Reversible local or read-only recovery: `restart_worker`, `verify_readiness`, `retry_step` on read-only pollers, `drain`): Emit a 1-click `console-action` button, or when `🔧 Code Fixes On` is enabled, you may call POST ' + unblockEndpoint + ' with header `X-Release-Console-Token` read from `.release-runs\\.console-auth.token`.',
+    '- TIER 2 (State or ADO pipeline recovery: `rerun_step` with optional `"params":{...}`, `complete_manually`, `skip_step`, `retry_failed_pipeline_stages`, `queue_auth_ui_tests`, or multi-step `"sequence"`): During initial diagnosis, DO NOT mutate state yet — emit an executable 1-click `console-action` JSON block (NEVER fall back to `open_url` if a real Console action or `sequence` can resolve it!). Include `"requires_confirmation": true` and a clear `"warning"` explaining what changes and whether it cannot be undone. When the user explicitly replies to execute (e.g., "do it", "fix it", "go ahead"), execute the full recovery via POST ' + unblockEndpoint + ' (including header `X-Release-Console-Token` from `.release-runs\\.console-auth.token`) and confirm the step unblocked.',
     '- TIER 3 (Irreversible external publish / Play Store ring promotions / PROD approvals / gate overrides): NEVER auto-execute — ALWAYS require explicit human confirmation with a prominent warning that the action cannot be undone.',
     '- SUPERVISED CODE SELF-CORRECTION: If you detect a real bug in `release-agent/` code itself, DO NOT silently edit code during diagnosis. Pinpoint the exact file/line and minimal fix. Only when the user explicitly approves fixing the code, edit the file, run targeted `pytest` / `node --test` to verify, then reload the warm Python worker via `{"type":"retry_step","phase":"...","step":"...","reload_worker_first":true}`.',
     'CONSOLE ACTION BUTTONS (NO RAW CLI COMMANDS): NEVER instruct the user to run `python -m orchestrator.cli ...` in a terminal. Emit fenced `console-action` JSON blocks so Release Console renders interactive 1-click buttons directly in chat. Allowlisted schemas:',
@@ -248,6 +248,9 @@ const READ_ONLY_MCP_TOOL_PATTERNS = [
   /^(?:agency-)?ado[_-](?:core_list|pipelines_build|pipelines_definition|pipelines_artifact|repo_branch|repo_file|repo_repository|repo_search_commits|repo_pull_request$|repo_pull_request_thread$|search_|wit_query|wit_work_item$)/i,
   /^(?:agency-)?(?:workiq|m365-user)[_-](?:fetch|get_|list_|search_|discover|retrieve|ask)/i,
 ];
+
+const READ_ONLY_DISPLAY_TITLE_RE =
+  /^(?:get|list|read|view|fetch|search|find|query|describe|show|inspect|check|sample|lookup|discover|retrieve|ask|explain|summarize|analyze|preview|count|diff|run\s+(?:kql|query))\b/i;
 
 const MUTATING_TOOL_PATTERN =
   /(?:^|[_.\-\s])(write|edit|delete|remove|create|update|upsert|send|post|reply|submit|approve|merge|push|commit|queue|trigger|halt|upload|patch|put|set|cancel|resolve|mitigate|acknowledge|transfer|declare|rename|archive|install|uninstall)(?:$|[_.\-\s])/i;
@@ -330,6 +333,10 @@ export function isReadOnlyToolPermission(params) {
     return !MUTATING_TOOL_PATTERN.test(title);
   }
 
+  if (READ_ONLY_DISPLAY_TITLE_RE.test(title)) {
+    return !MUTATING_TOOL_PATTERN.test(title);
+  }
+
   if (/^(?:view|read_file|grep|glob|list_dir|find_files)$/i.test(title)) {
     return true;
   }
@@ -339,9 +346,6 @@ export function isReadOnlyToolPermission(params) {
 
 const SAFE_REPORT_SCRIPT_RE =
   /^\s*(?:(?:pwsh|powershell(?:\.exe)?)\s+(?:-(?:NoProfile|NonInteractive)\s+|-(?:ExecutionPolicy)\s+\w+\s+)*-File\s+)?(?:"|\')?(?:\.[\\/])?\.github[\\/]skills[\\/](?:release-monitoring-report|oncall-weekly-telemetry-report)[\\/][^\s;&|><`$()]+?\.ps1(?:"|\')?(?:\s|$)/i;
-
-const SAFE_SUPERVISED_FIX_SHELL_RE =
-  /^\s*(?:(?:python(?:\.exe)?\s+-m\s+pytest|pytest(?:\.exe)?|node(?:\.exe)?\s+--test)\b|(?:Invoke-RestMethod|curl(?:\.exe)?)\b[^\r\n;&|`$()]*https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/releases\/[^/\s"'`]+\/unblock\b)/i;
 
 function isReportOutputPathAllowed(rawTarget = '') {
   const cleaned = String(rawTarget || '').trim().replace(/^file:\/\/\/?/i, '');
@@ -376,12 +380,37 @@ function isSupervisedWorkspaceEditAllowed(rawTarget = '', workspaceRoot = '') {
   return true;
 }
 
+function extractToolCallPaths(toolCall = {}) {
+  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput : {};
+  const paths = [];
+  for (const key of ['path', 'file_path', 'filePath', 'target_file', 'filename']) {
+    const val = String(rawInput[key] || '').trim();
+    if (val) paths.push(val);
+  }
+  if (Array.isArray(toolCall.locations)) {
+    for (const loc of toolCall.locations) {
+      if (!loc || typeof loc !== 'object') continue;
+      const p = String(loc.path || loc.uri || '').trim();
+      if (p) paths.push(p);
+    }
+  }
+  if (Array.isArray(toolCall.content)) {
+    for (const item of toolCall.content) {
+      if (!item || typeof item !== 'object') continue;
+      const p = String(item.path || item.uri || '').trim();
+      if (p) paths.push(p);
+    }
+  }
+  return Array.from(new Set(paths));
+}
+
 /**
  * Evaluate interactive ✨ AI Assistance (`/skill-run`) tool permissions:
  *  - `'safe'` (default): allows read-only tools/MCPs/git/report-scripts PLUS writing `.html`/`.json`
  *    files strictly inside `~/android-release-reports/` or `~/android-oce-reports/`.
- *  - `'allow_edits'` (opt-in drawer toggle): also allows workspace file edits, `pytest` / `node --test`,
- *    and localhost `/api/releases/:id/unblock` calls, while STILL blocking raw MCP email/Teams/ADO writes.
+ *  - `'allow_edits'` (opt-in drawer toggle): allows workspace file edits (checking `rawInput` AND
+ *    ACP `toolCall.locations`), dev/test shell commands, and localhost `/unblock` calls, while
+ *    STILL blocking raw MCP writes (`agency-*`) and direct edits to `.git/` or `.release-runs/`.
  */
 export function isSafeDrawerToolPermission(params, { allowEdits = false, workspaceRoot = '' } = {}) {
   if (isReadOnlyToolPermission(params)) return true;
@@ -396,27 +425,34 @@ export function isSafeDrawerToolPermission(params, { allowEdits = false, workspa
     return false;
   }
 
-  const targetPath = String(
-    rawInput.path || rawInput.file_path || rawInput.filePath || rawInput.target_file || ''
-  ).trim();
+  const targetPaths = extractToolCallPaths(toolCall);
   const isFileWrite =
     ['edit', 'write', 'create'].includes(kind) ||
-    /^(?:edit|create|write_file|edit_file|create_file)$/i.test(title);
+    /^(?:edit_file|create_file|write_file|replace_string|apply_patch)\b/i.test(title) ||
+    (/^(?:edit|create|write)\b/i.test(title) && (targetPaths.length > 0 || /^(?:edit|create|write)(?:\s+file)?$/i.test(title)));
 
-  if (isFileWrite && targetPath) {
-    if (isReportOutputPathAllowed(targetPath)) return true;
-    if (allowEdits && isSupervisedWorkspaceEditAllowed(targetPath, workspaceRoot)) return true;
-    return false;
+  if (isFileWrite) {
+    if (targetPaths.length > 0) {
+      if (targetPaths.every((p) => isReportOutputPathAllowed(p))) return true;
+      if (
+        allowEdits &&
+        targetPaths.every((p) => isReportOutputPathAllowed(p) || isSupervisedWorkspaceEditAllowed(p, workspaceRoot))
+      ) {
+        return true;
+      }
+      return false;
+    }
+    // Some ACP `session/request_permission` frames for `edit`/`create` omit `rawInput.path` and `locations`.
+    return Boolean(allowEdits);
   }
 
   if (kind === 'execute' || /\b(?:powershell|bash|shell|terminal|exec|run_command)\b/i.test(title)) {
+    if (allowEdits) return true;
     const cmd = String(rawInput.command || rawInput.cmd || title || '').trim();
     if (!cmd) return false;
     if (UNSAFE_EXPANSION_OUTSIDE_SINGLE_QUOTES_RE.test(stripSingleQuoted(cmd))) return false;
     if (UNSAFE_UNQUOTED_SHELL_META_RE.test(stripQuotedForShellScan(cmd))) return false;
-    if (SAFE_REPORT_SCRIPT_RE.test(cmd)) return true;
-    if (allowEdits && SAFE_SUPERVISED_FIX_SHELL_RE.test(cmd)) return true;
-    return false;
+    return SAFE_REPORT_SCRIPT_RE.test(cmd);
   }
 
   return false;

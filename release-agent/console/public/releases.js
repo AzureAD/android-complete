@@ -5988,6 +5988,16 @@ export class ReleasesController {
             }
             this._persistCopilotThreadsThrottled();
             this._renderCopilotThread();
+          } else if (evtName === 'permission_denied') {
+            const toolLabel = payload.toolTitle || 'tool';
+            const modeHint =
+              payload.permissionMode === 'safe'
+                ? 'Blocked by 🔒 Safe Mode — click **🔒 Safe Mode** in the drawer toolbar to enable **🔧 Code Fixes On** and retry.'
+                : 'Blocked by Release Console safety policy (raw MCP writes and direct `.release-runs`/`.git` edits remain protected).';
+            assistantMsg.text += `\n\n> **Permission blocked (\`${toolLabel}\`):** ${modeHint}\n`;
+            this._persistCopilotThreadsThrottled();
+            this._renderCopilotThread();
+            showToast(`🔒 Blocked ${toolLabel}: ${payload.permissionMode === 'safe' ? 'Enable Code Fixes On to allow edits' : 'Protected target'}`, 'warn', 7000);
           } else if (evtName === 'done') {
             assistantMsg.streaming = false;
             assistantMsg.status = 'done';
@@ -7655,6 +7665,7 @@ export class ReleasesController {
     }
 
     if (this.els.acpEditModeBtn) {
+      this.acpAllowEdits = localStorage.getItem('releaseConsoleAcpAllowEdits') === '1';
       const syncEditBtn = () => {
         const allow = Boolean(this.acpAllowEdits);
         this.els.acpEditModeBtn.setAttribute('aria-pressed', allow ? 'true' : 'false');
@@ -7665,6 +7676,7 @@ export class ReleasesController {
       syncEditBtn();
       this.els.acpEditModeBtn.addEventListener('click', () => {
         this.acpAllowEdits = !this.acpAllowEdits;
+        localStorage.setItem('releaseConsoleAcpAllowEdits', this.acpAllowEdits ? '1' : '0');
         syncEditBtn();
         showToast(
           this.acpAllowEdits
