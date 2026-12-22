@@ -1565,6 +1565,33 @@ def test_http_pool_idle_eviction_retry_after_az_stderr_and_journal_corruption_st
     assert checked_defs == {3155, 2828, 2519, 475778, 444678, 355246, 397224, 405133}
 
 
+def test_retry_step_routes_blocked_auto_notify_to_deliver_step(monkeypatch, tmp_path):
+    """Clicking Retry Step on a blocked `auto_notify` step (e.g. `preflight.notice` or `bug_bash.bugbash_updates`)
+    must invoke `deliver-step` rather than `task --retry` (which only accepts `StepKind.AUTO`)."""
+    runs_root = str(tmp_path / "runs")
+    st = _signed_state(release_id="2026-12-notify-retry", ccd="2026-12-07")
+    st.set_step("preflight", "notice", StepState(status="blocked", note="Agency MCP -32001 Session not found"))
+    C.save_state(st, runs_root, st.release_id)
+
+    invoked: list[list[str]] = []
+    monkeypatch.setattr(
+        console_rpc,
+        "_invoke_cli_json",
+        lambda argv: (invoked.append(list(argv)) or (0, {"status": "done"})),
+    )
+    res = console_rpc.handle_rpc(
+        "retry_step",
+        {"release": st.release_id, "phase": "preflight", "step": "notice", "auto_drain": False},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert res["ok"] is True
+    assert len(invoked) == 1
+    assert "deliver-step" in invoked[0]
+    assert "--phase" in invoked[0] and "preflight" in invoked[0]
+    assert "--step" in invoked[0] and "notice" in invoked[0]
+
+
 def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monkeypatch, tmp_path):
     """`init_release` with `release_kind='hotfix'` never reads/writes Pipeline 3155,
     projects target-specific `capabilities` & `top_cards` list, and exposes `hotfix_defaults`."""

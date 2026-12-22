@@ -642,8 +642,6 @@ export function createAppServer({
       const requestedSessionId = String(body.sessionId || '').trim() || null;
       const requestedModelId = String(body.modelId || '').trim() || null;
       const contextSummary = String(body.contextSummary || '').trim();
-      const allowEdits = Boolean(body.allowEdits);
-      const drawerPermissionMode = allowEdits ? 'allow_edits' : 'safe';
       const mcpMode = body.mcpMode === 'manual' ? 'manual' : 'auto';
       const requiredTools = Array.isArray(body.requiredTools) ? body.requiredTools : [];
       const targetMcps =
@@ -715,9 +713,7 @@ export function createAppServer({
 
       try {
         if (!activeSessionId) {
-          const isolatedSession = await bridge.createIsolatedSession(targetMcps, {
-            permissionMode: drawerPermissionMode,
-          });
+          const isolatedSession = await bridge.createIsolatedSession(targetMcps);
           activeSessionId = isolatedSession.sessionId;
         }
         if (clientCancelled) return;
@@ -726,7 +722,6 @@ export function createAppServer({
           modelId: requestedModelId || bridge.defaultModelId || null,
           mcpMode,
           mcpIds: targetMcps,
-          permissionMode: drawerPermissionMode,
           releaseId,
           phase,
           step,
@@ -746,19 +741,10 @@ export function createAppServer({
             skill: null, // `scopedPrompt` already starts with `/<skill> ...`
             modelId: modId,
             mcpIds: targetMcps,
-            permissionMode: drawerPermissionMode,
             onEvent: (evt) => {
               if (evt.type === 'session_switched' && evt.sessionId) {
                 activeSessionId = evt.sessionId;
                 writeSse('session_switched', { sessionId: activeSessionId });
-                return;
-              }
-              if (evt.type === 'permission_denied') {
-                writeSse('permission_denied', {
-                  toolTitle: evt.toolTitle || 'tool',
-                  command: evt.command || '',
-                  permissionMode: drawerPermissionMode,
-                });
                 return;
               }
               if (evt.type === 'session_update' && evt.update) {
@@ -804,9 +790,7 @@ export function createAppServer({
         if (!clientCancelled && isContextBudgetOverflow(firstPassText)) {
           fullText = '';
           const fallbackModel = 'claude-sonnet-5.5';
-          const freshSession = await bridge.createIsolatedSession(targetMcps, {
-            permissionMode: drawerPermissionMode,
-          });
+          const freshSession = await bridge.createIsolatedSession(targetMcps);
           activeSessionId = freshSession.sessionId;
           writeSse('session_switched', { sessionId: activeSessionId, modelId: fallbackModel });
           writeSse('chunk', {

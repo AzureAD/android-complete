@@ -1410,6 +1410,11 @@ def handle_rpc(
         step = str(p.get("step") or "").strip()
         _, orch_chk = C.load_orch(runs_root, release, config_path)
         s_def = orch_chk.workflow.step(phase, step) if (phase and step) else None
+        is_auto_notify = bool(
+            s_def is not None
+            and not s_def.requires_approval
+            and orch_chk.handler(phase, step).notification
+        )
         if (
             s_def is not None
             and s_def.write_command
@@ -1419,6 +1424,11 @@ def handle_rpc(
             argv = [
                 *base_flags, s_def.write_command, "--release", release,
                 "--execute", "--auto-approve", "--executor", "release-drainer",
+            ]
+        elif is_auto_notify:
+            argv = [
+                *base_flags, "deliver-step", "--release", release,
+                "--phase", phase, "--step", step, "--json",
             ]
         else:
             argv = [

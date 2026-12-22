@@ -265,7 +265,6 @@ export class ReleasesController {
       acpContextBadge: document.getElementById('acpContextBadge'),
       acpMcpPillBtn: document.getElementById('acpMcpPillBtn'),
       acpMcpPopover: document.getElementById('acpMcpPopover'),
-      acpEditModeBtn: document.getElementById('acpEditModeBtn'),
       acpModelSelect: document.getElementById('acpModelSelect'),
       acpHistorySelect: document.getElementById('acpHistorySelect'),
       acpQuickBar: document.getElementById('acpQuickBar'),
@@ -5890,7 +5889,6 @@ export class ReleasesController {
           mcpMode: this.mcpMode,
           manualMcps: this.mcpMode === 'manual' ? manualMcpList : undefined,
           requiredTools: stepRequiredTools,
-          allowEdits: Boolean(this.acpAllowEdits),
         }),
         signal: abortController.signal,
       });
@@ -6006,16 +6004,6 @@ export class ReleasesController {
             }
             this._persistCopilotThreadsThrottled();
             this._renderCopilotThread();
-          } else if (evtName === 'permission_denied') {
-            const toolLabel = payload.toolTitle || 'tool';
-            const modeHint =
-              payload.permissionMode === 'safe'
-                ? 'Blocked by 🔒 Safe Mode — click **🔒 Safe Mode** in the drawer toolbar to enable **🔧 Code Fixes On** and retry.'
-                : 'Blocked by Release Console safety policy (raw MCP writes and direct `.release-runs`/`.git` edits remain protected).';
-            assistantMsg.text += `\n\n> **Permission blocked (\`${toolLabel}\`):** ${modeHint}\n`;
-            this._persistCopilotThreadsThrottled();
-            this._renderCopilotThread();
-            showToast(`🔒 Blocked ${toolLabel}: ${payload.permissionMode === 'safe' ? 'Enable Code Fixes On to allow edits' : 'Protected target'}`, 'warn', 7000);
           } else if (evtName === 'done') {
             assistantMsg.streaming = false;
             assistantMsg.status = 'done';
@@ -7679,28 +7667,6 @@ export class ReleasesController {
     if (this.els.acpDrawerStopBtn) {
       this.els.acpDrawerStopBtn.addEventListener('click', () => {
         this.stopScopedSkill();
-      });
-    }
-
-    if (this.els.acpEditModeBtn) {
-      this.acpAllowEdits = localStorage.getItem('releaseConsoleAcpAllowEdits') === '1';
-      const syncEditBtn = () => {
-        const allow = Boolean(this.acpAllowEdits);
-        this.els.acpEditModeBtn.setAttribute('aria-pressed', allow ? 'true' : 'false');
-        this.els.acpEditModeBtn.textContent = allow ? '🔧 Code Fixes On' : '🔒 Safe Mode';
-        this.els.acpEditModeBtn.style.borderColor = allow ? 'rgba(245, 158, 11, 0.55)' : '';
-        this.els.acpEditModeBtn.style.color = allow ? '#fde68a' : '';
-      };
-      syncEditBtn();
-      this.els.acpEditModeBtn.addEventListener('click', () => {
-        this.acpAllowEdits = !this.acpAllowEdits;
-        localStorage.setItem('releaseConsoleAcpAllowEdits', this.acpAllowEdits ? '1' : '0');
-        syncEditBtn();
-        showToast(
-          this.acpAllowEdits
-            ? '🔧 Enabled supervised workspace edits & test/unblock commands for AI Assistance'
-            : '🔒 Restored Safe Triage + Reports mode (read-only + HTML reports)'
-        );
       });
     }
 

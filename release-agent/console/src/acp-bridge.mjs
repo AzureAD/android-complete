@@ -1,7 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import os from 'node:os';
-import path from 'node:path';
 import { resolveAgencyExecutable } from './mcp-inspector.mjs';
 
 const ALL_CLI_DISABLED_MCPS = [
@@ -179,7 +177,7 @@ export function buildScopedSkillRunPrompt({
     : `${consoleOrigin}/api/releases/<releaseId>/unblock`;
   const guardrail = [
     'IMPORTANT: Operate READ-ONLY by default for Tier 2/3 state mutations and code changes; follow the 3-tier safety & unblocking protocol below:',
-    '- TIER 1 (Safe / Reversible local or read-only recovery: `restart_worker`, `verify_readiness`, `retry_step` on read-only pollers, `drain`): Emit a 1-click `console-action` button, or when `🔧 Code Fixes On` is enabled, you may call POST ' + unblockEndpoint + ' with header `X-Release-Console-Token` read from `.release-runs\\.console-auth.token`.',
+    '- TIER 1 (Safe / Reversible local or read-only recovery: `restart_worker`, `verify_readiness`, `retry_step` on read-only pollers, `drain`): If a failure is clearly a stale worker or transient read/timeout flake, you may either execute it directly via POST ' + unblockEndpoint + ' (with header `X-Release-Console-Token` from `.release-runs\\.console-auth.token`) or emit a 1-click `console-action` button.',
     '- TIER 2 (State or ADO pipeline recovery: `rerun_step` with optional `"params":{...}`, `complete_manually`, `skip_step`, `retry_failed_pipeline_stages`, `queue_auth_ui_tests`, or multi-step `"sequence"`): During initial diagnosis, DO NOT mutate state yet — emit an executable 1-click `console-action` JSON block (NEVER fall back to `open_url` if a real Console action or `sequence` can resolve it!). Include `"requires_confirmation": true` and a clear `"warning"` explaining what changes and whether it cannot be undone. When the user explicitly replies to execute (e.g., "do it", "fix it", "go ahead"), execute the full recovery via POST ' + unblockEndpoint + ' (including header `X-Release-Console-Token` from `.release-runs\\.console-auth.token`) and confirm the step unblocked.',
     '- TIER 3 (Irreversible external publish / Play Store ring promotions / PROD approvals / gate overrides): NEVER auto-execute — ALWAYS require explicit human confirmation with a prominent warning that the action cannot be undone.',
     '- SUPERVISED CODE SELF-CORRECTION: If you detect a real bug in `release-agent/` code itself, DO NOT silently edit code during diagnosis. Pinpoint the exact file/line and minimal fix. Only when the user explicitly approves fixing the code, edit the file, run targeted `pytest` / `node --test` to verify, then reload the warm Python worker via `{"type":"retry_step","phase":"...","step":"...","reload_worker_first":true}`.',
@@ -344,120 +342,6 @@ export function isReadOnlyToolPermission(params) {
   return false;
 }
 
-const SAFE_REPORT_SCRIPT_RE =
-  /^\s*(?:(?:pwsh|powershell(?:\.exe)?)\s+(?:-(?:NoProfile|NonInteractive)\s+|-(?:ExecutionPolicy)\s+\w+\s+)*-File\s+)?(?:"|\')?(?:\.[\\/])?\.github[\\/]skills[\\/](?:release-monitoring-report|oncall-weekly-telemetry-report)[\\/][^\s;&|><`$()]+?\.ps1(?:"|\')?(?:\s|$)/i;
-
-function isReportOutputPathAllowed(rawTarget = '') {
-  const cleaned = String(rawTarget || '').trim().replace(/^file:\/\/\/?/i, '');
-  if (!cleaned) return false;
-  const ext = path.extname(cleaned).toLowerCase();
-  if (!['.html', '.json', '.jsonl'].includes(ext)) return false;
-  const resolved = path.resolve(cleaned.replace(/^~(?=[\\/])/, os.homedir()));
-  const norm = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-  const home = os.homedir();
-  const envDir = String(process.env.RELEASE_AGENT_REPORTS_DIR || '').trim();
-  const roots = [
-    path.resolve(home, 'android-release-reports'),
-    path.resolve(home, 'android-oce-reports'),
-    ...(envDir ? [path.resolve(envDir)] : []),
-  ];
-  return roots.some((r) => {
-    const nr = (process.platform === 'win32' ? r.toLowerCase() : r) + path.sep;
-    return norm.startsWith(nr);
-  });
-}
-
-function isSupervisedWorkspaceEditAllowed(rawTarget = '', workspaceRoot = '') {
-  const cleaned = String(rawTarget || '').trim().replace(/^file:\/\/\/?/i, '');
-  if (!cleaned || !workspaceRoot) return false;
-  const resolved = path.resolve(workspaceRoot, cleaned);
-  const rootResolved = path.resolve(workspaceRoot);
-  const norm = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-  const normRoot = (process.platform === 'win32' ? rootResolved.toLowerCase() : rootResolved) + path.sep;
-  if (!norm.startsWith(normRoot)) return false;
-  const rel = norm.slice(normRoot.length).replace(/\\/g, '/');
-  if (rel.startsWith('.git/') || rel.startsWith('.release-runs/')) return false;
-  return true;
-}
-
-function extractToolCallPaths(toolCall = {}) {
-  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput : {};
-  const paths = [];
-  for (const key of ['path', 'file_path', 'filePath', 'target_file', 'filename']) {
-    const val = String(rawInput[key] || '').trim();
-    if (val) paths.push(val);
-  }
-  if (Array.isArray(toolCall.locations)) {
-    for (const loc of toolCall.locations) {
-      if (!loc || typeof loc !== 'object') continue;
-      const p = String(loc.path || loc.uri || '').trim();
-      if (p) paths.push(p);
-    }
-  }
-  if (Array.isArray(toolCall.content)) {
-    for (const item of toolCall.content) {
-      if (!item || typeof item !== 'object') continue;
-      const p = String(item.path || item.uri || '').trim();
-      if (p) paths.push(p);
-    }
-  }
-  return Array.from(new Set(paths));
-}
-
-/**
- * Evaluate interactive ✨ AI Assistance (`/skill-run`) tool permissions:
- *  - `'safe'` (default): allows read-only tools/MCPs/git/report-scripts PLUS writing `.html`/`.json`
- *    files strictly inside `~/android-release-reports/` or `~/android-oce-reports/`.
- *  - `'allow_edits'` (opt-in drawer toggle): allows workspace file edits (checking `rawInput` AND
- *    ACP `toolCall.locations`), dev/test shell commands, and localhost `/unblock` calls, while
- *    STILL blocking raw MCP writes (`agency-*`) and direct edits to `.git/` or `.release-runs/`.
- */
-export function isSafeDrawerToolPermission(params, { allowEdits = false, workspaceRoot = '' } = {}) {
-  if (isReadOnlyToolPermission(params)) return true;
-
-  const toolCall = params?.toolCall && typeof params.toolCall === 'object' ? params.toolCall : {};
-  const kind = String(toolCall.kind || '').trim().toLowerCase();
-  const title = String(toolCall.title || '').trim();
-  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput : {};
-
-  // Never permit raw MCP writes (email, Teams, ADO pipeline approvals/PR writes, IcM mutations) directly from ACP
-  if (/^agency[_-]/i.test(title)) {
-    return false;
-  }
-
-  const targetPaths = extractToolCallPaths(toolCall);
-  const isFileWrite =
-    ['edit', 'write', 'create'].includes(kind) ||
-    /^(?:edit_file|create_file|write_file|replace_string|apply_patch)\b/i.test(title) ||
-    (/^(?:edit|create|write)\b/i.test(title) && (targetPaths.length > 0 || /^(?:edit|create|write)(?:\s+file)?$/i.test(title)));
-
-  if (isFileWrite) {
-    if (targetPaths.length > 0) {
-      if (targetPaths.every((p) => isReportOutputPathAllowed(p))) return true;
-      if (
-        allowEdits &&
-        targetPaths.every((p) => isReportOutputPathAllowed(p) || isSupervisedWorkspaceEditAllowed(p, workspaceRoot))
-      ) {
-        return true;
-      }
-      return false;
-    }
-    // Some ACP `session/request_permission` frames for `edit`/`create` omit `rawInput.path` and `locations`.
-    return Boolean(allowEdits);
-  }
-
-  if (kind === 'execute' || /\b(?:powershell|bash|shell|terminal|exec|run_command)\b/i.test(title)) {
-    if (allowEdits) return true;
-    const cmd = String(rawInput.command || rawInput.cmd || title || '').trim();
-    if (!cmd) return false;
-    if (UNSAFE_EXPANSION_OUTSIDE_SINGLE_QUOTES_RE.test(stripSingleQuoted(cmd))) return false;
-    if (UNSAFE_UNQUOTED_SHELL_META_RE.test(stripQuotedForShellScan(cmd))) return false;
-    return SAFE_REPORT_SCRIPT_RE.test(cmd);
-  }
-
-  return false;
-}
-
 /**
  * Persistent warm bridge to `agency copilot --acp`.
  * Keeps Agency's local HTTP MCP proxies and Copilot CLI warm across turns so
@@ -476,7 +360,6 @@ export class AgencyAcpBridge extends EventEmitter {
     this.pendingRpc = new Map();
     this.loadedSessions = new Set();
     this.readOnlySessions = new Set();
-    this.drawerSessionModes = new Map();
     this.sessionMcpSignatures = new Map();
     this.sessionListeners = new Map();
     this.liveMcpProxies = {};
@@ -540,7 +423,6 @@ export class AgencyAcpBridge extends EventEmitter {
     this.warmSessionPromise = null;
     this.loadedSessions.clear();
     this.readOnlySessions.clear();
-    this.drawerSessionModes.clear();
     this.sessionMcpSignatures.clear();
     if (this.child) {
       const proc = this.child;
@@ -642,7 +524,6 @@ export class AgencyAcpBridge extends EventEmitter {
         this.status = 'stopped';
         this.loadedSessions.clear();
         this.readOnlySessions.clear();
-        this.drawerSessionModes.clear();
         this.sessionMcpSignatures.clear();
         this.warmSessionPromise = null;
         for (const [, pending] of this.pendingRpc) {
@@ -750,15 +631,10 @@ export class AgencyAcpBridge extends EventEmitter {
    * Create a clean, isolated ACP session scoped to the requested MCP server IDs.
    * When `readOnly: true`, `session/request_permission` strictly enforces read-only tools.
    */
-  async createIsolatedSession(mcpIds = ['ado', 'icm'], { readOnly = false, permissionMode = null } = {}) {
+  async createIsolatedSession(mcpIds = ['ado', 'icm'], { readOnly = false } = {}) {
     const session = await this._createRawSession(mcpIds);
-    if (session?.sessionId) {
-      if (readOnly) {
-        this.readOnlySessions.add(session.sessionId);
-      }
-      if (permissionMode === 'safe' || permissionMode === 'allow_edits') {
-        this.drawerSessionModes.set(session.sessionId, permissionMode);
-      }
+    if (readOnly && session?.sessionId) {
+      this.readOnlySessions.add(session.sessionId);
     }
     return session;
   }
@@ -856,16 +732,12 @@ export class AgencyAcpBridge extends EventEmitter {
     modelId,
     mcpIds = null,
     readOnly = false,
-    permissionMode = null,
     idleTimeoutMs = 0,
     onEvent,
   }) {
     const activeSessionId = await this.ensureSessionLoaded(sessionId, mcpIds);
     if (readOnly && activeSessionId) {
       this.readOnlySessions.add(activeSessionId);
-    }
-    if (activeSessionId && (permissionMode === 'safe' || permissionMode === 'allow_edits')) {
-      this.drawerSessionModes.set(activeSessionId, permissionMode);
     }
     if (activeSessionId !== sessionId) {
       onEvent({ type: 'session_switched', sessionId: activeSessionId });
@@ -1019,10 +891,8 @@ export class AgencyAcpBridge extends EventEmitter {
       if (msg.method === 'session/request_permission') {
         const sid = msg.params?.sessionId;
         const isReadOnly = Boolean(sid && this.readOnlySessions.has(sid));
-        const drawerMode = sid ? this.drawerSessionModes.get(sid) || null : null;
-        const isScopedPolicy = isReadOnly || Boolean(drawerMode);
         const options = msg.params?.options || [];
-        const allowOpt = isScopedPolicy
+        const allowOpt = isReadOnly
           ? options.find((o) => o.kind === 'allow_once') || options.find((o) => o.kind === 'allow_always') || options[0]
           : options.find((o) => o.kind === 'allow_always') || options.find((o) => o.kind === 'allow_once') || options[0];
         const rejectOpt =
@@ -1031,12 +901,7 @@ export class AgencyAcpBridge extends EventEmitter {
           null;
         const permitted = isReadOnly
           ? isReadOnlyToolPermission(msg.params)
-          : drawerMode
-            ? isSafeDrawerToolPermission(msg.params, {
-                allowEdits: drawerMode === 'allow_edits',
-                workspaceRoot: this.getWorkspaceRoot(),
-              })
-            : Boolean(this.autoApprove);
+          : Boolean(this.autoApprove);
         if (permitted && allowOpt) {
           this._sendResponse(msg.id, {
             outcome: { outcome: 'selected', optionId: allowOpt.optionId },

@@ -208,6 +208,10 @@ def _call_mcp_tool_once(
             call_resp = _recv(2)
         except RuntimeError as exc:
             raise AgencyAmbiguousDeliveryError(str(exc)) from exc
+        if isinstance(call_resp, dict) and isinstance(call_resp.get("error"), dict):
+            err_obj = call_resp["error"]
+            if err_obj.get("code") == -32001 or "session not found" in str(err_obj.get("message") or "").lower():
+                raise _AgencyInitializeError(f"Agency MCP '{server}.{tool_name}' session dropped: {err_obj}")
         return _unwrap_mcp_result(server, tool_name, call_resp)
     finally:
         try:
