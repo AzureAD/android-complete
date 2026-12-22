@@ -1637,4 +1637,31 @@ test("JSON parsing and design validation fail closed on ambiguous repairs, arbit
     assert.equal(parsedFencedGoThanks.unparseable, false);
     assert.equal(parsedFencedGoThanks.verdict, "GO");
     assert.equal(parsedFencedGoThanks.pass, true);
+
+    // 44. Single-character truncated expected key (`{"v`) after an earlier fenced GO review fails closed
+    const fencedGoThenSingleCharTruncated = [
+        "```json",
+        '{"verdict":"GO","findings":[]}',
+        "```",
+        "",
+        "Final review:",
+        '{"v',
+    ].join("\n");
+    const parsedSingleCharTruncated = parseReviewOutput(fencedGoThenSingleCharTruncated);
+    assert.equal(parsedSingleCharTruncated.unparseable, true);
+    assert.equal(parsedSingleCharTruncated.verdict, "NO-GO");
+    assert.equal(parsedSingleCharTruncated.pass, false);
+
+    // 45. Missing opening or closing quote in single-line findings array fails closed for both raw and fenced JSON
+    for (const malformedFindings of [
+        '{"verdict":"GO","findings":["[suggestion] Minor",Token leak"]}',
+        '{"verdict":"GO","findings":["[suggestion] Minor, "Token leak"]}',
+    ]) {
+        for (const variant of [malformedFindings, `\`\`\`json\n${malformedFindings}\n\`\`\``]) {
+            const parsedMalformedArr = parseReviewOutput(variant);
+            assert.equal(parsedMalformedArr.unparseable, true, `expected unparseable for ${variant}`);
+            assert.equal(parsedMalformedArr.verdict, "NO-GO");
+            assert.equal(parsedMalformedArr.pass, false);
+        }
+    }
 });

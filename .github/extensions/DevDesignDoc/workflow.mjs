@@ -140,7 +140,7 @@ const REVIEW_UNAMBIGUOUS_TEXT_RE = buildMetadataKeyRegex(REVIEW_UNAMBIGUOUS_INLI
 const ANY_METADATA_TEXT_RE = buildMetadataKeyRegex(ALL_STRICT_METADATA_KEYS);
 
 function hasPartialExpectedKeyAtEnd(text, keys) {
-    const match = /(?:\{|,)\s*"([A-Za-z][A-Za-z0-9_]{1,40})$/.exec(text.trimEnd());
+    const match = /(?:\{|,)\s*"([A-Za-z][A-Za-z0-9_]{0,40})$/.exec(text.trimEnd());
     if (!match) return false;
     const prefix = match[1];
     return keys.some((key) => key.startsWith(prefix));
@@ -707,6 +707,9 @@ function repairJsonStrings(input) {
                     if (inlineBraceDepth === 0 && readObjectKeyAt(i) !== null) return null;
                 }
                 if (parent?.type === "[") {
+                    if (after === "," || /,[ \t]*$/.test(input.slice(0, i))) {
+                        return null;
+                    }
                     const gap = input.slice(i + 1, j);
                     if (gap.includes("\n") && j < n && isJsonValueStart(input[j])) {
                         return null;
@@ -1781,7 +1784,8 @@ export function parseReviewOutput(raw) {
                     }
                 } else {
                     const isSoleUnfenced = blocks.length === 0 && isShortNonHeadingText(beforeGlobal);
-                    const failKind = (isSoleUnfenced || isTrailingEnd || hasMarker || globalStart === 0) ? "review" : "review-inline";
+                    const isTruncatedAtEof = resolvedEnd === -1 && range.end === trimmed.length;
+                    const failKind = (isSoleUnfenced || isTrailingEnd || isTruncatedAtEof || hasMarker || globalStart === 0) ? "review" : "review-inline";
                     if (brokenPrefix || looksLikeExpectedMetadataText(rest, failKind) || hasMarker || (isSoleUnfenced && !isIllustrative && startsLikeJsonObject(rest))) {
                         return unparseableReview("Independent reviewer returned malformed or truncated JSON.", trimmed);
                     }
