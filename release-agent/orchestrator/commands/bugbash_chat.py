@@ -185,11 +185,14 @@ def _cmd_record_bugbash_chat_locked(args):
         "gate_preconditions": activate_chat.binding_preconditions(
             orch.context("bug_bash", "activate_chat", permit=permit), invite),
     }
+    ann = orch.annotate_step("bug_bash", "activate_chat", data=chat_data)
+    if ann.kind == "blocked":
+        print(f"Chat binding blocked: {ann.message}")
+        return 1
     res = orch.complete_step("bug_bash", "activate_chat", note)
     if res.kind == "blocked":
         print(f"Chat binding blocked: {res.message}")
         return 1
-    orch.annotate_step("bug_bash", "activate_chat", data=chat_data)
     C.save_state(orch.state, args.runs_root, args.release)
     C.emit(args.runs_root, args.release,
            f"[ok] activate_chat: {'owner-attested' if chat_link else 'native-connector-verified'} "

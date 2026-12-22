@@ -971,6 +971,9 @@ def test_record_bugbash_chat_stores_verified_id_and_marks_done(monkeypatch):
         again = _C.load_state(d, rid)
         assert again.is_done("bug_bash", "activate_chat")
         assert stored_chat_id(_context(again)) == cid
+        chat_step_data = again.get_step("bug_bash", "activate_chat").data
+        assert chat_step_data.get("gate_preconditions")
+        assert chat_step_data.get("confirmation_preconditions") == chat_step_data["gate_preconditions"]
 
         # Missing prerequisite state cannot record even a supplied syntactically valid ID.
         st2 = ReleaseState(release_id=rid, ccd="2026-08-13", ccd_source="confirmed")
