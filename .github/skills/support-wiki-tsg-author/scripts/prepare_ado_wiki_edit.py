@@ -56,7 +56,17 @@ def apply_operations(text, operations):
             new = LINE_ENDING.sub(lambda _: ending, new)
         if old == new:
             raise ValueError(f"Operation {index}: replacement does not change the anchor")
-        matches = sum(1 for _ in re.finditer(r"(?=" + re.escape(old) + r")", text))
+        spans = [
+            (match.start(), match.start() + len(old))
+            for match in re.finditer(r"(?=" + re.escape(old) + r")", text)
+        ]
+        for start, end in spans:
+            if ((start > 0 and text[start - 1] == "\r" and text[start] == "\n")
+                    or (end < len(text) and text[end - 1] == "\r" and text[end] == "\n")):
+                raise ValueError(
+                    f"Operation {index}: anchor match splits a CRLF line ending"
+                )
+        matches = len(spans)
         non_overlapping = text.count(old)
         if matches != non_overlapping:
             raise ValueError(
@@ -72,7 +82,20 @@ def apply_operations(text, operations):
     return text, counts
 
 
+def _format_diff_line(line, show_eol):
+    if line.endswith("\r\n"):
+        body, marker = line[:-2], "<CRLF>"
+    elif line.endswith("\r"):
+        body, marker = line[:-1], "<CR>"
+    elif line.endswith("\n"):
+        body, marker = line[:-1], "<LF>"
+    else:
+        return line + "\n\\ No newline at end of file\n"
+    return f"{body}{marker}\n" if show_eol else f"{body}\n"
+
+
 def diff_text(before, after, path):
+    show_eol = len(set(LINE_ENDING.findall(before)) | set(LINE_ENDING.findall(after))) > 1
     lines = difflib.unified_diff(
         before.splitlines(keepends=True),
         after.splitlines(keepends=True),
@@ -80,9 +103,10 @@ def diff_text(before, after, path):
         tofile=f"b{path}",
     )
     return "".join(
-        line.rstrip("\r\n") + "\n"
-        if line.endswith(("\r", "\n"))
-        else line + "\n\\ No newline at end of file\n"
+        _format_diff_line(
+            line,
+            show_eol=show_eol and line[:1] in {"-", "+"} and not line.startswith(("---", "+++")),
+        )
         for line in lines
     )
 

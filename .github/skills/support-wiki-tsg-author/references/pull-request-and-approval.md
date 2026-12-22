@@ -93,13 +93,15 @@ Present the exact proposed operations with:
 
 Obtain explicit confirmation before applying the draft to the repository,
 creating a branch, committing, pushing, creating/updating a PR, adding reviewers,
-or sending a notification. Default PR creation to **Draft (`isDraft=true`) with
-0 reviewers attached** (listing suggested optional team SMEs in the handoff
-message instead), unless the caller explicitly requests Ready-for-Review or
-explicitly asks to add specific optional SMEs. One confirmation may authorize
-the clearly enumerated batch; do not ask repeatedly for the same unchanged
-approved operations. Material scope, identity, target, or content changes
-require renewed confirmation.
+or sending a notification. Keep draft status and reviewer selection independent:
+default PR creation to **Draft (`--draft true` / `isDraft=true`)** unless the
+caller explicitly requests Ready-for-Review, and default to **0 reviewers
+attached** (listing suggested optional team SMEs in the handoff message instead)
+unless the caller explicitly asks to add specific optional SMEs (adding an
+optional SME keeps the PR in Draft unless Ready-for-Review was also explicitly
+requested). One confirmation may authorize the clearly enumerated batch; do not
+ask repeatedly for the same unchanged approved operations. Material scope,
+identity, target, or content changes require renewed confirmation.
 
 Drafting requests are prepare-only by default, even when the caller does not
 say so. They end with the session-local draft/patch, proposed PR text, reviewer
@@ -122,23 +124,28 @@ with the payload path, explicit organization, and `project`/`repositoryId` route
 parameters), using the exact source ref and `oldObjectId` as a compare-and-swap
 guard. Check the returned
 ref/commit, changed file blobs (exclude directory tree entries), and committed
-page blob ID against the manifest before opening a PR. Never reuse the payload
-against a different ref or base. For a checkout, push only the confirmed source
-branch and verify its remote tip and committed file scope.
+page blob ID against the manifest before opening a PR. Never reuse the payload against a different ref or base. For a checkout, prefer
+a clean worktree; if reusing an existing checkout, verify that the full
+`git diff --cached` matches only the approved preview before committing (so
+pre-staged unrelated changes are never committed), verify the outgoing commit
+diff against the pinned base before pushing, then push only the confirmed source
+branch and verify its remote tip.
 
 Before creating a PR, check for an existing PR for the source/target pair.
 After a timeout or ambiguous write, read back the branch/commit/PR state before
 retrying to avoid duplicate PRs. Stop on permission errors; do not bypass them.
 
-Read back the resulting PR URL, source/target, changed paths, work-item links,
-reviewer assignments, and applicable checks. Report not-yet-run or pending checks
-honestly. Never enable auto-complete, merge, bypass policies, cast an approval,
-or claim the article is published because the PR exists or merged.
+Read back the resulting PR URL, `isDraft` status, source/target, changed paths,
+work-item links, reviewer assignments, and applicable checks. Report not-yet-run
+or pending checks honestly. Never enable auto-complete, merge, bypass policies,
+cast an approval, or claim the article is published because the PR exists or
+merged.
 
 Record the target ref before and after the operation and confirm no submitted
 ref update targeted it. If the target advanced independently, report that rather
 than claiming it was unchanged. For `az repos pr create`, pass the explicit
-organization, project, repository, source and target; do not enable auto-complete.
+organization, project, repository, source, target, and `--draft true` (unless
+Ready-for-Review was explicitly requested); do not enable auto-complete.
 
 ## Close a demo PR
 

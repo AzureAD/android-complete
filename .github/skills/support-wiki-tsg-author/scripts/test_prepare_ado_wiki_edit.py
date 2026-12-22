@@ -89,6 +89,23 @@ class TestEncodingAndLineEndings(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected 1 non-overlapping matches, found 0"):
             helper.apply_operations(text, [{"old": "line1\nline2\n", "new": "x", "count": 1}])
 
+    def test_rejects_anchor_splitting_crlf_on_mixed_ending_page(self):
+        text = "First\r\nSecond\n"
+        with self.assertRaisesRegex(ValueError, "splits a CRLF line ending"):
+            helper.apply_operations(text, [{"old": "First\r", "new": "Updated\r", "count": 1}])
+        with self.assertRaisesRegex(ValueError, "splits a CRLF line ending"):
+            helper.apply_operations(text, [{"old": "\nSecond", "new": "\nUpdated", "count": 1}])
+
+    def test_diff_text_shows_line_ending_markers_when_separators_differ(self):
+        mixed_diff = helper.diff_text("First\r\nSecond\n", "First\nSecond\n", "/Guide.md")
+        self.assertIn("-First<CRLF>\n", mixed_diff)
+        self.assertIn("+First<LF>\n", mixed_diff)
+
+        uniform_diff = helper.diff_text("First\nSecond\n", "Updated\nSecond\n", "/Guide.md")
+        self.assertIn("-First\n", uniform_diff)
+        self.assertIn("+Updated\n", uniform_diff)
+        self.assertNotIn("<LF>", uniform_diff)
+
     def test_rejects_utf32_and_nul_bytes(self):
         with self.assertRaisesRegex(ValueError, "UTF-32"):
             helper.decode_source(codecs.BOM_UTF32_LE + "hi".encode("utf-32-le"))

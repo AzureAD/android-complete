@@ -82,9 +82,10 @@ Once the drafting prerequisites are met, return this preview without being asked
 2. **Draft:** session-local file path and a short summary of the change.
 3. **Proposed diff:** a scoped unified diff against the pinned base commit.
 4. **Proposed PR:** title, description, target branch, proposed source branch,
-   and draft/ready status (default to **Draft PR with 0 reviewers attached**
-   unless the caller explicitly requests Ready-for-Review or asks to add
-   specific optional SMEs).
+   and draft/ready status (keep draft and reviewer defaults independent: default
+   to **Draft** unless Ready-for-Review is explicitly requested, and default to
+   **0 reviewers attached** unless specific optional SMEs are explicitly
+   requested).
 5. **Reviewers:** a table of **suggested optional** reviewers based on team
    subject matter experts (citing the evidence for each), plus any visible
    repository policy notes or access/routing fallbacks. Only suggest SME
