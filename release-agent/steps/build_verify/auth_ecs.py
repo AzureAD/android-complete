@@ -30,6 +30,7 @@ NAME = 'Verify Authenticator ECS APK build'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "auth_build"
 
 
 @dataclass(frozen=True)

@@ -17,6 +17,7 @@ NAME = "Monitor Stages 1-3 (Version Resolution, Validation & Branch Setup)"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "sdk_hotfix"
 EVIDENCE = (
     OwnStepData(),
     PipelineScope(PipelineSlot.SDK_HOTFIX),

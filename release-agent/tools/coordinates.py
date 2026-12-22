@@ -131,6 +131,16 @@ class _Coords:
         org = p["org"]
         return {"org": self.org_url(org), "project": self.project(org), "def": p["def"]}
 
+    def pipeline_timing(self, key) -> dict:
+        """Per-pipeline runtime expectations `{avg_minutes, warn_minutes, stuck_minutes, normal_window}`."""
+        p = self._get("pipelines", key)
+        return {
+            "avg_minutes": int(p["avg_minutes"]),
+            "warn_minutes": int(p["warn_minutes"]),
+            "stuck_minutes": int(p["stuck_minutes"]),
+            "normal_window": str(p["normal_window"]),
+        }
+
     # -- repos --
     def repo(self, key) -> dict:
         """A repo with its org resolved: {org, project, name, ...extra ids}."""

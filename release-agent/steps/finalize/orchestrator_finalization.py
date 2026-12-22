@@ -16,6 +16,7 @@ NAME = "Monitor Release Orchestrator to 'Publish GitHub Release Notes'"
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "orchestrator"
 EVIDENCE = (OwnStepData(), PipelineScope(PipelineSlot.FINAL))
 
 STAGE_ID = "PublishGitHubReleaseNotes"

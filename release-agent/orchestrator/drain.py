@@ -662,6 +662,44 @@ def _is_long_running_in_flight(step_key: str) -> bool:
 
 PIPELINE_WARN_MINUTES = 120
 PIPELINE_STUCK_MINUTES = 240
+PIPELINE_NORMAL_WINDOW = "~60–90m"
+
+
+def _in_flight_thresholds(step_key: str) -> tuple[int, int, str]:
+    """Return `(warn_minutes, stuck_minutes, normal_window_label)` for an in-flight step.
+
+    Resolution order:
+      1. Step module's `PIPELINE` key -> `config/coordinates.yaml` `pipelines.<key>` timing
+      2. Optional step-module overrides (`IN_FLIGHT_WARN_MINUTES`, `IN_FLIGHT_STUCK_MINUTES`,
+         `IN_FLIGHT_NORMAL_WINDOW`)
+      3. Fallback defaults (`PIPELINE_WARN_MINUTES`, `PIPELINE_STUCK_MINUTES`, `PIPELINE_NORMAL_WINDOW`)
+         for non-pipeline in-flight steps.
+    """
+    warn_min = PIPELINE_WARN_MINUTES
+    stuck_min = PIPELINE_STUCK_MINUTES
+    normal_window = PIPELINE_NORMAL_WINDOW
+    if isinstance(step_key, str) and "." in step_key:
+        import steps as steps_pkg
+        phase_id, _, step_id = step_key.partition(".")
+        mod = steps_pkg.get_step(phase_id, step_id)
+        if mod is not None:
+            pipe_key = getattr(mod, "PIPELINE", None)
+            if isinstance(pipe_key, str) and pipe_key.strip():
+                from tools.coordinates import coords
+                timing = coords.pipeline_timing(pipe_key.strip())
+                warn_min = timing["warn_minutes"]
+                stuck_min = timing["stuck_minutes"]
+                normal_window = timing["normal_window"]
+            mod_warn = getattr(mod, "IN_FLIGHT_WARN_MINUTES", None)
+            mod_stuck = getattr(mod, "IN_FLIGHT_STUCK_MINUTES", None)
+            mod_window = getattr(mod, "IN_FLIGHT_NORMAL_WINDOW", None)
+            if isinstance(mod_warn, (int, float)) and mod_warn > 0:
+                warn_min = int(mod_warn)
+            if isinstance(mod_stuck, (int, float)) and mod_stuck > 0:
+                stuck_min = int(mod_stuck)
+            if isinstance(mod_window, str) and mod_window.strip():
+                normal_window = mod_window.strip()
+    return warn_min, stuck_min, normal_window
 
 
 def detect_in_flight_stall(
@@ -676,15 +714,16 @@ def detect_in_flight_stall(
     Shared by both `drain.py` (Owner CTA alerts) and `board_view.py` (Release Console UI)
     so emails and on-screen warnings always stay in lockstep:
       - Stuck ADO Checkpoint/Approval (`pipeline_health.stuck_checkpoints`) -> immediate `stuck`
-      - Elapsed >= 240m (4h) -> `stuck`
+      - Elapsed >= stuck threshold (default 240m / 4h, overridable per step) -> `stuck`
       - Already-failed job inside running build (`pipeline_health.failed_jobs`) -> `warning`
-      - Elapsed >= 120m (2h) -> `warning`
+      - Elapsed >= warn threshold (default 120m / 2h, overridable per step) -> `warning`
     """
     if rec is None or getattr(rec, "status", None) != "in_flight":
         return None
     if _is_long_running_in_flight(step_key):
         return None
 
+    warn_min, stuck_min, normal_window = _in_flight_thresholds(step_key)
     data = rec.data if isinstance(getattr(rec, "data", None), dict) else {}
     since = data.get("in_flight_since") or getattr(rec, "started_at", None)
     wait_min = (
@@ -721,23 +760,24 @@ def detect_in_flight_stall(
             "The run will end as failed unless you retry the failed job(s) in Azure DevOps."
         )
 
-    if wait_min >= PIPELINE_STUCK_MINUTES:
+    if wait_min >= stuck_min:
         severity = "stuck"
         dur_txt = _format_duration_minutes(wait_min)
+        stuck_txt = _format_duration_minutes(stuck_min)
         if not headline:
-            headline = f"Pipeline appears stuck — waiting {dur_txt} (4h+ stall threshold)"
+            headline = f"Pipeline appears stuck — waiting {dur_txt} ({stuck_txt}+ stall threshold)"
         reasons.append(
-            f"This pipeline step has been waiting for {dur_txt} (normal build time is ~60–90m). "
+            f"This pipeline step has been waiting for {dur_txt} (normal build time is {normal_window}). "
             "Check Azure DevOps for pending approvals, agent pool queues, or hung tasks."
         )
-    elif wait_min >= PIPELINE_WARN_MINUTES:
+    elif wait_min >= warn_min:
         if severity is None:
             severity = "warning"
         dur_txt = _format_duration_minutes(wait_min)
         if not headline:
             headline = f"Pipeline running longer than normal ({dur_txt})"
         reasons.append(
-            f"Waiting for {dur_txt} (normal build time is ~60–90m). Inspect the build timeline in Azure DevOps to confirm it is making progress."
+            f"Waiting for {dur_txt} (normal build time is {normal_window}). Inspect the build timeline in Azure DevOps to confirm it is making progress."
         )
 
     if severity is None:
@@ -779,13 +819,17 @@ def _actionable_waiting_items(waiting: dict[str, Any]) -> list[dict[str, Any]]:
             })
         elif (
             item["category"] == "in_flight"
-            and (item.get("waiting_minutes") or 0) >= PIPELINE_STUCK_MINUTES
             and not _is_long_running_in_flight(item.get("step", ""))
+            and (item.get("waiting_minutes") or 0) >= _in_flight_thresholds(item.get("step", ""))[1]
         ):
+            _, stuck_min, _ = _in_flight_thresholds(item.get("step", ""))
             out.append({
                 **item,
                 "category": "blocked",
-                "reason": f"In-flight for {item['waiting_minutes']}m (4h+ stall threshold): {item['reason']}",
+                "reason": (
+                    f"In-flight for {item['waiting_minutes']}m "
+                    f"({_format_duration_minutes(stuck_min)}+ stall threshold): {item['reason']}"
+                ),
             })
     return out
 

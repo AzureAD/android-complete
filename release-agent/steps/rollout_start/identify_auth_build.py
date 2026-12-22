@@ -23,6 +23,7 @@ NAME = "Identify final Authenticator build & release run"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "auth_release_app"
 EVIDENCE = (PipelineScope(PipelineSlot.FINAL_AUTH),)
 POLL_IN_MIN = 15
 

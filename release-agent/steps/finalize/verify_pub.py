@@ -44,6 +44,7 @@ NAME = 'Verify Maven Central publication (Common4j + Common + MSAL)'
 REQUIRED_TOOLS = ()
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "orchestrator"
 
 PUBLISH_STAGE_ID = "PublishExternal"
 PUBLISH_STAGE_NAME = "Publish to Maven Central"

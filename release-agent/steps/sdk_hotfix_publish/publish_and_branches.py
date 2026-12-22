@@ -17,6 +17,7 @@ NAME = "Monitor Stages 5-9 (Publish Internal, Maven Central & Integration Branch
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "sdk_hotfix"
 EVIDENCE = (OwnStepData(),)
 
 # Stages that may legitimately complete with result 'skipped' depending on parameters

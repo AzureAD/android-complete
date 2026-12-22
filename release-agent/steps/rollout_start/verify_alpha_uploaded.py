@@ -26,6 +26,7 @@ NAME = "Verify Alpha APK upload succeeded"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "auth_signoff"
 EVIDENCE = (OwnStepData(),)
 
 STAGE_ID = P.AUTH_ALPHA_STAGE_ID

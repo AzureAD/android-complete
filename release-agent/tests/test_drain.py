@@ -1042,6 +1042,60 @@ def test_in_flight_pipeline_stuck_checkpoint_and_failed_job_detection(tmp_path):
     assert D.detect_in_flight_stall("monitor.bake_prod_5", rec_bake, now_utc) is None
 
 
+def test_mrwp_per_step_in_flight_thresholds():
+    """Every pipeline in config/coordinates.yaml declares explicit avg/warn/stuck runtimes,
+    and pipeline-backed steps inherit their exact pipeline's thresholds."""
+    from datetime import datetime, timezone
+    from tools.coordinates import coords
+
+    # 1. Every pipeline in coordinates.yaml must define valid avg < warn < stuck + normal_window.
+    for pipe_key in coords._d["pipelines"]:
+        t = coords.pipeline_timing(pipe_key)
+        assert 0 < t["avg_minutes"] < t["warn_minutes"] < t["stuck_minutes"], pipe_key
+        assert t["normal_window"].strip(), pipe_key
+
+    now_utc = datetime(2026, 12, 21, 18, 0, tzinfo=timezone.utc)
+    rec = StepState(status="in_flight", data={"in_flight_since": "2026-12-21T12:00:00+00:00"})
+
+    # 2. Verify representative steps across distinct pipelines use their own timing (not a global default).
+    cases = [
+        ("build_verify.mrwp_ecs", 480, 600, "~6–8h"),
+        ("build_verify.mrwp_local", 480, 600, "~6–8h"),
+        ("sdk_hotfix_rc.mrwp_ecs", 480, 600, "~6–8h"),
+        ("sdk_hotfix_rc.mrwp_local", 480, 600, "~6–8h"),
+        ("build_verify.auth_ecs", 210, 360, "~90–180m"),
+        ("build_verify.auth_ecs_ui", 120, 240, "~45–90m"),
+        ("rollout_start.identify_auth_build", 150, 240, "~75–115m"),
+        ("rollout_start.verify_alpha_uploaded", 30, 60, "~2–10m"),
+        ("ccd.localization_pr", 30, 60, "~10–15m"),
+    ]
+    for step_key, warn_min, stuck_min, window in cases:
+        assert D.detect_in_flight_stall(step_key, rec, now_utc, waiting_minutes=warn_min - 1) is None
+        warn = D.detect_in_flight_stall(step_key, rec, now_utc, waiting_minutes=warn_min)
+        assert warn is not None and warn["severity"] == "warning", step_key
+        assert window in warn["detail"], step_key
+
+        stuck = D.detect_in_flight_stall(step_key, rec, now_utc, waiting_minutes=stuck_min)
+        assert stuck is not None and stuck["severity"] == "stuck", step_key
+        act = D._actionable_waiting_items({
+            "items": [{"step": step_key, "category": "in_flight", "waiting_minutes": stuck_min, "reason": "running"}]
+        })
+        assert len(act) == 1 and act[0]["category"] == "blocked", step_key
+
+    # 3. Immediate alerts on failed jobs still fire at 1h even on 6-8h MRWP runs.
+    rec_fail = StepState(
+        status="in_flight",
+        data={
+            "in_flight_since": "2026-12-21T17:00:00+00:00",
+            "pipeline_health": {"failed_jobs": [{"name": "Generate Authenticator Apk"}]},
+        },
+    )
+    fj_alert = D.detect_in_flight_stall("build_verify.mrwp_local", rec_fail, now_utc, waiting_minutes=60)
+    assert fj_alert is not None and fj_alert["severity"] == "warning"
+    assert "Generate Authenticator Apk" in fj_alert["headline"]
+
+
+
 
 
 

@@ -33,6 +33,7 @@ NAME = 'Verify Authenticator ECS UI tests'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "auth_test"
 
 
 @dataclass(frozen=True)

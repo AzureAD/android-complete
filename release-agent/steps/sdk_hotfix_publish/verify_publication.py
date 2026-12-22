@@ -17,6 +17,7 @@ NAME = "Verify GitHub releases & Maven Central publication"
 REQUIRED_TOOLS = ("az",)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "sdk_hotfix"
 EVIDENCE = (OwnStepData(),)
 
 # Maven Central artifacts keyed by which patched SDK component triggers them.

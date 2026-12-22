@@ -80,17 +80,19 @@ monitoring:
     client_email: "authenticator-releasemonitor@api-project-233986630110.iam.gserviceaccount.com"
     key_vault_kid: "https://mobilebuildvault.vault.azure.net/keys/GooglePlay-ReleaseMonitor-ReadOnly-SA/84eab61f9e2a4050967a319b47211b29"
 
-# Pipeline definition ids, each tagged with the org it lives in.
+# Pipeline definition ids + empirical runtime expectations, each tagged with the org it lives in.
+# `avg_minutes` / `warn_minutes` / `stuck_minutes` / `normal_window` drive per-pipeline in-flight
+# stall detection in `orchestrator/drain.py` (never generalize a single timeout across pipelines).
 pipelines:
-  checker:      { org: engineering, def: 3155 }     # Code Complete Calendar Checker (fires the release on the CCD)
-  orchestrator: { org: engineering, def: 2828 }     # Release Orchestrator (the spine)
-  sdk_hotfix:   { org: engineering, def: 3033 }     # Hot fix — SDK hotfix pipeline (Broker / MSAL / Common)
-  mrwp:         { org: engineering, def: 2519 }      # Monthly Release Work Pipeline (RC testing; ECS + Local)
-  auth_build:   { org: one,         def: 475778 }    # AndroidBuildBroker1ES — RC auth-app build (ECS + Local flavors)
-  auth_test:    { org: one,         def: 444678 }    # Authenticator Post-Build UI Tests (completion-triggered by the build)
-  auth_release_app: { org: one,     def: 355246 }    # AndroidBuild-1ES — official Play Store release-branch APK build
-  auth_signoff: { org: one,         def: 397224 }    # AndroidBuildRelease — Play Store release & rollout pipeline (consumes 355246)
-  localization: { org: one,         def: 405133 }    # OneLocBuild localization pipeline
+  checker:          { org: engineering, def: 3155,   avg_minutes: 5,   warn_minutes: 15,  stuck_minutes: 30,  normal_window: "~1–5m" }    # Code Complete Calendar Checker (fires the release on the CCD)
+  orchestrator:     { org: engineering, def: 2828,   avg_minutes: 60,  warn_minutes: 120, stuck_minutes: 240, normal_window: "~30–90m" }  # Release Orchestrator (active stage execution)
+  sdk_hotfix:       { org: engineering, def: 3033,   avg_minutes: 60,  warn_minutes: 120, stuck_minutes: 240, normal_window: "~30–90m" }  # Hot fix — SDK hotfix pipeline (Broker / MSAL / Common)
+  mrwp:             { org: engineering, def: 2519,   avg_minutes: 420, warn_minutes: 480, stuck_minutes: 600, normal_window: "~6–8h" }    # Monthly Release Work Pipeline (RC testing; ECS + Local)
+  auth_build:       { org: one,         def: 475778, avg_minutes: 120, warn_minutes: 210, stuck_minutes: 360, normal_window: "~90–180m" } # AndroidBuildBroker1ES — RC auth-app build (ECS + Local flavors)
+  auth_test:        { org: one,         def: 444678, avg_minutes: 60,  warn_minutes: 120, stuck_minutes: 240, normal_window: "~45–90m" }  # Authenticator Post-Build UI Tests (completion-triggered by the build)
+  auth_release_app: { org: one,         def: 355246, avg_minutes: 90,  warn_minutes: 150, stuck_minutes: 240, normal_window: "~75–115m" } # AndroidBuild-1ES — official Play Store release-branch APK build
+  auth_signoff:     { org: one,         def: 397224, avg_minutes: 5,   warn_minutes: 30,  stuck_minutes: 60,  normal_window: "~2–10m" }   # AndroidBuildRelease — Play Store release & rollout pipeline (consumes 355246)
+  localization:     { org: one,         def: 405133, avg_minutes: 12,  warn_minutes: 30,  stuck_minutes: 60,  normal_window: "~10–15m" }  # OneLocBuild localization pipeline
 
 # Git repositories referenced by name/id/GUID.
 repos:

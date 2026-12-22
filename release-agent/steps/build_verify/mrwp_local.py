@@ -23,6 +23,7 @@ NAME = 'Verify MRWP (Local) ran to completion + tests'
 REQUIRED_TOOLS = ('az',)
 EFFECT_MODE = "read_only"
 RECHECK_WHEN_BLOCKED = True
+PIPELINE = "mrwp"
 
 
 @dataclass(frozen=True)
