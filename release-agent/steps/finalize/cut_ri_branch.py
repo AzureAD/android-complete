@@ -41,12 +41,22 @@ def prepare_effect(context: StepContext):
     token = release_branch[len("release/"):]
     working_branch = f"working-release/{token}"
     ri_branch = f"release-integration/{token}"
+    hf = getattr(context.release, "hotfix", None) or {}
+    source_branch = str(hf.get("source_branch") or "").strip().removeprefix("refs/heads/")
+    try:
+        cut_data = thaw(context.evidence.step("hotfix_prep", "cut_branches").data) or {}
+    except Exception:  # noqa: BLE001
+        cut_data = {}
+    direct_release_branch = bool(cut_data.get("defer_release_branch") or source_branch == "working")
+    source_commit = str(cut_data.get("source_commit") or "").strip().lower() or None
     dry_run = str(context.input("dry_run", "")).lower() in ("1", "true", "yes")
     return {
         "release": context.release.release_id,
         "release_branch": release_branch,
         "working_branch": working_branch,
         "ri_branch": ri_branch,
+        "direct_release_branch": direct_release_branch,
+        "source_commit": source_commit,
         "dry_run": dry_run,
     }
 
@@ -73,8 +83,11 @@ def _apply_branch_cut(context: StepContext):
     execution = context.effect.execution
     op_key = str(execution.get("operation_key") or "")
     target = thaw(execution.get("effect_input")) or {}
+    release_branch = str(target.get("release_branch") or "")
     working_branch = str(target["working_branch"])
     ri_branch = str(target["ri_branch"])
+    direct_release_branch = bool(target.get("direct_release_branch"))
+    source_commit = str(target.get("source_commit") or "").strip().lower() or None
     dry_run = bool(target.get("dry_run"))
 
     phase_id, _, step_id = (context.step_key or f"finalize.{ID}").partition(".")
@@ -82,7 +95,8 @@ def _apply_branch_cut(context: StepContext):
     creation = step_data.get("creation") if isinstance(step_data.get("creation"), dict) else {}
     recovering_own = bool(creation and creation.get("operation_key") == op_key)
 
-    ok, refs, detail = _inspect_refs(context, [working_branch, ri_branch])
+    refs_to_inspect = [working_branch, release_branch, ri_branch] if direct_release_branch else [working_branch, ri_branch]
+    ok, refs, detail = _inspect_refs(context, refs_to_inspect)
     if not ok:
         hint = " — run `az login`" if str(detail).startswith("AUTH") else ""
         return Blocked(f"cut_ri_branch: could not inspect Authenticator branch refs ({detail}){hint}.")
@@ -91,90 +105,137 @@ def _apply_branch_cut(context: StepContext):
     if not working_sha:
         return Blocked(f"cut_ri_branch: working branch '{working_branch}' does not exist in {_REPO['name']}.")
 
-    existing_ri = refs.get(ri_branch)
-    if not recovering_own and existing_ri:
+    integration_needed = (
+        True
+        if not direct_release_branch
+        else (not source_commit or working_sha.lower() != source_commit)
+    )
+    desired_branches = (
+        ([release_branch, ri_branch] if integration_needed else [release_branch])
+        if direct_release_branch
+        else [ri_branch]
+    )
+
+    existing_conflicts = []
+    conflict_links = []
+    for br in desired_branches:
+        cur = refs.get(br)
+        if not recovering_own and cur:
+            existing_conflicts.append(f"`{br}` (at {cur[:8]})")
+            conflict_links.append({"name": br, "url": P.auth_branch_url(br)})
+    if existing_conflicts:
         return Blocked(
-            f"cut_ri_branch: integration branch `{ri_branch}` already exists in {_REPO['name']} "
-            f"(at {existing_ri[:8]}). Refusing to overwrite or silently reuse a pre-existing RI branch.",
-            links=[{"name": ri_branch, "url": P.auth_branch_url(ri_branch)}],
+            f"cut_ri_branch: target branch(es) already exist in {_REPO['name']}: "
+            f"{', '.join(existing_conflicts)}. Refusing to overwrite or silently reuse pre-existing branches.",
+            links=conflict_links,
         )
 
-    links = [
-        {"name": ri_branch, "url": P.auth_branch_url(ri_branch)},
+    links = [{"name": br, "url": P.auth_branch_url(br)} for br in desired_branches] + [
         {"name": working_branch, "url": P.auth_branch_url(working_branch, commit=working_sha)},
     ]
 
     if dry_run:
+        dry_data = {
+            **step_data,
+            "working_branch": working_branch,
+            "working_commit": working_sha,
+            "ri_branch": ri_branch if integration_needed else None,
+            "dry_run": True,
+        }
+        if direct_release_branch:
+            dry_data.update({
+                "direct_release_branch": True,
+                "release_branch": release_branch,
+                "release_commit": working_sha,
+                "integration_needed": integration_needed,
+            })
         return Done(
-            f"[dry-run] Would cut `{ri_branch}` from `{working_branch}` ({working_sha[:8]}).",
+            f"[dry-run] Would cut {', '.join(f'`{b}`' for b in desired_branches)} "
+            f"from `{working_branch}` ({working_sha[:8]}).",
             links=links,
-            updates=(StepData({
-                **step_data,
-                "working_branch": working_branch,
-                "working_commit": working_sha,
-                "ri_branch": ri_branch,
-                "dry_run": True,
-            }),),
+            updates=(StepData(dry_data),),
         )
 
     expected_sha = str(creation.get("working_commit") or working_sha).lower() if recovering_own else working_sha.lower()
-    if existing_ri:
-        if existing_ri.lower() != expected_sha:
-            return Blocked(
-                f"cut_ri_branch: during recovery, `{ri_branch}` points to {existing_ri[:8]} instead of "
-                f"expected commit {expected_sha[:8]}. Resolve manually before proceeding.",
-                links=links,
-            )
-    else:
+    to_create: list[str] = []
+    for br in desired_branches:
+        cur = refs.get(br)
+        if cur:
+            if cur.lower() != expected_sha:
+                return Blocked(
+                    f"cut_ri_branch: during recovery, `{br}` points to {cur[:8]} instead of "
+                    f"expected commit {expected_sha[:8]}. Resolve manually before proceeding.",
+                    links=links,
+                )
+        else:
+            to_create.append(br)
+
+    if to_create:
         from orchestrator import environment as env_mod
         if not env_mod.allow_prod_writes_in_test():
             prof_name = env_mod.active_profile_name()
             return Blocked(
                 f"cut_ri_branch: active_profile is '{prof_name}' — refusing to create production "
-                f"RI branch `{ri_branch}` in {_REPO['name']}. Switch to `prod` profile, set step "
+                f"branch(es) `{', '.join(to_create)}` in {_REPO['name']}. Switch to `prod` profile, set step "
                 "`dry_run: true`, or set `allow_prod_writes_in_test: true` in `environment.local.yaml`.",
                 links=links,
             )
 
-        context.effect.commit.commit(StepData({
+        pre_data = {
             **step_data,
             "creation": {
                 "operation_key": op_key,
                 "status": "creating",
                 "working_branch": working_branch,
                 "working_commit": expected_sha,
-                "branches": [ri_branch],
+                "branches": list(to_create),
             },
             "working_branch": working_branch,
             "working_commit": expected_sha,
-            "ri_branch": ri_branch,
-        }))
+            "ri_branch": ri_branch if integration_needed else None,
+        }
+        if direct_release_branch:
+            pre_data.update({
+                "direct_release_branch": True,
+                "release_branch": release_branch,
+                "release_commit": expected_sha,
+                "integration_needed": integration_needed,
+            })
+        context.effect.commit.commit(StepData(pre_data))
 
         ok_create, _res, create_detail = context.effect.services.create_auth_branch_refs(
-            [ri_branch], expected_sha
+            to_create, expected_sha
         )
         if not ok_create:
             return Blocked(
-                f"cut_ri_branch: failed to create `{ri_branch}` at {expected_sha[:8]} ({create_detail}).",
+                f"cut_ri_branch: failed to create `{', '.join(to_create)}` at {expected_sha[:8]} ({create_detail}).",
                 links=links,
             )
 
-    return Done(
-        f"Cut `{ri_branch}` from `{working_branch}` ({expected_sha[:8]}).",
-        links=links,
-        updates=(StepData({
-            **step_data,
-            "creation": {
-                "operation_key": op_key,
-                "status": "created",
-                "working_branch": working_branch,
-                "working_commit": expected_sha,
-                "branches": [ri_branch],
-            },
+    final_data = {
+        **step_data,
+        "creation": {
+            "operation_key": op_key,
+            "status": "created",
             "working_branch": working_branch,
             "working_commit": expected_sha,
-            "ri_branch": ri_branch,
-        }),),
+            "branches": list(desired_branches),
+        },
+        "working_branch": working_branch,
+        "working_commit": expected_sha,
+        "ri_branch": ri_branch if integration_needed else None,
+    }
+    if direct_release_branch:
+        final_data.update({
+            "direct_release_branch": True,
+            "release_branch": release_branch,
+            "release_commit": expected_sha,
+            "integration_needed": integration_needed,
+        })
+    return Done(
+        f"Cut {', '.join(f'`{b}`' for b in desired_branches)} from `{working_branch}` ({expected_sha[:8]}).",
+        links=links,
+        updates=(StepData(final_data),),
     )
 
 

@@ -15,6 +15,14 @@ def build(context: StepContext):
     rel_branch = (getattr(context.release, "versions", None) or {}).get("authenticator") or "release/YYYY/MM/DD"
     working_branch = rel_branch if rel_branch.startswith("working-") else f"working-{rel_branch}"
     targets = list(getattr(context.release, "targets", None) or ())
+    hf = getattr(context.release, "hotfix", None) or {}
+    source_branch = str(hf.get("source_branch") or "").strip().removeprefix("refs/heads/")
+    if source_branch == "working":
+        return NeedsHuman(
+            f"`{working_branch}` was cut from mainline `working`. Land any release-only tweaks onto "
+            f"`{working_branch}` if needed, or mark this step done immediately to trigger RC validation "
+            f"(`{rel_branch}` will be cut automatically after RC validation passes)."
+        )
     if "sdk" in targets:
         return NeedsHuman(
             f"Hotfix SDK versions are already updated in `PhoneFactor/gradle.properties` on `{working_branch}`. "

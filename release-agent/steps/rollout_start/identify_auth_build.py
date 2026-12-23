@@ -142,12 +142,24 @@ def build(context: StepContext):
 
     links: list[dict[str, str]] = []
 
-    # Artifact 1: Merged Authenticator Freeze PR (`working-release/* -> release/*`)
+    # Artifact 1: Merged Authenticator Freeze PR (`working-release/* -> release/*`),
+    # or direct release-branch cut commit (when released from mainline `working`).
     # Skip when the release owner explicitly pinned `build_id` via step rerun parameters.
     pr_info = None
     merge_commit = None
     merged_at = None
-    if param_bid is None:
+    direct_release_commit = None
+    try:
+        cut_ri = context.evidence.step("finalize", "cut_ri_branch")
+        cut_ri_data = thaw(cut_ri.data) if cut_ri and cut_ri.data else {}
+    except Exception:  # noqa: BLE001
+        cut_ri_data = {}
+    if isinstance(cut_ri_data, Mapping) and cut_ri_data.get("direct_release_branch"):
+        direct_release_commit = str(cut_ri_data.get("release_commit") or "").strip() or None
+
+    if param_bid is None and direct_release_commit:
+        merge_commit = direct_release_commit
+    elif param_bid is None:
         ok_pr, pr_info, pr_detail = _resolve_freeze_pr(context, branch, build_only_injected=build_only_injected)
         if not ok_pr:
             return Blocked(
@@ -200,6 +212,14 @@ def build(context: StepContext):
             links=links,
         )
     if not info:
+        if direct_release_commit:
+            return InProgress(
+                f"identify_auth_build: [1/3] Release branch `{branch}` cut directly at {direct_release_commit[:10]}; "
+                f"[2/3] waiting for AndroidBuild-1ES ({AUTH_RELEASE_APP_DEF}) CI build to start on "
+                f"{branch or 'the release branch'}.",
+                poll_in_min=POLL_IN_MIN,
+                links=links,
+            )
         if isinstance(pr_info, Mapping):
             sha_note = f" (commit {merge_commit[:10]})" if merge_commit else ""
             return InProgress(

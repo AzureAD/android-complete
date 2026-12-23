@@ -1008,6 +1008,182 @@ def test_trigger_auth_rc_build_adopts_existing_run_and_console_rerun_fences_acti
     assert ui_queued == []  # ZERO ADO builds queued when downstream invalidation is blocked!
 
 
+def test_working_branch_auth_release_defers_release_branch_and_skips_zero_diff_prs(monkeypatch):
+    """Releasing Authenticator directly from mainline `working`:
+    1. `cut_branches` cuts ONLY `working-release/YYYY/MM/DD` (deferring `release/YYYY/MM/DD`),
+    2. `commit_changes` + `trigger_rc_build` allow RC validation with no extra cherry-pick,
+    3. `cut_ri_branch` cuts `release/YYYY/MM/DD` directly at validated `working-release/*` SHA
+       (and skips `release-integration/*` when `working_sha == source_commit`),
+    4. `integ_prs` + `integ_prs_merged` complete cleanly with 0 PRs,
+    5. `identify_auth_build` matches `355246` directly against `release_commit` (polling while pending)."""
+    from orchestrator import environment as env_mod
+    from steps.finalize import integ_prs as IP, integ_prs_merged as IPM
+    from steps.hotfix_prep import commit_changes as CC, trigger_rc_build as TRB
+    from steps.rollout_start import identify_auth_build as IAB
+
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
+
+    created_batches: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(
+        P,
+        "create_auth_branch_refs",
+        lambda branches, sha, **_kw: (created_batches.append((list(branches), sha)) or (True, {"branches": branches}, "")),
+    )
+
+    st = _signed_hotfix_state(source_branch="working")
+    src_sha = "a" * 40
+    orch = Orchestrator(
+        CONFIG,
+        st,
+        as_of=date(2026, 12, 16),
+        step_defaults={
+            "hotfix_prep.cut_branches": {"source_commit": src_sha, "existing_branches": {}},
+        },
+    )
+
+    # 1. cut_branches cuts ONLY working-release/2026/12/16 (does NOT prematurely cut release/*)
+    act = orch.run_task("hotfix_prep", "cut_branches")
+    assert act.kind == "ran" and st.get_step("hotfix_prep", "cut_branches").status == "done"
+    assert created_batches == [(["working-release/2026/12/16"], src_sha)]
+    assert st.versions["authenticator"] == "release/2026/12/16"
+    assert st.get_step("hotfix_prep", "cut_branches").data["defer_release_branch"] is True
+
+    # 2. commit_changes reflects mainline working guidance; trigger_rc_build accepts missing release/*
+    cc_out = CC.build(orch.context("hotfix_prep", "commit_changes"))
+    assert "mainline `working`" in cc_out.prompt
+    st.set_step("hotfix_prep", "commit_changes", StepState(status="done"))
+
+    orch_rc = Orchestrator(
+        CONFIG,
+        st,
+        as_of=date(2026, 12, 16),
+        step_defaults={
+            "hotfix_prep.trigger_rc_build": {
+                "release_commit": "",
+                "working_commit": src_sha,
+            }
+        },
+    )
+    ok_plan, plan, detail, _links = TRB.inspect_plan(orch_rc.context("hotfix_prep", "trigger_rc_build"))
+    assert ok_plan is True, detail
+    assert plan["working_branch"] == "working-release/2026/12/16"
+    assert plan["working_commit"] == src_sha
+
+    # Advance through build_verify (including approved rc_report_gate decision)
+    st.set_step("hotfix_prep", "trigger_rc_build", StepState(status="done"))
+    for sid in ("auth_ecs", "telemetry_verify", "auth_ecs_ui", "rc_report_generate", "rc_report_notify", "rc_report_gate"):
+        st.set_step("build_verify", sid, StepState(status="done"))
+    st.gate_decisions.append({
+        "step": "build_verify.rc_report_gate",
+        "decision": "approved",
+        "at": "2026-12-16T12:00:00+00:00",
+        "by": "owner@microsoft.com",
+    })
+
+    # 3. cut_ri_branch with NO RC-only commits (working_sha == src_sha): cuts ONLY release/*, skips RI
+    created_batches.clear()
+    orch_fin = Orchestrator(
+        CONFIG,
+        st,
+        as_of=date(2026, 12, 16),
+        step_defaults={
+            "finalize.cut_ri_branch": {"working_commit": src_sha, "existing_branches": {}},
+        },
+    )
+    fin_act = orch_fin.run_task("finalize", "cut_ri_branch")
+    assert fin_act.kind == "ran" and st.get_step("finalize", "cut_ri_branch").status == "done"
+    assert created_batches == [(["release/2026/12/16"], src_sha)]
+    cut_ri_data = st.get_step("finalize", "cut_ri_branch").data
+    assert cut_ri_data["direct_release_branch"] is True
+    assert cut_ri_data["release_commit"] == src_sha
+    assert cut_ri_data["integration_needed"] is False
+
+    # 4. integ_prs and integ_prs_merged complete cleanly with 0 PRs
+    ip_out = IP.build(orch_fin.context("finalize", "integ_prs"))
+    assert ip_out.__class__.__name__ == "Done"
+    assert "No freeze or integration PRs needed" in ip_out.note
+    st.set_step("finalize", "integ_prs", StepState(status="done"))
+
+    ipm_out = IPM.build(orch_fin.context("finalize", "integ_prs_merged"))
+    assert ipm_out.__class__.__name__ == "Done"
+    st.set_step("finalize", "integ_prs_merged", StepState(status="done"))
+
+    # 5. identify_auth_build skips Freeze PR lookup, polls while 355246 hasn't started, then matches release_commit
+    seen_commits: list[str | None] = []
+    monkeypatch.setattr(
+        P,
+        "find_auth_freeze_pr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not look up Freeze PR")),
+    )
+    monkeypatch.setattr(
+        P,
+        "find_final_auth_build",
+        lambda br, commit=None, **_kw: (seen_commits.append(commit) or (True, None, "waiting")),
+    )
+    iab_wait = IAB.build(orch_fin.context("rollout_start", "identify_auth_build"))
+    assert iab_wait.__class__.__name__ == "InProgress"
+    assert seen_commits == [src_sha]
+
+
+def test_working_branch_auth_release_with_rc_fixes_requires_only_integration_pr(monkeypatch):
+    """When RC fixes ARE landed on `working-release/*` (`working_sha != source_commit`) for a
+    `working`-branch release, `cut_ri_branch` cuts BOTH `release/*` and `release-integration/*`,
+    and `integ_prs` / `integ_prs_merged` require ONLY the integration PR (no freeze PR)."""
+    from orchestrator import environment as env_mod
+    from steps.finalize import integ_prs as IP
+
+    monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
+    created_batches: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(
+        P,
+        "create_auth_branch_refs",
+        lambda branches, sha, **_kw: (created_batches.append((list(branches), sha)) or (True, {"branches": branches}, "")),
+    )
+
+    st = _signed_hotfix_state(source_branch="working")
+    src_sha = "a" * 40
+    patched_sha = "b" * 40
+    st.versions["authenticator"] = "release/2026/12/16"
+    st.set_step("hotfix_prep", "cut_branches", StepState(status="done", data={
+        "source_branch": "working",
+        "source_commit": src_sha,
+        "defer_release_branch": True,
+    }))
+    for sid in ("commit_changes", "trigger_rc_build"):
+        st.set_step("hotfix_prep", sid, StepState(status="done"))
+    for sid in ("auth_ecs", "telemetry_verify", "auth_ecs_ui", "rc_report_generate", "rc_report_notify", "rc_report_gate"):
+        st.set_step("build_verify", sid, StepState(status="done"))
+    st.gate_decisions.append({
+        "step": "build_verify.rc_report_gate",
+        "decision": "approved",
+        "at": "2026-12-16T12:00:00+00:00",
+        "by": "owner@microsoft.com",
+    })
+
+    orch = Orchestrator(
+        CONFIG,
+        st,
+        as_of=date(2026, 12, 16),
+        step_defaults={
+            "finalize.cut_ri_branch": {"working_commit": patched_sha, "existing_branches": {}},
+        },
+    )
+    act = orch.run_task("finalize", "cut_ri_branch")
+    assert act.kind == "ran" and st.get_step("finalize", "cut_ri_branch").status == "done"
+    assert created_batches == [(["release/2026/12/16", "release-integration/2026/12/16"], patched_sha)]
+    cut_ri_data = st.get_step("finalize", "cut_ri_branch").data
+    assert cut_ri_data["direct_release_branch"] is True
+    assert cut_ri_data["integration_needed"] is True
+
+    specs = IP._repo_pr_specs(
+        orch.context("finalize", "integ_prs"),
+        "authenticator",
+        {"wr": "working-release/2026/12/16", "r": "release/2026/12/16", "ri": "release-integration/2026/12/16", "target": "working"},
+    )
+    assert specs == [("integration", "release-integration/2026/12/16", "working")]
+
+
+
 
 
 

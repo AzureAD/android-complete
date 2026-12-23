@@ -6308,7 +6308,11 @@ export class ReleasesController {
   _renderSourceBranchMenu({ filterText = '' } = {}) {
     const menu = this.els.hotfixSourceBranchMenu;
     if (!menu) return;
-    const all = this._recentReleaseBranchEntries();
+    const recent = this._recentReleaseBranchEntries();
+    const all = [
+      { branch: 'working', tag: 'mainline (Auth release)', _mainline: true },
+      ...recent.filter((item) => item.branch !== 'working'),
+    ];
     const curVal = (this.els.initSourceBranchInput?.value || '').trim();
     const q = String(filterText || '').trim().toLowerCase();
     const items = q
@@ -6327,9 +6331,11 @@ export class ReleasesController {
     menu.innerHTML = items
       .map((item) => {
         const selected = item.branch === curVal;
-        const tagHtml = item.tag
-          ? `<span class="mini-chip ok" style="font-family:var(--font-mono)">🏷 ${escapeHtml(item.tag)}</span>`
-          : `<span class="mini-chip">untagged</span>`;
+        const tagHtml = item._mainline
+          ? `<span class="mini-chip active" style="font-family:var(--font-mono)">🌿 ${escapeHtml(item.tag)}</span>`
+          : item.tag
+            ? `<span class="mini-chip ok" style="font-family:var(--font-mono)">🏷 ${escapeHtml(item.tag)}</span>`
+            : `<span class="mini-chip">untagged</span>`;
         return `
           <button
             type="button"

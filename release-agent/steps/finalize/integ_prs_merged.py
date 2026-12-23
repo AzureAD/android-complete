@@ -126,13 +126,12 @@ def build(context: StepContext):
     all_links: list[dict] = []
     errors: list[str] = []
 
+    total_expected = 0
     for repo_key in repos:
         cfg = IP.CONFIG[repo_key]
         br = IP._branches(context, repo_key, cfg, versions[repo_key])
-        pairs = (
-            ("freeze", br["wr"], br["r"]),
-            ("integration", br["ri"], br["target"]),
-        )
+        pairs = IP._repo_pr_specs(context, repo_key, br)
+        total_expected += len(pairs)
         for pr_kind, head, base in pairs:
             receipt = receipts.get((repo_key, head, base))
             ok, info, detail = _check_pr(context, repo_key, pr_kind, cfg, head, base, receipt)
@@ -167,7 +166,6 @@ def build(context: StepContext):
                 if link_obj:
                     unmerged_links.append(link_obj)
 
-    total_expected = len(repos) * 2
     prior_data = thaw(context.evidence.step("finalize", ID).data) or {}
     next_data = {
         "checked_at": context.clock.iso(),

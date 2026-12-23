@@ -51,19 +51,24 @@ def inspect_plan(context: StepContext) -> tuple[bool, dict | None, str, list[dic
         release_sha = refs.get(release_branch)
         working_sha = refs.get(working_branch)
 
-    if not release_sha:
-        return (False, None, f"trigger_rc_build: release branch '{release_branch}' does not exist.", links)
+    hf = getattr(context.release, "hotfix", None) or {}
+    source_branch = str(hf.get("source_branch") or "").strip().removeprefix("refs/heads/")
+    defer_release_branch = source_branch == "working"
+
     if not working_sha:
         return (False, None, f"trigger_rc_build: working branch '{working_branch}' does not exist.", links)
-    if working_sha.lower() == release_sha.lower():
-        return (
-            False,
-            None,
-            f"trigger_rc_build: '{working_branch}' has no new commits ahead of '{release_branch}' "
-            f"(both at {working_sha[:8]}). Commit/merge your hotfix changes to '{working_branch}' "
-            "first, then click Retry Step.",
-            links,
-        )
+    if not defer_release_branch:
+        if not release_sha:
+            return (False, None, f"trigger_rc_build: release branch '{release_branch}' does not exist.", links)
+        if working_sha.lower() == release_sha.lower():
+            return (
+                False,
+                None,
+                f"trigger_rc_build: '{working_branch}' has no new commits ahead of '{release_branch}' "
+                f"(both at {working_sha[:8]}). Commit/merge your hotfix changes to '{working_branch}' "
+                "first, then click Retry Step.",
+                links,
+            )
 
     inj_tp = context.input("template_parameters", MISSING)
     yaml_meta = None

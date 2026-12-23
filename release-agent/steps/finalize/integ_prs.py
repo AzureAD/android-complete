@@ -29,9 +29,9 @@ Step defaults (`step_defaults` / offline scenarios):
 from __future__ import annotations
 from collections.abc import Mapping
 
-from orchestrator.step_context import StepContext
+from orchestrator.step_context import StepContext, thaw
 
-from orchestrator.outcomes import InProgress, NeedsSkill, Blocked
+from orchestrator.outcomes import Done, InProgress, NeedsSkill, Blocked
 from orchestrator.step_context import MISSING
 from tools import pipelines as PL
 from tools.coordinates import coords
@@ -171,25 +171,54 @@ def pr_body(repo_key, kind, br, pbi_id):
             f"### Release Orchestrator automation (release-agent · integ_prs)\n{checks}\n\n"
             f"<!-- Release-Orchestrator-generated. Edit freely. -->\n")
 
+def _auth_direct_release_info(context) -> tuple[bool, bool, str | None]:
+    """Return `(direct_release_branch, integration_needed, release_commit)` from `finalize.cut_ri_branch`."""
+    try:
+        cut = context.evidence.step("finalize", "cut_ri_branch")
+        data = thaw(cut.data) if cut and cut.data else {}
+    except Exception:  # noqa: BLE001
+        data = {}
+    if not isinstance(data, Mapping) or not data.get("direct_release_branch"):
+        return False, True, None
+    return True, bool(data.get("integration_needed", True)), str(data.get("release_commit") or "").strip() or None
+
+
+def _repo_pr_specs(context, repo_key, br):
+    """Return the required `[(kind, head, base), ...]` PR specs for `repo_key`."""
+    if repo_key == "authenticator":
+        direct, integration_needed, _sha = _auth_direct_release_info(context)
+        if direct:
+            return [("integration", br["ri"], br["target"])] if integration_needed else []
+    return [("freeze", br["wr"], br["r"]), ("integration", br["ri"], br["target"])]
+
+
 # --------------------------------------------------------------------------- planning
 def _plan_repo(context, repo_key, version):
     """Read-only plan for one repo: resolve branches, check existence, detect existing PRs,
     and (for gh repos) analyze the RI edit. Returns a dict (never raises)."""
     cfg = CONFIG[repo_key]
     br = _branches(context, repo_key, cfg, version)
+    specs = _repo_pr_specs(context, repo_key, br)
+    required_roles = set()
+    for kind, _head, _base in specs:
+        if kind == "freeze":
+            required_roles.update(("wr", "r"))
+        else:
+            required_roles.update(("ri", "target"))
     out = {"key": repo_key, "tool": cfg["tool"], "version": version, "branches": br,
-           "labels": cfg.get("labels", []), "prs": [], "notes": []}
+           "labels": cfg.get("labels", []), "prs": [], "notes": [], "required_roles": sorted(required_roles)}
 
     # branch existence (git ls-remote against the on-disk clone)
     exists = {}
     for role in ("wr", "r", "ri", "target"):
+        if role not in required_roles:
+            continue
         ok, present, detail = context.services.repositories.remote_branch_exists(cfg["dir"], br[role])
         exists[role] = present if ok else None
         if not ok:
             out["notes"].append(f"branch check failed for {br[role]}: {detail}")
     out["branch_exists"] = exists
 
-    specs = [("freeze", br["wr"], br["r"]), ("integration", br["ri"], br["target"])]
     for kind, head, base in specs:
         pr = {"kind": kind, "head": head, "base": base,
               "title": _title(kind, version), "labels": cfg.get("labels", []),
@@ -268,6 +297,13 @@ def build(context: StepContext):
 
     n_new = sum(1 for r in p["repos"] for pr in r["prs"] if not pr.get("existing"))
     n_reuse = sum(1 for r in p["repos"] for pr in r["prs"] if pr.get("existing"))
+    if n_new == 0 and n_reuse == 0:
+        _direct, _int_needed, rel_sha = _auth_direct_release_info(context)
+        sha_note = f" (at {rel_sha[:8]})" if rel_sha else ""
+        return Done(
+            f"No freeze or integration PRs needed — release branch was cut directly from validated "
+            f"working-release{sha_note} with no RC-only commits to integrate back to `working`."
+        )
     summary = (f"Open the release integration/freeze PRs "
                f"({n_new} to create, {n_reuse} already open) across "
                f"{len(p['repos'])} repo(s).")

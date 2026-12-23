@@ -67,6 +67,7 @@ def prepare_effect(context: StepContext):
             "pick an earlier release branch or a different branch date."
         )
 
+    defer_release_branch = source_branch == "working"
     dry_run = str(context.input("dry_run", "")).lower() in ("1", "true", "yes")
     return {
         "release": context.release.release_id,
@@ -74,6 +75,7 @@ def prepare_effect(context: StepContext):
         "branch_date": branch_date,
         "release_branch": release_branch,
         "working_branch": working_branch,
+        "defer_release_branch": defer_release_branch,
         "dry_run": dry_run,
     }
 
@@ -103,6 +105,7 @@ def _apply_branch_cut(context: StepContext):
     source_branch = str(target["source_branch"])
     release_branch = str(target["release_branch"])
     working_branch = str(target["working_branch"])
+    defer_release_branch = bool(target.get("defer_release_branch") or source_branch == "working")
     dry_run = bool(target.get("dry_run"))
 
     phase_id, _, step_id = (context.step_key or f"hotfix_prep.{ID}").partition(".")
@@ -141,11 +144,18 @@ def _apply_branch_cut(context: StepContext):
             links=conflict_links,
         )
 
-    links = [
-        {"name": release_branch, "url": P.auth_branch_url(release_branch)},
-        {"name": working_branch, "url": P.auth_branch_url(working_branch)},
-        {"name": f"Source ({source_branch})", "url": P.auth_branch_url(source_branch, commit=source_sha)},
-    ]
+    links = (
+        [
+            {"name": working_branch, "url": P.auth_branch_url(working_branch)},
+            {"name": f"Source ({source_branch})", "url": P.auth_branch_url(source_branch, commit=source_sha)},
+        ]
+        if defer_release_branch
+        else [
+            {"name": release_branch, "url": P.auth_branch_url(release_branch)},
+            {"name": working_branch, "url": P.auth_branch_url(working_branch)},
+            {"name": f"Source ({source_branch})", "url": P.auth_branch_url(source_branch, commit=source_sha)},
+        ]
+    )
 
     if dry_run:
         new_data = {
@@ -154,11 +164,18 @@ def _apply_branch_cut(context: StepContext):
             "source_commit": source_sha,
             "release_branch": release_branch,
             "working_branch": working_branch,
+            "defer_release_branch": defer_release_branch,
             "dry_run": True,
         }
+        note = (
+            f"[dry-run] Would cut `{working_branch}` from `{source_branch}` ({source_sha[:8]}); "
+            f"`{release_branch}` will be cut after RC validation passes."
+            if defer_release_branch
+            else f"[dry-run] Would cut `{release_branch}` and `{working_branch}` from `{source_branch}` "
+            f"({source_sha[:8]})."
+        )
         return Done(
-            f"[dry-run] Would cut `{release_branch}` and `{working_branch}` from `{source_branch}` "
-            f"({source_sha[:8]}).",
+            note,
             links=links,
             updates=(
                 ReleaseVersions({"authenticator": release_branch}),
@@ -168,8 +185,12 @@ def _apply_branch_cut(context: StepContext):
 
     # Check if we are recovering our own mid-flight creation checkpoint.
     expected_sha = str(creation.get("source_commit") or source_sha).lower() if recovering_own else source_sha.lower()
+    branch_pairs = ((working_branch, existing_wrk),) if defer_release_branch else (
+        (release_branch, existing_rel),
+        (working_branch, existing_wrk),
+    )
     to_create: list[str] = []
-    for br, cur_sha in ((release_branch, existing_rel), (working_branch, existing_wrk)):
+    for br, cur_sha in branch_pairs:
         if cur_sha:
             if cur_sha.lower() != expected_sha:
                 return Blocked(
@@ -217,6 +238,7 @@ def _apply_branch_cut(context: StepContext):
                 links=links,
             )
 
+    created_branches = [working_branch] if defer_release_branch else [release_branch, working_branch]
     final_data = {
         **step_data,
         "creation": {
@@ -224,15 +246,22 @@ def _apply_branch_cut(context: StepContext):
             "status": "created",
             "source_branch": source_branch,
             "source_commit": expected_sha,
-            "branches": [release_branch, working_branch],
+            "branches": created_branches,
         },
         "source_branch": source_branch,
         "source_commit": expected_sha,
         "release_branch": release_branch,
         "working_branch": working_branch,
+        "defer_release_branch": defer_release_branch,
     }
+    done_note = (
+        f"Cut `{working_branch}` from `{source_branch}` ({expected_sha[:8]}); "
+        f"`{release_branch}` will be cut at freeze after RC validation passes."
+        if defer_release_branch
+        else f"Cut `{release_branch}` and `{working_branch}` from `{source_branch}` ({expected_sha[:8]})."
+    )
     return Done(
-        f"Cut `{release_branch}` and `{working_branch}` from `{source_branch}` ({expected_sha[:8]}).",
+        done_note,
         links=links,
         updates=(
             ReleaseVersions({"authenticator": release_branch}),
