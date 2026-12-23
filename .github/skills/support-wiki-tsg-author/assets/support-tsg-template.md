@@ -58,4 +58,5 @@ prerequisites/approvals. Do not default to reinstall, reset, or record deletion.
 
 ## Related guidance
 
-- [Canonical support or approved engineering reference]
+- [Canonical support reference]
+- [Engineering Hub technical deep-dive on `eng.ms` (backed by `IdentityDivision/IdentityWiki`, if applicable) — *Note: Support engineers should follow the steps in this Support Wiki guide if in doubt.*]

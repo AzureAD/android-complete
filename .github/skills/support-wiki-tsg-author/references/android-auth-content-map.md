@@ -22,5 +22,73 @@ anchors, not a substitute for searching for the current canonical page.
 Use the wiki page metadata's `gitItemPath` as the literal repository path.
 `%3A` in these filenames is literal: escape `%` when constructing a URL query
 value; do not decode the Git path into a colon. Pass the original Git path in
-JSON. Keep Support Wiki separate from EngHub and legacy IdentityWiki, and
+JSON.
+
+## Android Auth Engineering Wiki / EngHub (`IdentityDivision/IdentityWiki`)
+
+Our internal engineering documentation on **EngHub (`eng.ms`)** and legacy
+**IDWiki** share the **same backing Git repository**:
+[IdentityDivision/IdentityWiki](https://dev.azure.com/IdentityDivision/IdentityWiki/_git/IdentityWiki.wiki)
+(`IdentityWiki.wiki`, ProjectWiki repo ID
+`6cada157-fa66-4493-90e4-a0041cce9d6d`, target branch `wikiMaster`).
+`/.pipelines/enghub-push-prod.yml` automatically publishes `wikiMaster` changes
+to EngHub every 4 hours. **Never ask the user for an EngHub Edit/source link**
+— map any EngHub page directly to its backing Markdown path in
+`IdentityWiki.wiki` using the table below.
+
+Search **all three** Android Auth hubs below read-only to find existing
+engineering context and avoid drift:
+
+| Hub | Git path in `IdentityWiki.wiki` (`wikiMaster`) | EngHub published root (`eng.ms`) | Role |
+|---|---|---|---|
+| DevEx Android Troubleshooting Guides (and sibling `On-Call`) | `/IdentityWiki/Teams/DevEx-Android/Troubleshooting-Guides` (`/IdentityWiki/Teams/DevEx-Android/On-Call`) | `https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/authn-sdk-msal-android/android-auth-libraries/troubleshooting-guides` (`ContentId: 9a069199-29ca-4b78-9c44-62582f303a57`) | **Canonical destination for all new engineering docs** (Broker, MSAL, Authenticator, passkeys, etc.) |
+| Microsoft Authenticator Common TSGs | `/IdentityWiki/Services/Microsoft-Authenticator/Common/TSG-Guides` | `https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/microsoft-authenticator/microsoft-authenticator/common/tsg-guides` (`ContentId: 0866a414-9756-4b20-aa0e-50fcb7dafdc0`) | Existing/legacy Authenticator common TSGs (Broker Account Behaviors, SDM, ExP flags) |
+| Microsoft Authenticator Android Consolidated Wiki | `/IdentityWiki/Services/Microsoft-Authenticator/Android/Consolidated-Wiki` | `https://eng.ms/docs/microsoft-security/identity/entra-developer-application-platform/auth-client/microsoft-authenticator/microsoft-authenticator/android/consolidated-wiki` (`ContentId: 0866a414-9756-4b20-aa0e-50fcb7dafdc0`) | Existing/legacy Android Authenticator wiki (On Call, Telemetry, Flighting, Release, Root Detection, Owners) |
+
+**How to resolve an EngHub (`eng.ms`) URL to its backing Markdown file:**
+
+1. **Do NOT fetch `https://eng.ms/...` over HTTP / web fetch** — it always
+   redirects to Entra ID sign-in.
+2. **Map the EngHub URL prefix** to the parent folder in `IdentityWiki.wiki`
+   using the table above. Because EngHub lowercases every URL segment while
+   Azure Repos Git paths are **case-sensitive**, guessing the lowercase `.md`
+   path directly returns `404`.
+3. **List the parent folder on `wikiMaster` and match case-insensitively:**
+   - With `mcp-ado-identitydivision`: call `repo_file` (`action="list_directory"`,
+     `project="IdentityWiki"`,
+     `repositoryId="6cada157-fa66-4493-90e4-a0041cce9d6d"`,
+     `version="wikiMaster"`, `path="<mapped-folder>"`, `recursive=true`).
+   - Or with Azure CLI (`az rest`, resource
+     `499b84ac-1321-427f-aa17-267ca6975798`):
+     `GET https://dev.azure.com/IdentityDivision/IdentityWiki/_apis/git/repositories/6cada157-fa66-4493-90e4-a0041cce9d6d/items?scopePath=<mapped-folder>&recursionLevel=Full&versionDescriptor.version=wikiMaster&api-version=7.1`
+4. **Read the matched exact-case Git path** via `repo_file`
+   (`action="get_content"`, `version="wikiMaster"`) or the Git Items API with
+   `path=<exact-case-path>&includeContent=true`. For example,
+   `.../android-auth-libraries/troubleshooting-guides/duplicate-device-records-and-conditional-access-failures`
+   resolves to
+   `/IdentityWiki/Teams/DevEx-Android/Troubleshooting-Guides/Duplicate-Device-Records-and-Conditional-Access-Failures.md`.
+
+Always use the **EngHub (`eng.ms`) URL** for reader-facing links and cross-links
+(preferring EngHub over legacy IDWiki web URLs), while authoring changes via PR
+against the backing Markdown file in `IdentityWiki.wiki` (`wikiMaster`).
+
+**Migration rule for new engineering docs:** Because we are migrating Android
+Auth engineering documentation to the DevEx Android hub, **create any new
+engineering document under `/IdentityWiki/Teams/DevEx-Android/` (for example
+`/IdentityWiki/Teams/DevEx-Android/Troubleshooting-Guides/...`) regardless of
+product**. When updating a legacy page under
+`/IdentityWiki/Services/Microsoft-Authenticator/...`, note the option to
+migrate it to `DevEx-Android` when appropriate.
+
+**`ProjectWiki` Git path conventions:** In `IdentityWiki.wiki`, conformant
+filenames encode spaces as hyphens (e.g., `My-New-Guide.md`, not
+`My New Guide.md`, which ADO flags as `isNonConformant: true`), and optional
+sidebar ordering is controlled by `.order` files in the parent folder. Always
+check `gitItemPath` from `wiki` `get_page` (or `repo_file` `list_directory`)
+before editing an existing page.
+
+Keep Support Wiki (`Supportability/AzureAD`) and Engineering Wiki / EngHub
+(`IdentityDivision/IdentityWiki` → `eng.ms`) distinct in audience and content —
+do not duplicate content across them; cross-link them per
+[authoring and validation](authoring-and-validation.md) — and keep
 `SupportWikiDocumentation` separate from product content.

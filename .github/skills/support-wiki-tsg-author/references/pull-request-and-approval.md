@@ -17,12 +17,18 @@ authenticated operations, not invented tool arguments or a hard-coded token.
 Choose the edit method:
 
 - **API:** For a small edit to one existing Markdown page, use an authenticated
-  Supportability connection or `az` with the `azure-devops` extension and
-  `--organization https://dev.azure.com/Supportability`. No clone is required.
-- **Checkout:** Prefer for multi-file, attachment, or navigation changes, broad
-  searches, or checks requiring a checkout. Reuse an appropriate existing one;
-  otherwise confirm the clone destination. Inspect dirty state, preserve
-  unrelated work, and stage only approved files.
+  connection or `az` with the `azure-devops` extension and the explicit target
+  organization (`--organization https://dev.azure.com/Supportability` for
+  `Supportability/AzureAD` targeting `master`, or
+  `--organization https://dev.azure.com/IdentityDivision` for
+  `IdentityDivision/IdentityWiki` repo `IdentityWiki.wiki` targeting
+  `wikiMaster`). No clone is required. Although `IdentityWiki.wiki` is a
+  `ProjectWiki`, use a Git branch + Draft PR targeting `wikiMaster` — never
+  call `wiki_upsert_page` to bypass PR review.
+- **Checkout:** Prefer for multi-file, attachment, or navigation / `.order`
+  changes, new pages, broad searches, or checks requiring a checkout. Reuse an
+  appropriate existing one; otherwise confirm the clone destination. Inspect
+  dirty state, preserve unrelated work, and stage only approved files.
 
 ## Prepare a single-page API edit offline
 
@@ -65,9 +71,11 @@ suggestion:
 4. Repository contribution guidance and branch policies (read-only awareness).
    Report any visible policy requirements honestly, but do not treat or add
    suggested SMEs as required reviewers.
-5. Current Support Wiki service Dev/PM owners for access or ownership routing.
-   Use previously listed `DYOUNG` / `RAYRING` fallback contacts only if current
-   metadata cannot identify someone more specific; disclose this limitation.
+5. For `Supportability/AzureAD` only: current Support Wiki service Dev/PM
+   owners for access or ownership routing. Use previously listed `DYOUNG` /
+   `RAYRING` fallback contacts only if current metadata cannot identify someone
+   more specific; disclose this limitation. (For `IdentityDivision/IdentityWiki`,
+   suggest optional Android Auth / DevEx / Authenticator team SMEs instead.)
 
 Distinguish optional technical SME review from repository policy checks and
 from access approval. Do not promise that an access owner can approve or merge
@@ -110,11 +118,12 @@ remote writes. Never commit or publish customer case data.
 
 ## Execute and verify only confirmed operations
 
-Use a scoped documentation branch, never `master` or the target/default ref. Follow the
-owning repository's commit requirements and trailers. Preserve unrelated work;
-do not reset, force-push, or bulk-stage the worktree. Recheck the target tip and
-source ref before writing. If the approved base changed, refresh and re-preview
-the edit before proceeding.
+Use a scoped documentation branch, never `master`, `wikiMaster`, or the
+target/default ref, and never call `wiki_upsert_page` to publish directly to
+`wikiMaster`. Follow the owning repository's commit requirements and trailers.
+Preserve unrelated work; do not reset, force-push, or bulk-stage the worktree.
+Recheck the target tip and source ref before writing. If the approved base
+changed, refresh and re-preview the edit before proceeding.
 
 For API work, create only the confirmed source ref at the pinned base (e.g.
 `az repos ref create`). Verify the ref creation succeeded and points to that
