@@ -1,0 +1,635 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0b0f19" />
+    <title>Agency Console — Android Release Mission Control</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-layout">
+      <!-- Unified Left Sidebar: Releases (Default), Chats, Skills, MCPs -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-brand">
+          <div class="brand-title">
+            <img src="/icons/icon.svg" alt="" class="brand-logo" />
+            <div>
+              <h1>Release Console</h1>
+              <span id="workspaceLabel" class="workspace-sub" title="Click to change workspace">android-complete</span>
+            </div>
+          </div>
+          <button id="primaryNewBtn" class="btn btn-primary btn-xs" title="Initialize a new release">+ Release</button>
+        </div>
+
+        <nav class="sidebar-tabs" role="tablist">
+          <button class="tab-btn active" data-tab="releases" role="tab">
+            Releases <span id="releaseCountBadge" class="tab-badge">0</span>
+          </button>
+          <button class="tab-btn" data-tab="mcps" role="tab">
+            MCPs <span id="mcpCountBadge" class="tab-badge">0</span>
+          </button>
+        </nav>
+
+        <!-- Tab 1 (Default): Releases -->
+        <section id="tab-releases" class="tab-panel active">
+          <div class="sidebar-section-label">
+            <span>Active &amp; Recent</span>
+            <button id="newReleaseQuickBtn" class="btn-ghost btn-xs" title="Create or initialize release">+ New</button>
+          </div>
+          <div id="releaseList" class="release-list"></div>
+        </section>
+
+        <!-- Tab 2: Agency MCPs -->
+        <section id="tab-mcps" class="tab-panel">
+          <div class="panel-toolbar mcp-toolbar">
+            <span class="toolbar-hint">Live `agency.toml` + proxy health</span>
+            <button id="checkAllMcpsBtn" class="btn-ghost btn-xs">Check All</button>
+          </div>
+          <div id="mcpList" class="item-list"></div>
+        </section>
+
+        <div class="sidebar-footer">
+          <div class="bridge-row">
+            <span id="bridgeDot" class="status-dot starting"></span>
+            <span id="bridgeStatusText" class="bridge-status-text">Connecting to Agency...</span>
+          </div>
+          <button id="restartBridgeBtn" class="btn-icon" title="Restart warm Python &amp; Agency ACP bridges">↻</button>
+        </div>
+      </aside>
+
+      <!-- Main Workspace 1 (Default): Releases Mission Control -->
+      <main id="releasesMain" class="main-area">
+        <header id="releaseHeader" class="release-header">
+          <div class="header-title-group">
+            <button id="toggleSidebarReleasesBtn" class="btn-icon" title="Toggle sidebar">☰</button>
+            <h2 id="releaseHeaderId">No Release Selected</h2>
+            <span id="releaseCcdLabel" class="badge sched">Select or initialize a release</span>
+            <button
+              id="profileBadgeBtn"
+              type="button"
+              class="badge test"
+              title="Click to switch between TEST and PROD delivery profile"
+            >
+              🧪 TEST PROFILE (Owner Emails + Output Console)
+            </button>
+            <button
+              id="schedulerToggleBtn"
+              type="button"
+              class="badge sched clickable"
+              title="Click to toggle persistent 07:00–19:00/2h background Auto-Drain"
+            >
+              ⏱ Auto-Drain: 07:00–19:00/2h
+            </button>
+          </div>
+
+          <div class="header-actions">
+            <button
+              id="assetsUpdatedBtn"
+              type="button"
+              class="btn btn-reload-pending hidden"
+              title="Console UI files changed — click to reload when you're ready"
+            >
+              🔄 UI Updated · Reload
+            </button>
+            <button id="openAiDrawerBtn" type="button" class="btn btn-ai" title="Open AI Assistance slide-over panel">
+              ✨ AI Assistance
+            </button>
+            <button id="commsFocusComposerBtn" type="button" class="btn btn-primary hidden" title="Compose and send a Partner Status email update">
+              ✉️ Send Partner Update
+            </button>
+            <button id="changeCcdBtn" type="button" class="btn hidden" title="Change or reconcile Code Complete Day on ADO Pipeline 3155">
+              📅 Change CCD
+            </button>
+            <button id="drainReadyBtn" type="button" class="btn btn-primary" title="Run pending readiness auto checks (while Entry Gate is open) or drain ready phase steps (drain --deliver)">
+              ▶ Drain Ready Steps
+            </button>
+            <button
+              id="forceReverifyBtn"
+              type="button"
+              class="btn btn-warn hidden"
+              title="Non-standard recovery action: force re-runs ALL automated readiness checks from scratch, including ones that already passed. Use only to retry a failed check after fixing access/VPN or to force a fresh probe."
+            >
+              ⚠ Force Re-verify Auto Checks
+            </button>
+            <button id="haltResumeBtn" type="button" class="btn btn-danger" title="Pause or resume Release Console automation (does NOT halt Google Play Console — halt in Play Console first for rollout emergencies)">
+              ⏸ Halt
+            </button>
+            <button id="installPwaReleasesBtn" type="button" class="btn btn-success hidden" title="Install as standalone PWA">
+              ⬇ Install App
+            </button>
+          </div>
+        </header>
+
+        <div id="releasesOfflineBanner" class="offline-banner hidden">
+          Local-first offline view — displaying cached release snapshot from IndexedDB. Start `npm start` in `release-agent/console` to reconnect.
+        </div>
+
+        <!-- Top 6 Release Pipeline, Version & Rollout Strip -->
+        <section id="topCardsStrip" class="artifact-strip"></section>
+
+        <!-- Sub-view Switcher: Release Board vs RC Report vs Communications vs Activity Log -->
+        <div id="releaseSubTabs" class="release-subtabs hidden" role="tablist">
+          <button id="subTabBoardBtn" type="button" class="subtab-btn active" role="tab" aria-selected="true" data-release-subtab="board">
+            📋 Release Board
+          </button>
+          <button id="subTabRcReportBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="rc_report">
+            📄 RC Report <span id="rcReportCountBadge" class="subtab-count">0</span>
+          </button>
+          <button id="subTabRolloutReportBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="rollout_report">
+            📊 Rollout Report <span id="rolloutReportCountBadge" class="subtab-count">0</span>
+          </button>
+          <button id="subTabCommsBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="comms">
+            📣 Communications <span id="commsCountBadge" class="subtab-count">0</span>
+          </button>
+          <button id="subTabJournalBtn" type="button" class="subtab-btn" role="tab" aria-selected="false" data-release-subtab="activity">
+            📜 Activity Log <span id="journalRunCountBadge" class="subtab-count">0</span>
+          </button>
+          <button id="bakeAiRunningPill" type="button" class="ai-running-pill hidden" title="Tier 2 AI Rollout Deep-Dive is currently running — click to view Rollout Report">
+            <span class="btn-spinner" aria-hidden="true"></span>
+            <span id="bakeAiRunningPillText">AI Deep-Dive running…</span>
+          </button>
+        </div>
+
+        <!-- Empty State when 0 releases exist in .release-runs/ -->
+        <div id="releasesEmptyState" class="empty-state hidden">
+          <div class="empty-hero">
+            <img src="/icons/icon.svg" alt="" class="hero-icon" />
+            <h3>Android Release Mission Control</h3>
+            <p>
+              Zero-LLM-token deterministic control plane backed by a warm <code>orchestrator.cli console-rpc</code> bridge,
+              live <code>.release-runs/</code> SSE updates, <code>07:00–19:00/2h</code> auto-drain, and scoped Agency Copilot skills.
+            </p>
+            <button id="emptyCreateReleaseBtn" type="button" class="btn btn-primary">
+              + Initialize Monthly Release
+            </button>
+          </div>
+        </div>
+
+        <!-- Split Workspace: Left = Octagonal Entry Gate + Phase 0–10 Board, Right = Full-Height Step Inspector -->
+        <div id="releaseSplitWorkspace" class="workspace-split">
+          <div id="boardPane" class="board-pane"></div>
+
+          <div class="inspector-pane">
+            <div id="inspectorContent" class="inspector-scroll"></div>
+          </div>
+        </div>
+
+        <!-- Slide-Over AI Assistance Drawer (full-height, leaves Release Board navigable on the left) -->
+        <aside id="acpSlideDrawer" class="acp-drawer" aria-label="AI Assistance" aria-hidden="true">
+          <div class="acp-drawer-header">
+            <div class="acp-drawer-title-group">
+              <strong class="acp-drawer-title">✨ AI Assistance</strong>
+              <span id="acpContextBadge" class="acp-context-pill" title="Live release &amp; step context automatically attached to your prompts">No step selected</span>
+            </div>
+            <div class="acp-drawer-status-group">
+              <span id="acpActiveSkill" class="acp-active-skill hidden" aria-live="polite">Idle</span>
+              <select id="acpHistorySelect" class="control-select control-select-xs hidden" title="Switch saved conversation"></select>
+              <button id="acpClearLogBtn" type="button" class="btn-ghost btn-xs" title="Start a fresh conversation">+ New</button>
+              <button id="acpWideToggleBtn" type="button" class="btn-ghost btn-xs" title="Toggle wide reading mode">⤢</button>
+              <button id="acpCloseBtn" type="button" class="btn-ghost btn-xs" title="Close AI Assistance (Esc)">✕</button>
+            </div>
+          </div>
+          <div id="acpQuickBar" class="acp-quick-bar"></div>
+          <div id="acpLog" class="acp-log md-body"></div>
+          <form id="acpDrawerForm" class="acp-composer-card">
+            <textarea
+              id="acpDrawerInput"
+              class="acp-composer-textarea"
+              rows="1"
+              placeholder="Ask anything about this release or step… (Enter to send, Shift+Enter for newline)"
+              autocomplete="off"
+            ></textarea>
+            <div class="acp-composer-toolbar">
+              <div class="acp-composer-meta">
+                <select id="acpModelSelect" class="acp-composer-select" title="Copilot model">
+                  <option value="auto">Auto</option>
+                </select>
+                <div class="acp-mcp-wrap">
+                  <button
+                    id="acpMcpPillBtn"
+                    type="button"
+                    class="acp-mcp-pill"
+                    aria-haspopup="true"
+                    aria-expanded="false"
+                    title="Smart MCP tool routing (click to inspect or override active MCP servers)"
+                  >🔌 Auto · ado</button>
+                  <div id="acpMcpPopover" class="acp-mcp-popover hidden" role="dialog" aria-label="MCP Server Selection"></div>
+                </div>
+              </div>
+              <div class="acp-composer-actions">
+                <button id="acpDrawerSendBtn" type="submit" class="btn btn-ai btn-sm acp-send-btn">Send ↑</button>
+                <button id="acpDrawerStopBtn" type="button" class="btn btn-danger btn-sm hidden" title="Stop current AI Assistance request">⏹ Stop</button>
+              </div>
+            </div>
+          </form>
+        </aside>
+
+        <!-- RC Verification Report View (Full-Height Embedded Report + RC Switcher) -->
+        <div id="rcReportPane" class="rc-report-pane hidden"></div>
+
+        <!-- Phase 6 Rollout / Bake Health Report View (Per-Drain Live Unified Report + Ring Switcher) -->
+        <div id="rolloutReportPane" class="rc-report-pane hidden"></div>
+
+        <!-- Communications View (Partner Update Composer + Sent & Upcoming Messages) -->
+        <div id="commsPane" class="journal-pane hidden"></div>
+
+        <!-- Activity Log View (Auto-Drain Schedule, Run History & Completed Steps) -->
+        <div id="drainJournalPane" class="journal-pane hidden"></div>
+
+        <!-- Docked Collapsible Live Output Console -->
+        <section id="outputConsoleDrawer" class="output-console" aria-label="Output Console">
+          <div id="outputConsoleBar" class="output-console-bar" role="button" tabindex="0" aria-expanded="false">
+            <div class="output-console-bar-left">
+              <span class="output-console-title">🖥 Output Console</span>
+              <span id="outputConsoleCount" class="subtab-count">0</span>
+              <span id="outputConsolePreview" class="output-console-preview">Idle — operations and results will stream here live.</span>
+            </div>
+            <div class="output-console-bar-actions">
+              <button id="outputConsoleClearBtn" type="button" class="btn btn-xs" title="Clear output console">Clear</button>
+              <button id="outputConsoleToggleBtn" type="button" class="btn btn-xs" title="Expand or collapse output console">▴</button>
+            </div>
+          </div>
+          <div id="outputConsoleBody" class="output-console-body hidden" aria-live="polite"></div>
+        </section>
+      </main>
+
+      <!-- Main Workspace 2: Interactive Multi-Turn Chat Area -->
+      <main id="chatMain" class="chat-main hidden">
+        <header class="chat-header">
+          <div class="header-left">
+            <button id="toggleSidebarBtn" class="btn-icon" title="Toggle sidebar">☰</button>
+            <h2 id="activeThreadTitle" class="thread-title">New Chat</h2>
+          </div>
+          <div class="header-controls">
+            <select id="modelSelect" class="control-select" title="Copilot Model">
+              <option value="auto">Model: Auto</option>
+            </select>
+            <label class="toggle-pill" title="Auto-approve shell, file, and MCP tool calls (--allow-all)">
+              <input id="autoApproveToggle" type="checkbox" checked />
+              <span>Auto-Approve</span>
+            </label>
+            <button id="installPwaBtn" class="btn-accent btn-sm hidden" title="Install as standalone desktop/web app">
+              ⬇ Install App
+            </button>
+          </div>
+        </header>
+
+        <div id="offlineBanner" class="offline-banner hidden">
+          Local-first offline view — browsing cached chats, skills &amp; MCP metadata from IndexedDB. Start `npm start` in `release-agent/console` to reconnect to Agency.
+        </div>
+
+        <div id="messagesScroll" class="messages-scroll">
+          <div id="emptyState" class="empty-state">
+            <div class="empty-hero">
+              <img src="/icons/icon.svg" alt="" class="hero-icon" />
+              <h3>Agency + Repo Skills + MCPs</h3>
+              <p>
+                Backed by a warm <code>agency copilot --acp</code> bridge in
+                <code id="heroWorkspacePath">C:\repos\android-complete</code>. Type <code>/</code> to pick any skill, or try a quick prompt:
+              </p>
+            </div>
+            <div class="starter-grid">
+              <button class="starter-card" data-skill="s360-reporter" data-prompt="Run quick S360 status for the Android Auth team.">
+                <span class="starter-tag">Skill + S360 / M365 MCP</span>
+                <strong>Quick S360 Team Status</strong>
+                <span>Invokes <code>s360-reporter</code> skill &amp; queries <code>s360-breeze</code> MCP</span>
+              </button>
+              <button class="starter-card" data-skill="kusto-analyst" data-prompt="List the known Kusto services or verify access to the Kusto MCP tools, and summarize the android_spans schema rules from the kusto-analyst skill.">
+                <span class="starter-tag">Skill + Kusto MCP</span>
+                <strong>Verify Kusto Analyst + MCP</strong>
+                <span>Loads <code>kusto-analyst</code> skill &amp; exercises Agency <code>kusto</code> MCP</span>
+              </button>
+              <button class="starter-card" data-skill="" data-prompt="Call get_my_icm_context on the IcM MCP and core_list_projects (top 5) on the IdentityDivision ADO MCP to confirm both Agency MCPs work.">
+                <span class="starter-tag">IcM + ADO MCP</span>
+                <strong>Ping IcM &amp; IdentityDivision ADO</strong>
+                <span>Proves live authenticated calls to <code>icm</code> &amp; <code>ado</code> MCPs</span>
+              </button>
+              <button class="starter-card" data-skill="codebase-researcher" data-prompt="Where is BrokerMsalController implemented in android-complete, and how does an AcquireTokenSilent request cross Common IPC to Broker? Keep it concise with file paths.">
+                <span class="starter-tag">Repo Skill</span>
+                <strong>Trace Broker IPC Flow</strong>
+                <span>Runs <code>codebase-researcher</code> across Common &amp; Broker</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="messagesList" class="messages-list"></div>
+        </div>
+
+        <footer class="composer-wrap">
+          <div id="slashMenu" class="slash-menu hidden"></div>
+          <div id="activeChipsRow" class="chips-row hidden"></div>
+
+          <form id="composerForm" class="composer-box">
+            <textarea
+              id="promptInput"
+              rows="1"
+              placeholder="Ask Agency Copilot... (type / to attach a repo skill)"
+              autocomplete="off"
+            ></textarea>
+            <div class="composer-actions">
+              <span id="contextUsageLabel" class="usage-label"></span>
+              <button type="button" id="stopBtn" class="btn-danger btn-sm hidden">■ Stop</button>
+              <button type="submit" id="sendBtn" class="btn-primary btn-sm">Send ↵</button>
+            </div>
+          </form>
+        </footer>
+      </main>
+    </div>
+
+    <!-- Modal for inspecting SKILL.md / .agent.md / MCP Tools -->
+    <div id="detailModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div>
+            <span id="modalSubtitle" class="modal-subtitle"></span>
+            <h3 id="modalTitle">Details</h3>
+          </div>
+          <div class="modal-header-actions">
+            <button id="modalActionBtn" class="btn-primary btn-sm hidden">Use in Chat</button>
+            <button id="modalCloseBtn" class="btn-icon" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div id="modalBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Modal for Initializing a New Monthly or Hotfix Release -->
+    <div id="newReleaseModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card" style="max-width:640px">
+        <div class="modal-header">
+          <div>
+            <span class="modal-subtitle">RELEASE ORCHESTRATOR · INIT</span>
+            <h3 id="newReleaseModalTitle">Initialize Android Release</h3>
+          </div>
+          <div class="modal-header-actions">
+            <button id="newReleaseCloseBtn" type="button" class="btn-icon" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <form id="newReleaseForm" class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div class="init-kind-switch" role="tablist" aria-label="Release type">
+            <button type="button" class="init-kind-btn active" data-init-kind="monthly" role="tab" aria-selected="true">
+              📅 Monthly Release
+            </button>
+            <button type="button" class="init-kind-btn" data-init-kind="hotfix" role="tab" aria-selected="false">
+              🔥 Hotfix Release
+            </button>
+          </div>
+
+          <div id="hotfixTargetsBox" class="hotfix-targets-box hidden">
+            <div class="field-label">Hotfix Targets (select one or both):</div>
+            <label class="hotfix-target-card">
+              <input type="checkbox" id="hotfixTargetSdk" value="sdk" />
+              <span class="hotfix-target-copy">
+                <span class="hotfix-target-head">
+                  <strong>SDK Libraries (<code>Broker / MSAL / Common</code>)</strong>
+                </span>
+                <span class="toolbar-hint">
+                  Queues Engineering <code>#3033</code> (<code>hot-fix.yml</code>), tracks MRWP <code>HF-ECS</code>/<code>HF-Local</code>, manages all 3 ADO approval gates, opens/merges Freeze &amp; Integration PRs, and verifies Maven Central + GitHub releases.
+                </span>
+              </span>
+            </label>
+            <label class="hotfix-target-card">
+              <input type="checkbox" id="hotfixTargetAuth" value="authenticator" />
+              <span class="hotfix-target-copy">
+                <span class="hotfix-target-head">
+                  <strong>Microsoft Authenticator (<code>com.azure.authenticator</code>)</strong>
+                </span>
+                <span class="toolbar-hint">
+                  Cuts <code>release/*</code> &amp; <code>working-release/*</code> via ADO Git API, runs <code>475778</code> + <code>444678</code> UI tests, Freeze PR, and Play Store staged rollout.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <div id="initCandidatesSection">
+            <div class="field-label">Upcoming Releases (click to select, or pick a custom date below):</div>
+            <div id="releaseCandidatesGrid" class="candidates-grid"></div>
+          </div>
+
+          <div id="initCcdSection">
+            <label id="initCcdLabel" class="field-label" for="initCcdInput">Code Complete Day — CCD (YYYY-MM-DD, also used as Release ID)</label>
+            <div class="form-row" style="margin-top:0">
+              <input
+                id="initCcdInput"
+                type="text"
+                class="input"
+                placeholder="YYYY-MM-DD (e.g. 2026-12-09)"
+                pattern="\d{4}-\d{2}-\d{2}"
+                title="Enter date as YYYY-MM-DD"
+                autocomplete="off"
+                required
+              />
+              <button id="initCcdPickerBtn" type="button" class="btn" title="Pick date from calendar" aria-label="Pick date from calendar">📅</button>
+              <input id="initCcdDatePicker" type="date" tabindex="-1" aria-hidden="true" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px" />
+            </div>
+            <div id="initCcdHint" class="toolbar-hint" style="margin-top:4px">
+              Owner and timezone are detected automatically. Any date in the current month or a future month is allowed.
+            </div>
+          </div>
+
+          <div id="hotfixSdkBox" class="hotfix-branch-box hidden">
+            <div>
+              <label class="field-label" for="initSdkTrainSelect">SDK Release Train (Engineering <code>#3033</code> — compatible triplets, latest patch per line)</label>
+              <select id="initSdkTrainSelect" class="input" style="margin-top:4px"></select>
+              <div class="toolbar-hint" style="margin-top:4px">
+                Verified against live <code>AndroidADAL</code> Azure Artifacts feed &amp; changelogs — prevents incompatible cross-month versions and already-published patch collisions.
+              </div>
+            </div>
+            <div class="field-label" style="margin-top:8px">Components to Patch</div>
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:rgba(148,163,184,0.05)">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                    <input type="checkbox" id="initSdkCommonCheck" />
+                    <strong>Common</strong>
+                  </label>
+                  <a href="https://github.com/AzureAD/microsoft-authentication-library-common-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available Common releases on GitHub">Releases ↗</a>
+                </div>
+                <div id="initSdkCommonVersionLabel" class="toolbar-hint" style="font-family:var(--font-mono);font-size:11.5px">—</div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:rgba(148,163,184,0.05)">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                    <input type="checkbox" id="initSdkMsalCheck" />
+                    <strong>MSAL</strong>
+                  </label>
+                  <a href="https://github.com/AzureAD/microsoft-authentication-library-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available MSAL releases on GitHub">Releases ↗</a>
+                </div>
+                <div id="initSdkMsalVersionLabel" class="toolbar-hint" style="font-family:var(--font-mono);font-size:11.5px">—</div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:rgba(148,163,184,0.05)">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                    <input type="checkbox" id="initSdkBrokerCheck" />
+                    <strong>Broker</strong>
+                  </label>
+                  <a href="https://msft.ghe.com/security/ad-accounts-for-android/releases" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--accent-soft);text-decoration:none" title="View available Broker releases on MSFT GHE">Releases ↗</a>
+                </div>
+                <div id="initSdkBrokerVersionLabel" class="toolbar-hint" style="font-family:var(--font-mono);font-size:11.5px">—</div>
+              </div>
+            </div>
+            <div id="hotfixSdkCascadeNote" class="toolbar-hint hidden" style="color:var(--warning);margin-top:4px">
+              ⚠️ Patching <strong>Common</strong> automatically cascades hotfix versions, branches, PRs, and releases to <strong>Broker</strong> and <strong>MSAL</strong> too.
+            </div>
+            <div id="hotfixSdkLatestPreview" class="hotfix-preview-box" style="margin-top:6px"></div>
+            <details style="margin-top:6px;font-size:12px">
+              <summary style="cursor:pointer;color:var(--text-secondary)">Advanced: custom Release ID, attach existing #3033 run ID, or override hotfix versions</summary>
+              <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:6px">
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">Custom Release ID (optional)</span>
+                  <input id="initSdkReleaseIdInput" type="text" class="input" placeholder="auto (e.g. 2026-12-17-sdk-hotfix)" autocomplete="off" />
+                </label>
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">Attach existing #3033 Build ID (optional)</span>
+                  <input id="initSdkRunIdInput" type="text" class="input" placeholder="e.g. 1732725" autocomplete="off" />
+                </label>
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">Common override (optional)</span>
+                  <input id="initSdkCommonOverride" type="text" class="input" placeholder="e.g. 25.1.2" autocomplete="off" />
+                </label>
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">MSAL override (optional)</span>
+                  <input id="initSdkMsalOverride" type="text" class="input" placeholder="e.g. 8.7.2" autocomplete="off" />
+                </label>
+                <label style="display:flex;flex-direction:column;gap:3px">
+                  <span class="toolbar-hint">Broker override (optional)</span>
+                  <input id="initSdkBrokerOverride" type="text" class="input" placeholder="e.g. 16.8.2" autocomplete="off" />
+                </label>
+              </div>
+            </details>
+          </div>
+
+          <div id="hotfixBranchBox" class="hotfix-branch-box hidden">
+            <div>
+              <label class="field-label" for="initSourceBranchInput">Source Release Branch (<code>msazure/One</code> Authenticator)</label>
+              <div id="sourceBranchCombo" class="branch-combo-wrap">
+                <input
+                  id="initSourceBranchInput"
+                  type="text"
+                  class="input branch-combo-input"
+                  placeholder="release/YYYY/MM/DD (e.g. release/2026/11/05)"
+                  autocomplete="off"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded="false"
+                  aria-controls="hotfixSourceBranchMenu"
+                />
+                <span id="initSourceBranchTagBadge" class="mini-chip ok branch-combo-tag hidden"></span>
+                <button
+                  id="initSourceBranchToggleBtn"
+                  type="button"
+                  class="branch-combo-toggle"
+                  title="Show last 10 release branches"
+                  aria-label="Show last 10 release branches"
+                >▾</button>
+                <div id="hotfixSourceBranchMenu" class="branch-combo-menu hidden" role="listbox" aria-label="Recent release branches"></div>
+              </div>
+            </div>
+            <div id="hotfixBranchPreview" class="hotfix-preview-box"></div>
+          </div>
+
+          <label id="initReconcileCcdRow" style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--text-primary);cursor:pointer;padding:8px 10px;border-radius:8px;background:rgba(148,163,184,0.06);border:1px solid var(--border-subtle)">
+            <input id="initReconcileCcdCheck" type="checkbox" checked style="margin-top:2px" />
+            <span>
+              <strong>Also reconcile ADO Pipeline 3155 override to this CCD</strong>
+              <span class="toolbar-hint" style="display:block;margin-top:2px">
+                Updates Pipeline 3155's <code>codeCompleteDateOverride</code> if it differs from your chosen CCD so the Entry Gate check passes immediately. Uncheck to skip updating Pipeline 3155 (the Reconcile CCD dialog will open automatically if a conflict is found).
+              </span>
+            </span>
+          </label>
+          <div id="initReleaseProgress" class="toolbar-hint hidden" style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:8px;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.35);color:#e2e8f0">
+            <span class="spin-inline" aria-hidden="true">⟳</span>
+            <span id="initReleaseProgressText">Initializing release and verifying Entry Gate checks…</span>
+          </div>
+          <div id="initReleaseError" class="inline-error hidden"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+            <button id="newReleaseCancelBtn" type="button" class="btn">Cancel</button>
+            <button id="newReleaseSubmitBtn" type="submit" class="btn btn-primary">Initialize &amp; Verify Gate</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Change / Reconcile CCD Modal (ADO Pipeline 3155) -->
+    <div id="setCcdModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card" style="max-width:580px">
+        <div class="modal-header">
+          <div>
+            <span class="modal-subtitle">ADO PIPELINE 3155 · CODE COMPLETE CALENDAR CHECKER</span>
+            <h3>Reconcile / Change Code Complete Day (CCD)</h3>
+          </div>
+          <div class="modal-header-actions">
+            <button id="setCcdCloseBtn" type="button" class="btn-icon" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <form id="setCcdForm" class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div id="setCcdContextBanner" class="toolbar-hint" style="padding:8px 10px;border-radius:8px;background:rgba(148,163,184,0.08);border:1px solid var(--border-subtle)"></div>
+          <div>
+            <label class="field-label" for="setCcdInput">Target Code Complete Day (YYYY-MM-DD, within release month)</label>
+            <div class="form-row" style="margin-top:0">
+              <input
+                id="setCcdInput"
+                type="text"
+                class="input"
+                placeholder="YYYY-MM-DD"
+                pattern="\d{4}-\d{2}-\d{2}"
+                title="Enter date as YYYY-MM-DD"
+                autocomplete="off"
+              />
+              <button id="setCcdPickerBtn" type="button" class="btn" title="Pick date from calendar" aria-label="Pick date from calendar">📅</button>
+              <input id="setCcdDatePicker" type="date" tabindex="-1" aria-hidden="true" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px" />
+            </div>
+            <label class="toggle-pill" style="margin-top:8px">
+              <input id="setCcdDefaultCheck" type="checkbox" />
+              <span>Clear pipeline override &amp; reset to default (2nd Wednesday of month)</span>
+            </label>
+          </div>
+          <div>
+            <label class="field-label" for="setCcdReasonInput">Audit Reason (required)</label>
+            <input id="setCcdReasonInput" type="text" class="input" placeholder="e.g. Reconcile pipeline 3155 override with planned CCD" required />
+          </div>
+          <div id="setCcdProgress" class="toolbar-hint hidden" style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:8px;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.35);color:#e2e8f0">
+            <span class="btn-spinner" aria-hidden="true"></span>
+            <span id="setCcdProgressText">Updating ADO Pipeline 3155…</span>
+          </div>
+          <div id="setCcdError" class="inline-error hidden"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:4px">
+            <button id="setCcdCancelBtn" type="button" class="btn">Cancel</button>
+            <button id="setCcdConfirmBtn" type="submit" class="btn btn-success">✓ Confirm &amp; Update Pipeline 3155</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- In-App RC Verification Report Viewer Modal -->
+    <div id="rcReportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rcReportModalTitle">
+      <div class="modal-card report-modal-card">
+        <div class="modal-header">
+          <div style="min-width:0">
+            <span class="modal-subtitle">PHASE 2 · BUILD &amp; LIB VERIFICATION</span>
+            <h3 id="rcReportModalTitle">RC Verification Report</h3>
+          </div>
+          <div class="modal-header-actions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select id="rcReportModalSelect" class="input hidden" style="width:auto;min-width:170px;padding:5px 10px;font-size:12.5px" aria-label="Select RC report version"></select>
+            <a id="rcReportOpenTabLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ Open in New Tab</a>
+            <button id="rcReportPrintBtn" type="button" class="btn btn-sm">🖨 Print / PDF</button>
+            <button id="rcReportCloseBtn" type="button" class="btn-icon" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div class="report-modal-body">
+          <iframe id="rcReportFrame" class="report-modal-frame" title="RC Verification Report" sandbox="allow-same-origin allow-popups allow-modals"></iframe>
+        </div>
+        <div class="report-modal-footer">
+          <span id="rcReportMeta" class="toolbar-hint"></span>
+          <button id="rcReportJumpGateBtn" type="button" class="btn btn-primary btn-sm hidden">Go to RC Quality Gate →</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,33 @@
+# Release owner Call-to-Action (CTA) delivery channels and partner status emails.
+#
+# Purpose: keep the RELEASE OWNER (the engineer running the release) aware of status
+# via Email + Release Console PWA notifications, while keeping Agency Teams MCP strictly
+# for workflow team/channel posts (CCD PR reminders, Bug Bash updates, release announcement).
+#
+# Fields:
+#   channels.email : email the CTA digest to owner_email (default: true).
+#   channels.teams : optionally ALSO post the CTA digest to an explicit Teams chat (default: false).
+#   teams.target   : explicit Teams chatId (`19:...@thread.v2`) delivered via
+#                    workiq_send_chat_message when channels.teams is true.
+
+version: 1
+
+channels:
+  email: true
+  teams: false
+
+teams:
+  target: ""
+
+# Consolidated external partner distribution list for all 5 SDK email touchpoints:
+#   - Phase 0 `preflight.notice` (approaching Code Complete reminder)
+#   - Phase 1 `ccd.final_reminder` (Code Complete Today)
+#   - Phases 2-4 `build_verify`, `bug_bash`, `finalize` (24h heartbeat / blocked status updates + SDK versions & changelogs)
+#   - Phase 4 `finalize.final_status_email` (closing release-published email with changelogs)
+# Active profile (`test` vs `prod`) in `config/environment.yaml` governs actual recipients.
+status_email:
+  phases: [build_verify, bug_bash, finalize]
+  until_steps: [finalize.final_status_email]
+  recipients:
+    - authsdkrelease@microsoft.com
+    - androididentity@microsoft.com

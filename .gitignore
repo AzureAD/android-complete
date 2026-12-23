@@ -64,3 +64,16 @@ plugins/buildsystem/bin
 
 .github/local-context/
 .software-factory-repairs/
+
+# Release Orchestrator generated run-state (per-release, ephemeral)
+.release-runs/
+.sim-runs/
+.release-agent-isolated/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local environment overrides and isolated venv for release-agent
+release-agent/config/environment.local.yaml
+release-agent/.venv/

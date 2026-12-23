@@ -1,0 +1,114 @@
+"""Step: `pr_reminder` — CCD PR-merge reminder to the "Code reviews" chat (Phase 1, P1-1b).
+
+The morning-of Code Complete Day Teams message to the "Code reviews" chat, telling
+engineers: every PR required for this release must be MERGED today before the branch
+is cut automatically at 11:00 PM; and if a required PR won't make it, request either a
+CCD delay or a post-CCD cherry-pick (both need Moumita's approval).
+
+Posting to Teams needs the WorkIQ MCP the engine can't reach, so this is an `external`
+step: `build()` resolves the message + target and returns a
+NeedsSkill(workiq_send_chat_message). Target chat resolves from `config/environment.yaml`
+(`self` in `test`, Android Core Team in `prod`). See EXTERNAL-REFERENCES.md
+for the fixed chat id.
+"""
+from __future__ import annotations
+
+from orchestrator.step_context import StepContext
+
+from orchestrator.outcomes import NeedsSkill, Blocked
+from orchestrator import schedule
+from steps.lib import templating as T
+from steps.lib.context import release_ctx, resolve_chat_target, SELF_CHAT_ID
+from tools.coordinates import coords
+
+ID = "pr_reminder"
+KIND = "auto_notify"
+NAME = 'Remind Code Reviews chat of the CCD PR-merge deadline'
+REQUIRED_TOOLS = ('workiq',)
+
+# Step config (co-located). Posts to the real "Code reviews" chat (redirect for
+# tests via send_to). Eligible as soon as Phase 1 opens on Code Complete Day.
+_CHAT = coords.team("code_reviews")
+CONFIG = {
+    "live_chat_id": _CHAT["chat"],
+    "live_chat_name": _CHAT["name"],
+    "branch_cut_local": "11:00 PM",          # release branch auto-cuts at this time
+    "approver_name": "Moumita Ghosh",        # CCD-delay / cherry-pick approver
+    "approver_email": "moghosh@microsoft.com",
+}
+
+
+def _html(ctx: dict, cfg: dict) -> str:
+    """Teams-friendly HTML: the CCD PR-merge deadline and escalation path."""
+    cut = T.esc(cfg.get("branch_cut_local", "11:00 PM"))
+    approver = T.esc(cfg.get("approver_name", "the release manager"))
+    approver_email = cfg.get("approver_email", "")
+    approver_ref = (f'{approver} (<a href="mailto:{approver_email}">{T.esc(approver_email)}</a>)'
+                    if approver_email else approver)
+    return f"""\
+<p><b>Code Complete — {T.esc(ctx['month'])} Release ({T.esc(ctx['ccd_long'])})</b></p>
+<p>Hi all, these deadlines apply on <b>{T.esc(ctx['ccd_date'])}</b>:</p>
+<ol>
+  <li><b>Merge every required PR by {cut}.</b> The release branch is cut
+      <b>automatically at {cut} on {T.esc(ctx['ccd_date'])}</b> — any required PR not merged by then will
+      <b>not</b> be in this release.</li>
+  <li><b>If a required PR won't make the {cut} cut,</b> and it must ship, take one of
+      these — <b>both require {approver_ref}'s approval</b>:
+      <ul>
+        <li><b>Request a Code Complete delay</b> (push the branch cut), or</li>
+        <li><b>Request a post-CCD cherry-pick</b> (merge to <code>working</code> now,
+            cherry-pick into the release branch after the cut).</li>
+      </ul></li>
+</ol>
+<p>Thanks,<br>{T.esc(ctx['owner'])}</p>"""
+
+def build(context: StepContext):
+    """Resolve the reminder into a NeedsSkill(workiq_send_chat_message), or Blocked
+    if the release has no CCD."""
+    if not context.release.ccd:
+        return Blocked("no CCD set for this release")
+    if schedule.parse_date(context.release.ccd) is None:
+        return Blocked("invalid CCD for this release")
+
+    cfg = CONFIG
+    ctx = release_ctx(context)
+    html = _html(ctx, cfg)
+    chat_id, target_note, banner = resolve_chat_target(
+        context, cfg.get("live_chat_id"), cfg.get("live_chat_name", "the group chat"),
+        team_key="code_reviews",
+    )
+    note_prefix = "[test-redirect] " if banner else ""
+
+    return NeedsSkill(
+        tool="workiq_send_chat_message",
+        payload={"chatId": chat_id, "content": banner + html, "contentType": "html"},
+        record_as=ID,
+        summary=f"Post the CCD PR-merge reminder to {target_note}",
+        note=f"{note_prefix}posted to {target_note}",
+        outbound=True,
+    )
+
+KNOWLEDGE = {
+    'summary': "Teams reminder to the 'Code reviews' chat: merge required PRs before the 11 PM branch cut.",
+    'what': (
+        'The morning-of-CCD Teams message telling engineers every required PR must be merged '
+        'before the release branch is cut automatically at 11:00 PM on CCD, and if a required '
+        "PR won't make the cut, to request a CCD delay or a post-CCD cherry-pick.\n"
+    ),
+    'who': (
+        'Posted automatically by Release Console on Code Complete Day (redirected to your Notes to Self chat '
+        'in Test Profile). Any CCD-delay or cherry-pick requests must be approved by Moumita Ghosh (moghosh@microsoft.com).\n'
+    ),
+    'where': ["Target: the 'Code reviews' Teams chat."],
+    'how': (
+        "If posting is blocked, post a reminder manually in the 'Code reviews' Teams chat letting engineers "
+        'know all required PRs must merge before the 11:00 PM branch cut (or request EM approval for a delay '
+        'or cherry-pick), then mark this step completed manually.\n'
+    ),
+    'faqs': [
+        {
+            'q': 'Who approves a CCD delay or cherry-pick?',
+            'a': 'Moumita Ghosh (moghosh@microsoft.com) — both a Code Complete delay and a post-CCD cherry-pick require her approval.',
+        },
+    ],
+}
