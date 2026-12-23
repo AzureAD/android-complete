@@ -4051,3 +4051,249 @@ test("factoryObserver recovers from builder crash/interruption before apply and 
         app.close(); f.cleanup();
     }
 });
+
+test("planRun decouples parsePlanOutput format repair from independent review rounds and enforces vertical slicing prompts", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "plan-format-decouple", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "GO to Planning",
+            design: { summary: "Verified design", markdown: "# Design" },
+        });
+        approve(app, feature.id, "design");
+
+        const execution = app.lifecycle.begin(feature.id, "plan", actor);
+        const h = harness(app, execution);
+        const labels: string[] = [];
+        const captured = new Map<string, { prompt: string; data: Record<string, unknown> }>();
+        h.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            labels.push(label);
+            const data = object(JSON.parse(prompt.split("\nDATA:\n")[1]!.split("\n")[0]!), `${label} DATA`);
+            captured.set(label, { prompt, data });
+
+            if (label === "Factory:planner:0") return "{not valid json";
+            if (label === "Factory:planner:0:format:1") return { ...plan(), items: [plan().items[0]!] };
+            if (label === "Factory:plan-review:0") return { pass: false, findings: ["Round-0 finding: consolidate horizontal split."] };
+            if (label === "Factory:planner:1") return { summary: "Missing req coverage", items: [{ ...plan().items[0]!, requirementIds: [] }], blockingUnknowns: [] };
+            if (label === "Factory:planner:1:format:1") return { ...plan(), items: [plan().items[0]!] };
+            if (label === "Factory:plan-review:1") return { pass: false, findings: ["Round-1 finding: verify test flavor."] };
+            if (label === "Factory:planner:2") return { ...plan(), items: [plan().items[0]!] };
+            if (label === "Factory:plan-review:2") return { pass: true, findings: [] };
+            throw new Error(`Unexpected label: ${label}`);
+        };
+
+        const result = object(await finished(app, feature.id, execution, () => planRun(h.context, { provider })), "Plan result");
+        assert.equal(result.outcome, "plan_ready_for_review");
+        assert.deepEqual(labels, [
+            "Factory:planner:0",
+            "Factory:planner:0:format:1",
+            "Factory:plan-review:0",
+            "Factory:planner:1",
+            "Factory:planner:1:format:1",
+            "Factory:plan-review:1",
+            "Factory:planner:2",
+            "Factory:plan-review:2",
+        ]);
+
+        // Vertical slicing & anti-over-slicing rules appear in both planner and plan-review prompts.
+        const planner0 = captured.get("Factory:planner:0")!;
+        assert.match(planner0.prompt, /vertical capability, independent flight, or repository boundary/i);
+        assert.match(planner0.prompt, /Do not create standalone dead flag-declaration PBIs/i);
+        assert.match(planner0.prompt, /1 implementation PBI per independent flight/i);
+
+        const review0 = captured.get("Factory:plan-review:0")!;
+        assert.match(review0.prompt, /Flag standalone dead flag-declaration PBIs, telemetry-only PBIs, or unnecessary horizontal layer splits/i);
+        assert.match(review0.prompt, /do not demand unnecessary splitting/i);
+
+        // Format repair on round 0 carries formatError & invalidCandidate without clobbering findings.
+        const repair0 = captured.get("Factory:planner:0:format:1")!;
+        assert.match(String(repair0.data.formatError || ""), /JSON object|trailing fenced JSON/i);
+        assert.equal(repair0.data.invalidCandidate, "{not valid json");
+        assert.deepEqual(repair0.data.findings, []);
+
+        // Format repair on round 1 preserves active review findings from round 0 (never dropped into priorResolvedFindings).
+        const repair1 = captured.get("Factory:planner:1:format:1")!;
+        assert.ok(typeof repair1.data.formatError === "string" && repair1.data.formatError.length > 0);
+        assert.deepEqual(repair1.data.findings, ["Round-0 finding: consolidate horizontal split."]);
+        assert.equal("priorResolvedFindings" in repair1.data, false);
+
+        // Exhausting format repairs saves planning_attempt NO-GO and throws plan_no_go.
+        const featureFail = app.execute({ kind: "create_feature", requestId: "plan-format-exhaust", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: featureFail.id, expectedRevision: featureFail.current.id }, actor,
+            { granted: true, revisionId: featureFail.current.id, actor });
+        app.lifecycle.store.artifact(featureFail.id, "design", featureFail.current.id, {
+            recommendation: "GO to Planning",
+            design: { summary: "Verified design" },
+        });
+        approve(app, featureFail.id, "design");
+
+        const failExec = app.lifecycle.begin(featureFail.id, "plan", actor);
+        const failHarness = harness(app, failExec);
+        const failLabels: string[] = [];
+        failHarness.context.agent = async (_prompt, options) => {
+            failLabels.push(options?.label || "");
+            return "not-json-at-all";
+        };
+        await assert.rejects(
+            () => planRun(failHarness.context, { provider }),
+            (err: unknown) => err instanceof FactoryError && err.code === "plan_no_go",
+        );
+        assert.deepEqual(failLabels, [
+            "Factory:planner:0",
+            "Factory:planner:0:format:1",
+            "Factory:planner:0:format:2",
+        ]);
+        const savedFailAttempt = app.lifecycle.store.latest(featureFail.id, "planning_attempt");
+        assert.ok(savedFailAttempt);
+        assert.equal(object(savedFailAttempt.content, "Attempt").recommendation, "NO-GO");
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("planRun carries forward prior planning_attempt candidate, findings, and human request_revision feedback on rerun", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        app.lifecycle.configure(config(), actor);
+        const feature = app.execute({ kind: "create_feature", requestId: "plan-carry-forward", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id }, actor,
+            { granted: true, revisionId: feature.current.id, actor });
+        app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "GO to Planning",
+            design: { summary: "Verified design", markdown: "# Design" },
+        });
+        approve(app, feature.id, "design");
+
+        // Run 1: fails all 3 review rounds -> saves planning_attempt NO-GO.
+        const exec1 = app.lifecycle.begin(feature.id, "plan", actor);
+        const h1 = harness(app, exec1);
+        const round2Candidate = {
+            ...plan(),
+            summary: "Candidate from run 1 round 2",
+            items: [plan().items[0]!],
+        };
+        h1.context.agent = async (_prompt, options) => {
+            const label = options?.label || "";
+            if (label === "Factory:planner:0") return { ...plan(), summary: "Candidate r0", items: [plan().items[0]!] };
+            if (label === "Factory:plan-review:0") return { pass: false, findings: ["Finding R0: fix Hilt module."] };
+            if (label === "Factory:planner:1") return { ...plan(), summary: "Candidate r1", items: [plan().items[0]!] };
+            if (label === "Factory:plan-review:1") return { pass: false, findings: ["Finding R1: fix detekt rule."] };
+            if (label === "Factory:planner:2") return round2Candidate;
+            if (label === "Factory:plan-review:2") return { pass: false, findings: ["Finding R2: consolidate into 3 vertical PBIs."] };
+            throw new Error(`Unexpected label: ${label}`);
+        };
+        await assert.rejects(
+            () => planRun(h1.context, { provider }),
+            (err: unknown) => err instanceof FactoryError && err.code === "plan_no_go",
+        );
+
+        const viewAfterNoGo = app.lifecycle.store.view(feature.id);
+        const attemptId = viewAfterNoGo.currentArtifacts.planningAttempt;
+        assert.ok(attemptId, "currentArtifacts.planningAttempt must surface the failed attempt ID");
+        assert.equal(viewAfterNoGo.currentArtifacts.plan, null);
+
+        // Attach human slicing guidance directly on the failed planning_attempt via request_revision.
+        const revisionCmd = {
+            kind: "request_revision",
+            featureId: feature.id,
+            stage: "plan",
+            expectedArtifactId: attemptId,
+            feedback: "Consolidate into 3 PBIs: Flight #1, Flight #2, pre-mortem.",
+        };
+        const prepared = app.prepare(revisionCmd);
+        assert.ok(prepared.consentKey);
+        await app.submit(revisionCmd, actor, { granted: true, revisionId: prepared.consentKey!, actor });
+
+        // Run 2: fresh plan execution carries forward priorPlan, latest findings, priorResolvedFindings, and human feedback.
+        const exec2 = app.lifecycle.begin(feature.id, "plan", actor);
+        const h2 = harness(app, exec2);
+        const run2Captured = new Map<string, { prompt: string; data: Record<string, unknown> }>();
+        h2.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            const data = object(JSON.parse(prompt.split("\nDATA:\n")[1]!.split("\n")[0]!), `${label} DATA`);
+            run2Captured.set(label, { prompt, data });
+            if (label === "Factory:planner:0") return { ...plan(), summary: "Consolidated 3-PBI plan", items: [plan().items[0]!] };
+            if (label === "Factory:plan-review:0") return { pass: true, findings: [] };
+            throw new Error(`Unexpected label: ${label}`);
+        };
+
+        const run2Result = object(await finished(app, feature.id, exec2, () => planRun(h2.context, { provider })), "Run 2 plan result");
+        assert.equal(run2Result.outcome, "plan_ready_for_review");
+
+        const planner0 = run2Captured.get("Factory:planner:0")!;
+        assert.match(planner0.prompt, /prior planning attempt on this approved design already produced priorPlan/i);
+        assert.equal(object(planner0.data.priorPlan, "priorPlan").summary, "Candidate from run 1 round 2");
+        assert.deepEqual(planner0.data.findings, ["Finding R2: consolidate into 3 vertical PBIs."]);
+        assert.deepEqual(planner0.data.priorResolvedFindings, ["Finding R0: fix Hilt module.", "Finding R1: fix detekt rule."]);
+        assert.ok(
+            Array.isArray(planner0.data.feedback) &&
+            planner0.data.feedback.some((entry) => typeof entry === "object" && entry !== null && (entry as Record<string, unknown>).text === "Consolidate into 3 PBIs: Flight #1, Flight #2, pre-mortem."),
+        );
+
+        const review0 = run2Captured.get("Factory:plan-review:0")!;
+        assert.ok(Array.isArray(review0.data.feedback) && review0.data.feedback.length === 1);
+
+        // Once the new passing plan is saved, planningAttempt is superseded and cleared from currentArtifacts.
+        const viewAfterPass = app.lifecycle.store.view(feature.id);
+        assert.equal(viewAfterPass.currentArtifacts.plan, run2Result.artifactId);
+        assert.equal(viewAfterPass.currentArtifacts.planningAttempt, undefined);
+
+        // Edge case: prior planning_attempt where all candidates failed parsing still carries forward validationError cleanly.
+        const featureParseFail = app.execute({ kind: "create_feature", requestId: "plan-carry-unparseable", input: requirements() }, actor);
+        app.execute({ kind: "approve_requirements", featureId: featureParseFail.id, expectedRevision: featureParseFail.current.id }, actor,
+            { granted: true, revisionId: featureParseFail.current.id, actor });
+        const designParseFail = app.lifecycle.store.artifact(featureParseFail.id, "design", featureParseFail.current.id, {
+            recommendation: "GO to Planning",
+            design: { summary: "Verified design" },
+        });
+        approve(app, featureParseFail.id, "design");
+        app.lifecycle.store.artifact(featureParseFail.id, "planning_attempt", featureParseFail.current.id, {
+            recommendation: "NO-GO",
+            reviewHistory: [
+                { attempt: 0, validationError: "Every approved requirement must be covered.", candidate: "{broken" },
+            ],
+        }, designParseFail.id);
+
+        const execParseRetry = app.lifecycle.begin(featureParseFail.id, "plan", actor);
+        const hParseRetry = harness(app, execParseRetry);
+        const retryCaptured = new Map<string, { prompt: string; data: Record<string, unknown> }>();
+        hParseRetry.context.agent = async (prompt, options) => {
+            const label = options?.label || "";
+            if (label === "Factory:planner:0") {
+                retryCaptured.set(label, { prompt, data: object(JSON.parse(prompt.split("\nDATA:\n")[1]!.split("\n")[0]!), "Retry DATA") });
+                return { ...plan(), items: [plan().items[0]!] };
+            }
+            if (label === "Factory:plan-review:0") return { pass: true, findings: [] };
+            throw new Error(`Unexpected label: ${label}`);
+        };
+        const parseRetryResult = object(await finished(app, featureParseFail.id, execParseRetry, () => planRun(hParseRetry.context, { provider })), "Parse retry result");
+        assert.equal(parseRetryResult.outcome, "plan_ready_for_review");
+        const retryPlanner0 = retryCaptured.get("Factory:planner:0")!;
+        assert.ok(retryPlanner0);
+        assert.equal(retryPlanner0.data.priorPlan, null);
+        assert.deepEqual(retryPlanner0.data.findings, ["Every approved requirement must be covered."]);
+        assert.match(retryPlanner0.prompt, /prior planning attempt on this approved design failed with the issues in findings/i);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
