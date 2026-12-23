@@ -509,6 +509,62 @@ export class SharedAuthority {
         this.save(current);
     }
 
+    async reclaimRunForResume(featureId: string, execution: Execution): Promise<void> {
+        this.assertNoCompletionConflict(featureId);
+        const cached = this.cached(featureId);
+        if (!cached) return;
+        const current = await this.provider.read(cached.target);
+        if (!current || current.snapshot.feature.id !== featureId) {
+            throw new FactoryError("shared_run_revoked", "The shared run claim or approved inputs changed. No result or downstream action was accepted.", 409);
+        }
+        if (current.snapshot.lock?.id === execution.id) {
+            if (current.digest !== cached.digest) {
+                throw new FactoryError("shared_run_revoked", "The shared run claim or approved inputs changed. No result or downstream action was accepted.", 409);
+            }
+            this.save(current);
+            return;
+        }
+        if (current.snapshot.lock) {
+            throw new FactoryError("shared_busy", "Another shared operation owns this feature. Inspect it; never take over an active run automatically.", 409);
+        }
+        const autoReleased = current.snapshot.state.events.some(
+            (entry) => entry.kind === "shared_claim_released_failed" && entry.reference === execution.id,
+        );
+        const manuallyReleased = current.snapshot.state.events.some(
+            (entry) => entry.kind === "shared_claim_released" && entry.reference === execution.id,
+        );
+        if (execution.status !== "error" || !execution.runtimeId || !autoReleased || manuallyReleased ||
+            hasUncertainOperation(current.snapshot.state.operations)) {
+            throw new FactoryError("shared_run_revoked", "The shared run claim or approved inputs changed. No result or downstream action was accepted.", 409);
+        }
+        const priorLocalOperations = this.app.lifecycle.store.state(featureId).operations;
+        if (hasUncertainOperation(priorLocalOperations) ||
+            digest(priorLocalOperations) !== digest(current.snapshot.state.operations) ||
+            current.snapshot.state.completed) {
+            throw new FactoryError("shared_run_revoked", "The shared run claim or approved inputs changed. No result or downstream action was accepted.", 409);
+        }
+        const targetArtifactKind = execution.kind === "implement" ? "implementation" : execution.kind;
+        if (current.snapshot.state.artifacts.some((artifact) =>
+            artifact.kind === targetArtifactKind &&
+            artifact.requirementsRevision === execution.requirementsRevision &&
+            artifact.executionId && artifact.executionId !== execution.id &&
+            artifact.createdAt >= execution.createdAt)) {
+            throw new FactoryError("shared_run_revoked", "Another execution already produced output for this stage. Review it instead of resuming the failed run.", 409);
+        }
+        if (current.revision >= cached.revision && this.hydrate(this.app, current)) {
+            this.save(current);
+        }
+        this.app.lifecycle.assertFresh(featureId, execution.id);
+        const actor = await this.provider.identity(current.target);
+        const saved = await this.provider.write(
+            current.target,
+            current,
+            { ...current.snapshot, lock: { id: execution.id, kind: execution.kind, actor, createdAt: now() } },
+            actor,
+        );
+        this.save(saved);
+    }
+
     async checkpointRun(featureId: string, executionId: string): Promise<void> {
         const cached = this.cached(featureId);
         if (!cached) return;
@@ -615,7 +671,9 @@ export class SharedAuthority {
         if (command.kind === "supersede_execution") {
             return dispatch(this.app, input, actor, consent);
         }
-        if (id && command.kind !== "report_progress" && command.kind !== "release_shared_claim") {
+        const isResumingLockedExecution = command.kind === "control_run" && command.action === "resume" &&
+            typeof command.executionId === "string" && command.executionId === this.cached(id || "")?.snapshot.lock?.id;
+        if (id && command.kind !== "report_progress" && command.kind !== "release_shared_claim" && !isResumingLockedExecution) {
             const priorLockId = this.cached(id)?.snapshot.lock?.id;
             if (priorLockId) await this.releaseFailedRun(id, priorLockId);
         }

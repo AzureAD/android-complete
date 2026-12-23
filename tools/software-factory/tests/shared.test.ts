@@ -17,6 +17,7 @@ import { AdoAccessTokenCache } from "../providers/ado-token.ts";
 import { ExternalProvider } from "../providers/external.ts";
 import { FACTORY_READER } from "../runtime/reader.ts";
 import { awaitWorkflowRegistration } from "../runtime/registration.ts";
+import { sourcePins } from "../runtime/sources.ts";
 import { TeamProvider, teamConfig } from "./team-provider.ts";
 import type { Provider } from "../providers/provider.ts";
 import { analysisConfiguration, sharedConfiguration, type WorkItem } from "../core/lifecycle-contracts.ts";
@@ -1722,4 +1723,190 @@ test("read-only az account get-access-token retries once on transient provider_c
     await assert.rejects(() => unavailableCache.getToken(), /Required tool az is not available/);
     assert.equal(unavailableAttempts, 1, "cli_unavailable must fail immediately without retry");
     assert.deepEqual(unavailableSleeps, []);
+});
+
+test("control_run resume re-acquires an auto-released shared claim after resumable error while failing closed on competing claims, manual revocations, and stale inputs", async () => {
+    const f = teamFixture();
+    let appRef: Application | undefined;
+    try {
+        const app = f.create("resume-reclaim-lock");
+        const ws = app.registry.project.workspace;
+        app.lifecycle.configure(teamConfig(".", "resume-reclaim-lock"), actor);
+        execFileSync("git", ["init", "--quiet", ws]);
+        execFileSync("git", ["-C", ws, "config", "user.email", "test@example.com"]);
+        execFileSync("git", ["-C", ws, "config", "user.name", "Test"]);
+        writeFileSync(path.join(ws, "README.md"), "fixture\n");
+        execFileSync("git", ["-C", ws, "add", "README.md"]);
+        execFileSync("git", ["-C", ws, "commit", "--quiet", "-m", "init"]);
+        appRef = app;
+
+        const draft = app.execute({ kind: "create_feature", requestId: "resume-reclaim-draft", input: requirements() }, actor);
+        await submit(app, { kind: "publish_feature", featureId: draft.id, target });
+        const feature = (await f.provider.read(target))!.snapshot.feature;
+        await submit(app, { kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id });
+
+        const pins = await sourcePins(app.lifecycle);
+        const execution = app.lifecycle.begin(
+            feature.id, "design", actor, pins, {}, undefined,
+            { sessionId: actor.sessionId!, kind: "chat", established: true },
+        );
+        await app.shared.claimRun(feature.id, execution);
+        app.lifecycle.store.updateExecution(feature.id, execution.id, {
+            runtimeId: "resumable-failed-run-1",
+            status: "error",
+            errorCode: "local_checkout_dirty",
+            error: "Local delivery requires a clean isolated checkout; existing changes were not modified.",
+        });
+
+        // Auto-release the lock on failure (exactly what controller.ts does after an errored run settles).
+        await app.shared.releaseFailedRun(feature.id, execution.id);
+        const afterRelease = (await f.provider.read(target))!;
+        assert.equal(afterRelease.snapshot.lock, null);
+        assert.ok(afterRelease.snapshot.state.events.some((e) => e.kind === "shared_claim_released_failed" && e.reference === execution.id));
+
+        const sessionHash = createHash("sha256").update(actor.sessionId!).digest("hex");
+        let resumeCount = 0;
+        let failNextResume = true;
+        let sawLockInsideResume = false;
+        const session = {
+            sessionId: actor.sessionId!,
+            rpc: {
+                extensions: { list: async () => ({ extensions: [{ id: "project:SoftwareFactory", name: "SoftwareFactory", source: "project" as const, status: "running" as const }] }), reload: async () => {} },
+                tools: {
+                    initializeAndValidate: async () => ({ toolNames: [] }),
+                    getCurrentMetadata: async () => ({ tools: [{ name: "view", description: "v" }, { name: "glob", description: "g" }, { name: "grep", description: "s" }] }),
+                    execute: async () => ({
+                        resultType: "success" as const,
+                        textResultForLlm: JSON.stringify({
+                            ready: true, sessionId: "******", sessionIdHash: sessionHash,
+                            workflowNames: ["software-factory-design"], runtimeFingerprint: runtimeFingerprint(), readerAgent: FACTORY_READER,
+                        }),
+                    }),
+                },
+            },
+            workflow: {
+                run: async () => { throw new Error("unexpected run"); },
+                resume: async (runId: string) => {
+                    assert.equal(runId, "resumable-failed-run-1");
+                    resumeCount++;
+                    // Re-acquired lock MUST pass assertRun inside the resumed workflow body!
+                    await app.shared.assertRun(feature.id, execution.id);
+                    sawLockInsideResume = true;
+                    if (failNextResume) {
+                        failNextResume = false;
+                        throw new Error("Transient resume RPC failure");
+                    }
+                    await app.shared.finishRun(feature.id, execution.id);
+                    return { runId, status: "completed" as const, result: { resumed: true } };
+                },
+                pause: async () => { throw new Error("unexpected pause"); },
+                cancel: async () => { throw new Error("unexpected cancel"); },
+                getRun: async () => ({ runId: "resumable-failed-run-1", status: "error" as const }),
+                getRunDetail: async () => ({
+                    runId: "resumable-failed-run-1", workflowName: "software-factory-design", description: "Design", status: "completed" as const,
+                    revision: 2, createdAt: Date.now(), startedAt: Date.now(), updatedAt: Date.now(), completedAt: Date.now(),
+                    currentPhase: null, declaredPhaseCount: 1, liveAgentCount: 0, totalSpawnedAgentCount: 0,
+                    consumed: { subagents: 1, activeMs: 10, nanoAiu: 0 },
+                    declaredLimits: {}, approved: null, observedAt: Date.now(), activeSegmentStartedAt: null,
+                    terminal: null, canResume: false, phases: [], agents: [],
+                    progress: { records: [], oldestSeq: null, newestSeq: null, hasMoreOlder: false, hasMoreNewer: false, revision: 2 },
+                }),
+            },
+        };
+
+        await app.bindChatSession(session);
+
+        // 1. If a competing owner holds the ADO lock, resume MUST fail closed with shared_busy without stealing it.
+        const unlocked = (await f.provider.read(target))!;
+        const competingSnap = structuredClone(unlocked.snapshot);
+        competingSnap.lock = { id: "other-owner-exec", kind: "design", actor: f.provider.user, createdAt: new Date().toISOString() };
+        const competingRecord = await f.provider.write(target, unlocked, competingSnap, f.provider.user);
+        await assert.rejects(
+            () => submit(app, { kind: "control_run", featureId: feature.id, executionId: execution.id, action: "resume" }),
+            (error: unknown) => error instanceof FactoryError && error.code === "shared_busy",
+        );
+        assert.equal((await f.provider.read(target))!.snapshot.lock?.id, "other-owner-exec");
+        // Clear competing lock so we can test the real resume path.
+        const clearedSnap = structuredClone(competingRecord.snapshot);
+        clearedSnap.lock = null;
+        await f.provider.write(target, competingRecord, clearedSnap, f.provider.user);
+
+        // 2. If session.workflow.resume() throws, the newly re-claimed lock must be cleanly released (not leaked).
+        await submit(app, { kind: "control_run", featureId: feature.id, executionId: execution.id, action: "resume" });
+        const failDeadline = Date.now() + 10_000;
+        while (Date.now() < failDeadline) {
+            const current = app.lifecycle.store.execution(feature.id, execution.id);
+            const live = (await f.provider.read(target))!;
+            if (current.status === "error" && resumeCount === 1 && live.snapshot.lock === null) break;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        assert.equal(resumeCount, 1);
+        assert.equal(sawLockInsideResume, true, "Resumed workflow must observe its re-claimed shared lock");
+        assert.equal((await f.provider.read(target))!.snapshot.lock, null, "Failed resume must release its re-claimed lock");
+
+        // 3. Subsequent control_run(action: "resume") succeeds, re-claims the lock, passes assertRun, and completes!
+        sawLockInsideResume = false;
+        await submit(app, { kind: "control_run", featureId: feature.id, executionId: execution.id, action: "resume" });
+        const okDeadline = Date.now() + 10_000;
+        while (Date.now() < okDeadline) {
+            const current = app.lifecycle.store.execution(feature.id, execution.id);
+            if (current.status === "completed") break;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        const settled = app.lifecycle.store.execution(feature.id, execution.id);
+        assert.equal(settled.status, "completed", settled.error || settled.status);
+        assert.equal(resumeCount, 2);
+        assert.equal(sawLockInsideResume, true);
+        assert.equal((await f.provider.read(target))!.snapshot.lock, null);
+
+        // 4. Direct reclaimRunForResume safety checks: paused run with revoked claim, manually released claim, competing artifact, and stale requirements MUST fail closed.
+        const pausedExec = app.lifecycle.begin(feature.id, "design", actor, pins);
+        await app.shared.claimRun(feature.id, pausedExec);
+        app.lifecycle.store.updateExecution(feature.id, pausedExec.id, { runtimeId: "paused-revoked-1", status: "paused" });
+        await app.shared.release(feature.id, pausedExec.id, "Operator revoked paused claim", actor);
+        await assert.rejects(
+            () => app.shared.reclaimRunForResume(feature.id, app.lifecycle.store.execution(feature.id, pausedExec.id)),
+            (error: unknown) => error instanceof FactoryError && error.code === "shared_run_revoked",
+        );
+        app.lifecycle.store.updateExecution(feature.id, pausedExec.id, { status: "superseded" });
+
+        const manuallyRevokedErr = app.lifecycle.begin(feature.id, "design", actor, pins);
+        await app.shared.claimRun(feature.id, manuallyRevokedErr);
+        app.lifecycle.store.updateExecution(feature.id, manuallyRevokedErr.id, { runtimeId: "err-revoked-1", status: "error", errorCode: "workflow_failed" });
+        await app.shared.release(feature.id, manuallyRevokedErr.id, "Operator explicitly revoked errored claim", actor);
+        await assert.rejects(
+            () => app.shared.reclaimRunForResume(feature.id, app.lifecycle.store.execution(feature.id, manuallyRevokedErr.id)),
+            (error: unknown) => error instanceof FactoryError && error.code === "shared_run_revoked",
+        );
+
+        // 5. Competing stage artifact written while lock was released blocks resume with shared_run_revoked.
+        const autoReleasedExec = app.lifecycle.begin(feature.id, "design", actor, pins);
+        await app.shared.claimRun(feature.id, autoReleasedExec);
+        app.lifecycle.store.updateExecution(feature.id, autoReleasedExec.id, { runtimeId: "err-competing-art-1", status: "error", errorCode: "local_checkout_dirty" });
+        await app.shared.releaseFailedRun(feature.id, autoReleasedExec.id);
+        const releasedForArt = (await f.provider.read(target))!;
+        const withCompetingArt = structuredClone(releasedForArt.snapshot);
+        const designContent = { recommendation: "Ready for human review", summary: "Produced by another execution" };
+        withCompetingArt.state.artifacts.push({
+            id: "art-competing-design",
+            kind: "design",
+            requirementsRevision: feature.current.id,
+            parentId: null,
+            generation: 0,
+            configurationId: app.lifecycle.store.configuration()!.id,
+            analysisHash: hash(analysisConfiguration(app.lifecycle.store.configuration()!.value)),
+            executionId: "other-exec-that-finished",
+            content: designContent,
+            hash: hash(designContent),
+            createdAt: new Date(Date.now() + 1000).toISOString(),
+        });
+        await f.provider.write(target, releasedForArt, withCompetingArt, f.provider.user);
+        await assert.rejects(
+            () => app.shared.reclaimRunForResume(feature.id, app.lifecycle.store.execution(feature.id, autoReleasedExec.id)),
+            (error: unknown) => error instanceof FactoryError && error.code === "shared_run_revoked",
+        );
+    } finally {
+        await appRef?.shutdown();
+        f.cleanup();
+    }
 });

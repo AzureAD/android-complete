@@ -1039,29 +1039,57 @@ export async function implementRun(ctx: Context, dependencies?: { provider: Prov
                     repo.baseBranch,
                     systemRunner,
                 );
-                await assertCleanLocalBaseline(repoRoot, repo.baseBranch);
-                if (factory.provider.verifyLocalReadiness) {
+                const canonicalTargetRoot = realpathSync(repoRoot);
+                const otherRepoPins = (pins: Record<string, string>) => {
+                    const filtered: Record<string, string> = {};
+                    const norm = (v: string) => process.platform === "win32" ? v.toLowerCase() : v;
+                    const targetKey = norm(canonicalTargetRoot);
+                    for (const [k, v] of Object.entries(pins)) {
+                        if (norm(k) !== targetKey) filtered[k] = v;
+                    }
+                    return filtered;
+                };
+                let baselineVerifiedInThisAttempt = false;
+                const baseline = object(await ctx.step(`${executionId}:local-baseline:${item.id}`, async () => {
+                    await assertCleanLocalBaseline(repoRoot, repo.baseBranch);
                     const localHead = await systemRunner.run("git", ["rev-parse", "HEAD"], { cwd: repoRoot });
-                    await factory.provider.verifyLocalReadiness(repo, localHead);
-                }
-                if (Object.keys(execution.sourcePins).length && JSON.stringify(await sourcePins(factory)) !== JSON.stringify(execution.sourcePins)) {
-                    throw new FactoryError("source_drift", "Source changed since admission. Start a newly reviewed implementation run.", 409);
+                    if (factory.provider.verifyLocalReadiness) {
+                        await factory.provider.verifyLocalReadiness(repo, localHead);
+                    }
+                    if (Object.keys(execution.sourcePins).length && JSON.stringify(await sourcePins(factory)) !== JSON.stringify(execution.sourcePins)) {
+                        throw new FactoryError("source_drift", "Source changed since admission. Start a newly reviewed implementation run.", 409);
+                    }
+                    baselineVerifiedInThisAttempt = true;
+                    return { head: localHead, baseBranch: repo.baseBranch };
+                }), "Local baseline");
+                if (!baselineVerifiedInThisAttempt) {
+                    const baselineHead = text(baseline.head, "Baseline head");
+                    const options = { cwd: repoRoot };
+                    const head = await systemRunner.run("git", ["rev-parse", "HEAD"], options);
+                    const base = await systemRunner.run("git", ["rev-parse", `refs/remotes/origin/${repo.baseBranch}^{commit}`], options);
+                    if (head !== baselineHead || head !== base) {
+                        throw new FactoryError("local_base_changed", "The isolated checkout must be at the approved origin base before coding.", 409);
+                    }
+                    if (Object.keys(execution.sourcePins).length &&
+                        JSON.stringify(otherRepoPins(await sourcePins(factory))) !== JSON.stringify(otherRepoPins(execution.sourcePins))) {
+                        throw new FactoryError("source_drift", "Source changed since admission. Start a newly reviewed implementation run.", 409);
+                    }
+                    const dirtyStatus = await systemRunner.run("git", ["status", "--porcelain=v1", "--untracked-files=all"], options);
+                    if (dirtyStatus) {
+                        ctx.log(`Replaying ${item.id}: resetting leftover uncommitted edits in ${repo.localPath} back to baseline ${baselineHead.slice(0, 12)} before replaying journaled builder steps.`);
+                        await systemRunner.run("git", ["reset", "--hard", baselineHead], options);
+                        await systemRunner.run("git", ["clean", "-fd", "-e", ".software-factory-repairs"], options);
+                    }
+                    await assertCleanLocalBaseline(repoRoot, repo.baseBranch);
+                    if (Object.keys(execution.sourcePins).length && JSON.stringify(await sourcePins(factory)) !== JSON.stringify(execution.sourcePins)) {
+                        throw new FactoryError("source_drift", "Source changed since admission. Start a newly reviewed implementation run.", 409);
+                    }
                 }
                 const backups = new Map<string, LocalBackup>();
                 let currentFiles: CodeImplementationFile[] = [];
                 let builderSummary = "";
 
                 try {
-                    const canonicalTargetRoot = realpathSync(repoRoot);
-                    const otherRepoPins = (pins: Record<string, string>) => {
-                        const filtered: Record<string, string> = {};
-                        const norm = (v: string) => process.platform === "win32" ? v.toLowerCase() : v;
-                        const targetKey = norm(canonicalTargetRoot);
-                        for (const [k, v] of Object.entries(pins)) {
-                            if (norm(k) !== targetKey) filtered[k] = v;
-                        }
-                        return filtered;
-                    };
                     const prepared = await prepareFactoryCode({
                         ctx: { ...ctx, phase }, executionId, workspace: factory.store.registry.project.workspace,
                         repoRoot,
@@ -1552,6 +1580,11 @@ export const implementWorkflow: WorkflowDefinition = {
     meta: {
         name: "software-factory-implement", description: "Run the Stage 3 builder and independent reviewer, publish the reviewed PR, and observe it without modifying it before human review.",
         argsSchema,
+        limits: {
+            maxConcurrentSubagents: 1,
+            maxTotalSubagents: 50,
+            timeoutSeconds: 14400,
+        },
         phases: [
             "Validate task and gather evidence",
             "Build initial implementation",

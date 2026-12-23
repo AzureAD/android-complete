@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { Application } from "../core/application.ts";
@@ -48,7 +48,7 @@ function initializeRepository(root: string, content = "// baseline\n") {
     return execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
 }
 
-test("Factory declares no AI-credit cap while preserving independent design bounds", () => {
+test("Factory declares no AI-credit cap while preserving independent design and implement bounds", () => {
     for (const workflow of [intakeWorkflow, designWorkflow, planWorkflow, implementWorkflow, monitorWorkflow]) {
         assert.equal(workflow.meta.limits?.maxAiCredits, undefined, workflow.meta.name);
     }
@@ -56,6 +56,11 @@ test("Factory declares no AI-credit cap while preserving independent design boun
         maxConcurrentSubagents: standaloneDesign.meta.limits.maxConcurrentSubagents,
         maxTotalSubagents: standaloneDesign.meta.limits.maxTotalSubagents,
         timeoutSeconds: standaloneDesign.meta.limits.timeoutSeconds,
+    });
+    assert.deepEqual(implementWorkflow.meta.limits, {
+        maxConcurrentSubagents: 1,
+        maxTotalSubagents: 50,
+        timeoutSeconds: 14400,
     });
     assert.equal(standaloneDesign.meta.limits.maxAiCredits, 20, "The standalone workflow is not changed by Factory's override.");
 });
@@ -4291,6 +4296,165 @@ test("planRun carries forward prior planning_attempt candidate, findings, and hu
         assert.equal(retryPlanner0.data.priorPlan, null);
         assert.deepEqual(retryPlanner0.data.findings, ["Every approved requirement must be covered."]);
         assert.match(retryPlanner0.prompt, /prior planning attempt on this approved design failed with the issues in findings/i);
+    } finally {
+        if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
+        if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
+        app.close(); f.cleanup();
+    }
+});
+
+test("implementRun replays cleanly when leftover builder edits remain on disk after host restart, while failing closed on initial dirty checkout or base drift", async () => {
+    const f = fixture();
+    const provider = new FakeProvider();
+    const app = new Application({ ...f.options, provider });
+    const oldHome = process.env.SOFTWARE_FACTORY_HOME;
+    const oldWorkspace = process.env.SOFTWARE_FACTORY_WORKSPACE;
+    process.env.SOFTWARE_FACTORY_HOME = f.directory;
+    process.env.SOFTWARE_FACTORY_WORKSPACE = f.workspace;
+    try {
+        initializeRepository(f.workspace);
+        const baselineA = "class A { fun baseline() = 0 }\n";
+        const baselineRemove = "class RemoveMe\n";
+        writeFileSync(path.join(f.workspace, ".gitignore"), "local.properties\n");
+        writeFileSync(path.join(f.workspace, "A.kt"), baselineA);
+        writeFileSync(path.join(f.workspace, "RemoveMe.kt"), baselineRemove);
+        execFileSync("git", ["add", ".gitignore", "A.kt", "RemoveMe.kt"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "-m", "Add baseline files"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["update-ref", "refs/remotes/origin/dev", "HEAD"], { cwd: f.workspace, stdio: "pipe" });
+        // Gitignored file must survive replay cleanup untouched.
+        writeFileSync(path.join(f.workspace, "local.properties"), "sdk.dir=C:\\\\Android\\\\Sdk\n");
+
+        const { feature } = await approvedDispatchWave(app, "local", { ...plan(), items: [plan().items[0]!] });
+
+        // 1. Initial attempt === 1 on a genuinely dirty checkout MUST still fail closed with local_checkout_dirty and preserve user edits.
+        const dirtyUserEdit = "class A { fun userUncommittedWork() = 99 }\n";
+        writeFileSync(path.join(f.workspace, "A.kt"), dirtyUserEdit);
+        const dirtyPins = await sourcePins(app.lifecycle);
+        const dirtyExec = app.lifecycle.begin(feature.id, "implement", actor, dirtyPins);
+        const dirtyHarness = harness(app, dirtyExec);
+        let dirtyBuilderCalls = 0;
+        dirtyHarness.context.agent = async () => { dirtyBuilderCalls++; return {}; };
+        await assert.rejects(
+            () => implementRun(dirtyHarness.context, { provider }),
+            (error: unknown) => error instanceof FactoryError && error.code === "local_checkout_dirty",
+        );
+        assert.equal(dirtyBuilderCalls, 0, "Dirty initial checkout must reject before starting builder");
+        assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), dirtyUserEdit, "Dirty initial checkout must not modify user edits");
+        app.lifecycle.store.updateExecution(feature.id, dirtyExec.id, { status: "superseded" });
+
+        // Restore clean baseline before starting the real execution.
+        writeFileSync(path.join(f.workspace, "A.kt"), baselineA);
+        const admittedPins = await sourcePins(app.lifecycle);
+        const execution = app.lifecycle.begin(feature.id, "implement", actor, admittedPins);
+
+        const durableSteps = new Map<string, Json>();
+        let builderCalls = 0;
+        let reviewerCalls = 0;
+        const editedA = "class A { fun updated() = 42 }\n";
+        const createdNewFile = "class NewFeatureTest { fun passes() = assert(A().updated() == 42) }\n";
+
+        const makeContext = (runId?: string) => {
+            const h = harness(app, execution);
+            if (runId) (h.context as { runId: string }).runId = runId;
+            const readerSession = {
+                sessionId: execution.sessionId,
+                rpc: {
+                    tools: {
+                        initializeAndValidate: async () => ({ toolNames: [] }),
+                        getCurrentMetadata: async () => ({ tools: ["view", "glob", "grep"].map((name) => ({ name, description: "fixture" })) }),
+                        execute: async () => "fixture",
+                    },
+                },
+            };
+            const writerTools = createReaderTools(() => app, () => readerSession);
+            const editTool = writerTools.find((t) => t.name === "software_factory_edit_file")!;
+            const writeTool = writerTools.find((t) => t.name === "software_factory_write_file")!;
+            const deleteTool = writerTools.find((t) => t.name === "software_factory_delete_file")!;
+            const scopeIds = () => ({ featureId: feature.id, executionId: execution.id, writeToken: activeCoderScope(feature.id, execution.id)!.writeToken });
+
+            const baseStep = h.context.step;
+            h.context.step = async (key: string, producer: () => Json | Promise<Json>, options?: { volatile?: boolean }): Promise<Json> => {
+                if (options?.volatile) return baseStep(key, producer, options);
+                if (durableSteps.has(key)) return structuredClone(durableSteps.get(key))!;
+                const value = await baseStep(key, producer, options);
+                durableSteps.set(key, structuredClone(value));
+                return value;
+            };
+            h.context.agent = async (_prompt, options) => {
+                const label = options?.label || "";
+                if (label === "Factory:coder:A:round-1") {
+                    builderCalls++;
+                    await editTool.handler({ ...scopeIds(), path: "A.kt", old_str: "fun baseline() = 0", new_str: "fun updated() = 42" });
+                    await writeTool.handler({ ...scopeIds(), path: "NewFeatureTest.kt", content: createdNewFile });
+                    await deleteTool.handler({ ...scopeIds(), path: "RemoveMe.kt" });
+                    return {
+                        summary: "Updated A.kt, created NewFeatureTest.kt, deleted RemoveMe.kt",
+                        testsAddedOrUpdated: ["NewFeatureTest.kt"],
+                        blockingUnknowns: [],
+                    };
+                }
+                if (label === "Factory:code-reviewer:A:round-1") {
+                    reviewerCalls++;
+                    if (reviewerCalls === 1) {
+                        throw new Error("Simulated abrupt extension host restart during review");
+                    }
+                    assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), editedA);
+                    assert.equal(readFileSync(path.join(f.workspace, "NewFeatureTest.kt"), "utf8"), createdNewFile);
+                    assert.equal(existsSync(path.join(f.workspace, "RemoveMe.kt")), false);
+                    return "VERDICT: GO\n\nAll replayed changes verified on disk.\n";
+                }
+                throw new Error(`Unexpected label: ${label}`);
+            };
+            useCodeFeatureFixtures(h);
+            return h;
+        };
+
+        // Attempt 1: builder writes 3 changes and journals build-0 + normalized-build-0-v2; reviewer crashes.
+        const run1 = makeContext();
+        await assert.rejects(() => implementRun(run1.context, { provider }), /Simulated abrupt extension host restart/);
+        assert.equal(builderCalls, 1);
+        assert.equal(reviewerCalls, 1);
+
+        // Simulate abrupt extension-host crash where restoreLocalFiles NEVER ran: builder's dirty files + untracked dir remain on disk!
+        writeFileSync(path.join(f.workspace, "A.kt"), editedA);
+        writeFileSync(path.join(f.workspace, "NewFeatureTest.kt"), createdNewFile);
+        mkdirSync(path.join(f.workspace, "sub"), { recursive: true });
+        writeFileSync(path.join(f.workspace, "sub", "Leftover.kt"), "class Leftover\n");
+        rmSync(path.join(f.workspace, "RemoveMe.kt"));
+
+        // 2. If HEAD / origin base changed between attempts, replay MUST fail closed with local_base_changed without wiping dirty files.
+        const originalHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: f.workspace, encoding: "utf8" }).trim();
+        writeFileSync(path.join(f.workspace, "OtherBase.kt"), "class OtherBase\n");
+        execFileSync("git", ["add", "OtherBase.kt"], { cwd: f.workspace, stdio: "pipe" });
+        execFileSync("git", ["-c", "user.name=Factory Test", "-c", "user.email=factory@example.invalid", "commit", "-m", "Moved HEAD"], { cwd: f.workspace, stdio: "pipe" });
+        const movedHeadRun = makeContext(run1.context.runId);
+        await assert.rejects(
+            () => implementRun(movedHeadRun.context, { provider }),
+            (error: unknown) => error instanceof FactoryError && error.code === "local_base_changed",
+        );
+        assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8"), editedA, "Base drift must fail closed before touching dirty worktree files");
+        // Restore HEAD back to originalHead (keeping the dirty leftover builder files on disk).
+        execFileSync("git", ["reset", "--mixed", originalHead], { cwd: f.workspace, stdio: "pipe" });
+        rmSync(path.join(f.workspace, "OtherBase.kt"));
+
+        // 3. Attempt 2 replay with dirty leftover builder edits on disk: must NOT fail local_checkout_dirty or source_drift,
+        //    must NOT re-run the builder, must preserve gitignored local.properties, publish the exact tree, and restore clean HEAD afterward.
+        const run2 = makeContext(run1.context.runId);
+        const replayResult = object(await finished(app, feature.id, execution, () => implementRun(run2.context, { provider })), "Dirty-worktree replay implement result");
+        assert.equal(replayResult.outcome, "implementation_reviewed");
+        assert.equal(builderCalls, 1, "Replay must reuse journaled builder step");
+        assert.equal(reviewerCalls, 2);
+        assert.equal(readFileSync(path.join(f.workspace, "local.properties"), "utf8"), "sdk.dir=C:\\\\Android\\\\Sdk\n", "Gitignored local.properties must be preserved across replay");
+        assert.equal(readFileSync(path.join(f.workspace, "A.kt"), "utf8").replace(/\r\n/g, "\n"), baselineA, "Post-publication restore must revert A.kt back to clean HEAD");
+        assert.equal(existsSync(path.join(f.workspace, "NewFeatureTest.kt")), false, "Post-publication restore must remove newly created file");
+        assert.equal(existsSync(path.join(f.workspace, "sub", "Leftover.kt")), false, "Replay cleanup must remove leftover untracked files from aborted attempt");
+        assert.equal(readFileSync(path.join(f.workspace, "RemoveMe.kt"), "utf8").replace(/\r\n/g, "\n"), baselineRemove, "Post-publication restore must restore deleted baseline file");
+        const dispatchOp = app.lifecycle.store.state(feature.id).operations.find((entry) => entry.kind === "dispatch");
+        const publishedTree = dispatchOp?.publicationBinding?.source.tree;
+        assert.ok(publishedTree, "Replay must publish a verified Git tree");
+        assert.equal(execFileSync("git", ["show", `${publishedTree}:A.kt`], { cwd: f.workspace, encoding: "utf8" }), editedA);
+        assert.equal(execFileSync("git", ["show", `${publishedTree}:NewFeatureTest.kt`], { cwd: f.workspace, encoding: "utf8" }), createdNewFile);
+        assert.throws(() => execFileSync("git", ["cat-file", "-e", `${publishedTree}:RemoveMe.kt`], { cwd: f.workspace, stdio: "pipe" }));
     } finally {
         if (oldHome === undefined) delete process.env.SOFTWARE_FACTORY_HOME; else process.env.SOFTWARE_FACTORY_HOME = oldHome;
         if (oldWorkspace === undefined) delete process.env.SOFTWARE_FACTORY_WORKSPACE; else process.env.SOFTWARE_FACTORY_WORKSPACE = oldWorkspace;
