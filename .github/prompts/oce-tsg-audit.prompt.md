@@ -8,8 +8,12 @@ Use the `support-wiki-tsg-author` skill in **End-of-shift TSG audit** mode
 (`.github/skills/support-wiki-tsg-author/references/end-of-shift-audit.md`).
 
 - Default to a rolling **7-day window** ending now and the current engineer's
-  assigned IcMs unless a different alias, owning team ID, date range, or
-  explicit IcM list was supplied.
+  IcMs unless a different alias, owning team ID, date range, or explicit IcM
+  list was supplied.
+- Query `https://icmcluster.kusto.windows.net` (`IcmDataWarehouse`: `Incidents`
+  and `IncidentDescriptions`) first so **transferred-away and reassigned IcMs**
+  are included alongside still-assigned ones; fall back to
+  `icm-search_incidents` only if Kusto is unavailable (and disclose the gap).
 - Read IcM discussions (`icm-get_incident_discussion_entries`) and compare
   verified root causes, log signatures, and mitigations against canonical pages
   in **both** the Support Wiki (`Supportability/AzureAD`) and Engineering Hub

@@ -22,17 +22,61 @@ pick which item(s) to draft.
   an optional team-queue audit (`owningTeamId`) or explicit IcM ID list when
   requested.
 
-## 2. Pull and filter shift IcMs
+## 2. Pull and filter shift IcMs (including transferred-away & reassigned IcMs)
 
-1. Query `icm-search_incidents` for the resolved alias/team and 7-day window
-   (`dateRange.createdAfter` / `createdBefore`, or modified within the window
-   for carried-over IcMs).
-2. Prioritize **Mitigated** and **Resolved** incidents (especially
-   `CustomerReported` and recurring `LiveSite` incidents), plus `Active`
-   incidents that already have a confirmed diagnosis or workaround.
-3. Exclude noise (`isNoise == true`), synthetic test alerts, and pure
-   duplicate/correlated child incidents (note recurrence count on the parent
-   cluster instead of analyzing the same issue twice).
+**Important:** `icm-search_incidents` only returns IcMs *currently* assigned to
+the OCE or team, so it misses transferred-away IcMs — which are often the
+highest-value CSS deflection TSG candidates.
+
+1. **Primary discovery (Kusto `IcmDataWarehouse` — catches transfers and
+   reassignments):** Query `https://icmcluster.kusto.windows.net` database
+   `IcmDataWarehouse` using the `kusto` MCP tool. Both `Incidents` (append-only
+   ownership/state history) and `IncidentDescriptions` (`ChangedBy`) capture
+   IcMs that touched the OCE or team during the shift even after transfer:
+
+   ```kql
+   let alias = "<oce-alias>";
+   let window = 7d;
+   let byHistory = Incidents
+   | where ModifiedDate >= ago(window)
+   | where OwningContactAlias =~ alias or MitigatedBy =~ alias or ResolvedBy =~ alias
+   | summarize TouchedAt = max(ModifiedDate), TeamsWhileTouched = make_set(OwningTeamName, 5) by IncidentId;
+   let byComment = IncidentDescriptions
+   | where Date >= ago(window)
+   | where ChangedBy =~ alias
+   | summarize TouchedAt = max(Date) by IncidentId;
+   let touched = union byHistory, byComment
+   | summarize TouchedAt = max(TouchedAt) by IncidentId;
+   let currentState = Incidents
+   | where IncidentId in (touched)
+   | summarize arg_max(ModifiedDate, OwningContactAlias, OwningTeamName, Status, IsNoise, Title, IncidentType) by IncidentId;
+   touched
+   | join kind=inner currentState on IncidentId
+   | where IsNoise == 0
+   | extend OwnershipDisposition = case(
+       OwningContactAlias =~ alias, "Still assigned",
+       isempty(OwningContactAlias), strcat("Transferred / unassigned (", OwningTeamName, ")"),
+       strcat("Transferred / reassigned (", OwningTeamName, " / ", OwningContactAlias, ")")
+     )
+   | project IncidentId, Title, IncidentType, Status, OwnershipDisposition, TouchedAt
+   | order by TouchedAt desc
+   ```
+
+   For a **team-queue audit** instead of a single OCE, replace `byHistory` with
+   `where OwningTeamId == <teamId>` (or `OwningTeamName == "<Tenant\\Team>"`)
+   on `Incidents` during the window — that catches every IcM that entered the
+   team's queue, even if transferred out before individual assignment.
+2. **Fallback (only if `icmcluster` Kusto is unavailable):** Fall back to
+   `icm-search_incidents` for `assignedTo` / `owningTeamId` in the window, and
+   explicitly note under **Not verified** that transferred-away and reassigned
+   IcMs could not be included without `IcmDataWarehouse` access.
+3. Prioritize **Transferred / reassigned** (especially CSS-deflectable
+   transfers), **Mitigated**, and **Resolved** incidents (`CustomerReported`
+   and recurring `LiveSite`), plus `Active` incidents that already have a
+   confirmed diagnosis or workaround.
+4. Exclude noise (`IsNoise != 0` / `isNoise == true`), synthetic test alerts,
+   and pure duplicate/correlated child incidents (note recurrence count on the
+   parent cluster instead of analyzing the same issue twice).
 
 ## 3. Extract verified learnings from discussions
 

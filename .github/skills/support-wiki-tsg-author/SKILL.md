@@ -78,13 +78,14 @@ then verify the live destination(s).
    explicit PR request and confirmation, then read back mutation results. Write
    only to the approved source branch, never the default or target branch.
 5. **End-of-shift TSG audit:** Read [end-of-shift audit](references/end-of-shift-audit.md).
-   Pull the OCE's IcMs from the rolling 7-day shift window (or specified
-   team/range), read their discussions, compare verified root causes and
-   mitigations against canonical pages in **both** the Support Wiki and
-   Engineering Wiki / EngHub, and return a **read-only** ranked shortlist of
-   suggested TSG edits. Do not draft or write until the OCE selects which
-   item(s) to draft, then hand off into step 3 reusing the already-collected
-   IcM evidence.
+   Pull all IcMs the OCE (or team queue) touched over the rolling 7-day shift
+   window — including **transferred-away and reassigned IcMs** via
+   `IcmDataWarehouse` (`icmcluster.kusto.windows.net`) — read their discussions,
+   compare verified root causes and mitigations against canonical pages in
+   **both** the Support Wiki and Engineering Wiki / EngHub, and return a
+   **read-only** ranked shortlist of suggested TSG edits. Do not draft or write
+   until the OCE selects which item(s) to draft, then hand off into step 3
+   reusing the already-collected IcM evidence.
 
 ## Author the support document
 
