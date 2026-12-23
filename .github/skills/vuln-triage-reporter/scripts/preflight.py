@@ -25,7 +25,10 @@ Usage
     python preflight.py                      # check everything, human-readable
     python preflight.py --json               # machine-readable
     python preflight.py --fix-remotes        # offer the exact commands to repair drift
-    python preflight.py --root C:\\src\\android-complete --ests C:\\src\\ESTS-Main
+    python preflight.py --root D:\\repos\\android-complete --ests C:\\src\\ESTS-Main
+
+The checkout is found automatically (see resolve_root): any location works, and so does a session in a
+git worktree, whose main checkout is used when the worktree itself lacks the modules.
 
 Exit codes: 0 = all PASS · 1 = at least one FAIL (do not begin the investigation).
 """
@@ -133,20 +136,79 @@ def check_submodules(root: Path, rep: Report):
             )
 
 
+DEFAULT_ROOT = Path(r"C:\src\android-complete")
+
+
+def populated(root: Path) -> bool:
+    """True when every required module folder exists and is non-empty."""
+    try:
+        return all((root / m).is_dir() and any((root / m).iterdir()) for m, _ in REQUIRED_SUBMODULES)
+    except OSError:
+        return False
+
+
+def checkout_roots(start: Path):
+    """The checkout containing `start`, then (for a git worktree) its main checkout."""
+    rc, top, _ = run(["git", "-C", str(start), "rev-parse", "--show-toplevel"])
+    if rc != 0 or not top:
+        return []
+    roots = [Path(top).resolve()]
+    rc, common, _ = run(["git", "-C", top, "rev-parse", "--git-common-dir"])
+    if rc == 0 and common:
+        common_dir = Path(common) if Path(common).is_absolute() else Path(top) / common
+        if common_dir.name == ".git":
+            main = common_dir.resolve().parent
+            if main not in roots:
+                roots.append(main)
+    return roots
+
+
+def resolve_root(explicit=None, starts=None):
+    """Pick the android-complete checkout to investigate and say how it was chosen.
+
+    Order: --root, $VULN_TRIAGE_SOURCE_ROOT, the checkout containing the working directory or this
+    skill (or, from a worktree, its main checkout) when its modules are populated, then the default.
+    """
+    if explicit:
+        return Path(explicit), "--root"
+    env = os.environ.get("VULN_TRIAGE_SOURCE_ROOT")
+    if env:
+        return Path(env), "$VULN_TRIAGE_SOURCE_ROOT"
+    candidates = {}
+    locations = starts if starts is not None else (Path.cwd(), Path(__file__).resolve().parent)
+    for location_index, start in enumerate(locations):
+        source = "skill's" if location_index else "current"
+        for root_index, root in enumerate(checkout_roots(start)):
+            reason = f"main checkout of the {source} worktree" if root_index else f"{source} checkout"
+            candidates.setdefault(root, reason)
+    for root, reason in candidates.items():
+        if populated(root):
+            return root, f"found automatically: {reason}"
+    if populated(DEFAULT_ROOT):
+        return DEFAULT_ROOT, "default location"
+    if candidates:
+        return next(reversed(candidates)), "found automatically: modules missing"
+    return DEFAULT_ROOT, "default location"
+
+
 def check_worktree(root: Path, rep: Report):
     rc, out, _ = run(["git", "-C", str(root), "rev-parse", "--git-dir"])
     if rc != 0:
         rep.add("FAIL", "android-complete is not a git repo", out)
         return
-    if out.strip() != ".git":
+    if out.strip() == ".git":
+        rep.add("PASS", "on the main checkout (not a worktree)")
+    elif populated(root):
+        rep.add("PASS", "on a git worktree with every module populated")
+    else:
+        mains = [r for r in checkout_roots(root)[1:] if populated(r)]
         rep.add(
             "FAIL",
-            "running from a git WORKTREE, not the main checkout",
-            f"git-dir = {out}\nWorktrees typically lack the submodules.",
-            "cd to the main checkout (e.g. C:\\src\\android-complete)",
+            "on a git WORKTREE without the modules",
+            f"git-dir = {out}\nWorktrees normally lack the git-ignored module checkouts.",
+            f'rerun with --root "{mains[0]}" (its main checkout)' if mains
+            else "rerun with --root <your main android-complete checkout>",
         )
-    else:
-        rep.add("PASS", "on the main checkout (not a worktree)")
 
 
 def check_remotes(root: Path, rep: Report, fix_mode: bool):
@@ -405,7 +467,11 @@ def check_workspace(rep: Report):
 
 def main():
     ap = argparse.ArgumentParser(description="Preflight gate for vuln-triage-reporter.")
-    ap.add_argument("--root", default=r"C:\src\android-complete")
+    ap.add_argument(
+        "--root",
+        help="android-complete checkout (default: $VULN_TRIAGE_SOURCE_ROOT, else found from the working "
+        "directory or a worktree's main checkout, else C:\\src\\android-complete)",
+    )
     ap.add_argument(
         "--ests",
         default=os.environ.get("ESTS_ROOT", r"C:\src\ESTS-Main"),
@@ -416,13 +482,15 @@ def main():
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
-    root = Path(args.root)
+    root, how = resolve_root(args.root)
     ests = Path(args.ests) if args.ests else None
     rep = Report()
 
     if not root.exists():
-        print(f"FAIL: android-complete not found at {root}")
+        print(f"FAIL: android-complete not found at {root} ({how}).\n"
+              "Pass --root <your android-complete checkout> or set VULN_TRIAGE_SOURCE_ROOT.")
         return 1
+    rep.add("PASS", f"source root: {root} ({how})")
 
     check_worktree(root, rep)
     check_submodules(root, rep)
