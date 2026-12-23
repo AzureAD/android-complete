@@ -550,13 +550,13 @@ export class NativeRuntime {
             throw new FactoryError("run_not_running", "Only an active run can be paused.", 409);
         }
         if (action === "resume") {
-            if (execution.kind !== "check") await this.shared?.assertRun(featureId, executionId);
             this.factory.assertFresh(featureId, executionId);
             if (!execution.runtimeId || !["paused", "error"].includes(execution.status)) throw new FactoryError("run_not_resumable", "Only a paused or limit/interruption-stopped native run can be resumed.", 409);
             if ((execution.kind === "intake" || execution.kind === "design" || !this.factory.store.basis(featureId)) &&
                 JSON.stringify(await sourcePins(this.factory)) !== JSON.stringify(execution.sourcePins)) {
                 throw new FactoryError("source_drift", "Source revisions changed while design/planning was paused. Start an explicitly reviewed successor.", 409);
             }
+            if (execution.kind !== "check") await this.shared?.reclaimRunForResume(featureId, execution);
         }
         const id = randomUUID();
         this.factory.store.change(featureId, (state) => {
@@ -717,7 +717,7 @@ export class NativeRuntime {
                             if (control.action === "resume") {
                                 this.factory.assertFresh(feature.id, execution.id);
                                 await this.registration(feature.id, execution, session);
-                                if (execution.kind !== "check") await this.shared?.assertRun(feature.id, execution.id);
+                                if (execution.kind !== "check") await this.shared?.reclaimRunForResume(feature.id, execution);
                                 this.factory.store.updateExecution(feature.id, execution.id, { status: "running", error: null, errorCode: null });
                                 this.markControl(feature.id, control.id);
                                 const currentApproved = execution.usage?.approvedLimits ?? {};
@@ -760,6 +760,9 @@ export class NativeRuntime {
                                 this.factory.store.updateExecution(feature.id, execution.id, {
                                     status: "error", error: error instanceof Error ? error.message : "Control failed; refresh the actual native outcome.",
                                 });
+                                if (control.action === "resume" && this.factory.store.ownsSession(execution.sessionId, this.ownerToken)) {
+                                    await this.shared?.releaseFailedRun(feature.id, execution.id).catch(() => {});
+                                }
                             }
                         } finally { this.activeControls.delete(control.id); }
                     })();
