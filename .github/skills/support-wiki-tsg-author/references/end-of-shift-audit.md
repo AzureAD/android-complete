@@ -80,8 +80,14 @@ highest-value CSS deflection TSG candidates.
 
 ## 3. Extract verified learnings from discussions
 
-For each candidate IcM, read `icm-get_incident_discussion_entries` (an incident
-title or summary alone is not enough). Extract:
+**Note on CRI redaction:** `IcmDataWarehouse` redacts `IncidentDescriptions.Text`
+(`** REDACTED **`) on customer-reported incidents (CRIs). Use `IcmDataWarehouse`
+to discover the complete `IncidentId` list (including transfers), then call
+`icm-get_incident_discussion_entries` (sequentially or in small batches of 2–3
+to avoid resetting the `icm` MCP session) to read the actual discussions. An
+incident title or summary alone is not enough.
+
+For each candidate IcM, extract:
 
 - **Symptom & log signatures:** Exact error codes, broker/MSAL log strings,
   device/MDM conditions (e.g., COPE/COBO, SDM, Broker switching, Passkey).
@@ -93,9 +99,22 @@ title or summary alone is not enough). Extract:
   deflected or resolved with better Support Wiki guidance? Or did the OCE have
   to rediscover an internal Kusto query, flight, or code path missing from
   EngHub?
+- **IcM intake / filing checklist friction:** Did the OCE have to bounce the
+  IcM back to CSS or the customer for missing, incomplete, or unusable intake
+  artifacts? Look for recurring intake misses such as:
+  - A screen recording where Authenticator screens were blacked/blocked out
+    because **Screen Capture** was not enabled in Authenticator Settings
+    (forcing a retake).
+  - Missing Authenticator/Company Portal Incident ID, correlation ID, or logs
+    captured *after* account deletion (which wipes local Authenticator logs).
+  - Missing device model, Android OS/patch level, app versions, or MDM
+    enrollment mode (COPE/COBO/BYOD/SDM).
+  - Missing Android bug report (`adb bugreport`) when hardware Keystore /
+    StrongBox attestation fails.
 
-Cluster multiple IcMs that share the same root cause or error signature into a
-single candidate recommendation and cite all IcM IDs in the cluster.
+Cluster multiple IcMs that share the same root cause, error signature, or
+intake miss into a single candidate recommendation and cite all IcM IDs in the
+cluster.
 
 ## 4. Check existing TSGs across both wikis
 
@@ -107,13 +126,14 @@ relevant canonical pages read-only in **both**:
   `IdentityWiki.wiki`, `wikiMaster`)** — remember: never fetch `eng.ms` over
   HTTP; resolve files via `IdentityWiki.wiki` Git APIs.
 
-Classify each IcM or cluster into one of four dispositions:
+Classify each IcM or cluster into one of five dispositions:
 
 | Disposition | Criteria | Target |
 |---|---|---|
-| **Support Wiki edit** | CSS-deflectable transfer, missing `Log Error / Signature → Owner / Likely Cause → Next Step` row, missing `When NOT to escalate` boundary, or outdated customer-facing steps | Canonical page in `Supportability/AzureAD` |
+| **Support Wiki TSG edit** | CSS-deflectable transfer, missing `Log Error / Signature → Owner / Likely Cause → Next Step` row, missing `When NOT to escalate` boundary, or outdated customer-facing steps | Canonical topic page in `Supportability/AzureAD` |
+| **Support Wiki IcM intake / filing checklist edit** | OCE had to request missing/unusable artifacts or clarify basic prerequisites before investigating (e.g., enabling Authenticator **Screen Capture** before recording a repro video, capturing Incident ID before deleting accounts, providing MDM mode/OS patch level) | Pre-IcM checklist / `Recommendations from PG before IcM` / `ICM Path` / log-collection section in `Supportability/AzureAD` (e.g., `Microsoft-Authenticator-App.md`, `OneAuth-MSAL/Android.md`, or `Device-Registration-and-Authentication-on-Android.md`) |
 | **EngHub edit** | Missing internal Kusto query, flight/code pointer, architecture nuance, or OCE runbook — or outdated engineering doc | Existing `IdentityWiki.wiki` page, or **new doc under `/IdentityWiki/Teams/DevEx-Android/` regardless of product** |
-| **Both (split, no duplication)** | Actionable CSS triage/deflection belongs in Support Wiki while deeper technical reasoning/Kusto belongs in EngHub | Both wikis, cross-linked with *"Support engineers should follow the steps in the Support Wiki if in doubt."* |
+| **Both (split, no duplication)** | Actionable CSS triage/deflection or intake checklist belongs in Support Wiki while deeper technical reasoning/Kusto belongs in EngHub | Both wikis, cross-linked with *"Support engineers should follow the steps in the Support Wiki if in doubt."* |
 | **Skip (no TSG change)** | One-off product bug already fixed, transient infra blip, unverified hypothesis with no validated mitigation, or already accurately documented | None (list briefly under Skipped) |
 
 Rank recommendations by **Priority**:

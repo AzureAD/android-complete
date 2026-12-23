@@ -81,11 +81,13 @@ then verify the live destination(s).
    Pull all IcMs the OCE (or team queue) touched over the rolling 7-day shift
    window — including **transferred-away and reassigned IcMs** via
    `IcmDataWarehouse` (`icmcluster.kusto.windows.net`) — read their discussions,
-   compare verified root causes and mitigations against canonical pages in
-   **both** the Support Wiki and Engineering Wiki / EngHub, and return a
-   **read-only** ranked shortlist of suggested TSG edits. Do not draft or write
-   until the OCE selects which item(s) to draft, then hand off into step 3
-   reusing the already-collected IcM evidence.
+   compare verified root causes, mitigations, and **IcM intake / pre-IcM filing
+   checklist misses** (e.g., unusable screen recordings without Screen Capture
+   enabled, missing logs/Incident IDs, missing MDM/device context) against
+   canonical pages in **both** the Support Wiki and Engineering Wiki / EngHub,
+   and return a **read-only** ranked shortlist of suggested edits. Do not draft
+   or write until the OCE selects which item(s) to draft, then hand off into
+   step 3 reusing the already-collected IcM evidence.
 
 ## Author the support document
 
@@ -93,16 +95,19 @@ Use the target repository's instructions and templates first; otherwise adapt
 the [short TSG template](assets/support-tsg-template.md). Avoid maintaining two
 copies of the same guidance across wikis:
 
-- **Support Wiki:** Keep the guide concise, evidence-based, customer-safe, and
-  actionable for a support engineer. Separate observations, possible causes,
-  and confirmed diagnosis. Include a safe next action for each outcome,
-  including inconclusive evidence. For log-driven or multi-IcM guides, default
-  to a scannable **Log Error / Signature → Owner / Likely Cause → Targeted
-  Mitigation / Next Step** lookup table. Always include an explicit **When NOT
-  to escalate (IcM deflection)** boundary alongside escalation criteria. When
-  updating a canonical page, check for an existing `ICM Path` or `Escalation`
-  section and add a brief cross-link to the new triage/deflection section so
-  support engineers hit the gate before filing an IcM.
+- **Support Wiki:** Keep the guide concise, constructive, evidence-based,
+  customer-safe, and actionable for a support engineer — lead with helpful next
+  steps rather than scolding "don't" language (see
+  [Tone and phrasing](references/authoring-and-validation.md#tone-and-phrasing)).
+  Separate observations, possible causes, and confirmed diagnosis. Include a
+  safe next action for each outcome, including inconclusive evidence. For
+  log-driven or multi-IcM guides, default to a scannable **Log Error / Signature
+  → Owner / Likely Cause → Targeted Mitigation / Next Step** lookup table.
+  Always include an explicit **When NOT to escalate (IcM deflection)** boundary
+  alongside escalation criteria. When updating a canonical page, check for an
+  existing `ICM Path` or `Escalation` section and add a brief cross-link to the
+  new triage/deflection section so support engineers hit the gate before filing
+  an IcM.
 - **Engineering Wiki:** Hold deeper technical reasoning, root-cause internals,
   Kusto queries, code/flight pointers, and OCE runbooks rather than repeating
   CSS triage steps. Do not copy internal-only engineering details into the

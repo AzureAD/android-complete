@@ -108,6 +108,30 @@ Use the bundled template only when no target-specific template supersedes it.
 Aim for a short actionable guide, not an arbitrary word count at the expense of
 essential diagnostic branches.
 
+## Tone and phrasing
+
+Write in a constructive, collaborative, solution-oriented tone aimed at helping
+support engineers resolve cases quickly:
+
+- **Lead with what to do**, not what to avoid. Frame prerequisites and
+  escalation boundaries as helpful next steps rather than scolding or defensive
+  "don't" rules (reserve strict warnings for destructive actions or privacy
+  constraints).
+- **Keep deflection helpful.** When a case should not be escalated to PG, state
+  the clear alternative path (what to check, which team owns it, or what to
+  share with the customer) rather than stopping at "do not file an IcM."
+- **Use plain, direct language.** Prefer concise active voice over blame-y or
+  jargon-heavy phrasing.
+
+Examples:
+- *Prefer:* "Before recording a repro video, enable **Screen capture** in
+  Authenticator Settings and restart the app so the flow is clearly visible."
+  *Avoid:* "Do not submit videos where the screen is blacked out."
+- *Prefer:* "For isolated single-device OEM/Keystore failures, share the device
+  troubleshooting steps below instead of escalating to PG. Escalate when you
+  see multi-user or multi-device impact with logs attached."
+  *Avoid:* "Do not escalate single-device issues to PG—this is not our bug."
+
 ## Protect evidence
 
 Keep actual tenant/user/device identifiers, correlation IDs, customer logs,
