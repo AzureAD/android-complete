@@ -18,15 +18,24 @@ def _id(value):
     return int(value)
 
 
+def is_auth_only(context) -> bool:
+    """True when this release targets Authenticator without SDK/Broker (e.g. `working`-branch Auth release)."""
+    targets = list(getattr(context.release, "targets", None) or ())
+    return bool(targets and "authenticator" in targets and "sdk" not in targets)
+
+
 def current_binding(context):
     """The minimal current RC/build/target binding; no evidence-schema dependency."""
     rc = latest_rc(context)
     auth = rc.get("auth") or {}
     build, test = auth.get("build") or {}, auth.get("test") or {}
-    broker = context.evidence.step("bug_bash", "clone_plans_broker").data or {}
-    resource = context.evidence.resources.get("broker_test_plan") or {}
+    auth_only = is_auth_only(context)
+    broker = {} if auth_only else (context.evidence.step("bug_bash", "clone_plans_broker").data or {})
+    resource = {} if auth_only else (context.evidence.resources.get("broker_test_plan") or {})
     version = resource.get("source", {}).get("schema_version")
-    if version == 4 or broker.get("source_version") == 4:
+    if auth_only:
+        broker_target = None
+    elif version == 4 or broker.get("source_version") == 4:
         from tools import broker_failure_triage as F
         broker_target = F.target(thaw(resource))
         if broker.get("automation") != resource.get("automation") or broker.get("ui_suite_id") is not None:
@@ -34,7 +43,12 @@ def current_binding(context):
     else:
         broker_target = {"plan_id": _id(broker.get("plan_id")), "suite_id": _id(broker.get("ui_suite_id"))}
     suite = context.evidence.step("bug_bash", "clone_plans_auth").data or {}
-    if (any((rc.get(slot) or {}).get("complete") is not True for slot in ("ecs", "local"))
+    mrwp_incomplete = (
+        False
+        if auth_only
+        else any((rc.get(slot) or {}).get("complete") is not True for slot in ("ecs", "local"))
+    )
+    if (mrwp_incomplete
             or build.get("complete") is not True or test.get("complete") is not True
             or build.get("result") not in ("succeeded", "partiallySucceeded")
             or _id(build.get("rc")) != _id(rc.get("rc"))):
@@ -42,14 +56,15 @@ def current_binding(context):
     from tools import auth_partition as A
     auth_target = A.target(thaw(suite))
     binding = {"release": context.release.release_id, "rc": _id(rc.get("rc")),
-            "ecs_build": _id(rc["ecs"].get("run_id")), "local_build": _id(rc["local"].get("run_id")),
+            "ecs_build": None if auth_only else _id(rc["ecs"].get("run_id")),
+            "local_build": None if auth_only else _id(rc["local"].get("run_id")),
             "auth_apk_build": _id(build.get("run_id")), "auth_test_build": _id(test.get("run_id")),
             "broker": broker_target,
             "auth": auth_target}
     if "monthly" in auth_target:
         from tools import auth_monthly as M, broker_scenarios as S
         binding["monthly_source_sha256"] = S.digest(M.current(thaw(rc), auth_target["monthly"]))
-    if broker.get("source_version") in (3, 4) or version in (3, 4):
+    if not auth_only and (broker.get("source_version") in (3, 4) or version in (3, 4)):
         from tools import broker_scenarios as S
         if (broker.get("source_version") != version or resource.get("status") != "ready"
                 or _id(broker.get("plan_id")) != binding["broker"]["plan_id"]
@@ -71,22 +86,26 @@ def reminder_preconditions(context):
     source = ["pipeline_runs", "rcs", -1]
     own = ["steps", "bug_bash." + STEP, "data", "result"]
     rc = latest_rc(context)
-    broker = context.evidence.step("bug_bash", "clone_plans_broker").data
+    auth_only = is_auth_only(context)
+    broker = {} if auth_only else context.evidence.step("bug_bash", "clone_plans_broker").data
     auth = context.evidence.step("bug_bash", "clone_plans_auth").data
     values = [
         (["release_id"], binding["release"]), (["ccd"], context.release.ccd),
         (["owner_email"], context.release.owner_email),
         (source + ["rc"], rc["rc"]),
-        (source + ["ecs", "run_id"], rc["ecs"]["run_id"]),
-        (source + ["local", "run_id"], rc["local"]["run_id"]),
         (source + ["auth", "build", "run_id"], rc["auth"]["build"]["run_id"]),
         (source + ["auth", "test", "run_id"], rc["auth"]["test"]["run_id"]),
         (source + ["auth", "build", "rc"], rc["auth"]["build"]["rc"]),
-        (["steps", "bug_bash.clone_plans_broker", "data", "plan_id"], broker["plan_id"]),
         (["steps", "bug_bash.clone_plans_auth", "data", "suite_id"], auth["suite_id"]),
         (own + ["binding"], binding),
         (own + ["status"], "complete"), (own + ["stage"], "complete"),
     ]
+    if not auth_only:
+        values.extend([
+            (source + ["ecs", "run_id"], rc["ecs"]["run_id"]),
+            (source + ["local", "run_id"], rc["local"]["run_id"]),
+            (["steps", "bug_bash.clone_plans_broker", "data", "plan_id"], broker["plan_id"]),
+        ])
     from tools import auth_partition as A
     if A.is_partition(auth):
         values.extend((["steps", "bug_bash.clone_plans_auth", "data", key], thaw(auth[key]))
@@ -94,9 +113,11 @@ def reminder_preconditions(context):
         if auth.get("layout") == A.MONTHLY_LAYOUT:
             values.extend((["steps", "bug_bash.clone_plans_auth", "data", key], thaw(auth[key]))
                           for key in ("monthly", "monthly_source"))
-    field = "automation" if broker.get("source_version") == 4 else "ui_suite_id"
-    values.append((["steps", "bug_bash.clone_plans_broker", "data", field], thaw(broker[field])))
-    for path in (["ecs"], ["local"], ["auth", "build"], ["auth", "test"]):
+    if not auth_only:
+        field = "automation" if broker.get("source_version") == 4 else "ui_suite_id"
+        values.append((["steps", "bug_bash.clone_plans_broker", "data", field], thaw(broker[field])))
+    complete_paths = (["auth", "build"], ["auth", "test"]) if auth_only else (["ecs"], ["local"], ["auth", "build"], ["auth", "test"])
+    for path in complete_paths:
         values.append((source + path + ["complete"], True))
     for product in ("broker", "auth"):
         failures = result["investigations"].get(product)

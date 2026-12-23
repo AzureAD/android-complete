@@ -83,10 +83,22 @@ class Orchestrator(StatusViewMixin):
         self._handler_resolver = handler_resolver if handler_resolver is not None else steps.get_step
         self._release_kind = getattr(state, "release_kind", "monthly") or "monthly"
         self._targets = tuple(getattr(state, "targets", None) or ("sdk", "authenticator"))
+        self._source_branch = (
+            str((getattr(state, "hotfix", None) or {}).get("source_branch") or "")
+            .strip()
+            .removeprefix("refs/heads/")
+            or None
+        )
         with open(config_path, "rb") as fh:
             config_bytes = fh.read()
         self._config_file_hash = hashlib.sha256(config_bytes).digest()
-        wf_key = (self._config_file_hash, self._release_kind, self._targets, id(self._handler_resolver))
+        wf_key = (
+            self._config_file_hash,
+            self._release_kind,
+            self._targets,
+            self._source_branch,
+            id(self._handler_resolver),
+        )
         cached_wf = _WORKFLOW_CACHE.get(wf_key)
         if cached_wf is not None:
             norm_tpl, self.workflow = cached_wf
@@ -98,6 +110,7 @@ class Orchestrator(StatusViewMixin):
                 raw_loaded,
                 release_kind=self._release_kind,
                 targets=self._targets,
+                source_branch=self._source_branch,
             )
             norm_tpl, self.workflow, self.handlers = self._compile_pass(composed_cfg)
             if len(_WORKFLOW_CACHE) > 256:

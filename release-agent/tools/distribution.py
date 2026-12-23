@@ -678,7 +678,10 @@ def point_tester(value, *, org=ORG, timeout=60):
 
 def release_target_names(broker, auth):
     """Names captured by the owning clone steps, including explicitly reviewed TEST names."""
-    return {"broker": broker.get("plan_name"), "auth": auth.get("suite_name")}
+    return {
+        "broker": (broker or {}).get("plan_name"),
+        "auth": (auth or {}).get("suite_name"),
+    }
 
 
 def validate_release_targets(release_id, ccd, binding, *, org=ORG, project=PROJECT, timeout=90,
@@ -686,7 +689,7 @@ def validate_release_targets(release_id, ccd, binding, *, org=ORG, project=PROJE
     """Recheck only destination identity, never refetch frozen RC/source evidence."""
     if org != T.ORG or project != T.PROJECT:
         raise ValueError("Test-plan provider coordinates changed; refresh the owning steps")
-    broker, auth = binding["broker"], binding["auth"]
+    broker, auth = binding.get("broker"), binding["auth"]
     if expected_names is not None and not isinstance(expected_names, dict):
         raise ValueError("Malformed release destination names")
     names = expected_names or {}
@@ -697,41 +700,42 @@ def validate_release_targets(release_id, ccd, binding, *, org=ORG, project=PROJE
             raise ValueError("Malformed release destination name")
     broker_name = broker_name if broker_name is not None else T.broker_plan_name(release_id)
     auth_name = auth_name if auth_name is not None else T.auth_suite_name(ccd)
-    if str(broker["plan_id"]) == str(T.BROKER_MASTER_PLAN):
-        raise ValueError("The Broker template is not a release destination")
-    ok, plan, detail = T.get_plan(broker["plan_id"], timeout)
-    if not ok or not isinstance(plan, dict):
-        raise ValueError(f"Cannot validate Broker release plan: {detail}")
-    if (str(plan.get("id")) != str(broker["plan_id"])
-            or plan.get("name") != broker_name
-            or plan.get("areaPath") != T.BROKER_AREA_PATH
-            or plan.get("iteration") != T.BROKER_ITERATION):
-        raise ValueError("Broker destination no longer matches this release")
-    description = plan.get("description") or ""
-    if not isinstance(description, str) or not str(plan.get("rootSuiteId", "")).isdigit():
-        raise ValueError("Malformed Broker destination ownership/root-suite identity")
-    markers = [line for line in description.splitlines()
-               if line.startswith("release-agent:broker-plan:")]
-    if markers and markers != ["release-agent:broker-plan:" + release_id]:
-        raise ValueError("Broker destination belongs to another release")
-    from tools import broker_failure_triage as F
-    failure_only = broker.get("layout") == F.LAYOUT
-    if broker.get("layout") is not None and not failure_only:
-        raise ValueError("Unknown Broker automation target layout")
-    if failure_only and (set(broker) != {"plan_id", "layout", "root_suite_id"}
-                         or str(broker["root_suite_id"]) != str(plan["rootSuiteId"])
-                         or F.MARKER not in description.splitlines()
-                         or not isinstance(binding.get("broker_scenarios"), dict)):
-        raise ValueError("Failure-only plan-root ownership changed")
-    sid = broker["root_suite_id"] if failure_only else broker["suite_id"]
-    ok, suite, detail = T.get_suite(broker["plan_id"], sid, timeout, org=org, project=project)
-    if (not ok or not isinstance(suite, dict)
-            or str(suite.get("id")) != str(sid)
-            or suite.get("name") != (broker_name if failure_only else T.BROKER_UI_SUITE_NAME)
-            or suite.get("suiteType") != "staticTestSuite"
-            or (not failure_only and (not isinstance(suite.get("parentSuite"), dict)
-                or str(suite["parentSuite"].get("id")) != str(plan["rootSuiteId"])))):
-        raise ValueError(f"Broker UI destination identity changed: {detail}")
+    if broker is not None:
+        if str(broker["plan_id"]) == str(T.BROKER_MASTER_PLAN):
+            raise ValueError("The Broker template is not a release destination")
+        ok, plan, detail = T.get_plan(broker["plan_id"], timeout)
+        if not ok or not isinstance(plan, dict):
+            raise ValueError(f"Cannot validate Broker release plan: {detail}")
+        if (str(plan.get("id")) != str(broker["plan_id"])
+                or plan.get("name") != broker_name
+                or plan.get("areaPath") != T.BROKER_AREA_PATH
+                or plan.get("iteration") != T.BROKER_ITERATION):
+            raise ValueError("Broker destination no longer matches this release")
+        description = plan.get("description") or ""
+        if not isinstance(description, str) or not str(plan.get("rootSuiteId", "")).isdigit():
+            raise ValueError("Malformed Broker destination ownership/root-suite identity")
+        markers = [line for line in description.splitlines()
+                   if line.startswith("release-agent:broker-plan:")]
+        if markers and markers != ["release-agent:broker-plan:" + release_id]:
+            raise ValueError("Broker destination belongs to another release")
+        from tools import broker_failure_triage as F
+        failure_only = broker.get("layout") == F.LAYOUT
+        if broker.get("layout") is not None and not failure_only:
+            raise ValueError("Unknown Broker automation target layout")
+        if failure_only and (set(broker) != {"plan_id", "layout", "root_suite_id"}
+                             or str(broker["root_suite_id"]) != str(plan["rootSuiteId"])
+                             or F.MARKER not in description.splitlines()
+                             or not isinstance(binding.get("broker_scenarios"), dict)):
+            raise ValueError("Failure-only plan-root ownership changed")
+        sid = broker["root_suite_id"] if failure_only else broker["suite_id"]
+        ok, suite, detail = T.get_suite(broker["plan_id"], sid, timeout, org=org, project=project)
+        if (not ok or not isinstance(suite, dict)
+                or str(suite.get("id")) != str(sid)
+                or suite.get("name") != (broker_name if failure_only else T.BROKER_UI_SUITE_NAME)
+                or suite.get("suiteType") != "staticTestSuite"
+                or (not failure_only and (not isinstance(suite.get("parentSuite"), dict)
+                    or str(suite["parentSuite"].get("id")) != str(plan["rootSuiteId"])))):
+            raise ValueError(f"Broker UI destination identity changed: {detail}")
     if str(auth["plan_id"]) != str(T.AUTH_PLAN):
         raise ValueError("Authenticator destination plan changed")
     if "layout" in auth:

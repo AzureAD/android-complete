@@ -71,7 +71,7 @@ from tools.coordinates import coords
 from tools.pipelines.auth_app import auth_build_url
 from steps.build_verify._common import build_url, latest_rc, valid_id
 from steps.bug_bash.activate_chat import stored_chat_id, chat_state_matches
-from steps.bug_bash.ui_results import completed_result
+from steps.bug_bash.ui_results import completed_result, is_auth_only
 
 ID = "bugbash_updates"
 KIND = "auto_notify"
@@ -94,8 +94,9 @@ def gather(context):
     inj = context.input("progress", MISSING)
     if inj is not MISSING:
         return (True, inj, "")
-    bp, asuite = _broker_plan(context), _auth_suite(context)
-    if not bp or not asuite:
+    auth_only = is_auth_only(context)
+    bp, asuite = (None if auth_only else _broker_plan(context)), _auth_suite(context)
+    if (not auth_only and not bp) or not asuite:
         return (False, None, "the Broker plan / Auth suite aren't ready (run the clone steps).")
     try:
         result = completed_result(context)
@@ -104,7 +105,7 @@ def gather(context):
             context.services.testplans.validate_release_targets(
                 context.release.release_id, context.release.ccd, result["binding"],
                 expected_names=D.release_target_names(
-                    context.evidence.step("bug_bash", "clone_plans_broker").data,
+                    {} if auth_only else context.evidence.step("bug_bash", "clone_plans_broker").data,
                     context.evidence.step("bug_bash", "clone_plans_auth").data))
     except ValueError as exc:
         return False, None, str(exc)
@@ -116,14 +117,19 @@ def gather(context):
 
 def plan_links(context):
     """Header destinations from the current release targets and recorded RC run IDs."""
+    auth_only = is_auth_only(context)
     rc = latest_rc(context)
     auth_node = rc.get("auth") or {}
     auth_apk_id = (auth_node.get("build") or {}).get("run_id")
-    runs = [
-        ("MRWP · ECS run", (rc.get("ecs") or {}).get("run_id"), build_url),
-        ("MRWP · Local run", (rc.get("local") or {}).get("run_id"), build_url),
-        ("Auth UI test run", (auth_node.get("test") or {}).get("run_id"), auth_build_url),
-    ]
+    runs = (
+        [("Auth UI test run", (auth_node.get("test") or {}).get("run_id"), auth_build_url)]
+        if auth_only
+        else [
+            ("MRWP · ECS run", (rc.get("ecs") or {}).get("run_id"), build_url),
+            ("MRWP · Local run", (rc.get("local") or {}).get("run_id"), build_url),
+            ("Auth UI test run", (auth_node.get("test") or {}).get("run_id"), auth_build_url),
+        ]
+    )
     for name, run_id, _ in runs:
         if not valid_id(run_id):
             raise ValueError(f"Missing/invalid current RC run ID for {name}; refresh the owning verification step")
@@ -140,10 +146,15 @@ def plan_links(context):
     if "monthly" in auth_data:
         from tools import auth_monthly as M
         monthly_links = M.links(completed_result(context)["monthly"]["target"])
-    return [
-        {"name": "Broker test plan", "url": T.plan_web_url(_broker_plan(context))},
-        {"name": "Authenticator suite", "url": T.plan_web_url(T.AUTH_PLAN, _auth_suite(context))},
-    ] + [{"name": name, "url": url_for(run_id)} for name, run_id, url_for in (*extra_runs, *runs)] + [
+    plan_items = (
+        [{"name": "Authenticator suite", "url": T.plan_web_url(T.AUTH_PLAN, _auth_suite(context))}]
+        if auth_only
+        else [
+            {"name": "Broker test plan", "url": T.plan_web_url(_broker_plan(context))},
+            {"name": "Authenticator suite", "url": T.plan_web_url(T.AUTH_PLAN, _auth_suite(context))},
+        ]
+    )
+    return plan_items + [{"name": name, "url": url_for(run_id)} for name, run_id, url_for in (*extra_runs, *runs)] + [
         {"name": "Get test accounts", "url": coords.link("test_accounts")},
     ] + monthly_links
 

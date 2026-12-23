@@ -68,7 +68,7 @@ from orchestrator.outcomes import Done, Blocked, NeedsSkill
 from orchestrator.evidence import StepData
 from orchestrator.step_context import MISSING
 from tools import distribution as D, testplans as T
-from steps.bug_bash.ui_results import completed_result
+from steps.bug_bash.ui_results import completed_result, is_auth_only
 
 from orchestrator.authority import OwnStepData
 
@@ -267,16 +267,19 @@ def _point_sets(context, selected, cfg, broker_manual_ids, triage):
     if injected is not MISSING:
         return injected
     completed = completed_result(context)
-    bp = _broker_plan_id(context)
-    ok, root, detail = context.services.testplans.find_suite_id_by_name(bp, cfg["broker"]["suite_name"])
-    if not ok or not root:
-        raise ValueError(detail or "Broker manual suite not found")
+    auth_only = is_auth_only(context)
+    bp = None if auth_only else _broker_plan_id(context)
+    destinations = []
+    if not auth_only:
+        ok, root, detail = context.services.testplans.find_suite_id_by_name(bp, cfg["broker"]["suite_name"])
+        if not ok or not root:
+            raise ValueError(detail or "Broker manual suite not found")
+        destinations.append(("B", bp, root))
     auth_suite = (context.evidence.step("bug_bash", "clone_plans_auth").data or {}).get("suite_id")
     if not auth_suite:
         raise ValueError("Authenticator release suite missing; refresh the owning clone step")
     groups = []
     auth_target = completed["auth"]["target"]
-    destinations = [("B", bp, root)]
     if auth_target.get("layout"):
         destinations.extend([("A", T.AUTH_PLAN, auth_target["manual_suite_id"]),
                              ("A", T.AUTH_PLAN, auth_target["suite_id"])])
@@ -423,8 +426,9 @@ def _inspect(context, report, oof, data, roster_file=None):
     if not eligible:
         raise ValueError("no eligible testers after owner-confirmed OOF exclusions.")
     automated, fill = _fill_input(context)
+    auth_only = is_auth_only(context)
     destination_names = D.release_target_names(
-        context.evidence.step("bug_bash", "clone_plans_broker").data,
+        {} if auth_only else context.evidence.step("bug_bash", "clone_plans_broker").data,
         context.evidence.step("bug_bash", "clone_plans_auth").data)
     if context.input("auth_automated", MISSING) is MISSING:
         context.services.testplans.validate_release_targets(
@@ -432,15 +436,18 @@ def _inspect(context, report, oof, data, roster_file=None):
             expected_names=destination_names)
     bcases = context.input("broker_cases", MISSING)
     if bcases is MISSING:
-        bp = _broker_plan_id(context)
-        if not bp:
-            raise ValueError("the Broker test plan hasn't been cloned yet (clone_plans_broker).")
-        ok, sid, detail = context.services.testplans.find_suite_id_by_name(bp, cfg["broker"]["suite_name"])
-        if not ok or not sid:
-            raise ValueError(detail or "Broker manual suite not found")
-        ok, bcases, detail = context.services.testplans.broker_manual_cases(bp, sid)
-        if not ok:
-            raise ValueError(f"couldn't read Broker manual tests: {detail}")
+        if auth_only:
+            bcases = []
+        else:
+            bp = _broker_plan_id(context)
+            if not bp:
+                raise ValueError("the Broker test plan hasn't been cloned yet (clone_plans_broker).")
+            ok, sid, detail = context.services.testplans.find_suite_id_by_name(bp, cfg["broker"]["suite_name"])
+            if not ok or not sid:
+                raise ValueError(detail or "Broker manual suite not found")
+            ok, bcases, detail = context.services.testplans.broker_manual_cases(bp, sid)
+            if not ok:
+                raise ValueError(f"couldn't read Broker manual tests: {detail}")
     acases = _auth_cases(context)
     roster_upns = {D._identity(m["upn"]) for m in roster if m.get("upn")}
     roster_names = {D._identity(m["upn"]): m.get("name") or m["upn"] for m in roster if m.get("upn")}

@@ -254,12 +254,16 @@ def gather_progress(broker_plan_id, broker_suite_name, auth_plan_id, auth_suite_
                 auth_expected[pid] = (cid, str(point.get("config_id"))) if category else cid
         if {v[0] if category else v for v in auth_expected.values()} != auto_failed:
             return False, None, "Auth failed cases have no matching applied failure points"
-    ok_ui, ui_points, detail = _broker_ui_triage_points(broker_plan_id, broker_ui_result, timeout)
-    if not ok_ui:
-        return False, None, f"broker UI triage: {detail}"
-    okb, bpts, db = _broker_points(broker_plan_id, broker_suite_name, timeout)
-    if not okb:
-        return (False, None, f"broker: {db}")
+    if broker_plan_id is None:
+        ui_points = []
+        bpts = []
+    else:
+        ok_ui, ui_points, detail = _broker_ui_triage_points(broker_plan_id, broker_ui_result, timeout)
+        if not ok_ui:
+            return False, None, f"broker UI triage: {detail}"
+        okb, bpts, db = _broker_points(broker_plan_id, broker_suite_name, timeout)
+        if not okb:
+            return (False, None, f"broker: {db}")
     if category:
         oka, apts, da = _points_of_suite(auth_plan_id, auth_target["manual_suite_id"], timeout)
         if not oka:

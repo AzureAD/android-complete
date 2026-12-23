@@ -65,16 +65,19 @@ def prepare_effect(context):
     fail = context.input("fail", MISSING)
     if fail is not MISSING:
         return Blocked(f"ui_test_status: {fail}")
-    plan_id = _broker_plan_id(context)
-    if not plan_id:
+    auth_only = ui_results.is_auth_only(context)
+    plan_id = None if auth_only else _broker_plan_id(context)
+    if not auth_only and not plan_id:
         return Blocked(
             "ui_test_status: the Broker test plan hasn't been cloned yet "
             "(clone_plans_broker) — run that first so the UI Automation suite exists."
         )
     rc = latest_rc(context)
-    resource = context.evidence.resources.get("broker_test_plan") or {}
+    resource = {} if auth_only else (context.evidence.resources.get("broker_test_plan") or {})
     scenario_resource = resource if resource.get("source", {}).get("schema_version") in (3, 4) else None
-    if scenario_resource:
+    if auth_only:
+        ok, projection, detail = True, {"verdicts": {}, "failures": [], "provenance": {"providers": []}}, ""
+    elif scenario_resource:
         from tools import broker_scenarios as S, broker_plans as B, broker_failure_triage as F
         scenario_resource = thaw(scenario_resource)
         try:
@@ -111,7 +114,7 @@ def prepare_effect(context):
             if A.classification(rc, auth_projection) != current_binding["auth"]["classification"]:
                 raise ValueError("Authenticator RC/build/mapped-case classification changed; owner recovery required")
         destination_names = D.release_target_names(
-            context.evidence.step("bug_bash", "clone_plans_broker").data,
+            {} if auth_only else context.evidence.step("bug_bash", "clone_plans_broker").data,
             context.evidence.step("bug_bash", "clone_plans_auth").data)
         context.services.testplans.validate_release_targets(
             context.release.release_id, context.release.ccd, current_binding,
@@ -713,8 +716,14 @@ def _run_effect(context, prepared):
         if isinstance(outcome, Done):
             data = thaw(context.recovery().step("bug_bash", ID).data or {})
             result = data["result"]
-            for product, summary in (("broker", data["summary"]),
-                                     ("auth", data["auth"]["mapping"])):
+            products_to_verify = (
+                (("auth", data["auth"]["mapping"]),)
+                if result["binding"].get("broker") is None
+                else (("broker", data["summary"]), ("auth", data["auth"]["mapping"]))
+            )
+            if result["binding"].get("broker") is None:
+                result["broker"] = {"automated_case_ids": [], "failed_case_ids": [], "applied_points": [], "target": None}
+            for product, summary in products_to_verify:
                 if summary.get("target") != result["binding"][product] or not isinstance(
                         summary.get("applied_points"), list):
                     raise ValueError(f"Missing actual applied {product} target/points; retry ui_test_status")
@@ -789,34 +798,41 @@ def _apply_prepared(context, prepared):
                                                         if s["status"] != "mapped"]})
     context.effect.commit.commit(StepData(data))
     from orchestrator.progress_log import emit_progress
-    emit_progress(f"Filling Broker UI automation results in plan {plan_id}…")
-    ok, summ, d = context.effect.services.fill_ui_automation_results(
-        plan_id,
-        projection["verdicts"],
-        **({"automation_target": binding["broker"]} if binding["broker"].get("layout") else
-           {"suite_id": binding["broker"]["suite_id"]}),
-        org=coordinates["test_plan_org"],
-        project=coordinates["test_plan_project"],
-        **({"prior_points": prepared["prior_points"]["broker"]}
-           if prepared["prior_points"]["broker"] else {}),
-        **({"scenario_resource": prepared["scenario_resource"],
-            "scenario_bindings": projection["scenario_bindings"]}
-           if prepared.get("scenario_resource") else {}),
-    )
-    if not ok and isinstance(summ, dict):
-        summ = _retain_applied_points(
-            summ, prepared["prior_points"]["broker"], "broker", binding["broker"])
-    if isinstance(summ, dict):
+    auth_only = binding.get("broker") is None
+    if auth_only:
+        summ = {"target": None, "applied_points": [], "passed": 0, "failed": 0, "na": 0}
         data["summary"] = summ
-    data["result"]["stage"] = "auth_write" if ok else "broker_write"
-    context.effect.commit.commit(StepData(data))
-    if not ok:
-        return Blocked(f"ui_test_status: couldn't completely fill the UI Automation results ({d}). "
-                       "Some points may already have changed; retry with current evidence.")
-    if (not isinstance(summ, dict) or summ.get("target") != binding["broker"]
-            or not isinstance(summ.get("applied_points"), list)):
-        return Blocked("Missing actual applied Broker target/points; retry ui_test_status")
-    ui_results.applied_record(summ, data["result"]["broker"]["automated_case_ids"], "broker", binding["broker"])
+        data["result"]["stage"] = "auth_write"
+        context.effect.commit.commit(StepData(data))
+    else:
+        emit_progress(f"Filling Broker UI automation results in plan {plan_id}…")
+        ok, summ, d = context.effect.services.fill_ui_automation_results(
+            plan_id,
+            projection["verdicts"],
+            **({"automation_target": binding["broker"]} if binding["broker"].get("layout") else
+               {"suite_id": binding["broker"]["suite_id"]}),
+            org=coordinates["test_plan_org"],
+            project=coordinates["test_plan_project"],
+            **({"prior_points": prepared["prior_points"]["broker"]}
+               if prepared["prior_points"]["broker"] else {}),
+            **({"scenario_resource": prepared["scenario_resource"],
+                "scenario_bindings": projection["scenario_bindings"]}
+               if prepared.get("scenario_resource") else {}),
+        )
+        if not ok and isinstance(summ, dict):
+            summ = _retain_applied_points(
+                summ, prepared["prior_points"]["broker"], "broker", binding["broker"])
+        if isinstance(summ, dict):
+            data["summary"] = summ
+        data["result"]["stage"] = "auth_write" if ok else "broker_write"
+        context.effect.commit.commit(StepData(data))
+        if not ok:
+            return Blocked(f"ui_test_status: couldn't completely fill the UI Automation results ({d}). "
+                           "Some points may already have changed; retry with current evidence.")
+        if (not isinstance(summ, dict) or summ.get("target") != binding["broker"]
+                or not isinstance(summ.get("applied_points"), list)):
+            return Blocked("Missing actual applied Broker target/points; retry ui_test_status")
+        ui_results.applied_record(summ, data["result"]["broker"]["automated_case_ids"], "broker", binding["broker"])
 
     # Fill Authenticator from captured evidence, then triage acknowledged failure points.
     notes = []
@@ -864,10 +880,16 @@ def _apply_prepared(context, prepared):
             notes.append(f"Monthly owner assignment incomplete: {len(monthly_errors)} case(s).")
 
     # Triage only acknowledged failed Broker points in this release's exact UI suite.
-    broker_assigned, broker_testers = _reassign_broker_failures(
-        context, summ, notes, owner, coordinates,
-        case_owners=case_owners, source_case_map=source_case_map,
-    )
+    if auth_only:
+        broker_assigned, broker_testers = 0, {}
+        data = thaw(context.recovery().step("bug_bash", ID).data or {})
+        data["broker"] = {"failed_case_ids": [], "failed_assigned_to_owner": 0, "assignment_errors": [], "assigned_testers": {}}
+        context.effect.commit.commit(StepData(data))
+    else:
+        broker_assigned, broker_testers = _reassign_broker_failures(
+            context, summ, notes, owner, coordinates,
+            case_owners=case_owners, source_case_map=source_case_map,
+        )
 
     # Forward-populate the downstream `ui_failures` human-review reminder with the combined
     # Broker + Authenticator Phase-2 UI failure list (it has no module of its own).

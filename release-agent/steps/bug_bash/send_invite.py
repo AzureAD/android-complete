@@ -84,9 +84,15 @@ def source_matches(context, *steps, pipelines=False):
     sources += [(["target_month"], context.release.target_month),
                 (["owner_name"], context.release.owner_name)]
     if pipelines:
+        from .ui_results import is_auth_only
         rc = _latest_rc(context)
-        for path in (("rc",), ("ecs", "run_id"), ("local", "run_id"),
-                     ("auth", "build", "run_id"), ("auth", "build", "rc")):
+        paths = (
+            (("rc",), ("auth", "build", "run_id"), ("auth", "build", "rc"))
+            if is_auth_only(context)
+            else (("rc",), ("ecs", "run_id"), ("local", "run_id"),
+                  ("auth", "build", "run_id"), ("auth", "build", "rc"))
+        )
+        for path in paths:
             value = rc
             for key in path:
                 value = value[key]
@@ -232,10 +238,13 @@ def build(context: StepContext):
     if not context.release.ccd:
         return Blocked("send_invite: no CCD set — can't title/schedule the Bug Bash.")
 
-    # hard deps: both plans must exist (from the two clone steps)
-    broker_step = context.evidence.step("bug_bash", "clone_plans_broker")
-    broker_plan = broker_step.data.get("plan_id")
-    if broker_step.status != "done" or not valid_id(broker_plan):
+    from .ui_results import is_auth_only
+    auth_only = is_auth_only(context)
+
+    # hard deps: plans must exist (Broker only required when SDK/Broker is targeted)
+    broker_step = None if auth_only else context.evidence.step("bug_bash", "clone_plans_broker")
+    broker_plan = None if auth_only else broker_step.data.get("plan_id")
+    if not auth_only and (broker_step.status != "done" or not valid_id(broker_plan)):
         return Blocked("send_invite: the Broker test plan hasn't been cloned yet "
                        "(clone_plans_broker) — run that first.")
     auth_step = context.evidence.step("bug_bash", "clone_plans_auth")
@@ -253,7 +262,8 @@ def build(context: StepContext):
             result = completed_result(context)
             context.services.testplans.validate_release_targets(
                 context.release.release_id, context.release.ccd, result["binding"],
-                expected_names=D.release_target_names(broker_step.data, auth_step.data))
+                expected_names=D.release_target_names(
+                    {} if auth_only else broker_step.data, auth_step.data))
             monthly_links = M.links(result["monthly"]["target"])
     except (ValueError, KeyError, TypeError) as exc:
         return Blocked(f"send_invite: {exc}")
@@ -290,16 +300,18 @@ def build(context: StepContext):
             or not valid_id(rc.get("rc")) or int(auth_build["rc"]) != int(rc["rc"])):
         return Blocked("send_invite: current RC Authenticator ECS build link is missing/invalid "
                        "or belongs to another RC; refresh auth_ecs before preparing the invitation.")
-    if not valid_id(ecs) or not valid_id(local):
+    if not auth_only and (not valid_id(ecs) or not valid_id(local)):
         return Blocked("send_invite: current RC ECS/Local run IDs are missing/invalid; "
                        "refresh the pipeline evidence before preparing the invitation.")
 
-    # local flags (live var group 40, or configured `flags` input)
+    # local flags (live var group 40, or configured `flags` input) — Broker-only
     flags = context.input("flags", MISSING)
-    if flags is MISSING:
+    if flags is MISSING and not auth_only:
         ok, flags, _d = context.services.pipelines.local_flights()
         if not ok:
             flags = None
+    elif flags is MISSING:
+        flags = None
     if flags:
         flags_summary, flags_html = I.summarize_flags(flags)
     else:
@@ -388,7 +400,20 @@ def build(context: StepContext):
         "AUTH_LOGO_URL": I.AUTHENTICATOR_LOGO_URL,
         "BUG_BASH_WIKI_URL": I.BUG_BASH_WIKI_URL,
     }
-    body = I.render_invite(tokens, context.services.assets.invite_template())
+    if auth_only:
+        from tools.coordinates import coords
+        body = (
+            f'<div style="font-family:\'Segoe UI\',Arial,sans-serif;font-size:14px;color:#201f1e;line-height:1.5;">'
+            f'<p>Hi team — please join the <b>{escape(month_year)} Authenticator Release Bug Bash</b>!</p>'
+            f'<p><b>Authenticator Suite:</b> <a href="{escape(I.testplan_url(T.AUTH_PLAN, auth_suite), quote=True)}">'
+            f'ADO Test Suite {escape(str(auth_suite))}</a><br>'
+            f'<b>Authenticator RC APK Build:</b> <a href="{auth_build_href}">{escape(auth_bnum or str(auth_build.get("run_id")))}</a> '
+            f'(<a href="{escape(I.artifacts_url(auth_raw_href), quote=True)}">Artifacts</a>){auth_ver_label}<br>'
+            f'<b>Test Accounts:</b> <a href="{escape(coords.link("test_accounts"), quote=True)}">Get test accounts</a> · '
+            f'<a href="{escape(I.BUG_BASH_WIKI_URL, quote=True)}">Bug Bash Wiki</a></p></div>'
+        )
+    else:
+        body = I.render_invite(tokens, context.services.assets.invite_template())
     for link in monthly_links:
         body += f'<p><a href="{escape(link["url"], quote=True)}">{escape(link["name"])}</a> — release-owned failure investigations; canonical E2E cases unchanged.</p>'
 
@@ -396,9 +421,13 @@ def build(context: StepContext):
         recipients, rnote, prefix = resolve_recipients(context, None, group_key="bug_bash_invite")
     except ValueError as exc:
         return Blocked(f"send_invite: {exc}")
-    subject = f"{prefix}{month_year} Release Bug Bash"
+    subject = f"{prefix}{month_year} {'Authenticator ' if auth_only else ''}Release Bug Bash"
 
-    sources = source_matches(context, "clone_plans_broker", "clone_plans_auth", pipelines=True)
+    sources = (
+        source_matches(context, "clone_plans_auth", pipelines=True)
+        if auth_only
+        else source_matches(context, "clone_plans_broker", "clone_plans_auth", pipelines=True)
+    )
     if A.has_monthly(thaw(auth_step.data)):
         sources += source_matches(context, "ui_test_status")
     return NeedsSkill(

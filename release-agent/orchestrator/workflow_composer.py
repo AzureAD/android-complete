@@ -44,9 +44,11 @@ def _ado_build_check(name: str, pipeline_key: str) -> dict[str, Any]:
     }
 
 
-def _hotfix_phases(targets: list[str]) -> list[dict[str, Any]]:
+def _hotfix_phases(targets: list[str], *, source_branch: str | None = None) -> list[dict[str, Any]]:
     has_sdk = "sdk" in targets
     has_auth = "authenticator" in targets
+    norm_source = str(source_branch or "").strip().removeprefix("refs/heads/")
+    include_auth_bug_bash = has_auth and not has_sdk and norm_source == "working"
     phases: list[dict[str, Any]] = []
 
     if has_sdk:
@@ -119,12 +121,44 @@ def _hotfix_phases(targets: list[str]) -> list[dict[str, Any]]:
                     {"id": "rc_report_gate", "depends_on": ["rc_report_generate"]},
                 ],
             },
+            *(
+                [
+                    {
+                        "id": "bug_bash",
+                        "name": "Bug Bash (Authenticator)",
+                        "depends_on": ["build_verify"],
+                        "steps": [
+                            {"id": "clone_plans_auth", "depends_on": ["build_verify.rc_report_gate"]},
+                            {"id": "ui_test_status", "depends_on": ["clone_plans_auth"]},
+                            {
+                                "id": "ui_failures",
+                                "name": "Investigate & resolve UI automation failures",
+                                "kind": "human_action",
+                                "depends_on": ["ui_test_status"],
+                            },
+                            {"id": "distribute_tests", "depends_on": ["ui_test_status"]},
+                            {"id": "send_invite", "depends_on": ["clone_plans_auth"]},
+                            {"id": "activate_chat", "depends_on": ["send_invite"]},
+                            {"id": "bugbash_updates", "depends_on": ["ui_test_status", "distribute_tests", "activate_chat"]},
+                        ],
+                    }
+                ]
+                if include_auth_bug_bash
+                else []
+            ),
             {
                 "id": "finalize",
                 "name": "Freeze & Integration PRs",
-                "depends_on": ["build_verify"],
+                "depends_on": ["bug_bash"] if include_auth_bug_bash else ["build_verify"],
                 "steps": [
-                    {"id": "cut_ri_branch", "depends_on": ["build_verify.rc_report_gate"]},
+                    {
+                        "id": "cut_ri_branch",
+                        "depends_on": (
+                            ["bug_bash.bugbash_updates", "bug_bash.ui_failures"]
+                            if include_auth_bug_bash
+                            else ["build_verify.rc_report_gate"]
+                        ),
+                    },
                     {"id": "integ_prs", "depends_on": ["cut_ri_branch"]},
                     {"id": "integ_prs_merged", "depends_on": ["integ_prs"]},
                 ],
@@ -212,8 +246,9 @@ def compose_workflow(
     *,
     release_kind: str = "monthly",
     targets: Iterable[str] | None = None,
+    source_branch: str | None = None,
 ) -> dict[str, Any]:
-    """Compose raw workflow config for `(release_kind, targets)`.
+    """Compose raw workflow config for `(release_kind, targets, source_branch)`.
 
     Monthly passes `base_phases_cfg` through verbatim so synthetic unit-test
     fixtures and the production monthly `config/phases.yaml` compile unchanged.
@@ -224,7 +259,7 @@ def compose_workflow(
     out: dict[str, Any] = {}
     if isinstance(base_phases_cfg, dict) and "version" in base_phases_cfg:
         out["version"] = base_phases_cfg["version"]
-    out["phases"] = _hotfix_phases(norm_targets)
+    out["phases"] = _hotfix_phases(norm_targets, source_branch=source_branch)
     return out
 
 

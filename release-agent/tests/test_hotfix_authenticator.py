@@ -1069,7 +1069,7 @@ def test_working_branch_auth_release_defers_release_branch_and_skips_zero_diff_p
     assert plan["working_branch"] == "working-release/2026/12/16"
     assert plan["working_commit"] == src_sha
 
-    # Advance through build_verify (including approved rc_report_gate decision)
+    # Advance through build_verify + Auth-only bug_bash (including approved rc_report_gate decision)
     st.set_step("hotfix_prep", "trigger_rc_build", StepState(status="done"))
     for sid in ("auth_ecs", "telemetry_verify", "auth_ecs_ui", "rc_report_generate", "rc_report_notify", "rc_report_gate"):
         st.set_step("build_verify", sid, StepState(status="done"))
@@ -1079,6 +1079,8 @@ def test_working_branch_auth_release_defers_release_branch_and_skips_zero_diff_p
         "at": "2026-12-16T12:00:00+00:00",
         "by": "owner@microsoft.com",
     })
+    for sid in ("clone_plans_auth", "ui_test_status", "ui_failures", "distribute_tests", "send_invite", "activate_chat", "bugbash_updates"):
+        st.set_step("bug_bash", sid, StepState(status="done"))
 
     # 3. cut_ri_branch with NO RC-only commits (working_sha == src_sha): cuts ONLY release/*, skips RI
     created_batches.clear()
@@ -1159,6 +1161,8 @@ def test_working_branch_auth_release_with_rc_fixes_requires_only_integration_pr(
         "at": "2026-12-16T12:00:00+00:00",
         "by": "owner@microsoft.com",
     })
+    for sid in ("clone_plans_auth", "ui_test_status", "ui_failures", "distribute_tests", "send_invite", "activate_chat", "bugbash_updates"):
+        st.set_step("bug_bash", sid, StepState(status="done"))
 
     orch = Orchestrator(
         CONFIG,
@@ -1181,6 +1185,72 @@ def test_working_branch_auth_release_with_rc_fixes_requires_only_integration_pr(
         {"wr": "working-release/2026/12/16", "r": "release/2026/12/16", "ri": "release-integration/2026/12/16", "target": "working"},
     )
     assert specs == [("integration", "release-integration/2026/12/16", "working")]
+
+
+def test_working_branch_auth_release_includes_auth_only_bug_bash_phase():
+    """`working`-branch Authenticator releases automatically include an Auth-only `bug_bash`
+    phase (no `clone_plans_broker` or Native Auth signoff), whereas `release/*` patch hotfixes
+    continue to skip `bug_bash`."""
+    from steps.bug_bash import bugbash_updates as BU, send_invite as SI, ui_results as UR
+
+    st_working = _signed_hotfix_state(source_branch="working")
+    orch_w = Orchestrator(CONFIG, st_working, as_of=date(2026, 12, 16), step_defaults={})
+    phase_ids_w = [p.id for p in orch_w.workflow.phases]
+    assert "bug_bash" in phase_ids_w
+    assert phase_ids_w.index("build_verify") < phase_ids_w.index("bug_bash") < phase_ids_w.index("finalize")
+    bb_steps = [s.id for s in orch_w.workflow.phase("bug_bash").steps]
+    assert bb_steps == [
+        "clone_plans_auth",
+        "ui_test_status",
+        "ui_failures",
+        "distribute_tests",
+        "send_invite",
+        "activate_chat",
+        "bugbash_updates",
+    ]
+    assert "clone_plans_broker" not in bb_steps
+    assert "notify_native_auth" not in bb_steps
+
+    # Patch hotfix from release/* still has NO bug_bash phase
+    st_patch = _signed_hotfix_state(source_branch="release/2026/12/01")
+    orch_p = Orchestrator(CONFIG, st_patch, as_of=date(2026, 12, 16), step_defaults={})
+    assert "bug_bash" not in [p.id for p in orch_p.workflow.phases]
+
+    # Verify Auth-only Bug Bash binding & plan_links work without clone_plans_broker or MRWP runs
+    st_working.pipeline_runs = {
+        "rcs": [
+            {
+                "rc": 1,
+                "auth": {
+                    "build": {"run_id": "197055075", "rc": 1, "build_number": "6.2612.8416", "complete": True, "result": "succeeded"},
+                    "test": {"run_id": "197205284", "complete": True},
+                },
+            }
+        ]
+    }
+    st_working.set_step("bug_bash", "clone_plans_auth", StepState(status="done", data={
+        "plan_id": 714514,
+        "suite_id": 3859999,
+        "suite_name": "December 2026 Release",
+    }))
+    ctx_bb = orch_w.context("bug_bash", "bugbash_updates")
+    assert UR.is_auth_only(ctx_bb) is True
+    binding = UR.current_binding(ctx_bb)
+    assert binding["broker"] is None and binding["ecs_build"] is None and binding["local_build"] is None
+    assert binding["auth_apk_build"] == 197055075 and binding["auth_test_build"] == 197205284
+
+    links = BU.plan_links(ctx_bb)
+    link_names = [l["name"] for l in links]
+    assert "Authenticator suite" in link_names
+    assert "Broker test plan" not in link_names
+    assert not any("MRWP" in n for n in link_names)
+
+    # send_invite composes an Auth-only invite without requiring clone_plans_broker or MRWP runs
+    out_inv = SI.build(orch_w.context("bug_bash", "send_invite"))
+    assert out_inv.__class__.__name__ == "NeedsSkill"
+    assert "Authenticator Release Bug Bash" in out_inv.payload["subject"]
+    assert "3859999" in out_inv.payload["body"]
+
 
 
 
