@@ -1,0 +1,483 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+import {
+    loadConfig,
+    resolveRepoConfig,
+    resolveRepoRoot,
+    type RepoConfig,
+    type SfConfig,
+} from "../core/config.ts";
+import { runCommand, runOrThrow, type ExecRunner } from "../core/exec.ts";
+import { fetchPrSnapshot, parsePrUrl, type PrSnapshot } from "../core/providers.ts";
+import { RunStore } from "../core/store.ts";
+import { runLocalVerification } from "../core/verify.ts";
+import { commitSnapshot, ensurePrWorktree, inspectDiff } from "../core/worktree.ts";
+import {
+    BUILD_SUMMARY_SCHEMA,
+    ensureRunDir,
+    OBSERVER_VERDICT_SCHEMA,
+    roleAgentOptions,
+    RunawayGuard,
+    RunTracker,
+    sleepAbortable,
+    writeRunArtifact,
+    type BuildSummaryOutput,
+    type ObserverVerdictOutput,
+    type WorkflowCtx,
+} from "./helpers.ts";
+
+export interface SfWatchArgs {
+    prUrl: string;
+    repository?: string;
+    maxIterations?: number;
+    waitForCi?: boolean;
+    pollIntervalSeconds?: number;
+    pushRepairs?: boolean;
+    verifyTasks?: string[];
+    skipLocalVerify?: boolean;
+    allowPipelineEdits?: boolean;
+}
+
+export interface SfWatchResult {
+    verdict: "ready" | "waiting-for-ci" | "needs-owner-decision" | "repaired-local" | "max-iterations";
+    runId: string;
+    prUrl: string;
+    repository: string | null;
+    headSha: string;
+    iterations: number;
+    repairsApplied: number;
+    artifactDir: string;
+    summary: string;
+}
+
+export interface SfWatchDeps {
+    config?: SfConfig;
+    store?: RunStore | null;
+    runner?: ExecRunner;
+    fetchPrSnapshotFn?: typeof fetchPrSnapshot;
+    ensurePrWorktreeFn?: typeof ensurePrWorktree;
+    inspectDiffFn?: typeof inspectDiff;
+    commitSnapshotFn?: typeof commitSnapshot;
+    runLocalVerificationFn?: typeof runLocalVerification;
+    sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+export const SF_WATCH_META = Object.freeze({
+    name: "sf-watch",
+    description:
+        "Observe ANY GitHub, GHE, or Azure DevOps pull request (Factory-created or manual), " +
+        "repair actionable CI failures or review comments inside an isolated git worktree, " +
+        "and hand off cleanly when ready for human merge.",
+    phases: [
+        { title: "Fetch Snapshot" },
+        { title: "Classify" },
+        { title: "Repair & Verify" },
+        { title: "Push & Re-check" },
+    ],
+    argsSchema: {
+        type: "object",
+        required: ["prUrl"],
+        properties: {
+            prUrl: { type: "string", description: "Full GitHub, GHE, or Azure DevOps PR URL." },
+            repository: { type: "string", description: "Optional repository alias if not auto-matched from the URL." },
+            maxIterations: { type: "integer", description: "Maximum observe/repair iterations (default: 3, max: 6)." },
+            waitForCi: { type: "boolean", description: "Wait between iterations when CI checks are still in progress (default: false)." },
+            pollIntervalSeconds: { type: "integer", description: "Seconds to wait between CI polls when waitForCi is true (default: 120)." },
+            pushRepairs: { type: "boolean", description: "Push verified repair commits to the PR branch (default: true)." },
+            verifyTasks: { type: "array", items: { type: "string" }, description: "Optional local Gradle verification tasks." },
+            skipLocalVerify: { type: "boolean", description: "Skip local Gradle verification after repair." },
+            allowPipelineEdits: { type: "boolean", description: "Allow editing CI/lint configs (default: false)." },
+        },
+    },
+    limits: {
+        maxConcurrentSubagents: 1,
+        maxTotalSubagents: 16,
+        timeoutSeconds: 7200,
+    },
+});
+
+function buildObserverPrompt(snapshot: PrSnapshot, iteration: number): string {
+    const checksText = snapshot.checks.length > 0
+        ? snapshot.checks.map((c) => `- ${c.name}: status=${c.status} conclusion=${c.conclusion}${c.url ? ` (${c.url})` : ""}`).join("\n")
+        : "(no checks reported yet)";
+    const threadsText = snapshot.unresolvedThreads.length > 0
+        ? snapshot.unresolvedThreads
+            .map((t) => `- [${t.id}] ${t.author} on ${t.filePath ?? "PR"}${t.line ? `:${t.line}` : ""}: ${t.body}`)
+            .join("\n")
+        : "(none)";
+
+    return [
+        `Classify pull request snapshot (iteration ${iteration}) in a SINGLE turn directly from the DATA below.`,
+        "Do NOT run broad repo searches. Return structured JSON with `verdict`, `repairKind`, `summary`, and `findings`.",
+        "",
+        "Verdict rules:",
+        "- `ready`: all checks passing, no merge conflicts, zero unresolved actionable review threads.",
+        "- `repair`: concrete tactical fix needed (compile/test/detekt/lint CI failure, actionable inline review comment, or merge conflict). Never assign edits to `.pipelines/**`, `.github/workflows/**`, or `detekt*.yml`.",
+        "- `waiting-for-ci`: checks are still queued/in-progress and there are no actionable failures or unresolved actionable review threads yet.",
+        "- `needs-owner-decision`: reviewer asks for an architectural/product scope change, PR is closed/merged, or human approval/policy is the only blocker.",
+        "",
+        `PR: ${snapshot.parsed.url}`,
+        `Title: ${snapshot.title}`,
+        `State: ${snapshot.state} (draft=${snapshot.isDraft})`,
+        `Branch: ${snapshot.headBranch} -> ${snapshot.baseBranch} (head SHA: ${snapshot.headSha})`,
+        `Mergeable: ${snapshot.mergeable}`,
+        "",
+        "## CI Checks / Policies",
+        checksText,
+        "",
+        "## Unresolved Review Threads",
+        threadsText,
+    ].join("\n");
+}
+
+function buildRepairPrompt(params: {
+    snapshot: PrSnapshot;
+    repo: RepoConfig;
+    worktreePath: string;
+    classification: ObserverVerdictOutput;
+    iteration: number;
+}): string {
+    const findingsText = params.classification.findings
+        .map((f) => `- [${f.source}] ${f.file || "general"}: ${f.issue} -> ${f.action}`)
+        .join("\n");
+    return [
+        `Apply surgical PR repair (iteration ${params.iteration}) inside the isolated git worktree at:\n\`${params.worktreePath}\``,
+        "",
+        "## Rules",
+        `- ONLY edit files inside \`${params.worktreePath}\`. Never touch the primary repo checkout.`,
+        "- Fix the underlying source/test code. NEVER modify `.pipelines/**`, `azure-pipelines/**`, `.github/workflows/**`, `detekt*.yml`, `checkstyle*.xml`, or `local.properties`.",
+        "- Do NOT run `git commit` or `git push` — the workflow verifies, commits, and pushes deterministically.",
+        "",
+        `PR: ${params.snapshot.parsed.url} (${params.snapshot.title})`,
+        `Repair Kind: ${params.classification.repairKind}`,
+        `Summary: ${params.classification.summary}`,
+        "",
+        "## Actionable Findings",
+        findingsText || params.classification.summary,
+        "",
+        "Return the structured JSON build summary once edits are complete.",
+    ].join("\n");
+}
+
+function matchRepoForPr(config: SfConfig, prUrl: string, explicitAlias?: string): RepoConfig | null {
+    if (explicitAlias?.trim()) {
+        return resolveRepoConfig(config, explicitAlias);
+    }
+    const parsed = parsePrUrl(prUrl);
+    return (
+        Object.values(config.repositories).find((r) => r.slug.toLowerCase() === parsed.slug.toLowerCase()) ??
+        null
+    );
+}
+
+export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDeps = {}): Promise<SfWatchResult> {
+    if (!ctx.args.prUrl?.trim()) {
+        throw new Error("sf-watch requires `prUrl`.");
+    }
+
+    const config = deps.config ?? loadConfig();
+    const ownsStore = deps.store === undefined;
+    const store = ownsStore ? new RunStore(config.dbPath) : deps.store;
+    const runDir = ensureRunDir(config, ctx.runId);
+    const tracker = new RunTracker(ctx, "sf-watch", store, runDir);
+
+    const fetchPrSnapshotFn = deps.fetchPrSnapshotFn ?? fetchPrSnapshot;
+    const ensurePrWorktreeFn = deps.ensurePrWorktreeFn ?? ensurePrWorktree;
+    const inspectDiffFn = deps.inspectDiffFn ?? inspectDiff;
+    const commitSnapshotFn = deps.commitSnapshotFn ?? commitSnapshot;
+    const runLocalVerificationFn = deps.runLocalVerificationFn ?? runLocalVerification;
+    const sleepFn = deps.sleepFn ?? sleepAbortable;
+    const runner = deps.runner ?? runCommand;
+
+    const parsed = parsePrUrl(ctx.args.prUrl);
+    const repo = matchRepoForPr(config, parsed.url, ctx.args.repository);
+    const maxIterations = Math.max(1, Math.min(ctx.args.maxIterations ?? 3, 6));
+    const pushRepairs = ctx.args.pushRepairs ?? true;
+    const guard = new RunawayGuard(1);
+
+    tracker.update({
+        prUrl: parsed.url,
+        repo: repo?.alias ?? null,
+    });
+
+    let lastHeadSha = "";
+    let iterations = 0;
+    let repairsApplied = 0;
+
+    try {
+        for (let iter = 1; iter <= maxIterations; iter++) {
+            iterations = iter;
+            tracker.phase("Fetch Snapshot", `Fetching live PR snapshot (iteration ${iter}/${maxIterations}).`);
+            const snapshot = await ctx.step<PrSnapshot>(`snapshot-${iter}`, async () =>
+                fetchPrSnapshotFn(config, parsed.url, runner),
+            );
+            lastHeadSha = snapshot.headSha;
+            tracker.update({ branch: snapshot.headBranch });
+
+            tracker.phase("Classify", `Classifying PR #${parsed.prNumber} at ${snapshot.headSha.slice(0, 8)}.`);
+            const classification = await ctx.agent<ObserverVerdictOutput>(
+                buildObserverPrompt(snapshot, iter),
+                roleAgentOptions(config, "observer", {
+                    agent: "pr-observer",
+                    label: `sf-watch:classify:${iter}:${snapshot.headSha.slice(0, 8)}`,
+                    schema: OBSERVER_VERDICT_SCHEMA,
+                    timeoutSeconds: 600,
+                }),
+            );
+            if (!classification) {
+                throw new Error(`pr-observer returned no structured output on iteration ${iter}.`);
+            }
+
+            writeRunArtifact(
+                runDir,
+                `watch-${iter}.md`,
+                `# PR Watch Iteration ${iter}\n\n- **PR:** ${parsed.url}\n- **Head SHA:** \`${snapshot.headSha}\`\n- **Verdict:** \`${classification.verdict}\` (${classification.repairKind})\n\n${classification.summary}\n`,
+            );
+            tracker.log(`Iteration ${iter}: verdict=${classification.verdict} (${classification.repairKind}) — ${classification.summary}`);
+
+            if (classification.verdict === "ready" || classification.verdict === "needs-owner-decision") {
+                tracker.update({ status: "completed", summary: classification.summary });
+                return {
+                    verdict: classification.verdict,
+                    runId: ctx.runId,
+                    prUrl: parsed.url,
+                    repository: repo?.alias ?? null,
+                    headSha: lastHeadSha,
+                    iterations,
+                    repairsApplied,
+                    artifactDir: runDir,
+                    summary: classification.summary,
+                };
+            }
+
+            if (classification.verdict === "waiting-for-ci") {
+                if (!ctx.args.waitForCi || iter >= maxIterations) {
+                    tracker.update({ status: "completed", summary: classification.summary });
+                    return {
+                        verdict: "waiting-for-ci",
+                        runId: ctx.runId,
+                        prUrl: parsed.url,
+                        repository: repo?.alias ?? null,
+                        headSha: lastHeadSha,
+                        iterations,
+                        repairsApplied,
+                        artifactDir: runDir,
+                        summary: classification.summary,
+                    };
+                }
+                const delayMs = Math.max(15, Math.min(ctx.args.pollIntervalSeconds ?? 120, 600)) * 1000;
+                tracker.log(`CI still running; waiting ${Math.round(delayMs / 1000)}s before re-checking.`);
+                await ctx.step(`wait-${iter}`, async () => {
+                    await sleepFn(delayMs, ctx.signal);
+                    return true;
+                }, { volatile: true });
+                continue;
+            }
+
+            // classification.verdict === "repair"
+            const guardCheck = guard.recordRepair(snapshot.headSha);
+            if (!guardCheck.allowed) {
+                const msg = `Halted by RunawayGuard: already attempted repair on commit ${snapshot.headSha.slice(0, 8)} without head advancing. Human review needed.`;
+                tracker.update({ status: "completed", summary: msg });
+                return {
+                    verdict: "needs-owner-decision",
+                    runId: ctx.runId,
+                    prUrl: parsed.url,
+                    repository: repo?.alias ?? null,
+                    headSha: lastHeadSha,
+                    iterations,
+                    repairsApplied,
+                    artifactDir: runDir,
+                    summary: msg,
+                };
+            }
+
+            if (!repo) {
+                const msg = `PR requires repair (${classification.repairKind}), but no local repository checkout is configured for ${parsed.slug}. Pass \`repository\` to enable worktree repairs.`;
+                tracker.update({ status: "completed", summary: msg });
+                return {
+                    verdict: "needs-owner-decision",
+                    runId: ctx.runId,
+                    prUrl: parsed.url,
+                    repository: null,
+                    headSha: lastHeadSha,
+                    iterations,
+                    repairsApplied,
+                    artifactDir: runDir,
+                    summary: msg,
+                };
+            }
+
+            tracker.phase("Repair & Verify", `Checking out ${snapshot.headBranch} in isolated worktree.`);
+            const worktree = await ctx.step(`worktree-${iter}`, async () =>
+                ensurePrWorktreeFn({
+                    repo,
+                    repoRoot: resolveRepoRoot(config, repo),
+                    worktreesDir: config.worktreesDir,
+                    headBranch: snapshot.headBranch,
+                    prNumber: parsed.prNumber,
+                    runner,
+                }),
+            );
+            tracker.update({ worktreePath: worktree.worktreePath });
+
+            const repairOut = await ctx.agent<BuildSummaryOutput>(
+                buildRepairPrompt({
+                    snapshot,
+                    repo,
+                    worktreePath: worktree.worktreePath,
+                    classification,
+                    iteration: iter,
+                }),
+                roleAgentOptions(config, "builder", {
+                    agent: "code-builder",
+                    label: `sf-watch:repair:${iter}:${snapshot.headSha.slice(0, 8)}`,
+                    schema: BUILD_SUMMARY_SCHEMA,
+                    timeoutSeconds: 1800,
+                }),
+            );
+            if (!repairOut || repairOut.status === "blocked") {
+                const msg = `Repair blocked on iteration ${iter}: ${repairOut?.blocker || "no output from code-builder"}`;
+                tracker.update({ status: "completed", summary: msg });
+                return {
+                    verdict: "needs-owner-decision",
+                    runId: ctx.runId,
+                    prUrl: parsed.url,
+                    repository: repo.alias,
+                    headSha: lastHeadSha,
+                    iterations,
+                    repairsApplied,
+                    artifactDir: runDir,
+                    summary: msg,
+                };
+            }
+
+            const verifyCheck = await ctx.step(`verify-repair-${iter}`, async () => {
+                const diff = await inspectDiffFn(worktree.worktreePath, worktree.baseSha, {
+                    allowPipelineEdits: ctx.args.allowPipelineEdits,
+                    runner,
+                });
+                const ver = ctx.args.skipLocalVerify
+                    ? { outcome: "skipped" as const, summary: "Local verify skipped.", diagnostics: "" }
+                    : await runLocalVerificationFn({
+                        repo,
+                        worktreePath: worktree.worktreePath,
+                        tasks: ctx.args.verifyTasks,
+                        signal: ctx.signal,
+                        runner,
+                    });
+                return { diff, verification: ver };
+            });
+
+            if (verifyCheck.diff.protectedViolations.length > 0) {
+                const msg = `Blocked repair push: protected CI/lint config files were modified (${verifyCheck.diff.protectedViolations.join(", ")}).`;
+                tracker.update({ status: "completed", summary: msg });
+                return {
+                    verdict: "needs-owner-decision",
+                    runId: ctx.runId,
+                    prUrl: parsed.url,
+                    repository: repo.alias,
+                    headSha: lastHeadSha,
+                    iterations,
+                    repairsApplied,
+                    artifactDir: runDir,
+                    summary: msg,
+                };
+            }
+
+            if (verifyCheck.verification.outcome === "code-error") {
+                const msg = `Local verification failed after repair on iteration ${iter}; leaving worktree unpushed at ${worktree.worktreePath} for review.`;
+                tracker.update({ status: "completed", summary: msg });
+                return {
+                    verdict: "needs-owner-decision",
+                    runId: ctx.runId,
+                    prUrl: parsed.url,
+                    repository: repo.alias,
+                    headSha: lastHeadSha,
+                    iterations,
+                    repairsApplied,
+                    artifactDir: runDir,
+                    summary: msg,
+                };
+            }
+
+            tracker.phase("Push & Re-check", "Committing verified repair in isolated worktree.");
+            const commitRes = await ctx.step(`commit-repair-${iter}`, async () =>
+                commitSnapshotFn(
+                    worktree.worktreePath,
+                    `PR repair (${classification.repairKind}): ${repairOut.summary.slice(0, 72)}`,
+                    { allowPipelineEdits: ctx.args.allowPipelineEdits, runner },
+                ),
+            );
+
+            if (!commitRes.committed) {
+                const msg = `Repair produced no file changes on iteration ${iter}; escalating to PR owner.`;
+                tracker.update({ status: "completed", summary: msg });
+                return {
+                    verdict: "needs-owner-decision",
+                    runId: ctx.runId,
+                    prUrl: parsed.url,
+                    repository: repo.alias,
+                    headSha: lastHeadSha,
+                    iterations,
+                    repairsApplied,
+                    artifactDir: runDir,
+                    summary: msg,
+                };
+            }
+
+            repairsApplied++;
+            lastHeadSha = commitRes.sha;
+
+            if (!pushRepairs) {
+                const msg = `Applied repair commit ${commitRes.sha.slice(0, 8)} locally in ${worktree.worktreePath} (pushRepairs=false).`;
+                tracker.update({ status: "completed", summary: msg });
+                return {
+                    verdict: "repaired-local",
+                    runId: ctx.runId,
+                    prUrl: parsed.url,
+                    repository: repo.alias,
+                    headSha: lastHeadSha,
+                    iterations,
+                    repairsApplied,
+                    artifactDir: runDir,
+                    summary: msg,
+                };
+            }
+
+            await ctx.step(`push-repair-${iter}`, async () => {
+                await runOrThrow(
+                    "git",
+                    ["push", "origin", `HEAD:refs/heads/${snapshot.headBranch}`],
+                    { cwd: worktree.worktreePath, timeoutMs: 120_000 },
+                    runner,
+                );
+                return true;
+            });
+            tracker.log(`Pushed repair commit ${commitRes.sha.slice(0, 8)} to ${snapshot.headBranch}.`);
+        }
+
+        const msg = `Reached maxIterations (${maxIterations}) after ${repairsApplied} repair(s) on ${parsed.url}.`;
+        tracker.update({ status: "completed", summary: msg });
+        return {
+            verdict: "max-iterations",
+            runId: ctx.runId,
+            prUrl: parsed.url,
+            repository: repo?.alias ?? null,
+            headSha: lastHeadSha,
+            iterations,
+            repairsApplied,
+            artifactDir: runDir,
+            summary: msg,
+        };
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!(error instanceof Error && error.name === "AbortError")) {
+            tracker.update({ status: "failed", error: message });
+        }
+        throw error;
+    } finally {
+        if (ownsStore) store?.close();
+    }
+}

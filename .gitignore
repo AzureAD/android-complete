@@ -64,3 +64,4 @@ plugins/buildsystem/bin
 
 .github/local-context/
 .software-factory-repairs/
+.factory/
