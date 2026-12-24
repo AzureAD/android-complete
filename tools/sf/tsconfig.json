@@ -15,6 +15,7 @@
   "include": [
     "cli.ts",
     "core/**/*.ts",
+    "dashboard/**/*.ts",
     "workflows/**/*.ts",
     "tests/**/*.ts"
   ]

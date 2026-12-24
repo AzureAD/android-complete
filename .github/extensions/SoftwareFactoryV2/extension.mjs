@@ -119,6 +119,18 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
             },
         },
         {
+            name: "sf-dashboard",
+            description: "Launch or show instructions for the lightweight Team Software Factory v2 Dashboard.",
+            handler: async () => {
+                await session.send({
+                    prompt:
+                        "The user invoked /sf-dashboard. " +
+                        "Start the Software Factory v2 Team Dashboard (`node tools\\sf\\cli.ts dashboard --port 4318`) " +
+                        "or report its running loopback URL (`http://127.0.0.1:4318`), and offer to open it in the browser canvas if helpful.",
+                });
+            },
+        },
+        {
             name: "sf-status",
             description: "Show recent Software Factory v2 workflow runs from the local SQLite run-index.",
             handler: async (context) => {

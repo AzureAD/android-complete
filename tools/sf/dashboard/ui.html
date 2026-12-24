@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Software Factory v2 — Team Dashboard</title>
+<style>
+  :root {
+    --bg: #0d1117; --bg-elev: #161b22; --bg-hover: #1f2630;
+    --border: #30363d; --text: #e6edf3; --muted: #8b949e;
+    --accent: #58a6ff; --green: #3fb950; --yellow: #d29922;
+    --red: #f85149; --purple: #a371f7; --code-bg: #0b0f14;
+    --radius: 8px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #f6f8fa; --bg-elev: #ffffff; --bg-hover: #f0f3f6;
+      --border: #d0d7de; --text: #1f2328; --muted: #656d76;
+      --accent: #0969da; --green: #1a7f37; --yellow: #9a6700;
+      --red: #cf222e; --purple: #8250df; --code-bg: #f3f4f6;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #f6f8fa; --bg-elev: #ffffff; --bg-hover: #f0f3f6;
+    --border: #d0d7de; --text: #1f2328; --muted: #656d76;
+    --accent: #0969da; --green: #1a7f37; --yellow: #9a6700;
+    --red: #cf222e; --purple: #8250df; --code-bg: #f3f4f6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 14px 24px; background: var(--bg-elev); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 10;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 16px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+    border-radius: 999px; font-size: 12px; font-weight: 500;
+    border: 1px solid var(--border); background: var(--bg); color: var(--muted);
+  }
+  .pill.green { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent); }
+  .pill.yellow { color: var(--yellow); border-color: color-mix(in srgb, var(--yellow) 45%, transparent); }
+  .pill.red { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); }
+  .pill.blue { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+  .pill.purple { color: var(--purple); border-color: color-mix(in srgb, var(--purple) 45%, transparent); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }
+  .dot.offline { background: var(--red); }
+
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  input, select, button {
+    font: inherit; color: var(--text); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px;
+  }
+  button { cursor: pointer; background: var(--bg-elev); }
+  button:hover { background: var(--bg-hover); }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary:hover { filter: brightness(1.08); }
+  button.small { padding: 3px 8px; font-size: 12px; }
+
+  .wrap { max-width: 1400px; margin: 0 auto; padding: 20px 24px; }
+  .kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px; margin-bottom: 18px;
+  }
+  .kpi {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px 16px;
+  }
+  .kpi-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .kpi-val { font-size: 24px; font-weight: 700; margin-top: 2px; }
+
+  .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
+  .tab {
+    padding: 8px 14px; border: none; background: transparent; color: var(--muted);
+    border-bottom: 2px solid transparent; border-radius: 0; font-weight: 500;
+  }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+
+  .split { display: grid; grid-template-columns: 380px 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 920px) { .split { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--bg-elev); border: 1px solid var(--border);
+    border-radius: var(--radius); overflow: hidden;
+  }
+  .card-head {
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-weight: 600;
+  }
+  .card-body { padding: 16px; }
+  .list-item {
+    padding: 12px 16px; border-bottom: 1px solid var(--border); cursor: pointer;
+    transition: background .1s;
+  }
+  .list-item:last-child { border-bottom: none; }
+  .list-item:hover { background: var(--bg-hover); }
+  .list-item.selected { background: var(--bg-hover); border-left: 3px solid var(--accent); padding-left: 13px; }
+  .item-title { font-weight: 600; margin-bottom: 4px; word-break: break-word; }
+  .item-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 12px; }
+
+  .stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 14px 0 18px; }
+  .step {
+    padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border);
+    text-align: center; font-size: 12px; font-weight: 600; color: var(--muted);
+  }
+  .step.done { border-color: var(--green); color: var(--green); }
+  .step.active { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+
+  .cmd-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px;
+    margin: 10px 0; overflow-x: auto;
+  }
+  .pbi-row {
+    padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 8px;
+    background: var(--bg);
+  }
+  .artifact-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  .md-view {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 16px; max-height: 540px; overflow: auto;
+  }
+  .md-view pre {
+    background: var(--code-bg); padding: 12px; border-radius: 6px; overflow-x: auto;
+    font-size: 12px; border: 1px solid var(--border);
+  }
+  .md-view code {
+    background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px;
+  }
+  .md-view pre code { background: transparent; padding: 0; }
+  .md-view h1, .md-view h2, .md-view h3 { margin: 14px 0 8px; }
+  .md-view table { border-collapse: collapse; width: 100%; margin: 10px 0; }
+  .md-view th, .md-view td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+  .timeline { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  .timeline-row { padding: 4px 0; border-bottom: 1px dashed var(--border); display: flex; gap: 10px; }
+  .empty { color: var(--muted); text-align: center; padding: 32px 16px; }
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; background: var(--accent); color: #fff;
+    padding: 8px 14px; border-radius: 6px; font-size: 13px; display: none; z-index: 50;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>Software Factory v2</span>
+    <span class="pill"><span id="sse-dot" class="dot"></span><span id="sse-label">Live</span></span>
+  </div>
+  <div class="controls">
+    <input id="lookup-id" type="text" placeholder="Inspect ADO Feature ID (e.g. 3755243)" style="width:240px" />
+    <button id="lookup-btn" class="primary">Inspect</button>
+    <button id="refresh-btn">Refresh</button>
+    <button id="theme-btn" title="Toggle light/dark theme">Theme</button>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="kpis" id="kpis"></div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="features">Team Features</button>
+    <button class="tab" data-tab="runs">Local Runs</button>
+    <button class="tab" data-tab="worktrees">Worktrees</button>
+  </div>
+
+  <div id="view-features"></div>
+  <div id="view-runs" style="display:none"></div>
+  <div id="view-worktrees" style="display:none"></div>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+const state = {
+  tab: "features",
+  features: [],
+  featureError: null,
+  selectedFeatureId: null,
+  runs: [],
+  runFilterWorkflow: "",
+  runFilterStatus: "",
+  selectedRunId: null,
+  selectedRunDetail: null,
+  selectedArtifact: null,
+  artifactContent: null,
+  worktrees: [],
+};
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.style.display = "none"; }, 2200);
+}
+
+async function copyCmd(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Copied command for Copilot Chat");
+  } catch {
+    toast("Copy failed — select text manually");
+  }
+}
+
+function stageBadge(stage) {
+  const map = {
+    "needs-design": ["Needs Design", "yellow"],
+    "design-in-review": ["Design Review", "purple"],
+    "needs-plan": ["Needs Plan", "yellow"],
+    "ready-to-code": ["Ready to Code", "blue"],
+    "watching-prs": ["Watching PRs", "blue"],
+    "complete": ["Complete", "green"],
+  };
+  const [label, cls] = map[stage] || [stage, ""];
+  return `<span class="pill ${cls}">${esc(label)}</span>`;
+}
+
+function statusBadge(status) {
+  const map = { running: "blue", paused: "yellow", completed: "green", failed: "red", cancelled: "" };
+  return `<span class="pill ${map[status] || ""}">${esc(status)}</span>`;
+}
+
+function renderMarkdown(md) {
+  if (!md) return '<div class="empty">Empty file</div>';
+  const lines = String(md).split(/\r?\n/);
+  let out = [];
+  let inCode = false;
+  let codeBuf = [];
+  let inList = false;
+
+  const closeList = () => { if (inList) { out.push("</ul>"); inList = false; } };
+  const inline = (t) => esc(t)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+
+  for (const line of lines) {
+    if (line.trim().startsWith("```")) {
+      closeList();
+      if (!inCode) { inCode = true; codeBuf = []; }
+      else { out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`); inCode = false; }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h) { closeList(); out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); continue; }
+    const li = line.match(/^\s*[-*]\s+(.*)$/);
+    if (li) {
+      if (!inList) { out.push("<ul>"); inList = true; }
+      out.push(`<li>${inline(li[1])}</li>`);
+      continue;
+    }
+    closeList();
+    if (!line.trim()) { out.push("<br/>"); continue; }
+    out.push(`<p style="margin:4px 0">${inline(line)}</p>`);
+  }
+  closeList();
+  if (inCode) out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`);
+  return out.join("\n");
+}
+
+function renderKpis() {
+  const active = state.runs.filter((r) => r.status === "running").length;
+  const paused = state.runs.filter((r) => r.status === "paused").length;
+  const openPrs = state.features.reduce((n, f) => n + (f.openCodePrs?.length || 0), 0);
+  const completed = state.runs.filter((r) => r.status === "completed").length;
+  document.getElementById("kpis").innerHTML = [
+    ["Team Features", state.features.length],
+    ["Active Runs", active],
+    ["Paused (Action Needed)", paused],
+    ["Open Code PRs", openPrs],
+    ["Completed Local Runs", completed],
+  ].map(([k, v]) => `<div class="kpi"><div class="kpi-label">${esc(k)}</div><div class="kpi-val">${esc(v)}</div></div>`).join("");
+}
+
+function renderFeatures() {
+  const container = document.getElementById("view-features");
+  if (state.features.length === 0) {
+    const errNote = state.featureError ? `<div style="margin-top:8px;color:var(--yellow)">ADO discovery note: ${esc(state.featureError)}</div>` : "";
+    container.innerHTML = `<div class="card"><div class="empty">No <code>software-factory</code> features loaded yet. Enter an ADO Feature ID above (for example <code>3755243</code>) and click Inspect.${errNote}</div></div>`;
+    return;
+  }
+  if (!state.selectedFeatureId || !state.features.some((f) => f.featureId === state.selectedFeatureId)) {
+    state.selectedFeatureId = state.features[0].featureId;
+  }
+  const sel = state.features.find((f) => f.featureId === state.selectedFeatureId);
+
+  const listHtml = state.features.map((f) => `
+    <div class="list-item ${f.featureId === state.selectedFeatureId ? "selected" : ""}" data-fid="${f.featureId}">
+      <div class="item-title">AB#${f.featureId}: ${esc(f.title)}</div>
+      <div class="item-meta">
+        ${stageBadge(f.stage)}
+        <span>${f.children.length} PBIs</span>
+        ${f.openCodePrs.length ? `<span>${f.openCodePrs.length} open PR(s)</span>` : ""}
+      </div>
+    </div>
+  `).join("");
+
+  const order = ["needs-design", "design-in-review", "needs-plan", "ready-to-code", "watching-prs", "complete"];
+  const idx = order.indexOf(sel.stage);
+  const stepCls = (minDone, activeSet) => activeSet.includes(sel.stage) ? "active" : (idx > minDone ? "done" : "");
+
+  const designHtml = sel.designPrs.length
+    ? sel.designPrs.map((p) => `<div class="pbi-row"><a href="${esc(p.url)}" target="_blank" rel="noopener">AuthLibrariesApiReview PR !${p.prNumber}</a> <span class="pill">${esc(p.state)}</span> ${esc(p.title)}</div>`).join("")
+    : `<div style="color:var(--muted);margin-bottom:10px">No linked AuthLibrariesApiReview Design PR yet.</div>`;
+
+  const pbisHtml = sel.children.length
+    ? sel.children.map((c) => {
+        const badge = c.isDone ? `<span class="pill green">Done</span>`
+          : c.isReady ? `<span class="pill blue">Ready</span>`
+          : `<span class="pill">Waiting / In-flight</span>`;
+        const prs = c.linkedPrs.map((p) => `<div style="margin-top:6px">PR: <a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.url)}</a> <span class="pill">${esc(p.state)}</span> <button class="small" data-copy="/sf-watch prUrl:${esc(p.url)}">Copy /sf-watch</button></div>`).join("");
+        const codeCmd = `/sf-code pbiId:${c.id}${c.repository ? " repository:" + c.repository : ""}`;
+        return `<div class="pbi-row">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+            <div><strong>AB#${c.id}</strong> ${esc(c.title)}</div>
+            <div style="display:flex;gap:6px;align-items:center">
+              ${c.repository ? `<span class="pill">${esc(c.repository)}</span>` : ""}
+              ${badge}
+              ${!c.isDone && c.linkedPrs.length === 0 ? `<button class="small" data-copy="${esc(codeCmd)}">Copy /sf-code</button>` : ""}
+            </div>
+          </div>
+          <div class="item-meta" style="margin-top:4px">
+            <span>State: ${esc(c.state)}</span>
+            ${c.assignedTo ? `<span>Assignee: ${esc(c.assignedTo)}</span>` : ""}
+            ${c.predecessorIds.length ? `<span>Depends on: ${c.predecessorIds.map((id) => "AB#" + id).join(", ")}</span>` : ""}
+          </div>
+          ${prs}
+        </div>`;
+      }).join("")
+    : `<div style="color:var(--muted)">No child PBIs created under this Feature yet.</div>`;
+
+  const relatedRuns = state.runs.filter((r) => String(r.featureId) === String(sel.featureId));
+  const relatedHtml = relatedRuns.length
+    ? relatedRuns.map((r) => `<div class="pbi-row" style="cursor:pointer" data-jump-run="${esc(r.id)}"><strong>${esc(r.workflow)}</strong> ${statusBadge(r.status)} <span style="color:var(--muted)">${esc(r.phase)} · ${esc(r.updatedAt)}</span></div>`).join("")
+    : `<div style="color:var(--muted)">No local runs recorded for this feature on this DevBox.</div>`;
+
+  container.innerHTML = `<div class="split">
+    <div class="card">
+      <div class="card-head"><span>Shared Team Features (${state.features.length})</span></div>
+      <div>${listHtml}</div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <span>AB#${sel.featureId}: ${esc(sel.title)}</span>
+        ${stageBadge(sel.stage)}
+      </div>
+      <div class="card-body">
+        <div class="item-meta" style="margin-bottom:8px">
+          <span>State: ${esc(sel.state)}</span>
+          ${sel.areaPath ? `<span>Area: ${esc(sel.areaPath)}</span>` : ""}
+          ${sel.assignedTo ? `<span>Owner: ${esc(sel.assignedTo)}</span>` : ""}
+        </div>
+        <div class="stepper">
+          <div class="step ${stepCls(1, ["needs-design", "design-in-review"])}">1. Design</div>
+          <div class="step ${stepCls(2, ["needs-plan"])}">2. Plan</div>
+          <div class="step ${stepCls(3, ["ready-to-code"])}">3. Code</div>
+          <div class="step ${stepCls(4, ["watching-prs"])}">4. Watch</div>
+        </div>
+        <div><strong>Summary:</strong> ${esc(sel.summary)}</div>
+        <div class="cmd-box">
+          <code>${esc(sel.nextCommand)}</code>
+          <button class="small" data-copy="${esc(sel.nextCommand)}">Copy for Chat</button>
+        </div>
+        <h3 style="margin:14px 0 8px">Design PRs</h3>
+        ${designHtml}
+        <h3 style="margin:14px 0 8px">Child PBIs (${sel.children.length})</h3>
+        ${pbisHtml}
+        <h3 style="margin:14px 0 8px">Local Runs on This DevBox</h3>
+        ${relatedHtml}
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderRuns() {
+  const container = document.getElementById("view-runs");
+  const filtered = state.runs.filter((r) =>
+    (!state.runFilterWorkflow || r.workflow === state.runFilterWorkflow) &&
+    (!state.runFilterStatus || r.status === state.runFilterStatus)
+  );
+
+  const filterBar = `<div style="display:flex;gap:8px;margin-bottom:12px">
+    <select id="filter-wf">
+      <option value="">All workflows</option>
+      ${["sf-design", "sf-plan", "sf-code", "sf-watch"].map((w) => `<option value="${w}" ${state.runFilterWorkflow === w ? "selected" : ""}>${w}</option>`).join("")}
+    </select>
+    <select id="filter-st">
+      <option value="">All statuses</option>
+      ${["running", "paused", "completed", "failed"].map((s) => `<option value="${s}" ${state.runFilterStatus === s ? "selected" : ""}>${s}</option>`).join("")}
+    </select>
+  </div>`;
+
+  if (filtered.length === 0) {
+    container.innerHTML = `${filterBar}<div class="card"><div class="empty">No local runs match the current filter. Run <code>/sf-design</code>, <code>/sf-plan</code>, <code>/sf-code</code>, or <code>/sf-watch</code> in Copilot Chat.</div></div>`;
+    bindRunFilters();
+    return;
+  }
+
+  if (!state.selectedRunId || !filtered.some((r) => r.id === state.selectedRunId)) {
+    state.selectedRunId = filtered[0].id;
+    loadRunDetail(state.selectedRunId);
+  }
+
+  const listHtml = filtered.map((r) => `
+    <div class="list-item ${r.id === state.selectedRunId ? "selected" : ""}" data-rid="${esc(r.id)}">
+      <div class="item-title">${esc(r.workflow)} <span style="font-weight:400;color:var(--muted)">${esc(r.id.slice(0, 8))}</span></div>
+      <div class="item-meta">
+        ${statusBadge(r.status)}
+        ${r.repo ? `<span class="pill">${esc(r.repo)}</span>` : ""}
+        <span>${esc(r.phase)}</span>
+      </div>
+    </div>
+  `).join("");
+
+  const det = state.selectedRunDetail;
+  let rightHtml = `<div class="empty">Loading run details...</div>`;
+  if (det && det.run.id === state.selectedRunId) {
+    const r = det.run;
+    const pauseBox = r.status === "paused"
+      ? `<div class="cmd-box"><code>Resume workflow run ${esc(r.id)}</code><button class="small" data-copy="Resume workflow run ${esc(r.id)}">Copy Resume Prompt</button></div>`
+      : "";
+    const artButtons = det.artifacts.length
+      ? `<div class="artifact-bar">${det.artifacts.map((a) => `<button class="small ${state.selectedArtifact === a.name ? "primary" : ""}" data-art="${esc(a.name)}">${esc(a.name)}</button>`).join("")}</div>`
+      : `<div style="color:var(--muted);margin-bottom:10px">No artifacts saved for this run.</div>`;
+    const artView = state.artifactContent !== null
+      ? `<div class="md-view">${state.selectedArtifact?.endsWith(".md") ? renderMarkdown(state.artifactContent) : `<pre><code>${esc(state.artifactContent)}</code></pre>`}</div>`
+      : "";
+    const eventsHtml = det.events.length
+      ? `<div class="timeline">${det.events.map((e) => `<div class="timeline-row"><span style="color:var(--muted)">${esc(e.ts.slice(11, 19))}</span><strong>[${esc(e.phase)}]</strong><span>${esc(e.message)}</span></div>`).join("")}</div>`
+      : `<div style="color:var(--muted)">No events logged.</div>`;
+
+    rightHtml = `<div class="card-head">
+        <span>${esc(r.workflow)} · ${esc(r.id)}</span>
+        ${statusBadge(r.status)}
+      </div>
+      <div class="card-body">
+        <div class="item-meta" style="margin-bottom:10px">
+          ${r.featureId ? `<span class="pill">Feature AB#${esc(r.featureId)}</span>` : ""}
+          ${r.pbiId ? `<span class="pill">PBI AB#${esc(r.pbiId)}</span>` : ""}
+          ${r.repo ? `<span class="pill">${esc(r.repo)}</span>` : ""}
+          ${r.branch ? `<span class="pill">${esc(r.branch)}</span>` : ""}
+        </div>
+        ${r.summary ? `<p><strong>Summary:</strong> ${esc(r.summary)}</p>` : ""}
+        ${r.error ? `<p style="color:var(--red)"><strong>Error:</strong> ${esc(r.error)}</p>` : ""}
+        ${r.prUrl ? `<p><strong>PR:</strong> <a href="${esc(r.prUrl)}" target="_blank" rel="noopener">${esc(r.prUrl)}</a></p>` : ""}
+        ${r.worktreePath ? `<p><strong>Worktree:</strong> <code>${esc(r.worktreePath)}</code></p>` : ""}
+        ${pauseBox}
+        <h3 style="margin:14px 0 8px">Artifacts</h3>
+        ${artButtons}
+        ${artView}
+        <h3 style="margin:14px 0 8px">Event Timeline</h3>
+        ${eventsHtml}
+      </div>`;
+  }
+
+  container.innerHTML = `${filterBar}<div class="split">
+    <div class="card"><div class="card-head"><span>Local Runs (${filtered.length})</span></div><div>${listHtml}</div></div>
+    <div class="card">${rightHtml}</div>
+  </div>`;
+  bindRunFilters();
+}
+
+function renderWorktrees() {
+  const container = document.getElementById("view-worktrees");
+  if (state.worktrees.length === 0) {
+    container.innerHTML = `<div class="card"><div class="empty">No active managed worktrees under <code>.factory/worktrees/</code>.</div></div>`;
+    return;
+  }
+  const rows = state.worktrees.map((w) => `
+    <div class="list-item" style="cursor:default">
+      <div class="item-title">[${esc(w.repo)}] ${esc(w.branch)} ${w.dirtyCount > 0 ? `<span class="pill yellow">${w.dirtyCount} uncommitted</span>` : `<span class="pill green">Clean</span>`}</div>
+      <div class="item-meta"><code>${esc(w.path)}</code></div>
+    </div>
+  `).join("");
+  container.innerHTML = `<div class="card">
+    <div class="card-head">
+      <span>Managed Worktrees (${state.worktrees.length})</span>
+      <button class="small" data-copy="node tools\\sf\\cli.ts clean-worktrees --force">Copy Cleanup Command</button>
+    </div>
+    <div>${rows}</div>
+  </div>`;
+}
+
+function bindRunFilters() {
+  const wf = document.getElementById("filter-wf");
+  const st = document.getElementById("filter-st");
+  if (wf) wf.onchange = () => { state.runFilterWorkflow = wf.value; renderRuns(); };
+  if (st) st.onchange = () => { state.runFilterStatus = st.value; renderRuns(); };
+}
+
+function renderAll() {
+  renderKpis();
+  document.getElementById("view-features").style.display = state.tab === "features" ? "" : "none";
+  document.getElementById("view-runs").style.display = state.tab === "runs" ? "" : "none";
+  document.getElementById("view-worktrees").style.display = state.tab === "worktrees" ? "" : "none";
+  if (state.tab === "features") renderFeatures();
+  if (state.tab === "runs") renderRuns();
+  if (state.tab === "worktrees") renderWorktrees();
+}
+
+async function loadRuns() {
+  const res = await fetch("/api/runs?limit=100");
+  const data = await res.json();
+  state.runs = data.runs || [];
+  if (state.selectedRunId) await loadRunDetail(state.selectedRunId, false);
+  renderAll();
+}
+
+async function loadRunDetail(runId, resetArtifact = true) {
+  const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
+  if (!res.ok) return;
+  state.selectedRunDetail = await res.json();
+  if (resetArtifact) {
+    const preferred = ["review-brief.md", "design.md", "plan.md", "pr-preview.md", "review-r1.md", "watch-1.md"];
+    const first = preferred.find((n) => state.selectedRunDetail.artifacts.some((a) => a.name === n))
+      || state.selectedRunDetail.artifacts[0]?.name || null;
+    state.selectedArtifact = first;
+    state.artifactContent = null;
+    if (first) await loadArtifact(runId, first);
+  }
+  renderAll();
+}
+
+async function loadArtifact(runId, name) {
+  state.selectedArtifact = name;
+  const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(name)}`);
+  if (!res.ok) { state.artifactContent = "(unable to load artifact)"; renderAll(); return; }
+  const data = await res.json();
+  state.artifactContent = data.content ?? "";
+  renderAll();
+}
+
+async function loadFeatures(refresh = false) {
+  const res = await fetch(`/api/features${refresh ? "?refresh=1" : ""}`);
+  const data = await res.json();
+  state.features = data.features || [];
+  state.featureError = data.error || null;
+  renderAll();
+}
+
+async function loadWorktrees() {
+  const res = await fetch("/api/worktrees");
+  const data = await res.json();
+  state.worktrees = data.worktrees || [];
+  renderAll();
+}
+
+async function inspectFeatureById() {
+  const raw = document.getElementById("lookup-id").value.trim().replace(/^AB#/i, "");
+  if (!/^\d+$/.test(raw)) { toast("Enter a numeric ADO Feature ID"); return; }
+  toast(`Loading Feature AB#${raw}...`);
+  const res = await fetch(`/api/features/${raw}`);
+  const data = await res.json();
+  if (!res.ok) { toast(data.error || "Lookup failed"); return; }
+  state.features = [data.feature, ...state.features.filter((f) => f.featureId !== data.feature.featureId)];
+  state.selectedFeatureId = data.feature.featureId;
+  state.tab = "features";
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === "features"));
+  renderAll();
+  toast(`Loaded AB#${raw}`);
+}
+
+document.addEventListener("click", (ev) => {
+  const tab = ev.target.closest(".tab");
+  if (tab) {
+    state.tab = tab.dataset.tab;
+    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
+    if (state.tab === "worktrees") loadWorktrees();
+    renderAll();
+    return;
+  }
+  const copyBtn = ev.target.closest("[data-copy]");
+  if (copyBtn) { ev.stopPropagation(); copyCmd(copyBtn.dataset.copy); return; }
+  const fItem = ev.target.closest("[data-fid]");
+  if (fItem) { state.selectedFeatureId = Number(fItem.dataset.fid); renderFeatures(); return; }
+  const rItem = ev.target.closest("[data-rid]");
+  if (rItem) { state.selectedRunId = rItem.dataset.rid; loadRunDetail(state.selectedRunId, true); return; }
+  const jump = ev.target.closest("[data-jump-run]");
+  if (jump) {
+    state.tab = "runs";
+    state.selectedRunId = jump.dataset.jumpRun;
+    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === "runs"));
+    loadRunDetail(state.selectedRunId, true);
+    return;
+  }
+  const artBtn = ev.target.closest("[data-art]");
+  if (artBtn && state.selectedRunId) { loadArtifact(state.selectedRunId, artBtn.dataset.art); return; }
+});
+
+document.getElementById("lookup-btn").onclick = inspectFeatureById;
+document.getElementById("lookup-id").onkeydown = (e) => { if (e.key === "Enter") inspectFeatureById(); };
+document.getElementById("refresh-btn").onclick = async () => {
+  toast("Refreshing...");
+  await Promise.all([loadRuns(), loadFeatures(true), loadWorktrees()]);
+  toast("Updated");
+};
+document.getElementById("theme-btn").onclick = () => {
+  const cur = document.documentElement.getAttribute("data-theme");
+  document.documentElement.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+};
+
+function connectSse() {
+  const dot = document.getElementById("sse-dot");
+  const label = document.getElementById("sse-label");
+  const es = new EventSource("/api/events");
+  es.onopen = () => { dot.classList.remove("offline"); label.textContent = "Live"; };
+  es.addEventListener("runs", () => { loadRuns(); });
+  es.onerror = () => { dot.classList.add("offline"); label.textContent = "Reconnecting"; };
+}
+
+(async () => {
+  connectSse();
+  await Promise.all([loadRuns(), loadFeatures(false), loadWorktrees()]);
+})();
+</script>
+</body>
+</html>

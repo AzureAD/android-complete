@@ -2,12 +2,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+import { spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { loadConfig, resolveRepoConfig, resolveRepoRoot } from "./core/config.ts";
 import { inspectFeatureLive } from "./core/feature-state.ts";
 import { RunStore, type WorkflowKind } from "./core/store.ts";
 import { removeWorktree } from "./core/worktree.ts";
+import { startDashboardServer } from "./dashboard/server.ts";
 
 function hasFlag(args: string[], flag: string): boolean {
     return args.includes(flag);
@@ -23,6 +25,7 @@ function printHelp(): void {
         "Software Factory v2 CLI (sf)",
         "",
         "Usage:",
+        "  node tools/sf/cli.ts dashboard [--port 4318] [--open]",
         "  node tools/sf/cli.ts status [--json]",
         "  node tools/sf/cli.ts feature <ado-feature-id> [--json]",
         "  node tools/sf/cli.ts runs [--workflow sf-design|sf-plan|sf-code|sf-watch] [--limit N] [--json]",
@@ -42,6 +45,48 @@ async function main(): Promise<void> {
 
     const config = loadConfig();
     const asJson = hasFlag(args, "--json");
+
+    if (cmd === "dashboard") {
+        const requestedPort = Number(getFlagValue(args, "--port") ?? "4318");
+        const port = Number.isSafeInteger(requestedPort) && requestedPort >= 0 ? requestedPort : 4318;
+        const shouldOpen = hasFlag(args, "--open");
+
+        let handle;
+        try {
+            handle = await startDashboardServer({ port }, { config });
+        } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code === "EADDRINUSE" && !getFlagValue(args, "--port")) {
+                handle = await startDashboardServer({ port: 0 }, { config });
+            } else {
+                throw err;
+            }
+        }
+
+        console.log(`Software Factory v2 Team Dashboard running at ${handle.url}`);
+        console.log(`Workspace: ${config.workspaceRoot}`);
+        console.log(`Database:  ${config.dbPath}`);
+        console.log("Press Ctrl+C to stop.");
+
+        if (shouldOpen) {
+            if (process.platform === "win32") {
+                spawn("cmd.exe", ["/d", "/c", "start", "", handle.url], { detached: true, stdio: "ignore" }).unref();
+            } else if (process.platform === "darwin") {
+                spawn("open", [handle.url], { detached: true, stdio: "ignore" }).unref();
+            } else {
+                spawn("xdg-open", [handle.url], { detached: true, stdio: "ignore" }).unref();
+            }
+        }
+
+        await new Promise<void>((resolve) => {
+            const shutdown = () => {
+                void handle.close().finally(resolve);
+            };
+            process.once("SIGINT", shutdown);
+            process.once("SIGTERM", shutdown);
+        });
+        return;
+    }
 
     if (cmd === "feature") {
         const featureId = Number(args[1]);

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+import { fetchAdoPrBasicRest, fetchWorkItemsBatchRest, getAdoAccessToken, type FetchLike } from "./ado-rest.ts";
 import type { SfConfig } from "./config.ts";
 import { runCommand, type ExecRunner } from "./exec.ts";
 import {
@@ -219,12 +220,30 @@ async function resolvePrInfo(
     url: string,
     fetchSnapshotFn: typeof fetchPrSnapshot,
     runner: ExecRunner,
+    restContext?: { token: string; fetchFn?: FetchLike },
 ): Promise<LinkedPrInfo | null> {
     let parsed;
     try {
         parsed = parsePrUrl(url);
     } catch {
         return null;
+    }
+    if (parsed.provider === "ado" && restContext) {
+        try {
+            const basic = await fetchAdoPrBasicRest(parsed, restContext);
+            if (basic) {
+                return {
+                    url: parsed.url,
+                    prNumber: parsed.prNumber,
+                    repoSlug: parsed.slug,
+                    state: basic.state,
+                    isDraft: basic.isDraft,
+                    title: basic.title,
+                };
+            }
+        } catch {
+            // Fall through to CLI snapshot below.
+        }
     }
     try {
         const snap: PrSnapshot = await fetchSnapshotFn(config, parsed.url, runner);
@@ -250,6 +269,7 @@ async function resolvePrInfo(
 
 /**
  * Inspect an ADO Feature live from external systems (ADO + linked Design PR + child PBIs + Code PRs).
+ * Uses fast direct-REST batched reads when available (~1s) with automatic fallback to `az` CLI.
  * Works identically on any teammate's fresh DevBox with zero local state.
  */
 export async function inspectFeatureLive(
@@ -259,29 +279,58 @@ export async function inspectFeatureLive(
         runner?: ExecRunner;
         fetchWorkItemFn?: typeof fetchWorkItem;
         fetchPrSnapshotFn?: typeof fetchPrSnapshot;
+        fetchFn?: FetchLike;
+        adoToken?: string;
     } = {},
 ): Promise<FeatureLiveState> {
     const runner = deps.runner ?? runCommand;
     const fetchWorkItemFn = deps.fetchWorkItemFn ?? fetchWorkItem;
     const fetchPrSnapshotFn = deps.fetchPrSnapshotFn ?? fetchPrSnapshot;
 
-    const feature = await fetchWorkItemFn(config, featureId, runner);
+    // Use fast batched REST when caller didn't inject a custom mock fetchWorkItemFn
+    const useRest = !deps.fetchWorkItemFn;
+    let restToken: string | null = null;
+    if (useRest) {
+        restToken = deps.adoToken ?? (await getAdoAccessToken(runner));
+    }
+    const restContext = restToken ? { token: restToken, fetchFn: deps.fetchFn } : undefined;
+
+    let feature: AdoWorkItem;
+    let childItems: AdoWorkItem[];
+
+    if (restContext) {
+        const featureMap = await fetchWorkItemsBatchRest(config, [featureId], restContext);
+        const found = featureMap.get(featureId);
+        if (!found) throw new Error(`ADO Feature #${featureId} not found.`);
+        feature = found;
+        if (feature.childIds.length > 0) {
+            const childMap = await fetchWorkItemsBatchRest(config, feature.childIds, restContext);
+            childItems = feature.childIds
+                .map((id) => childMap.get(id))
+                .filter((w): w is AdoWorkItem => w !== undefined);
+        } else {
+            childItems = [];
+        }
+    } else {
+        feature = await fetchWorkItemFn(config, featureId, runner);
+        childItems = await Promise.all(feature.childIds.map((id) => fetchWorkItemFn(config, id, runner)));
+    }
+
     const featurePrUrls = extractPrUrlsFromRelations(
         feature.relations,
         `${feature.description}\n${feature.acceptanceCriteria}`,
     );
 
     const featurePrs = (
-        await Promise.all(featurePrUrls.map((u) => resolvePrInfo(config, u, fetchPrSnapshotFn, runner)))
+        await Promise.all(featurePrUrls.map((u) => resolvePrInfo(config, u, fetchPrSnapshotFn, runner, restContext)))
     ).filter((x): x is LinkedPrInfo => x !== null);
     const designPrs = featurePrs.filter(isDesignDocPr);
 
     const children = await Promise.all(
-        feature.childIds.map(async (childId) => {
-            const wi = await fetchWorkItemFn(config, childId, runner);
+        childItems.map(async (wi) => {
             const urls = extractPrUrlsFromRelations(wi.relations, `${wi.description}\n${wi.acceptanceCriteria}`);
             const prs = (
-                await Promise.all(urls.map((u) => resolvePrInfo(config, u, fetchPrSnapshotFn, runner)))
+                await Promise.all(urls.map((u) => resolvePrInfo(config, u, fetchPrSnapshotFn, runner, restContext)))
             ).filter((x): x is LinkedPrInfo => x !== null && !isDesignDocPr(x));
             return { workItem: wi, linkedPrs: prs };
         }),

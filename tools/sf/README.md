@@ -21,10 +21,14 @@ Lightweight, Dynamic-Workflow-native Software Factory for Android Auth (`common`
 | `/sf-code` | `sf-code` | Implement a PBI, bug fix, or spec in `.factory/worktrees/<repo>/...`, run local Gradle verification first, pass independent review, and open a PR (or pause / stay local-only). |
 | `/sf-watch` | `sf-watch` | Watch **any** GitHub, GHE, or ADO PR (Factory-created or manual), repair actionable CI or review findings in an isolated worktree, and hand off when ready for human merge. |
 | `/sf-status` | *(status)* | List recent `sf-*` runs or inspect one run's events. |
+| `/sf-dashboard` | *(local UI)* | Launch the zero-dependency Team Software Factory Dashboard (`http://127.0.0.1:4318`). |
 
-## CLI
+## Team Dashboard & CLI
 
 ```powershell
+pwsh -File .\scripts\sf-v2-dashboard.ps1
+# or directly:
+node tools\sf\cli.ts dashboard --open
 node tools\sf\cli.ts status
 node tools\sf\cli.ts feature 3755243
 node tools\sf\cli.ts runs --workflow sf-code --json
