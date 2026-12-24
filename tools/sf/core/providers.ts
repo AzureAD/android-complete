@@ -16,6 +16,12 @@ export interface ParsedPrUrl {
     url: string;
 }
 
+export interface AdoRelation {
+    rel: string;
+    url: string;
+    attributes?: Record<string, unknown>;
+}
+
 export interface AdoWorkItem {
     id: number;
     title: string;
@@ -25,8 +31,18 @@ export interface AdoWorkItem {
     description: string;
     acceptanceCriteria: string;
     areaPath: string;
+    iterationPath: string;
     tags: string[];
     parentId: number | null;
+    childIds: number[];
+    predecessorIds: number[];
+    relations: AdoRelation[];
+}
+
+export interface CreatedPbiResult {
+    id: number;
+    title: string;
+    url: string;
 }
 
 export interface ExistingPrSummary {
@@ -174,7 +190,7 @@ export async function fetchWorkItem(
     const data = JSON.parse(res.stdout) as {
         id: number;
         fields?: Record<string, unknown>;
-        relations?: Array<{ rel?: string; url?: string }>;
+        relations?: Array<{ rel?: string; url?: string; attributes?: Record<string, unknown> }>;
     };
     const fields = data.fields ?? {};
     const assigned = fields["System.AssignedTo"] as { displayName?: string; uniqueName?: string } | string | undefined;
@@ -183,10 +199,20 @@ export async function fetchWorkItem(
         : assigned?.displayName || assigned?.uniqueName || null;
 
     let parentId: number | null = null;
+    const childIds: number[] = [];
+    const predecessorIds: number[] = [];
+    const relations: AdoRelation[] = [];
+
     for (const rel of data.relations ?? []) {
-        if (rel.rel === "System.LinkTypes.Hierarchy-Reverse" && rel.url) {
-            const match = rel.url.match(/\/workItems\/(\d+)$/i);
-            if (match) parentId = Number(match[1]);
+        if (!rel.rel || !rel.url) continue;
+        relations.push({ rel: rel.rel, url: rel.url, attributes: rel.attributes });
+        const idMatch = rel.url.match(/\/workItems\/(\d+)$/i);
+        if (rel.rel === "System.LinkTypes.Hierarchy-Reverse" && idMatch) {
+            parentId = Number(idMatch[1]);
+        } else if (rel.rel === "System.LinkTypes.Hierarchy-Forward" && idMatch) {
+            childIds.push(Number(idMatch[1]));
+        } else if (rel.rel === "System.LinkTypes.Dependency-Reverse" && idMatch) {
+            predecessorIds.push(Number(idMatch[1]));
         }
     }
 
@@ -202,9 +228,141 @@ export async function fetchWorkItem(
         description: stripHtml(String(fields["System.Description"] ?? "")),
         acceptanceCriteria: stripHtml(String(fields["Microsoft.VSTS.Common.AcceptanceCriteria"] ?? "")),
         areaPath: String(fields["System.AreaPath"] ?? ""),
+        iterationPath: String(fields["System.IterationPath"] ?? ""),
         tags,
         parentId,
+        childIds,
+        predecessorIds,
+        relations,
     };
+}
+
+/**
+ * Create a child Product Backlog Item linked to a parent ADO Feature.
+ */
+export async function createChildPbi(
+    config: SfConfig,
+    options: {
+        parentFeatureId: number;
+        title: string;
+        descriptionHtml: string;
+        acceptanceCriteriaHtml: string;
+        areaPath?: string;
+        iterationPath?: string;
+        tags?: readonly string[];
+    },
+    runner: ExecRunner = runCommand,
+): Promise<CreatedPbiResult> {
+    const args = [
+        "boards", "work-item", "create",
+        "--org", config.adoOrgUrl,
+        "--project", config.adoProject,
+        "--type", "Product Backlog Item",
+        "--title", options.title,
+        "--description", options.descriptionHtml,
+        "--fields", `Microsoft.VSTS.Common.AcceptanceCriteria=${options.acceptanceCriteriaHtml}`,
+        "--output", "json",
+    ];
+    if (options.areaPath) args.push("--area", options.areaPath);
+    if (options.iterationPath) args.push("--iteration", options.iterationPath);
+    if (options.tags && options.tags.length > 0) {
+        args.push("--fields", `System.Tags=${options.tags.join("; ")}`);
+    }
+
+    const res = await runOrThrow(AZ_CMD, args, { timeoutMs: 45_000 }, runner);
+    const created = JSON.parse(res.stdout) as { id: number };
+
+    // Link as child of parent Feature.
+    await runOrThrow(
+        AZ_CMD,
+        [
+            "boards", "work-item", "relation", "add",
+            "--org", config.adoOrgUrl,
+            "--id", String(created.id),
+            "--relation-type", "parent",
+            "--target-id", String(options.parentFeatureId),
+            "--output", "json",
+        ],
+        { timeoutMs: 30_000 },
+        runner,
+    );
+
+    return {
+        id: created.id,
+        title: options.title,
+        url: `${config.adoOrgUrl}/${config.adoProject}/_workitems/edit/${created.id}`,
+    };
+}
+
+/**
+ * Link two ADO work items with a Predecessor/Successor dependency (dependentId depends on prerequisiteId).
+ */
+export async function addWorkItemDependency(
+    config: SfConfig,
+    dependentId: number,
+    prerequisiteId: number,
+    runner: ExecRunner = runCommand,
+): Promise<void> {
+    await runOrThrow(
+        AZ_CMD,
+        [
+            "boards", "work-item", "relation", "add",
+            "--org", config.adoOrgUrl,
+            "--id", String(dependentId),
+            "--relation-type", "predecessor",
+            "--target-id", String(prerequisiteId),
+            "--output", "json",
+        ],
+        { timeoutMs: 30_000 },
+        runner,
+    );
+}
+
+/**
+ * Post a clean human-readable status note on an ADO Feature (optionally adding a tag and/or hyperlink).
+ * Never attaches opaque JSON blobs or CAS lock metadata.
+ */
+export async function postFeatureStatusNote(
+    config: SfConfig,
+    workItemId: number,
+    options: {
+        comment: string;
+        addTag?: string;
+        hyperlinkUrl?: string;
+        hyperlinkComment?: string;
+    },
+    runner: ExecRunner = runCommand,
+): Promise<void> {
+    const updateArgs = [
+        "boards", "work-item", "update",
+        "--org", config.adoOrgUrl,
+        "--id", String(workItemId),
+        "--discussion", options.comment,
+        "--output", "json",
+    ];
+
+    if (options.addTag) {
+        const current = await fetchWorkItem(config, workItemId, runner);
+        const merged = new Set([...current.tags, options.addTag]);
+        updateArgs.push("--fields", `System.Tags=${[...merged].join("; ")}`);
+    }
+    await runOrThrow(AZ_CMD, updateArgs, { timeoutMs: 30_000 }, runner);
+
+    if (options.hyperlinkUrl) {
+        // Best-effort hyperlink attachment (ignore if identical link already exists).
+        await runner(
+            AZ_CMD,
+            [
+                "boards", "work-item", "relation", "add",
+                "--org", config.adoOrgUrl,
+                "--id", String(workItemId),
+                "--relation-type", "hyperlink",
+                "--target-url", options.hyperlinkUrl,
+                "--output", "json",
+            ],
+            { timeoutMs: 20_000 },
+        );
+    }
 }
 
 /**

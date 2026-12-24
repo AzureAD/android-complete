@@ -1,0 +1,291 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+import type { SfConfig } from "./config.ts";
+import { runCommand, type ExecRunner } from "./exec.ts";
+import {
+    fetchPrSnapshot,
+    fetchWorkItem,
+    parsePrUrl,
+    type AdoRelation,
+    type AdoWorkItem,
+    type PrSnapshot,
+} from "./providers.ts";
+
+export type DerivedFeatureStage =
+    | "needs-design"
+    | "design-in-review"
+    | "needs-plan"
+    | "ready-to-code"
+    | "watching-prs"
+    | "complete";
+
+export interface LinkedPrInfo {
+    url: string;
+    prNumber: number;
+    repoSlug: string;
+    state: string;
+    isDraft: boolean;
+    title: string;
+}
+
+export interface ChildPbiState {
+    id: number;
+    title: string;
+    state: string;
+    assignedTo: string | null;
+    predecessorIds: number[];
+    repository: string | null;
+    linkedPrs: LinkedPrInfo[];
+    isDone: boolean;
+    isReady: boolean;
+}
+
+export interface FeatureLiveState {
+    featureId: number;
+    title: string;
+    state: string;
+    areaPath: string;
+    iterationPath: string;
+    assignedTo: string | null;
+    tags: string[];
+    stage: DerivedFeatureStage;
+    designPrs: LinkedPrInfo[];
+    children: ChildPbiState[];
+    readyPbis: ChildPbiState[];
+    openCodePrs: LinkedPrInfo[];
+    nextCommand: string;
+    summary: string;
+}
+
+const DONE_STATES = new Set(["done", "closed", "resolved", "removed", "completed"]);
+
+export function isWorkItemDone(state: string): boolean {
+    return DONE_STATES.has(state.trim().toLowerCase());
+}
+
+/**
+ * Extract PR URLs from ADO work item relations (Hyperlinks and ArtifactLinks) and text.
+ */
+export function extractPrUrlsFromRelations(relations: readonly AdoRelation[], fallbackText = ""): string[] {
+    const urls = new Set<string>();
+    const urlPattern = /https?:\/\/(?:github\.com|msft\.ghe\.com|dev\.azure\.com|[a-z0-9-]+\.visualstudio\.com)\/[^\s"'<>)]+(?:\/pull\/\d+|\/pullrequest\/\d+)/gi;
+
+    for (const rel of relations) {
+        if (rel.rel === "Hyperlink" && rel.url) {
+            const matches = rel.url.match(urlPattern);
+            for (const m of matches ?? []) urls.add(m);
+        }
+        // ADO git pull request ArtifactLink format:
+        // vstfs:///Git/PullRequestId/<projectId>%2F<repoId>%2F<prId>
+        // (Resolved via comments/hyperlinks when available; direct URLs caught above.)
+    }
+
+    for (const m of fallbackText.match(urlPattern) ?? []) {
+        urls.add(m);
+    }
+
+    return [...urls];
+}
+
+function inferRepoTag(wi: AdoWorkItem): string | null {
+    for (const tag of wi.tags) {
+        const lower = tag.toLowerCase();
+        if (lower.startsWith("repo:")) return lower.slice(5).trim();
+        if (["common", "msal", "broker", "adal", "authenticator"].includes(lower)) return lower;
+    }
+    const text = `${wi.title}\n${wi.description}`.toLowerCase();
+    if (/\bauthenticator\b|phonefactor|ecsflight/.test(text)) return "authenticator";
+    if (/\bbroker\b|aadauthenticator|broker4j/.test(text)) return "broker";
+    if (/\bcommon4j\b|\bcommonflight\b|\bcommon\b/.test(text)) return "common";
+    if (/\bmsal\b/.test(text)) return "msal";
+    if (/\badal\b/.test(text)) return "adal";
+    return null;
+}
+
+function isDesignDocPr(pr: LinkedPrInfo): boolean {
+    return pr.repoSlug.toLowerCase().includes("authlibrariesapireview");
+}
+
+function isPrOpen(state: string): boolean {
+    const s = state.trim().toLowerCase();
+    return s === "open" || s === "active";
+}
+
+function isPrMerged(state: string): boolean {
+    const s = state.trim().toLowerCase();
+    return s === "merged" || s === "completed";
+}
+
+/**
+ * Pure deterministic stage derivation from live ADO Feature + Design PRs + Child PBIs + Code PRs.
+ * Enables zero-lock teammate handoff from any clean DevBox (no ADO JSON blobs or CAS claims).
+ */
+export function deriveFeatureState(params: {
+    feature: AdoWorkItem;
+    designPrs: LinkedPrInfo[];
+    children: Array<{ workItem: AdoWorkItem; linkedPrs: LinkedPrInfo[] }>;
+}): FeatureLiveState {
+    const { feature, designPrs } = params;
+    const doneById = new Map<number, boolean>();
+    for (const child of params.children) {
+        doneById.set(child.workItem.id, isWorkItemDone(child.workItem.state));
+    }
+
+    const children: ChildPbiState[] = params.children.map(({ workItem, linkedPrs }) => {
+        const isDone = isWorkItemDone(workItem.state);
+        const hasOpenPr = linkedPrs.some((p) => isPrOpen(p.state));
+        const allPrereqsDone = workItem.predecessorIds.every((predId) => doneById.get(predId) !== false);
+        const isReady = !isDone && !hasOpenPr && allPrereqsDone;
+        return {
+            id: workItem.id,
+            title: workItem.title,
+            state: workItem.state,
+            assignedTo: workItem.assignedTo,
+            predecessorIds: workItem.predecessorIds,
+            repository: inferRepoTag(workItem),
+            linkedPrs,
+            isDone,
+            isReady,
+        };
+    });
+
+    const readyPbis = children.filter((c) => c.isReady);
+    const openCodePrs = children.flatMap((c) => c.linkedPrs.filter((p) => isPrOpen(p.state)));
+    const activeDesignPr = designPrs.find((p) => isPrOpen(p.state));
+    const mergedDesignPr = designPrs.find((p) => isPrMerged(p.state));
+
+    let stage: DerivedFeatureStage;
+    let nextCommand: string;
+    let summary: string;
+
+    if (children.length === 0) {
+        if (mergedDesignPr) {
+            stage = "needs-plan";
+            nextCommand = `/sf-plan featureId:${feature.id}`;
+            summary = `Design PR !${mergedDesignPr.prNumber} is merged with 0 child PBIs. Ready for planning.`;
+        } else if (activeDesignPr) {
+            stage = "design-in-review";
+            nextCommand = `/sf-plan featureId:${feature.id}`;
+            summary = `Design PR !${activeDesignPr.prNumber} is open for review (${activeDesignPr.url}). Review/approve it, then run /sf-plan.`;
+        } else {
+            stage = "needs-design";
+            nextCommand = `/sf-design featureId:${feature.id}`;
+            summary = `Feature AB#${feature.id} has no linked AuthLibrariesApiReview design PR or child PBIs yet. Start with /sf-design.`;
+        }
+    } else if (children.every((c) => c.isDone)) {
+        stage = "complete";
+        nextCommand = "(all child PBIs completed)";
+        summary = `All ${children.length} child PBI(s) under Feature AB#${feature.id} are done.`;
+    } else if (openCodePrs.length > 0) {
+        stage = "watching-prs";
+        nextCommand = `/sf-watch prUrl:${openCodePrs[0].url}`;
+        const readyNote = readyPbis.length > 0 ? ` (${readyPbis.length} more PBI(s) also ready to code)` : "";
+        summary = `${openCodePrs.length} open PR(s) in flight${readyNote}. Next: watch ${openCodePrs[0].url}.`;
+    } else if (readyPbis.length > 0) {
+        stage = "ready-to-code";
+        const first = readyPbis[0];
+        const repoPart = first.repository ? ` repository:${first.repository}` : "";
+        nextCommand = `/sf-code pbiId:${first.id}${repoPart}`;
+        const ownerNote = first.assignedTo ? ` (assigned to ${first.assignedTo})` : "";
+        summary = `${readyPbis.length} dependency-ready PBI(s). Next: AB#${first.id} "${first.title}"${ownerNote}.`;
+    } else {
+        stage = "ready-to-code";
+        const firstOpen = children.find((c) => !c.isDone)!;
+        nextCommand = `/sf-code pbiId:${firstOpen.id}`;
+        summary = `Remaining PBIs have unresolved predecessors; inspect AB#${firstOpen.id}.`;
+    }
+
+    return {
+        featureId: feature.id,
+        title: feature.title,
+        state: feature.state,
+        areaPath: feature.areaPath,
+        iterationPath: feature.iterationPath,
+        assignedTo: feature.assignedTo,
+        tags: feature.tags,
+        stage,
+        designPrs,
+        children,
+        readyPbis,
+        openCodePrs,
+        nextCommand,
+        summary,
+    };
+}
+
+async function resolvePrInfo(
+    config: SfConfig,
+    url: string,
+    fetchSnapshotFn: typeof fetchPrSnapshot,
+    runner: ExecRunner,
+): Promise<LinkedPrInfo | null> {
+    let parsed;
+    try {
+        parsed = parsePrUrl(url);
+    } catch {
+        return null;
+    }
+    try {
+        const snap: PrSnapshot = await fetchSnapshotFn(config, parsed.url, runner);
+        return {
+            url: snap.parsed.url,
+            prNumber: snap.parsed.prNumber,
+            repoSlug: snap.parsed.slug,
+            state: snap.state,
+            isDraft: snap.isDraft,
+            title: snap.title,
+        };
+    } catch {
+        return {
+            url: parsed.url,
+            prNumber: parsed.prNumber,
+            repoSlug: parsed.slug,
+            state: "unknown",
+            isDraft: false,
+            title: "",
+        };
+    }
+}
+
+/**
+ * Inspect an ADO Feature live from external systems (ADO + linked Design PR + child PBIs + Code PRs).
+ * Works identically on any teammate's fresh DevBox with zero local state.
+ */
+export async function inspectFeatureLive(
+    config: SfConfig,
+    featureId: number,
+    deps: {
+        runner?: ExecRunner;
+        fetchWorkItemFn?: typeof fetchWorkItem;
+        fetchPrSnapshotFn?: typeof fetchPrSnapshot;
+    } = {},
+): Promise<FeatureLiveState> {
+    const runner = deps.runner ?? runCommand;
+    const fetchWorkItemFn = deps.fetchWorkItemFn ?? fetchWorkItem;
+    const fetchPrSnapshotFn = deps.fetchPrSnapshotFn ?? fetchPrSnapshot;
+
+    const feature = await fetchWorkItemFn(config, featureId, runner);
+    const featurePrUrls = extractPrUrlsFromRelations(
+        feature.relations,
+        `${feature.description}\n${feature.acceptanceCriteria}`,
+    );
+
+    const featurePrs = (
+        await Promise.all(featurePrUrls.map((u) => resolvePrInfo(config, u, fetchPrSnapshotFn, runner)))
+    ).filter((x): x is LinkedPrInfo => x !== null);
+    const designPrs = featurePrs.filter(isDesignDocPr);
+
+    const children = await Promise.all(
+        feature.childIds.map(async (childId) => {
+            const wi = await fetchWorkItemFn(config, childId, runner);
+            const urls = extractPrUrlsFromRelations(wi.relations, `${wi.description}\n${wi.acceptanceCriteria}`);
+            const prs = (
+                await Promise.all(urls.map((u) => resolvePrInfo(config, u, fetchPrSnapshotFn, runner)))
+            ).filter((x): x is LinkedPrInfo => x !== null && !isDesignDocPr(x));
+            return { workItem: wi, linkedPrs: prs };
+        }),
+    );
+
+    return deriveFeatureState({ feature, designPrs, children });
+}

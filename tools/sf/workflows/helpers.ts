@@ -158,6 +158,151 @@ export const OBSERVER_VERDICT_SCHEMA = Object.freeze({
     },
 });
 
+export interface DesignMetaOutput {
+    title: string;
+    summary: string;
+    targetRepos: Array<{ alias: string }>;
+    featureFlags: Array<{ name: string; repo: string; framework: string; defaultOff: boolean }>;
+    openDecisions: Array<{ question: string; recommendation: string }>;
+}
+
+export interface PlannedPbiItem {
+    localId: string;
+    title: string;
+    repository: string;
+    dependsOn: Array<{ id: string }>;
+    isPremortem: boolean;
+    summary: string;
+    acceptanceCriteria: Array<{ criterion: string }>;
+    files: Array<{ path: string }>;
+    tests: Array<{ path: string }>;
+}
+
+export interface PlanOutput {
+    summary: string;
+    pbis: PlannedPbiItem[];
+}
+
+export const DESIGN_META_SCHEMA = Object.freeze({
+    type: "object",
+    additionalProperties: false,
+    required: ["title", "summary", "targetRepos", "featureFlags", "openDecisions"],
+    properties: {
+        title: { type: "string", description: "Concise engineering design title." },
+        summary: { type: "string", description: "2-4 sentence plain-language summary of the design." },
+        targetRepos: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["alias"],
+                properties: { alias: { type: "string" } },
+            },
+        },
+        featureFlags: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["name", "repo", "framework", "defaultOff"],
+                properties: {
+                    name: { type: "string" },
+                    repo: { type: "string" },
+                    framework: { type: "string" },
+                    defaultOff: { type: "boolean" },
+                },
+            },
+        },
+        openDecisions: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["question", "recommendation"],
+                properties: {
+                    question: { type: "string" },
+                    recommendation: { type: "string" },
+                },
+            },
+        },
+    },
+});
+
+export const PLAN_OUTPUT_SCHEMA = Object.freeze({
+    type: "object",
+    additionalProperties: false,
+    required: ["summary", "pbis"],
+    properties: {
+        summary: { type: "string", description: "Concise rollout & vertical-slicing summary." },
+        pbis: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: [
+                    "localId",
+                    "title",
+                    "repository",
+                    "dependsOn",
+                    "isPremortem",
+                    "summary",
+                    "acceptanceCriteria",
+                    "files",
+                    "tests",
+                ],
+                properties: {
+                    localId: { type: "string", description: "Stable ID such as PBI-1, PBI-2." },
+                    title: { type: "string" },
+                    repository: { type: "string", description: "Single target repository alias." },
+                    dependsOn: {
+                        type: "array",
+                        items: {
+                            type: "object",
+                            additionalProperties: false,
+                            required: ["id"],
+                            properties: { id: { type: "string" } },
+                        },
+                    },
+                    isPremortem: { type: "boolean" },
+                    summary: { type: "string" },
+                    acceptanceCriteria: {
+                        type: "array",
+                        items: {
+                            type: "object",
+                            additionalProperties: false,
+                            required: ["criterion"],
+                            properties: { criterion: { type: "string" } },
+                        },
+                    },
+                    files: {
+                        type: "array",
+                        items: {
+                            type: "object",
+                            additionalProperties: false,
+                            required: ["path"],
+                            properties: { path: { type: "string" } },
+                        },
+                    },
+                    tests: {
+                        type: "array",
+                        items: {
+                            type: "object",
+                            additionalProperties: false,
+                            required: ["path"],
+                            properties: { path: { type: "string" } },
+                        },
+                    },
+                },
+            },
+        },
+    },
+});
+
+export function loadAndroidAuthLessons(workspaceRoot: string): string {
+    const candidate = path.join(workspaceRoot, "tools", "sf", "lessons", "android-auth-lessons.md");
+    return readTextIfExists(candidate) ?? "";
+}
+
 export function roleAgentOptions(
     config: SfConfig,
     role: AgentRole,

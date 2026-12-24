@@ -31,6 +31,7 @@ import {
 import {
     BUILD_SUMMARY_SCHEMA,
     ensureRunDir,
+    loadAndroidAuthLessons,
     readTextIfExists,
     REVIEW_VERDICT_SCHEMA,
     roleAgentOptions,
@@ -56,6 +57,7 @@ export interface SfCodeArgs {
     publishMode?: PublishMode;
     maxReviewRounds?: number;
     allowPipelineEdits?: boolean;
+    useLessons?: boolean;
 }
 
 export interface ResolvedCodeTask {
@@ -165,6 +167,10 @@ export const SF_CODE_META = Object.freeze({
                 type: "boolean",
                 description: "Allow edits to CI pipeline or static-analysis config files (default: false).",
             },
+            useLessons: {
+                type: "boolean",
+                description: "Include offline Android Auth lessons corpus in builder prompt (default: true).",
+            },
         },
     },
     limits: {
@@ -194,6 +200,7 @@ function buildBuilderPrompt(params: {
     task: ResolvedCodeTask;
     repo: RepoConfig;
     worktreePath: string;
+    lessons?: string;
     feedbackTitle?: string;
     feedbackBody?: string;
 }): string {
@@ -217,6 +224,10 @@ function buildBuilderPrompt(params: {
         "## Specification",
         params.task.specification,
     ];
+
+    if (params.lessons) {
+        sections.push("", "## Offline Android Auth Lessons", params.lessons);
+    }
 
     if (params.feedbackTitle && params.feedbackBody) {
         sections.push("", `## ${params.feedbackTitle}`, params.feedbackBody);
@@ -306,6 +317,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
     const runLocalVerificationFn = deps.runLocalVerificationFn ?? runLocalVerification;
 
     const warnings: string[] = [];
+    const lessons = ctx.args.useLessons === false ? "" : loadAndroidAuthLessons(config.workspaceRoot);
 
     try {
         // Phase 1: Resolve Task (journaled so replays never re-hit ADO)
@@ -451,6 +463,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
                     task,
                     repo,
                     worktreePath: worktree.worktreePath,
+                    lessons,
                     feedbackTitle,
                     feedbackBody,
                 }),
@@ -566,6 +579,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
                     task,
                     repo,
                     worktreePath: worktree.worktreePath,
+                    lessons,
                     feedbackTitle: `Resolve Independent Code Review Findings (Round ${round})`,
                     feedbackBody: reviewMd,
                 }),

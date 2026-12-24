@@ -5,6 +5,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { loadConfig, resolveRepoConfig, resolveRepoRoot } from "./core/config.ts";
+import { inspectFeatureLive } from "./core/feature-state.ts";
 import { RunStore, type WorkflowKind } from "./core/store.ts";
 import { removeWorktree } from "./core/worktree.ts";
 
@@ -23,7 +24,8 @@ function printHelp(): void {
         "",
         "Usage:",
         "  node tools/sf/cli.ts status [--json]",
-        "  node tools/sf/cli.ts runs [--workflow sf-code|sf-watch] [--limit N] [--json]",
+        "  node tools/sf/cli.ts feature <ado-feature-id> [--json]",
+        "  node tools/sf/cli.ts runs [--workflow sf-design|sf-plan|sf-code|sf-watch] [--limit N] [--json]",
         "  node tools/sf/cli.ts show <run-id> [--json]",
         "  node tools/sf/cli.ts snapshot [output-path]",
         "  node tools/sf/cli.ts clean-worktrees [--repo <alias>] [--force]",
@@ -40,6 +42,37 @@ async function main(): Promise<void> {
 
     const config = loadConfig();
     const asJson = hasFlag(args, "--json");
+
+    if (cmd === "feature") {
+        const featureId = Number(args[1]);
+        if (!Number.isSafeInteger(featureId) || featureId <= 0) {
+            console.error("Usage: node tools/sf/cli.ts feature <ado-feature-id> [--json]");
+            process.exitCode = 1;
+            return;
+        }
+        const live = await inspectFeatureLive(config, featureId);
+        if (asJson) {
+            console.log(JSON.stringify(live, null, 2));
+            return;
+        }
+        console.log(`Feature AB#${live.featureId}: ${live.title}`);
+        console.log(`Stage: ${live.stage}`);
+        console.log(`Summary: ${live.summary}`);
+        console.log(`Next: ${live.nextCommand}`);
+        if (live.designPrs.length > 0) {
+            console.log("\nDesign PRs:");
+            for (const pr of live.designPrs) console.log(`  [${pr.state}] ${pr.url}`);
+        }
+        if (live.children.length > 0) {
+            console.log("\nChild PBIs:");
+            for (const c of live.children) {
+                const tag = c.isDone ? "done" : c.isReady ? "ready" : "blocked/in-flight";
+                console.log(`  AB#${c.id} [${c.state} / ${tag}] (${c.repository ?? "?"}) ${c.title}`);
+                for (const pr of c.linkedPrs) console.log(`    -> PR [${pr.state}] ${pr.url}`);
+            }
+        }
+        return;
+    }
 
     if (cmd === "clean-worktrees") {
         const repoFilter = getFlagValue(args, "--repo");

@@ -23,12 +23,25 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
     });
 } else {
     const { loadConfig } = await import("../../../tools/sf/core/config.ts");
+    const { inspectFeatureLive } = await import("../../../tools/sf/core/feature-state.ts");
     const { RunStore } = await import("../../../tools/sf/core/store.ts");
+    const { SF_DESIGN_META, runSfDesign } = await import("../../../tools/sf/workflows/sf-design.ts");
+    const { SF_PLAN_META, runSfPlan } = await import("../../../tools/sf/workflows/sf-plan.ts");
     const { SF_CODE_META, runSfCode } = await import("../../../tools/sf/workflows/sf-code.ts");
     const { SF_WATCH_META, runSfWatch } = await import("../../../tools/sf/workflows/sf-watch.ts");
 
     let session;
     const getConfig = () => loadConfig(process.env.SF_WORKSPACE || process.cwd());
+
+    const sfDesignWorkflow = defineWorkflow({
+        meta: SF_DESIGN_META,
+        run: async (ctx) => runSfDesign(ctx, { config: getConfig() }),
+    });
+
+    const sfPlanWorkflow = defineWorkflow({
+        meta: SF_PLAN_META,
+        run: async (ctx) => runSfPlan(ctx, { config: getConfig() }),
+    });
 
     const sfCodeWorkflow = defineWorkflow({
         meta: SF_CODE_META,
@@ -41,6 +54,45 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
     });
 
     const commands = [
+        {
+            name: "sf",
+            description: "Inspect live ADO Feature state (Design PR, child PBIs, code PRs) and drive the next Software Factory v2 workflow.",
+            handler: async (context) => {
+                await session.send({
+                    prompt:
+                        `The user invoked /sf with arguments:\n${context.args || "(none)"}\n\n` +
+                        "Call `sf_feature` with the ADO Feature ID (and `sf_status` for local runs) to inspect live external state across ADO, AuthLibrariesApiReview, and code PRs. " +
+                        "Summarize the derived stage (`needs-design`, `design-in-review`, `needs-plan`, `ready-to-code`, `watching-prs`, or `complete`) and recommend or launch the exact next native Dynamic Workflow (`sf-design`, `sf-plan`, `sf-code`, or `sf-watch`). " +
+                        "Works cleanly for teammate handoffs with zero local lock state.",
+                });
+            },
+        },
+        {
+            name: "sf-design",
+            description: "Research Android Auth repos, author plain-Markdown design.md + review-brief.md, pass independent review, and publish an AuthLibrariesApiReview PR.",
+            handler: async (context) => {
+                await session.send({
+                    prompt:
+                        `The user invoked /sf-design with arguments:\n${context.args || "(none)"}\n\n` +
+                        "Run the `sf-design` Dynamic Workflow via `run_dynamic_workflow` (name: \"sf-design\"). " +
+                        "Pass structured `args` (`featureId`, `requirementsPath`, `prompt`, `repositories`, `designDirName`, `publishMode`, etc.). " +
+                        "Do not invent workflow limit overrides unless the user requested a ceiling.",
+                });
+            },
+        },
+        {
+            name: "sf-plan",
+            description: "Decompose any engineering design (local file, AuthLibrariesApiReview PR, or ADO Feature) into vertical PBIs and gated ADO child work items.",
+            handler: async (context) => {
+                await session.send({
+                    prompt:
+                        `The user invoked /sf-plan with arguments:\n${context.args || "(none)"}\n\n` +
+                        "Run the `sf-plan` Dynamic Workflow via `run_dynamic_workflow` (name: \"sf-plan\"). " +
+                        "Pass structured `args` (`featureId`, `designPath`, `designPrUrl`, `prompt`, `backlogMode`, etc.). " +
+                        "Do not invent workflow limit overrides unless the user requested a ceiling.",
+                });
+            },
+        },
         {
             name: "sf-code",
             description: "Implement a PBI, bug fix, or spec in an isolated git worktree with local Gradle verification, independent review, and PR publication.",
@@ -100,43 +152,66 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
     ];
 
     session = await joinSession({
-        tools: [{
-            name: "sf_status",
-            description: "Read recent Software Factory v2 runs (or details/events for a single runId) from the local SQLite run-index.",
-            parameters: {
-                type: "object",
-                properties: {
-                    runId: { type: "string", description: "Optional specific run ID to inspect with events." },
-                    limit: { type: "integer", description: "Maximum runs to list when runId is omitted (default 20)." },
+        tools: [
+            {
+                name: "sf_status",
+                description: "Read recent Software Factory v2 runs (or details/events for a single runId) from the local SQLite run-index.",
+                parameters: {
+                    type: "object",
+                    properties: {
+                        runId: { type: "string", description: "Optional specific run ID to inspect with events." },
+                        limit: { type: "integer", description: "Maximum runs to list when runId is omitted (default 20)." },
+                    },
+                    additionalProperties: false,
                 },
-                additionalProperties: false,
-            },
-            skipPermission: true,
-            handler: (args = {}) => {
-                const cfg = getConfig();
-                const store = new RunStore(cfg.dbPath);
-                try {
-                    if (typeof args.runId === "string" && args.runId.trim()) {
-                        const run = store.getRun(args.runId.trim());
+                skipPermission: true,
+                handler: (args = {}) => {
+                    const cfg = getConfig();
+                    const store = new RunStore(cfg.dbPath);
+                    try {
+                        if (typeof args.runId === "string" && args.runId.trim()) {
+                            const run = store.getRun(args.runId.trim());
+                            return JSON.stringify({
+                                ready: true,
+                                run,
+                                events: run ? store.listEvents(run.id, 50) : [],
+                            });
+                        }
+                        const limit = typeof args.limit === "number" ? args.limit : 20;
                         return JSON.stringify({
                             ready: true,
-                            run,
-                            events: run ? store.listEvents(run.id, 50) : [],
+                            workflows: [SF_DESIGN_META.name, SF_PLAN_META.name, SF_CODE_META.name, SF_WATCH_META.name],
+                            dbPath: cfg.dbPath,
+                            runs: store.listRuns({ limit }),
                         });
+                    } finally {
+                        store.close();
                     }
-                    const limit = typeof args.limit === "number" ? args.limit : 20;
-                    return JSON.stringify({
-                        ready: true,
-                        workflows: [SF_CODE_META.name, SF_WATCH_META.name],
-                        dbPath: cfg.dbPath,
-                        runs: store.listRuns({ limit }),
-                    });
-                } finally {
-                    store.close();
-                }
+                },
             },
-        }],
+            {
+                name: "sf_feature",
+                description: "Derive live Software Factory v2 feature stage directly from ADO Feature, linked AuthLibrariesApiReview Design PR, child PBIs, and linked code PRs (zero local lock state).",
+                parameters: {
+                    type: "object",
+                    required: ["featureId"],
+                    properties: {
+                        featureId: { type: "integer", description: "Numeric ADO Feature work item ID." },
+                    },
+                    additionalProperties: false,
+                },
+                skipPermission: true,
+                handler: async (args) => {
+                    const id = Number(args?.featureId);
+                    if (!Number.isSafeInteger(id) || id <= 0) {
+                        throw new Error("sf_feature requires a positive integer featureId.");
+                    }
+                    const state = await inspectFeatureLive(getConfig(), id);
+                    return JSON.stringify(state, null, 2);
+                },
+            },
+        ],
         commands,
-        workflows: [sfCodeWorkflow, sfWatchWorkflow],
+        workflows: [sfDesignWorkflow, sfPlanWorkflow, sfCodeWorkflow, sfWatchWorkflow],
     });
 }
