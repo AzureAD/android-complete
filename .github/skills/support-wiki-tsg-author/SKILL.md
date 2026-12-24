@@ -78,16 +78,20 @@ then verify the live destination(s).
    explicit PR request and confirmation, then read back mutation results. Write
    only to the approved source branch, never the default or target branch.
 5. **End-of-shift TSG audit:** Read [end-of-shift audit](references/end-of-shift-audit.md).
-   Pull all IcMs the OCE (or team queue) touched over the rolling 7-day shift
-   window — including **transferred-away and reassigned IcMs** via
-   `IcmDataWarehouse` (`icmcluster.kusto.windows.net`) — read their discussions,
-   compare verified root causes, mitigations, and **IcM intake / pre-IcM filing
-   checklist misses** (e.g., unusable screen recordings without Screen Capture
-   enabled, missing logs/Incident IDs, missing MDM/device context) against
-   canonical pages in **both** the Support Wiki and Engineering Wiki / EngHub,
-   and return a **read-only** ranked shortlist of suggested edits. Do not draft
-   or write until the OCE selects which item(s) to draft, then hand off into
-   step 3 reusing the already-collected IcM evidence.
+   Ask once upfront for the **on-call alias in scope** and **shift time period**
+   if not already supplied (audit-only — never ask for shift scope during
+   single-IcM drafting in step 3), run the quick read-only **preflight check**
+   (Kusto `IcmDataWarehouse`, IcM MCP, Support Wiki, EngHub), then pull all IcMs
+   the OCE (or team queue) touched over the shift window — including
+   **transferred-away and reassigned IcMs** via `IcmDataWarehouse`
+   (`icmcluster.kusto.windows.net`) — read their discussions, compare verified
+   root causes, mitigations, and **IcM intake / pre-IcM filing checklist
+   misses** (e.g., unusable screen recordings without Screen Capture enabled,
+   missing logs/Incident IDs, missing MDM/device context) against canonical
+   pages in **both** the Support Wiki and Engineering Wiki / EngHub, and return
+   a **read-only** ranked shortlist of suggested edits. Do not draft or write
+   until the OCE selects which item(s) to draft, then hand off into step 3
+   reusing the already-collected IcM evidence.
 
 ## Author the support document
 

@@ -10,19 +10,47 @@ This stage is **strictly read-only**: do not draft files, create branches, or
 open PRs during the audit. Return the ranked shortlist and wait for the OCE to
 pick which item(s) to draft.
 
-## 1. Resolve scope without unnecessary prompts
+**Scope isolation:** Steps 1–2 below apply **only** to End-of-shift TSG audit
+mode (Stage 5). Never ask for an on-call alias or shift window when the user is
+running a single-IcM TSG draft/update, access check, document lookup, or PR
+preview (Stages 1–4).
 
-- **Time window:** Default to a **rolling 7-day window** ending at the current
-  UTC timestamp (matching `oncall-weekly-telemetry-report`). Do not ask for
-  dates unless the caller explicitly asks for a different range.
-- **Incident scope:** Default to IcMs assigned to the caller (`assignedTo`).
-  If the caller's alias is not already known from context (e.g., `m365-user`
-  `GetMyDetails` or `icm-get_my_icm_context`), resolve it read-only; if still
-  unknown, ask once for their alias or an Android Auth owning team ID. Support
-  an optional team-queue audit (`owningTeamId`) or explicit IcM ID list when
-  requested.
+## 1. Confirm on-call alias and shift time period
 
-## 2. Pull and filter shift IcMs (including transferred-away & reassigned IcMs)
+Unless the caller already provided **both** in their prompt (or explicitly
+requested a team-queue audit or explicit IcM ID list), ask **once** upfront in
+a single short prompt for:
+
+- **On-call alias in scope** (e.g., `melissaahn`, or an owning team queue if
+  auditing the whole team — pre-fill/suggest the current user's alias if known
+  from context).
+- **Shift time period** (e.g., specific start/end dates such as `Dec 15–Dec 22`,
+  or `rolling 7 days` as the quick default).
+
+If the caller already supplied both (for example,
+`/oce-tsg-audit for melissaahn, Dec 15–Dec 22` or
+`/oce-tsg-audit for melissaahn over the last 7 days`), skip the prompt and run
+immediately.
+
+## 2. Run a quick read-only preflight check
+
+Before pulling IcMs or inspecting wikis, verify the four read-only dependencies
+so new OCEs get immediate, actionable fix instructions instead of mid-run
+surprises:
+
+| Dependency | Read-only probe | If unavailable |
+|---|---|---|
+| **Kusto (`IcmDataWarehouse`)** | `Incidents \| take 1` on `https://icmcluster.kusto.windows.net` DB `IcmDataWarehouse` | Disclose that transferred-away/reassigned IcMs may be missed and fall back to `icm-search_incidents` |
+| **IcM MCP** | `icm-get_my_icm_context` (or single-ID `icm-get_incident_details_by_id`) | Tell the OCE to reconnect/restart the `icm` MCP server — CRI discussions are redacted in `IcmDataWarehouse` and require IcM MCP |
+| **Support Wiki (`Supportability/AzureAD`)** | `az account show` + read-only `az rest` GET on `Supportability/AzureAD` repo metadata | Show `az login` (if unauthenticated) or the Support Wiki entitlement path in [access and repository](access-and-repository.md) (if 403); mark Support Wiki checks as unverified |
+| **Engineering Wiki (`IdentityWiki.wiki`)** | `repo_file` (`list_directory`) or `az rest` GET on `IdentityWiki.wiki` (`wikiMaster`) | Show `az login` or `mcp-ado-identitydivision` reconnect guidance; mark EngHub checks as unverified |
+
+If all four pass, proceed without extra chatter (just include a 1-line preflight
+summary in the final audit report). If any dependency fails, surface the exact
+remediation and either continue in degraded mode (disclosing what couldn't be
+verified) or stop if both Kusto and IcM MCP are unreachable.
+
+## 3. Pull and filter shift IcMs (including transferred-away & reassigned IcMs)
 
 **Important:** `icm-search_incidents` only returns IcMs *currently* assigned to
 the OCE or team, so it misses transferred-away IcMs — which are often the
@@ -32,7 +60,9 @@ highest-value CSS deflection TSG candidates.
    reassignments):** Query `https://icmcluster.kusto.windows.net` database
    `IcmDataWarehouse` using the `kusto` MCP tool. Both `Incidents` (append-only
    ownership/state history) and `IncidentDescriptions` (`ChangedBy`) capture
-   IcMs that touched the OCE or team during the shift even after transfer:
+   IcMs that touched the OCE or team during the shift even after transfer
+   (replace `ago(window)` with `between (datetime(<start>) .. datetime(<end>))`
+   when the caller gave explicit shift dates):
 
    ```kql
    let alias = "<oce-alias>";
@@ -78,7 +108,7 @@ highest-value CSS deflection TSG candidates.
    and pure duplicate/correlated child incidents (note recurrence count on the
    parent cluster instead of analyzing the same issue twice).
 
-## 3. Extract verified learnings from discussions
+## 4. Extract verified learnings from discussions
 
 **Note on CRI redaction:** `IcmDataWarehouse` redacts `IncidentDescriptions.Text`
 (`** REDACTED **`) on customer-reported incidents (CRIs). Use `IcmDataWarehouse`
@@ -116,7 +146,7 @@ Cluster multiple IcMs that share the same root cause, error signature, or
 intake miss into a single candidate recommendation and cite all IcM IDs in the
 cluster.
 
-## 4. Check existing TSGs across both wikis
+## 5. Check existing TSGs across both wikis
 
 Using the [Android Auth content map](android-auth-content-map.md), inspect the
 relevant canonical pages read-only in **both**:
@@ -143,7 +173,7 @@ Rank recommendations by **Priority**:
   reusable Kusto/code-path lookup that will save the next OCE time.
 - **Low:** Minor polish, missing cross-link, or legacy doc migration candidate.
 
-## 5. Return the read-only audit report
+## 6. Return the read-only audit report
 
 Return a concise, scannable report with:
 
@@ -162,11 +192,11 @@ Return a concise, scannable report with:
    made**, and prompt: *"Reply with the item number(s) you'd like to draft
    (e.g., `Draft #1 and #3`) to generate PR previews."*
 
-## 6. Seamless handoff into drafting
+## 7. Seamless handoff into drafting
 
 When the OCE picks one or more items from the audit report:
 
-- **Reuse the IcM discussions already read** in Step 3 so the
+- **Reuse the IcM discussions already read** in Step 4 so the
   [incident evidence gate](authoring-and-validation.md#collect-incident-evidence-before-drafting)
   is already satisfied for those IcMs.
 - Still ask **once** before drafting whether the OCE has any extra caveats,

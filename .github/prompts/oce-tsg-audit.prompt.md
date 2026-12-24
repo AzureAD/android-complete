@@ -7,9 +7,12 @@ description: "Audit your recent on-call (OCE) IcMs and get ranked Support Wiki &
 Use the `support-wiki-tsg-author` skill in **End-of-shift TSG audit** mode
 (`.github/skills/support-wiki-tsg-author/references/end-of-shift-audit.md`).
 
-- Default to a rolling **7-day window** ending now and the current engineer's
-  IcMs unless a different alias, owning team ID, date range, or explicit IcM
-  list was supplied.
+- If the caller did not already provide **both** the **on-call alias in scope**
+  (or owning team queue) and the **shift time period** (start/end dates or a
+  rolling window such as 7 days), ask once upfront for both before querying.
+- Run the quick read-only **preflight check** (Kusto `IcmDataWarehouse`, IcM
+  MCP, `Supportability/AzureAD` via `az`, and `IdentityWiki.wiki`) and surface
+  exact fix steps for any missing auth/connectivity before proceeding.
 - Query `https://icmcluster.kusto.windows.net` (`IcmDataWarehouse`: `Incidents`
   and `IncidentDescriptions`) first so **transferred-away and reassigned IcMs**
   are included alongside still-assigned ones; fall back to
