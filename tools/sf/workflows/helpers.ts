@@ -298,6 +298,37 @@ export const PLAN_OUTPUT_SCHEMA = Object.freeze({
     },
 });
 
+const GENERIC_FILENAMES = new Set(["design", "plan", "spec", "requirements", "readme", "brief", "task"]);
+
+/**
+ * Extract a meaningful title from a Markdown document's first `# H1` heading (skipping code fences),
+ * avoiding generic filename leaks like `"design"` or `"plan"`.
+ */
+export function extractTitleFromMarkdown(markdown: string, fallback = ""): string {
+    let inFence = false;
+    const lines = markdown.split(/\r?\n/).slice(0, 50);
+    for (const raw of lines) {
+        const line = raw.trim();
+        if (line.startsWith("```")) {
+            inFence = !inFence;
+            continue;
+        }
+        if (inFence) continue;
+        const h1 = line.match(/^#\s+(.+?)\s*#*$/);
+        if (h1) {
+            const cleaned = h1[1]
+                .replace(/^(?:Engineering\s+Design|Design(?:\s+Document)?|Implementation\s+Plan|Requirements|Specification)\s*:\s*/i, "")
+                .trim()
+                .slice(0, 100);
+            if (cleaned && !GENERIC_FILENAMES.has(cleaned.toLowerCase())) {
+                return cleaned;
+            }
+        }
+    }
+    const cleanFallback = fallback.trim();
+    return cleanFallback && !GENERIC_FILENAMES.has(cleanFallback.toLowerCase()) ? cleanFallback : "";
+}
+
 export function loadAndroidAuthLessons(workspaceRoot: string): string {
     const candidate = path.join(workspaceRoot, "tools", "sf", "lessons", "android-auth-lessons.md");
     return readTextIfExists(candidate) ?? "";

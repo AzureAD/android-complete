@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { RepoConfig } from "./config.ts";
 import { runCommand, type ExecResult, type ExecRunner } from "./exec.ts";
@@ -52,25 +53,71 @@ const INFRA_ERROR_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Resolve a usable JDK directory on Windows/macOS/Linux without mutating user settings.
+ * Parse major Java version from `<jdkHome>/release` (e.g., `JAVA_VERSION="1.8.0_392"` -> 8, `JAVA_VERSION="21.0.4"` -> 21).
+ * Returns null if the release file is missing or unparseable.
  */
-export function resolveJavaHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
-    if (env.JAVA_HOME && existsSync(path.join(env.JAVA_HOME, "bin"))) {
-        return env.JAVA_HOME;
+export function readJdkMajorVersion(jdkHome: string): number | null {
+    const releasePath = path.join(jdkHome, "release");
+    if (!existsSync(releasePath)) return null;
+    try {
+        const text = readFileSync(releasePath, "utf8");
+        const match = text.match(/^JAVA_VERSION="([^"]+)"/m);
+        if (!match) return null;
+        const ver = match[1].trim();
+        if (ver.startsWith("1.")) {
+            const minor = Number(ver.split(".")[1]);
+            return Number.isFinite(minor) ? minor : null;
+        }
+        const major = Number(ver.split(/[._+-]/)[0]);
+        return Number.isFinite(major) ? major : null;
+    } catch {
+        return null;
     }
+}
+
+function isUsableJdk(jdkHome: string, minMajor: number): boolean {
+    if (!jdkHome || !existsSync(path.join(jdkHome, "bin"))) return false;
+    const major = readJdkMajorVersion(jdkHome);
+    if (major !== null) return major >= minMajor;
+    // Fallback when a synthetic/custom JDK lacks a release file: reject obvious jdk1.8 / jdk8 path names.
+    return !/\b(jdk|jre)[-_.]?(1\.8|8)\b/i.test(jdkHome);
+}
+
+/**
+ * Resolve a usable JDK directory (default major >= 17 for AGP 8+) without mutating user settings.
+ * Rejects JDK 8 JAVA_HOME and falls back to Android Studio JBR or installed JDK 17/21+.
+ */
+export function resolveJavaHome(
+    env: NodeJS.ProcessEnv = process.env,
+    minMajor = 17,
+    extraCandidates: readonly string[] = [],
+): string | undefined {
+    const candidates: string[] = [];
+    if (env.JAVA_HOME?.trim()) candidates.push(env.JAVA_HOME.trim());
+    candidates.push(...extraCandidates);
+
     if (process.platform === "win32") {
-        const jbr = "C:\\Program Files\\Android\\Android Studio\\jbr";
-        if (existsSync(path.join(jbr, "bin"))) return jbr;
-        const msRoot = "C:\\Program Files\\Microsoft";
-        if (existsSync(msRoot)) {
-            const jdks = readdirSync(msRoot)
-                .filter((name) => /^jdk-/i.test(name))
+        candidates.push("C:\\Program Files\\Android\\Android Studio\\jbr");
+        for (const root of ["C:\\Program Files\\Microsoft", "C:\\Program Files\\Eclipse Adoptium", "C:\\Program Files\\Java"]) {
+            if (!existsSync(root)) continue;
+            const dirs = readdirSync(root)
+                .filter((name) => /^jdk/i.test(name))
                 .sort()
                 .reverse();
-            for (const dir of jdks) {
-                const full = path.join(msRoot, dir);
-                if (existsSync(path.join(full, "bin"))) return full;
+            for (const dir of dirs) candidates.push(path.join(root, dir));
+        }
+    } else if (process.platform === "darwin") {
+        const jvmRoot = "/Library/Java/JavaVirtualMachines";
+        if (existsSync(jvmRoot)) {
+            for (const dir of readdirSync(jvmRoot).sort().reverse()) {
+                candidates.push(path.join(jvmRoot, dir, "Contents", "Home"));
             }
+        }
+    }
+
+    for (const candidate of candidates) {
+        if (isUsableJdk(candidate, minMajor)) {
+            return candidate;
         }
     }
     return undefined;
@@ -136,10 +183,51 @@ function extractRelevantDiagnostics(output: string, maxChars = 6000): string {
     return chosen.length > maxChars ? chosen.slice(-maxChars) : chosen;
 }
 
-async function resolveVstsToken(env: NodeJS.ProcessEnv, runner: ExecRunner): Promise<string | undefined> {
-    if (env.ENV_VSTS_MVN_CRED_ACCESSTOKEN?.trim()) {
-        return env.ENV_VSTS_MVN_CRED_ACCESSTOKEN.trim();
+export function readGradlePropertiesVstsCreds(gradlePropsPath?: string): { username?: string; token?: string } {
+    const target = gradlePropsPath ?? path.join(os.homedir(), ".gradle", "gradle.properties");
+    if (!existsSync(target)) return {};
+    try {
+        const text = readFileSync(target, "utf8");
+        let username: string | undefined;
+        let token: string | undefined;
+        for (const rawLine of text.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line || line.startsWith("#") || line.startsWith("!")) continue;
+            const eq = line.indexOf("=");
+            if (eq < 0) continue;
+            const key = line.slice(0, eq).trim();
+            const val = line.slice(eq + 1).trim();
+            if (!val) continue;
+            if (key === "vstsUsername") username = val;
+            if (key === "vstsMavenAccessToken") token = val;
+        }
+        return { username, token };
+    } catch {
+        return {};
     }
+}
+
+async function resolveVstsCredentials(
+    env: NodeJS.ProcessEnv,
+    runner: ExecRunner,
+    gradlePropsPath?: string,
+): Promise<{ username?: string; token?: string }> {
+    if (env.ENV_VSTS_MVN_CRED_ACCESSTOKEN?.trim()) {
+        return {
+            username: env.ENV_VSTS_MVN_CRED_USERNAME?.trim() || "vsts",
+            token: env.ENV_VSTS_MVN_CRED_ACCESSTOKEN.trim(),
+        };
+    }
+
+    // Prefer user's ~/.gradle/gradle.properties PAT first (works reliably on pkgs.visualstudio.com feeds).
+    const fromProps = readGradlePropertiesVstsCreds(gradlePropsPath);
+    if (fromProps.token) {
+        return {
+            username: fromProps.username || env.ENV_VSTS_MVN_CRED_USERNAME?.trim() || "vsts",
+            token: fromProps.token,
+        };
+    }
+
     const azCmd = process.platform === "win32" ? "az.cmd" : "az";
     const res = await runner(
         azCmd,
@@ -147,14 +235,18 @@ async function resolveVstsToken(env: NodeJS.ProcessEnv, runner: ExecRunner): Pro
         { env, timeoutMs: 20_000 },
     );
     if (res.exitCode === 0 && res.stdout.trim()) {
-        return res.stdout.trim();
+        return {
+            username: env.ENV_VSTS_MVN_CRED_USERNAME?.trim() || "vsts",
+            token: res.stdout.trim(),
+        };
     }
-    return undefined;
+    return {};
 }
 
 /**
  * Run deterministic local Gradle verification inside the isolated worktree.
- * Single bounded attempt (default 12 min) with automatic fail-forward to CI on infra blockers.
+ * Single bounded attempt (default 12 min) with automatic `--offline` retry on auth/network
+ * resolution failures and clean fail-forward to CI on infra blockers.
  */
 export async function runLocalVerification(options: {
     repo: RepoConfig;
@@ -164,6 +256,7 @@ export async function runLocalVerification(options: {
     timeoutMs?: number;
     signal?: AbortSignal;
     env?: NodeJS.ProcessEnv;
+    gradlePropertiesPath?: string;
     runner?: ExecRunner;
 }): Promise<VerificationResult> {
     const runner = options.runner ?? runCommand;
@@ -197,16 +290,16 @@ export async function runLocalVerification(options: {
     }
 
     const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env) };
-    const javaHome = resolveJavaHome(env);
+    const javaHome = resolveJavaHome(env, 17);
     if (javaHome) {
         env.JAVA_HOME = javaHome;
         env.PATH = `${path.join(javaHome, "bin")}${path.delimiter}${env.PATH ?? ""}`;
     }
 
-    const token = await resolveVstsToken(env, runner);
-    if (token) {
-        env.ENV_VSTS_MVN_CRED_USERNAME = env.ENV_VSTS_MVN_CRED_USERNAME || "vsts";
-        env.ENV_VSTS_MVN_CRED_ACCESSTOKEN = token;
+    const creds = await resolveVstsCredentials(env, runner, options.gradlePropertiesPath);
+    if (creds.token) {
+        env.ENV_VSTS_MVN_CRED_USERNAME = creds.username || "vsts";
+        env.ENV_VSTS_MVN_CRED_ACCESSTOKEN = creds.token;
     }
 
     const args = [...tasks];
@@ -220,14 +313,36 @@ export async function runLocalVerification(options: {
     );
 
     const displayCmd = `${wrapperName} ${args.join(" ")}`;
-    const result = await runner(wrapperPath, args, {
+    let result = await runner(wrapperPath, args, {
         cwd: gradleCwd,
         env,
         timeoutMs: options.timeoutMs ?? 12 * 60 * 1000,
         signal: options.signal,
     });
 
-    const { outcome, diagnostics } = classifyVerificationResult(result);
+    let { outcome, diagnostics } = classifyVerificationResult(result);
+
+    // If online dependency resolution hit 401/network infra issues (not timeout), try one quick `--offline` pass
+    // with non-secret placeholders so cached Gradle builds still verify locally.
+    if (outcome === "infra-deferred" && !result.timedOut) {
+        const offlineEnv: NodeJS.ProcessEnv = {
+            ...env,
+            ENV_VSTS_MVN_CRED_USERNAME: env.ENV_VSTS_MVN_CRED_USERNAME || "offline",
+            ENV_VSTS_MVN_CRED_ACCESSTOKEN: env.ENV_VSTS_MVN_CRED_ACCESSTOKEN || "offline",
+        };
+        const offlineResult = await runner(wrapperPath, [...args, "--offline"], {
+            cwd: gradleCwd,
+            env: offlineEnv,
+            timeoutMs: Math.min(options.timeoutMs ?? 12 * 60 * 1000, 4 * 60 * 1000),
+            signal: options.signal,
+        });
+        const offlineClassified = classifyVerificationResult(offlineResult);
+        if (offlineClassified.outcome === "passed" || offlineClassified.outcome === "code-error") {
+            result = offlineResult;
+            outcome = offlineClassified.outcome;
+            diagnostics = offlineClassified.diagnostics;
+        }
+    }
     const secs = (result.durationMs / 1000).toFixed(1);
     const summary =
         outcome === "passed"

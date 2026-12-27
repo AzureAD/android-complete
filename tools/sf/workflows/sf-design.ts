@@ -21,6 +21,7 @@ import { commitSnapshot, ensureWorktree, sanitizeSlug } from "../core/worktree.t
 import {
     DESIGN_META_SCHEMA,
     ensureRunDir,
+    extractTitleFromMarkdown,
     loadAndroidAuthLessons,
     readTextIfExists,
     REVIEW_VERDICT_SCHEMA,
@@ -305,14 +306,15 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
                 const resolved = path.resolve(config.workspaceRoot, ctx.args.requirementsPath.trim());
                 const text = readTextIfExists(resolved);
                 if (!text) throw new Error(`Requirements file not found: ${resolved}`);
-                if (!title) title = path.basename(resolved, path.extname(resolved));
+                if (!title) title = extractTitleFromMarkdown(text, path.basename(resolved, path.extname(resolved)));
                 parts.push(`### Requirements Document (${ctx.args.requirementsPath})\n${text}`);
             }
 
             if (ctx.args.prompt?.trim()) {
-                if (!title) title = ctx.args.prompt.trim().split(/\r?\n/)[0].slice(0, 80);
+                if (!title) title = extractTitleFromMarkdown(ctx.args.prompt, ctx.args.prompt.trim().split(/\r?\n/)[0].slice(0, 80));
                 parts.push(`### Additional Guidance\n${ctx.args.prompt.trim()}`);
             }
+            if (!title) title = "Feature Design";
 
             if (parts.length === 0) {
                 throw new Error("sf-design requires at least one of `featureId`, `requirementsPath`, or `prompt`.");

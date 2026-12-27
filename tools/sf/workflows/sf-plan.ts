@@ -24,6 +24,7 @@ import { RunStore } from "../core/store.ts";
 import { ensurePrWorktree } from "../core/worktree.ts";
 import {
     ensureRunDir,
+    extractTitleFromMarkdown,
     loadAndroidAuthLessons,
     PLAN_OUTPUT_SCHEMA,
     readTextIfExists,
@@ -452,7 +453,7 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
                 if (!text) throw new Error(`Design file not found: ${resolved}`);
                 designMarkdown = text;
                 designSource = ctx.args.designPath.trim();
-                if (!title) title = path.basename(resolved, path.extname(resolved));
+                if (!title) title = extractTitleFromMarkdown(text, path.basename(resolved, path.extname(resolved)));
             } else if (discoveredPrUrl) {
                 const parsed = parsePrUrl(discoveredPrUrl);
                 const snap = await fetchPrSnapshotFn(config, parsed.url, deps.runner);

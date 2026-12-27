@@ -31,6 +31,7 @@ import {
 import {
     BUILD_SUMMARY_SCHEMA,
     ensureRunDir,
+    extractTitleFromMarkdown,
     loadAndroidAuthLessons,
     readTextIfExists,
     REVIEW_VERDICT_SCHEMA,
@@ -344,14 +345,15 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
                 if (!content) {
                     throw new Error(`Specification file not found: ${resolvedSpec}`);
                 }
-                if (!title) title = path.basename(resolvedSpec, path.extname(resolvedSpec));
+                if (!title) title = extractTitleFromMarkdown(content, path.basename(resolvedSpec, path.extname(resolvedSpec)));
                 specParts.push(`### Specification File (${ctx.args.specPath})\n${content}`);
             }
 
             if (ctx.args.prompt?.trim()) {
-                if (!title) title = ctx.args.prompt.trim().split(/\r?\n/)[0].slice(0, 80);
+                if (!title) title = extractTitleFromMarkdown(ctx.args.prompt, ctx.args.prompt.trim().split(/\r?\n/)[0].slice(0, 80));
                 specParts.push(`### Instructions\n${ctx.args.prompt.trim()}`);
             }
+            if (!title) title = "Implementation Task";
 
             if (specParts.length === 0) {
                 throw new Error("sf-code requires at least one of `pbiId`, `specPath`, or `prompt`.");

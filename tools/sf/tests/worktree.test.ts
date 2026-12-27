@@ -52,8 +52,9 @@ describe("worktree manager", () => {
             assert.equal(wt1.reused, false);
             assert.ok(existsSync(path.join(wt1.worktreePath, "local.properties")));
 
-            // Edit a file inside the worktree — main checkout must remain completely clean.
-            writeFileSync(path.join(wt1.worktreePath, "Feature.kt"), "class Feature\n", "utf8");
+            // Edit a file inside the worktree with CRLF — main checkout must remain clean,
+            // and commitSnapshot must normalize newly added text files to LF so `git diff --check` passes.
+            writeFileSync(path.join(wt1.worktreePath, "Feature.kt"), "class Feature {\r\n    val ok = true\r\n}\r\n", "utf8");
             const mainStatus = execFileSync("git", ["status", "--porcelain"], { cwd: repoRoot, encoding: "utf8" });
             assert.equal(mainStatus.trim(), "?? local.properties");
 
@@ -67,17 +68,19 @@ describe("worktree manager", () => {
             });
             assert.equal(wt2.reused, true);
             assert.equal(wt2.worktreePath, wt1.worktreePath);
-            assert.equal(readFileSync(path.join(wt2.worktreePath, "Feature.kt"), "utf8"), "class Feature\n");
+            assert.match(readFileSync(path.join(wt2.worktreePath, "Feature.kt"), "utf8"), /class Feature/);
 
             // Inspect diff before commit
             const diff1 = await inspectDiff(wt1.worktreePath, wt1.baseSha);
             assert.deepEqual(diff1.changedFiles, ["Feature.kt"]);
             assert.deepEqual(diff1.protectedViolations, []);
 
-            // Commit snapshot excludes local.properties automatically
+            // Commit snapshot excludes local.properties and normalizes new CRLF file to LF
             const commit1 = await commitSnapshot(wt1.worktreePath, "Add Feature");
             assert.equal(commit1.committed, true);
             assert.deepEqual(commit1.changedFiles, ["Feature.kt"]);
+            assert.equal(readFileSync(path.join(wt1.worktreePath, "Feature.kt"), "utf8").includes("\r"), false);
+            execFileSync("git", ["diff", `${wt1.baseSha}..HEAD`, "--check"], { cwd: wt1.worktreePath, stdio: "pipe" });
 
             // Idempotent commit when nothing changed
             const commit2 = await commitSnapshot(wt1.worktreePath, "No-op");

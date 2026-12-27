@@ -2,12 +2,23 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
+import type { RepoConfig } from "../core/config.ts";
 import { buildGhEnv } from "../core/exec.ts";
 import { formatPrBody, parsePrUrl } from "../core/providers.ts";
-import { classifyVerificationResult } from "../core/verify.ts";
+import {
+    classifyVerificationResult,
+    readGradlePropertiesVstsCreds,
+    readJdkMajorVersion,
+    resolveJavaHome,
+    runLocalVerification,
+} from "../core/verify.ts";
 import {
     BUILD_SUMMARY_SCHEMA,
+    extractTitleFromMarkdown,
     OBSERVER_VERDICT_SCHEMA,
     REVIEW_VERDICT_SCHEMA,
 } from "../workflows/helpers.ts";
@@ -72,6 +83,80 @@ describe("verify classifier", () => {
             durationMs: 4000,
         });
         assert.equal(authErr.outcome, "infra-deferred");
+    });
+
+    it("rejects JDK 8 JAVA_HOME and selects a JDK 17+ candidate", () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-jdk-"));
+        const jdk8 = path.join(tmp, "jdk1.8.0_392");
+        const jdk21 = path.join(tmp, "jbr-21");
+        mkdirSync(path.join(jdk8, "bin"), { recursive: true });
+        mkdirSync(path.join(jdk21, "bin"), { recursive: true });
+        writeFileSync(path.join(jdk8, "release"), 'JAVA_VERSION="1.8.0_392"\n', "utf8");
+        writeFileSync(path.join(jdk21, "release"), 'JAVA_VERSION="21.0.4"\n', "utf8");
+        try {
+            assert.equal(readJdkMajorVersion(jdk8), 8);
+            assert.equal(readJdkMajorVersion(jdk21), 21);
+            const picked = resolveJavaHome({ JAVA_HOME: jdk8 }, 17, [jdk21]);
+            assert.equal(picked, jdk21);
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("reads VSTS credentials from gradle.properties and retries Gradle --offline after 401", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-vsts-"));
+        const props = path.join(tmp, "gradle.properties");
+        writeFileSync(props, "# comment\nvstsUsername=myuser\nvstsMavenAccessToken=pat-123\n", "utf8");
+        const wrapper = path.join(tmp, process.platform === "win32" ? "gradlew.bat" : "gradlew");
+        writeFileSync(wrapper, "echo ok\n", "utf8");
+
+        try {
+            const creds = readGradlePropertiesVstsCreds(props);
+            assert.equal(creds.username, "myuser");
+            assert.equal(creds.token, "pat-123");
+
+            const calls: string[][] = [];
+            const repo: RepoConfig = {
+                alias: "common",
+                localPath: "common",
+                provider: "github",
+                hostname: "github.com",
+                slug: "AzureAD/test",
+                baseBranch: "dev",
+                defaultVerifyTasks: [":common4j:test"],
+                skillGuides: [],
+            };
+            const res = await runLocalVerification({
+                repo,
+                worktreePath: tmp,
+                gradlePropertiesPath: props,
+                env: {},
+                runner: async (_cmd, args) => {
+                    calls.push([...args]);
+                    if (!args.includes("--offline")) {
+                        return { stdout: "", stderr: "401 Unauthorized", exitCode: 1, timedOut: false, durationMs: 500 };
+                    }
+                    return { stdout: "BUILD SUCCESSFUL", stderr: "", exitCode: 0, timedOut: false, durationMs: 400 };
+                },
+            });
+            assert.equal(res.outcome, "passed");
+            assert.equal(calls.length, 2);
+            assert.ok(calls[1].includes("--offline"));
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+});
+
+describe("extractTitleFromMarkdown", () => {
+    it("extracts H1 headings and avoids generic design/plan filenames", () => {
+        assert.equal(
+            extractTitleFromMarkdown("# Engineering Design: Broker IPC Retry Telemetry\n\nBody", "design"),
+            "Broker IPC Retry Telemetry",
+        );
+        assert.equal(extractTitleFromMarkdown("```md\n# Fake\n```\n# Real Title", "design"), "Real Title");
+        assert.equal(extractTitleFromMarkdown("No heading here", "design"), "");
+        assert.equal(extractTitleFromMarkdown("No heading here", "Custom Spec"), "Custom Spec");
     });
 });
 

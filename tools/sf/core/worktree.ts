@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { isProtectedPath, type RepoConfig } from "./config.ts";
 import { runCommand, runOrThrow, type ExecRunner } from "./exec.ts";
@@ -392,9 +392,38 @@ export async function inspectDiff(
     };
 }
 
+function isWindowsBatchScript(filePath: string): boolean {
+    return /\.(bat|cmd)$/i.test(filePath);
+}
+
+/**
+ * Normalize CRLF -> LF on newly added non-binary text files so Windows agent edits
+ * always pass `git diff --check`. Never touches binary files or `.bat`/`.cmd` scripts.
+ */
+function normalizeNewTextFilesToLf(worktreePath: string, addedFiles: readonly string[]): string[] {
+    const normalized: string[] = [];
+    for (const rel of addedFiles) {
+        if (isWindowsBatchScript(rel)) continue;
+        const full = path.join(worktreePath, rel);
+        if (!existsSync(full)) continue;
+        const buf = readFileSync(full);
+        // Skip binary files (NUL byte heuristic)
+        if (buf.includes(0)) continue;
+        if (!buf.includes(0x0d)) continue;
+        const text = buf.toString("utf8");
+        const lf = text.replace(/\r\n/g, "\n");
+        if (lf !== text) {
+            writeFileSync(full, lf, "utf8");
+            normalized.push(rel);
+        }
+    }
+    return normalized;
+}
+
 /**
  * Stage and commit current worktree edits as a durable, replay-safe snapshot.
- * Automatically excludes `local.properties` and fails closed on protected path edits.
+ * Automatically excludes `local.properties`, normalizes newly added text files to LF,
+ * and fails closed on protected path edits.
  */
 export async function commitSnapshot(
     worktreePath: string,
@@ -411,6 +440,16 @@ export async function commitSnapshot(
     const localProps = staged.filter(isLocalProperties);
     for (const lp of localProps) {
         await git(worktreePath, ["reset", "HEAD", "--", lp], runner);
+    }
+
+    // Normalize newly added text files from CRLF to LF before committing (keeps `git diff --check` clean on Windows).
+    const addedRes = await git(worktreePath, ["diff", "--cached", "--diff-filter=A", "--name-only"], runner);
+    if (addedRes.exitCode === 0 && addedRes.stdout.trim()) {
+        const added = addedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const fixed = normalizeNewTextFilesToLf(worktreePath, added);
+        if (fixed.length > 0) {
+            await gitOrThrow(worktreePath, ["add", "--", ...fixed], runner);
+        }
     }
 
     const finalStagedRes = await gitOrThrow(worktreePath, ["diff", "--cached", "--name-only"], runner);
