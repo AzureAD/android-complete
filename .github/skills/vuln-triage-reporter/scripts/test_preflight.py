@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 """Source-root discovery: any checkout location, and sessions running in a git worktree."""
 
+import io
 import os
 import subprocess
 import tempfile
@@ -40,9 +41,20 @@ class ResolveRootTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def populate(self, root):
-        for module, _ in preflight.REQUIRED_SUBMODULES:
-            (root / module).mkdir(parents=True, exist_ok=True)
-            (root / module / "build.gradle").write_text("", encoding="utf-8")
+        for module, source in preflight.REQUIRED_SUBMODULES:
+            checkout = root / module
+            directory = checkout / source
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "Fixture.java").write_text("class Fixture {}", encoding="utf-8")
+            if not (checkout / ".git").exists():
+                git("init", "-q", cwd=checkout)
+            git("add", source, cwd=checkout)
+
+    def mark_integration(self, root):
+        (root / "settings.gradle").write_text("", encoding="utf-8")
+        skill = root / ".github" / "skills" / "vuln-triage-reporter" / "SKILL.md"
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text("", encoding="utf-8")
 
     def test_worktree_session_uses_its_populated_main_checkout(self):
         self.populate(self.main)
@@ -58,21 +70,60 @@ class ResolveRootTests(unittest.TestCase):
 
     def test_checkout_outside_default_location_is_found(self):
         self.populate(self.main)
-        root, _ = preflight.resolve_root(starts=[self.main / "common"])
-        self.assertEqual(root, self.main)
+        self.mark_integration(self.main)
+        fallback = self.worktree
+        self.populate(fallback)
+        self.assertEqual(preflight.resolve_root(starts=[self.main / "common" / "common" / "src", fallback]),
+                         (self.main, "found automatically: current checkout"))
 
     def test_skill_checkout_is_not_reported_as_a_worktree_fallback(self):
         self.populate(self.main)
-        git("init", "-q", cwd=self.main / "common")
-        self.assertEqual(preflight.resolve_root(starts=[self.main / "common", self.main]),
+        unrelated = self.main.parent / "unrelated"
+        unrelated.mkdir()
+        git("init", "-q", cwd=unrelated)
+        self.assertEqual(preflight.resolve_root(starts=[unrelated, self.main]),
                          (self.main, "found automatically: skill's checkout"))
+
+    def test_partial_worktree_uses_same_source_requirement_for_discovery_and_gate(self):
+        self.populate(self.main)
+        for module, source in preflight.REQUIRED_SUBMODULES:
+            residual = self.worktree / module / source
+            residual.mkdir(parents=True, exist_ok=True)
+            (residual / "build.gradle").write_text("", encoding="utf-8")
+        git("init", "-q", cwd=self.worktree / "common")
+        result = preflight.resolve_root(starts=[self.worktree])
+        self.assertEqual(result[0], self.main)
+        report = preflight.Report()
+        preflight.check_submodules(self.worktree, report)
+        self.assertEqual(len(report.failed), len(preflight.REQUIRED_SUBMODULES))
+        shared_source = self.main / "common" / "common4j" / "src" / "main" / "Fixture.java"
+        shared_source.unlink()
+        self.assertFalse(preflight.populated(self.main))
+
+    def test_fallback_reports_module_paths_branches_and_full_commits(self):
+        self.populate(self.main)
+        expected = {}
+        for module, _ in preflight.REQUIRED_SUBMODULES:
+            if module in expected:
+                continue
+            checkout = self.main / module
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "source", cwd=checkout)
+            branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=checkout, text=True).strip()
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
+            expected[module] = f"{checkout} | branch={branch} | commit={commit}"
+        stream = io.StringIO()
+        preflight.describe_main_checkout(self.main, preflight.Report(), stream=stream)
+        lines = stream.getvalue().splitlines()
+        self.assertIn("Module source is being read from the main checkout", lines[0])
+        self.assertCountEqual([line.strip() for line in lines[1:]], expected.values())
 
     def test_explicit_root_and_environment_win(self):
         self.populate(self.main)
-        self.assertEqual(preflight.resolve_root("X:/chosen", starts=[self.main])[0], Path("X:/chosen"))
-        with mock.patch.dict(os.environ, {"VULN_TRIAGE_SOURCE_ROOT": "Y:/env"}):
+        chosen = self.main / "chosen"
+        self.assertEqual(preflight.resolve_root(str(chosen), starts=[self.main])[0], chosen)
+        with mock.patch.dict(os.environ, {"VULN_TRIAGE_SOURCE_ROOT": str(self.worktree)}):
             self.assertEqual(preflight.resolve_root(starts=[self.main]),
-                             (Path("Y:/env"), "$VULN_TRIAGE_SOURCE_ROOT"))
+                             (self.worktree, "$VULN_TRIAGE_SOURCE_ROOT"))
 
     def test_unpopulated_worktree_check_names_the_main_checkout(self):
         self.populate(self.main)

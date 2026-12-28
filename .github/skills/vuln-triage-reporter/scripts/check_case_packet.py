@@ -108,20 +108,52 @@ def bundle_reference(shift_path, icm_id):
     return relative.as_posix() if stat.S_ISREG(info.st_mode) and info.st_size > 0 else None
 
 
-def materials_ok(bundle):
+def case_identity(packet):
+    identity = {key: numeric_id(get(packet, f"case.{key}")) for key in ("icm_id", "msrc_case_id")}
+    patterns = {"msrc_case_guid": r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+                "msrc_submission_id": r"[a-z0-9-]{1,40}"}
+    for key, pattern in patterns.items():
+        value = get(packet, f"case.{key}")
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(pattern, value, re.I | re.ASCII)):
+            return None
+        identity[key] = value.lower() if value is not None else None
+    return identity
+
+
+def materials_ok(bundle, identity):
     """True when check_materials.py passed for exactly this bundle file."""
+    if not identity or not identity["icm_id"] or not identity["msrc_case_id"]:
+        return False
     receipt = bundle.parent / "materials.json"
     materials = bundle.parent / "materials"
     try:
         if receipt.resolve() != receipt or materials.resolve() != materials or not materials.is_dir():
             return False
         result = json.loads(receipt.read_text(encoding="utf-8"))
-        with bundle.open("rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
-    except (OSError, ValueError):
+        if (not isinstance(result, dict) or result.get("status") != "MATERIALS_OK"
+                or result.get("case") != identity or not isinstance(result.get("manifest"), dict)
+                or not result["manifest"]):
+            return False
+        if result.get("bundle_sha256") != file_sha256(bundle):
+            return False
+        remaining = dict(result["manifest"])
+        pending = [materials]
+        while pending:
+            for path in pending.pop().iterdir():
+                if path.is_symlink() or path.resolve() != path:
+                    return False
+                if path.is_dir():
+                    pending.append(path)
+                elif not path.is_file() or remaining.pop(path.relative_to(materials).as_posix(), None) != file_sha256(path):
+                    return False
+        return not remaining
+    except (OSError, ValueError, RuntimeError):
         return False
-    return (isinstance(result, dict) and result.get("status") == "MATERIALS_OK"
-            and result.get("bundle_sha256") == digest)
+
+
+def file_sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def check_readiness(packet, *, packet_path=None):
@@ -143,9 +175,9 @@ def check_readiness(packet, *, packet_path=None):
         if not bundle_ref or get(packet, "submission.bundle_ref") != bundle_ref:
             asks.append("submission.bundle_ref: on-call engineer supplies the approved private "
                         "_intake/<icm-id>/bundle.zip and records its shift-relative reference")
-        elif not materials_ok(packet_path.parent.parent / bundle_ref):
-            asks.append("submission.materials: run check_materials.py; the bundle must open, contain readable "
-                        "submission text that names this case, and match the checked copy")
+        elif not materials_ok(packet_path.parent.parent / bundle_ref, case_identity(packet)):
+            asks.append("submission.materials: rerun check_materials.py to verify this case, the bundle bytes, "
+                        "and the extracted files")
 
     track = get(packet, "product.track")
     if track and (not isinstance(track, str) or track not in TRACKS):

@@ -90,16 +90,16 @@ The investigation greps **real source**. The app/broker code lives in **git-igno
 - `broker/AADAuthenticator/`, `broker/broker4j/` — broker app + library
 - `common`, `msal`, `adal` must also be populated.
 
-**A fresh worktree does not need its own module clones.** `preflight.py` uses `--root` or
+**A fresh worktree does not need its own module clones for read-only inspection.** `preflight.py` uses `--root` or
 `$VULN_TRIAGE_SOURCE_ROOT` if supplied. Otherwise it starts with the checkout containing the working
 directory, then the checkout containing this skill. For either, if it's a linked worktree without the
 modules, preflight also checks its **main checkout**. Finally it checks `C:\src\android-complete`.
-It prints the selected path and its source. If none has the required modules, preflight fails; point
-`--root` at a populated checkout rather than investigating a partial tree.
-Reading the main checkout from a worktree session is part of this skill, not a reason to stop: the
-investigation only reads it, and preflight's `git fetch` updates remote-tracking refs, never branches
-or files. If the modules are missing everywhere, the user must run `git droidSetup` /
-`git submodule update --init --recursive` **before** any triage.
+Each required module must be its own Git checkout with the tracked source present. When preflight
+falls back to the main checkout, it announces that choice up front and lists each module's path,
+branch and commit. It uses cached refs rather than fetching in that checkout. If the user asked to
+stay within the worktree, ask before running preflight or reading source outside it. Never edit the
+main checkout; use a separate worktree or clone for each owning module when applying approved fixes.
+If there is no complete checkout, stop and ask for a populated `--root`.
 
 > **Why it's a hard gate:** a grep against a missing module returns nothing, and "no results" reads as
 > "the sink isn't there" — silently down-classifying a real finding.
@@ -693,11 +693,13 @@ blocked by Conditional Access in an embedded browser, and the `android-dri-searc
 returns `Access denied: incident is restricted`. **Do not burn the run trying to route around this.**
 The reliable path is the engineer-supplied case file:
 
-> **IcM → the MSRC tab → download the case** → hand the agent the `.zip` path. It contains the
-> researcher's write-up (e.g. `CAND-00N.md` + `README.txt`) with the sink citations and attacker model.
+> **IcM → the MSRC tab → download the case** to `<shift dir>/_intake/<id>/bundle.zip`
+> (private workspace, never the repo). For the standard bundle, run `scripts/check_materials.py`
+> against the case packet before treating the extracted text as validated.
 
-Extract it into `<shift dir>/_intake/icm-<id>/` (private workspace, never the repo) and triage from there.
-Note the researcher's citations are **decompiled** line numbers — always relocate them in real source.
+An alternate package without `SubmissionData.txt` does not pass standard intake. Ask the on-call
+engineer to verify and provide the standard bundle; do not rename a different package to bypass the gate.
+Treat line numbers in decompiled reports as references, not source citations.
 
 ### Step 0 — Scope the shift & resolve IDs
 **Resolve the shift folder first** (deterministic — don't hand-name it):

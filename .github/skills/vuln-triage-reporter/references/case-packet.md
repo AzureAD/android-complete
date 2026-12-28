@@ -51,25 +51,27 @@ A **multi-component** case is one packet with several `components`; roll-ups cou
    straight to this path or move the file at once. The builder records a shift-relative reference only. It does not
    download, open, extract, or execute the bundle.
 3. Pipe the metadata-only JSON to `python scripts/build_case_packet.py <icm-id>` (optionally
-   `--date YYYY-MM-DD` to pick a different shift than the IcM creation date). The builder writes
+   `--date YYYY-MM-DD` to pick a different shift or if IcM creation metadata is missing or invalid). The builder writes
    `packets/<icm-id>.json` outside Git and returns the path, readiness result, outstanding asks, and
    on-call handoff owner. `BLOCKED` (exit 2) still leaves a packet; invalid, mismatched, or unreadable
    input is an error (exit 1). The builder does not overwrite an existing packet.
 4. Run `python scripts/check_materials.py <packet.json>` **before any investigation**. It opens the
-   bundle, confirms the submission text is readable and names this case (case number, case GUID or
-   submission number from `MsrcCaseDetails`). Each run clears stale output and publishes a fresh
+   bundle and compares the submission's leading case fields with `MsrcCaseDetails`. A related case
+   mentioned in the report body is not a match. If those fields are missing, the on-call engineer
+   must verify the bundle in the MSRC tab before rerunning with `--confirm-case`; that flag cannot
+   override conflicting metadata. Each run clears stale output and publishes a fresh
    `_intake/<icm-id>/materials/` only after successful validation and bounded extraction
-   (compiled binaries such as APKs stay inside the ZIP). It writes
-   `_intake/<icm-id>/materials.json` with the result and the bundle's SHA-256 when available.
-   The ZIP password is shown in the MSRC
-   tab. Store the documented password templates once in the private
+   (only allowlisted UTF-8 text/source is published; unknown and binary files stay archived).
+   It records the checked case identifiers, bundle SHA-256, and hashes of published files in the
+   private `_intake/<icm-id>/materials.json` on success. Store the documented ZIP password templates
+   from the MSRC tab once in the private
    `$VULN_TRIAGE_WORKSPACE/config/bundle-passwords.json` (a JSON list; `{case}` becomes the MSRC
    case number). Run the script in a terminal to allow one prompt if the templates do not open an
    encrypted entry. Unencrypted entries do not prompt. Never pass the password as an
    argument or type it into a recorded command, and never commit the templates. The check also looks
-   for byte-identical copies of the bundle in download folders (`~/Downloads`, or
-   `VULN_TRIAGE_DOWNLOAD_DIRS`) and blocks while any remain; `--remove-strays` deletes them and records
-   what it removed, so cleanup is proven rather than asserted.
+   recursively for byte-identical copies in download folders (`~/Downloads`, or
+   `VULN_TRIAGE_DOWNLOAD_DIRS`) without following links. It blocks while copies remain or a candidate
+   cannot be verified. `--remove-strays` deletes only verified matches.
 
    **Ask for the password once per case.** The materials check shares its extraction limit across the
    outer ZIP and the inner ZIPs it opens, so investigators and reviewers read the validated
@@ -85,7 +87,8 @@ independently verified submission and other readiness inputs to the existing pac
 available. If the bundle arrived later, record its shift-relative path in `submission.bundle_ref`
 after confirming the handoff. Then rerun the readiness checker below. For IcM intake packets,
 `READY` requires the MSRC case number, a matching bundle reference, and a `MATERIALS_OK`
-`materials.json` for the same bundle bytes; replacing the bundle requires a new materials check.
+`materials.json` for the same case identifiers, ZIP bytes, and exact published file manifest.
+Changing any of those requires a new materials check.
 
 ## Terminal states (`disposition.state`)
 

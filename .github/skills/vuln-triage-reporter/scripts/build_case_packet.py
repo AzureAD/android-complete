@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sys
+from datetime import date, datetime
 from pathlib import Path
 
 from check_case_packet import SCHEMA_VERSION, bundle_reference, check_readiness, numeric_id
@@ -33,7 +34,16 @@ def opaque(value):
 def shift_date(incident, override):
     """Shift containing the IcM creation date, unless the caller picks one."""
     created = text(incident.get("createdDate")) if isinstance(incident, dict) else None
-    return override or (created[:10] if created and re.match(r"\d{4}-\d{2}-\d{2}", created) else None)
+    if override is not None:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", override):
+            raise ValueError("--date must be YYYY-MM-DD")
+        return date.fromisoformat(override).isoformat()
+    try:
+        if created and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T.+)?", created):
+            return datetime.fromisoformat(created).date().isoformat()
+    except ValueError:
+        pass
+    raise ValueError("IcM createdDate is missing or invalid; provide --date YYYY-MM-DD")
 
 
 def read_msrc_fields(incident):

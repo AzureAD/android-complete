@@ -13,8 +13,9 @@
 
 **Default: run `scripts/check_materials.py <packet.json>`** (see
 [case-packet.md](case-packet.md#read-only-icm-intake)). It handles ZipCrypto, the inner PoC-source
-ZIP, the case match and the binary-stays-zipped rule in one step, and the readiness gate requires its
-result. The manual steps below are the fallback.
+ZIP, submission metadata check and allowlisted text extraction in one step. The readiness gate
+requires the same case identifiers, archive bytes and published file hashes. Manual inspection below
+is a diagnostic fallback, not a substitute for the readiness gate.
 
 MSRC case bundles arrive as an encrypted zip. Typical layout:
 
