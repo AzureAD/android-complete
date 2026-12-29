@@ -1,0 +1,120 @@
+# Release Orchestrator — workflow topology (phases, availability rules, and step dependency graph).
+# Step metadata (name, kind, requires_approval, required_tools, effect_mode, write_command,
+# AVAILABLE, KNOWLEDGE) lives inside each co-located module `steps/<phase>/<step>.py`.
+# Pure YAML-only human/gate/placeholder steps (without a Python module) declare `name` and `kind` inline.
+
+phases:
+  - id: preflight
+    name: "Pre-flight & Code Complete"
+    depends_on: []
+    available: "CCD-7"
+    steps:
+      - { id: notice, depends_on: [] }
+      - { id: flight_reminder, depends_on: [] }
+      - { id: lockdown, depends_on: [] }
+      - { id: breaking, depends_on: [] }
+      - { id: cg, depends_on: [] }
+      - { id: oneauth_access, depends_on: [] }
+      - { id: cron, depends_on: [] }
+      - { id: vitals, depends_on: [] }
+
+  - id: ccd
+    name: "Code Complete Day"
+    depends_on: [preflight]
+    available: "CCD"
+    steps:
+      - { id: final_reminder, depends_on: [] }
+      - { id: pr_reminder, depends_on: [] }
+      - { id: localization, depends_on: [] }
+      - { id: localization_pr, depends_on: [localization] }
+
+  - id: build_verify
+    name: "RC Builds & Quality Verification"
+    depends_on: [ccd]
+    available: "CCD+1"
+    show_pipeline_runs: true
+    steps:
+      - { id: checker_fired, depends_on: [] }
+      - { id: orchestrator_health, depends_on: [checker_fired] }
+      - { id: mrwp_ecs, depends_on: [orchestrator_health] }
+      - { id: mrwp_local, depends_on: [orchestrator_health] }
+      - { id: auth_ecs, depends_on: [mrwp_ecs] }
+      - { id: auth_ecs_ui, depends_on: [auth_ecs] }
+      - { id: telemetry_verify, depends_on: [auth_ecs] }
+      - { id: rc_report_generate, depends_on: [mrwp_ecs, mrwp_local, auth_ecs, auth_ecs_ui, telemetry_verify] }
+      - { id: rc_report_notify, depends_on: [rc_report_generate] }
+      - { id: rc_report_gate, depends_on: [rc_report_generate] }
+
+  - id: bug_bash
+    name: "Bug Bash & Manual Testing"
+    depends_on: [build_verify]
+    steps:
+      - { id: clone_plans_broker, depends_on: [build_verify.mrwp_ecs, build_verify.mrwp_local] }
+      - { id: clone_plans_auth, depends_on: [build_verify.auth_ecs] }
+      - { id: ui_test_status, depends_on: [clone_plans_broker, clone_plans_auth, build_verify.auth_ecs_ui] }
+      - { id: distribute_tests, depends_on: [ui_test_status] }
+      - { id: send_invite, depends_on: [distribute_tests] }
+      - { id: activate_chat, depends_on: [send_invite] }
+      - { id: bugbash_updates, depends_on: [activate_chat, distribute_tests] }
+      - { id: notify_native_auth, depends_on: [clone_plans_broker, activate_chat] }
+      - { id: native_auth_signoff, depends_on: [notify_native_auth] }
+
+  - id: finalize
+    name: "Finalize & Publish SDKs (MSAL, Common, Broker)"
+    depends_on: [bug_bash]
+    steps:
+      - { id: remove_rc_tags_gate, depends_on: [bug_bash.distribute_tests, bug_bash.bugbash_updates, bug_bash.native_auth_signoff] }
+      - { id: orchestrator_finalization, depends_on: [remove_rc_tags_gate] }
+      - { id: verify_pub, depends_on: [orchestrator_finalization] }
+      - { id: integ_prs, depends_on: [orchestrator_finalization] }
+      - { id: oneauth_common_pr, depends_on: [orchestrator_finalization] }
+      - { id: integ_prs_merged, depends_on: [integ_prs] }
+      - { id: publish_notes_gate, depends_on: [integ_prs_merged] }
+      - { id: release_announcement, depends_on: [verify_pub, publish_notes_gate, oneauth_common_pr] }
+      - { id: final_status_email, depends_on: [release_announcement] }
+
+  - id: rollout_start
+    name: "Authenticator Rollout Start"
+    depends_on: [finalize]
+    steps:
+      - { id: identify_auth_build, depends_on: [finalize.integ_prs_merged] }
+      - { id: tag_authenticator, depends_on: [identify_auth_build] }
+      - { id: wiki_payload, depends_on: [identify_auth_build] }
+      - { id: signoff_start, depends_on: [identify_auth_build] }
+      - { id: upload_alpha, depends_on: [signoff_start] }
+      - { id: verify_alpha_uploaded, depends_on: [upload_alpha] }
+      - { id: upload_whats_new, depends_on: [verify_alpha_uploaded] }
+      - { id: beta_play_store, depends_on: [upload_whats_new] }
+  - id: monitor
+    name: "Monitoring & Ring Advancement"
+    depends_on: [rollout_start]
+    steps:
+      - { id: bake_beta, depends_on: [rollout_start.beta_play_store] }
+      - { id: prod_5_play_store, depends_on: [bake_beta] }
+      - { id: bake_prod_5, depends_on: [prod_5_play_store] }
+      - { id: prod_25_play_store, depends_on: [bake_prod_5] }
+      - { id: bake_prod_25, depends_on: [prod_25_play_store] }
+      - { id: prod_50_play_store, depends_on: [bake_prod_25] }
+      - { id: bake_prod_50, depends_on: [prod_50_play_store] }
+      - { id: prod_100_play_store, depends_on: [bake_prod_50] }
+      - { id: bake_prod_100, depends_on: [prod_100_play_store] }
+
+  - id: partner
+    name: "Partner Stores"
+    depends_on: [monitor]
+    steps:
+      - { id: china, depends_on: [monitor.bake_prod_100] }
+      - { id: samsung, depends_on: [monitor.bake_prod_100] }
+      - { id: ngms, depends_on: [monitor.bake_prod_100] }
+      - { id: teams_dev, depends_on: [ngms] }
+      - { id: approvals, depends_on: [china, samsung, ngms, teams_dev] }
+      - { id: final_notice, depends_on: [approvals] }
+
+  - id: cleanup
+    name: "Machine Cleanup & Teardown"
+    depends_on: [partner]
+    steps:
+      - { id: remove_local_autostart, name: "Remove local auto-start & wake-drain tasks", kind: human_action, depends_on: [partner.final_notice] }
+
+
+

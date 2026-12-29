@@ -1,0 +1,431 @@
+"""Sequential eligibility and complete RC evidence are separate requirements."""
+from tests._context import context as _context, invoke as _invoke, pipeline as _pipeline
+import copy
+import json
+from argparse import Namespace
+from datetime import date
+
+import pytest
+
+from tests._harness import CONFIG, _seed_rc_pipeline, _ready_for_rc_report, _bv_state, _bv_build
+from orchestrator import cli, cli_common as C, environment as mocks
+from orchestrator.commands import rc_report as RR
+from tests._context import fresh_orchestrator as Orchestrator, adopt_test_revision
+from orchestrator.state import ReleaseState, StepState
+from orchestrator.workflow import WorkflowConfigError
+from steps.build_verify import _common as K, rc_report, mrwp_ecs, _rc_report_rendering as rendering
+from tools.pipelines import AUTH_UI_SUITES
+from tests._auth_evidence import auth_test
+
+
+def stored_vars(state):
+    return {k: v for k, v in vars(state).items() if not k.startswith("_")}
+
+
+@pytest.fixture
+def ready():
+    st = ReleaseState(release_id="2026-08", ccd="2026-08-26", owner_email="test@example.com")
+    _ready_for_rc_report(st)
+    ui = {"total": 100, "passed": 100, "failed": 0}
+    _seed_rc_pipeline(st, ui, ui)
+    return st
+
+
+def args_for(tmp_path, st):
+    C.save_state(st, str(tmp_path), st.release_id)
+    return Namespace(runs_root=str(tmp_path), release=st.release_id, config=CONFIG,
+                     as_of="2026-09-10", now="2026-09-10T12:00:00Z")
+
+
+@pytest.mark.parametrize("path,value", [
+    (["pipeline_runs", "checker", "run_id"], "900100"),
+    (["pipeline_runs", "checker", "when"], "different captured metadata"),
+    (["pipeline_runs", "orchestrator", "run_id"], "900101"),
+    (["versions"], {"msal": "changed"}),
+    (["pipeline_runs", "rcs", -1, "auth", "test", "run_id"], "900099"),
+    (["pipeline_runs", "rcs", -1, "auth", "test", "suites", AUTH_UI_SUITES[0]],
+     {"present": True, "total": 100, "passed": 10, "failed": 90}),
+    (["pipeline_runs", "rcs", -1, "ecs", "tests", "categories", "ui"],
+     {"total": 100, "passed": 10, "failed": 90}),
+])
+def test_rc_report_notify_lineage_tracks_source_evidence(ready, path, value):
+    from steps.build_verify import rc_report_notify as N
+
+    orch = Orchestrator(CONFIG, ready, step_defaults={}, as_of=date(2026, 9, 10))
+    before = N.build(orch.context("build_verify", "rc_report_notify")).notification["checkpoint"]
+    container = vars(ready)
+    for key in path[:-1]:
+        container = container[key]
+    container[path[-1]] = value
+
+    after_outcome = N.build(orch.context("build_verify", "rc_report_notify"))
+    if path[:4] == ["pipeline_runs", "rcs", -1, "auth"] or "categories" in path:
+        assert after_outcome.kind == "blocked"
+    else:
+        assert after_outcome.notification["checkpoint"] != before
+
+
+@pytest.mark.parametrize("mrwp_failed,auth_failed,incomplete,recommendation", [
+    (0, False, False, "PROCEED"),
+    (5, False, False, "CONTINUE WITH WARNINGS"),
+    (20, False, False, "STOP / HOLD"),
+    (5, True, False, "STOP / HOLD"),
+    (0, False, True, "WAIT"),
+])
+def test_report_prominent_consolidated_recommendation(
+        ready, mrwp_failed, auth_failed, incomplete, recommendation):
+    from html import unescape
+    model = rc_report.rc_report_model(_context(ready))
+    for run in model["mrwp"].values():
+        run["tests"]["categories"]["ui"].update(
+            total=100, passed=100 - mrwp_failed, failed=mrwp_failed)
+    if auth_failed:
+        model["auth"]["test"]["suites"][AUTH_UI_SUITES[0]].update(
+            present=True, passed=23, failed=6, total=29)
+        model["auth"]["test"] = auth_test(model["auth"]["test"]["suites"])
+    if incomplete:
+        model["mrwp"]["ECS"]["complete"] = False
+    action = rc_report.rc_next_action(model)
+    assert action.startswith(recommendation + " —")
+    gate, auth = rc_report.rc_ui_gate(model), rc_report.auth_report_gate(model)
+    html = rendering.rc_email_html(model, {}, gate, auth, action)
+    plain = rendering.rc_email_plain(model, {}, gate, auth, action)
+    rendered_html = unescape(html)
+    assert action.split(". ", 1)[0] in rendered_html and action.split(". ", 1)[0] in plain
+    assert "NEXT:" in plain and "<strong>Next:</strong>" in html
+    assert "Recommendation:" not in html and "RECOMMENDATION:" not in plain
+    assert html.count("<strong>Next:</strong>") == 1 and plain.count("NEXT:") == 1
+    assert html.index("<strong>Next:</strong>") > html.index("Authenticator ECS")
+    if auth_failed:
+        assert "blocked the quality gate" in action
+        assert not gate["blocking"] and auth["blocking"]
+        assert "Authenticator UI Tests #" in action
+        assert "https://msazure.visualstudio.com/One/_build/results?buildId=" in action
+        assert "auth_ecs" in action and "auth_ecs_ui" in action
+        assert "Cherry%252DPick-to-Android-Release-Instructions.md" in action
+        assert "href='https://msazure.visualstudio.com/One/_build/results?buildId=" in html
+    if mrwp_failed >= 20:
+        assert "MRWP UI action" in action
+        assert "orchestrator_health" in action
+        assert "Broker Cherry-Pick Guide" in action
+    if auth_failed or mrwp_failed >= 20:
+        assert "Override Threshold" in action
+    assert "rc_report_gate" in action or recommendation == "WAIT"
+    assert "Release Console" in action or recommendation == "WAIT"
+    assert "skip --release" not in action
+    assert "No separate RC approval is needed" not in action
+
+
+def test_report_auth_percentages_two_decimals_without_rounding_gate(ready):
+    model = rc_report.rc_report_model(_context(ready))
+    suites = model["auth"]["test"]["suites"]
+    suites[AUTH_UI_SUITES[0]].update(present=True, passed=23, failed=6, total=29)
+    suites[AUTH_UI_SUITES[1]].update(present=True, passed=329, failed=4, total=333)
+
+    def rendered():
+        model["auth"]["test"] = auth_test(suites)
+        gate, auth = rc_report.rc_ui_gate(model), rc_report.auth_report_gate(model)
+        action = rc_report.rc_next_action(model)
+        return (rendering.rc_email_html(model, {}, gate, auth, action),
+                rendering.rc_email_plain(model, {}, gate, auth, action))
+
+    for text in rendered():
+        assert "79.31%" in text and "98.80%" in text
+        assert "79.310344" not in text and "98.798798" not in text
+    # Display rounding cannot turn a sub-threshold result into a pass.
+    suites[AUTH_UI_SUITES[0]].update(passed=89999, failed=10001, total=100000)
+    assert rc_report.auth_report_gate(model)["blocking"]
+    for text in rendered():
+        assert "90.00%" in text and "STOP / HOLD" in text
+    suites[AUTH_UI_SUITES[0]].update(passed=1, failed=0, total=1)
+    for text in rendered():
+        assert "100.00%" in text
+
+
+@pytest.mark.parametrize("path,value", [
+    (("checker", "run_id"), None), (("orchestrator", "run_id"), "None"),
+    (("rc",), None), (("ecs",), None), (("local",), None),
+    (("ecs", "run_id"), "abc"), (("ecs", "run_id"), True),
+    (("ecs", "complete"), False), (("local", "complete"), None),
+    (("ecs", "ran"), 0), (("ecs", "tests"), None),
+    (("ecs", "tests", "count_basis"), None),
+    (("local", "tests", "count_basis"), "result_entries"),
+    (("local", "tests", "categories"), {}),
+    (("ecs", "tests", "categories", "ui", "total"), 0),
+    (("ecs", "tests", "categories", "ui", "passed"), 101),
+    (("ecs", "tests", "categories", "ui", "failed"), -1),
+    (("ecs", "tests", "categories", "ui", "total"), "100"),
+    (("auth",), None), (("auth", "build", "rc"), 2),
+    (("auth", "build", "result"), None), (("auth", "build", "complete"), False),
+    (("auth", "test"), None), (("auth", "test", "complete"), False),
+    (("auth", "test", "run_id"), None), (("auth", "test", "suites"), None),
+])
+def test_builder_and_recorder_refuse_missing_evidence(ready, tmp_path, path, value):
+    from steps.build_verify import rc_report_notify
+    container = ready.pipeline_runs if path[0] in ("checker", "orchestrator") else ready.pipeline_runs["rcs"][-1]
+    for key in path[:-1]:
+        container = container[key]
+    container[path[-1]] = value
+    assert _invoke(rc_report_notify.build, ready).kind == "blocked"
+
+
+def test_missing_provider_and_zero_ui_never_gate_clean():
+    for model in ({}, {"mrwp": {"ECS": {"tests": {"categories": {"ui": {
+            "total": 100, "passed": 100, "failed": 0}}}}}}):
+        gate, auth = rc_report.rc_ui_gate(model), rc_report.auth_report_gate(model)
+        assert gate["blocking"]
+        assert auth["blocking"]
+        html = rendering.rc_email_html(model, {}, gate, auth, rc_report.rc_next_action(model))
+        assert "MRWP ECS: evidence unavailable" in html or "MRWP Local: evidence unavailable" in html
+        assert "RC verified" not in html
+
+
+def test_reconciled_counts_hold_at_84_5_and_missing_auth_still_prevents_report(ready, tmp_path):
+    from steps.build_verify import rc_report_notify
+    _seed_rc_pipeline(ready, {"passed": 168, "total": 204, "failed": 36},
+                      {"passed": 137, "total": 157, "failed": 20})
+    current = ready.pipeline_runs["rcs"][-1]
+    assert rc_report.rc_ui_gate(rc_report.rc_report_model(_context(ready)))["pass_pct"] == 84.5
+    assert _invoke(rc_report_notify.build, ready).kind == "needs_skill"
+    assert rc_report.rc_ui_gate(rc_report.rc_report_model(_context(ready)))["blocking"]
+    current.pop("auth")
+    assert _invoke(rc_report_notify.build, ready).kind == "blocked"
+
+
+@pytest.mark.parametrize("failure", ["build", "suite", "absent-suite", "empty-suite"])
+def test_evaluated_auth_failures_reportable_when_prerequisites_settled(ready, failure):
+    from steps.build_verify import rc_report_notify
+    auth = ready.pipeline_runs["rcs"][-1]["auth"]
+    suite = auth["test"]["suites"][AUTH_UI_SUITES[0]]
+    if failure == "build":
+        auth["build"]["result"], auth["test"] = "failed", None
+    elif failure == "suite":
+        suite.update(passed=10, failed=90, total=100, pct=100)
+    elif failure == "absent-suite":
+        suite.update(present=False, passed=0, failed=0, total=0, pct=None)
+    else:
+        suite.update(passed=0, failed=0, total=0, pct=None)
+    if failure != "build":
+        auth["test"] = auth_test(auth["test"]["suites"])
+    auth["verdict"] = "clean"
+    model = rc_report.rc_report_model(_context(ready))
+    assert rc_report.report_readiness(model)["ready"]
+    assert rc_report.auth_report_gate(model)["blocking"]
+    out = _invoke(rc_report_notify.build, ready)
+    assert out.kind == "needs_skill" and out.tool == "workiq_send_email"
+    assert "HOLD" in out.payload["subject"] and "STOP / HOLD" in out.payload["body"]
+    assert "RC verified" not in out.payload["subject"]
+
+
+def test_gate_uses_unrounded_counts(ready):
+    model = rc_report.rc_report_model(_context(ready))
+    for key in ("ECS", "Local"):
+        model["mrwp"][key]["tests"]["categories"]["ui"] = {
+            "total": 2000, "passed": 1799, "failed": 201}
+    assert rc_report.rc_ui_gate(model)["blocking"]
+    for key in ("ECS", "Local"):
+        model["mrwp"][key]["tests"]["categories"]["ui"] = {
+            "total": 20000, "passed": 19999, "failed": 1}
+    assert rc_report.rc_ui_gate(model)["verdict"] == "warn"
+
+
+def test_cli_dispatch_and_recorder_cannot_bypass_predecessors(ready, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(mocks, "load_step_defaults", lambda *a, **k: {})
+    ready.steps.pop("build_verify.auth_ecs")
+    C.save_state(ready, str(tmp_path), ready.release_id)
+    base = ["--config", CONFIG, "--runs-root", str(tmp_path)]
+    before = copy.deepcopy(stored_vars(C.load_state(str(tmp_path), ready.release_id)))
+    assert cli.main(base + ["step-action", "--release", ready.release_id,
+                            "--phase", "build_verify", "--step", "rc_report_notify"]) == 0
+    assert json.loads(capsys.readouterr().out)["kind"] == "blocked"
+    assert stored_vars(C.load_state(str(tmp_path), ready.release_id)) == before
+
+
+def test_skipping_prerequisite_does_not_fabricate_evidence(ready, tmp_path):
+    from steps.build_verify import rc_report_notify
+    ready.set_step("build_verify", "auth_ecs", StepState(status="skipped", by="human"))
+    ready.pipeline_runs["rcs"][-1].pop("auth")
+    orch = Orchestrator(CONFIG, ready, step_defaults={})
+    assert orch.step_action_guard("build_verify", "rc_report_notify") is None
+    assert _invoke(rc_report_notify.build, ready).kind == "blocked"
+
+
+def test_new_partial_rc_cannot_reuse_previous_complete_rc(ready):
+    from steps.build_verify import rc_report_notify
+    old = copy.deepcopy(K.latest_rc(_context(ready)))
+    _pipeline(K.stash_mrwp, ready, "ECS", {**old["ecs"], "run_id": "99999"}, rc=2)
+    assert rc_report.rc_report_model(_context(ready))["rc"] == 2
+    assert not rc_report.report_readiness(rc_report.rc_report_model(_context(ready)))["ready"]
+    assert _invoke(rc_report_notify.build, ready).kind == "blocked"
+
+
+def test_auth_inflight_test_is_not_captured():
+    st, orch = _bv_state({
+        "build_verify.auth_ecs": {
+            "auth_build": {"build_id": 123, "rc": 1, "status": "completed", "result": "succeeded"},
+        },
+        "build_verify.auth_ecs_ui": {
+            "test_build": 124, "test_status": "inProgress", "suites": {},
+        },
+    })
+    assert _bv_build(orch, st, "auth_ecs")["kind"] == "done"
+    assert _bv_build(orch, st, "auth_ecs_ui")["kind"] == "in_progress"
+    assert not K.latest_rc(_context(st)).get("auth", {}).get("test")
+
+
+def test_mrwp_missing_summary_retries_instead_of_finishing():
+    st, orch = _bv_state({"build_verify.mrwp_ecs": {
+        "mrwp_id": 123, "stages": [{"name": "UI", "state": "completed", "result": "succeeded"}],
+        "tests": None}})
+    assert _bv_build(orch, st, "mrwp_ecs")["kind"] == "blocked"
+
+
+def test_mrwp_failure_fetch_error_persists_and_prevents_complete_report(
+        ready, tmp_path, monkeypatch):
+    from tools import pipelines as P
+    from steps.build_verify import _mrwp
+    from tests import _fixtures as mockctx
+    monkeypatch.setattr(P, "get_test_summary", lambda *a, **k: (False, None, "result page offline"))
+    def no_refetch(*a, **k):
+        raise AssertionError("Must reuse single summary acquisition")
+    monkeypatch.setattr(P, "get_failed_tests", no_refetch)
+    injected = {"mrwp_id": "1678863", "rc": 1,
+                "stages": [{"name": "UI", "state": "completed", "result": "failed"}]}
+    with mockctx.active(injected):
+        outcome = _invoke(mrwp_ecs.build, ready)
+    assert outcome.kind == "blocked"
+    assert K.latest_rc(_context(ready))["ecs"]["failed_suites"] is None
+    assert K.latest_rc(_context(ready))["ecs"]["tests_error"] == "result page offline"
+    args = args_for(tmp_path, ready)
+    saved = C.load_state(str(tmp_path), ready.release_id)
+    model = rc_report.rc_report_model(_context(saved))
+    assert not rc_report.report_readiness(model)["ready"]
+    assert any("result page offline" in p for p in model["problems"])
+    gate, auth = rc_report.rc_ui_gate(model), rc_report.auth_report_gate(model)
+    assert gate["verdict"] == "unavailable"
+    for text in (RR._format(model), rendering.rc_email_html(model, {}, gate, auth, ""),
+                 rendering.rc_email_plain(model, {}, gate, auth, "")):
+        assert "result page offline" in text and "unavailable" in text
+        assert "pipeline aborted" not in text.lower()
+    from tests._mrwp_evidence import snapshot, PROD
+    # Build captured evidence before replacing the acquisition function under test.
+    from tools.pipelines.tests_results import get_test_summary
+    monkeypatch.setattr(P, "get_test_summary", get_test_summary)
+    summary = snapshot(1678863, {PROD: [("failed", "Failed"), ("failed", "Failed")] +
+                               [(f"passed_{i}", "Passed") for i in range(99)]})["tests"]
+    suites = summary["failed_suites"]
+    monkeypatch.setattr(P, "get_test_summary", lambda *a, **k: (True, summary, ""))
+    with mockctx.active(injected):
+        assert _invoke(mrwp_ecs.build, ready).kind == "done"
+    assert K.latest_rc(_context(ready))["ecs"]["tests_error"] is None
+    assert rc_report.report_readiness(rc_report.rc_report_model(_context(ready)))["ready"]
+    args_for(tmp_path, ready)
+    saved = C.load_state(str(tmp_path), ready.release_id)
+    assert K.latest_rc(_context(saved))["ecs"]["failed_suites"] == suites
+    assert K.latest_rc(_context(saved))["ecs"]["tests"] == summary
+
+
+def test_mrwp_summary_page_error_is_explicit(ready, monkeypatch):
+    from tools import pipelines as P
+    from steps.build_verify import _mrwp
+    from tests import _fixtures as mockctx
+    monkeypatch.setattr(P, "get_test_summary", lambda *a, **k: (False, None, "run page offline"))
+    with mockctx.active({"mrwp_id": "1678863", "rc": 1,
+                         "stages": [{"name": "UI", "state": "completed", "result": "failed"}]}):
+        outcome = _invoke(mrwp_ecs.build, ready)
+    assert outcome.kind == "blocked" and "run page offline" in outcome.reason
+    model = rc_report.rc_report_model(_context(ready))
+    assert any("run page offline" in p for p in model["problems"])
+    assert not rc_report.report_readiness(model)["ready"]
+    assert "Test summary unavailable: run page offline" in RR._format(model)
+
+
+@pytest.mark.parametrize("error", ["run page offline", "result page offline"])
+def test_diagnostic_failure_is_explicit_without_replacing_verified_evidence(
+        ready, tmp_path, monkeypatch, error):
+    from tools import pipelines as P
+    monkeypatch.setattr(P, "find_checker_runs", lambda *a, **k: (True, [{"id": 1}], ""))
+    monkeypatch.setattr(P, "get_timeline", lambda *a, **k: (
+        True, [{"type": "Job", "name": "Trigger Monthly Release", "result": "succeeded"}], ""))
+    monkeypatch.setattr(P, "find_orchestrator_run", lambda *a, **k: (True, {"id": 2}, ""))
+    monkeypatch.setattr(P, "get_stages", lambda *a, **k: (
+        True, [{"name": "UI", "state": "completed", "result": "succeeded"}], ""))
+    monkeypatch.setattr(P, "mrwp_run_ids", lambda *a, **k: (
+        True, {"ECS": 3, "Local": 4, "rc": 1}, "", "tags"))
+    monkeypatch.setattr(P, "get_test_summary", lambda *a, **k: (False, None, error))
+    def no_refetch(*a, **k):
+        raise AssertionError("Must reuse single summary acquisition")
+    monkeypatch.setattr(P, "get_failed_tests", no_refetch)
+    model = P.release_report("O", "P", ready.release_id)
+    assert model["mrwp"]["ECS"]["tests_error"] == error
+    assert any("test summary unavailable" in p for p in model["problems"])
+    args_for(tmp_path, ready)
+    before = copy.deepcopy(ready.pipeline_runs)
+    assert error in RR._format(model)
+    saved = C.load_state(str(tmp_path), ready.release_id)
+    assert saved.pipeline_runs == before
+    assert rc_report.report_readiness(rc_report.rc_report_model(_context(saved)))["ready"]
+
+
+def test_capture_dependencies_hold_both_independent_children(ready):
+    orch = Orchestrator(CONFIG, ready, step_defaults={})
+    # Reopening `mrwp_ecs` invalidates `auth_ecs` -> `telemetry_verify` -> `rc_report_notify`.
+    assert orch.reopen("build_verify", "mrwp_ecs", "Recapture current ECS RC").changed
+    assert orch.external_pending_steps() == []
+    assert orch.step_action_guard("build_verify", "rc_report_notify").kind == "blocked"
+    # Reopening `mrwp_local` as well ensures `rc_report_notify` requires `mrwp_local`, `auth_ecs`, AND `telemetry_verify`.
+    assert orch.reopen("build_verify", "mrwp_local", "Recapture current Local RC").changed
+    orch.skip_step("build_verify", "mrwp_ecs", "Verified externally")
+    assert orch.external_pending_steps() == []
+    orch.skip_step("build_verify", "auth_ecs", "Verified externally")
+    # `auth_ecs` is done -> `auth_ecs_ui` and `telemetry_verify` (`auto`) unblock alongside `mrwp_local`, while `rc_report_notify` waits!
+    assert [c.step.id for c in orch.scheduling().runnable] == ["mrwp_local", "auth_ecs_ui", "telemetry_verify"]
+    assert orch.step_action_guard("build_verify", "rc_report_notify").kind == "blocked"
+    orch.skip_step("build_verify", "auth_ecs_ui", "Verified externally")
+    orch.skip_step("build_verify", "mrwp_local", "Verified externally")
+    assert [c.step.id for c in orch.scheduling().runnable] == ["telemetry_verify"]
+    orch.skip_step("build_verify", "telemetry_verify", "Owner override")
+    assert [c.step.id for c in orch.scheduling().runnable] == ["rc_report_generate"]
+    orch.skip_step("build_verify", "rc_report_generate", "Owner override")
+    assert orch.external_pending_steps() == ["rc_report_notify"]
+
+
+def test_phase_zero_parallel_uses_only_explicit_dependencies(ready):
+    ready.steps = {}
+    orch = Orchestrator(CONFIG, ready, as_of=date(2026, 9, 10),
+                        step_defaults={"preflight.flight_reminder": {"outcome": "done"}})
+    phase = orch.config["phases"][0]
+    assert phase["execution"] == "parallel"
+    assert "flight_reminder" not in orch.external_pending_steps()
+    assert orch.step_action_guard("preflight", "flight_reminder") is None
+    orch.step_once()
+    assert ready.is_done("preflight", "flight_reminder")
+    assert not ready.is_done("preflight", "notice")
+    ready.set_step("preflight", "flight_reminder", StepState())
+    step = next(s for s in phase["steps"] if s["id"] == "flight_reminder")
+    step["depends_on"] = ["notice"]
+    adopt_test_revision(orch)
+    assert "flight_reminder" not in orch.external_pending_steps()
+    assert orch.step_action_guard("preflight", "flight_reminder").kind == "blocked"
+    orch.skip_step("preflight", "notice", "Owner override")
+    assert orch.step_action_guard("preflight", "flight_reminder") is None
+
+
+def test_sequential_engine_respects_explicit_dependencies_and_mocks(ready):
+    ready.steps.pop("build_verify.telemetry_verify")
+    orch = Orchestrator(CONFIG, ready, step_defaults={"build_verify.telemetry_verify": {"outcome": "done"}})
+    phase = next(p for p in orch.config["phases"] if p["id"] == "build_verify")
+    phase["execution"] = "sequential"
+    telemetry = next(s for s in phase["steps"] if s["id"] == "telemetry_verify")
+    assert "rc_report_notify" not in orch.external_pending_steps()
+    telemetry["depends_on"] = ["rc_report_notify"]
+    with pytest.raises(WorkflowConfigError, match="cannot depend on later step"):
+        orch.step_once()
+    assert not ready.is_done("build_verify", "telemetry_verify")
+    telemetry.pop("depends_on", None)
+    seeded = dict(ready.steps)
+    adopt_test_revision(orch)
+    ready.steps = seeded
+    orch.step_once()
+    assert ready.is_done("build_verify", "telemetry_verify")
+    assert orch.step_action_guard("build_verify", "rc_report_notify") is None

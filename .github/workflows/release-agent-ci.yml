@@ -1,0 +1,56 @@
+name: Release Agent CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - 'release-agent/**'
+      - '.github/workflows/release-agent-ci.yml'
+  push:
+    branches: [dev, main]
+    paths:
+      - 'release-agent/**'
+      - '.github/workflows/release-agent-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: Pytest & Contract Guardrails (Windows / Python 3.12)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: release-agent
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install hermetic pinned runtime & test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.lock
+
+      - name: Run full release-agent validation suite
+        run: python -m pytest --validation-suite=full -n auto -q
+
+  console-test:
+    name: Release Console PWA Tests (Windows / Node 22)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: release-agent/console
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Run zero-dependency Console & Release Bridge tests
+        run: node --test test/*.test.mjs
+

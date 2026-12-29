@@ -19,6 +19,7 @@ The **android-complete** repository contains multiple sub-repositories as separa
 * **Common** - Shared utilities, helpers, and IPC logic
 * **OneAuth** - Library owned by another team (consumed by 1P apps like Teams, Outlook)
 * **1ES-Pipelines** - Production CI/CD pipeline YAML (releases, hotfixes, validation, publishing)
+* **release-agent** - Python-driven monthly Android Release Orchestrator + local-first Release Console PWA (`Phases 0–7`, `release-agent/console/`, Copilot Agency MCP integration, Google Play Console Key Vault monitoring, and `/release-orchestrator` skill — read `release-agent/AGENTS.md` first when working on it)
 
 **Important:** When asked a question, **always search across ALL repositories** to provide comprehensive answers. Code may be duplicated or shared across these sub-repos.
 
@@ -52,17 +53,7 @@ Client App
 - **Common Module:** Contains all IPC (Inter-Process Communication) logic. MSAL/OneAuth use Common layer to send requests to Broker over IPC
 - **Broker Module:** Handles the actual authentication logic, communicates with eSTS, and returns tokens
 
-### 1.3 Android DRI MCP Server
-
-The `android-dri-search` MCP server provides tools for querying past incidents, TSGs, and DRI knowledge:
-
-| Tool | Purpose |
-|------|---------|
-| `mcp_android-dri-s_get_incident` | Fetch a specific IcM incident by ID |
-| `mcp_android-dri-s_batch_search` | Run multiple ICM and/or TSG searches in parallel |
-| `mcp_android-dri-s_search_tsgs` | Search troubleshooting guides (single query) |
-
-The server is configured in `.vscode/mcp.json` as `android-dri-search`. Authentication is automatic via Entra ID OAuth — you must be a member of the **Android Auth Client SDK** security group. See `android_dri_mcp_server/deployment-and-connection-guide.md` for details.
+### 1.3 Incident Investigation
 
 > **For incident investigations:** Use the `incident-investigator` skill (located at `.github/skills/incident-investigator/SKILL.md`) which provides a comprehensive workflow for IcM/customer-reported issues.
 
@@ -153,6 +144,8 @@ For complex investigation tasks, use these skills (read the skill file for detai
 | **s360-reporter** | `.github/skills/s360-reporter/SKILL.md` | "S360 report", "generate S360 report", "weekly S360", "S360 status", "what are our S360 items" |
 | **copilot-review-analyst** | `.github/skills/copilot-review-analyst/SKILL.md` | "analyze Copilot reviews", "Copilot review effectiveness", "review analysis report", "how helpful are Copilot reviews" |
 | **oncall-weekly-telemetry-report** | `.github/skills/oncall-weekly-telemetry-report/SKILL.md` | "produce the OCE report", "weekly on-call report", "WoW telemetry report", "weekly broker health report", "generate this week's on-call summary" |
+| **release-monitoring-report** | `.github/skills/release-monitoring-report/SKILL.md` | "monitor this release", "release health report", "is this release safe to widen", version-over-version Kusto + App Center + Play Console Vitals |
+| **release-agent** *(orchestrator)* | `release-agent/AGENTS.md` & `release-agent/skill/SKILL.md` | Monthly Android release orchestration (`Phases 0–7`), `/release-agent`, `orchestrator.cli`, readiness gate, Bug Bash, and Play Store staged rollout |
 | **support-wiki-tsg-author** | `.github/skills/support-wiki-tsg-author/SKILL.md` | "get Support Wiki access", "find the support TSG", "write or update a troubleshooting guide", "create a Support Wiki PR" |
 
 ## 13. Azure DevOps Integration
