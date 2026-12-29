@@ -26,6 +26,16 @@ legacy `azure-pipelines/` folder with production `1ES-Pipelines/`.
 
 - Each PBI targets exactly one repository. A repository may have multiple PBIs;
   never combine unrelated changes just to produce one item per repository.
+- **Vertical flight-aligned slicing (anti-over-slicing):** Slice by shippable
+  vertical capability, independent flight, or repository boundary — never by
+  horizontal technical layer. Keep each flight/feature-flag declaration, its
+  consuming logic, telemetry, tightly coupled UI fixes, and Tier 1/Tier 2 tests
+  together in the same vertical PBI/PR. Explicitly forbid standalone dead
+  flag-declaration PBIs, telemetry-only PBIs, and artificial horizontal layer
+  splits (for example separating flags vs. use-cases vs. ViewModel vs. UI/tests
+  across separate PBIs). For single-repo features, default to **1 implementation
+  PBI per independent flight** (or 1–2 cohesive vertical PBIs) plus the
+  mandatory pre-mortem PBI.
 - Right-size work for a coding session while keeping coherent behavior and tests
   together. Do not omit necessary files to satisfy an arbitrary line-count cap.
 - Cover every approved requirement with its exact ID. Preserve constraints and

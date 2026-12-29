@@ -518,3 +518,125 @@ test("runtimeFingerprint and fileEvidence produce deterministic SHA-256 digests 
         f.cleanup();
     }
 });
+
+test("request_revision for stage plan accepts current planning_attempt after NO-GO and rejects superseded or wrong-design attempts", async () => {
+    const f = transportFixture();
+    try {
+        f.app.lifecycle.configure(teamConfig(), actor);
+        const feature = f.app.execute({ kind: "create_feature", requestId: "plan-attempt-rev-1", input: requirements() }, actor);
+        f.app.execute(
+            { kind: "approve_requirements", featureId: feature.id, expectedRevision: feature.current.id },
+            actor,
+            { granted: true, revisionId: feature.current.id, actor },
+        );
+
+        const design1 = f.app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "GO to Planning",
+            spec: "# Design v1",
+        });
+        f.app.lifecycle.decide(feature.id, "design", f.app.lifecycle.gate(feature.id, "design").scopeHash, true, actor);
+
+        // Neither plan nor planning_attempt exists yet -> stale_artifact.
+        assertFactoryError(
+            () => prepare(f.app, { kind: "request_revision", featureId: feature.id, stage: "plan", expectedArtifactId: "missing", feedback: "Slice into 3 PBIs." }),
+            "stale_artifact",
+        );
+
+        // First failed planning_attempt -> accepted by prepare + dispatch.
+        const attempt1 = f.app.lifecycle.store.artifact(feature.id, "planning_attempt", feature.current.id, {
+            recommendation: "NO-GO",
+            reviewHistory: [{ attempt: 0, review: { pass: false, findings: ["Over-sliced"] } }],
+        }, design1.id);
+        assert.equal(f.app.lifecycle.store.view(feature.id).currentArtifacts.planningAttempt, attempt1.id);
+
+        const revAttempt1 = {
+            kind: "request_revision",
+            featureId: feature.id,
+            stage: "plan",
+            expectedArtifactId: attempt1.id,
+            feedback: "Consolidate into 3 PBIs.",
+        };
+        const prep1 = prepare(f.app, revAttempt1);
+        assert.ok(prep1.consentKey);
+        await dispatch(f.app, revAttempt1, actor, { granted: true, revisionId: prep1.consentKey!, actor });
+        assert.equal(f.app.lifecycle.store.state(feature.id).feedback.filter((entry) => entry.stage === "plan").length, 1);
+
+        // Second planning_attempt supersedes attempt1 -> attempt1 rejected, attempt2 accepted.
+        const attempt2 = f.app.lifecycle.store.artifact(feature.id, "planning_attempt", feature.current.id, {
+            recommendation: "NO-GO",
+            reviewHistory: [{ attempt: 0, review: { pass: false, findings: ["Missing test"] } }],
+        }, design1.id);
+        assertFactoryError(() => prepare(f.app, revAttempt1), "stale_artifact");
+        const prep2 = prepare(f.app, { ...revAttempt1, expectedArtifactId: attempt2.id, feedback: "Add unit test path." });
+        assert.ok(prep2.consentKey);
+
+        // A passing plan saved after attempt2 supersedes attempt2 -> attempt2 rejected, plan1 accepted.
+        const plan1 = f.app.lifecycle.store.artifact(feature.id, "plan", feature.current.id, {
+            summary: "Passing plan",
+            items: [{
+                id: "PBI-1",
+                title: "Vertical slice",
+                repository: "common",
+                description: "Self-contained slice.",
+                requirementIds: ["R1"],
+                acceptanceCriteria: ["Existing clients keep the current response shape."],
+                dependsOn: [],
+                files: ["A.kt"],
+                tests: ["ATest.kt"],
+            }],
+            blockingUnknowns: [],
+        }, design1.id);
+        assert.equal(f.app.lifecycle.store.view(feature.id).currentArtifacts.planningAttempt, undefined);
+        assertFactoryError(
+            () => prepare(f.app, { ...revAttempt1, expectedArtifactId: attempt2.id }),
+            "stale_artifact",
+        );
+
+        const revPlan1 = {
+            kind: "request_revision",
+            featureId: feature.id,
+            stage: "plan",
+            expectedArtifactId: plan1.id,
+            feedback: "Adjust PBI-1 tests.",
+        };
+        const prepPlan1 = prepare(f.app, revPlan1);
+        await dispatch(f.app, revPlan1, actor, { granted: true, revisionId: prepPlan1.consentKey!, actor });
+
+        // After plan1 revision bumps generation (latest("plan") is now null), older attempt2 must stay superseded.
+        assert.equal(f.app.lifecycle.store.latest(feature.id, "plan"), null);
+        assert.equal(f.app.lifecycle.store.latest(feature.id, "planning_attempt"), null);
+        assertFactoryError(
+            () => prepare(f.app, { ...revAttempt1, expectedArtifactId: attempt2.id }),
+            "stale_artifact",
+        );
+
+        // A new planning_attempt after plan1 is accepted, until design itself is revised.
+        const attempt3 = f.app.lifecycle.store.artifact(feature.id, "planning_attempt", feature.current.id, {
+            recommendation: "NO-GO",
+            reviewHistory: [{ attempt: 0, review: { pass: false, findings: ["Retry finding"] } }],
+        }, design1.id);
+        assert.ok(prepare(f.app, { ...revAttempt1, expectedArtifactId: attempt3.id }).consentKey);
+
+        // Revising design invalidates attempt3 (parentId points to design1, not design2).
+        const designRev = {
+            kind: "request_revision",
+            featureId: feature.id,
+            stage: "design",
+            expectedArtifactId: design1.id,
+            feedback: "Revise design.",
+        };
+        const prepDesignRev = prepare(f.app, designRev);
+        await dispatch(f.app, designRev, actor, { granted: true, revisionId: prepDesignRev.consentKey!, actor });
+        f.app.lifecycle.store.artifact(feature.id, "design", feature.current.id, {
+            recommendation: "GO to Planning",
+            spec: "# Design v2",
+        });
+        assert.equal(f.app.lifecycle.store.latest(feature.id, "planning_attempt"), null);
+        assertFactoryError(
+            () => prepare(f.app, { ...revAttempt1, expectedArtifactId: attempt3.id }),
+            "stale_artifact",
+        );
+    } finally {
+        f.cleanup();
+    }
+});

@@ -18,6 +18,14 @@ tests, and an acyclic dependency graph.
 
 ## Mandatory Planning Contracts
 
+- **Vertical flight-aligned slicing**: Slice by shippable vertical capability,
+  independent flight, or repository boundary. Keep each flight declaration, its
+  consuming logic, telemetry, tightly coupled UI fixes, and Tier 1/Tier 2 tests
+  in the same vertical PBI/PR. Never create standalone dead flag-declaration
+  PBIs, telemetry-only PBIs, or artificial horizontal layer splits (flags vs.
+  use-cases vs. ViewModel vs. UI/tests). For single-repo features, default to 1
+  implementation PBI per independent flight (or 1–2 cohesive vertical PBIs) plus
+  the mandatory pre-mortem PBI.
 - **Dedicated pre-mortem child PBI**: Include a dedicated design-linked
   pre-mortem authoring/review child PBI for every feature, including non-runtime
   features; propose reuse of a suitable existing item rather than duplicating it.
