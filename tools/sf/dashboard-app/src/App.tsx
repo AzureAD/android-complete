@@ -47,7 +47,7 @@ import { defaultStageTab, UnifiedFeatureView } from "./views/UnifiedFeatureView"
 import { WorktreesView } from "./views/WorktreesView";
 
 const INTERESTING_ARTIFACT_RE =
-    /^(review-brief\.md|design\.md|evidence\.md|plan\.md|pr-preview\.md|task\.md|diff-r\d+\.patch|watch-\d+\.md)$/i;
+    /^(retirement-note\.md|review-brief\.md|design\.md|evidence\.md|plan\.md|pr-preview(?:-[a-z0-9-]+)?\.md|task\.md|diff-(?:[a-z0-9-]+-)?r\d+\.patch|watch-\d+\.md)$/i;
 
 function readSavedNumber(key: string, fallback: number, min: number, max: number): number {
     try {

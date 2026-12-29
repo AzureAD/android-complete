@@ -150,7 +150,9 @@ export function RunExplorer({
               ? "waves"
               : run.workflow === "sf-code"
                 ? "diff"
-                : "iterations";
+                : run.workflow === "sf-retire"
+                  ? "retire-note"
+                  : "iterations";
 
     const [subTab, setSubTab] = useState<string>(defaultTab);
     const [highlightPbi, setHighlightPbi] = useState<string | null>(null);
@@ -212,7 +214,16 @@ export function RunExplorer({
                       { id: "task", label: "Task Spec" },
                       { id: "timeline", label: "Phase Events" },
                   ]
-                : [
+                : run.workflow === "sf-retire"
+                  ? [
+                        { id: "retire-note", label: "Retirement Note" },
+                        { id: "diff", label: "Code Diff" },
+                        { id: "reviews", label: "Independent Review", count: detail?.reviewRounds?.length || 0 },
+                        { id: "transcripts", label: "Agent Transcripts", count: subagents || undefined },
+                        { id: "preview", label: "PR Preview" },
+                        { id: "timeline", label: "Phase Events" },
+                    ]
+                  : [
                       {
                           id: "iterations",
                           label: "Watch Iterations",
@@ -230,10 +241,16 @@ export function RunExplorer({
 
     const latestDiffName = (detail?.artifacts || [])
         .map((a) => a.name)
-        .filter((n) => /^diff-r\d+\.patch$/i.test(n))
+        .filter((n) => /^diff-(?:[a-z0-9-]+-)?r\d+\.patch$/i.test(n))
         .sort()
         .reverse()[0];
     const latestDiff = latestDiffName ? artifacts[latestDiffName] || "" : "";
+
+    const latestPreviewName = (detail?.artifacts || [])
+        .map((a) => a.name)
+        .filter((n) => /^pr-preview(?:-[a-z0-9-]+)?\.md$/i.test(n))
+        .sort()[0];
+    const latestPreview = latestPreviewName ? artifacts[latestPreviewName] || "" : "";
 
     const watchFiles = (detail?.artifacts || [])
         .map((a) => a.name)
@@ -428,6 +445,10 @@ export function RunExplorer({
                         runId={run.id}
                         onAsk={(pinned, rid) => onAsk(pinned, rid)}
                     />
+                ) : subTab === "retire-note" ? (
+                    <div className="sf-card rounded-xl p-6">
+                        <MarkdownView markdown={artifacts["retirement-note.md"] || "_No retirement-note.md saved._"} />
+                    </div>
                 ) : subTab === "brief" ? (
                     <div className="sf-card rounded-xl p-6">
                         <MarkdownView markdown={artifacts["review-brief.md"] || "_No review-brief.md saved._"} />
@@ -588,7 +609,7 @@ export function RunExplorer({
                     <DiffViewer patch={latestDiff} />
                 ) : subTab === "preview" ? (
                     <div className="sf-card rounded-xl p-6">
-                        <MarkdownView markdown={artifacts["pr-preview.md"] || "_No pr-preview.md saved._"} />
+                        <MarkdownView markdown={latestPreview || "_No pr-preview.md saved._"} />
                     </div>
                 ) : subTab === "task" ? (
                     <div className="sf-card rounded-xl p-6">

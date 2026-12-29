@@ -29,6 +29,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
     const { SF_PLAN_META, runSfPlan } = await import("../../../tools/sf/workflows/sf-plan.ts");
     const { SF_CODE_META, runSfCode } = await import("../../../tools/sf/workflows/sf-code.ts");
     const { SF_WATCH_META, runSfWatch } = await import("../../../tools/sf/workflows/sf-watch.ts");
+    const { SF_RETIRE_META, runSfRetire } = await import("../../../tools/sf/workflows/sf-retire.ts");
 
     let session;
     const getConfig = () => loadConfig(process.env.SF_WORKSPACE || process.cwd());
@@ -53,6 +54,11 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
         run: async (ctx) => runSfWatch(ctx, { config: getConfig() }),
     });
 
+    const sfRetireWorkflow = defineWorkflow({
+        meta: SF_RETIRE_META,
+        run: async (ctx) => runSfRetire(ctx, { config: getConfig() }),
+    });
+
     const commands = [
         {
             name: "sf",
@@ -62,7 +68,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                     prompt:
                         `The user invoked /sf with arguments:\n${context.args || "(none)"}\n\n` +
                         "Call `sf_feature` with the ADO Feature ID (and `sf_status` for local runs) to inspect live external state across ADO, AuthLibrariesApiReview, and code PRs. " +
-                        "Summarize the derived stage (`needs-design`, `design-in-review`, `needs-plan`, `ready-to-code`, `watching-prs`, or `complete`) and recommend or launch the exact next native Dynamic Workflow (`sf-design`, `sf-plan`, `sf-code`, or `sf-watch`). " +
+                        "Summarize the derived stage (`needs-design`, `design-in-review`, `needs-plan`, `ready-to-code`, `watching-prs`, or `complete`) and recommend or launch the exact next native Dynamic Workflow (`sf-design`, `sf-plan`, `sf-code`, `sf-watch`, or `sf-retire` for mechanical flight retirements). " +
                         "Works cleanly for teammate handoffs with zero local lock state.",
                 });
             },
@@ -115,6 +121,19 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                         `The user invoked /sf-watch with arguments:\n${context.args || "(none)"}\n\n` +
                         "Run the `sf-watch` Dynamic Workflow via `run_dynamic_workflow` (name: \"sf-watch\", args: { prUrl: ... }). " +
                         "Never merge or approve a PR automatically.",
+                });
+            },
+        },
+        {
+            name: "sf-retire",
+            description: "Fast-path mechanical flight retirement: short retirement note, fail-closed exception guard, human note approval, worktree removal + review, and PR publication.",
+            handler: async (context) => {
+                await session.send({
+                    prompt:
+                        `The user invoked /sf-retire with arguments:\n${context.args || "(none)"}\n\n` +
+                        "Run the `sf-retire` Dynamic Workflow via `run_dynamic_workflow` (name: \"sf-retire\"). " +
+                        "Pass structured `args` (`flight`, `flights`, `repository`, `featureId`, `pbiId`, `prompt`, `publishMode`, `requireNoteApproval`, etc.). " +
+                        "Do not invent workflow limit overrides unless the user requested a ceiling. Never auto-merge PRs or bypass the retirement-note approval pause.",
                 });
             },
         },
@@ -192,7 +211,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                         const limit = typeof args.limit === "number" ? args.limit : 20;
                         return JSON.stringify({
                             ready: true,
-                            workflows: [SF_DESIGN_META.name, SF_PLAN_META.name, SF_CODE_META.name, SF_WATCH_META.name],
+                            workflows: [SF_DESIGN_META.name, SF_PLAN_META.name, SF_CODE_META.name, SF_WATCH_META.name, SF_RETIRE_META.name],
                             dbPath: cfg.dbPath,
                             runs: store.listRuns({ limit }),
                         });
@@ -224,6 +243,6 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
             },
         ],
         commands,
-        workflows: [sfDesignWorkflow, sfPlanWorkflow, sfCodeWorkflow, sfWatchWorkflow],
+        workflows: [sfDesignWorkflow, sfPlanWorkflow, sfCodeWorkflow, sfWatchWorkflow, sfRetireWorkflow],
     });
 }

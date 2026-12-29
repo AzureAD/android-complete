@@ -178,7 +178,7 @@ function deriveRunDisplayTitle(run: RunRecord, artifacts: Array<{ name: string }
             if (meta.title?.trim()) return meta.title.trim();
         } catch { /* ignore */ }
     }
-    for (const candidate of ["design.md", "plan.md", "task.md", "requirements.md", "pr-preview.md"]) {
+    for (const candidate of ["retirement-note.md", "design.md", "plan.md", "task.md", "requirements.md", "pr-preview.md"]) {
         const h1 = extractHeadingFromText(readText(candidate));
         if (h1) return h1;
     }
@@ -350,7 +350,7 @@ export function groupRunsIntoFeatures(runs: readonly EnrichedRunSummary[]): Feat
         else buckets.set(root, [r]);
     });
 
-    const workflowPriority: WorkflowKind[] = ["sf-watch", "sf-code", "sf-plan", "sf-design"];
+    const workflowPriority: WorkflowKind[] = ["sf-watch", "sf-code", "sf-retire", "sf-plan", "sf-design"];
     const groups: FeatureGroupSummary[] = [];
 
     for (const [root, items] of buckets.entries()) {
@@ -359,6 +359,7 @@ export function groupRunsIntoFeatures(runs: readonly EnrichedRunSummary[]): Feat
             "sf-plan": [],
             "sf-code": [],
             "sf-watch": [],
+            "sf-retire": [],
         };
         for (const item of items) {
             stages[item.workflow].push(item);
@@ -370,6 +371,7 @@ export function groupRunsIntoFeatures(runs: readonly EnrichedRunSummary[]): Feat
         const featureId = compFeatureId[root] || null;
         const canonicalRun =
             stages["sf-design"][0] ||
+            stages["sf-retire"][0] ||
             stages["sf-plan"][0] ||
             stages["sf-code"][0] ||
             stages["sf-watch"][0] ||
@@ -467,7 +469,7 @@ function enrichRunDetailExtras(run: RunRecord, artifacts: Array<{ name: string; 
 }
 
 export function computeWorkspaceAnalytics(runs: readonly RunRecord[], sessionStateRoot?: string) {
-    const workflows: WorkflowKind[] = ["sf-design", "sf-plan", "sf-code", "sf-watch"];
+    const workflows: WorkflowKind[] = ["sf-design", "sf-plan", "sf-code", "sf-watch", "sf-retire"];
     const usageByRunId = new Map(runs.map((r) => [r.id, readRunUsageSummary(r.id, r.sessionId, sessionStateRoot)]));
 
     const byStage = workflows.map((wf) => {
@@ -896,7 +898,7 @@ export async function startDashboardServer(
                     adoOrgUrl: config.adoOrgUrl,
                     adoProject: config.adoProject,
                     adoAreaPath: config.adoAreaPath,
-                    workflows: ["sf-design", "sf-plan", "sf-code", "sf-watch"],
+                    workflows: ["sf-design", "sf-plan", "sf-code", "sf-watch", "sf-retire"],
                     qaEnabled: true,
                 });
                 return;

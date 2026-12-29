@@ -24,7 +24,7 @@ import type {
     RunTranscriptResponse,
     WorkflowKind,
 } from "../types";
-import { formatCredits, formatDuration, plural, STAGE_ORDER } from "../utils/format";
+import { formatCredits, formatDuration, plural, RETIRE_STAGE_META, STAGE_ORDER } from "../utils/format";
 import type { UnifiedFeature } from "../utils/unified";
 import { RunExplorer } from "./RunStudioView";
 
@@ -254,24 +254,45 @@ export function UnifiedFeatureView({
 
                     {/* Visual Lifecycle Checklist when feature has no PRs/PBIs yet — no empty 0/0/0/0 boxes! */}
                     {isZeroAdo ? (
-                        <div className="sf-card-subtle flex flex-wrap items-center gap-x-6 gap-y-2 rounded-xl px-4 py-3 text-[13px]">
-                            <span className="inline-flex items-center gap-2 font-medium text-emerald-300">
-                                <CheckCircle2 className="h-4 w-4" />
-                                ADO Feature created
-                            </span>
-                            <span className="inline-flex items-center gap-2 font-medium text-amber-300">
-                                <Circle className="h-4 w-4" />
-                                Draft engineering design (/sf-design)
-                            </span>
-                            <span className="inline-flex items-center gap-2 text-slate-400">
-                                <Circle className="h-4 w-4" />
-                                Break into PBIs (/sf-plan)
-                            </span>
-                            <span className="inline-flex items-center gap-2 text-slate-400">
-                                <Circle className="h-4 w-4" />
-                                Implement & watch PRs (/sf-code)
-                            </span>
-                        </div>
+                        ado.nextCommand.startsWith("/sf-retire") ? (
+                            <div className="sf-card-subtle flex flex-wrap items-center gap-x-6 gap-y-2 rounded-xl px-4 py-3 text-[13px]">
+                                <span className="inline-flex items-center gap-2 font-medium text-emerald-300">
+                                    <CheckCircle2 className="h-4 w-4" />
+                                    ADO Feature created
+                                </span>
+                                <span className="inline-flex items-center gap-2 font-medium text-amber-300">
+                                    <Circle className="h-4 w-4" />
+                                    Author & approve retirement note (/sf-retire)
+                                </span>
+                                <span className="inline-flex items-center gap-2 text-slate-400">
+                                    <Circle className="h-4 w-4" />
+                                    Remove switch, verify & open PR
+                                </span>
+                                <span className="inline-flex items-center gap-2 text-slate-400">
+                                    <Circle className="h-4 w-4" />
+                                    Watch CI & review (/sf-watch)
+                                </span>
+                            </div>
+                        ) : (
+                            <div className="sf-card-subtle flex flex-wrap items-center gap-x-6 gap-y-2 rounded-xl px-4 py-3 text-[13px]">
+                                <span className="inline-flex items-center gap-2 font-medium text-emerald-300">
+                                    <CheckCircle2 className="h-4 w-4" />
+                                    ADO Feature created
+                                </span>
+                                <span className="inline-flex items-center gap-2 font-medium text-amber-300">
+                                    <Circle className="h-4 w-4" />
+                                    Draft engineering design (/sf-design)
+                                </span>
+                                <span className="inline-flex items-center gap-2 text-slate-400">
+                                    <Circle className="h-4 w-4" />
+                                    Break into PBIs (/sf-plan)
+                                </span>
+                                <span className="inline-flex items-center gap-2 text-slate-400">
+                                    <Circle className="h-4 w-4" />
+                                    Implement & watch PRs (/sf-code)
+                                </span>
+                            </div>
+                        )
                     ) : (
                         /* Compact single-line summary bar when feature has live items */
                         <div className="sf-card-subtle flex flex-wrap items-center gap-x-6 gap-y-2 rounded-xl px-4 py-2.5 text-[13px] tabular-nums">
@@ -539,24 +560,31 @@ export function UnifiedFeatureView({
                             onToast={onToast}
                         />
                     ) : (
-                        <div className="sf-card flex flex-wrap items-center justify-between gap-4 rounded-xl p-6">
-                            <div>
-                                <div className="text-[15px] font-semibold text-white">
-                                    No local {STAGE_ORDER.find((s) => s.wf === stageTab)?.short} run on this machine yet
+                        (() => {
+                            const stageMeta =
+                                stageTab === "sf-retire"
+                                    ? RETIRE_STAGE_META
+                                    : STAGE_ORDER.find((s) => s.wf === stageTab);
+                            const cmd = stageMeta?.cmd || "/sf";
+                            return (
+                                <div className="sf-card flex flex-wrap items-center justify-between gap-4 rounded-xl p-6">
+                                    <div>
+                                        <div className="text-[15px] font-semibold text-white">
+                                            No local {stageMeta?.short} run on this machine yet
+                                        </div>
+                                        <p className="mt-1 text-[13.5px] text-slate-400">
+                                            Run this stage in Copilot Chat to generate local artifacts, diffs, and specialist transcripts:
+                                        </p>
+                                    </div>
+                                    <CopyButton
+                                        text={`${cmd}${feature.featureId ? ` featureId:${feature.featureId}` : ""}`}
+                                        label={`Copy ${cmd}`}
+                                        onCopied={onToast}
+                                        className="border-indigo-400/40 bg-indigo-500/20 text-white"
+                                    />
                                 </div>
-                                <p className="mt-1 text-[13.5px] text-slate-400">
-                                    Run this stage in Copilot Chat to generate local artifacts, diffs, and specialist transcripts:
-                                </p>
-                            </div>
-                            <CopyButton
-                                text={`${STAGE_ORDER.find((s) => s.wf === stageTab)?.cmd || "/sf"}${
-                                    feature.featureId ? ` featureId:${feature.featureId}` : ""
-                                }`}
-                                label={`Copy ${STAGE_ORDER.find((s) => s.wf === stageTab)?.cmd || "/sf"}`}
-                                onCopied={onToast}
-                                className="border-indigo-400/40 bg-indigo-500/20 text-white"
-                            />
-                        </div>
+                            );
+                        })()
                     )}
                 </div>
             )}

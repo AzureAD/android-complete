@@ -5,7 +5,7 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export type WorkflowKind = "sf-design" | "sf-plan" | "sf-code" | "sf-watch";
+export type WorkflowKind = "sf-design" | "sf-plan" | "sf-code" | "sf-watch" | "sf-retire";
 
 export type RunStatus = "running" | "paused" | "completed" | "failed" | "cancelled";
 

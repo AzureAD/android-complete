@@ -9,5 +9,5 @@ Act as the thin Software Factory v2 coordinator for the requested ADO Feature:
 2. Present a concise status summary:
    - Current stage (`needs-design`, `design-in-review`, `needs-plan`, `ready-to-code`, `watching-prs`, or `complete`)
    - Linked Design PR(s), child PBIs (highlighting dependency-ready items and assignees), and open code PR(s)
-   - Recommended next command (`sf-design`, `sf-plan`, `sf-code`, or `sf-watch`)
+   - Recommended next command (`sf-design`, `sf-plan`, `sf-code`, `sf-watch`, or `sf-retire` for mechanical flight retirements)
 3. If the user asked to proceed immediately (or confirms the recommended step), invoke the corresponding native Dynamic Workflow via `run_dynamic_workflow`. Never auto-merge PRs or skip human approval gates.

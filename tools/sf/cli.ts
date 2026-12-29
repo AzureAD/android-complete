@@ -28,7 +28,7 @@ function printHelp(): void {
         "  node tools/sf/cli.ts dashboard [--port 4318] [--open]",
         "  node tools/sf/cli.ts status [--json]",
         "  node tools/sf/cli.ts feature <ado-feature-id> [--json]",
-        "  node tools/sf/cli.ts runs [--workflow sf-design|sf-plan|sf-code|sf-watch] [--limit N] [--json]",
+        "  node tools/sf/cli.ts runs [--workflow sf-design|sf-plan|sf-code|sf-watch|sf-retire] [--limit N] [--json]",
         "  node tools/sf/cli.ts show <run-id> [--json]",
         "  node tools/sf/cli.ts snapshot [output-path]",
         "  node tools/sf/cli.ts clean-worktrees [--repo <alias>] [--force]",

@@ -3,7 +3,7 @@
 
 import { Check, LayoutList, Loader2, X } from "lucide-react";
 import type { EnrichedRunSummary, FeatureLiveState, WorkflowKind } from "../types";
-import { formatDuration, STAGE_ORDER } from "../utils/format";
+import { formatDuration, RETIRE_STAGE_META, STAGE_ORDER } from "../utils/format";
 
 export type FeatureStageTab = "overview" | WorkflowKind;
 
@@ -44,6 +44,16 @@ function stageDoneFromAdo(wf: WorkflowKind, ado: FeatureLiveState | null): "done
  * Reclaims substantial vertical space so Designs, Diffs, Plan DAGs, and Transcripts stay front and center.
  */
 export function PipelineRail({ showOverview, activeTab, onSelect, stages, ado }: PipelineRailProps) {
+    const isRetirementFlow =
+        (stages["sf-retire"]?.length ?? 0) > 0 ||
+        Boolean(ado?.nextCommand?.startsWith("/sf-retire"));
+    const visibleStages = isRetirementFlow
+        ? [
+              RETIRE_STAGE_META,
+              { ...STAGE_ORDER[3], num: 2 },
+          ]
+        : STAGE_ORDER;
+
     return (
         <div className="sf-card-subtle flex flex-wrap items-center gap-1.5 rounded-xl px-2.5 py-2">
             {showOverview && (
@@ -65,7 +75,7 @@ export function PipelineRail({ showOverview, activeTab, onSelect, stages, ado }:
             )}
 
             <div className="flex flex-1 flex-wrap items-center gap-1">
-                {STAGE_ORDER.map((s, idx) => {
+                {visibleStages.map((s, idx) => {
                     const localList = stages[s.wf] || [];
                     const latest = localList[0];
                     const adoState = stageDoneFromAdo(s.wf, ado);
@@ -144,7 +154,7 @@ export function PipelineRail({ showOverview, activeTab, onSelect, stages, ado }:
                                 )}
                             </button>
 
-                            {idx < STAGE_ORDER.length - 1 && (
+                            {idx < visibleStages.length - 1 && (
                                 <span
                                     className={`hidden md:block h-[1.5px] w-5 rounded-full ${
                                         state === "done" ? "bg-emerald-400/40" : "bg-white/10"

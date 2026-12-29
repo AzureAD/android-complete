@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-export type WorkflowKind = "sf-design" | "sf-plan" | "sf-code" | "sf-watch";
+export type WorkflowKind = "sf-design" | "sf-plan" | "sf-code" | "sf-watch" | "sf-retire";
 export type RunStatus = "running" | "paused" | "completed" | "failed" | "cancelled";
 export type NavSection = "home" | "features" | "analytics" | "worktrees";
 export type FeatureFilter = "active" | "local" | "all" | "done";

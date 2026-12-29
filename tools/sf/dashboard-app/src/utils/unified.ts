@@ -36,6 +36,7 @@ function emptyStages(): Record<WorkflowKind, EnrichedRunSummary[]> {
         "sf-plan": [],
         "sf-code": [],
         "sf-watch": [],
+        "sf-retire": [],
     };
 }
 

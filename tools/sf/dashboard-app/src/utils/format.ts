@@ -10,6 +10,14 @@ export const STAGE_ORDER: Array<{ wf: WorkflowKind; num: number; short: string; 
     { wf: "sf-watch", num: 4, short: "Watch", title: "PR Observer", cmd: "/sf-watch" },
 ];
 
+export const RETIRE_STAGE_META = {
+    wf: "sf-retire" as WorkflowKind,
+    num: 1,
+    short: "Retire",
+    title: "Flight Retirement",
+    cmd: "/sf-retire",
+};
+
 export function plural(count: number, singular: string, pluralWord = `${singular}s`): string {
     return `${count} ${count === 1 ? singular : pluralWord}`;
 }
@@ -76,6 +84,7 @@ export function stageMeta(stage: FeatureLiveState["stage"]): { label: string; to
 
 export function prettyAgentRole(label: string, agentType: string): { name: string; badge: string; tone: Tone } {
     const l = String(label || "");
+    if (l.includes(":note")) return { name: "Retirement Note", badge: "Researcher", tone: "violet" };
     if (l.includes(":research")) return { name: "Codebase Research", badge: "Researcher", tone: "cyan" };
     if (l.includes(":author")) return { name: l.includes("plan") ? "Implementation Planner" : "Design Author", badge: "Author", tone: "violet" };
     if (l.includes(":revise")) return { name: `Design Revision ${l.split(":").pop()}`, badge: "Reviser", tone: "violet" };

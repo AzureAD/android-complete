@@ -184,6 +184,184 @@ export interface PlanOutput {
     pbis: PlannedPbiItem[];
 }
 
+export interface RetirementCallSiteOutput {
+    repository: string;
+    deletionBoundaries: Array<{ detail: string }>;
+    files: Array<{ path: string }>;
+    focusedTests: Array<{ path: string }>;
+}
+
+export interface RetirementNoteOutput {
+    flights: Array<{ name: string }>;
+    definitionRepository: string;
+    callSites: RetirementCallSiteOutput[];
+    permanentBehavior: string;
+    deletionBoundaries: Array<{ detail: string }>;
+    retainedFallbacks: Array<{ detail: string }>;
+    exposureUncertainty: string;
+    rollbackConfiguration: string;
+    proposedReviewer: string;
+    files: Array<{ path: string }>;
+    focusedTests: Array<{ path: string }>;
+    historicalEnableNote: string;
+    authorshipNote: string;
+    exceptions: {
+        apiIpcContractChange: boolean;
+        behaviorChangeBeyondSwitch: boolean;
+        addsReplacementSwitch: boolean;
+        removesIndependentFallback: boolean;
+        unresolvedDecisions: Array<{ decision: string }>;
+    };
+}
+
+export const RETIREMENT_NOTE_SCHEMA = Object.freeze({
+    type: "object",
+    additionalProperties: false,
+    required: [
+        "flights",
+        "definitionRepository",
+        "callSites",
+        "permanentBehavior",
+        "deletionBoundaries",
+        "retainedFallbacks",
+        "exposureUncertainty",
+        "rollbackConfiguration",
+        "proposedReviewer",
+        "files",
+        "focusedTests",
+        "historicalEnableNote",
+        "authorshipNote",
+        "exceptions",
+    ],
+    properties: {
+        flights: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["name"],
+                properties: { name: { type: "string" } },
+            },
+        },
+        definitionRepository: {
+            type: "string",
+            description: "Repository alias holding the flight definition (retired last if cross-repo).",
+        },
+        callSites: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["repository", "deletionBoundaries", "files", "focusedTests"],
+                properties: {
+                    repository: { type: "string" },
+                    deletionBoundaries: {
+                        type: "array",
+                        items: {
+                            type: "object",
+                            additionalProperties: false,
+                            required: ["detail"],
+                            properties: { detail: { type: "string" } },
+                        },
+                    },
+                    files: {
+                        type: "array",
+                        items: {
+                            type: "object",
+                            additionalProperties: false,
+                            required: ["path"],
+                            properties: { path: { type: "string" } },
+                        },
+                    },
+                    focusedTests: {
+                        type: "array",
+                        items: {
+                            type: "object",
+                            additionalProperties: false,
+                            required: ["path"],
+                            properties: { path: { type: "string" } },
+                        },
+                    },
+                },
+            },
+        },
+        permanentBehavior: { type: "string", description: "Enabled behavior becoming permanent." },
+        deletionBoundaries: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["detail"],
+                properties: { detail: { type: "string" } },
+            },
+        },
+        retainedFallbacks: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["detail"],
+                properties: { detail: { type: "string" } },
+            },
+        },
+        exposureUncertainty: { type: "string" },
+        rollbackConfiguration: { type: "string", description: "Older-binary ECS/config retention note." },
+        proposedReviewer: { type: "string", description: "Proposed reviewer (recorded as proposed only)." },
+        files: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["path"],
+                properties: { path: { type: "string" } },
+            },
+        },
+        focusedTests: {
+            type: "array",
+            items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["path"],
+                properties: { path: { type: "string" } },
+            },
+        },
+        historicalEnableNote: {
+            type: "string",
+            description: "Informational 90+ day enablement context (recorded as unverified; empty string if unavailable).",
+        },
+        authorshipNote: {
+            type: "string",
+            description: "Informational original-author context from git history (recorded as unverified; empty string if unavailable).",
+        },
+        exceptions: {
+            type: "object",
+            additionalProperties: false,
+            required: [
+                "apiIpcContractChange",
+                "behaviorChangeBeyondSwitch",
+                "addsReplacementSwitch",
+                "removesIndependentFallback",
+                "unresolvedDecisions",
+            ],
+            properties: {
+                apiIpcContractChange: { type: "boolean" },
+                behaviorChangeBeyondSwitch: { type: "boolean" },
+                addsReplacementSwitch: { type: "boolean" },
+                removesIndependentFallback: { type: "boolean" },
+                unresolvedDecisions: {
+                    type: "array",
+                    items: {
+                        type: "object",
+                        additionalProperties: false,
+                        required: ["decision"],
+                        properties: { decision: { type: "string" } },
+                    },
+                },
+            },
+        },
+    },
+});
+
 export const DESIGN_META_SCHEMA = Object.freeze({
     type: "object",
     additionalProperties: false,

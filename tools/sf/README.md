@@ -24,6 +24,7 @@ Lightweight, Dynamic-Workflow-native Software Factory for Android Auth (`common`
 | `/sf-plan` | `sf-plan` | Read *any* design (file, `AuthLibrariesApiReview` PR, or ADO Feature) -> vertical PBI slicing + deterministic DAG validation -> independent review -> gated ADO child PBI creation. |
 | `/sf-code` | `sf-code` | Implement a PBI, bug fix, or spec in `.factory/worktrees/<repo>/...`, run local Gradle verification first, pass independent review, and open a PR (or pause / stay `local-only`). |
 | `/sf-watch` | `sf-watch` | Watch **any** GitHub, GHE, or ADO PR (Factory-created or manual), repair actionable CI or review findings in an isolated worktree, and hand off when ready for human merge. |
+| `/sf-retire` | `sf-retire` | **Fast-path mechanical flight retirement:** author a concise retirement note, enforce fail-closed exception checks (redirecting non-mechanical changes to `/sf-design`), pause for human note approval, delete the flag + OFF-only dead code in an isolated worktree (call-site repos retired before definition repo), verify locally, pass independent review, and open a PR. |
 | `/sf-status` | *(status)* | List recent `sf-*` runs or inspect one run's events. |
 | `/sf-dashboard` | *(desktop UI)* | Launch the Software Factory v2 Electron Desktop Dashboard (or `-Web` browser mode on `http://127.0.0.1:4318`). |
 

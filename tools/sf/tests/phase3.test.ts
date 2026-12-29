@@ -203,11 +203,11 @@ describe("Team Dashboard server", () => {
             const health = (await (await fetch(`${handle.url}/api/health`)).json()) as { ok: boolean; workflows: string[]; qaEnabled: boolean };
             assert.equal(health.ok, true);
             assert.equal(health.qaEnabled, true);
-            assert.deepEqual(health.workflows, ["sf-design", "sf-plan", "sf-code", "sf-watch"]);
+            assert.deepEqual(health.workflows, ["sf-design", "sf-plan", "sf-code", "sf-watch", "sf-retire"]);
 
             const analytics = (await (await fetch(`${handle.url}/api/analytics`)).json()) as { totalRuns: number; stages: unknown[] };
             assert.equal(analytics.totalRuns, 1);
-            assert.equal(analytics.stages.length, 4);
+            assert.equal(analytics.stages.length, 5);
 
             // 3. Read-only enforcement (POST to non-QA -> 405; cross-origin QA POST -> 403)
             const postRes = await fetch(`${handle.url}/api/runs`, { method: "POST" });

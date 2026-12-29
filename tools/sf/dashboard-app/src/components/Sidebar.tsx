@@ -4,7 +4,7 @@
 import { BarChart3, FolderGit2, Home, Layers, Plus, Search, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import type { FeatureFilter, NavSection } from "../types";
-import { formatCredits, plural, STAGE_ORDER } from "../utils/format";
+import { formatCredits, plural, RETIRE_STAGE_META, STAGE_ORDER } from "../utils/format";
 import type { UnifiedFeature } from "../utils/unified";
 import { StatusDot } from "./Badges";
 
@@ -242,7 +242,7 @@ export function Sidebar({
 
                                 {f.hasLocal && (
                                     <div className="flex flex-wrap items-center gap-1 pl-4">
-                                        {STAGE_ORDER.map((s) => {
+                                        {[...STAGE_ORDER, RETIRE_STAGE_META].map((s) => {
                                             const stageRuns = f.stages[s.wf] || [];
                                             const latest = stageRuns[0];
                                             if (!latest) return null;

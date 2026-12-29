@@ -121,6 +121,14 @@ function isPrMerged(state: string): boolean {
     return s === "merged" || s === "completed";
 }
 
+export function isFlightRetirementFeature(title: string, description = ""): boolean {
+    return (
+        /^\s*(?:retire|remove)\s+(?:stale\s+)?(?:flight|flag)\b/i.test(title) ||
+        /^\s*retire\s+[A-Z][A-Za-z0-9_]{5,}/i.test(title) ||
+        /\bflight[-\s]retirement\b/i.test(`${title}\n${description}`)
+    );
+}
+
 /**
  * Pure deterministic stage derivation from live ADO Feature + Design PRs + Child PBIs + Code PRs.
  * Enables zero-lock teammate handoff from any clean DevBox (no ADO JSON blobs or CAS claims).
@@ -175,8 +183,13 @@ export function deriveFeatureState(params: {
             summary = `Design PR !${activeDesignPr.prNumber} is open for review (${activeDesignPr.url}). Review/approve it, then run /sf-plan.`;
         } else {
             stage = "needs-design";
-            nextCommand = `/sf-design featureId:${feature.id}`;
-            summary = `Feature AB#${feature.id} has no linked AuthLibrariesApiReview design PR or child PBIs yet. Start with /sf-design.`;
+            if (isFlightRetirementFeature(feature.title, feature.description)) {
+                nextCommand = `/sf-retire featureId:${feature.id}`;
+                summary = `Flight retirement Feature AB#${feature.id} has no PR or child PBIs yet. Use the fast-path /sf-retire (redirects to /sf-design if non-mechanical).`;
+            } else {
+                nextCommand = `/sf-design featureId:${feature.id}`;
+                summary = `Feature AB#${feature.id} has no linked AuthLibrariesApiReview design PR or child PBIs yet. Start with /sf-design.`;
+            }
         }
     } else if (children.every((c) => c.isDone)) {
         stage = "complete";

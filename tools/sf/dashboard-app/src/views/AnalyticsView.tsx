@@ -12,6 +12,7 @@ const STAGE_COLORS: Record<WorkflowKind, { stroke: string; dot: string; label: s
     "sf-plan": { stroke: "#38bdf8", dot: "bg-sky-400", label: "Plan" },
     "sf-code": { stroke: "#34d399", dot: "bg-emerald-400", label: "Code" },
     "sf-watch": { stroke: "#fbbf24", dot: "bg-amber-400", label: "Watch" },
+    "sf-retire": { stroke: "#f472b6", dot: "bg-pink-400", label: "Retire" },
 };
 
 export function AnalyticsView({ analytics }: { analytics: WorkspaceAnalytics | null }) {
