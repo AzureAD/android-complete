@@ -57,7 +57,18 @@ engineering context and avoid drift:
    - With `mcp-ado-identitydivision`: call `repo_file` (`action="list_directory"`,
      `project="IdentityWiki"`,
      `repositoryId="6cada157-fa66-4493-90e4-a0041cce9d6d"`,
-     `version="wikiMaster"`, `path="<mapped-folder>"`, `recursive=true`).
+     `version="wikiMaster"`, `path="<mapped-folder>"`, `recursive=true`,
+     `recursionDepth=3`).
+     - **Important:** `repo_file` defaults `recursionDepth` to `1` even when
+       `recursive=true`, which silently hides nested guides such as
+       `Common-issues-and-solutions/Passkey-FAQ.md`. Always pass
+       `recursionDepth=3` for compact TSG hubs (`Troubleshooting-Guides`,
+       `Common/TSG-Guides`) and recurse further if a returned subfolder still
+       has children.
+     - For large hubs such as `Consolidated-Wiki` (which contains
+       `.attachments/` and deep trees) or when resolving a known EngHub URL,
+       list with `recursionDepth=1` first and step into matching subfolders
+       (or traverse URL segments folder-by-folder), skipping `.attachments`.
    - Or with Azure CLI (`az rest`, resource
      `499b84ac-1321-427f-aa17-267ca6975798`):
      `GET https://dev.azure.com/IdentityDivision/IdentityWiki/_apis/git/repositories/6cada157-fa66-4493-90e4-a0041cce9d6d/items?scopePath=<mapped-folder>&recursionLevel=Full&versionDescriptor.version=wikiMaster&api-version=7.1`
