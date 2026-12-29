@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="sfBg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171d2e" />
+      <stop offset="100%" stop-color="#0b0e16" />
+    </linearGradient>
+    <linearGradient id="sfAccent" x1="12" y1="10" x2="52" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818cf8" />
+      <stop offset="52%" stop-color="#6366f1" />
+      <stop offset="100%" stop-color="#22d3ee" />
+    </linearGradient>
+    <linearGradient id="sfGlow" x1="16" y1="16" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c4b5fd" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="58" height="58" rx="15" fill="url(#sfBg)" stroke="url(#sfAccent)" stroke-width="2.2" />
+  <!-- Geometric 4-stage pipeline emblem -->
+  <path d="M18 22L32 14L46 22V38L32 46L18 38V22Z" stroke="url(#sfAccent)" stroke-width="2.4" stroke-linejoin="round" fill="rgba(99,102,241,0.12)" />
+  <path d="M18 22L32 30L46 22" stroke="url(#sfGlow)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M32 30V46" stroke="url(#sfGlow)" stroke-width="2.2" stroke-linecap="round" />
+  <circle cx="32" cy="14" r="3.2" fill="#a5b4fc" />
+  <circle cx="46" cy="22" r="3.2" fill="#38bdf8" />
+  <circle cx="32" cy="46" r="3.2" fill="#34d399" />
+  <circle cx="18" cy="22" r="3.2" fill="#818cf8" />
+  <circle cx="32" cy="30" r="3.5" fill="#f8fafc" />
+</svg>

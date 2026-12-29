@@ -3,7 +3,7 @@
 import { esc, formatDuration } from "./markdown.js";
 
 /**
- * Raycast / Linear / Polaris-style Ctrl+K Command Palette.
+ * Keyboard-driven Ctrl+K Command Palette.
  */
 export function buildPaletteItems(state) {
     const items = [];

@@ -518,7 +518,7 @@ kbd {
 .diff-tr-del .diff-ln { background: var(--diff-del-gutter); color: var(--coral); }
 .diff-tr-hunk td { background: var(--diff-hunk-bg); color: var(--accent-bright); padding: 3px 10px; font-weight: 500; }
 
-/* Subagent Transcript Studio (Polaris + v1 Fusion) */
+/* Subagent Transcript Studio */
 .tr-studio { display: grid; grid-template-columns: 276px minmax(0, 1fr); gap: 16px; align-items: start; }
 @media (max-width: 1020px) { .tr-studio { grid-template-columns: 1fr; } }
 .tr-rail {

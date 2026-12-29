@@ -74,22 +74,48 @@ const PUBLIC_MIME: Record<string, string> = {
     ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
     ".json": "application/json; charset=utf-8",
+    ".woff2": "font/woff2",
 };
 
-function readPublicAsset(relPath: string): { content: string; contentType: string } | null {
+const DASHBOARD_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
+const REACT_DIST_DIR = path.resolve(DASHBOARD_DIR, "..", "dashboard-app", "dist");
+const FALLBACK_PUBLIC_DIR = path.resolve(DASHBOARD_DIR, "public");
+
+function hasReactDist(): boolean {
+    return existsSync(path.join(REACT_DIST_DIR, "index.html"));
+}
+
+function readFromDir(baseDir: string, relPath: string): { content: Buffer; contentType: string } | null {
     const clean = relPath.replace(/^\/+/, "");
     if (!clean || clean.includes("..") || clean.includes("\\")) return null;
-    const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "public");
-    const target = path.resolve(publicDir, clean);
-    if (!target.startsWith(publicDir + path.sep) || !existsSync(target) || !statSync(target).isFile()) {
+    const target = path.resolve(baseDir, clean);
+    if (!target.startsWith(baseDir + path.sep) || !existsSync(target) || !statSync(target).isFile()) {
         return null;
     }
     const ext = path.extname(target).toLowerCase();
     return {
-        content: readFileSync(target, "utf8"),
+        content: readFileSync(target),
         contentType: PUBLIC_MIME[ext] ?? "application/octet-stream",
     };
+}
+
+function readUiAsset(relPath: string): { content: Buffer; contentType: string } | null {
+    if (hasReactDist()) {
+        const reactHit = readFromDir(REACT_DIST_DIR, relPath);
+        if (reactHit) return reactHit;
+    }
+    return readFromDir(FALLBACK_PUBLIC_DIR, relPath);
+}
+
+function readPublicAsset(relPath: string): { content: Buffer; contentType: string } | null {
+    if (hasReactDist()) {
+        const fromDistAssets = readFromDir(path.join(REACT_DIST_DIR, "assets"), relPath);
+        if (fromDistAssets) return fromDistAssets;
+    }
+    return readFromDir(FALLBACK_PUBLIC_DIR, relPath);
 }
 
 function isAllowedLoopbackOrigin(req: http.IncomingMessage): boolean {
@@ -498,7 +524,7 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
     res.end(body);
 }
 
-function sendText(res: http.ServerResponse, status: number, text: string, contentType = "text/plain; charset=utf-8"): void {
+function sendText(res: http.ServerResponse, status: number, text: string | Buffer, contentType = "text/plain; charset=utf-8"): void {
     res.writeHead(status, {
         "Content-Type": contentType,
         "Cache-Control": "no-store",
@@ -840,8 +866,15 @@ export async function startDashboardServer(
             }
 
             if (pathname === "/" || pathname === "/index.html") {
-                const asset = readPublicAsset("index.html");
+                const asset = readUiAsset("index.html");
                 if (!asset) { sendJson(res, 500, { error: "Dashboard UI missing" }); return; }
+                sendText(res, 200, asset.content, asset.contentType);
+                return;
+            }
+
+            if (pathname === "/icon.svg" || pathname === "/favicon.ico") {
+                const asset = readUiAsset(pathname.slice(1));
+                if (!asset) { sendJson(res, 404, { error: "Asset not found" }); return; }
                 sendText(res, 200, asset.content, asset.contentType);
                 return;
             }
@@ -856,7 +889,8 @@ export async function startDashboardServer(
             if (pathname === "/api/health") {
                 sendJson(res, 200, {
                     ok: true,
-                    version: "2.1.0",
+                    version: "2.2.0",
+                    uiMode: hasReactDist() ? "react-dist" : "vanilla-fallback",
                     workspaceRoot: config.workspaceRoot,
                     dbPath: config.dbPath,
                     adoOrgUrl: config.adoOrgUrl,

@@ -474,7 +474,7 @@ export class RunTracker {
 }
 
 /**
- * Prevents runaway repair loops on the same commit SHA (inspired by Polaris's RunawayGuard).
+ * Prevents runaway repair loops on the same commit SHA.
  */
 export class RunawayGuard {
     private readonly maxRepairsPerSha: number;

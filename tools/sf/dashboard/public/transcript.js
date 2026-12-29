@@ -67,7 +67,7 @@ function renderDeliverableBody(content) {
 }
 
 /**
- * Render the next-gen Split Subagent Transcript Studio (Polaris + v1 Flight Recorder fusion).
+ * Render the Split Subagent Transcript Studio.
  */
 export function renderTranscriptStudio(transcriptState) {
     const { data, loading, filter, search } = transcriptState;

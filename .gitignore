@@ -65,3 +65,4 @@ plugins/buildsystem/bin
 .github/local-context/
 .software-factory-repairs/
 .factory/
+tools/sf/dashboard-app/dist/
