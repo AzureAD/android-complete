@@ -27,8 +27,10 @@ Choose the edit method:
   call `wiki_upsert_page` to bypass PR review.
 - **Checkout:** Prefer for multi-file, attachment, or navigation / `.order`
   changes, new pages, broad searches, or checks requiring a checkout. Reuse an
-  appropriate existing one; otherwise confirm the clone destination. Inspect
-  dirty state, preserve unrelated work, and stage only approved files.
+  appropriate existing one; otherwise confirm the clone destination and prefer a
+  shallow sparse clone (`git clone --depth 1 --filter=blob:none --sparse`) since
+  both `Supportability/AzureAD` and `IdentityWiki.wiki` are large repositories.
+  Inspect dirty state, preserve unrelated work, and stage only approved files.
 
 ## Prepare a single-page API edit offline
 

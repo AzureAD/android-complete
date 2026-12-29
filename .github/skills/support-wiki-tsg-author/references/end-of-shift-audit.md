@@ -42,7 +42,7 @@ surprises:
 |---|---|---|
 | **Kusto (`IcmDataWarehouse`)** | `Incidents \| take 1` on `https://icmcluster.kusto.windows.net` DB `IcmDataWarehouse` | Disclose that transferred-away/reassigned IcMs may be missed and fall back to `icm-search_incidents` |
 | **IcM MCP** | `icm-get_my_icm_context` (or single-ID `icm-get_incident_details_by_id`) | Tell the OCE to reconnect/restart the `icm` MCP server — CRI discussions are redacted in `IcmDataWarehouse` and require IcM MCP |
-| **Support Wiki (`Supportability/AzureAD`)** | `az account show` + read-only `az rest` GET on `Supportability/AzureAD` repo metadata | Show `az login` (if unauthenticated) or the Support Wiki entitlement path in [access and repository](access-and-repository.md) (if 403); mark Support Wiki checks as unverified |
+| **Support Wiki (`Supportability/AzureAD`)** | `az rest --method get --resource 499b84ac-1321-427f-aa17-267ca6975798 --url "https://dev.azure.com/Supportability/AzureAD/_apis/git/repositories/AzureAD?api-version=7.1"` | Show `az login` (if unauthenticated) or the Support Wiki entitlement path in [access and repository](access-and-repository.md) (if 403); mark Support Wiki checks as unverified |
 | **Engineering Wiki (`IdentityWiki.wiki`)** | `repo_file` (`list_directory`) or `az rest` GET on `IdentityWiki.wiki` (`wikiMaster`) | Show `az login` or `mcp-ado-identitydivision` reconnect guidance; mark EngHub checks as unverified |
 
 If all four pass, proceed without extra chatter (just include a 1-line preflight
@@ -60,19 +60,20 @@ highest-value CSS deflection TSG candidates.
    reassignments):** Query `https://icmcluster.kusto.windows.net` database
    `IcmDataWarehouse` using the `kusto` MCP tool. Both `Incidents` (append-only
    ownership/state history) and `IncidentDescriptions` (`ChangedBy`) capture
-   IcMs that touched the OCE or team during the shift even after transfer
-   (replace `ago(window)` with `between (datetime(<start>) .. datetime(<end>))`
-   when the caller gave explicit shift dates):
+   IcMs that touched the OCE or team during the shift even after transfer. Set
+   `startTime` and `endTime` from the confirmed shift window (e.g., `ago(7d)`
+   to `now()`, or explicit UTC `datetime(...)` bounds):
 
    ```kql
    let alias = "<oce-alias>";
-   let window = 7d;
+   let startTime = ago(7d); // or datetime(2026-12-15T00:00:00Z)
+   let endTime = now();     // or datetime(2026-12-22T23:59:59Z)
    let byHistory = Incidents
-   | where ModifiedDate >= ago(window)
+   | where ModifiedDate between (startTime .. endTime)
    | where OwningContactAlias =~ alias or MitigatedBy =~ alias or ResolvedBy =~ alias
    | summarize TouchedAt = max(ModifiedDate), TeamsWhileTouched = make_set(OwningTeamName, 5) by IncidentId;
    let byComment = IncidentDescriptions
-   | where Date >= ago(window)
+   | where Date between (startTime .. endTime)
    | where ChangedBy =~ alias
    | summarize TouchedAt = max(Date) by IncidentId;
    let touched = union byHistory, byComment
@@ -177,8 +178,9 @@ Rank recommendations by **Priority**:
 
 Return a concise, scannable report with:
 
-1. **Shift window & scope:** Alias/team, exact UTC range, total IcMs scanned,
-   count recommended, count skipped.
+1. **Shift window, scope & preflight:** Alias/team, exact UTC range, 1-line
+   preflight status (Kusto / IcM MCP / Support Wiki / EngHub), total IcMs
+   scanned, count recommended, count skipped.
 2. **Recommended TSG edits (ranked table):**
    Columns: `#`, `Priority`, `IcM(s)`, `Target Wiki & Page` (use `eng.ms` URL
    for EngHub and ADO wiki link for Support Wiki, plus exact Git path),
