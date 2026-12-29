@@ -736,45 +736,46 @@ def validate_release_targets(release_id, ccd, binding, *, org=ORG, project=PROJE
                 or (not failure_only and (not isinstance(suite.get("parentSuite"), dict)
                     or str(suite["parentSuite"].get("id")) != str(plan["rootSuiteId"])))):
             raise ValueError(f"Broker UI destination identity changed: {detail}")
-    if str(auth["plan_id"]) != str(T.AUTH_PLAN):
-        raise ValueError("Authenticator destination plan changed")
-    if "layout" in auth:
-        from tools import auth_partition as A
-        A.validate_target(auth)
-        specs = [(auth["parent_suite_id"], auth_name, None, "staticTestSuite", T.AUTH_ROOT_SUITE),
-                 (auth["manual_suite_id"], "Manual Tests", auth["queries"]["manual"],
-                  "dynamicTestSuite", auth["parent_suite_id"]),
-                 (auth["suite_id"], "Automated Tests", auth["queries"]["automated"],
-                  "dynamicTestSuite", auth["parent_suite_id"])]
-        for sid, name, query, kind, parent in specs:
-            options = {"suite_type": kind, "org": org, "project": project,
-                       "plan_id": auth["plan_id"], "parent_suite_id": parent}
-            ok, info, detail = T.validate_auth_suite(sid, name, query, timeout, **options)
+    if auth is not None:
+        if str(auth["plan_id"]) != str(T.AUTH_PLAN):
+            raise ValueError("Authenticator destination plan changed")
+        if "layout" in auth:
+            from tools import auth_partition as A
+            A.validate_target(auth)
+            specs = [(auth["parent_suite_id"], auth_name, None, "staticTestSuite", T.AUTH_ROOT_SUITE),
+                     (auth["manual_suite_id"], "Manual Tests", auth["queries"]["manual"],
+                      "dynamicTestSuite", auth["parent_suite_id"]),
+                     (auth["suite_id"], "Automated Tests", auth["queries"]["automated"],
+                      "dynamicTestSuite", auth["parent_suite_id"])]
+            for sid, name, query, kind, parent in specs:
+                options = {"suite_type": kind, "org": org, "project": project,
+                           "plan_id": auth["plan_id"], "parent_suite_id": parent}
+                ok, info, detail = T.validate_auth_suite(sid, name, query, timeout, **options)
+                if not ok:
+                    raise ValueError(f"Authenticator category identity changed: {detail}")
+                ok, found, detail = T.find_auth_suite(name, query, timeout, **options)
+                if not ok or not isinstance(found, dict) or str(found.get("id")) != str(sid):
+                    raise ValueError(f"Authenticator category no longer unique: {detail}")
+            if "monthly" in auth:
+                from tools import auth_monthly as M
+                monthly_points = M.validate_live(auth["monthly"], timeout)
+                owned = {int(p["testCase"]["id"]) for p in monthly_points}
+                for key in ("manual_suite_id", "suite_id"):
+                    ok, points, detail = P._ado_rest_get_all(
+                        f"{org}/{project}/_apis/test/Plans/{auth['plan_id']}/Suites/{auth[key]}/points?api-version=5.0",
+                        timeout)
+                    if not ok or T._point_validation_error(points, require_config=True):
+                        raise ValueError("Cannot prove Monthly/category point isolation: " + detail)
+                    if owned & {int(p["testCase"]["id"]) for p in points}:
+                        raise ValueError("Monthly investigations leaked into a curated dynamic category")
+        else:
+            if set(auth) != {"plan_id", "suite_id"}:
+                raise ValueError("Malformed single-suite Authenticator target")
+            ok, _, detail = T.validate_auth_query_suite(
+                auth["suite_id"], auth_name, T.auth_bugbash_query(), timeout,
+                org=org, project=project, plan_id=auth["plan_id"], parent_suite_id=T.AUTH_ROOT_SUITE)
             if not ok:
-                raise ValueError(f"Authenticator category identity changed: {detail}")
-            ok, found, detail = T.find_auth_suite(name, query, timeout, **options)
-            if not ok or not isinstance(found, dict) or str(found.get("id")) != str(sid):
-                raise ValueError(f"Authenticator category no longer unique: {detail}")
-        if "monthly" in auth:
-            from tools import auth_monthly as M
-            monthly_points = M.validate_live(auth["monthly"], timeout)
-            owned = {int(p["testCase"]["id"]) for p in monthly_points}
-            for key in ("manual_suite_id", "suite_id"):
-                ok, points, detail = P._ado_rest_get_all(
-                    f"{org}/{project}/_apis/test/Plans/{auth['plan_id']}/Suites/{auth[key]}/points?api-version=5.0",
-                    timeout)
-                if not ok or T._point_validation_error(points, require_config=True):
-                    raise ValueError("Cannot prove Monthly/category point isolation: " + detail)
-                if owned & {int(p["testCase"]["id"]) for p in points}:
-                    raise ValueError("Monthly investigations leaked into a curated dynamic category")
-    else:
-        if set(auth) != {"plan_id", "suite_id"}:
-            raise ValueError("Malformed single-suite Authenticator target")
-        ok, _, detail = T.validate_auth_query_suite(
-            auth["suite_id"], auth_name, T.auth_bugbash_query(), timeout,
-            org=org, project=project, plan_id=auth["plan_id"], parent_suite_id=T.AUTH_ROOT_SUITE)
-        if not ok:
-            raise ValueError(f"Authenticator release-suite identity changed: {detail}")
+                raise ValueError(f"Authenticator release-suite identity changed: {detail}")
 
 
 def resolve_tester_identity(upn, *, org=ORG, timeout=60):

@@ -16,7 +16,9 @@ def latest_rc_entry(pipeline_runs) -> dict:
 
 
 def assemble_rc_model(release, checker, orchestrator, mrwp, *, rc=None,
-                      id_source=None, io_problems=None, auth=None, include_sdk: bool = True):
+                      id_source=None, io_problems=None, auth=None,
+                      include_sdk: bool = True, include_auth: bool = True,
+                      release_kind: str = "monthly"):
     """The ONE canonical Phase-2 RC report model — built from already-resolved pieces,
     whether they came from LIVE reads (release_report) or the state snapshot
     (steps.build_verify.rc_report.rc_report_model). Both paths call this so they can never
@@ -82,11 +84,15 @@ def assemble_rc_model(release, checker, orchestrator, mrwp, *, rc=None,
 
     model = {"release": release, "checker": checker, "orchestrator": orchestrator,
              "mrwp": mrwp, "problems": problems, "rc": rc}
+    if release_kind != "monthly":
+        model["release_kind"] = release_kind
     if not include_sdk:
         model["include_sdk"] = False
+    if not include_auth:
+        model["include_auth"] = False
     if id_source is not None:
         model["mrwp_id_source"] = id_source
-    if auth is not None:
+    if auth is not None and include_auth:
         model["auth"] = auth
     return model
 

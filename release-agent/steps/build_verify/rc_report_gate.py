@@ -20,11 +20,16 @@ EVICT_DATA_KEYS = ("ai_diagnosis",)
 
 
 def _untargeted_legs(state) -> set[str]:
-    """Return Phase-2 UI legs that are genuinely outside `state.targets` (e.g. Auth-only hotfix)."""
+    """Return Phase-2 UI legs that are genuinely outside `state.targets` (SDK-only or Auth-only)."""
     targets = getattr(state, "targets", None)
-    if targets is not None and "sdk" not in targets:
-        return {"mrwp_ecs", "mrwp_local"}
-    return set()
+    if targets is None:
+        return set()
+    out: set[str] = set()
+    if "sdk" not in targets:
+        out.update({"mrwp_ecs", "mrwp_local"})
+    if "authenticator" not in targets:
+        out.update({"auth_ecs", "auth_ecs_ui"})
+    return out
 
 
 def _waived_or_manual_legs(state) -> tuple[set[str], list[str]]:

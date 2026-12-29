@@ -2,22 +2,35 @@
 """`trigger-auth-rc-build` — checked auto-write command to queue Authenticator RC build (def 475778)."""
 from __future__ import annotations
 
+import importlib
 import json
 
 from orchestrator import cli_common as C, environment as env_mod, write_review as W
-from steps.hotfix_prep import trigger_rc_build as S
 from tools import pipelines as P
 
-PHASE = "hotfix_prep"
+WRITE_COMMAND = "trigger-auth-rc-build"
+
+
+def _resolve_target(orch):
+    """Dynamically locate the step owning `trigger-auth-rc-build` in the active workflow."""
+    for phase in orch.workflow.phases:
+        for step in phase.steps:
+            if getattr(step, "write_command", None) == WRITE_COMMAND:
+                mod = importlib.import_module(f"steps.{phase.id}.{step.id}")
+                return phase.id, mod
+    raise ValueError(
+        f"Release '{orch.state.release_id}' workflow does not include a `{WRITE_COMMAND}` step."
+    )
 
 
 def plan_trigger_rc_build(orch) -> W.WritePlan:
-    ctx = orch.context(PHASE, S.ID, inputs=W.step_defaults(orch, PHASE, S.ID))
-    ok, plan, detail, _links = S.inspect_plan(ctx)
+    phase_id, step_mod = _resolve_target(orch)
+    ctx = orch.context(phase_id, step_mod.ID, inputs=W.step_defaults(orch, phase_id, step_mod.ID))
+    ok, plan, detail, _links = step_mod.inspect_plan(ctx)
     if not ok or not plan:
         raise ValueError(detail or "Could not plan Authenticator RC build trigger")
     return W.WritePlan(
-        S.WRITE_COMMAND,
+        step_mod.WRITE_COMMAND,
         {
             "release_branch": plan["release_branch"],
             "working_branch": plan["working_branch"],
@@ -46,17 +59,18 @@ def plan_trigger_rc_build(orch) -> W.WritePlan:
 
 def cmd_trigger_auth_rc_build(args):
     _, orch = C.load_orch(args.runs_root, args.release, args.config, C.parse_as_of(args))
+    phase_id, step_mod = _resolve_target(orch)
     try:
         if args.dry_run and args.execute:
             raise ValueError("--dry-run cannot be combined with --execute.")
         if not args.execute:
-            print(json.dumps(W.preview(orch, PHASE, S.ID, plan_trigger_rc_build(orch)), indent=2))
+            print(json.dumps(W.preview(orch, phase_id, step_mod.ID, plan_trigger_rc_build(orch)), indent=2))
             return 0
         authorization = W.authorize(
             args,
             orch,
-            PHASE,
-            S.ID,
+            phase_id,
+            step_mod.ID,
             lambda: plan_trigger_rc_build(orch),
             auto_approved_by="auth-hotfix-rc-automation",
         )
@@ -82,7 +96,7 @@ def cmd_trigger_auth_rc_build(args):
                 "`allow_prod_writes_in_test: true` in `environment.local.yaml`."
             )
         import os as _os
-        rec_cur = orch.state.get_step(PHASE, S.ID)
+        rec_cur = orch.state.get_step(phase_id, step_mod.ID)
         min_qt = rec_cur.invalidated_at or orch.state.created_at
         find_fn = getattr(P, "find_existing_auth_rc_build_for_commit", None)
         is_unmocked_pytest = (
@@ -107,8 +121,8 @@ def cmd_trigger_auth_rc_build(args):
         W.record_step_write(
             orch,
             args,
-            PHASE,
-            S.ID,
+            phase_id,
+            step_mod.ID,
             "attention",
             f"trigger_rc_build: could not queue Authenticator RC build — {exc}",
         )
@@ -125,8 +139,8 @@ def cmd_trigger_auth_rc_build(args):
     W.record_step_write(
         orch,
         args,
-        PHASE,
-        S.ID,
+        phase_id,
+        step_mod.ID,
         "pass",
         summary,
         link={"name": f"Authenticator RC build #{run_id}", "url": run_url},
@@ -137,8 +151,8 @@ def cmd_trigger_auth_rc_build(args):
 
 def register(sub):
     p = sub.add_parser(
-        S.WRITE_COMMAND,
-        help="Queue Authenticator hotfix RC build (msazure/One def 475778; preview by default; --execute to queue)",
+        WRITE_COMMAND,
+        help="Queue Authenticator RC build (msazure/One def 475778; preview by default; --execute to queue)",
     )
     p.add_argument("--release", required=True)
     p.add_argument("--as-of", default=None, help="Simulated clock (YYYY-MM-DD); default today")

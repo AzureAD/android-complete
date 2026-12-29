@@ -69,11 +69,11 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 | `hotfix_prep.commit_changes` (Commit hotfix changes to working-release branch) | `human_action` | `is_human` | Record Completed | — | — |
 | `hotfix_prep.trigger_rc_build` (Trigger Authenticator RC build & UI test suite) | `auto_write` | `trigger-auth-rc-build` | Preview Exact Write, Confirm & Execute | — | — |
 
-### `finalize.cut_ri_branch` (added before `finalize.integ_prs` in Authenticator Hotfix)
+### `finalize.cut_ri_branch` (added before `finalize.integ_prs` in Authenticator Hotfix & Authenticator-only Regular Release)
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|
-| `finalize.cut_ri_branch` (Cut release-integration branch (ADO Git API)) | `auto_step` | transactional (`CREATE_AUTH_BRANCH_REFS`) | *(automatic — blocks with branch link on pre-existing collision)* | — | `/release-helper` |
+| `finalize.cut_ri_branch` (Cut release-integration branch (ADO Git API)) | `auto_step` | transactional (`CREATE_AUTH_BRANCH_REFS`) | *(automatic — cuts `release/*` + optional `release-integration/*` in Auth-only regular releases; cuts `release-integration/*` in Auth hotfixes)* | — | `/release-helper` |
 
 ---
 
@@ -103,10 +103,12 @@ Every Entry Gate item always shows **Verify All Auto Checks** and **Verify Pendi
 
 ---
 
-## Phase 2 — `build_verify` (RC Builds & Quality Verification · 10 steps)
+## Phase 2 — `build_verify` (RC Builds & Quality Verification · 10 steps Combined, 7 SDK-only, 8 Auth-only)
 
 | Step | Kind | Flags / Command | Primary Actions | Rerun Params | Recommended AI Skills |
 |---|---|---|---|---|---|
+| `build_verify.cut_branches` *(Auth-only Regular Release)* | `auto_step` | transactional (`CREATE_AUTH_BRANCH_REFS`) | *(automatic — cuts `working-release/YYYY/MM/DD` from `working`, deferring `release/*` to `finalize.cut_ri_branch`)* | — | `/release-helper` |
+| `build_verify.trigger_rc_build` *(Auth-only Regular Release)* | `auto_write` | `trigger-auth-rc-build`, `repeatable` | Run Step (queues `#475778` with `Default` pinned GA SDKs) | — | `/release-helper` |
 | `build_verify.checker_fired` (Verify Code Complete Checker fired the release) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | `run_id` | `/release-helper` |
 | `build_verify.orchestrator_health` (Verify Release Orchestrator health (parked at Remove RC Tags)) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | `run_id` | `/release-helper` |
 | `build_verify.mrwp_ecs` (Verify MRWP (ECS) ran to completion + tests) | `auto` | — | *(automatic — no primary action button; universal overrides only)* | `run_id`, `rc` | `/release-helper`, `/codebase-researcher` |

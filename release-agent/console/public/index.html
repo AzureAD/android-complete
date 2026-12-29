@@ -379,27 +379,27 @@
             </button>
           </div>
 
-          <div id="hotfixTargetsBox" class="hotfix-targets-box hidden">
-            <div class="field-label">Hotfix Targets (select one or both):</div>
+          <div id="hotfixTargetsBox" class="hotfix-targets-box">
+            <div id="initTargetsLabel" class="field-label">Release Scope (select one or both — default: Both):</div>
             <label class="hotfix-target-card">
-              <input type="checkbox" id="hotfixTargetSdk" value="sdk" />
+              <input type="checkbox" id="hotfixTargetSdk" value="sdk" checked />
               <span class="hotfix-target-copy">
                 <span class="hotfix-target-head">
                   <strong>SDK Libraries (<code>Broker / MSAL / Common</code>)</strong>
                 </span>
-                <span class="toolbar-hint">
-                  Queues Engineering <code>#3033</code> (<code>hot-fix.yml</code>), tracks MRWP <code>HF-ECS</code>/<code>HF-Local</code>, manages all 3 ADO approval gates, opens/merges Freeze &amp; Integration PRs, and verifies Maven Central + GitHub releases.
+                <span id="initTargetSdkHint" class="toolbar-hint">
+                  Runs CCD Pipeline <code>#3155</code> → Release Orchestrator <code>#2828</code> → MRWP <code>#2519</code> (ECS + Local), SDK Bug Bash, Maven Central + OneAuth PR, and GitHub release notes.
                 </span>
               </span>
             </label>
             <label class="hotfix-target-card">
-              <input type="checkbox" id="hotfixTargetAuth" value="authenticator" />
+              <input type="checkbox" id="hotfixTargetAuth" value="authenticator" checked />
               <span class="hotfix-target-copy">
                 <span class="hotfix-target-head">
                   <strong>Microsoft Authenticator (<code>com.azure.authenticator</code>)</strong>
                 </span>
-                <span class="toolbar-hint">
-                  Cuts <code>release/*</code> &amp; <code>working-release/*</code> via ADO Git API, runs <code>475778</code> + <code>444678</code> UI tests, Freeze PR, and Play Store staged rollout.
+                <span id="initTargetAuthHint" class="toolbar-hint">
+                  Runs OneLoc <code>#405133</code>, Auth RC <code>#475778</code> + Firebase UI <code>#444678</code>, Auth Bug Bash, Freeze/Integration PRs, Play Store staged rollout, and Partner Stores.
                 </span>
               </span>
             </label>

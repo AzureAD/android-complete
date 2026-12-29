@@ -107,6 +107,12 @@ class ReleaseState:
     # tag; the actual app version is resolved later and isn't needed here).
     versions: dict = field(default_factory=dict)
 
+    # ---- dynamic capability projection ----
+    @property
+    def scope(self):
+        from orchestrator.workflow_composer import ReleaseScope
+        return ReleaseScope.from_release(self)
+
     # ---- persistence ----
     @classmethod
     def load(cls, path: str) -> "ReleaseState":
@@ -137,36 +143,41 @@ class ReleaseState:
                 or not isinstance(value.get("at"), str)
             ):
                 raise ValueError(f"Invalid release {name} fact")
-        if obj.release_kind not in ("monthly", "hotfix"):
+        from orchestrator import workflow_composer as _wc
+        if obj.release_kind not in _wc.VALID_RELEASE_KINDS:
             raise ValueError(f"Invalid release_kind: {obj.release_kind!r}")
         if obj.profile is not None and (not isinstance(obj.profile, str) or not obj.profile.strip()):
             raise ValueError(f"Invalid release profile: {obj.profile!r}")
-        if (
-            not isinstance(obj.targets, list)
-            or not obj.targets
-            or any(not isinstance(value, str) for value in obj.targets)
-            or not set(obj.targets).issubset({"sdk", "authenticator"})
-            or len(set(obj.targets)) != len(obj.targets)
-        ):
+        if not isinstance(obj.targets, list):
             raise ValueError(f"Invalid release targets: {obj.targets!r}")
-        if obj.release_kind == "monthly":
-            if obj.targets != ["sdk", "authenticator"]:
-                raise ValueError("Monthly releases must target ['sdk', 'authenticator']")
+        try:
+            canonical_targets = _wc.normalize_targets(obj.targets, release_kind=obj.release_kind)
+        except ValueError as exc:
+            raise ValueError(f"Invalid release targets: {obj.targets!r}") from exc
+        if obj.targets != canonical_targets:
+            raise ValueError(f"Invalid release targets: {obj.targets!r}")
+        scope = obj.scope
+        if scope.is_monthly:
             if obj.hotfix is not None:
                 raise ValueError("Monthly releases cannot carry hotfix metadata")
         else:
             if obj.hotfix is not None and not isinstance(obj.hotfix, dict):
                 raise ValueError("Invalid hotfix metadata")
-            if "authenticator" in obj.targets:
+            if scope.has_auth:
                 hf = obj.hotfix or {}
+                src_br = str(hf.get("source_branch") or "").strip().removeprefix("refs/heads/")
                 if (
                     not isinstance(hf.get("source_branch"), str)
-                    or not hf["source_branch"].strip()
+                    or not src_br
                     or not isinstance(hf.get("branch_date"), str)
                     or not hf["branch_date"].strip()
                 ):
                     raise ValueError(
                         "Authenticator hotfix releases require non-empty hotfix.source_branch and hotfix.branch_date"
+                    )
+                if src_br == "working":
+                    raise ValueError(
+                        "Hotfix releases cannot cut from mainline 'working'; use a regular release targeting 'authenticator'"
                     )
         if not isinstance(obj.readiness_items, dict) or any(
             not isinstance(key, str) or not isinstance(value, dict)

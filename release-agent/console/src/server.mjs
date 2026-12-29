@@ -407,7 +407,10 @@ export function createAppServer({
         owner_email: body.owner_email || undefined,
         timezone: body.timezone || undefined,
         auto_verify: body.auto_verify !== false,
-        reconcile_ccd: releaseKind === 'hotfix' ? false : Boolean(body.reconcile_ccd),
+        reconcile_ccd:
+          releaseKind === 'hotfix' || (Array.isArray(targets) && targets.length > 0 && !targets.includes('sdk'))
+            ? false
+            : Boolean(body.reconcile_ccd),
       });
       return sendJson(res, data?.ok === false ? 400 : 200, {
         ...data,

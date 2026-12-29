@@ -31,11 +31,16 @@ def evaluate_ccd(state, *, as_of: date | None = None) -> dict[str, Any]:
         out["checks"] = [{"name": "CCD date", "ok": False, "detail": "unset"}]
         return out
 
+    uses_3155 = state.scope.uses_pipeline_3155
     recon = "match"
-    src = C.ccd_source()
-    pipeline_id = src.get("pipeline_id")
-    override_detail = "no pipeline source configured"
-    if pipeline_id:
+    src = C.ccd_source() if uses_3155 else {}
+    pipeline_id = src.get("pipeline_id") if uses_3155 else None
+    override_detail = (
+        "no pipeline source configured"
+        if uses_3155
+        else "not applicable (this release mode does not use Pipeline 3155)"
+    )
+    if uses_3155 and pipeline_id:
         ok, val, detail = checks.read_pipeline_variable(
             src["org"], src["project"], pipeline_id, src["override_variable"]
         )

@@ -975,11 +975,13 @@ def test_localization_receipt_time_must_belong_to_attempt():
     now = datetime.now(timezone.utc)
     step = Namespace(execution={"started_at": now.isoformat()},
                      data={"in_flight_since": now.isoformat()})
-    for seconds in (-1, 301):
+    for seconds in (-61, 301):
         with pytest.raises(ValueError, match="window"):
             provider.receipt_time({"queueTime": (now + timedelta(seconds=seconds)).isoformat()}, step,
                                   now=now + timedelta(minutes=10))
-    assert provider.receipt_time({"queueTime": now.isoformat()}, step, now=now) == now.isoformat()
+    for seconds in (-60, -6, 0):
+        queued = (now + timedelta(seconds=seconds)).isoformat()
+        assert provider.receipt_time({"queueTime": queued}, step, now=now) == queued
 
 
 def test_localization_recovery_hash_verification_without_launch_payload(launch_provider, monkeypatch):

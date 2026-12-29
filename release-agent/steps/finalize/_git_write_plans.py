@@ -103,6 +103,10 @@ def _integration_scope(context, args):
         cfg = deepcopy(I.CONFIG[key])
         if cfg["tool"] not in ("gh", "ado"):
             raise ValueError("Unsupported PR provider")
+        branches = I._branches(context, key, cfg, version)
+        pr_specs = list(I._repo_pr_specs(context, key, branches))
+        if not pr_specs:
+            continue
         candidate = Path(PR.repo_dir(cfg["dir"])).resolve()
         try:
             remote = G.remote_url(candidate)
@@ -117,8 +121,12 @@ def _integration_scope(context, args):
         target = {"key": key, "root": str(root), "remote": remote,
                   "tool": cfg["tool"]}
         target.update({"gh_repo": cfg["gh_repo"]} if cfg["tool"] == "gh" else {"ado": cfg["ado"]})
-        branches = I._branches(context, key, cfg, version)
-        targets.append({"target": target, "branches": branches, "labels": cfg.get("labels", [])})
+        targets.append({
+            "target": target,
+            "branches": branches,
+            "labels": cfg.get("labels", []),
+            "pr_specs": pr_specs,
+        })
     return {"repos": selected, "versions": {k: versions[k] for k in selected}, "pbi": pbi,
             "targets": targets, "owner": getattr(context.release, "owner_email", None),
             "target_month": getattr(context.release, "target_month", None)}
@@ -167,9 +175,8 @@ def integration_plan(context, args, progress=None):
         target, branches, labels = item["target"], item["branches"], item["labels"]
         key, root = target["key"], target["root"]
         version = versions[key]
-        pending = [(kind, head, base) for kind, head, base in (
-            ("freeze", branches["wr"], branches["r"]),
-            ("integration", branches["ri"], branches["target"]))
+        specs = item.get("pr_specs") if item.get("pr_specs") is not None else I._repo_pr_specs(context, key, branches)
+        pending = [(kind, head, base) for kind, head, base in specs
             if not progress or not progress.has(_operation_key(
                 "integration.create", {**target, "head": head, "base": base}))]
         if not pending:
@@ -609,6 +616,11 @@ def execute_integration(authorization):
         " | Manual conflict resolution needed before merge: " + "; ".join(ri_conflicts)
         if ri_conflicts else ""
     )
+    if not results and not plan["operations"] and not progress.result_note():
+        return (
+            "integ_prs: no freeze or integration PRs needed — release branch was cut directly "
+            "with no RC-only commits to integrate back."
+        )
     return "integ_prs: " + "; ".join(results) + conflict_note + progress.result_note()
 
 

@@ -1008,17 +1008,85 @@ def test_trigger_auth_rc_build_adopts_existing_run_and_console_rerun_fences_acti
     assert ui_queued == []  # ZERO ADO builds queued when downstream invalidation is blocked!
 
 
-def test_working_branch_auth_release_defers_release_branch_and_skips_zero_diff_prs(monkeypatch):
-    """Releasing Authenticator directly from mainline `working`:
-    1. `cut_branches` cuts ONLY `working-release/YYYY/MM/DD` (deferring `release/YYYY/MM/DD`),
-    2. `commit_changes` + `trigger_rc_build` allow RC validation with no extra cherry-pick,
-    3. `cut_ri_branch` cuts `release/YYYY/MM/DD` directly at validated `working-release/*` SHA
+def _signed_regular_state(
+    release_id="2026-12-16-auth",
+    *,
+    ccd="2026-12-16",
+    targets=None,
+):
+    from orchestrator import m365_capabilities as M
+
+    st = ReleaseState(
+        release_id=release_id,
+        ccd=ccd,
+        ccd_source="manual",
+        target_month=ccd[:7],
+        owner_email="owner@microsoft.com",
+        owner_name="Release Owner",
+        timezone="America/Los_Angeles",
+        release_kind="monthly",
+        targets=list(targets or ["authenticator"]),
+    )
+    st._checkpoint = lambda: None
+    orch = Orchestrator(CONFIG, st, as_of=date(2026, 12, 17), step_defaults={})
+    chk = orch.gate.checklist()
+    for it in chk["items"]:
+        iid = it["id"]
+        if it.get("verify") == "auto":
+            extra = {"capability_binding": M.binding(st)} if iid == "m365_access" else {}
+            st.readiness_items[iid] = {
+                "status": "pass",
+                "message": "ok",
+                "at": "2026-12-16T00:00:00+00:00",
+                **extra,
+            }
+    orch.gate.sign([it["id"] for it in chk["attest_items"]], note="confirmed")
+    return st
+
+
+def test_hotfix_rejects_working_mainline_branch_across_init_state_and_cut(tmp_path, capsys):
+    """Hotfix releases strictly target existing `release/*` branches and reject `working`."""
+    from orchestrator import cli
+
+    rc = cli.main([
+        "--runs-root", str(tmp_path),
+        "--config", CONFIG,
+        "init",
+        "--kind", "hotfix",
+        "--target", "authenticator",
+        "--ccd", "2026-12-16",
+        "--source-branch", "working",
+        "--json",
+    ])
+    assert rc == 1
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["initialized"] is False
+    assert "cannot use mainline branch 'working'" in parsed["error"]
+
+    st_bad = _signed_hotfix_state(source_branch="working")
+    bad_path = tmp_path / "bad-state.json"
+    st_bad.save(str(bad_path))
+    with pytest.raises(ValueError, match="cannot cut from mainline 'working'"):
+        ReleaseState.load(str(bad_path))
+
+    orch_bad = Orchestrator(CONFIG, st_bad, as_of=date(2026, 12, 16), step_defaults={})
+    act = orch_bad.run_task("hotfix_prep", "cut_branches")
+    assert st_bad.get_step("hotfix_prep", "cut_branches").status == "blocked"
+    assert "cannot cut from mainline 'working'" in act.message
+
+
+def test_authenticator_only_regular_release_defers_release_branch_and_skips_zero_diff_prs(monkeypatch, tmp_path):
+    """Authenticator-only regular release (`release_kind='monthly'`, `targets=['authenticator']`):
+    1. `build_verify.cut_branches` cuts ONLY `working-release/YYYY/MM/DD` from `working`,
+    2. `build_verify.trigger_rc_build` + `trigger-auth-rc-build` queues `#475778` on `working-release/*`,
+    3. `finalize.cut_ri_branch` cuts `release/YYYY/MM/DD` directly at validated `working-release/*` SHA
        (and skips `release-integration/*` when `working_sha == source_commit`),
     4. `integ_prs` + `integ_prs_merged` complete cleanly with 0 PRs,
-    5. `identify_auth_build` matches `355246` directly against `release_commit` (polling while pending)."""
-    from orchestrator import environment as env_mod
+    5. `identify_auth_build` matches `355246` directly against `release_commit`."""
+    from orchestrator import board_view, environment as env_mod
+    from steps.build_verify import trigger_rc_build as BV_TRB
     from steps.finalize import integ_prs as IP, integ_prs_merged as IPM
-    from steps.hotfix_prep import commit_changes as CC, trigger_rc_build as TRB
+    from steps.preflight import flight_reminder as FR
     from steps.rollout_start import identify_auth_build as IAB
 
     monkeypatch.setattr(env_mod, "allow_prod_writes_in_test", lambda *_a, **_kw: True)
@@ -1030,56 +1098,120 @@ def test_working_branch_auth_release_defers_release_branch_and_skips_zero_diff_p
         lambda branches, sha, **_kw: (created_batches.append((list(branches), sha)) or (True, {"branches": branches}, "")),
     )
 
-    st = _signed_hotfix_state(source_branch="working")
+    st = _signed_regular_state("2026-12-16-auth", ccd="2026-12-16", targets=["authenticator"])
     src_sha = "a" * 40
+
+    # Preflight flight_reminder renders only the 2 Auth bullets without SDK local-flights audit
+    orch_pre = Orchestrator(CONFIG, st, as_of=date(2026, 12, 17), step_defaults={})
+    fr_out = FR.build(orch_pre.context("preflight", "flight_reminder"))
+    assert fr_out.__class__.__name__ == "NeedsSkill"
+    assert "[Auth App]" in fr_out.payload["content"]
+    assert "[Broker &amp; Common]" not in fr_out.payload["content"]
+
+    for sid in ("flight_reminder", "lockdown", "cg", "vitals"):
+        st.set_step("preflight", sid, StepState(status="done"))
+    for sid in ("pr_reminder", "localization", "localization_pr"):
+        st.set_step("ccd", sid, StepState(status="done"))
+
     orch = Orchestrator(
         CONFIG,
         st,
-        as_of=date(2026, 12, 16),
+        as_of=date(2026, 12, 17),
         step_defaults={
-            "hotfix_prep.cut_branches": {"source_commit": src_sha, "existing_branches": {}},
+            "build_verify.cut_branches": {"source_commit": src_sha, "existing_branches": {}},
         },
     )
 
-    # 1. cut_branches cuts ONLY working-release/2026/12/16 (does NOT prematurely cut release/*)
-    act = orch.run_task("hotfix_prep", "cut_branches")
-    assert act.kind == "ran" and st.get_step("hotfix_prep", "cut_branches").status == "done"
+    # 1. build_verify.cut_branches cuts ONLY working-release/2026/12/16
+    act = orch.run_task("build_verify", "cut_branches")
+    assert act.kind == "ran" and st.get_step("build_verify", "cut_branches").status == "done"
     assert created_batches == [(["working-release/2026/12/16"], src_sha)]
     assert st.versions["authenticator"] == "release/2026/12/16"
-    assert st.get_step("hotfix_prep", "cut_branches").data["defer_release_branch"] is True
+    assert st.get_step("build_verify", "cut_branches").data["defer_release_branch"] is True
 
-    # 2. commit_changes reflects mainline working guidance; trigger_rc_build accepts missing release/*
-    cc_out = CC.build(orch.context("hotfix_prep", "commit_changes"))
-    assert "mainline `working`" in cc_out.prompt
-    st.set_step("hotfix_prep", "commit_changes", StepState(status="done"))
+    # Board view renders "Auth Branches" card with "at freeze" label before finalize
+    snap_mid = board_view.build_board_snapshot(orch)
+    br_card = next(c for c in snap_mid["top_cards"] if c["id"] == "hotfix_branches")
+    assert br_card["title"] == "Auth Branches"
+    assert br_card["sub"] == "Source: working"
+    assert "at freeze" in br_card["lanes"][0]["label"]
 
+    # 2. build_verify.trigger_rc_build plans & executes via trigger-auth-rc-build
     orch_rc = Orchestrator(
         CONFIG,
         st,
-        as_of=date(2026, 12, 16),
+        as_of=date(2026, 12, 17),
         step_defaults={
-            "hotfix_prep.trigger_rc_build": {
-                "release_commit": "",
+            "build_verify.trigger_rc_build": {
                 "working_commit": src_sha,
             }
         },
     )
-    ok_plan, plan, detail, _links = TRB.inspect_plan(orch_rc.context("hotfix_prep", "trigger_rc_build"))
+    ok_plan, plan, detail, _links = BV_TRB.inspect_plan(orch_rc.context("build_verify", "trigger_rc_build"))
     assert ok_plan is True, detail
     assert plan["working_branch"] == "working-release/2026/12/16"
     assert plan["working_commit"] == src_sha
 
-    # Advance through build_verify + Auth-only bug_bash (including approved rc_report_gate decision)
-    st.set_step("hotfix_prep", "trigger_rc_build", StepState(status="done"))
+    queued: list[tuple] = []
+    monkeypatch.setattr(
+        P,
+        "inspect_auth_branch_refs",
+        lambda names: (True, {"working-release/2026/12/16": src_sha}, ""),
+    )
+    monkeypatch.setattr(
+        P,
+        "resolve_auth_rc_template_parameters",
+        lambda *_a, **_kw: (
+            True,
+            {"buildType": "ReleaseCandidate", "adAccountsVersion": "Default", "commonVersion": "Default", "msalVersion": "Default"},
+            "",
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        P,
+        "find_existing_auth_rc_build_for_commit",
+        lambda *_a, **_kw: (True, None, ""),
+    )
+    monkeypatch.setattr(
+        P,
+        "queue_auth_rc_build",
+        lambda br, *, template_parameters=None: (
+            queued.append((br, dict(template_parameters or {})))
+            or (True, {"run_id": 200777, "url": P.auth_build_url(200777)}, "")
+        ),
+    )
+    runs_root = str(tmp_path / "runs")
+    C.save_state(st, runs_root, st.release_id)
+    args = SimpleNamespace(
+        runs_root=runs_root,
+        release=st.release_id,
+        config=CONFIG,
+        as_of="2026-12-17",
+        dry_run=False,
+        execute=True,
+        auto_approve=True,
+        executor="auth-hotfix-rc-automation",
+        review_hash=None,
+        approved_by=None,
+        execution_id=None,
+    )
+    with C.state_lock(runs_root, st.release_id):
+        assert hotfix_cmd.cmd_trigger_auth_rc_build(args) == 0
+    assert queued and queued[0][0] == "release/2026/12/16"
+    st = C.load_state(runs_root, st.release_id)
+    st._checkpoint = lambda: None
+    assert st.get_step("build_verify", "trigger_rc_build").status == "done"
+
     for sid in ("auth_ecs", "telemetry_verify", "auth_ecs_ui", "rc_report_generate", "rc_report_notify", "rc_report_gate"):
         st.set_step("build_verify", sid, StepState(status="done"))
     st.gate_decisions.append({
         "step": "build_verify.rc_report_gate",
         "decision": "approved",
-        "at": "2026-12-16T12:00:00+00:00",
+        "at": "2026-12-17T12:00:00+00:00",
         "by": "owner@microsoft.com",
     })
-    for sid in ("clone_plans_auth", "ui_test_status", "ui_failures", "distribute_tests", "send_invite", "activate_chat", "bugbash_updates"):
+    for sid in ("clone_plans_auth", "ui_test_status", "distribute_tests", "send_invite", "activate_chat", "bugbash_updates"):
         st.set_step("bug_bash", sid, StepState(status="done"))
 
     # 3. cut_ri_branch with NO RC-only commits (working_sha == src_sha): cuts ONLY release/*, skips RI
@@ -1087,7 +1219,7 @@ def test_working_branch_auth_release_defers_release_branch_and_skips_zero_diff_p
     orch_fin = Orchestrator(
         CONFIG,
         st,
-        as_of=date(2026, 12, 16),
+        as_of=date(2026, 12, 17),
         step_defaults={
             "finalize.cut_ri_branch": {"working_commit": src_sha, "existing_branches": {}},
         },
@@ -1127,9 +1259,9 @@ def test_working_branch_auth_release_defers_release_branch_and_skips_zero_diff_p
     assert seen_commits == [src_sha]
 
 
-def test_working_branch_auth_release_with_rc_fixes_requires_only_integration_pr(monkeypatch):
-    """When RC fixes ARE landed on `working-release/*` (`working_sha != source_commit`) for a
-    `working`-branch release, `cut_ri_branch` cuts BOTH `release/*` and `release-integration/*`,
+def test_authenticator_only_regular_release_with_rc_fixes_requires_only_integration_pr(monkeypatch):
+    """When RC fixes ARE landed on `working-release/*` (`working_sha != source_commit`) for an
+    Authenticator-only regular release, `cut_ri_branch` cuts BOTH `release/*` and `release-integration/*`,
     and `integ_prs` / `integ_prs_merged` require ONLY the integration PR (no freeze PR)."""
     from orchestrator import environment as env_mod
     from steps.finalize import integ_prs as IP
@@ -1142,32 +1274,34 @@ def test_working_branch_auth_release_with_rc_fixes_requires_only_integration_pr(
         lambda branches, sha, **_kw: (created_batches.append((list(branches), sha)) or (True, {"branches": branches}, "")),
     )
 
-    st = _signed_hotfix_state(source_branch="working")
+    st = _signed_regular_state("2026-12-16-auth", ccd="2026-12-16", targets=["authenticator"])
     src_sha = "a" * 40
     patched_sha = "b" * 40
     st.versions["authenticator"] = "release/2026/12/16"
-    st.set_step("hotfix_prep", "cut_branches", StepState(status="done", data={
+    for sid in ("flight_reminder", "lockdown", "cg", "vitals"):
+        st.set_step("preflight", sid, StepState(status="done"))
+    for sid in ("pr_reminder", "localization", "localization_pr"):
+        st.set_step("ccd", sid, StepState(status="done"))
+    st.set_step("build_verify", "cut_branches", StepState(status="done", data={
         "source_branch": "working",
         "source_commit": src_sha,
         "defer_release_branch": True,
     }))
-    for sid in ("commit_changes", "trigger_rc_build"):
-        st.set_step("hotfix_prep", sid, StepState(status="done"))
-    for sid in ("auth_ecs", "telemetry_verify", "auth_ecs_ui", "rc_report_generate", "rc_report_notify", "rc_report_gate"):
+    for sid in ("trigger_rc_build", "auth_ecs", "telemetry_verify", "auth_ecs_ui", "rc_report_generate", "rc_report_notify", "rc_report_gate"):
         st.set_step("build_verify", sid, StepState(status="done"))
     st.gate_decisions.append({
         "step": "build_verify.rc_report_gate",
         "decision": "approved",
-        "at": "2026-12-16T12:00:00+00:00",
+        "at": "2026-12-17T12:00:00+00:00",
         "by": "owner@microsoft.com",
     })
-    for sid in ("clone_plans_auth", "ui_test_status", "ui_failures", "distribute_tests", "send_invite", "activate_chat", "bugbash_updates"):
+    for sid in ("clone_plans_auth", "ui_test_status", "distribute_tests", "send_invite", "activate_chat", "bugbash_updates"):
         st.set_step("bug_bash", sid, StepState(status="done"))
 
     orch = Orchestrator(
         CONFIG,
         st,
-        as_of=date(2026, 12, 16),
+        as_of=date(2026, 12, 17),
         step_defaults={
             "finalize.cut_ri_branch": {"working_commit": patched_sha, "existing_branches": {}},
         },
@@ -1187,37 +1321,58 @@ def test_working_branch_auth_release_with_rc_fixes_requires_only_integration_pr(
     assert specs == [("integration", "release-integration/2026/12/16", "working")]
 
 
-def test_working_branch_auth_release_includes_auth_only_bug_bash_phase():
-    """`working`-branch Authenticator releases automatically include an Auth-only `bug_bash`
-    phase (no `clone_plans_broker` or Native Auth signoff), whereas `release/*` patch hotfixes
-    continue to skip `bug_bash`."""
+def test_single_target_regular_releases_auth_only_and_sdk_only_end_to_end(tmp_path, monkeypatch):
+    """Both Authenticator-only and SDK-only regular releases initialize with collision-free IDs,
+    compose target-scoped Bug Bash / RC reports / PR scopes, and never leak untargeted checks."""
+    from orchestrator.commands import console_rpc
+    from orchestrator import diagnosis as DIAG, status_email as SE
     from steps.bug_bash import bugbash_updates as BU, send_invite as SI, ui_results as UR
+    from tools import checks
 
-    st_working = _signed_hotfix_state(source_branch="working")
-    orch_w = Orchestrator(CONFIG, st_working, as_of=date(2026, 12, 16), step_defaults={})
-    phase_ids_w = [p.id for p in orch_w.workflow.phases]
-    assert "bug_bash" in phase_ids_w
-    assert phase_ids_w.index("build_verify") < phase_ids_w.index("bug_bash") < phase_ids_w.index("finalize")
-    bb_steps = [s.id for s in orch_w.workflow.phase("bug_bash").steps]
-    assert bb_steps == [
-        "clone_plans_auth",
-        "ui_test_status",
-        "ui_failures",
-        "distribute_tests",
-        "send_invite",
-        "activate_chat",
-        "bugbash_updates",
-    ]
-    assert "clone_plans_broker" not in bb_steps
-    assert "notify_native_auth" not in bb_steps
+    monkeypatch.setattr(checks, "current_az_user", lambda: "owner@microsoft.com")
+    monkeypatch.setattr(checks, "read_pipeline_variable", lambda *_a, **_kw: (True, "", "ok"))
+
+    runs_root = str(tmp_path / "runs")
+    os.makedirs(runs_root, exist_ok=True)
+
+    # 1. Console RPC init_release produces `<ccd>-auth` & `<ccd>-sdk` without colliding (and `<ccd>` for Both)
+    r_auth = console_rpc.handle_rpc(
+        "init_release",
+        {"ccd": "2026-12-16", "release_kind": "monthly", "targets": ["authenticator"], "auto_verify": False, "reconcile_ccd": True},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert r_auth["ok"] is True
+    assert r_auth["result"]["release_id"] == "2026-12-16-auth"
+    assert "reconcile_ccd" not in r_auth  # Pipeline 3155 never touched for Auth-only!
+
+    r_sdk = console_rpc.handle_rpc(
+        "init_release",
+        {"ccd": "2026-12-16", "release_kind": "monthly", "targets": ["sdk"], "auto_verify": False, "reconcile_ccd": False},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert r_sdk["ok"] is True
+    assert r_sdk["result"]["release_id"] == "2026-12-16-sdk"
+
+    r_both = console_rpc.handle_rpc(
+        "init_release",
+        {"ccd": "2026-12-16", "release_kind": "monthly", "targets": ["sdk", "authenticator"], "auto_verify": False, "reconcile_ccd": False},
+        runs_root=runs_root,
+        config_path=CONFIG,
+    )
+    assert r_both["ok"] is True
+    assert r_both["result"]["release_id"] == "2026-12-16"
 
     # Patch hotfix from release/* still has NO bug_bash phase
     st_patch = _signed_hotfix_state(source_branch="release/2026/12/01")
     orch_p = Orchestrator(CONFIG, st_patch, as_of=date(2026, 12, 16), step_defaults={})
     assert "bug_bash" not in [p.id for p in orch_p.workflow.phases]
 
-    # Verify Auth-only Bug Bash binding & plan_links work without clone_plans_broker or MRWP runs
-    st_working.pipeline_runs = {
+    # 2. Authenticator-only Regular Release Bug Bash binding & invite
+    st_auth = _signed_regular_state("2026-12-16-auth", ccd="2026-12-16", targets=["authenticator"])
+    orch_a = Orchestrator(CONFIG, st_auth, as_of=date(2026, 12, 17), step_defaults={})
+    st_auth.pipeline_runs = {
         "rcs": [
             {
                 "rc": 1,
@@ -1228,28 +1383,74 @@ def test_working_branch_auth_release_includes_auth_only_bug_bash_phase():
             }
         ]
     }
-    st_working.set_step("bug_bash", "clone_plans_auth", StepState(status="done", data={
+    st_auth.set_step("bug_bash", "clone_plans_auth", StepState(status="done", data={
         "plan_id": 714514,
         "suite_id": 3859999,
         "suite_name": "December 2026 Release",
     }))
-    ctx_bb = orch_w.context("bug_bash", "bugbash_updates")
-    assert UR.is_auth_only(ctx_bb) is True
-    binding = UR.current_binding(ctx_bb)
-    assert binding["broker"] is None and binding["ecs_build"] is None and binding["local_build"] is None
-    assert binding["auth_apk_build"] == 197055075 and binding["auth_test_build"] == 197205284
+    ctx_bb_a = orch_a.context("bug_bash", "bugbash_updates")
+    assert UR.is_auth_only(ctx_bb_a) is True and UR.is_sdk_only(ctx_bb_a) is False
+    binding_a = UR.current_binding(ctx_bb_a)
+    assert binding_a["broker"] is None and binding_a["ecs_build"] is None and binding_a["local_build"] is None
+    assert binding_a["auth_apk_build"] == 197055075 and binding_a["auth_test_build"] == 197205284
+    link_names_a = [l["name"] for l in BU.plan_links(ctx_bb_a)]
+    assert "Authenticator suite" in link_names_a and "Broker test plan" not in link_names_a
+    out_inv_a = SI.build(orch_a.context("bug_bash", "send_invite"))
+    assert out_inv_a.__class__.__name__ == "NeedsSkill"
+    assert "Authenticator Release Bug Bash" in out_inv_a.payload["subject"]
+    assert "3859999" in out_inv_a.payload["body"]
 
-    links = BU.plan_links(ctx_bb)
-    link_names = [l["name"] for l in links]
-    assert "Authenticator suite" in link_names
-    assert "Broker test plan" not in link_names
-    assert not any("MRWP" in n for n in link_names)
+    # 3. SDK-only Regular Release RC report, gate, Bug Bash, PR scope, and comms
+    from tests import _mrwp_evidence as ME
 
-    # send_invite composes an Auth-only invite without requiring clone_plans_broker or MRWP runs
-    out_inv = SI.build(orch_w.context("bug_bash", "send_invite"))
-    assert out_inv.__class__.__name__ == "NeedsSkill"
-    assert "Authenticator Release Bug Bash" in out_inv.payload["subject"]
-    assert "3859999" in out_inv.payload["body"]
+    st_sdk = _signed_regular_state("2026-12-16-sdk", ccd="2026-12-16", targets=["sdk"])
+    st_sdk.versions = {"common": "25.2.0", "msal": "8.8.0", "broker": "16.9.0"}
+    suite_rows = {
+        ME.PROD: [*( (f"test_{100 + i}_Pass", "Passed") for i in range(19) ), ("test_199_Fail", "Failed")],
+    }
+    st_sdk.pipeline_runs = {
+        "checker": {"run_id": "1001", "when": "2026-12-16T22:00"},
+        "orchestrator": {"run_id": "2002", "parked": "Remove RC Tags"},
+        "rcs": [
+            {
+                "rc": 1,
+                "ecs": ME.snapshot(3001, suite_rows),
+                "local": ME.snapshot(3002, suite_rows),
+            }
+        ],
+    }
+    for sid in ("checker_fired", "orchestrator_health", "mrwp_ecs", "mrwp_local"):
+        st_sdk.set_step("build_verify", sid, StepState(status="done"))
+    orch_s = Orchestrator(CONFIG, st_sdk, as_of=date(2026, 12, 17), step_defaults={"bug_bash.send_invite": {"flags": "flightA:true"}})
+    composed_rc = rc_report.compose_full_rc_report(orch_s.context("build_verify", "rc_report_generate"))
+    assert "Auth ECS" not in composed_rc["subject"]
+    assert "Both MRWP UI legs clear" in composed_rc["standalone_html"]
+    ok_gate_err, _ = rc_report_gate.validate_gate_approval(st_sdk)
+    assert ok_gate_err == ""
+    assert DIAG.compute_step_failure_signature(orch_s, runs_root, "build_verify", "rc_report_gate") is not None
+
+    st_sdk.set_step("bug_bash", "clone_plans_broker", StepState(status="done", data={
+        "plan_id": 990011,
+        "ui_suite_id": 990012,
+        "plan_name": "Android Monthly Release - Dec 2026",
+    }))
+    ctx_bb_s = orch_s.context("bug_bash", "bugbash_updates")
+    assert UR.is_sdk_only(ctx_bb_s) is True and UR.is_auth_only(ctx_bb_s) is False
+    binding_s = UR.current_binding(ctx_bb_s)
+    assert binding_s["auth"] is None and binding_s["auth_apk_build"] is None
+    assert binding_s["ecs_build"] == 3001 and binding_s["local_build"] == 3002
+    link_names_s = [l["name"] for l in BU.plan_links(ctx_bb_s)]
+    assert "Broker test plan" in link_names_s and "Authenticator suite" not in link_names_s
+    out_inv_s = SI.build(orch_s.context("bug_bash", "send_invite"))
+    assert out_inv_s.__class__.__name__ == "NeedsSkill"
+    assert "SDK Release Bug Bash" in out_inv_s.payload["subject"]
+    assert "990011" in out_inv_s.payload["body"]
+
+    # SDK-only finalize PR scope excludes authenticator, and never switches to Auth rollout email
+    assert integ_prs._selected_repos(orch_s.context("finalize", "integ_prs")) == ["common", "msal", "broker"]
+    st_sdk.set_step("finalize", "final_status_email", StepState(status="done"))
+    assert SE.uses_auth_rollout_template(st_sdk, "cleanup") is False
+    assert SE.in_window(st_sdk, [p.id for p in orch_s.workflow.phases], orch_s.scheduling())[0] is False
 
 
 

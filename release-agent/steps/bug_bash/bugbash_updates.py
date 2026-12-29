@@ -71,7 +71,7 @@ from tools.coordinates import coords
 from tools.pipelines.auth_app import auth_build_url
 from steps.build_verify._common import build_url, latest_rc, valid_id
 from steps.bug_bash.activate_chat import stored_chat_id, chat_state_matches
-from steps.bug_bash.ui_results import completed_result, is_auth_only
+from steps.bug_bash.ui_results import completed_result, is_auth_only, is_sdk_only
 
 ID = "bugbash_updates"
 KIND = "auto_notify"
@@ -95,41 +95,50 @@ def gather(context):
     if inj is not MISSING:
         return (True, inj, "")
     auth_only = is_auth_only(context)
-    bp, asuite = (None if auth_only else _broker_plan(context)), _auth_suite(context)
-    if (not auth_only and not bp) or not asuite:
+    sdk_only = is_sdk_only(context)
+    bp = None if auth_only else _broker_plan(context)
+    asuite = None if sdk_only else _auth_suite(context)
+    if (not auth_only and not bp) or (not sdk_only and not asuite):
         return (False, None, "the Broker plan / Auth suite aren't ready (run the clone steps).")
     try:
         result = completed_result(context)
-        if result["auth"]["target"].get("layout"):
+        auth_target = (result.get("auth") or {}).get("target")
+        if isinstance(auth_target, dict) and auth_target.get("layout"):
             from tools import distribution as D
             context.services.testplans.validate_release_targets(
                 context.release.release_id, context.release.ccd, result["binding"],
                 expected_names=D.release_target_names(
                     {} if auth_only else context.evidence.step("bug_bash", "clone_plans_broker").data,
-                    context.evidence.step("bug_bash", "clone_plans_auth").data))
+                    {} if sdk_only else context.evidence.step("bug_bash", "clone_plans_auth").data))
     except ValueError as exc:
         return False, None, str(exc)
-    return context.services.testplans.gather_progress(bp, BROKER_SUITE_NAME, T.AUTH_PLAN, asuite,
-                              auto_failed_ids=result["auth"]["failed_case_ids"],
-                              auth_automated_ids=result["auth"]["automated_case_ids"],
-                              broker_ui_result=result["broker"], auth_ui_result=result["auth"],
-                              **({"monthly_result": result["monthly"]} if "monthly" in result else {}))
+    return context.services.testplans.gather_progress(
+        bp,
+        BROKER_SUITE_NAME,
+        None if sdk_only else T.AUTH_PLAN,
+        asuite,
+        auto_failed_ids=result["auth"]["failed_case_ids"],
+        auth_automated_ids=result["auth"]["automated_case_ids"],
+        broker_ui_result=result["broker"],
+        auth_ui_result=result["auth"],
+        **({"monthly_result": result["monthly"]} if "monthly" in result else {}),
+    )
 
 def plan_links(context):
     """Header destinations from the current release targets and recorded RC run IDs."""
     auth_only = is_auth_only(context)
+    sdk_only = is_sdk_only(context)
     rc = latest_rc(context)
     auth_node = rc.get("auth") or {}
-    auth_apk_id = (auth_node.get("build") or {}).get("run_id")
-    runs = (
-        [("Auth UI test run", (auth_node.get("test") or {}).get("run_id"), auth_build_url)]
-        if auth_only
-        else [
+    auth_apk_id = (auth_node.get("build") or {}).get("run_id") if not sdk_only else None
+    runs = []
+    if not auth_only:
+        runs.extend([
             ("MRWP · ECS run", (rc.get("ecs") or {}).get("run_id"), build_url),
             ("MRWP · Local run", (rc.get("local") or {}).get("run_id"), build_url),
-            ("Auth UI test run", (auth_node.get("test") or {}).get("run_id"), auth_build_url),
-        ]
-    )
+        ])
+    if not sdk_only:
+        runs.append(("Auth UI test run", (auth_node.get("test") or {}).get("run_id"), auth_build_url))
     for name, run_id, _ in runs:
         if not valid_id(run_id):
             raise ValueError(f"Missing/invalid current RC run ID for {name}; refresh the owning verification step")
@@ -138,22 +147,20 @@ def plan_links(context):
         if valid_id(auth_apk_id)
         else []
     )
-    from tools import auth_partition as A
-    auth_data = thaw(context.evidence.step("bug_bash", "clone_plans_auth").data)
-    if A.is_partition(auth_data):
-        A.target(auth_data)
     monthly_links = []
-    if "monthly" in auth_data:
-        from tools import auth_monthly as M
-        monthly_links = M.links(completed_result(context)["monthly"]["target"])
-    plan_items = (
-        [{"name": "Authenticator suite", "url": T.plan_web_url(T.AUTH_PLAN, _auth_suite(context))}]
-        if auth_only
-        else [
-            {"name": "Broker test plan", "url": T.plan_web_url(_broker_plan(context))},
-            {"name": "Authenticator suite", "url": T.plan_web_url(T.AUTH_PLAN, _auth_suite(context))},
-        ]
-    )
+    if not sdk_only:
+        from tools import auth_partition as A
+        auth_data = thaw(context.evidence.step("bug_bash", "clone_plans_auth").data)
+        if A.is_partition(auth_data):
+            A.target(auth_data)
+        if "monthly" in auth_data:
+            from tools import auth_monthly as M
+            monthly_links = M.links(completed_result(context)["monthly"]["target"])
+    plan_items = []
+    if not auth_only:
+        plan_items.append({"name": "Broker test plan", "url": T.plan_web_url(_broker_plan(context))})
+    if not sdk_only:
+        plan_items.append({"name": "Authenticator suite", "url": T.plan_web_url(T.AUTH_PLAN, _auth_suite(context))})
     return plan_items + [{"name": name, "url": url_for(run_id)} for name, run_id, url_for in (*extra_runs, *runs)] + [
         {"name": "Get test accounts", "url": coords.link("test_accounts")},
     ] + monthly_links

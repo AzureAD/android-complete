@@ -226,6 +226,9 @@ def receipt_plan(orch, cfg, build, *, plan_factory=None):
         build.get("templateParameters") or {}, plan_factory=plan_factory)
 
 
+_CLOCK_SKEW_TOLERANCE = timedelta(minutes=1)
+
+
 def receipt_time(build, step, *, now=None):
     def parse(value):
         parsed = datetime.fromisoformat(_text(value, "receipt time").replace("Z", "+00:00"))
@@ -235,10 +238,12 @@ def receipt_time(build, step, *, now=None):
     queued = parse(build.get("queueTime"))
     execution_start = parse((step.execution or {}).get("started_at"))
     # Queuing has a bounded 90s request timeout; a later matching run is not our receipt.
+    # Allow symmetric ±1m clock-skew tolerance between the local host and ADO server clocks.
     attempt_start = parse(step.data.get("in_flight_since") or (step.execution or {}).get("started_at"))
-    if (queued < execution_start or queued < attempt_start
+    lower_bound = max(execution_start, attempt_start) - _CLOCK_SKEW_TOLERANCE
+    if (queued < lower_bound
             or queued > attempt_start + timedelta(minutes=5)
-            or queued > (now or datetime.now(timezone.utc)) + timedelta(minutes=1)):
+            or queued > (now or datetime.now(timezone.utc)) + _CLOCK_SKEW_TOLERANCE):
         raise ValueError("Localization build is outside this execution's launch window")
     return queued.isoformat()
 

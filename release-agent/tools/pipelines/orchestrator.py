@@ -74,6 +74,15 @@ def _orchestrator_branch_date(build):
     return None
 
 
+def _month_prefix(release_month) -> str:
+    """Normalize '2026-12', '2026-12-16', or '2026-12-16-sdk' -> '2026-12'."""
+    s = str(release_month or "").strip()
+    parts = s.split("-")
+    if len(parts) >= 2 and len(parts[0]) == 4 and parts[0].isdigit() and parts[1].isdigit():
+        return f"{parts[0]}-{parts[1]}"
+    return s
+
+
 def find_orchestrator_run(
     org, project, def_id, release_month, timeout=60, *, ccd=None,
     orchestrator_run_id=None, pinned_run_id=None,
@@ -151,7 +160,8 @@ def find_orchestrator_run(
         if candidates:
             return (True, max(candidates, key=lambda b: b.get("queueTime") or ""), "")
     else:
-        month_prefix = f"{release_month}-"
+        norm_month = _month_prefix(release_month)
+        month_prefix = f"{norm_month}-"
         matches = []
         for b in (builds or []):
             bdate = _orchestrator_branch_date(b)
@@ -175,7 +185,7 @@ def find_orchestrator_run(
     expected = (
         f"AuthenticatorBranch=release-{ccd_date.isoformat()}"
         if ccd_date is not None
-        else f"AuthenticatorBranch=release-{release_month}-*"
+        else f"AuthenticatorBranch=release-{_month_prefix(release_month)}-*"
     )
     return (True, None, f"no orchestrator run matching {expected} found")
 
@@ -248,8 +258,9 @@ def find_checker_runs(
                 matched.append(b)
         matched.sort(key=lambda b: b.get("queueTime") or "", reverse=True)
         return (True, matched, "")
+    norm_month = _month_prefix(release_month)
     inmonth = [b for b in (builds or [])
-               if (b.get("queueTime") or "").startswith(release_month)]
+               if (b.get("queueTime") or "").startswith(norm_month)]
     inmonth.sort(key=lambda b: b.get("queueTime") or "", reverse=True)
     return (True, inmonth, "")
 

@@ -44,8 +44,13 @@ def cmd_set_ccd(args):
     """Change the Code Complete Date. Writes the pipeline override (real change) —
     requires --confirm and a --reason. Without --confirm, previews the write."""
     st, orch = C.load_orch(args.runs_root, args.release, args.config)
-    src = C.ccd_source()
-    if not src.get("pipeline_id"):
+    scope = st.scope
+    if not scope.can_change_ccd:
+        print(f"set-ccd is only supported for regular releases (release '{args.release}' is {scope.release_kind}).")
+        return 1
+    uses_3155 = scope.uses_pipeline_3155
+    src = C.ccd_source() if uses_3155 else {}
+    if uses_3155 and not src.get("pipeline_id"):
         print("No CCD source configured (config/schedule.yaml).")
         return 1
     if not (args.reason and args.reason.strip()):
@@ -70,15 +75,23 @@ def cmd_set_ccd(args):
         what = f"set CCD override → {value}"
 
     if not args.confirm:
-        print(f"[preview] Would {what} on pipeline {src['pipeline_id']} "
-              f"({src['override_variable']}).\n  Re-run with --confirm to write it. Reason: {args.reason.strip()}")
+        if uses_3155:
+            print(f"[preview] Would {what} on pipeline {src['pipeline_id']} "
+                  f"({src['override_variable']}).\n  Re-run with --confirm to write it. Reason: {args.reason.strip()}")
+        else:
+            print(f"[preview] Would update Authenticator-only release CCD → {new_ccd.isoformat()} ({source}); "
+                  f"SDK Pipeline 3155 is untouched.\n  Re-run with --confirm to apply. Reason: {args.reason.strip()}")
         return 0
 
-    with C.global_resource_lock(args.runs_root):
-        res = C.write_ccd_var(src, value)
-    if not res.ok:
-        print(f"Failed to write pipeline variable: {res.detail}")
-        return 1
+    if uses_3155:
+        with C.global_resource_lock(args.runs_root):
+            res = C.write_ccd_var(src, value)
+        if not res.ok:
+            print(f"Failed to write pipeline variable: {res.detail}")
+            return 1
+        detail_msg = res.detail
+    else:
+        detail_msg = "Authenticator-only release: updated local CCD (Pipeline 3155 untouched)."
     st.ccd = new_ccd.isoformat()
     st.ccd_source = source
     st.ccd_conflict = None            # the date is now settled — clear any conflict
@@ -92,7 +105,7 @@ def cmd_set_ccd(args):
     today_d = schedule.today()
     via = schedule.ccd_viability(new_ccd, today_d)
     manual_cur = source == "manual" and (new_ccd.year, new_ccd.month) == (today_d.year, today_d.month)
-    if not via.get("past") or manual_cur:
+    if uses_3155 and (not via.get("past") or manual_cur):
         when = schedule.humanize_delta(via.get("days_to_ccd", 0))
         warn = (
             f"  ⚠ Phase 0 is compressed: only {via.get('runway_days')} of the normal "
@@ -130,9 +143,10 @@ def cmd_set_ccd(args):
                          "any schedule drift for the new date.")
     except Exception:
         pass
+    pipe_note = "pipeline updated" if uses_3155 else "local schedule updated"
     C.emit(args.runs_root, args.release,
-           f"✅ CCD set to **{st.ccd}** ({source}); pipeline updated. "
-           f"Phase 0 opens {opens} (CCD-7).\n  {res.detail}{sync_note}", kind="ccd")
+           f"✅ CCD set to **{st.ccd}** ({source}); {pipe_note}. "
+           f"Phase 0 opens {opens} (CCD-7).\n  {detail_msg}{sync_note}", kind="ccd")
     return 0
 
 

@@ -264,7 +264,9 @@ def gather_progress(broker_plan_id, broker_suite_name, auth_plan_id, auth_suite_
         okb, bpts, db = _broker_points(broker_plan_id, broker_suite_name, timeout)
         if not okb:
             return (False, None, f"broker: {db}")
-    if category:
+    if auth_plan_id is None or auth_suite_id is None:
+        apts = []
+    elif category:
         oka, apts, da = _points_of_suite(auth_plan_id, auth_target["manual_suite_id"], timeout)
         if not oka:
             return False, None, f"auth manual: {da}"
@@ -278,8 +280,8 @@ def gather_progress(broker_plan_id, broker_suite_name, auth_plan_id, auth_suite_
         apts = [*apts, *auto_points]
     else:
         oka, apts, da = _points_of_suite(auth_plan_id, auth_suite_id, timeout)
-    if not oka:
-        return (False, None, f"auth: {da}")
+        if not oka:
+            return (False, None, f"auth: {da}")
 
     found = {}
     for pt in apts:

@@ -270,9 +270,10 @@ def _manual_test_pass_details(state, manual_status: str, phase_order, selection)
     if manual_status in ("not_started", "complete"):
         details: list[dict] = []
     else:
+        rel_targets = getattr(state, "targets", None) or ("sdk", "authenticator")
         clones_done = (
-            _is_done(state, "bug_bash", "clone_plans_broker", selection)
-            and _is_done(state, "bug_bash", "clone_plans_auth", selection)
+            (_is_done(state, "bug_bash", "clone_plans_broker", selection) or "sdk" not in rel_targets)
+            and (_is_done(state, "bug_bash", "clone_plans_auth", selection) or "authenticator" not in rel_targets)
         )
         ui_fill_done = _is_done(state, "bug_bash", "ui_test_status", selection)
         invite_done = _is_done(state, "bug_bash", "send_invite", selection)
@@ -288,11 +289,16 @@ def _manual_test_pass_details(state, manual_status: str, phase_order, selection)
         if has_counts and not isinstance(rem_n, int):
             rem_n = max(0, total_n - done_n)
 
+        plan_scope = (
+            "Broker"
+            if "authenticator" not in rel_targets
+            else ("Authenticator" if "sdk" not in rel_targets else "Broker and Authenticator")
+        )
         if not clones_done:
             headline = (
                 "On hold while preparing Bug Bash test plans; release team actively resolving."
                 if manual_status == "blocked"
-                else "Preparing Bug Bash test plans for Broker and Authenticator."
+                else f"Preparing Bug Bash test plans for {plan_scope}."
             )
         elif not ui_fill_done:
             headline = (
@@ -490,12 +496,20 @@ def milestones(
     cc_status = "complete" if cc_done else _step_status(state, "ccd", "final_reminder", phase_order, selection)
 
     # 2. Automated Test Pass (Phase 2 `build_verify`)
+    rel_targets = getattr(state, "targets", None) or ("sdk", "authenticator")
+    has_auth = "authenticator" in rel_targets
     auto_steps = [
         ("build_verify", "orchestrator_health"),
         ("build_verify", "mrwp_ecs"),
         ("build_verify", "mrwp_local"),
-        ("build_verify", "auth_ecs"),
-        ("build_verify", "auth_ecs_ui"),
+        *(
+            [
+                ("build_verify", "auth_ecs"),
+                ("build_verify", "auth_ecs_ui"),
+            ]
+            if has_auth
+            else []
+        ),
         ("build_verify", "rc_report_generate"),
         ("build_verify", "rc_report_notify"),
         ("build_verify", "rc_report_gate"),
@@ -515,7 +529,7 @@ def milestones(
     # 3. Manual Test Pass (Phase 3 `bug_bash`)
     p3_steps = [
         ("bug_bash", "clone_plans_broker"),
-        ("bug_bash", "clone_plans_auth"),
+        *([("bug_bash", "clone_plans_auth")] if has_auth else []),
         ("bug_bash", "ui_test_status"),
         ("bug_bash", "distribute_tests"),
         ("bug_bash", "send_invite"),
@@ -603,15 +617,17 @@ def current_status_line(state, phase_order, ms, *, stage: str = "daily", ccd_lon
 def uses_auth_rollout_template(state, frontier_id: Optional[str] = None) -> bool:
     """True when partner status comms use the Authenticator Rollout template (`auth_rollout_email`).
 
-    Always true for hotfix releases (no SDK partner comms; partner notifications begin at
-    `rollout_start` / P3 using the Authenticator template), Authenticator-only runs, and
-    monthly releases once they reach `rollout_start` / `monitor` / `partner` / `cleanup`
-    or complete `finalize.final_status_email`.
+    True for Authenticator-targeted hotfix releases, Authenticator-only regular runs, and
+    combined monthly releases once they reach `rollout_start` / `monitor` / `partner` / `cleanup`
+    or complete `finalize.final_status_email`. Never true for SDK-only releases (no Authenticator target).
     """
     from orchestrator import auth_rollout_email as ARE
 
+    targets = getattr(state, "targets", None) or ("sdk", "authenticator")
+    if "authenticator" not in targets:
+        return False
     is_hotfix = getattr(state, "release_kind", "monthly") == "hotfix"
-    has_sdk = "sdk" in (getattr(state, "targets", None) or ("sdk", "authenticator"))
+    has_sdk = "sdk" in targets
     return bool(
         is_hotfix
         or not has_sdk
@@ -637,6 +653,8 @@ def in_window(state, phase_order, selection=None):
     if ci < si:
         return (False, f"before Phase 2 (current: {cur})")
     if ei >= 0 and ci >= ei:
+        return (False, f"at/after Phase 5 (current: {cur}) — status emails are done")
+    if cur == "cleanup" or state.is_done("finalize", "final_status_email"):
         return (False, f"at/after Phase 5 (current: {cur}) — status emails are done")
     return (True, "")
 

@@ -1,4 +1,4 @@
-import { saveCachedSnapshot, getCachedSnapshot, kvGet, kvSet } from './db.js';
+import { saveCachedSnapshot, getCachedSnapshot, pruneCachedSnapshots, kvGet, kvSet } from './db.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 
 const ALL_CO_PROCESSOR_SKILLS = [
@@ -291,8 +291,11 @@ export class ReleasesController {
       initReconcileCcdRow: document.getElementById('initReconcileCcdRow'),
       initReconcileCcdCheck: document.getElementById('initReconcileCcdCheck'),
       hotfixTargetsBox: document.getElementById('hotfixTargetsBox'),
+      initTargetsLabel: document.getElementById('initTargetsLabel'),
       hotfixTargetSdk: document.getElementById('hotfixTargetSdk'),
+      initTargetSdkHint: document.getElementById('initTargetSdkHint'),
       hotfixTargetAuth: document.getElementById('hotfixTargetAuth'),
+      initTargetAuthHint: document.getElementById('initTargetAuthHint'),
       hotfixSdkBox: document.getElementById('hotfixSdkBox'),
       initSdkTrainSelect: document.getElementById('initSdkTrainSelect'),
       initSdkCommonCheck: document.getElementById('initSdkCommonCheck'),
@@ -416,12 +419,21 @@ export class ReleasesController {
       this.renderSidebarList();
       this.renderHeader();
     }
-    if (lastReleaseId) {
-      const cachedSnap = await getCachedSnapshot(lastReleaseId);
+    const validCachedId =
+      lastReleaseId &&
+      this.releases.some((r) => r.release_id === lastReleaseId && r.lifecycle_status !== 'error')
+        ? lastReleaseId
+        : this.releases.find((r) => r.lifecycle_status !== 'error')?.release_id || null;
+    if (validCachedId) {
+      const cachedSnap = await getCachedSnapshot(validCachedId);
       if (cachedSnap) {
-        this.activeReleaseId = lastReleaseId;
+        this.activeReleaseId = validCachedId;
         this._applySnapshot(cachedSnap, { preserveSelection: false });
       }
+    } else if (cachedIndex) {
+      this.activeReleaseId = null;
+      this.snapshot = null;
+      this.renderEmptyVsBoard();
     }
 
     // 2. Sync live from backend & connect SSE
@@ -822,6 +834,7 @@ export class ReleasesController {
       if (data.active_profile) this.activeProfile = data.active_profile;
       if (data.scheduler) this.scheduler = data.scheduler;
       await kvSet('releasesIndex', data);
+      await pruneCachedSnapshots(this.releases.map((r) => r.release_id)).catch(() => {});
 
       this.renderSidebarList();
       this.renderHeader();
@@ -829,13 +842,16 @@ export class ReleasesController {
       const targetId =
         this.activeReleaseId && this.releases.some((r) => r.release_id === this.activeReleaseId)
           ? this.activeReleaseId
-          : this.releases[0]?.release_id || null;
+          : this.releases.find((r) => r.lifecycle_status !== 'error')?.release_id ||
+            this.releases[0]?.release_id ||
+            null;
 
       if (targetId) {
         await this.selectRelease(targetId, this.selectedKey);
       } else {
         this.activeReleaseId = null;
         this.snapshot = null;
+        await kvSet('activeReleaseId', null).catch(() => {});
         this.renderEmptyVsBoard();
       }
     } catch (err) {
@@ -1177,6 +1193,7 @@ export class ReleasesController {
             ? rel.targets
             : ['sdk', 'authenticator'];
         const hotfixTag = this._formatHotfixBadge(relKind, relTargets);
+        const scopeBadgeCls = relKind === 'hotfix' ? 'hotfix' : 'sched';
         const dateLabel = relKind === 'hotfix' ? `Date ${rel.ccd || 'TBD'}` : `CCD ${rel.ccd || 'TBD'}`;
 
         return `
@@ -1185,7 +1202,7 @@ export class ReleasesController {
               <span>${escapeHtml(rel.release_id)}</span>
               <span class="badge ${badgeCls}">${escapeHtml(badgeTxt)}</span>
             </div>
-            ${hotfixTag ? `<div style="margin:3px 0 2px"><span class="badge hotfix">${escapeHtml(hotfixTag)}</span></div>` : ''}
+            ${hotfixTag ? `<div style="margin:3px 0 2px"><span class="badge ${scopeBadgeCls}">${escapeHtml(hotfixTag)}</span></div>` : ''}
             <div class="release-card-meta">
               ${escapeHtml(dateLabel)} · Owner: ${escapeHtml(ownerAlias)} (${done}/${total})
             </div>
@@ -1199,13 +1216,17 @@ export class ReleasesController {
   }
 
   _formatHotfixBadge(releaseKind, targets) {
-    if (releaseKind !== 'hotfix') return '';
-    const t = Array.isArray(targets) ? targets : [];
+    const t = Array.isArray(targets) ? targets : ['sdk', 'authenticator'];
     const hasSdk = t.includes('sdk');
     const hasAuth = t.includes('authenticator');
-    if (hasSdk && hasAuth) return '🔥 HOTFIX · SDK+Auth';
-    if (hasSdk) return '🔥 HOTFIX · SDK';
-    return '🔥 HOTFIX · Auth';
+    if (releaseKind === 'hotfix') {
+      if (hasSdk && hasAuth) return '🔥 HOTFIX · SDK+Auth';
+      if (hasSdk) return '🔥 HOTFIX · SDK';
+      return '🔥 HOTFIX · Auth';
+    }
+    if (hasSdk && !hasAuth) return '📦 SDK ONLY';
+    if (hasAuth && !hasSdk) return '📱 AUTH ONLY';
+    return '';
   }
 
   _topCardById(id, snap = this.snapshot) {
@@ -5024,21 +5045,32 @@ export class ReleasesController {
     `;
   }
 
+  _hasWorkflowStep(phaseId, stepId) {
+    const phases = Array.isArray(this.snapshot?.phases) ? this.snapshot.phases : [];
+    const ph = phases.find((p) => p?.id === phaseId);
+    return Boolean(ph && Array.isArray(ph.steps) && ph.steps.some((s) => s?.id === stepId));
+  }
+
   _renderRcGateRecoveryHtml(step) {
-    const targets = Array.isArray(this.snapshot?.targets) ? this.snapshot.targets : ['sdk', 'authenticator'];
-    const hasSdk = targets.includes('sdk');
+    const hasAuthUi = this._hasWorkflowStep('build_verify', 'auth_ecs_ui');
+    const hasAuthBuild = this._hasWorkflowStep('build_verify', 'auth_ecs');
+    const hasMrwpEcs = this._hasWorkflowStep('build_verify', 'mrwp_ecs');
+    const hasMrwpLocal = this._hasWorkflowStep('build_verify', 'mrwp_local');
+    const hasOrchHealth = this._hasWorkflowStep('build_verify', 'orchestrator_health');
+    const hasSdk = hasMrwpEcs || hasMrwpLocal || hasOrchHealth;
+    const hasAuth = hasAuthUi || hasAuthBuild;
     const belowRaw = Array.isArray(step?.gate_view?.below_threshold_legs) ? step.gate_view.below_threshold_legs : [];
     const belowText = belowRaw
       .map((l) => (typeof l === 'string' ? l : l?.leg || l?.name || ''))
       .join(' | ')
       .toLowerCase();
-    const authBlocked = belowText.includes('authenticator') || belowText.includes('auth');
-    const ecsBlocked = hasSdk && belowText.includes('mrwp ecs');
-    const localBlocked = hasSdk && belowText.includes('mrwp local');
+    const authBlocked = hasAuthUi && (belowText.includes('authenticator') || belowText.includes('auth'));
+    const ecsBlocked = hasMrwpEcs && belowText.includes('mrwp ecs');
+    const localBlocked = hasMrwpLocal && belowText.includes('mrwp local');
     const anyBlocked = Boolean(step?.gate_view?.threshold_blocked || belowRaw.length > 0);
     const nature = String(step?.diagnosis?.failure_nature || '').toLowerCase();
-    const authMissing = belowText.includes('no result') || belowText.includes('missing');
-    const authUiRun = this._topCardById('auth_ui_testing')?.primary || '';
+    const authMissing = hasAuthUi && (belowText.includes('no result') || belowText.includes('missing'));
+    const authUiRun = hasAuth ? this._topCardById('auth_ui_testing')?.primary || '' : '';
 
     const failingStepForRetry =
       authBlocked && !ecsBlocked && !localBlocked
@@ -5061,29 +5093,25 @@ export class ReleasesController {
       belowRaw.join('; ') || 'sub-90% suite'
     }). Inspect the failing test logs and pipeline stages (read-only), tell me whether these are flaky infra issues or real code bugs, and recommend the exact next action (retry failed ADO stage, queue a fresh run, cherry-pick a fix, or approve with threshold override + draft audit justification).`;
 
-    const allRefreshOptions = [
+    const candidateRefreshOptions = [
       {
         step: 'auth_ecs_ui',
         label: '🔄 Refresh Auth UI Status from ADO',
         reason: 'Re-reading latest Authenticator Firebase UI results after manual retry in ADO',
         effect: 'Read-only data refresh: re-reads the latest 444678 run from ADO and regenerates the RC report. Does NOT trigger or retry any pipeline.',
       },
-      ...(hasSdk
-        ? [
-            {
-              step: 'mrwp_ecs',
-              label: '🔄 Refresh MRWP ECS Status from ADO',
-              reason: 'Re-reading latest MRWP ECS results after manual retry in ADO',
-              effect: 'Read-only data refresh: re-reads the current MRWP ECS run and regenerates the RC report. Does NOT trigger a pipeline.',
-            },
-            {
-              step: 'mrwp_local',
-              label: '🔄 Refresh MRWP Local Status from ADO',
-              reason: 'Re-reading latest MRWP Local results after manual retry in ADO',
-              effect: 'Read-only data refresh: re-reads the current MRWP Local run and regenerates the RC report. Does NOT trigger a pipeline.',
-            },
-          ]
-        : []),
+      {
+        step: 'mrwp_ecs',
+        label: '🔄 Refresh MRWP ECS Status from ADO',
+        reason: 'Re-reading latest MRWP ECS results after manual retry in ADO',
+        effect: 'Read-only data refresh: re-reads the current MRWP ECS run and regenerates the RC report. Does NOT trigger a pipeline.',
+      },
+      {
+        step: 'mrwp_local',
+        label: '🔄 Refresh MRWP Local Status from ADO',
+        reason: 'Re-reading latest MRWP Local results after manual retry in ADO',
+        effect: 'Read-only data refresh: re-reads the current MRWP Local run and regenerates the RC report. Does NOT trigger a pipeline.',
+      },
       {
         step: 'auth_ecs',
         label: '🩹 Code Patch — Re-open from Auth APK Build (auth_ecs)',
@@ -5092,17 +5120,16 @@ export class ReleasesController {
           ? 'Use after pushing an Authenticator code fix and starting a new 475778 build: re-opens auth_ecs → telemetry_verify + auth_ecs_ui → RC report while keeping MRWP ECS/Local intact.'
           : 'Use after pushing an Authenticator code fix and starting a new 475778 build: re-opens auth_ecs → telemetry_verify + auth_ecs_ui → RC report.',
       },
-      ...(hasSdk
-        ? [
-            {
-              step: 'orchestrator_health',
-              label: '🚀 New RC — Re-open Full Phase 2 (orchestrator_health)',
-              reason: 'Broker/SDK code patch cherry-picked; re-opening full Phase 2 for RC(N+1)',
-              effect: 'Use after cherry-picking a Broker/SDK fix and triggering RC(N+1) on Release Orchestrator: re-opens all of Phase 2 for full ECS/Local parity.',
-            },
-          ]
-        : []),
+      {
+        step: 'orchestrator_health',
+        label: '🚀 New RC — Re-open Full Phase 2 (orchestrator_health)',
+        reason: 'Broker/SDK code patch cherry-picked; re-opening full Phase 2 for RC(N+1)',
+        effect: 'Use after cherry-picking a Broker/SDK fix and triggering RC(N+1) on Release Orchestrator: re-opens all of Phase 2 for full ECS/Local parity.',
+      },
     ];
+    const allRefreshOptions = candidateRefreshOptions.filter((opt) =>
+      this._hasWorkflowStep('build_verify', opt.step)
+    );
 
     const renderRefreshRow = (opt) => `
       <div style="padding:7px 9px;border:1px solid var(--border-subtle);border-radius:6px;background:rgba(15,23,42,0.35)">
@@ -6132,9 +6159,24 @@ export class ReleasesController {
     return `${base}-${n}`;
   }
 
+  _defaultMonthlyReleaseId(dateIso, targets) {
+    const hasSdk = targets.includes('sdk');
+    const hasAuth = targets.includes('authenticator');
+    const d = /^\d{4}-\d{2}-\d{2}$/.test(String(dateIso || '').trim()) ? String(dateIso).trim() : 'YYYY-MM-DD';
+    if (hasSdk && hasAuth) return d;
+    const suffix = hasSdk ? 'sdk' : 'auth';
+    const base = `${d}-${suffix}`;
+    if (d === 'YYYY-MM-DD') return base;
+    const existing = new Set((this.releases || []).map((r) => r?.release_id).filter(Boolean));
+    if (!existing.has(base)) return base;
+    let n = 2;
+    while (existing.has(`${base}-${n}`)) n += 1;
+    return `${base}-${n}`;
+  }
+
   _syncNewReleaseModalMode() {
     const isHotfix = this.initKind === 'hotfix';
-    const targets = isHotfix ? this._selectedHotfixTargets() : ['sdk', 'authenticator'];
+    const targets = this._selectedHotfixTargets();
     const hasSdk = targets.includes('sdk');
     const hasAuth = targets.includes('authenticator');
 
@@ -6148,9 +6190,27 @@ export class ReleasesController {
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
     }
-    this.els.hotfixTargetsBox?.classList.toggle('hidden', !isHotfix);
+    this.els.hotfixTargetsBox?.classList.remove('hidden');
+    if (this.els.initTargetsLabel) {
+      this.els.initTargetsLabel.textContent = isHotfix
+        ? 'Hotfix Targets (select one or both):'
+        : 'Release Scope (select SDK, Authenticator, or both — default: Both):';
+    }
+    if (this.els.initTargetSdkHint) {
+      this.els.initTargetSdkHint.innerHTML = isHotfix
+        ? 'Queues Engineering <code>#3033</code> (<code>hot-fix.yml</code>), tracks MRWP <code>HF-ECS</code>/<code>HF-Local</code>, manages all 3 ADO approval gates, opens/merges Freeze &amp; Integration PRs, and verifies Maven Central + GitHub releases.'
+        : 'Runs CCD Pipeline <code>#3155</code> → Release Orchestrator <code>#2828</code> → MRWP <code>#2519</code> (ECS + Local), SDK Bug Bash, Maven Central + OneAuth PR, and GitHub release notes.';
+    }
+    if (this.els.initTargetAuthHint) {
+      this.els.initTargetAuthHint.innerHTML = isHotfix
+        ? 'Cuts <code>release/*</code> &amp; <code>working-release/*</code> from an existing <code>release/*</code> branch via ADO Git API, runs <code>475778</code> + <code>444678</code> UI tests, Freeze PR, and Play Store staged rollout.'
+        : !hasSdk && hasAuth
+          ? 'Cuts <code>working-release/*</code> from mainline <code>working</code> (no SDK <code>#3155</code>/<code>#2828</code>), runs OneLoc <code>#405133</code>, Auth RC <code>#475778</code> + UI <code>#444678</code>, Auth Bug Bash, Play Store rollout, and Partner Stores.'
+          : 'Runs OneLoc <code>#405133</code>, Auth RC <code>#475778</code> + Firebase UI <code>#444678</code>, Auth Bug Bash, Freeze/Integration PRs, Play Store staged rollout, and Partner Stores.';
+    }
+
     this.els.initCandidatesSection?.classList.toggle('hidden', isHotfix);
-    this.els.initReconcileCcdRow?.classList.toggle('hidden', isHotfix);
+    this.els.initReconcileCcdRow?.classList.toggle('hidden', isHotfix || !hasSdk);
     // SDK-only hotfixes use version-based branches (no date needed); hide Hotfix Branch Date unless Monthly or Auth is selected.
     const showDateSection = !isHotfix || hasAuth;
     this.els.initCcdSection?.classList.toggle('hidden', !showDateSection);
@@ -6238,15 +6298,25 @@ export class ReleasesController {
       }
     }
 
+    const curCcd = (this.els.initCcdInput?.value || '').trim();
+    const monthlyPreviewRid = !isHotfix ? this._defaultMonthlyReleaseId(curCcd, targets) : '';
     if (this.els.initCcdLabel) {
       this.els.initCcdLabel.textContent = isHotfix
         ? 'Hotfix Branch Date (YYYY-MM-DD, auto-filled to today)'
-        : 'Code Complete Day — CCD (YYYY-MM-DD, also used as Release ID)';
+        : hasSdk && hasAuth
+          ? 'Code Complete Day — CCD (YYYY-MM-DD, also used as Release ID)'
+          : targets.length
+            ? `Code Complete Day — CCD (YYYY-MM-DD → Release ID ${monthlyPreviewRid})`
+            : 'Code Complete Day — CCD (YYYY-MM-DD)';
     }
     if (this.els.initCcdHint) {
       this.els.initCcdHint.textContent = isHotfix
         ? 'Owner and timezone are detected automatically. Pipeline 3155 (Monthly CCD Checker) is never modified for hotfixes.'
-        : 'Owner and timezone are detected automatically. Any date in the current month or a future month is allowed.';
+        : !hasSdk && hasAuth
+          ? `Authenticator-only regular release (${monthlyPreviewRid}): cuts working-release/* from mainline working; SDK Pipeline 3155 is untouched.`
+          : hasSdk && !hasAuth
+            ? `SDK-only regular release (${monthlyPreviewRid}): runs SDK release & Bug Bash without Authenticator verification or Play Store rollout.`
+            : 'Owner and timezone are detected automatically. Any date in the current month or a future month is allowed.';
     }
     if (this.els.initSourceBranchInput) {
       this.els.initSourceBranchInput.required = Boolean(isHotfix && hasAuth);
@@ -6281,7 +6351,7 @@ export class ReleasesController {
     }
 
     if (this.els.newReleaseSubmitBtn && !this.initInProgress) {
-      this.els.newReleaseSubmitBtn.disabled = isHotfix && targets.length === 0;
+      this.els.newReleaseSubmitBtn.disabled = targets.length === 0;
     }
   }
 
@@ -6295,7 +6365,7 @@ export class ReleasesController {
           ? { branch: item, tag: null }
           : { branch: String(item?.branch || ''), tag: item?.tag ? String(item.tag) : null }
       )
-      .filter((item) => item.branch)
+      .filter((item) => item.branch && item.branch !== 'working')
       .slice(0, 10);
   }
 
@@ -6308,11 +6378,7 @@ export class ReleasesController {
   _renderSourceBranchMenu({ filterText = '' } = {}) {
     const menu = this.els.hotfixSourceBranchMenu;
     if (!menu) return;
-    const recent = this._recentReleaseBranchEntries();
-    const all = [
-      { branch: 'working', tag: 'mainline (Auth release)', _mainline: true },
-      ...recent.filter((item) => item.branch !== 'working'),
-    ];
+    const all = this._recentReleaseBranchEntries();
     const curVal = (this.els.initSourceBranchInput?.value || '').trim();
     const q = String(filterText || '').trim().toLowerCase();
     const items = q
@@ -6324,18 +6390,16 @@ export class ReleasesController {
       : all;
     if (!items.length) {
       menu.innerHTML = all.length
-        ? `<div class="branch-combo-empty">No matching recent branch — press Enter or keep typing any custom branch name.</div>`
-        : `<div class="branch-combo-empty">No recent release/* branches loaded yet — type any branch name.</div>`;
+        ? `<div class="branch-combo-empty">No matching recent release/* branch — press Enter or keep typing any release/* branch name.</div>`
+        : `<div class="branch-combo-empty">No recent release/* branches loaded yet — type a release/YYYY/MM/DD branch name.</div>`;
       return;
     }
     menu.innerHTML = items
       .map((item) => {
         const selected = item.branch === curVal;
-        const tagHtml = item._mainline
-          ? `<span class="mini-chip active" style="font-family:var(--font-mono)">🌿 ${escapeHtml(item.tag)}</span>`
-          : item.tag
-            ? `<span class="mini-chip ok" style="font-family:var(--font-mono)">🏷 ${escapeHtml(item.tag)}</span>`
-            : `<span class="mini-chip">untagged</span>`;
+        const tagHtml = item.tag
+          ? `<span class="mini-chip ok" style="font-family:var(--font-mono)">🏷 ${escapeHtml(item.tag)}</span>`
+          : `<span class="mini-chip">untagged</span>`;
         return `
           <button
             type="button"
@@ -6367,17 +6431,26 @@ export class ReleasesController {
   }
 
   _setInitKind(kind) {
+    const prevKind = this.initKind;
     this.initKind = kind === 'hotfix' ? 'hotfix' : 'monthly';
     const now = new Date();
     const todayIso =
       this.hotfixDefaults?.date ||
       `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     if (this.initKind === 'hotfix') {
+      if (prevKind !== 'hotfix') {
+        if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.checked = false;
+        if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.checked = false;
+      }
       this.els.initCcdInput.value = todayIso;
       if (this.els.initSourceBranchInput && !this.els.initSourceBranchInput.value.trim()) {
         this.els.initSourceBranchInput.value = this.hotfixDefaults?.source_branch || '';
       }
     } else {
+      if (prevKind !== 'monthly') {
+        if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.checked = true;
+        if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.checked = true;
+      }
       const allCands = this.candidates || [];
       const recIdx = Math.max(
         0,
@@ -6393,8 +6466,8 @@ export class ReleasesController {
     this.els.initReleaseError.classList.add('hidden');
     this.els.initReleaseProgress.classList.add('hidden');
     if (this.els.initReconcileCcdCheck) this.els.initReconcileCcdCheck.checked = true;
-    if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.checked = false;
-    if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.checked = false;
+    if (this.els.hotfixTargetSdk) this.els.hotfixTargetSdk.checked = true;
+    if (this.els.hotfixTargetAuth) this.els.hotfixTargetAuth.checked = true;
     for (const el of [this.els.initSdkCommonCheck, this.els.initSdkMsalCheck, this.els.initSdkBrokerCheck]) {
       if (el) el.checked = false;
     }
@@ -6469,6 +6542,11 @@ export class ReleasesController {
   openSetCcdModal() {
     const snap = this.snapshot;
     if (!snap || !this.els.setCcdModal) return;
+    const targets = Array.isArray(snap.targets) ? snap.targets : ['sdk', 'authenticator'];
+    const touchesPipeline3155 =
+      typeof snap.capabilities?.uses_pipeline_3155 === 'boolean'
+        ? snap.capabilities.uses_pipeline_3155
+        : targets.includes('sdk');
     this.els.setCcdError.classList.add('hidden');
     this.els.setCcdProgress.classList.add('hidden');
     this.els.setCcdDefaultCheck.checked = false;
@@ -6478,10 +6556,17 @@ export class ReleasesController {
     this.els.setCcdReasonInput.value = snap.ccd_conflict
       ? `Reconcile pipeline 3155 override (${snap.ccd_conflict}) with planned CCD ${snap.ccd}`
       : 'Update Code Complete Day in Release Console';
+    if (this.els.setCcdConfirmBtn) {
+      this.els.setCcdConfirmBtn.textContent = touchesPipeline3155
+        ? '✓ Confirm & Update Pipeline 3155'
+        : '✓ Confirm & Update Local CCD';
+    }
 
     const conflictHtml = snap.ccd_conflict
       ? ` · <strong style="color:var(--warning)">Pipeline 3155 override: ${escapeHtml(snap.ccd_conflict)}</strong>`
-      : '';
+      : !touchesPipeline3155
+        ? ` · <span style="color:var(--text-secondary)">Authenticator-only release — updates local CCD &amp; target branch name only (Pipeline 3155 untouched)</span>`
+        : '';
     this.els.setCcdContextBanner.innerHTML =
       `Release <code>${escapeHtml(snap.release_id)}</code> · Current CCD: <strong>${escapeHtml(
         snap.ccd || 'unset'
@@ -6497,6 +6582,11 @@ export class ReleasesController {
 
   async _runSetCcd() {
     if (this.setCcdInProgress || !this.activeReleaseId) return;
+    const targets = Array.isArray(this.snapshot?.targets) ? this.snapshot.targets : ['sdk', 'authenticator'];
+    const touchesPipeline3155 =
+      typeof this.snapshot?.capabilities?.uses_pipeline_3155 === 'boolean'
+        ? this.snapshot.capabilities.uses_pipeline_3155
+        : targets.includes('sdk');
     const useDefault = Boolean(this.els.setCcdDefaultCheck.checked);
     const dateVal = this.els.setCcdInput.value.trim();
     const reason = this.els.setCcdReasonInput.value.trim();
@@ -6514,7 +6604,9 @@ export class ReleasesController {
 
     this.setCcdInProgress = true;
     this.els.setCcdError.classList.add('hidden');
-    this.els.setCcdProgressText.textContent = 'Writing CCD override to ADO Pipeline 3155 and refreshing Entry Gate…';
+    this.els.setCcdProgressText.textContent = touchesPipeline3155
+      ? 'Writing CCD override to ADO Pipeline 3155 and refreshing Entry Gate…'
+      : 'Updating local CCD schedule and refreshing Entry Gate…';
     this.els.setCcdProgress.classList.remove('hidden');
     this.els.setCcdConfirmBtn.disabled = true;
     this.els.setCcdCancelBtn.disabled = true;
@@ -6536,7 +6628,7 @@ export class ReleasesController {
         }),
       });
       if (res.ok === false) {
-        const errMsg = res.error || res.result?.message || res.result?.error || 'Failed to update CCD on Pipeline 3155.';
+        const errMsg = res.error || res.result?.message || res.result?.error || 'Failed to update CCD.';
         this.els.setCcdError.textContent = errMsg;
         this.els.setCcdError.classList.remove('hidden');
         return;
@@ -6547,7 +6639,11 @@ export class ReleasesController {
       }
       this.setCcdInProgress = false;
       this.closeSetCcdModal();
-      showToast(`CCD updated to ${res.snapshot?.ccd || dateVal} on Pipeline 3155`);
+      showToast(
+        touchesPipeline3155
+          ? `CCD updated to ${res.snapshot?.ccd || dateVal} on Pipeline 3155`
+          : `CCD updated to ${res.snapshot?.ccd || dateVal} (local schedule)`
+      );
     } catch (err) {
       this.els.setCcdError.textContent = err.message;
       this.els.setCcdError.classList.remove('hidden');
@@ -6638,7 +6734,6 @@ export class ReleasesController {
       const isDef = Boolean(this.els.setCcdDefaultCheck.checked);
       this.els.setCcdInput.disabled = isDef;
       if (this.els.setCcdPickerBtn) this.els.setCcdPickerBtn.disabled = isDef;
-      this.els.setCcdPreviewBox.classList.add('hidden');
     });
     this.els.setCcdPickerBtn?.addEventListener('click', () => {
       if (this.setCcdInProgress || this.els.setCcdDefaultCheck.checked || !this.els.setCcdDatePicker) return;
@@ -6654,7 +6749,6 @@ export class ReleasesController {
       const picked = this.els.setCcdDatePicker.value;
       if (!picked) return;
       this.els.setCcdInput.value = picked;
-      this.els.setCcdPreviewBox.classList.add('hidden');
     });
     this.els.setCcdForm?.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -6668,6 +6762,7 @@ export class ReleasesController {
       for (const el of this.els.releaseCandidatesGrid.querySelectorAll('.candidate-card')) {
         el.classList.toggle('selected', el === btn);
       }
+      this._syncNewReleaseModalMode();
     });
 
     this.els.initCcdInput.addEventListener('input', () => {
@@ -6675,7 +6770,7 @@ export class ReleasesController {
       for (const el of this.els.releaseCandidatesGrid.querySelectorAll('.candidate-card')) {
         el.classList.toggle('selected', el.dataset.pickCcd === chosen);
       }
-      if (this.initKind === 'hotfix') this._syncNewReleaseModalMode();
+      this._syncNewReleaseModalMode();
     });
 
     this.els.initCcdPickerBtn?.addEventListener('click', () => {
@@ -6706,51 +6801,63 @@ export class ReleasesController {
       e.preventDefault();
       if (this.initInProgress) return;
       const isHotfix = this.initKind === 'hotfix';
-      const targets = isHotfix ? this._selectedHotfixTargets() : ['sdk', 'authenticator'];
-      if (isHotfix && targets.length === 0) {
-        this.els.initReleaseError.textContent = 'Select at least one hotfix target (SDK and/or Microsoft Authenticator).';
+      const targets = this._selectedHotfixTargets();
+      if (targets.length === 0) {
+        this.els.initReleaseError.textContent = isHotfix
+          ? 'Select at least one hotfix target (SDK and/or Microsoft Authenticator).'
+          : 'Select at least one release target (SDK Libraries and/or Microsoft Authenticator).';
         this.els.initReleaseError.classList.remove('hidden');
         return;
       }
-      const hasSdk = isHotfix && targets.includes('sdk');
-      const hasAuth = !isHotfix || targets.includes('authenticator');
+      const hasHotfixSdk = isHotfix && targets.includes('sdk');
+      const hasHotfixAuth = isHotfix && targets.includes('authenticator');
+      const needsDateInput = !isHotfix || hasHotfixAuth;
       const now = new Date();
       const todayIso =
         this.hotfixDefaults?.date ||
         `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      const ccd = hasAuth ? this.els.initCcdInput.value.trim() : todayIso;
+      const ccd = needsDateInput ? this.els.initCcdInput.value.trim() : todayIso;
       if (!ccd) return;
       const trains = Array.isArray(this.hotfixDefaults?.sdk_release_trains)
         ? this.hotfixDefaults.sdk_release_trains
         : [];
       const activeTrain = trains.find((t) => t.id === this.els.initSdkTrainSelect?.value) || trains[0] || null;
       const commonChecked = Boolean(this.els.initSdkCommonCheck?.checked);
-      const sdkCommon = hasSdk && commonChecked && activeTrain?.common ? activeTrain.common : 'skip';
-      const sdkMsal = hasSdk && (commonChecked || this.els.initSdkMsalCheck?.checked) && activeTrain?.msal
+      const sdkCommon = hasHotfixSdk && commonChecked && activeTrain?.common ? activeTrain.common : 'skip';
+      const sdkMsal = hasHotfixSdk && (commonChecked || this.els.initSdkMsalCheck?.checked) && activeTrain?.msal
         ? activeTrain.msal
         : 'skip';
-      const sdkBroker = hasSdk && (commonChecked || this.els.initSdkBrokerCheck?.checked) && activeTrain?.broker
+      const sdkBroker = hasHotfixSdk && (commonChecked || this.els.initSdkBrokerCheck?.checked) && activeTrain?.broker
         ? activeTrain.broker
         : 'skip';
-      const sdkRunId = hasSdk ? (this.els.initSdkRunIdInput?.value || '').trim() : '';
-      const sdkCustomRid = hasSdk ? (this.els.initSdkReleaseIdInput?.value || '').trim() : '';
-      const sdkCommonOverride = hasSdk ? (this.els.initSdkCommonOverride?.value || '').trim() : '';
-      const sdkMsalOverride = hasSdk ? (this.els.initSdkMsalOverride?.value || '').trim() : '';
-      const sdkBrokerOverride = hasSdk ? (this.els.initSdkBrokerOverride?.value || '').trim() : '';
+      const sdkRunId = hasHotfixSdk ? (this.els.initSdkRunIdInput?.value || '').trim() : '';
+      const sdkCustomRid = hasHotfixSdk ? (this.els.initSdkReleaseIdInput?.value || '').trim() : '';
+      const sdkCommonOverride = hasHotfixSdk ? (this.els.initSdkCommonOverride?.value || '').trim() : '';
+      const sdkMsalOverride = hasHotfixSdk ? (this.els.initSdkMsalOverride?.value || '').trim() : '';
+      const sdkBrokerOverride = hasHotfixSdk ? (this.els.initSdkBrokerOverride?.value || '').trim() : '';
 
-      if (hasSdk && !sdkRunId && sdkCommon === 'skip' && sdkMsal === 'skip' && sdkBroker === 'skip') {
+      if (hasHotfixSdk && !sdkRunId && sdkCommon === 'skip' && sdkMsal === 'skip' && sdkBroker === 'skip') {
         this.els.initReleaseError.textContent =
           'Select at least one SDK component (Common, MSAL, or Broker) to patch, or attach an existing #3033 Run ID.';
         this.els.initReleaseError.classList.remove('hidden');
         return;
       }
-      const sourceBranch = isHotfix && hasAuth
+      const sourceBranch = hasHotfixAuth
         ? (this.els.initSourceBranchInput?.value || '').trim()
         : '';
+      if (hasHotfixAuth && sourceBranch.replace(/^refs\/heads\//, '') === 'working') {
+        this.els.initReleaseError.textContent =
+          'Hotfix releases cannot cut from mainline "working" — switch to Monthly Release and select Microsoft Authenticator only.';
+        this.els.initReleaseError.classList.remove('hidden');
+        return;
+      }
+      const isBothMonthly = !isHotfix && targets.includes('sdk') && targets.includes('authenticator');
       const releaseId = isHotfix
         ? (sdkCustomRid || undefined)
-        : ccd;
-      const previewReleaseId = releaseId || this._defaultHotfixReleaseId(ccd, targets);
+        : (isBothMonthly ? ccd : undefined);
+      const previewReleaseId =
+        releaseId ||
+        (isHotfix ? this._defaultHotfixReleaseId(ccd, targets) : this._defaultMonthlyReleaseId(ccd, targets));
 
       let detectedTz;
       try {
@@ -6760,13 +6867,13 @@ export class ReleasesController {
       }
 
       this.initInProgress = true;
-      const reconcileCcd = !isHotfix && Boolean(this.els.initReconcileCcdCheck?.checked);
+      const reconcileCcd = !isHotfix && targets.includes('sdk') && Boolean(this.els.initReconcileCcdCheck?.checked);
       this.els.initReleaseError.classList.add('hidden');
       this.els.initReleaseProgressText.textContent = isHotfix
         ? `Initializing hotfix ${previewReleaseId} and verifying Entry Gate checks…`
         : reconcileCcd
-          ? `Initializing ${ccd}, reconciling Pipeline 3155, and running Entry Gate checks…`
-          : `Initializing ${ccd} and running Entry Gate checks (ADO, Agency MCP, M365, Teams, ADX, IcM, Play Console)…`;
+          ? `Initializing ${previewReleaseId}, reconciling Pipeline 3155, and running Entry Gate checks…`
+          : `Initializing ${previewReleaseId} and running Entry Gate checks…`;
       this.els.initReleaseProgress.classList.remove('hidden');
       this.els.newReleaseSubmitBtn.disabled = true;
       this.els.newReleaseSubmitBtn.innerHTML = '<span class="spin-inline" aria-hidden="true">⟳</span> Initializing &amp; Verifying…';
@@ -6791,13 +6898,13 @@ export class ReleasesController {
             release_kind: isHotfix ? 'hotfix' : 'monthly',
             targets,
             source_branch: sourceBranch || undefined,
-            broker_version: hasSdk ? sdkBroker : undefined,
-            common_version: hasSdk ? sdkCommon : undefined,
-            msal_version: hasSdk ? sdkMsal : undefined,
-            sdk_run_id: hasSdk && sdkRunId ? sdkRunId : undefined,
-            broker_override: hasSdk && sdkBrokerOverride ? sdkBrokerOverride : undefined,
-            common_override: hasSdk && sdkCommonOverride ? sdkCommonOverride : undefined,
-            msal_override: hasSdk && sdkMsalOverride ? sdkMsalOverride : undefined,
+            broker_version: hasHotfixSdk ? sdkBroker : undefined,
+            common_version: hasHotfixSdk ? sdkCommon : undefined,
+            msal_version: hasHotfixSdk ? sdkMsal : undefined,
+            sdk_run_id: hasHotfixSdk && sdkRunId ? sdkRunId : undefined,
+            broker_override: hasHotfixSdk && sdkBrokerOverride ? sdkBrokerOverride : undefined,
+            common_override: hasHotfixSdk && sdkCommonOverride ? sdkCommonOverride : undefined,
+            msal_override: hasHotfixSdk && sdkMsalOverride ? sdkMsalOverride : undefined,
             timezone: detectedTz,
             reconcile_ccd: reconcileCcd,
           }),

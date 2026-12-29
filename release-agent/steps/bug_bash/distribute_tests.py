@@ -68,7 +68,7 @@ from orchestrator.outcomes import Done, Blocked, NeedsSkill
 from orchestrator.evidence import StepData
 from orchestrator.step_context import MISSING
 from tools import distribution as D, testplans as T
-from steps.bug_bash.ui_results import completed_result, is_auth_only
+from steps.bug_bash.ui_results import completed_result, is_auth_only, is_sdk_only
 
 from orchestrator.authority import OwnStepData
 
@@ -129,6 +129,8 @@ def _oce(context, data):
 def _auth_cases(context):
     cases = context.input("auth_cases", MISSING)
     if cases is MISSING:
+        if is_sdk_only(context):
+            return []
         result = completed_result(context)
         target = result["auth"]["target"]
         ok, cases, detail = context.services.testplans.auth_bugbash_cases(
@@ -268,6 +270,7 @@ def _point_sets(context, selected, cfg, broker_manual_ids, triage):
         return injected
     completed = completed_result(context)
     auth_only = is_auth_only(context)
+    sdk_only = is_sdk_only(context)
     bp = None if auth_only else _broker_plan_id(context)
     destinations = []
     if not auth_only:
@@ -275,16 +278,17 @@ def _point_sets(context, selected, cfg, broker_manual_ids, triage):
         if not ok or not root:
             raise ValueError(detail or "Broker manual suite not found")
         destinations.append(("B", bp, root))
-    auth_suite = (context.evidence.step("bug_bash", "clone_plans_auth").data or {}).get("suite_id")
-    if not auth_suite:
-        raise ValueError("Authenticator release suite missing; refresh the owning clone step")
+    auth_target = (completed.get("auth") or {}).get("target")
+    if not sdk_only:
+        auth_suite = (context.evidence.step("bug_bash", "clone_plans_auth").data or {}).get("suite_id")
+        if not auth_suite:
+            raise ValueError("Authenticator release suite missing; refresh the owning clone step")
+        if auth_target and auth_target.get("layout"):
+            destinations.extend([("A", T.AUTH_PLAN, auth_target["manual_suite_id"]),
+                                 ("A", T.AUTH_PLAN, auth_target["suite_id"])])
+        else:
+            destinations.append(("A", T.AUTH_PLAN, auth_suite))
     groups = []
-    auth_target = completed["auth"]["target"]
-    if auth_target.get("layout"):
-        destinations.extend([("A", T.AUTH_PLAN, auth_target["manual_suite_id"]),
-                             ("A", T.AUTH_PLAN, auth_target["suite_id"])])
-    else:
-        destinations.append(("A", T.AUTH_PLAN, auth_suite))
     for prefix, pid, sid in destinations:
         ids = [key[2:] for key in selected if key.startswith(prefix + ":")
                and (prefix != "B" or key[2:] in broker_manual_ids)]
@@ -427,9 +431,10 @@ def _inspect(context, report, oof, data, roster_file=None):
         raise ValueError("no eligible testers after owner-confirmed OOF exclusions.")
     automated, fill = _fill_input(context)
     auth_only = is_auth_only(context)
+    sdk_only = is_sdk_only(context)
     destination_names = D.release_target_names(
         {} if auth_only else context.evidence.step("bug_bash", "clone_plans_broker").data,
-        context.evidence.step("bug_bash", "clone_plans_auth").data)
+        {} if sdk_only else context.evidence.step("bug_bash", "clone_plans_auth").data)
     if context.input("auth_automated", MISSING) is MISSING:
         context.services.testplans.validate_release_targets(
             context.release.release_id, context.release.ccd, fill["binding"],
@@ -491,7 +496,7 @@ def _inspect(context, report, oof, data, roster_file=None):
         data["blocked_triage_ids"] = blocked_triage_ids
     else:
         data.pop("blocked_triage_ids", None)
-    monthly = fill.get("binding", {}).get("auth", {}).get("monthly", {})
+    monthly = ((fill.get("binding") or {}).get("auth") or {}).get("monthly") or {}
     monthly_ids = {b["case_id"] for b in monthly.get("bindings", [])}
     manual_auth = [c for c in acases if int(c["id"]) not in set(automated) | monthly_ids
                    and f"A:{c['id']}" not in triage]

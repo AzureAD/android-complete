@@ -121,20 +121,64 @@ def _render_flags_table(audit: dict | None) -> str:
     return "\n".join(sections)
 
 
-def _html(ctx: dict, links: dict, audit: dict | None = None) -> str:
+def _html(
+    ctx: dict,
+    links: dict,
+    audit: dict | None = None,
+    *,
+    has_sdk: bool = True,
+    has_auth: bool = True,
+) -> str:
     """Teams-friendly HTML for the combined feature-owner reminders."""
     loc = links.get("localization", "#")
     vg = links.get("variable_group", "#")
     ecs = links.get("ecs_flight_history", "#")
-    table_html = _render_flags_table(audit)
+    table_html = _render_flags_table(audit) if has_sdk else ""
     table_block = f"\n{table_html}" if table_html else ""
+    bullets: list[str] = []
+    if has_auth:
+        bullets.append(
+            f'  <li>🌐 <b>[Auth App] Merge user-facing strings by {T.esc(ctx["ccd7_date"])} (CCD−7)</b><br>'
+            f'It is each Feature Owner\'s <b>sole responsibility</b> to ensure every Authenticator PR with a new or '
+            f'modified user-facing string is <b>merged by {T.esc(ctx["ccd7_date"])} (CCD−7)</b>. Strings landing inside '
+            f'the 1-week window are <b>not guaranteed</b> to be localized — call out any late strings and escalate to '
+            f'the team lead if not resolved by end of day. → <a href="{loc}">Localization Instructions</a></li>'
+        )
+    if has_sdk:
+        bullets.append(
+            f'  <li>🛫 <b>[Broker &amp; Common] Update local flights</b> — Review the tables below and update '
+            f'<code>local-flights</code> in the <code>release</code> variable group before Code Complete (the release '
+            f'engineer will <b>not</b> edit flight values on your behalf). → <a href="{vg}">Release variable group</a><br>'
+            f'&nbsp;&nbsp;• <b>If new &amp; planned to roll out this period</b> (or enabled by default) → add to '
+            f'<code>local-flights</code> as <code>true</code> (keep code default OFF unless approved) so MRWP Local tests it.<br>'
+            f'&nbsp;&nbsp;• <b>If new, default-OFF, &amp; not rolling out yet</b> (or depends on another flight) → leaving '
+            f'it unset in <code>local-flights</code> may be intentional; review and confirm.<br>'
+            f'&nbsp;&nbsp;• <b>If an existing flight\'s code default flipped to <code>true</code></b> → remove it from '
+            f'<code>local-flights</code> once no longer needed.</li>'
+        )
+    if has_auth:
+        bullets.append(
+            f'  <li>🚦 <b>[Auth App] Feature-flag freeze &amp; default-OFF review</b><br>'
+            f'Review all features added since the last release and ensure they are <b>default OFF</b>; any feature '
+            f'rolling out <b>default ON</b> requires explicit <b>Team Lead / Engineering Manager approval documented '
+            f'in the release wiki</b>, and the release should be <b>blocked</b> if such approval is missing. '
+            f'<b>No feature work is allowed after Code Complete (CCD)</b> — all feature-flag changes must land before '
+            f'CCD, and any flag changes after CCD require the same cherry-pick approval process as code changes. '
+            f'Review <code>EcsFlight.kt</code> history since the last Code Complete to verify compliance. → '
+            f'<a href="{ecs}">EcsFlight.kt history</a></li>'
+        )
+    if len(bullets) == 1:
+        count_html = "<b>this reminder</b>"
+    elif len(bullets) == 2:
+        count_html = "these <b>two reminders</b>"
+    else:
+        count_html = "these <b>three reminders</b>"
+    ul_body = "\n".join(bullets)
     return f"""\
 <p>📣 <b>{T.esc(ctx['month'])} Release — Feature-Owner Reminders</b></p>
-<p>Hi Android Core Team — as we approach Code Complete (<b>📅 {T.esc(ctx['ccd_long'])}</b>), please action these <b>three reminders</b>:</p>
+<p>Hi Android Core Team — as we approach Code Complete (<b>📅 {T.esc(ctx['ccd_long'])}</b>), please action {count_html}:</p>
 <ul>
-  <li>🌐 <b>[Auth App] Merge user-facing strings by {T.esc(ctx['ccd7_date'])} (CCD−7)</b><br>It is each Feature Owner's <b>sole responsibility</b> to ensure every Authenticator PR with a new or modified user-facing string is <b>merged by {T.esc(ctx['ccd7_date'])} (CCD−7)</b>. Strings landing inside the 1-week window are <b>not guaranteed</b> to be localized — call out any late strings and escalate to the team lead if not resolved by end of day. → <a href="{loc}">Localization Instructions</a></li>
-  <li>🛫 <b>[Broker &amp; Common] Update local flights</b> — Review the tables below and update <code>local-flights</code> in the <code>release</code> variable group before Code Complete (the release engineer will <b>not</b> edit flight values on your behalf). → <a href="{vg}">Release variable group</a><br>&nbsp;&nbsp;• <b>If new &amp; planned to roll out this period</b> (or enabled by default) → add to <code>local-flights</code> as <code>true</code> (keep code default OFF unless approved) so MRWP Local tests it.<br>&nbsp;&nbsp;• <b>If new, default-OFF, &amp; not rolling out yet</b> (or depends on another flight) → leaving it unset in <code>local-flights</code> may be intentional; review and confirm.<br>&nbsp;&nbsp;• <b>If an existing flight's code default flipped to <code>true</code></b> → remove it from <code>local-flights</code> once no longer needed.</li>
-  <li>🚦 <b>[Auth App] Feature-flag freeze &amp; default-OFF review</b><br>Review all features added since the last release and ensure they are <b>default OFF</b>; any feature rolling out <b>default ON</b> requires explicit <b>Team Lead / Engineering Manager approval documented in the release wiki</b>, and the release should be <b>blocked</b> if such approval is missing. <b>No feature work is allowed after Code Complete (CCD)</b> — all feature-flag changes must land before CCD, and any flag changes after CCD require the same cherry-pick approval process as code changes. Review <code>EcsFlight.kt</code> history since the last Code Complete to verify compliance. → <a href="{ecs}">EcsFlight.kt history</a></li>
+{ul_body}
 </ul>{table_block}
 <p>Thanks,<br><b>{T.esc(ctx['owner'])}</b></p>"""
 
@@ -151,24 +195,29 @@ def build(context: StepContext):
     ccd = schedule.parse_date(context.release.ccd)
     ctx["ccd7_date"] = schedule.anchor_date(ccd, "CCD-7").strftime("%m/%d/%Y")
 
+    targets = tuple(getattr(context.release, "targets", None) or ("sdk", "authenticator"))
+    has_sdk = "sdk" in targets
+    has_auth = "authenticator" in targets
+
     inj_audit = context.input("flights_audit", MISSING)
     audit = None
-    if inj_audit is not MISSING:
-        audit = thaw(inj_audit) if inj_audit is not None else None
-    else:
-        is_live_pytest = (
-            bool(os.environ.get("PYTEST_CURRENT_TEST"))
-            and getattr(FA.collect_new_flags_audit, "__module__", "") == "tools.flights_audit"
-        )
-        if not is_live_pytest:
-            ok_a, audit, det_a = FA.collect_new_flags_audit(fetch_remote=True)
-            if not ok_a:
-                return Blocked(
-                    f"flight_reminder: could not build Broker/Common flags verification table ({det_a}). "
-                    "Verify `az login` and git repo access, then retry."
-                )
+    if has_sdk:
+        if inj_audit is not MISSING:
+            audit = thaw(inj_audit) if inj_audit is not None else None
+        else:
+            is_live_pytest = (
+                bool(os.environ.get("PYTEST_CURRENT_TEST"))
+                and getattr(FA.collect_new_flags_audit, "__module__", "") == "tools.flights_audit"
+            )
+            if not is_live_pytest:
+                ok_a, audit, det_a = FA.collect_new_flags_audit(fetch_remote=True)
+                if not ok_a:
+                    return Blocked(
+                        f"flight_reminder: could not build Broker/Common flags verification table ({det_a}). "
+                        "Verify `az login` and git repo access, then retry."
+                    )
 
-    html = _html(ctx, cfg.get("links", {}) or {}, audit=audit)
+    html = _html(ctx, cfg.get("links", {}) or {}, audit=audit, has_sdk=has_sdk, has_auth=has_auth)
     chat_id, target_note, banner = resolve_chat_target(
         context, cfg.get("live_chat_id"), cfg.get("live_chat_name", "the group chat"),
         team_key="android_core",

@@ -84,14 +84,15 @@ def source_matches(context, *steps, pipelines=False):
     sources += [(["target_month"], context.release.target_month),
                 (["owner_name"], context.release.owner_name)]
     if pipelines:
-        from .ui_results import is_auth_only
+        from .ui_results import is_auth_only, is_sdk_only
         rc = _latest_rc(context)
-        paths = (
-            (("rc",), ("auth", "build", "run_id"), ("auth", "build", "rc"))
-            if is_auth_only(context)
-            else (("rc",), ("ecs", "run_id"), ("local", "run_id"),
-                  ("auth", "build", "run_id"), ("auth", "build", "rc"))
-        )
+        if is_auth_only(context):
+            paths = (("rc",), ("auth", "build", "run_id"), ("auth", "build", "rc"))
+        elif is_sdk_only(context):
+            paths = (("rc",), ("ecs", "run_id"), ("local", "run_id"))
+        else:
+            paths = (("rc",), ("ecs", "run_id"), ("local", "run_id"),
+                     ("auth", "build", "run_id"), ("auth", "build", "rc"))
         for path in paths:
             value = rc
             for key in path:
@@ -238,35 +239,37 @@ def build(context: StepContext):
     if not context.release.ccd:
         return Blocked("send_invite: no CCD set — can't title/schedule the Bug Bash.")
 
-    from .ui_results import is_auth_only
+    from .ui_results import is_auth_only, is_sdk_only
     auth_only = is_auth_only(context)
+    sdk_only = is_sdk_only(context)
 
-    # hard deps: plans must exist (Broker only required when SDK/Broker is targeted)
+    # hard deps: plans must exist for targeted products
     broker_step = None if auth_only else context.evidence.step("bug_bash", "clone_plans_broker")
     broker_plan = None if auth_only else broker_step.data.get("plan_id")
     if not auth_only and (broker_step.status != "done" or not valid_id(broker_plan)):
         return Blocked("send_invite: the Broker test plan hasn't been cloned yet "
                        "(clone_plans_broker) — run that first.")
-    auth_step = context.evidence.step("bug_bash", "clone_plans_auth")
-    auth_suite = auth_step.data.get("suite_id")
-    if auth_step.status != "done" or not valid_id(auth_suite):
+    auth_step = None if sdk_only else context.evidence.step("bug_bash", "clone_plans_auth")
+    auth_suite = None if sdk_only else auth_step.data.get("suite_id")
+    if not sdk_only and (auth_step.status != "done" or not valid_id(auth_suite)):
         return Blocked("send_invite: the Authenticator bug-bash suite hasn't been created yet "
                        "(clone_plans_auth) — run that first.")
     from tools import auth_partition as A
     monthly_links = []
-    try:
-        A.current(context, thaw(auth_step.data))
-        if A.has_monthly(thaw(auth_step.data)):
-            from .ui_results import completed_result
-            from tools import auth_monthly as M, distribution as D
-            result = completed_result(context)
-            context.services.testplans.validate_release_targets(
-                context.release.release_id, context.release.ccd, result["binding"],
-                expected_names=D.release_target_names(
-                    {} if auth_only else broker_step.data, auth_step.data))
-            monthly_links = M.links(result["monthly"]["target"])
-    except (ValueError, KeyError, TypeError) as exc:
-        return Blocked(f"send_invite: {exc}")
+    if not sdk_only:
+        try:
+            A.current(context, thaw(auth_step.data))
+            if A.has_monthly(thaw(auth_step.data)):
+                from .ui_results import completed_result
+                from tools import auth_monthly as M, distribution as D
+                result = completed_result(context)
+                context.services.testplans.validate_release_targets(
+                    context.release.release_id, context.release.ccd, result["binding"],
+                    expected_names=D.release_target_names(
+                        {} if auth_only else broker_step.data, auth_step.data))
+                monthly_links = M.links(result["monthly"]["target"])
+        except (ValueError, KeyError, TypeError) as exc:
+            return Blocked(f"send_invite: {exc}")
 
     month_year = schedule.target_month_label(context.release)
 
@@ -296,8 +299,13 @@ def build(context: StepContext):
     local = local_node.get("run_id") if isinstance(local_node, dict) else None
     auth_build = auth_node.get("build") if isinstance(auth_node, dict) else None
     auth_build = auth_build if isinstance(auth_build, dict) else {}
-    if (not valid_id(auth_build.get("run_id")) or not valid_id(auth_build.get("rc"))
-            or not valid_id(rc.get("rc")) or int(auth_build["rc"]) != int(rc["rc"])):
+    if not valid_id(rc.get("rc")):
+        return Blocked("send_invite: current RC iteration is missing/invalid; refresh Phase-2 verification.")
+    if not sdk_only and (
+        not valid_id(auth_build.get("run_id"))
+        or not valid_id(auth_build.get("rc"))
+        or int(auth_build["rc"]) != int(rc["rc"])
+    ):
         return Blocked("send_invite: current RC Authenticator ECS build link is missing/invalid "
                        "or belongs to another RC; refresh auth_ecs before preparing the invitation.")
     if not auth_only and (not valid_id(ecs) or not valid_id(local)):
@@ -374,7 +382,7 @@ def build(context: StepContext):
 
     ecs_build_href = I.build_url(ecs) or "#"
     local_build_href = I.build_url(local) or "#"
-    auth_raw_href = auth_build_url(auth_build["run_id"])
+    auth_raw_href = auth_build_url(auth_build["run_id"]) if not sdk_only else "#"
     auth_build_href = escape(auth_raw_href, quote=True)
 
     tokens = {
@@ -382,7 +390,7 @@ def build(context: StepContext):
         "RC_BADGE": f"&nbsp;<span style=\"display:inline-block;background-color:#0b5394;color:#ffffff;font-size:12px;font-weight:700;padding:2px 9px;border-radius:12px;vertical-align:middle;\">{rc_badge}</span>",
         "BROKER_VERSION_BADGE": broker_header_pills,
         "WHEN": when_note,
-        "BROKER_PLAN_URL": I.testplan_url(broker_plan),
+        "BROKER_PLAN_URL": I.testplan_url(broker_plan) if broker_plan else "#",
         "ECS_URL": ecs_build_href,
         "ECS_ARTIFACTS_URL": escape(I.artifacts_url(ecs_build_href), quote=True),
         "ECS_VERSION_LABEL": ecs_ver_label,
@@ -392,9 +400,9 @@ def build(context: StepContext):
         "LOCAL_FLAGS_SUMMARY": escape(flags_summary),
         "LOCAL_FLAGS_HTML": flags_html,
         "FLAGS_GROUP_URL": I.FLAGS_GROUP_URL,
-        "AUTH_PLAN_URL": I.testplan_url(T.AUTH_PLAN, auth_suite),
+        "AUTH_PLAN_URL": I.testplan_url(T.AUTH_PLAN, auth_suite) if auth_suite else "#",
         "AUTH_PIPELINE_URL": auth_build_href,
-        "AUTH_ARTIFACTS_URL": escape(I.artifacts_url(auth_raw_href), quote=True),
+        "AUTH_ARTIFACTS_URL": escape(I.artifacts_url(auth_raw_href), quote=True) if not sdk_only else "#",
         "AUTH_VERSION_LABEL": auth_ver_label,
         "BROKER_ICON_URL": I.BROKER_SDK_ICON_URL,
         "AUTH_LOGO_URL": I.AUTHENTICATOR_LOGO_URL,
@@ -412,6 +420,21 @@ def build(context: StepContext):
             f'<b>Test Accounts:</b> <a href="{escape(coords.link("test_accounts"), quote=True)}">Get test accounts</a> · '
             f'<a href="{escape(I.BUG_BASH_WIKI_URL, quote=True)}">Bug Bash Wiki</a></p></div>'
         )
+    elif sdk_only:
+        from tools.coordinates import coords
+        body = (
+            f'<div style="font-family:\'Segoe UI\',Arial,sans-serif;font-size:14px;color:#201f1e;line-height:1.5;">'
+            f'<p>Hi team — please join the <b>{escape(month_year)} SDK Release Bug Bash</b> ({rc_badge}){broker_header_pills}!</p>'
+            f'<p><b>Broker Test Plan:</b> <a href="{escape(I.testplan_url(broker_plan), quote=True)}">'
+            f'ADO Test Plan {escape(str(broker_plan))}</a><br>'
+            f'<b>MRWP ECS Run:</b> <a href="{escape(ecs_build_href, quote=True)}">#{escape(str(ecs))}</a> '
+            f'(<a href="{escape(I.artifacts_url(ecs_build_href), quote=True)}">Artifacts</a>){ecs_ver_label}'
+            f'<b>MRWP Local Run:</b> <a href="{escape(local_build_href, quote=True)}">#{escape(str(local))}</a> '
+            f'(<a href="{escape(I.artifacts_url(local_build_href), quote=True)}">Artifacts</a>){local_ver_label}'
+            f'<b>Local Flights:</b> {flags_html} (<a href="{escape(I.FLAGS_GROUP_URL, quote=True)}">Variable Group #40</a>)<br>'
+            f'<b>Test Accounts:</b> <a href="{escape(coords.link("test_accounts"), quote=True)}">Get test accounts</a> · '
+            f'<a href="{escape(I.BUG_BASH_WIKI_URL, quote=True)}">Bug Bash Wiki</a></p></div>'
+        )
     else:
         body = I.render_invite(tokens, context.services.assets.invite_template())
     for link in monthly_links:
@@ -421,14 +444,16 @@ def build(context: StepContext):
         recipients, rnote, prefix = resolve_recipients(context, None, group_key="bug_bash_invite")
     except ValueError as exc:
         return Blocked(f"send_invite: {exc}")
-    subject = f"{prefix}{month_year} {'Authenticator ' if auth_only else ''}Release Bug Bash"
+    scope_prefix = "Authenticator " if auth_only else ("SDK " if sdk_only else "")
+    subject = f"{prefix}{month_year} {scope_prefix}Release Bug Bash"
 
-    sources = (
-        source_matches(context, "clone_plans_auth", pipelines=True)
-        if auth_only
-        else source_matches(context, "clone_plans_broker", "clone_plans_auth", pipelines=True)
-    )
-    if A.has_monthly(thaw(auth_step.data)):
+    if auth_only:
+        sources = source_matches(context, "clone_plans_auth", pipelines=True)
+    elif sdk_only:
+        sources = source_matches(context, "clone_plans_broker", pipelines=True)
+    else:
+        sources = source_matches(context, "clone_plans_broker", "clone_plans_auth", pipelines=True)
+    if not sdk_only and A.has_monthly(thaw(auth_step.data)):
         sources += source_matches(context, "ui_test_status")
     return NeedsSkill(
         tool="workiq_create_event",

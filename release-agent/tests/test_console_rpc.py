@@ -1643,6 +1643,7 @@ def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monke
         "has_rc_report": True,
         "has_rollout_report": True,
         "can_change_ccd": False,
+        "uses_pipeline_3155": False,
     }
     assert [c["id"] for c in s_auth["top_cards"]] == [
         "hotfix_branches", "auth_build_ecs", "auth_ui_testing",
@@ -1672,6 +1673,7 @@ def test_console_rpc_hotfix_init_targets_capabilities_and_no_pipeline_3155(monke
         "has_rc_report": False,
         "has_rollout_report": False,
         "can_change_ccd": False,
+        "uses_pipeline_3155": False,
     }
     assert [c["id"] for c in s_sdk["top_cards"]] == ["sdk_hotfix_pipeline", "mrwp", "sdk_versions", "release_prs"]
     assert [p["id"] for p in s_sdk["phases"]] == ["sdk_hotfix_prep", "sdk_hotfix_rc", "sdk_hotfix_publish", "cleanup"]

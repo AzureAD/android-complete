@@ -66,6 +66,7 @@ def prepare_effect(context):
     if fail is not MISSING:
         return Blocked(f"ui_test_status: {fail}")
     auth_only = ui_results.is_auth_only(context)
+    sdk_only = ui_results.is_sdk_only(context)
     plan_id = None if auth_only else _broker_plan_id(context)
     if not auth_only and not plan_id:
         return Blocked(
@@ -97,32 +98,35 @@ def prepare_effect(context):
         ok, projection, detail = P.project_mrwp_ui_results(rc)
     if not ok:
         return Blocked(f"ui_test_status: {detail}.")
-    ok, auth_projection, detail = P.project_auth_ui_results(rc)
+    if sdk_only:
+        ok, auth_projection, detail = True, {"cases": {}, "failures": [], "sources": []}, ""
+    else:
+        ok, auth_projection, detail = P.project_auth_ui_results(rc)
     if not ok:
         return Blocked(
             f"ui_test_status: {detail}. No test-plan writes attempted."
         )
-    if not _auth_suite_id(context):
+    if not sdk_only and not _auth_suite_id(context):
         return Blocked(
             "ui_test_status: Authenticator release suite missing; run "
             "clone_plans_auth first."
         )
     try:
         current_binding = ui_results.current_binding(context)
-        if current_binding["auth"].get("layout"):
+        if not sdk_only and current_binding["auth"].get("layout"):
             from tools import auth_partition as A
             if A.classification(rc, auth_projection) != current_binding["auth"]["classification"]:
                 raise ValueError("Authenticator RC/build/mapped-case classification changed; owner recovery required")
         destination_names = D.release_target_names(
             {} if auth_only else context.evidence.step("bug_bash", "clone_plans_broker").data,
-            context.evidence.step("bug_bash", "clone_plans_auth").data)
+            {} if sdk_only else context.evidence.step("bug_bash", "clone_plans_auth").data)
         context.services.testplans.validate_release_targets(
             context.release.release_id, context.release.ccd, current_binding,
             expected_names=destination_names)
-        if current_binding["auth"].get("layout"):
+        if not sdk_only and current_binding["auth"].get("layout"):
             _validate_auth_points(context, current_binding["auth"])
         monthly_projection = None
-        if "monthly" in current_binding["auth"]:
+        if not sdk_only and "monthly" in current_binding["auth"]:
             from tools import auth_monthly as M
             monthly_projection = M.current(thaw(rc), current_binding["auth"]["monthly"])
     except ValueError as exc:
@@ -131,12 +135,12 @@ def prepare_effect(context):
     binding = {
         "release": context.release.release_id,
         "rc": rc.get("rc"),
-        "ecs": (rc.get("ecs") or {}).get("run_id"),
-        "local": (rc.get("local") or {}).get("run_id"),
-        "auth_build": (auth.get("build") or {}).get("run_id"),
-        "auth_test": (auth.get("test") or {}).get("run_id"),
-        "broker_plan": _broker_plan_id(context),
-        "auth_suite": _auth_suite_id(context),
+        "ecs": None if auth_only else (rc.get("ecs") or {}).get("run_id"),
+        "local": None if auth_only else (rc.get("local") or {}).get("run_id"),
+        "auth_build": None if sdk_only else (auth.get("build") or {}).get("run_id"),
+        "auth_test": None if sdk_only else (auth.get("test") or {}).get("run_id"),
+        "broker_plan": None if auth_only else _broker_plan_id(context),
+        "auth_suite": None if sdk_only else _auth_suite_id(context),
     }
     frozen_broker = _freeze_broker_projection(projection)
     frozen_auth = _freeze_auth_projection(auth_projection)
@@ -597,7 +601,9 @@ def _surface_ui_failures(context, rc, failures, coordinates, *, case_owners=None
         buckets = broker.setdefault(test["flight"], OrderedDict())
         buckets.setdefault(test["suite"], []).append(test)
     for prov, label in (("ecs", "ECS"), ("local", "Local")):
-        links.append({"name": f"MRWP {label} run", "url": _eng_run_url(rc[prov]["run_id"])})
+        prov_id = (rc.get(prov) or {}).get("run_id")
+        if prov_id:
+            links.append({"name": f"MRWP {label} run", "url": _eng_run_url(prov_id)})
 
     # Authenticator ECS failures — the failed automated case ids from the fill.
     astep = (context.recovery().step("bug_bash", ID).data or {}).get("auth") or {}
@@ -716,13 +722,18 @@ def _run_effect(context, prepared):
         if isinstance(outcome, Done):
             data = thaw(context.recovery().step("bug_bash", ID).data or {})
             result = data["result"]
-            products_to_verify = (
-                (("auth", data["auth"]["mapping"]),)
-                if result["binding"].get("broker") is None
-                else (("broker", data["summary"]), ("auth", data["auth"]["mapping"]))
+            products_to_verify = tuple(
+                item
+                for item in (
+                    (("broker", data["summary"]) if result["binding"].get("broker") is not None else None),
+                    (("auth", data["auth"]["mapping"]) if result["binding"].get("auth") is not None else None),
+                )
+                if item is not None
             )
             if result["binding"].get("broker") is None:
                 result["broker"] = {"automated_case_ids": [], "failed_case_ids": [], "applied_points": [], "target": None}
+            if result["binding"].get("auth") is None:
+                result["auth"] = {"automated_case_ids": [], "failed_case_ids": [], "applied_points": [], "target": None}
             for product, summary in products_to_verify:
                 if summary.get("target") != result["binding"][product] or not isinstance(
                         summary.get("applied_points"), list):
@@ -757,12 +768,13 @@ def _apply_prepared(context, prepared):
     coordinates = prepared["coordinates"]
     if ui_results.current_binding(context) != binding:
         return Blocked("UI execution binding changed; no test-plan writes attempted")
-    if binding["auth"].get("layout"):
+    sdk_only = binding.get("auth") is None
+    if not sdk_only and binding["auth"].get("layout"):
         from tools import auth_partition as A
         if A.current(context, thaw(context.evidence.step("bug_bash", "clone_plans_auth").data)) != binding["auth"]:
             return Blocked("Authenticator execution classification changed; no test-plan writes attempted")
         _validate_auth_points(context, binding["auth"])
-    if "monthly" in binding["auth"]:
+    if not sdk_only and "monthly" in binding["auth"]:
         from tools import auth_monthly as M, broker_scenarios as S
         monthly = M.current(thaw(latest_rc(context)), binding["auth"]["monthly"])
         if (monthly != prepared.get("monthly_projection")
@@ -787,10 +799,11 @@ def _apply_prepared(context, prepared):
         binding=binding, stage="broker_write",
         broker={"automated_case_ids": sorted({r["case_id"] for r in projection["scenario_bindings"]})
                 if projection.get("scenario_bindings") else sorted(projection["verdicts"])},
-        auth={"automated_case_ids": binding["auth"]["classification"]["mapped_case_ids"]
+        auth={"automated_case_ids": [] if sdk_only else (
+              binding["auth"]["classification"]["mapped_case_ids"]
               if binding["auth"].get("layout") else sorted(
                   cid for cid, case in auth_projection["cases"].items()
-                  if case["outcome"] in ("Passed", "Failed"))},
+                  if case["outcome"] in ("Passed", "Failed")))},
         investigations={"broker": projection["failures"], "auth": auth_projection["failures"],
                         "unmapped_broker": [s for p in projection["provenance"]["providers"]
                                             for s in p["skipped_mapping"]],
@@ -845,39 +858,52 @@ def _apply_prepared(context, prepared):
         notes.append(f"{untouched} plan point(s) left untouched; {unmatched} projected verdict(s) "
                      "had no matching plan point; see summary mapping diagnostics.")
     # Retain acknowledged Auth points until the writer returns its next receipt.
-    emit_progress("Filling Authenticator UI automation results…")
     case_owners = prepared.get("case_owners") or {}
     source_case_map = prepared.get("source_case_map") or {}
-    ok, auth_note = _fill_auth(
-        context, notes, auth_projection, binding, owner, coordinates, prepared["prior_points"]["auth"],
-        case_owners=case_owners, source_case_map=source_case_map,
-    )
-    if not ok:
-        return Blocked(f"ui_test_status: {auth_note}. Broker results may already have changed.")
-    if "monthly" in binding["auth"]:
-        from tools import auth_monthly as M
-        previous = thaw(context.recovery().step("bug_bash", ID).data.get("monthly") or {})
-        ok, monthly_summary, detail = context.effect.services.fill_auth_monthly(
-            binding["auth"]["monthly"], prepared["monthly_projection"], previous)
-        data = thaw(context.recovery().step("bug_bash", ID).data)
-        data["monthly"] = monthly_summary
+    if sdk_only:
+        auth_note = ""
+        data = thaw(context.recovery().step("bug_bash", ID).data or {})
+        data["auth"] = {
+            "mapping": {"target": None, "applied_points": []},
+            "failed_case_ids": [],
+            "failures": [],
+            "failed_assigned_to_owner": 0,
+            "assignment_errors": [],
+            "assigned_testers": {},
+        }
         context.effect.commit.commit(StepData(data))
-        if not ok:
-            return Blocked("Monthly fill incomplete: " + detail)
-        M.validate_fill(monthly_summary, binding["auth"]["monthly"], prepared["monthly_projection"])
-        monthly_testers: dict[str, str] = {}
-        monthly_assigned, monthly_errors = _assign_failure_points(
-            context, monthly_summary, owner, coordinates,
+    else:
+        emit_progress("Filling Authenticator UI automation results…")
+        ok, auth_note = _fill_auth(
+            context, notes, auth_projection, binding, owner, coordinates, prepared["prior_points"]["auth"],
             case_owners=case_owners, source_case_map=source_case_map,
-            assigned_testers=monthly_testers,
         )
-        data["result"]["monthly"] = monthly_summary
-        data["monthly_assignment_errors"] = monthly_errors
-        data["monthly_failed_assigned_to_owner"] = monthly_assigned
-        data["monthly_assigned_testers"] = monthly_testers
-        context.effect.commit.commit(StepData(data))
-        if monthly_errors:
-            notes.append(f"Monthly owner assignment incomplete: {len(monthly_errors)} case(s).")
+        if not ok:
+            return Blocked(f"ui_test_status: {auth_note}. Broker results may already have changed.")
+        if "monthly" in binding["auth"]:
+            from tools import auth_monthly as M
+            previous = thaw(context.recovery().step("bug_bash", ID).data.get("monthly") or {})
+            ok, monthly_summary, detail = context.effect.services.fill_auth_monthly(
+                binding["auth"]["monthly"], prepared["monthly_projection"], previous)
+            data = thaw(context.recovery().step("bug_bash", ID).data)
+            data["monthly"] = monthly_summary
+            context.effect.commit.commit(StepData(data))
+            if not ok:
+                return Blocked("Monthly fill incomplete: " + detail)
+            M.validate_fill(monthly_summary, binding["auth"]["monthly"], prepared["monthly_projection"])
+            monthly_testers: dict[str, str] = {}
+            monthly_assigned, monthly_errors = _assign_failure_points(
+                context, monthly_summary, owner, coordinates,
+                case_owners=case_owners, source_case_map=source_case_map,
+                assigned_testers=monthly_testers,
+            )
+            data["result"]["monthly"] = monthly_summary
+            data["monthly_assignment_errors"] = monthly_errors
+            data["monthly_failed_assigned_to_owner"] = monthly_assigned
+            data["monthly_assigned_testers"] = monthly_testers
+            context.effect.commit.commit(StepData(data))
+            if monthly_errors:
+                notes.append(f"Monthly owner assignment incomplete: {len(monthly_errors)} case(s).")
 
     # Triage only acknowledged failed Broker points in this release's exact UI suite.
     if auth_only:

@@ -986,12 +986,12 @@ def compute_step_failure_signature(
     if phase_id == "build_verify" and step_id in ("rc_report_generate", "rc_report_notify", "rc_report_gate"):
         # RC test-failure synthesis applies once the active test legs for this release's targets are done.
         targets = getattr(orch.state, "targets", None) or ("sdk", "authenticator")
-        req_steps = (
-            ("mrwp_ecs", "mrwp_local", "auth_ecs", "auth_ecs_ui")
-            if "sdk" in targets
-            else ("auth_ecs", "auth_ecs_ui")
-        )
-        for req_step in req_steps:
+        req_steps_list: list[str] = []
+        if "sdk" in targets:
+            req_steps_list.extend(["mrwp_ecs", "mrwp_local"])
+        if "authenticator" in targets:
+            req_steps_list.extend(["auth_ecs", "auth_ecs_ui"])
+        for req_step in req_steps_list:
             if orch.state.get_step("build_verify", req_step).status not in ("done", "skipped"):
                 return None
         clusters = collect_rc_test_clusters(runs_root, orch.state.release_id, orch.state)
@@ -1453,12 +1453,13 @@ def collect_step_evidence(
             return int(s) if s.isdigit() and int(s) > 0 else None
 
         rc_entry = _latest_rc_entry(orch.state.pipeline_runs)
-        has_sdk = "sdk" in (getattr(orch.state, "targets", None) or ("sdk", "authenticator"))
-        active_legs = ["local", "ecs", "authenticator"] if has_sdk else ["authenticator"]
+        rel_targets = getattr(orch.state, "targets", None) or ("sdk", "authenticator")
+        has_sdk = "sdk" in rel_targets
+        has_auth = "authenticator" in rel_targets
         rc_targets: list[dict[str, Any]] = []
         local_id = _rc_bid(((rc_entry.get("local") or {}).get("run_id"))) if has_sdk else None
         ecs_id = _rc_bid(((rc_entry.get("ecs") or {}).get("run_id"))) if has_sdk else None
-        auth_ui_id = _rc_bid((((rc_entry.get("auth") or {}).get("test") or {}).get("run_id")))
+        auth_ui_id = _rc_bid((((rc_entry.get("auth") or {}).get("test") or {}).get("run_id"))) if has_auth else None
         eng_org = coords.org_url("engineering").rstrip("/")
         eng_proj = coords.project("engineering")
         one_org = coords.org_url("one").rstrip("/")
@@ -1613,8 +1614,12 @@ def collect_step_evidence(
             ),
         }
 
-    has_sdk_targets = "sdk" in (getattr(orch.state, "targets", None) or ("sdk", "authenticator"))
-    active_legs = ["local", "ecs", "authenticator"] if has_sdk_targets else ["authenticator"]
+    rel_targets_final = getattr(orch.state, "targets", None) or ("sdk", "authenticator")
+    active_legs = []
+    if "sdk" in rel_targets_final:
+        active_legs.extend(["local", "ecs"])
+    if "authenticator" in rel_targets_final:
+        active_legs.append("authenticator")
     evidence: dict[str, Any] = {
         "release": orch.state.release_id,
         "phase": phase_id,

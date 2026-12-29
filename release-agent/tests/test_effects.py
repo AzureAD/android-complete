@@ -964,6 +964,9 @@ def test_every_implemented_auto_handler_declares_effect_policy():
     with open(C.DEFAULT_CONFIG, encoding="utf-8") as handle:
         raw_cfg = yaml.safe_load(handle)
     workflow = WorkflowDefinition.compile(raw_cfg)
+    auth_monthly_wf = WorkflowDefinition.compile(
+        workflow_composer.compose_workflow(raw_cfg, release_kind="monthly", targets=["authenticator"])
+    )
     hotfix_wf = WorkflowDefinition.compile(
         workflow_composer.compose_workflow(raw_cfg, release_kind="hotfix", targets=["sdk", "authenticator"])
     )
@@ -973,7 +976,7 @@ def test_every_implemented_auto_handler_declares_effect_policy():
         if getattr(module, "KIND", None) in ("auto_step", "agent")
     }
     declared = {}
-    for wf in (workflow, hotfix_wf):
+    for wf in (workflow, auth_monthly_wf, hotfix_wf):
         for key in handlers:
             step_def = wf.step(*key.split(".", 1))
             if step_def:
@@ -984,6 +987,7 @@ def test_every_implemented_auto_handler_declares_effect_policy():
         key for key, mode in declared.items() if mode != "read_only"
     } == {
         "preflight.oneauth_access",
+        "build_verify.cut_branches",
         "bug_bash.clone_plans_broker",
         "bug_bash.clone_plans_auth",
         "bug_bash.ui_test_status",

@@ -195,6 +195,7 @@ UNSANDBOXED_PROD_AUTO_WRITES = frozenset({
     "launch-localization",
     "create-integration-prs",
     "create-oneauth-common-pr",
+    "trigger-auth-rc-build",
     "trigger-sdk-hotfix",
     "create-sdk-hotfix-prs",
     "update-auth-sdk-versions",

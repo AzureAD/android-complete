@@ -386,6 +386,10 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[
     else:
         bb_auth_chip = {"label": "Auth Test Plan: Pending", "tone": "muted", "url": None}
 
+    rel_targets_set = set(getattr(st, "targets", None) or ("sdk", "authenticator"))
+    has_sdk_t = "sdk" in rel_targets_set
+    has_auth_t = "authenticator" in rel_targets_set
+
     bb_phase_def = orch.workflow.phase("bug_bash")
     bb_phase_ready = selection.find_phase("bug_bash")
     bb_statuses = [st.get_step("bug_bash", s.id).status for s in (bb_phase_def.steps if bb_phase_def else [])]
@@ -393,6 +397,7 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[
     upd_data = upd_rec.data if isinstance(upd_rec.data, dict) else {}
     bb_done, bb_total = upd_data.get("done"), upd_data.get("total")
     ui_fill_rec = st.get_step("bug_bash", "ui_test_status")
+    suites_ready = bool((broker_plan_id or not has_sdk_t) and (auth_suite_id or not has_auth_t))
     if bb_phase_ready and bb_phase_ready.complete:
         bb_chip = {"text": "Signed Off", "tone": "ok"}
     elif any(x == "blocked" for x in bb_statuses):
@@ -401,7 +406,7 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[
         bb_chip = {"text": f"{bb_done}/{bb_total} Done", "tone": "ok" if bb_done >= bb_total else "active"}
     elif ui_fill_rec.status == "done":
         bb_chip = {"text": "Results Filled", "tone": "ok"}
-    elif broker_plan_id and auth_suite_id:
+    elif suites_ready and (broker_plan_id or auth_suite_id):
         bb_chip = {"text": "Suites Ready", "tone": "ok"}
     elif broker_plan_id or auth_suite_id or any(x in ("running", "in_flight") for x in bb_statuses):
         bb_chip = {"text": "In Progress", "tone": "active"}
@@ -441,40 +446,59 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[
     else:
         bb_chat_chip = {"label": "Chat: Pending", "tone": "muted", "url": None}
 
+    bb_lanes = []
+    if has_sdk_t:
+        bb_lanes.append(bb_broker_chip)
+    if has_auth_t:
+        bb_lanes.append(bb_auth_chip)
+    bb_lanes.append(bb_chat_chip)
+
     card_bug_bash = _card_envelope(
         "bug_bash_suites",
         "lanes",
         "Bug Bash",
         chip=bb_chip,
-        lanes=[bb_broker_chip, bb_auth_chip, bb_chat_chip],
+        lanes=bb_lanes,
         sub="Awaiting Phase 3" if not (broker_plan_id or auth_suite_id or bound_chat_id) else "",
     )
 
-    # Hotfix Branches card (for Authenticator hotfix runs)
+    # Authenticator Branches card (for Authenticator hotfix & Authenticator-only regular runs)
+    is_auth_regular = (getattr(st, "release_kind", "monthly") or "monthly") == "monthly" and not has_sdk_t
     hf_meta = st.hotfix if isinstance(st.hotfix, dict) else {}
-    hf_source = str(hf_meta.get("source_branch") or "").strip()
-    cut_rec = st.get_step("hotfix_prep", "cut_branches")
+    cut_rec = (
+        st.get_step("build_verify", "cut_branches")
+        if orch.workflow.step("build_verify", "cut_branches") is not None
+        else st.get_step("hotfix_prep", "cut_branches")
+    )
     cut_data = cut_rec.data if isinstance(cut_rec.data, dict) else {}
+    hf_source = str(cut_data.get("source_branch") or hf_meta.get("source_branch") or ("working" if is_auth_regular else "")).strip()
     ri_rec = st.get_step("finalize", "cut_ri_branch")
     ri_data = ri_rec.data if isinstance(ri_rec.data, dict) else {}
     rel_br = str(cut_data.get("release_branch") or auth_branch or "").strip()
     wrk_br = str(cut_data.get("working_branch") or (f"working-{rel_br}" if rel_br.startswith("release/") else "")).strip()
     ri_br = str(ri_data.get("ri_branch") or (f"release-integration/{rel_br[len('release/'):]}" if rel_br.startswith("release/") else "")).strip()
-    if cut_rec.status == "blocked":
+    defer_rel = bool(cut_data.get("defer_release_branch") or is_auth_regular)
+    rel_created = ri_rec.status == "done" if defer_rel else cut_rec.status == "done"
+    if cut_rec.status == "blocked" or ri_rec.status == "blocked":
         hf_chip = {"text": "Blocked", "tone": "danger"}
     elif cut_rec.status == "done" and ri_rec.status == "done":
         hf_chip = {"text": "All Cut", "tone": "ok"}
     elif cut_rec.status == "done":
-        hf_chip = {"text": "Cut", "tone": "ok"}
+        hf_chip = {"text": "Working Cut" if defer_rel else "Cut", "tone": "ok"}
     elif cut_rec.status in ("running", "in_flight"):
         hf_chip = {"text": "Cutting…", "tone": "active"}
     else:
         hf_chip = {"text": "Pending", "tone": "muted"}
+    ri_not_needed = ri_rec.status == "done" and ri_data.get("integration_needed") is False
     hf_lanes = [
         {
-            "label": f"{rel_br} ↗" if (rel_br and cut_rec.status == "done") else (rel_br or "release/*: Pending"),
-            "tone": "ok" if cut_rec.status == "done" else ("danger" if cut_rec.status == "blocked" else "muted"),
-            "url": P.auth_branch_url(rel_br) if (rel_br and cut_rec.status == "done") else None,
+            "label": (
+                f"{rel_br} ↗"
+                if (rel_br and rel_created)
+                else (f"{rel_br} (at freeze)" if (rel_br and defer_rel and cut_rec.status == "done") else (rel_br or "release/*: Pending"))
+            ),
+            "tone": "ok" if rel_created else ("danger" if (ri_rec.status == "blocked" if defer_rel else cut_rec.status == "blocked") else "muted"),
+            "url": P.auth_branch_url(rel_br) if (rel_br and rel_created) else None,
             "title": f"Release branch: {rel_br}" if rel_br else "Authenticator release branch",
         },
         {
@@ -484,16 +508,16 @@ def _build_top_cards(orch, pipeline_summary: dict[str, Any], selection) -> list[
             "title": f"Working branch: {wrk_br}" if wrk_br else "Authenticator working-release branch",
         },
         {
-            "label": f"{ri_br} ↗" if (ri_br and ri_rec.status == "done") else "RI: Pending",
+            "label": "RI: Not needed ✔" if ri_not_needed else (f"{ri_br} ↗" if (ri_br and ri_rec.status == "done") else "RI: Pending"),
             "tone": "ok" if ri_rec.status == "done" else ("danger" if ri_rec.status == "blocked" else "muted"),
-            "url": P.auth_branch_url(ri_br) if (ri_br and ri_rec.status == "done") else None,
-            "title": f"Release integration branch: {ri_br}" if ri_br else "Release integration branch",
+            "url": None if ri_not_needed else (P.auth_branch_url(ri_br) if (ri_br and ri_rec.status == "done") else None),
+            "title": "No RC cherry-picks to integrate back to working" if ri_not_needed else (f"Release integration branch: {ri_br}" if ri_br else "Release integration branch"),
         },
     ]
     card_hotfix_branches = _card_envelope(
         "hotfix_branches",
         "lanes",
-        "Hotfix Branches",
+        "Auth Branches" if is_auth_regular else "Hotfix Branches",
         chip=hf_chip,
         lanes=hf_lanes,
         sub=f"Source: {hf_source}" if hf_source else "Awaiting branch cut",
@@ -1032,7 +1056,15 @@ def _classify_step_type(s_def, handler) -> dict[str, Any]:
     }
 
 
-def _available_step_actions(pid: str, sid: str, s_def, rec, type_meta: dict[str, Any]) -> set[str]:
+def _available_step_actions(
+    pid: str,
+    sid: str,
+    s_def,
+    rec,
+    type_meta: dict[str, Any],
+    *,
+    can_change_ccd: bool = True,
+) -> set[str]:
     """Derive the exact Console action IDs legal for this step right now (shared with remediation.py)."""
     actions: set[str] = set()
     if any(isinstance(lnk, dict) and str(lnk.get("url") or "").strip() for lnk in (rec.links or ())):
@@ -1056,7 +1088,7 @@ def _available_step_actions(pid: str, sid: str, s_def, rec, type_meta: dict[str,
     ):
         actions.add("retry_step")
         actions.add("diagnose_ai")
-    if pid == "preflight" and sid == "lockdown":
+    if can_change_ccd and ((pid == "preflight" and sid == "lockdown") or sid == "cut_branches"):
         actions.add("set_ccd")
     if pid == "bug_bash" and sid == "activate_chat":
         actions.add("bind_chat")
@@ -1216,6 +1248,22 @@ def _build_drain_journal(
             partner_status_label = f"Upcoming (Starts at P{rollout_num})"
             next_partner_eta = "When 100% Beta starts"
             partner_when = "Starts automatically once 100% Beta is promoted (Authenticator Rollout Status template)."
+    elif is_hotfix:
+        partner_template = "sdk"
+        partner_purpose = "SDK Hotfix Partner Update (On-Demand)"
+        partner_active = False
+        next_partner_eta = None
+        if st.halt or st.cancellation:
+            partner_status_state = "paused"
+            partner_status_label = "Paused"
+            partner_when = "Paused while release is halted or cancelled."
+        else:
+            partner_status_state = "upcoming"
+            partner_status_label = "Manual only (SDK Hotfix)"
+            partner_when = (
+                "SDK hotfixes do not send automated daily partner heartbeats. "
+                "Use Send Partner Update above if you need to notify SDK partners on demand."
+            )
     else:
         partner_template = "sdk"
         partner_purpose = "Partner Release Progress Update (24h Heartbeat)"
@@ -1875,7 +1923,9 @@ def _build_board_snapshot_inner(
                 if rec.status == "in_flight"
                 else None
             )
-            avail_actions = _available_step_actions(pid, sid, s_def, rec, type_meta)
+            avail_actions = _available_step_actions(
+                pid, sid, s_def, rec, type_meta, can_change_ccd=st.scope.can_change_ccd
+            )
             if stall_info is not None:
                 avail_actions.add("retry_step")
                 avail_actions.add("diagnose_ai")
@@ -2015,12 +2065,14 @@ def _build_board_snapshot_inner(
     rc_reports = _collect_rc_reports(st)
     bake_reports = _collect_bake_reports(st)
 
-    rel_kind = getattr(st, "release_kind", "monthly") or "monthly"
-    rel_targets = list(getattr(st, "targets", None) or ["sdk", "authenticator"])
+    scope = st.scope
+    rel_kind = scope.release_kind
+    rel_targets = list(scope.targets)
     capabilities = {
         "has_rc_report": orch.workflow.step("build_verify", "rc_report_generate") is not None,
         "has_rollout_report": orch.workflow.phase("monitor") is not None,
-        "can_change_ccd": rel_kind == "monthly",
+        "can_change_ccd": scope.can_change_ccd,
+        "uses_pipeline_3155": scope.uses_pipeline_3155,
     }
 
     halt_play_status = (

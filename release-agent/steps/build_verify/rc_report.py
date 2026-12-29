@@ -82,6 +82,7 @@ def report_readiness(model):
     """Failures are reportable; unresolved, in-flight or invalid evidence is not."""
     issues = []
     include_sdk = model.get("include_sdk", True)
+    include_auth = model.get("include_auth", True)
     if not valid_id(model.get("rc")):
         issues.append("Current RC iteration has not been identified")
     if include_sdk:
@@ -95,11 +96,12 @@ def report_readiness(model):
                     or type(run.get("total")) is not int or run["total"] <= 0
                     or type(run.get("ran")) is not int or run["ran"] != run["total"]
                     or run.get("never_ran") or run.get("error")):
-                issues.append(f"MRWP {provider}: missing completed stage snapshot")
+                issues.append(f"{provider if provider.startswith('MRWP') else 'MRWP ' + provider}: missing completed stage snapshot")
             if run.get("failed_suites_error"):
                 issues.append(f"MRWP {provider}: failure details unavailable ({run['failed_suites_error']})")
         issues.extend(ui_evidence_issues(model))
-    issues.extend(A.auth_evidence_issues(model))
+    if include_auth:
+        issues.extend(A.auth_evidence_issues(model))
     evidence = model.get("ui_evidence")
     issues.extend(evidence["issues"] if isinstance(evidence, dict) else
                   ["Source investigation evidence not prepared; refresh rc_report"])
@@ -221,10 +223,14 @@ def rc_report_model(context, timeout=120):
             "tests_error": s.get("tests_error"),
             "failed_suites_error": s.get("failed_suites_error"),
         }
-    has_sdk = "sdk" in (getattr(context.release, "targets", None) or ("sdk", "authenticator"))
+    targets = getattr(context.release, "targets", None) or ("sdk", "authenticator")
+    has_sdk = "sdk" in targets
+    has_auth = "authenticator" in targets
+    rel_kind = getattr(context.release, "release_kind", "monthly") or "monthly"
     return prepare_report_evidence(P.assemble_rc_model(
         context.release.release_id, checker, orchestrator, mrwp,
-        rc=rc.get("rc"), auth=rc.get("auth"), include_sdk=has_sdk))
+        rc=rc.get("rc"), auth=rc.get("auth") if has_auth else None,
+        include_sdk=has_sdk, include_auth=has_auth, release_kind=rel_kind))
 
 
 def rc_run_links(model) -> list:
@@ -484,6 +490,13 @@ def auth_report_gate(model) -> dict:
     """The Authenticator-ECS decision input for the RC report CONSOLIDATION. Reads the
     captured auth section (model['auth']) and returns {present, verdict, blocking, detail}.
     verdict 'clean' -> non-blocking; failures and unavailable evidence both block."""
+    if not model.get("include_auth", True):
+        return {
+            "present": False,
+            "verdict": "skipped",
+            "blocking": False,
+            "detail": "Authenticator ECS verification skipped (SDK-only release).",
+        }
     a = model.get("auth") or {}
     issues = A.auth_evidence_issues(model)
     if issues:
@@ -609,6 +622,7 @@ def rc_next_action_detail(model, diag=None):
         }
     gate, auth = rc_ui_gate(model), auth_report_gate(model)
     include_sdk = model.get("include_sdk", True)
+    include_auth = model.get("include_auth", True)
     legs = gate.get("legs") or {}
     holding = []
     passing_legs = []
@@ -621,16 +635,17 @@ def rc_next_action_detail(model, diag=None):
                 passing_legs.append(f"{label} ({leg['pass_pct']}% UI)")
         if not holding and gate["blocking"]:
             holding.append("MRWP UI")
-    if auth["blocking"]:
-        holding.append("Authenticator ECS UI")
-    else:
-        passing_legs.append("Authenticator ECS UI (>=90%)")
+    if include_auth:
+        if auth["blocking"]:
+            holding.append("Authenticator ECS UI")
+        else:
+            passing_legs.append("Authenticator ECS UI (>=90%)")
 
     if holding:
         actions = []
         if include_sdk and gate["blocking"]:
             actions.append(_mrwp_next_steps(model, diag=diag))
-        if auth["blocking"]:
+        if include_auth and auth["blocking"]:
             actions.append(_auth_next_steps(model, diag=diag))
         if passing_legs:
             intro = (
@@ -649,24 +664,29 @@ def rc_next_action_detail(model, diag=None):
             "sections": actions,
         }
     if not include_sdk:
+        is_hotfix = model.get("release_kind") == "hotfix"
+        next_phase_lbl = "Freeze & Integration PRs" if is_hotfix else "Bug Bash"
+        suite_kind_lbl = "Authenticator hotfix" if is_hotfix else "Authenticator"
         return {
-            "headline": "PROCEED — Authenticator hotfix UI suites clear the >=90% gate.",
+            "headline": f"PROCEED — {suite_kind_lbl} UI suites clear the >=90% gate.",
             "sections": [{"title": "Release-owner follow-up", "items": [
-                "Both Authenticator Firebase UI suites clear >=90% — approve `rc_report_gate` in Release Console to proceed to Freeze & Integration PRs.",
+                f"Both Authenticator Firebase UI suites clear >=90% — approve `rc_report_gate` in Release Console to proceed to {next_phase_lbl}.",
             ]}],
         }
+    leg_scope = "both MRWP UI legs" if not include_auth else "all 3 UI legs"
+    leg_scope_cap = "Both MRWP UI legs" if not include_auth else "All 3 UI legs"
     if gate["verdict"] == "warn":
         return {
-            "headline": "CONTINUE WITH WARNINGS — all 3 UI legs exceed 90% (safe to proceed).",
+            "headline": f"CONTINUE WITH WARNINGS — {leg_scope} exceed 90% (safe to proceed).",
             "sections": [{"title": "Release-owner follow-up", "items": [
-                "All 3 UI legs clear the >=90% threshold — safe to approve `rc_report_gate` in Release Console and proceed to Bug Bash.",
+                f"{leg_scope_cap} clear the >=90% threshold — safe to approve `rc_report_gate` in Release Console and proceed to Bug Bash.",
                 "Assigned test owners will investigate remaining MRWP UI failures in parallel.",
             ]}],
         }
     return {
         "headline": "PROCEED — all quality gates are 100% clean.",
         "sections": [{"title": "Release-owner follow-up", "items": [
-            "All 3 UI legs are 100% clean — approve `rc_report_gate` in Release Console to proceed to Bug Bash.",
+            f"{leg_scope_cap} are 100% clean — approve `rc_report_gate` in Release Console to proceed to Bug Bash.",
         ]}],
     }
 

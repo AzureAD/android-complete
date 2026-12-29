@@ -70,6 +70,11 @@ class ReleaseView:
         object.__setattr__(self, "targets", tuple(self.targets) if self.targets is not None else ("sdk", "authenticator"))
         object.__setattr__(self, "hotfix", freeze(dict(self.hotfix)) if isinstance(self.hotfix, Mapping) else None)
 
+    @property
+    def scope(self):
+        from orchestrator.workflow_composer import ReleaseScope
+        return ReleaseScope.from_release(self)
+
 
 @dataclass(frozen=True)
 class StepEvidence:
@@ -101,6 +106,14 @@ class EvidenceView:
 
     def step(self, phase: str, step: str) -> StepEvidence:
         return self.steps.get(f"{phase}.{step}", StepEvidence())
+
+    def find_step(self, step_id: str) -> StepEvidence:
+        """Dynamically locate evidence for `step_id` regardless of which phase owns it."""
+        suffix = f".{step_id}"
+        for key, rec in self.steps.items():
+            if key.endswith(suffix) and (rec.data or rec.status != "pending"):
+                return rec
+        return StepEvidence()
 
     def completed(self, phase: str, step: str) -> bool:
         record = self.step(phase, step)

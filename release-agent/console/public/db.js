@@ -121,6 +121,22 @@ export async function getCachedSnapshot(releaseId) {
   });
 }
 
+export async function pruneCachedSnapshots(validReleaseIds = []) {
+  const valid = new Set(Array.from(validReleaseIds || [], (id) => String(id || '')).filter(Boolean));
+  const db = await openDb();
+  const tx = db.transaction('releases', 'readwrite');
+  const store = tx.objectStore('releases');
+  store.openCursor().onsuccess = (e) => {
+    const cursor = e.target.result;
+    if (!cursor) return;
+    if (!valid.has(String(cursor.key || ''))) {
+      cursor.delete();
+    }
+    cursor.continue();
+  };
+  await txDone(tx);
+}
+
 export async function kvGet(key, fallback = null) {
   const db = await openDb();
   return new Promise((resolve) => {

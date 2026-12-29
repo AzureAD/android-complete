@@ -14,20 +14,33 @@ from tools import checks, pipelines as P
 _SAFE_RELEASE_SLUG = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
-def _default_hotfix_release_id(runs_root: str, date_iso: str, targets: list[str]) -> str:
-    """Build a collision-free default hotfix release ID per target combo, auto-suffixing -2/-3 on repeats."""
-    if targets == ["sdk"]:
-        base = f"{date_iso}-sdk-hotfix"
-    elif targets == ["authenticator"]:
-        base = f"{date_iso}-auth-hotfix"
-    else:
-        base = f"{date_iso}-sdk-auth-hotfix"
+def _default_release_id(runs_root: str, scope: workflow_composer.ReleaseScope, anchor_iso: str) -> str:
+    """Build a collision-free default release ID from `ReleaseScope.default_release_id_base`."""
+    base = scope.default_release_id_base(anchor_iso)
+    if scope.is_monthly and scope.is_combined:
+        return base
     if not os.path.exists(C.state_path(runs_root, base)):
         return base
     n = 2
     while os.path.exists(C.state_path(runs_root, f"{base}-{n}")):
         n += 1
     return f"{base}-{n}"
+
+
+def _default_hotfix_release_id(runs_root: str, date_iso: str, targets: list[str]) -> str:
+    return _default_release_id(
+        runs_root,
+        workflow_composer.ReleaseScope(release_kind="hotfix", targets=tuple(targets)),
+        date_iso,
+    )
+
+
+def _default_monthly_release_id(runs_root: str, base_iso: str, targets: list[str]) -> str:
+    return _default_release_id(
+        runs_root,
+        workflow_composer.ReleaseScope(release_kind="monthly", targets=tuple(targets)),
+        base_iso,
+    )
 
 
 def cmd_init(args):
@@ -75,6 +88,16 @@ def cmd_init(args):
             sb = str(getattr(args, "source_branch", None) or "").strip()
             if sb.startswith("refs/heads/"):
                 sb = sb[len("refs/heads/"):]
+            if sb == "working":
+                err = (
+                    "Authenticator hotfix cannot use mainline branch 'working' — "
+                    "initialize a regular release (`--kind monthly --target authenticator`) instead."
+                )
+                if getattr(args, "json", False):
+                    print(_json.dumps({"initialized": False, "release_id": args.release, "error": err}, indent=2))
+                else:
+                    print(err)
+                return 1
             if not sb:
                 ok_b, branches, det_b = P.list_auth_release_branches(top=5, timeout=15)
                 if ok_b and branches:
@@ -197,15 +220,30 @@ def cmd_init(args):
             expected_month_rid = f"{chosen_ccd.year:04d}-{chosen_ccd.month:02d}"
             expected_date_rid = chosen_ccd.isoformat()
             if not getattr(args, "release", None):
-                args.release = expected_month_rid
-            elif args.release not in (expected_month_rid, expected_date_rid):
-                msg = (f"Release id '{args.release}' does not match elected release date {expected_date_rid} "
-                       f"(expected --release {expected_date_rid} or {expected_month_rid}).")
-                if getattr(args, "json", False):
-                    print(_json.dumps({"initialized": False, "release_id": args.release, "error": msg}, indent=2))
-                else:
-                    print(msg)
-                return 1
+                args.release = (
+                    expected_month_rid
+                    if targets == ["sdk", "authenticator"]
+                    else _default_monthly_release_id(args.runs_root, expected_date_rid, targets)
+                )
+            else:
+                rel_str = str(args.release).strip()
+                valid_exact = rel_str in (expected_month_rid, expected_date_rid)
+                valid_single_target = (
+                    targets != ["sdk", "authenticator"]
+                    and bool(_SAFE_RELEASE_SLUG.fullmatch(rel_str))
+                    and (
+                        rel_str.startswith(f"{expected_date_rid}-")
+                        or rel_str.startswith(f"{expected_month_rid}-")
+                    )
+                )
+                if not (valid_exact or valid_single_target):
+                    msg = (f"Release id '{args.release}' does not match elected release date {expected_date_rid} "
+                           f"(expected --release {expected_date_rid} or {expected_month_rid}).")
+                    if getattr(args, "json", False):
+                        print(_json.dumps({"initialized": False, "release_id": args.release, "error": msg}, indent=2))
+                    else:
+                        print(msg)
+                    return 1
         elif not getattr(args, "release", None):
             msg = "Provide --release <YYYY-MM> or --ccd <YYYY-MM-DD>."
             if getattr(args, "json", False):
@@ -279,10 +317,11 @@ def cmd_init(args):
             st.hotfix.update(sdk_hotfix_meta)
     else:
         # CCD is canonically the 2nd Wednesday unless an explicit --ccd was elected at init.
-        # We still READ the pipeline override, without silently adopting a differing date.
-        src = C.ccd_source()
+        # Only SDK-targeted releases read/reconcile Pipeline 3155 (Code Complete Calendar Checker).
+        has_sdk = "sdk" in targets
+        src = C.ccd_source() if has_sdk else {}
         override = None
-        if src.get("pipeline_id"):
+        if has_sdk and src.get("pipeline_id"):
             ok, val, detail = checks.read_pipeline_variable(
                 src["org"], src["project"], src["pipeline_id"], src["override_variable"])
             if ok:
@@ -294,7 +333,7 @@ def cmd_init(args):
             elected = chosen_ccd or default_wed
             st.ccd = elected.isoformat()
             st.ccd_source = "default" if elected == default_wed else "manual"
-            conflict = schedule.pipeline_conflict(args.release, override, st.ccd)
+            conflict = schedule.pipeline_conflict(args.release, override, st.ccd) if has_sdk else None
             st.ccd_conflict = conflict.isoformat() if conflict else None
         except (ValueError, IndexError):
             elected, conflict = None, None

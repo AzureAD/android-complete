@@ -41,13 +41,10 @@ def prepare_effect(context: StepContext):
     token = release_branch[len("release/"):]
     working_branch = f"working-release/{token}"
     ri_branch = f"release-integration/{token}"
-    hf = getattr(context.release, "hotfix", None) or {}
-    source_branch = str(hf.get("source_branch") or "").strip().removeprefix("refs/heads/")
-    try:
-        cut_data = thaw(context.evidence.step("hotfix_prep", "cut_branches").data) or {}
-    except Exception:  # noqa: BLE001
-        cut_data = {}
-    direct_release_branch = bool(cut_data.get("defer_release_branch") or source_branch == "working")
+    cut_data = thaw(context.evidence.find_step("cut_branches").data) or {}
+    direct_release_branch = bool(
+        cut_data.get("defer_release_branch") or context.release.scope.defers_release_branch
+    )
     source_commit = str(cut_data.get("source_commit") or "").strip().lower() or None
     dry_run = str(context.input("dry_run", "")).lower() in ("1", "true", "yes")
     return {

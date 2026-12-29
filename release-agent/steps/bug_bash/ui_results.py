@@ -19,9 +19,21 @@ def _id(value):
 
 
 def is_auth_only(context) -> bool:
-    """True when this release targets Authenticator without SDK/Broker (e.g. `working`-branch Auth release)."""
-    targets = list(getattr(context.release, "targets", None) or ())
-    return bool(targets and "authenticator" in targets and "sdk" not in targets)
+    """True when this release targets Authenticator without SDK/Broker."""
+    rel = getattr(context, "release", None)
+    if rel is None or not getattr(rel, "targets", None):
+        return False
+    from orchestrator.workflow_composer import ReleaseScope
+    return ReleaseScope.from_release(rel).is_auth_only
+
+
+def is_sdk_only(context) -> bool:
+    """True when this release targets SDK/Broker without Authenticator."""
+    rel = getattr(context, "release", None)
+    if rel is None or not getattr(rel, "targets", None):
+        return False
+    from orchestrator.workflow_composer import ReleaseScope
+    return ReleaseScope.from_release(rel).is_sdk_only
 
 
 def current_binding(context):
@@ -30,6 +42,7 @@ def current_binding(context):
     auth = rc.get("auth") or {}
     build, test = auth.get("build") or {}, auth.get("test") or {}
     auth_only = is_auth_only(context)
+    sdk_only = is_sdk_only(context)
     broker = {} if auth_only else (context.evidence.step("bug_bash", "clone_plans_broker").data or {})
     resource = {} if auth_only else (context.evidence.resources.get("broker_test_plan") or {})
     version = resource.get("source", {}).get("schema_version")
@@ -42,26 +55,40 @@ def current_binding(context):
             raise ValueError(f"Failure-only clone hierarchy changed; {REFRESH}")
     else:
         broker_target = {"plan_id": _id(broker.get("plan_id")), "suite_id": _id(broker.get("ui_suite_id"))}
-    suite = context.evidence.step("bug_bash", "clone_plans_auth").data or {}
+    suite = {} if sdk_only else (context.evidence.step("bug_bash", "clone_plans_auth").data or {})
     mrwp_incomplete = (
         False
         if auth_only
         else any((rc.get(slot) or {}).get("complete") is not True for slot in ("ecs", "local"))
     )
-    if (mrwp_incomplete
-            or build.get("complete") is not True or test.get("complete") is not True
+    auth_incomplete = (
+        False
+        if sdk_only
+        else (
+            build.get("complete") is not True
+            or test.get("complete") is not True
             or build.get("result") not in ("succeeded", "partiallySucceeded")
-            or _id(build.get("rc")) != _id(rc.get("rc"))):
+            or _id(build.get("rc")) != _id(rc.get("rc"))
+        )
+    )
+    if mrwp_incomplete or auth_incomplete:
         raise ValueError(f"UI result source is no longer current/completed; {REFRESH}")
-    from tools import auth_partition as A
-    auth_target = A.target(thaw(suite))
-    binding = {"release": context.release.release_id, "rc": _id(rc.get("rc")),
-            "ecs_build": None if auth_only else _id(rc["ecs"].get("run_id")),
-            "local_build": None if auth_only else _id(rc["local"].get("run_id")),
-            "auth_apk_build": _id(build.get("run_id")), "auth_test_build": _id(test.get("run_id")),
-            "broker": broker_target,
-            "auth": auth_target}
-    if "monthly" in auth_target:
+    if sdk_only:
+        auth_target = None
+    else:
+        from tools import auth_partition as A
+        auth_target = A.target(thaw(suite))
+    binding = {
+        "release": context.release.release_id,
+        "rc": _id(rc.get("rc")),
+        "ecs_build": None if auth_only else _id(rc["ecs"].get("run_id")),
+        "local_build": None if auth_only else _id(rc["local"].get("run_id")),
+        "auth_apk_build": None if sdk_only else _id(build.get("run_id")),
+        "auth_test_build": None if sdk_only else _id(test.get("run_id")),
+        "broker": broker_target,
+        "auth": auth_target,
+    }
+    if auth_target and "monthly" in auth_target:
         from tools import auth_monthly as M, broker_scenarios as S
         binding["monthly_source_sha256"] = S.digest(M.current(thaw(rc), auth_target["monthly"]))
     if not auth_only and (broker.get("source_version") in (3, 4) or version in (3, 4)):
@@ -87,36 +114,45 @@ def reminder_preconditions(context):
     own = ["steps", "bug_bash." + STEP, "data", "result"]
     rc = latest_rc(context)
     auth_only = is_auth_only(context)
+    sdk_only = is_sdk_only(context)
     broker = {} if auth_only else context.evidence.step("bug_bash", "clone_plans_broker").data
-    auth = context.evidence.step("bug_bash", "clone_plans_auth").data
+    auth = {} if sdk_only else context.evidence.step("bug_bash", "clone_plans_auth").data
     values = [
         (["release_id"], binding["release"]), (["ccd"], context.release.ccd),
         (["owner_email"], context.release.owner_email),
         (source + ["rc"], rc["rc"]),
-        (source + ["auth", "build", "run_id"], rc["auth"]["build"]["run_id"]),
-        (source + ["auth", "test", "run_id"], rc["auth"]["test"]["run_id"]),
-        (source + ["auth", "build", "rc"], rc["auth"]["build"]["rc"]),
-        (["steps", "bug_bash.clone_plans_auth", "data", "suite_id"], auth["suite_id"]),
         (own + ["binding"], binding),
         (own + ["status"], "complete"), (own + ["stage"], "complete"),
     ]
+    if not sdk_only:
+        values.extend([
+            (source + ["auth", "build", "run_id"], rc["auth"]["build"]["run_id"]),
+            (source + ["auth", "test", "run_id"], rc["auth"]["test"]["run_id"]),
+            (source + ["auth", "build", "rc"], rc["auth"]["build"]["rc"]),
+            (["steps", "bug_bash.clone_plans_auth", "data", "suite_id"], auth["suite_id"]),
+        ])
     if not auth_only:
         values.extend([
             (source + ["ecs", "run_id"], rc["ecs"]["run_id"]),
             (source + ["local", "run_id"], rc["local"]["run_id"]),
             (["steps", "bug_bash.clone_plans_broker", "data", "plan_id"], broker["plan_id"]),
         ])
-    from tools import auth_partition as A
-    if A.is_partition(auth):
-        values.extend((["steps", "bug_bash.clone_plans_auth", "data", key], thaw(auth[key]))
-                      for key in sorted(A.FIELDS | {"plan_id"}))
-        if auth.get("layout") == A.MONTHLY_LAYOUT:
+    if not sdk_only:
+        from tools import auth_partition as A
+        if A.is_partition(auth):
             values.extend((["steps", "bug_bash.clone_plans_auth", "data", key], thaw(auth[key]))
-                          for key in ("monthly", "monthly_source"))
+                          for key in sorted(A.FIELDS | {"plan_id"}))
+            if auth.get("layout") == A.MONTHLY_LAYOUT:
+                values.extend((["steps", "bug_bash.clone_plans_auth", "data", key], thaw(auth[key]))
+                              for key in ("monthly", "monthly_source"))
     if not auth_only:
         field = "automation" if broker.get("source_version") == 4 else "ui_suite_id"
         values.append((["steps", "bug_bash.clone_plans_broker", "data", field], thaw(broker[field])))
-    complete_paths = (["auth", "build"], ["auth", "test"]) if auth_only else (["ecs"], ["local"], ["auth", "build"], ["auth", "test"])
+    complete_paths = []
+    if not auth_only:
+        complete_paths.extend((["ecs"], ["local"]))
+    if not sdk_only:
+        complete_paths.extend((["auth", "build"], ["auth", "test"]))
     for path in complete_paths:
         values.append((source + path + ["complete"], True))
     for product in ("broker", "auth"):
@@ -136,9 +172,10 @@ def completed_result(context):
         raise ValueError(f"Completed UI fill result unavailable (missing/partial/invalidated); {REFRESH}")
     if result.get("binding") != current_binding(context):
         raise ValueError(f"UI fill result RC/build/plan/suite binding changed; {REFRESH}")
-    if "monthly" in result["binding"]["auth"]:
+    auth_bind = result["binding"].get("auth")
+    if isinstance(auth_bind, dict) and "monthly" in auth_bind:
         from tools import auth_monthly as M, broker_scenarios as S
-        monthly = result["binding"]["auth"]["monthly"]
+        monthly = auth_bind["monthly"]
         projection = M.current(thaw(latest_rc(context)), monthly)
         if S.digest(projection) != result["binding"]["monthly_source_sha256"]:
             raise ValueError("Monthly fill source changed")
@@ -158,6 +195,10 @@ def completed_result(context):
             ids = record[key]
             if ids != sorted({_id(i) for i in ids}):
                 raise ValueError(f"Invalid recorded UI case identities; {REFRESH}")
+        if result["binding"][product] is None:
+            if any(record[k] for k in ("automated_case_ids", "failed_case_ids", "applied_points")):
+                raise ValueError(f"Untargeted {product} fill result cannot carry case/point receipts; {REFRESH}")
+            continue
         if product == "auth" and record["target"].get("layout"):
             from tools import auth_partition as A
             A.validate_target(record["target"])

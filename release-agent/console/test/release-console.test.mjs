@@ -442,6 +442,7 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
     assert.match(htmlText, /id="acpQuickBar"/);
     assert.match(htmlText, /id="acpModelSelect"/);
     assert.match(htmlText, /id="acpContextBadge"/);
+    assert.match(htmlText, /id="initTargetsLabel"/);
 
     // 2. GET /api/releases returns list + scheduler
     const listRes = await fetch(`${baseUrl}/api/releases`).then((r) => r.json());
@@ -517,6 +518,42 @@ test('/api/releases/* HTTP & SSE endpoints route actions, SSE alerts, scheduler,
       body: JSON.stringify({ release: '2027-01', ccd: '2027-01-13' }),
     }).then((r) => r.json());
     assert.equal(initRes.ok, true);
+
+    const authOnlyRegularRes = await fetch(`${baseUrl}/api/releases/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ccd: '2027-01-20',
+        release_kind: 'monthly',
+        targets: ['authenticator'],
+        reconcile_ccd: true,
+      }),
+    }).then((r) => r.json());
+    assert.equal(authOnlyRegularRes.ok, true);
+    const authRegularCall = rpcCalls.find(
+      (c) => c.method === 'init_release' && c.params.ccd === '2027-01-20'
+    );
+    assert.ok(authRegularCall, 'Expected Authenticator-only regular init_release RPC call');
+    assert.deepEqual(authRegularCall.params.targets, ['authenticator']);
+    assert.equal(authRegularCall.params.reconcile_ccd, false);
+
+    const sdkOnlyRegularRes = await fetch(`${baseUrl}/api/releases/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ccd: '2027-01-21',
+        release_kind: 'monthly',
+        targets: ['sdk'],
+        reconcile_ccd: true,
+      }),
+    }).then((r) => r.json());
+    assert.equal(sdkOnlyRegularRes.ok, true);
+    const sdkRegularCall = rpcCalls.find(
+      (c) => c.method === 'init_release' && c.params.ccd === '2027-01-21'
+    );
+    assert.ok(sdkRegularCall, 'Expected SDK-only regular init_release RPC call');
+    assert.deepEqual(sdkRegularCall.params.targets, ['sdk']);
+    assert.equal(sdkRegularCall.params.reconcile_ccd, true);
 
     const hotfixInitRes = await fetch(`${baseUrl}/api/releases/init`, {
       method: 'POST',

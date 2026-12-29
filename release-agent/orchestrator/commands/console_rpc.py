@@ -422,19 +422,32 @@ def handle_rpc(
         return {"ok": True, "result": out, "snapshot": snap}
 
     if method == "init_release":
+        from orchestrator import workflow_composer as _wc
+
         argv = [*base_flags, "init", "--json"]
         release_kind = str(p.get("release_kind") or p.get("kind") or "monthly").strip().lower()
         argv.extend(["--kind", release_kind])
         if p.get("profile"):
             argv.extend(["--profile", str(p["profile"]).strip().lower()])
         raw_targets = p.get("targets")
+        target_list: list[str] = []
         if isinstance(raw_targets, (list, tuple)):
             for t in raw_targets:
                 ts = str(t or "").strip().lower()
                 if ts:
+                    target_list.append(ts)
                     argv.extend(["--target", ts])
+        try:
+            init_scope = _wc.ReleaseScope(
+                release_kind=release_kind,
+                targets=tuple(_wc.normalize_targets(target_list or None, release_kind=release_kind)),
+            )
+        except ValueError:
+            init_scope = None
         ccd_val = str(p.get("ccd") or p.get("date") or "").strip()
-        rel_val = str(p.get("release") or ("" if release_kind == "hotfix" else ccd_val)).strip()
+        explicit_rel = str(p.get("release") or "").strip()
+        is_both_monthly = bool(init_scope and init_scope.is_monthly and init_scope.is_combined)
+        rel_val = explicit_rel or (ccd_val if is_both_monthly else "")
         if rel_val:
             argv.extend(["--release", rel_val])
         if ccd_val:
@@ -468,7 +481,8 @@ def handle_rpc(
         rid = out.get("release_id") or rel_val
         reconcile_out = None
         if (
-            release_kind != "hotfix"
+            init_scope is not None
+            and init_scope.uses_pipeline_3155
             and p.get("reconcile_ccd")
             and rid
             and (out.get("ccd_conflict") or out.get("ccd_source") == "manual")
