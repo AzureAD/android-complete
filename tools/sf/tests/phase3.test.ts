@@ -8,6 +8,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import {
+    buildAreaPathWiqlClause,
     fetchAdoPrBasicRest,
     fetchWorkItemsBatchRest,
     listTaggedFeatureIdsRest,
@@ -79,6 +80,35 @@ describe("ado-rest fast client", () => {
         const pr = await fetchAdoPrBasicRest(parsed, { token: "tok", fetchFn: mockFetch });
         assert.equal(pr?.headBranch, "sf/pbi-1");
         assert.equal(pr?.state, "active");
+    });
+
+    it("scopes WIQL feature discovery by ADO area path, supports multi-path and wildcard overrides", async () => {
+        assert.equal(
+            buildAreaPathWiqlClause("Engineering\\Auth Client"),
+            " AND [System.AreaPath] UNDER 'Engineering\\Auth Client'",
+        );
+        assert.equal(
+            buildAreaPathWiqlClause("Engineering\\Auth Client\\Broker\\Android; Engineering\\Auth Client\\Android Authenticator App"),
+            " AND ([System.AreaPath] UNDER 'Engineering\\Auth Client\\Broker\\Android' OR [System.AreaPath] UNDER 'Engineering\\Auth Client\\Android Authenticator App')",
+        );
+        assert.equal(buildAreaPathWiqlClause("*"), "");
+        assert.equal(buildAreaPathWiqlClause(""), "");
+
+        const queries: string[] = [];
+        const captureFetch = (async (_url: string | URL, init?: RequestInit) => {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+            if (parsed.query) queries.push(parsed.query);
+            return new Response(JSON.stringify({ workItems: [{ id: 3755243 }] }), { status: 200 });
+        }) as typeof globalThis.fetch;
+
+        const defaultCfg = loadConfig(process.cwd(), { ...process.env, SF_ADO_AREA_PATH: undefined });
+        await listTaggedFeatureIdsRest(defaultCfg, { token: "tok", fetchFn: captureFetch });
+        assert.match(queries[0], /\[System\.AreaPath\] UNDER 'Engineering\\Auth Client'/);
+        assert.match(queries[0], /\[System\.State\] <> 'Removed'/);
+
+        const wildcardCfg = loadConfig(process.cwd(), { ...process.env, SF_ADO_AREA_PATH: "*" });
+        await listTaggedFeatureIdsRest(wildcardCfg, { token: "tok", fetchFn: captureFetch });
+        assert.doesNotMatch(queries[1], /\[System\.AreaPath\] UNDER/);
     });
 });
 

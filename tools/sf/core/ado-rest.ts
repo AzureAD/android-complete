@@ -208,16 +208,41 @@ export async function fetchWorkItemsBatchRest(
 }
 
 /**
- * Discover all shared team ADO Features tagged `software-factory` via a single WIQL query.
+ * Build the WIQL `UNDER` filter clause for one or more `;`-separated ADO Area Paths.
+ * Returns empty string when unscoped (`""` or `"*"`).
+ */
+export function buildAreaPathWiqlClause(rawAreaPath: string | undefined): string {
+    const trimmed = (rawAreaPath ?? "").trim();
+    if (!trimmed || trimmed === "*") return "";
+    const parts = trimmed
+        .split(";")
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0 && p !== "*");
+    if (parts.length === 0) return "";
+    const clauses = parts.map((p) => `[System.AreaPath] UNDER '${p.replace(/'/g, "''")}'`);
+    return clauses.length === 1 ? ` AND ${clauses[0]}` : ` AND (${clauses.join(" OR ")})`;
+}
+
+/**
+ * Discover all shared team ADO Features tagged `software-factory` via a single WIQL query,
+ * scoped to `config.adoAreaPath` (default `Engineering\Auth Client`) and excluding `Removed` items.
  */
 export async function listTaggedFeatureIdsRest(
     config: SfConfig,
-    options: { tag?: string; limit?: number; token?: string; runner?: ExecRunner; fetchFn?: FetchLike } = {},
+    options: {
+        tag?: string;
+        areaPath?: string;
+        limit?: number;
+        token?: string;
+        runner?: ExecRunner;
+        fetchFn?: FetchLike;
+    } = {},
 ): Promise<number[]> {
     const token = options.token ?? (await getAdoAccessToken(options.runner));
     if (!token) return [];
 
     const tag = (options.tag ?? "software-factory").replace(/'/g, "''");
+    const areaClause = buildAreaPathWiqlClause(options.areaPath !== undefined ? options.areaPath : config.adoAreaPath);
     const limit = Math.max(1, Math.min(options.limit ?? 25, 100));
     const base = config.adoOrgUrl.replace(/\/+$/, "");
     const project = encodeURIComponent(config.adoProject);
@@ -225,6 +250,7 @@ export async function listTaggedFeatureIdsRest(
     const query =
         `SELECT [System.Id] FROM WorkItems ` +
         `WHERE [System.WorkItemType] = 'Feature' AND [System.Tags] CONTAINS '${tag}' ` +
+        `AND [System.State] <> 'Removed'${areaClause} ` +
         `ORDER BY [System.ChangedDate] DESC`;
 
     const payload = await adoPostJson<{ workItems?: Array<{ id: number }> }>(

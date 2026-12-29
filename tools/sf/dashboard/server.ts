@@ -895,6 +895,7 @@ export async function startDashboardServer(
                     dbPath: config.dbPath,
                     adoOrgUrl: config.adoOrgUrl,
                     adoProject: config.adoProject,
+                    adoAreaPath: config.adoAreaPath,
                     workflows: ["sf-design", "sf-plan", "sf-code", "sf-watch"],
                     qaEnabled: true,
                 });

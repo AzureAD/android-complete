@@ -40,6 +40,8 @@ export interface SfConfig {
     dbPath: string;
     adoOrgUrl: string;
     adoProject: string;
+    /** Default ADO Area Path filter (`UNDER` clause in WIQL). Supports `;`-separated paths or `*` to disable. */
+    adoAreaPath: string;
     repositories: Record<string, RepoConfig>;
     roles: Record<AgentRole, RoleModelConfig>;
     githubAccounts: Record<string, string>;
@@ -176,6 +178,7 @@ export function defaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
 interface RawLocalOverrides {
     adoOrgUrl?: string;
     adoProject?: string;
+    adoAreaPath?: string;
     roles?: Partial<Record<AgentRole, RoleModelConfig>>;
     githubAccounts?: Record<string, string>;
     repositories?: Record<string, Partial<RepoConfig>>;
@@ -249,6 +252,12 @@ export function loadConfig(workspaceRoot = process.cwd(), env: NodeJS.ProcessEnv
         ? path.resolve(env.SF_DB_PATH.trim())
         : path.join(defaultDataDir(env), "sf.sqlite");
 
+    const rawAreaPath =
+        env.SF_ADO_AREA_PATH !== undefined
+            ? env.SF_ADO_AREA_PATH.trim()
+            : (devLocal.adoAreaPath ?? repoOverrides.adoAreaPath ?? "Engineering\\Auth Client").trim();
+    const adoAreaPath = rawAreaPath === "*" ? "" : rawAreaPath;
+
     return {
         workspaceRoot: resolvedRoot,
         factoryDir,
@@ -257,6 +266,7 @@ export function loadConfig(workspaceRoot = process.cwd(), env: NodeJS.ProcessEnv
         dbPath,
         adoOrgUrl: env.SF_ADO_ORG_URL?.trim() || repoOverrides.adoOrgUrl || "https://dev.azure.com/IdentityDivision",
         adoProject: env.SF_ADO_PROJECT?.trim() || repoOverrides.adoProject || "Engineering",
+        adoAreaPath,
         repositories,
         roles,
         githubAccounts: {
