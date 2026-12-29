@@ -88,7 +88,9 @@ then verify the live destination(s).
    root causes, mitigations, and **IcM intake / pre-IcM filing checklist
    misses** (e.g., unusable screen recordings without Screen Capture enabled,
    missing logs/Incident IDs, missing MDM/device context) against canonical
-   pages in **both** the Support Wiki and Engineering Wiki / EngHub, and return
+   pages in **both** the Support Wiki and Engineering Wiki / EngHub — running
+   a lightweight **staleness / flight-drift check** on any touched TSG pages
+   against local code — and return
    a **read-only** ranked shortlist of suggested edits. Do not draft or write
    until the OCE selects which item(s) to draft, then hand off into step 3
    reusing the already-collected IcM evidence.

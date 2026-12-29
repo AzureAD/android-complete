@@ -157,7 +157,25 @@ relevant canonical pages read-only in **both**:
   `IdentityWiki.wiki`, `wikiMaster`)** — remember: never fetch `eng.ms` over
   HTTP; resolve files via `IdentityWiki.wiki` Git APIs.
 
-Classify each IcM or cluster into one of five dispositions:
+### Lightweight staleness / flight-drift check
+
+For each Support Wiki or EngHub page already inspected for the shift's IcMs, do
+a quick code-grounded check against the local `android-complete` checkouts
+(`common/`, `broker/`, `msal/`, and `authenticator/` if present):
+
+- **Flights / kill-switches:** Check any flight names mentioned on the page
+  against `CommonFlight` / `BrokerFlight` (or the relevant flight enum). Flag
+  flights that were removed, renamed, or defaulted to enabled when the doc
+  still describes them as gated or preview.
+- **Superseded workarounds:** Flag documented workarounds or OS/OEM bug notes
+  that current code or newer releases have fixed.
+- **Log signatures, setting labels, & IcM paths:** Flag log messages, UI
+  setting names, or routing paths that no longer match current source.
+
+Keep this check scoped to pages touched by the shift's IcMs unless the OCE
+explicitly asks for a broader sweep of `android-auth-content-map.md`.
+
+Classify each IcM, cluster, or staleness finding into one of six dispositions:
 
 | Disposition | Criteria | Target |
 |---|---|---|
@@ -165,13 +183,16 @@ Classify each IcM or cluster into one of five dispositions:
 | **Support Wiki IcM intake / filing checklist edit** | OCE had to request missing/unusable artifacts or clarify basic prerequisites before investigating (e.g., enabling Authenticator **Screen Capture** before recording a repro video, capturing Incident ID before deleting accounts, providing MDM mode/OS patch level) | Pre-IcM checklist / `Recommendations from PG before IcM` / `ICM Path` / log-collection section in `Supportability/AzureAD` (e.g., `Microsoft-Authenticator-App.md`, `OneAuth-MSAL/Android.md`, or `Device-Registration-and-Authentication-on-Android.md`) |
 | **EngHub edit** | Missing internal Kusto query, flight/code pointer, architecture nuance, or OCE runbook — or outdated engineering doc | Existing `IdentityWiki.wiki` page, or **new doc under `/IdentityWiki/Teams/DevEx-Android/` regardless of product** |
 | **Both (split, no duplication)** | Actionable CSS triage/deflection or intake checklist belongs in Support Wiki while deeper technical reasoning/Kusto belongs in EngHub | Both wikis, cross-linked with *"Support engineers should follow the steps in the Support Wiki if in doubt."* |
+| **Stale / drift cleanup** | Touched page references a removed/retired/100%-rolled-out flight, a superseded workaround, or a log signature/setting label that no longer matches current code | Affected canonical page in `Supportability/AzureAD` and/or `IdentityWiki.wiki` |
 | **Skip (no TSG change)** | One-off product bug already fixed, transient infra blip, unverified hypothesis with no validated mitigation, or already accurately documented | None (list briefly under Skipped) |
 
 Rank recommendations by **Priority**:
 - **High:** Recurring IcMs (2+ hits in the shift), high-toil CSS deflections,
-  or actively wrong/conflicting existing TSG steps.
-- **Medium:** Single clear IcM with a validated mitigation/deflection or a
-  reusable Kusto/code-path lookup that will save the next OCE time.
+  or actively wrong/conflicting existing TSG steps (including misleading stale
+  flight/workaround guidance).
+- **Medium:** Single clear IcM with a validated mitigation/deflection, a
+  reusable Kusto/code-path lookup that will save the next OCE time, or a
+  non-blocking stale reference verified against code.
 - **Low:** Minor polish, missing cross-link, or legacy doc migration candidate.
 
 ## 6. Return the read-only audit report
