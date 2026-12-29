@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { AgentRole, SfConfig } from "../core/config.ts";
-import type { RunStore, WorkflowKind } from "../core/store.ts";
+import type { RunMetrics, RunStore, WorkflowKind } from "../core/store.ts";
 
 export interface WorkflowAgentOptions {
     label?: string;
@@ -29,6 +29,7 @@ export interface WorkflowCtx<TArgs = Record<string, unknown>> {
     runId: string;
     args: TArgs;
     signal?: AbortSignal;
+    session?: { sessionId?: string };
     agent<T = string>(prompt: string, options?: WorkflowAgentOptions): Promise<T | null>;
     step<T>(key: string, producer: () => T | Promise<T>, options?: WorkflowStepOptions): Promise<T>;
     pause(key: string): Promise<void>;
@@ -329,6 +330,28 @@ export function extractTitleFromMarkdown(markdown: string, fallback = ""): strin
     return cleanFallback && !GENERIC_FILENAMES.has(cleanFallback.toLowerCase()) ? cleanFallback : "";
 }
 
+/**
+ * Extract distinct upstream Software Factory run IDs referenced via `.factory/runs/<runId>`
+ * paths in workflow args or artifacts (for deterministic cross-phase feature grouping).
+ */
+export function extractLineageRunIds(
+    sources: ReadonlyArray<string | null | undefined>,
+    excludeRunId?: string,
+): string[] {
+    const found = new Set<string>();
+    const re = /\.factory[/\\]runs[/\\]([a-zA-Z0-9._-]{4,128})(?:[/\\]|$)/g;
+    for (const src of sources) {
+        if (!src) continue;
+        re.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(src)) !== null) {
+            const id = match[1];
+            if (id && id !== excludeRunId) found.add(id);
+        }
+    }
+    return [...found];
+}
+
 export function loadAndroidAuthLessons(workspaceRoot: string): string {
     const candidate = path.join(workspaceRoot, "tools", "sf", "lessons", "android-auth-lessons.md");
     return readTextIfExists(candidate) ?? "";
@@ -398,6 +421,7 @@ export class RunTracker {
                 status: "running",
                 phase: this.currentPhase,
                 artifactDir,
+                sessionId: this.ctx.session?.sessionId ?? null,
             });
         });
     }
@@ -428,6 +452,7 @@ export class RunTracker {
         prUrl?: string | null;
         summary?: string | null;
         error?: string | null;
+        metrics?: RunMetrics | null;
     }): void {
         this.safe(() => {
             this.store?.upsertRun({

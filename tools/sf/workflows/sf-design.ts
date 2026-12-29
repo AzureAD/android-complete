@@ -451,9 +451,10 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
             ? meta.targetRepos.map((r) => r.alias)
             : input.targetRepos;
 
+        const designMetrics = { reviewRounds, verdict: reviewVerdict };
         if (reviewVerdict !== "GO") {
             const summary = `Design stopped after ${reviewRounds} review round(s) with verdict REVISE. Draft files saved at ${runDir}.`;
-            tracker.update({ status: "completed", summary });
+            tracker.update({ status: "completed", summary, metrics: designMetrics });
             return {
                 status: "review-revise",
                 runId: ctx.runId,
@@ -475,7 +476,7 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
         const publishMode: DesignPublishMode = ctx.args.publishMode ?? "draft";
         if (publishMode === "local-only") {
             const summary = `Design passed review (GO in ${reviewRounds} round(s)). Files ready at ${designPath} and ${briefPath}.`;
-            tracker.update({ status: "completed", summary });
+            tracker.update({ status: "completed", summary, metrics: designMetrics });
             return {
                 status: "local-ready",
                 runId: ctx.runId,
@@ -572,7 +573,7 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
         }
 
         const summary = `Published Design PR ${pr.url} (${input.designDirName}, review GO in ${reviewRounds} round(s)).`;
-        tracker.update({ status: "completed", branch, prUrl: pr.url, summary });
+        tracker.update({ status: "completed", branch, prUrl: pr.url, summary, metrics: designMetrics });
 
         return {
             status: "published",

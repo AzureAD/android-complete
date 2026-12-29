@@ -49,18 +49,32 @@ async function main(): Promise<void> {
     if (cmd === "dashboard") {
         const requestedPort = Number(getFlagValue(args, "--port") ?? "4318");
         const port = Number.isSafeInteger(requestedPort) && requestedPort >= 0 ? requestedPort : 4318;
+        const strictPort = hasFlag(args, "--strict-port");
         const shouldOpen = hasFlag(args, "--open");
 
         let handle;
+        let boundPort = port;
         try {
             handle = await startDashboardServer({ port }, { config });
         } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code;
-            if (code === "EADDRINUSE" && !getFlagValue(args, "--port")) {
-                handle = await startDashboardServer({ port: 0 }, { config });
-            } else {
+            if (code !== "EADDRINUSE" || strictPort) {
                 throw err;
             }
+            for (let candidate = port + 1; candidate <= port + 10; candidate++) {
+                try {
+                    handle = await startDashboardServer({ port: candidate }, { config });
+                    boundPort = candidate;
+                    break;
+                } catch (nextErr) {
+                    if ((nextErr as NodeJS.ErrnoException)?.code !== "EADDRINUSE") throw nextErr;
+                }
+            }
+            if (!handle) {
+                handle = await startDashboardServer({ port: 0 }, { config });
+                boundPort = handle.port;
+            }
+            console.log(`Note: port ${port} was already in use; bound to ${boundPort} instead (pass -Restart in sf-v2-dashboard.ps1 to replace an older instance).`);
         }
 
         console.log(`Software Factory v2 Team Dashboard running at ${handle.url}`);

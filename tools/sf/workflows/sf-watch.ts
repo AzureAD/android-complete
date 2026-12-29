@@ -237,7 +237,7 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
             tracker.log(`Iteration ${iter}: verdict=${classification.verdict} (${classification.repairKind}) — ${classification.summary}`);
 
             if (classification.verdict === "ready" || classification.verdict === "needs-owner-decision") {
-                tracker.update({ status: "completed", summary: classification.summary });
+                tracker.update({ status: "completed", summary: classification.summary, metrics: { verdict: classification.verdict, repairsApplied } });
                 return {
                     verdict: classification.verdict,
                     runId: ctx.runId,

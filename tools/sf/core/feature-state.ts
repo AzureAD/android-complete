@@ -46,6 +46,9 @@ export interface FeatureLiveState {
     featureId: number;
     title: string;
     state: string;
+    description: string;
+    acceptanceCriteria: string;
+    adoUrl: string;
     areaPath: string;
     iterationPath: string;
     assignedTo: string | null;
@@ -126,6 +129,7 @@ export function deriveFeatureState(params: {
     feature: AdoWorkItem;
     designPrs: LinkedPrInfo[];
     children: Array<{ workItem: AdoWorkItem; linkedPrs: LinkedPrInfo[] }>;
+    adoBaseUrl?: string;
 }): FeatureLiveState {
     const { feature, designPrs } = params;
     const doneById = new Map<number, boolean>();
@@ -197,10 +201,15 @@ export function deriveFeatureState(params: {
         summary = `Remaining PBIs have unresolved predecessors; inspect AB#${firstOpen.id}.`;
     }
 
+    const adoBase = (params.adoBaseUrl || "https://dev.azure.com/IdentityDivision/Engineering").replace(/\/+$/, "");
+
     return {
         featureId: feature.id,
         title: feature.title,
         state: feature.state,
+        description: feature.description,
+        acceptanceCriteria: feature.acceptanceCriteria,
+        adoUrl: `${adoBase}/_workitems/edit/${feature.id}`,
         areaPath: feature.areaPath,
         iterationPath: feature.iterationPath,
         assignedTo: feature.assignedTo,
@@ -336,5 +345,209 @@ export async function inspectFeatureLive(
         }),
     );
 
-    return deriveFeatureState({ feature, designPrs, children });
+    return deriveFeatureState({
+        feature,
+        designPrs,
+        children,
+        adoBaseUrl: `${config.adoOrgUrl.replace(/\/+$/, "")}/${config.adoProject}`,
+    });
+}
+
+/**
+ * Lightweight PR state lookup (state/draft/title only — never fetches GraphQL review threads).
+ * Bounded to 8s so slow/unauthenticated remotes never stall dashboard feature sync.
+ */
+async function resolvePrInfoFast(
+    config: SfConfig,
+    url: string,
+    fetchSnapshotFn: typeof fetchPrSnapshot,
+    runner: ExecRunner,
+    restContext?: { token: string; fetchFn?: FetchLike },
+    useCustomSnapshot = false,
+): Promise<LinkedPrInfo | null> {
+    let parsed;
+    try {
+        parsed = parsePrUrl(url);
+    } catch {
+        return null;
+    }
+    if (useCustomSnapshot) {
+        return resolvePrInfo(config, url, fetchSnapshotFn, runner, restContext);
+    }
+    if (parsed.provider === "ado" && restContext) {
+        try {
+            const basic = await fetchAdoPrBasicRest(parsed, restContext);
+            if (basic) {
+                return {
+                    url: parsed.url,
+                    prNumber: parsed.prNumber,
+                    repoSlug: parsed.slug,
+                    state: basic.state,
+                    isDraft: basic.isDraft,
+                    title: basic.title,
+                };
+            }
+        } catch {
+            // Fall through cleanly
+        }
+        return { url: parsed.url, prNumber: parsed.prNumber, repoSlug: parsed.slug, state: "unknown", isDraft: false, title: "" };
+    }
+    if (parsed.provider === "github" || parsed.provider === "ghe") {
+        try {
+            const { buildGhEnv } = await import("./exec.ts");
+            const ghEnv = buildGhEnv(parsed.hostname);
+            const res = await runner(
+                "gh",
+                ["pr", "view", String(parsed.prNumber), "--repo", `${parsed.hostname}/${parsed.slug}`, "--json", "state,isDraft,title"],
+                { env: ghEnv, timeoutMs: 8000 },
+            );
+            if (res.exitCode === 0 && res.stdout.trim()) {
+                const pr = JSON.parse(res.stdout) as { state?: string; isDraft?: boolean; title?: string };
+                return {
+                    url: parsed.url,
+                    prNumber: parsed.prNumber,
+                    repoSlug: parsed.slug,
+                    state: pr.state || "unknown",
+                    isDraft: Boolean(pr.isDraft),
+                    title: pr.title || "",
+                };
+            }
+        } catch {
+            // Fall through cleanly
+        }
+    }
+    return { url: parsed.url, prNumber: parsed.prNumber, repoSlug: parsed.slug, state: "unknown", isDraft: false, title: "" };
+}
+
+async function runWithConcurrency<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (idx < items.length) {
+            const item = items[idx++];
+            await fn(item);
+        }
+    });
+    await Promise.all(workers);
+}
+
+/**
+ * High-speed batched live inspection for many ADO Features at once:
+ * - 1 REST batch call for all Features
+ * - 1 REST batch call for all unique child PBIs across all Features
+ * - Skips remote PR lookups for already-Done work items; resolves active PRs with bounded concurrency
+ * Cuts cold multi-feature dashboard sync from 30s+ down to ~2s.
+ */
+export async function inspectFeaturesBatchLive(
+    config: SfConfig,
+    featureIds: readonly number[],
+    deps: {
+        runner?: ExecRunner;
+        fetchWorkItemFn?: typeof fetchWorkItem;
+        fetchPrSnapshotFn?: typeof fetchPrSnapshot;
+        fetchFn?: FetchLike;
+        adoToken?: string;
+    } = {},
+): Promise<FeatureLiveState[]> {
+    const uniqueIds = [...new Set(featureIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (uniqueIds.length === 0) return [];
+
+    const runner = deps.runner ?? runCommand;
+    const fetchPrSnapshotFn = deps.fetchPrSnapshotFn ?? fetchPrSnapshot;
+    const restToken = !deps.fetchWorkItemFn
+        ? (deps.adoToken ?? (await getAdoAccessToken(runner)))
+        : null;
+
+    if (!restToken) {
+        const settled = await Promise.allSettled(uniqueIds.map((id) => inspectFeatureLive(config, id, deps)));
+        return settled
+            .filter((r): r is PromiseFulfilledResult<FeatureLiveState> => r.status === "fulfilled")
+            .map((r) => r.value)
+            .sort((a, b) => b.featureId - a.featureId);
+    }
+
+    const restContext = { token: restToken, fetchFn: deps.fetchFn };
+
+    // Call 1: fetch all requested Features in a single batched REST request
+    const featureMap = await fetchWorkItemsBatchRest(config, uniqueIds, restContext);
+
+    // Call 2: fetch all unique child PBIs across every Feature in a single batched REST request
+    const allChildIds: number[] = [];
+    for (const f of featureMap.values()) {
+        for (const cid of f.childIds) allChildIds.push(cid);
+    }
+    const childMap = allChildIds.length > 0
+        ? await fetchWorkItemsBatchRest(config, allChildIds, restContext)
+        : new Map<number, AdoWorkItem>();
+
+    // Collect PR URLs; skip remote lookups for already-Done work items so completed features don't spawn gh/ADO calls.
+    const activePrUrls = new Set<string>();
+    const prInfoMap = new Map<string, LinkedPrInfo>();
+    const featureUrlMap = new Map<number, string[]>();
+    const childUrlMap = new Map<number, string[]>();
+
+    const recordUrl = (url: string, parentDone: boolean) => {
+        if (!parentDone) {
+            activePrUrls.add(url);
+            return;
+        }
+        if (!prInfoMap.has(url)) {
+            try {
+                const parsed = parsePrUrl(url);
+                prInfoMap.set(url, {
+                    url: parsed.url,
+                    prNumber: parsed.prNumber,
+                    repoSlug: parsed.slug,
+                    state: "completed",
+                    isDraft: false,
+                    title: "",
+                });
+            } catch {
+                // ignore invalid URL
+            }
+        }
+    };
+
+    for (const f of featureMap.values()) {
+        const urls = extractPrUrlsFromRelations(f.relations, `${f.description}\n${f.acceptanceCriteria}`);
+        featureUrlMap.set(f.id, urls);
+        const fDone = isWorkItemDone(f.state);
+        for (const u of urls) recordUrl(u, fDone);
+    }
+    for (const c of childMap.values()) {
+        const urls = extractPrUrlsFromRelations(c.relations, `${c.description}\n${c.acceptanceCriteria}`);
+        childUrlMap.set(c.id, urls);
+        const cDone = isWorkItemDone(c.state);
+        for (const u of urls) recordUrl(u, cDone);
+    }
+
+    // Resolve active unique PR URLs with bounded concurrency (max 4 at once, 8s cap, no GraphQL).
+    await runWithConcurrency([...activePrUrls], 4, async (u) => {
+        const info = await resolvePrInfoFast(config, u, fetchPrSnapshotFn, runner, restContext, Boolean(deps.fetchPrSnapshotFn));
+        if (info) prInfoMap.set(u, info);
+    });
+
+    const adoBaseUrl = `${config.adoOrgUrl.replace(/\/+$/, "")}/${config.adoProject}`;
+    const results: FeatureLiveState[] = [];
+
+    for (const id of uniqueIds) {
+        const feature = featureMap.get(id);
+        if (!feature) continue;
+        const designPrs = (featureUrlMap.get(id) ?? [])
+            .map((u) => prInfoMap.get(u))
+            .filter((p): p is LinkedPrInfo => Boolean(p) && isDesignDocPr(p));
+
+        const children = feature.childIds
+            .map((cid) => childMap.get(cid))
+            .filter((wi): wi is AdoWorkItem => Boolean(wi))
+            .map((wi) => ({
+                workItem: wi,
+                linkedPrs: (childUrlMap.get(wi.id) ?? [])
+                    .map((u) => prInfoMap.get(u))
+                    .filter((p): p is LinkedPrInfo => Boolean(p) && !isDesignDocPr(p)),
+            }));
+
+        results.push(deriveFeatureState({ feature, designPrs, children, adoBaseUrl }));
+    }
+
+    return results.sort((a, b) => b.featureId - a.featureId);
 }

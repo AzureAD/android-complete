@@ -31,6 +31,7 @@ import {
 import {
     BUILD_SUMMARY_SCHEMA,
     ensureRunDir,
+    extractLineageRunIds,
     extractTitleFromMarkdown,
     loadAndroidAuthLessons,
     readTextIfExists,
@@ -387,12 +388,14 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
             };
         });
 
+        const lineageRunIds = extractLineageRunIds([ctx.args.specPath, ctx.args.prompt], ctx.runId);
         const repo = resolveRepoConfig(config, task.repository);
         tracker.update({
             featureId: task.featureId ? String(task.featureId) : null,
             pbiId: task.workItemId ? String(task.workItemId) : null,
             repo: repo.alias,
             branch: task.branch,
+            ...(lineageRunIds.length > 0 ? { metrics: { lineageRunIds } } : {}),
         });
 
         if (task.existingPrs.length > 0) {
@@ -622,10 +625,17 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
         writeRunArtifact(runDir, "pr-preview.md", `# ${task.title}\n\n${prBody}`);
 
         // Phase 5: Publish PR (gated on GO + publishMode)
+        const codeMetrics = {
+            reviewRounds,
+            verdict: reviewVerdict,
+            verifyOutcome: verification.outcome,
+            changedFilesCount: finalDiff.changedFiles.length,
+            ...(lineageRunIds.length > 0 ? { lineageRunIds } : {}),
+        };
         const publishMode: PublishMode = ctx.args.publishMode ?? "draft";
         if (reviewVerdict !== "GO") {
             const summary = `Stopped after ${reviewRounds} review round(s) with verdict REVISE. Changes remain on branch ${worktree.branch} at ${worktree.worktreePath}.`;
-            tracker.update({ status: "completed", summary });
+            tracker.update({ status: "completed", summary, metrics: codeMetrics });
             return {
                 status: "review-revise",
                 runId: ctx.runId,
@@ -646,7 +656,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
 
         if (publishMode === "local-only") {
             const summary = `Review passed (GO). Left changes local on branch ${worktree.branch} at ${worktree.worktreePath}.`;
-            tracker.update({ status: "completed", summary });
+            tracker.update({ status: "completed", summary, metrics: codeMetrics });
             return {
                 status: "local-ready",
                 runId: ctx.runId,
@@ -692,7 +702,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
         );
 
         const summary = `${pr.created ? "Opened" : "Updated"} PR ${pr.url} (${finalDiff.changedFiles.length} files, review GO in ${reviewRounds} round(s)).`;
-        tracker.update({ status: "completed", prUrl: pr.url, summary });
+        tracker.update({ status: "completed", prUrl: pr.url, summary, metrics: codeMetrics });
 
         return {
             status: "published",

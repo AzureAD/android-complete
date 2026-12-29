@@ -24,6 +24,7 @@ import { RunStore } from "../core/store.ts";
 import { ensurePrWorktree } from "../core/worktree.ts";
 import {
     ensureRunDir,
+    extractLineageRunIds,
     extractTitleFromMarkdown,
     loadAndroidAuthLessons,
     PLAN_OUTPUT_SCHEMA,
@@ -509,7 +510,11 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
             };
         });
 
-        tracker.update({ featureId: input.featureId ? String(input.featureId) : null });
+        const lineageRunIds = extractLineageRunIds([ctx.args.designPath, ctx.args.prompt], ctx.runId);
+        tracker.update({
+            featureId: input.featureId ? String(input.featureId) : null,
+            ...(lineageRunIds.length > 0 ? { metrics: { lineageRunIds } } : {}),
+        });
 
         // Phase 2: Author Plan + Free Deterministic DAG Validation Repair (never burns review rounds!)
         tracker.phase("Author Plan", "Drafting vertical PBI plan and validating dependency DAG.");
@@ -624,9 +629,15 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
         const repoList = [...new Set(plan.pbis.map((p) => p.repository))].join(",");
         tracker.update({ repo: repoList || null });
 
+        const planMetrics = {
+            reviewRounds,
+            verdict: reviewVerdict,
+            pbiCount: plan.pbis.length,
+            ...(lineageRunIds.length > 0 ? { lineageRunIds } : {}),
+        };
         if (reviewVerdict !== "GO") {
             const summary = `Plan stopped after ${reviewRounds} review round(s) with verdict REVISE. Draft saved to ${planPath} and ${pbisJsonPath}.`;
-            tracker.update({ status: "completed", summary });
+            tracker.update({ status: "completed", summary, metrics: planMetrics });
             return {
                 status: "review-revise",
                 runId: ctx.runId,
@@ -650,7 +661,7 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
                 ? " (no featureId provided to attach ADO child PBIs)"
                 : "";
             const summary = `Plan passed review (GO, ${plan.pbis.length} PBIs)${reason}. Saved to ${planPath} and ${pbisJsonPath}.`;
-            tracker.update({ status: "completed", summary });
+            tracker.update({ status: "completed", summary, metrics: planMetrics });
             return {
                 status: "local-ready",
                 runId: ctx.runId,
@@ -742,7 +753,7 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
         );
 
         const summary = `Created ${createdPbis.length} ADO child PBI(s) under AB#${input.featureId}: ${createdPbis.map((p) => `#${p.adoId}`).join(", ")}.`;
-        tracker.update({ status: "completed", summary });
+        tracker.update({ status: "completed", summary, metrics: planMetrics });
 
         return {
             status: "backlog-created",

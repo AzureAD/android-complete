@@ -22,9 +22,11 @@ interface RawAdoWorkItem {
 }
 
 let cachedToken: CachedToken | null = null;
+let inFlightTokenPromise: Promise<string | null> | null = null;
 
 export function clearAdoTokenCache(): void {
     cachedToken = null;
+    inFlightTokenPromise = null;
 }
 
 function stripHtml(html: string): string {
@@ -103,28 +105,42 @@ export async function getAdoAccessToken(
         return cachedToken.token;
     }
 
-    const res = await runner(
-        AZ_CMD,
-        ["account", "get-access-token", "--resource", ADO_RESOURCE_ID, "--output", "json"],
-        { env, timeoutMs: 25_000 },
-    );
-    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
-
-    try {
-        const parsed = JSON.parse(res.stdout) as { accessToken?: string; expires_on?: number; expiresOn?: string };
-        if (!parsed.accessToken) return null;
-        let expiresAtMs = now + 30 * 60_000;
-        if (typeof parsed.expires_on === "number" && Number.isFinite(parsed.expires_on)) {
-            expiresAtMs = parsed.expires_on * 1000;
-        } else if (parsed.expiresOn) {
-            const ts = Date.parse(parsed.expiresOn);
-            if (!Number.isNaN(ts)) expiresAtMs = ts;
-        }
-        cachedToken = { token: parsed.accessToken, expiresAtMs };
-        return parsed.accessToken;
-    } catch {
-        return null;
+    if (runner === runCommand && env === process.env && inFlightTokenPromise) {
+        return inFlightTokenPromise;
     }
+
+    const fetchPromise = (async (): Promise<string | null> => {
+        const res = await runner(
+            AZ_CMD,
+            ["account", "get-access-token", "--resource", ADO_RESOURCE_ID, "--output", "json"],
+            { env, timeoutMs: 25_000 },
+        );
+        if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+
+        try {
+            const parsed = JSON.parse(res.stdout) as { accessToken?: string; expires_on?: number; expiresOn?: string };
+            if (!parsed.accessToken) return null;
+            let expiresAtMs = Date.now() + 30 * 60_000;
+            if (typeof parsed.expires_on === "number" && Number.isFinite(parsed.expires_on)) {
+                expiresAtMs = parsed.expires_on * 1000;
+            } else if (parsed.expiresOn) {
+                const ts = Date.parse(parsed.expiresOn);
+                if (!Number.isNaN(ts)) expiresAtMs = ts;
+            }
+            cachedToken = { token: parsed.accessToken, expiresAtMs };
+            return parsed.accessToken;
+        } catch {
+            return null;
+        }
+    })();
+
+    if (runner === runCommand && env === process.env) {
+        inFlightTokenPromise = fetchPromise.finally(() => {
+            if (inFlightTokenPromise === fetchPromise) inFlightTokenPromise = null;
+        });
+        return inFlightTokenPromise;
+    }
+    return fetchPromise;
 }
 
 async function adoGetJson<T>(url: string, token: string, fetchFn: FetchLike = globalThis.fetch): Promise<T> {

@@ -9,6 +9,17 @@ export type WorkflowKind = "sf-design" | "sf-plan" | "sf-code" | "sf-watch";
 
 export type RunStatus = "running" | "paused" | "completed" | "failed" | "cancelled";
 
+export interface RunMetrics {
+    durationMs?: number;
+    reviewRounds?: number;
+    verdict?: string;
+    verifyOutcome?: string;
+    changedFilesCount?: number;
+    pbiCount?: number;
+    repairsApplied?: number;
+    lineageRunIds?: string[];
+}
+
 export interface RunRecord {
     id: string;
     workflow: WorkflowKind;
@@ -21,11 +32,27 @@ export interface RunRecord {
     worktreePath: string | null;
     prUrl: string | null;
     artifactDir: string | null;
+    sessionId: string | null;
     summary: string | null;
     error: string | null;
+    metrics: RunMetrics | null;
     startedAt: string;
     updatedAt: string;
     finishedAt: string | null;
+}
+
+export interface QaMessage {
+    id: string;
+    scopeKey: string;
+    contextKind: string | null;
+    contextTitle: string | null;
+    question: string;
+    answer: string | null;
+    status: "running" | "completed" | "failed";
+    error: string | null;
+    elapsedMs: number | null;
+    createdAt: string;
+    completedAt: string | null;
 }
 
 export interface RunEvent {
@@ -48,8 +75,10 @@ export interface RunUpsertInput {
     worktreePath?: string | null;
     prUrl?: string | null;
     artifactDir?: string | null;
+    sessionId?: string | null;
     summary?: string | null;
     error?: string | null;
+    metrics?: RunMetrics | null;
 }
 
 export interface SnapshotExport {
@@ -70,11 +99,27 @@ interface RawRunRow {
     worktree_path: string | null;
     pr_url: string | null;
     artifact_dir: string | null;
+    session_id: string | null;
     summary: string | null;
     error: string | null;
+    metrics_json: string | null;
     started_at: string;
     updated_at: string;
     finished_at: string | null;
+}
+
+interface RawQaRow {
+    id: string;
+    scope_key: string;
+    context_kind: string | null;
+    context_title: string | null;
+    question: string;
+    answer: string | null;
+    status: "running" | "completed" | "failed";
+    error: string | null;
+    elapsed_ms: number | null;
+    created_at: string;
+    completed_at: string | null;
 }
 
 interface RawEventRow {
@@ -83,6 +128,19 @@ interface RawEventRow {
     ts: string;
     phase: string;
     message: string;
+}
+
+function parseMetrics(raw: string | null | undefined): RunMetrics | null {
+    if (!raw) return null;
+    try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            return parsed as RunMetrics;
+        }
+    } catch {
+        // ignore
+    }
+    return null;
 }
 
 function toRunRecord(row: RawRunRow): RunRecord {
@@ -98,11 +156,29 @@ function toRunRecord(row: RawRunRow): RunRecord {
         worktreePath: row.worktree_path,
         prUrl: row.pr_url,
         artifactDir: row.artifact_dir,
+        sessionId: row.session_id ?? null,
         summary: row.summary,
         error: row.error,
+        metrics: parseMetrics(row.metrics_json),
         startedAt: row.started_at,
         updatedAt: row.updated_at,
         finishedAt: row.finished_at,
+    };
+}
+
+function toQaMessage(row: RawQaRow): QaMessage {
+    return {
+        id: row.id,
+        scopeKey: row.scope_key,
+        contextKind: row.context_kind,
+        contextTitle: row.context_title,
+        question: row.question,
+        answer: row.answer,
+        status: row.status,
+        error: row.error,
+        elapsedMs: row.elapsed_ms,
+        createdAt: row.created_at,
+        completedAt: row.completed_at,
     };
 }
 
@@ -141,8 +217,10 @@ export class RunStore {
                 worktree_path TEXT,
                 pr_url TEXT,
                 artifact_dir TEXT,
+                session_id TEXT,
                 summary TEXT,
                 error TEXT,
+                metrics_json TEXT,
                 started_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 finished_at TEXT
@@ -159,7 +237,38 @@ export class RunStore {
                 message TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);
+
+            CREATE TABLE IF NOT EXISTS qa_messages (
+                id TEXT PRIMARY KEY,
+                scope_key TEXT NOT NULL,
+                context_kind TEXT,
+                context_title TEXT,
+                question TEXT NOT NULL,
+                answer TEXT,
+                status TEXT NOT NULL,
+                error TEXT,
+                elapsed_ms INTEGER,
+                created_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_qa_scope ON qa_messages(scope_key, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS feature_cache (
+                feature_id INTEGER PRIMARY KEY,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
         `);
+
+        // Migrate existing sf.sqlite databases cleanly.
+        const cols = this.db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === "metrics_json")) {
+            this.db.exec("ALTER TABLE runs ADD COLUMN metrics_json TEXT;");
+        }
+        if (!cols.some((c) => c.name === "session_id")) {
+            this.db.exec("ALTER TABLE runs ADD COLUMN session_id TEXT;");
+        }
     }
 
     upsertRun(input: RunUpsertInput): RunRecord {
@@ -167,14 +276,18 @@ export class RunStore {
         const existing = this.getRun(input.id);
         const status: RunStatus = input.status ?? existing?.status ?? "running";
         const finishedAt = isTerminal(status) ? (existing?.finishedAt ?? now) : null;
+        const mergedMetrics: RunMetrics | null = input.metrics !== undefined
+            ? (input.metrics ? { ...(existing?.metrics ?? {}), ...input.metrics } : null)
+            : (existing?.metrics ?? null);
+        const metricsJson = mergedMetrics ? JSON.stringify(mergedMetrics) : null;
 
         if (!existing) {
             this.db.prepare(`
                 INSERT INTO runs (
                     id, workflow, status, phase, feature_id, pbi_id, repo,
-                    branch, worktree_path, pr_url, artifact_dir, summary, error,
+                    branch, worktree_path, pr_url, artifact_dir, session_id, summary, error, metrics_json,
                     started_at, updated_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
                 input.id,
                 input.workflow,
@@ -187,8 +300,10 @@ export class RunStore {
                 input.worktreePath ?? null,
                 input.prUrl ?? null,
                 input.artifactDir ?? null,
+                input.sessionId ?? null,
                 input.summary ?? null,
                 input.error ?? null,
+                metricsJson,
                 now,
                 now,
                 finishedAt,
@@ -205,8 +320,10 @@ export class RunStore {
                     worktree_path = ?,
                     pr_url = ?,
                     artifact_dir = ?,
+                    session_id = ?,
                     summary = ?,
                     error = ?,
+                    metrics_json = ?,
                     updated_at = ?,
                     finished_at = ?
                 WHERE id = ?
@@ -220,8 +337,10 @@ export class RunStore {
                 input.worktreePath !== undefined ? input.worktreePath : existing.worktreePath,
                 input.prUrl !== undefined ? input.prUrl : existing.prUrl,
                 input.artifactDir !== undefined ? input.artifactDir : existing.artifactDir,
+                input.sessionId !== undefined ? input.sessionId : existing.sessionId,
                 input.summary !== undefined ? input.summary : existing.summary,
                 input.error !== undefined ? input.error : existing.error,
+                metricsJson,
                 now,
                 finishedAt,
                 input.id,
@@ -293,6 +412,117 @@ export class RunStore {
         writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
         renameSync(tmpPath, targetPath);
         return payload;
+    }
+
+    createQaMessage(input: {
+        id: string;
+        scopeKey: string;
+        contextKind?: string | null;
+        contextTitle?: string | null;
+        question: string;
+    }): QaMessage {
+        const now = new Date().toISOString();
+        this.db.prepare(`
+            INSERT INTO qa_messages (
+                id, scope_key, context_kind, context_title, question,
+                answer, status, error, elapsed_ms, created_at, completed_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, 'running', NULL, NULL, ?, NULL)
+        `).run(
+            input.id,
+            input.scopeKey,
+            input.contextKind ?? null,
+            input.contextTitle ?? null,
+            input.question,
+            now,
+        );
+        return this.getQaMessage(input.id)!;
+    }
+
+    completeQaMessage(
+        id: string,
+        outcome: { status: "completed" | "failed"; answer?: string | null; error?: string | null; elapsedMs?: number | null },
+    ): QaMessage | null {
+        const now = new Date().toISOString();
+        this.db.prepare(`
+            UPDATE qa_messages
+            SET status = ?, answer = ?, error = ?, elapsed_ms = ?, completed_at = ?
+            WHERE id = ?
+        `).run(
+            outcome.status,
+            outcome.answer ?? null,
+            outcome.error ?? null,
+            outcome.elapsedMs ?? null,
+            now,
+            id,
+        );
+        return this.getQaMessage(id);
+    }
+
+    getQaMessage(id: string): QaMessage | null {
+        const row = this.db.prepare("SELECT * FROM qa_messages WHERE id = ?").get(id) as RawQaRow | undefined;
+        return row ? toQaMessage(row) : null;
+    }
+
+    listQaMessages(scopeKey: string, limit = 50): QaMessage[] {
+        const bounded = Math.max(1, Math.min(limit, 200));
+        const rows = this.db.prepare(
+            "SELECT * FROM qa_messages WHERE scope_key = ? ORDER BY created_at ASC LIMIT ?",
+        ).all(scopeKey, bounded) as unknown as RawQaRow[];
+        return rows.map(toQaMessage);
+    }
+
+    clearQaMessages(scopeKey: string): void {
+        this.db.prepare("DELETE FROM qa_messages WHERE scope_key = ?").run(scopeKey);
+    }
+
+    saveCachedFeatures(features: readonly { featureId: number }[], pinnedIds: ReadonlySet<number> = new Set()): void {
+        const now = new Date().toISOString();
+        const stmt = this.db.prepare(`
+            INSERT INTO feature_cache (feature_id, pinned, payload_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(feature_id) DO UPDATE SET
+                pinned = MAX(feature_cache.pinned, excluded.pinned),
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at
+        `);
+        for (const f of features) {
+            stmt.run(f.featureId, pinnedIds.has(f.featureId) ? 1 : 0, JSON.stringify(f), now);
+        }
+    }
+
+    saveCachedFeature(feature: { featureId: number }, pinned = false): void {
+        const now = new Date().toISOString();
+        this.db.prepare(`
+            INSERT INTO feature_cache (feature_id, pinned, payload_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(feature_id) DO UPDATE SET
+                pinned = MAX(feature_cache.pinned, excluded.pinned),
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at
+        `).run(feature.featureId, pinned ? 1 : 0, JSON.stringify(feature), now);
+    }
+
+    listCachedFeatures<T = unknown>(limit = 30): { features: T[]; newestUpdatedAt: string | null } {
+        const bounded = Math.max(1, Math.min(limit, 100));
+        const rows = this.db.prepare(
+            "SELECT payload_json, updated_at FROM feature_cache ORDER BY feature_id DESC LIMIT ?",
+        ).all(bounded) as Array<{ payload_json: string; updated_at: string }>;
+        const features: T[] = [];
+        let newestUpdatedAt: string | null = null;
+        for (const row of rows) {
+            if (!newestUpdatedAt || row.updated_at > newestUpdatedAt) newestUpdatedAt = row.updated_at;
+            try {
+                features.push(JSON.parse(row.payload_json) as T);
+            } catch {
+                // Skip malformed cache entry
+            }
+        }
+        return { features, newestUpdatedAt };
+    }
+
+    listPinnedFeatureIds(): number[] {
+        const rows = this.db.prepare("SELECT feature_id FROM feature_cache WHERE pinned = 1").all() as Array<{ feature_id: number }>;
+        return rows.map((r) => r.feature_id);
     }
 
     close(): void {
