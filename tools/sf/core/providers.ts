@@ -163,17 +163,35 @@ export function parsePrUrl(rawUrl: string): ParsedPrUrl {
     throw new Error(`Unsupported pull request URL format: "${rawUrl}"`);
 }
 
-function stripHtml(html: string): string {
-    return html
+const HTML_ENTITY_MAP: Readonly<Record<string, string>> = Object.freeze({
+    "&nbsp;": " ",
+    "&lt;": "<",
+    "&gt;": ">",
+    "&quot;": "\"",
+    "&#39;": "'",
+    "&amp;": "&",
+});
+
+/**
+ * Convert ADO HTML work-item descriptions to plain text without incomplete tag stripping
+ * or double-unescaping HTML entities.
+ */
+export function stripHtml(html: string): string {
+    let text = String(html ?? "")
         .replace(/<br\s*\/?>/gi, "\n")
         .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
-        .replace(/<li[^>]*>/gi, "- ")
-        .replace(/<[^>]+>/g, "")
-        .replace(/&nbsp;/g, " ")
-        .replace(/&amp;/g, "&")
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&quot;/g, "\"")
+        .replace(/<li[^>]*>/gi, "- ");
+
+    // Repeatedly strip innermost HTML tags until fixed point so nested constructs like `<<script>script>` cannot survive.
+    let prev: string;
+    do {
+        prev = text;
+        text = text.replace(/<[^<>]*>/g, "").replace(/<\/?[a-zA-Z!][^>]*$/g, "");
+    } while (text !== prev);
+
+    // Single-pass entity decode prevents double-unescaping (e.g., `&amp;lt;` -> `&lt;`, never `<`).
+    return text
+        .replace(/&(?:nbsp|lt|gt|quot|#39|amp);/gi, (match) => HTML_ENTITY_MAP[match.toLowerCase()] ?? match)
         .replace(/\n{3,}/g, "\n\n")
         .trim();
 }

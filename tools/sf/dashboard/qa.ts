@@ -218,9 +218,10 @@ export class DashboardQaService {
             }
         } catch (err) {
             const elapsedMs = Date.now() - startedMs;
+            console.error("[sf-qa] Ask Copilot runner error:", err instanceof Error ? err.message : "unknown");
             this.store.completeQaMessage(id, {
                 status: "failed",
-                error: err instanceof Error ? err.message : String(err),
+                error: "Ask Copilot failed unexpectedly. Verify 'copilot' CLI is installed and authenticated.",
                 elapsedMs,
             });
         } finally {

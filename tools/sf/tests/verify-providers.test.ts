@@ -8,7 +8,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { RepoConfig } from "../core/config.ts";
 import { buildGhEnv } from "../core/exec.ts";
-import { formatPrBody, parsePrUrl } from "../core/providers.ts";
+import { formatPrBody, parsePrUrl, stripHtml } from "../core/providers.ts";
 import {
     classifyVerificationResult,
     readGradlePropertiesVstsCreds,
@@ -202,6 +202,13 @@ describe("providers helpers", () => {
 
         const ghEnv = buildGhEnv("github.com", base);
         assert.equal(ghEnv.GH_TOKEN, "gho_github_com_token");
+    });
+
+    it("strips nested HTML tags completely and decodes entities in a single pass without double-unescaping", () => {
+        assert.equal(stripHtml("<<script>script>alert(1)<</script>/script>"), "alert(1)");
+        assert.equal(stripHtml("<p>Hello<br/>World</p><script"), "Hello\nWorld");
+        assert.equal(stripHtml("&amp;lt;b&amp;gt;safe&amp;lt;/b&amp;gt;"), "&lt;b&gt;safe&lt;/b&gt;");
+        assert.equal(stripHtml("<li>One &amp; Two</li><li>Three&nbsp;Four</li>"), "- One & Two\n- Three Four");
     });
 });
 

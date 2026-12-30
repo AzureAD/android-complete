@@ -3,7 +3,7 @@
 
 import type { SfConfig } from "./config.ts";
 import { runCommand, type ExecRunner } from "./exec.ts";
-import type { AdoRelation, AdoWorkItem, ParsedPrUrl } from "./providers.ts";
+import { stripHtml, type AdoRelation, type AdoWorkItem, type ParsedPrUrl } from "./providers.ts";
 
 const ADO_RESOURCE_ID = "499b84ac-1321-427f-aa17-267ca6975798";
 const AZ_CMD = process.platform === "win32" ? "az.cmd" : "az";
@@ -59,21 +59,6 @@ export function decodeUserFromJwt(token: string | null | undefined): AdoUserIden
 
 export function getCachedAdoUser(): AdoUserIdentity {
     return decodeUserFromJwt(cachedToken?.token);
-}
-
-function stripHtml(html: string): string {
-    return html
-        .replace(/<br\s*\/?>/gi, "\n")
-        .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
-        .replace(/<li[^>]*>/gi, "- ")
-        .replace(/<[^>]+>/g, "")
-        .replace(/&nbsp;/g, " ")
-        .replace(/&amp;/g, "&")
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&quot;/g, "\"")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim();
 }
 
 export function normalizeAdoWorkItem(data: RawAdoWorkItem): AdoWorkItem {

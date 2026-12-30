@@ -739,7 +739,8 @@ export async function startDashboardServer(
             const tagged = await listTaggedFeatureIdsFn(config, { limit: 20, runner, fetchFn: deps.fetchFn });
             for (const id of tagged) ids.add(id);
         } catch (err) {
-            discoverError = err instanceof Error ? err.message : String(err);
+            console.error("[sf-dashboard] ADO feature discovery error:", err instanceof Error ? err.message : "unknown");
+            discoverError = "Unable to refresh Azure DevOps features. Check 'az login' and network access.";
         }
 
         const targetIds = [...ids].slice(0, 25);
@@ -881,7 +882,8 @@ export async function startDashboardServer(
                     const entry = qaService.ask({ scopeKey, question, runId, featureId, pinnedContext });
                     sendJson(res, 202, { entry, entries: qaService.list(scopeKey) });
                 } catch (err) {
-                    sendJson(res, 409, { error: err instanceof Error ? err.message : String(err) });
+                    console.error("[sf-dashboard] Q&A request rejected:", err instanceof Error ? err.message : "unknown");
+                    sendJson(res, 409, { error: "A Q&A request is already running for this scope." });
                 }
                 return;
             }
@@ -1099,9 +1101,9 @@ export async function startDashboardServer(
 
             sendJson(res, 404, { error: "Not found" });
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            console.error("[sf-dashboard] Unhandled request error:", error);
             if (!res.headersSent) {
-                sendJson(res, 500, { error: message });
+                sendJson(res, 500, { error: "Internal server error." });
             }
         }
     });
