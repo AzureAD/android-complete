@@ -75,8 +75,13 @@ Never add requirements or numeric targets that the approved scope does not conta
     checks, compatibility boundaries, and failure cases, classified using the
     [Tiered UI & Automation Test Standard](#tiered-ui--automation-test-standard)
     whenever UI or E2E flows are in scope.
-11. Cross-repository dependencies, implementation order, owning teams, external
-    OneAuth notifications where needed, assumptions, and open decisions.
+11. Cross-repository dependencies, implementation order, recommended vertical
+    PR/PBI slicing (defaulting for single-repo features to 1 implementation
+    PBI/PR per independent flight, or 1–2 cohesive vertical slices, keeping each
+    flight declaration together with its consuming logic, telemetry, tightly
+    coupled UI fixes, and Tier 1/Tier 2 tests rather than splitting horizontally
+    into dead flag-only, telemetry-only, or layer-by-layer PRs), owning teams,
+    external OneAuth notifications where needed, assumptions, and open decisions.
 12. Post-implementation pre-mortem and operational readiness authoring brief:
     capture requirement/trace/telemetry/rollback inputs, customer-visible
     healthy-operation and failure scenarios, planned Kusto (KQL) query contracts

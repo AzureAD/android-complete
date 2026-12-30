@@ -751,7 +751,7 @@ All JSON commands include a `kind`:
 | `create_backlog` | `featureId`; exact approval plus separate execution confirmation |
 | `dispatch_work` | `featureId`, optional `mode` (`local` default, or `remote`), optional `maxReviewRounds` (default `3`), optional `limits`; exact approval plus separate execution confirmation |
 | `approve_stage` | `featureId`, `stage` (`design`, `plan`, `retirement`, `backlog`, `dispatch`, `complete`), `expectedScopeHash`, `approved` |
-| `request_revision` | `featureId`, `stage` (`design` or `plan`), `expectedArtifactId`, `feedback` |
+| `request_revision` | `featureId`, `stage` (`design` or `plan`), `expectedArtifactId` (current `design`/`plan` artifact ID, or for `plan` the latest `planning_attempt` artifact ID after a `NO-GO`), `feedback` |
 | `control_run` | `featureId`, `executionId`, `action` (`refresh`, `pause`, `resume`, `cancel`), optional `limits` |
 | `supersede_execution` | `featureId`, `executionId`, `reason`; explicitly revoke unrecoverable local authority without claiming native cancellation |
 | `reconcile_operation` | `featureId`, `operationKey` |
