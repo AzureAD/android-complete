@@ -9,12 +9,13 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import {
     buildAreaPathWiqlClause,
+    decodeUserFromJwt,
     fetchAdoPrBasicRest,
     fetchWorkItemsBatchRest,
     listTaggedFeatureIdsRest,
 } from "../core/ado-rest.ts";
 import { loadConfig } from "../core/config.ts";
-import { inspectFeaturesBatchLive, type FeatureLiveState } from "../core/feature-state.ts";
+import { decodeAdoPrArtifactLink, inspectFeaturesBatchLive, type FeatureLiveState } from "../core/feature-state.ts";
 import { parsePrUrl } from "../core/providers.ts";
 import { RunStore } from "../core/store.ts";
 import {
@@ -109,6 +110,86 @@ describe("ado-rest fast client", () => {
         const wildcardCfg = loadConfig(process.cwd(), { ...process.env, SF_ADO_AREA_PATH: "*" });
         await listTaggedFeatureIdsRest(wildcardCfg, { token: "tok", fetchFn: captureFetch });
         assert.doesNotMatch(queries[1], /\[System\.AreaPath\] UNDER/);
+    });
+
+    it("decodes vstfs Git PullRequestId artifact links to canonical AuthLibrariesApiReview Design PRs and ignores PBI prose PR citations", async () => {
+        const decoded = decodeAdoPrArtifactLink(
+            "vstfs:///Git/PullRequestId/77f0161c-4567-4cec-a336-29ca6d5459d9%2fdad996e9-1c8b-4403-8efd-462caaa962e1%2f30290",
+            "https://dev.azure.com/IdentityDivision",
+        );
+        assert.equal(
+            decoded,
+            "https://dev.azure.com/IdentityDivision/77f0161c-4567-4cec-a336-29ca6d5459d9/_git/dad996e9-1c8b-4403-8efd-462caaa962e1/pullrequest/30290",
+        );
+
+        const cfg = loadConfig(process.cwd());
+        const mockFetch = (async (url: string | URL) => {
+            const u = String(url);
+            if (u.includes("workitems?ids=3774178")) {
+                return new Response(JSON.stringify({
+                    value: [{
+                        id: 3774178,
+                        fields: {
+                            "System.Title": "[Android] Backup and Restore UI/UX Improvements",
+                            "System.WorkItemType": "Feature",
+                            "System.State": "Committed",
+                            "System.Tags": "software-factory",
+                        },
+                        relations: [
+                            { rel: "System.LinkTypes.Hierarchy-Forward", url: "https://dev.azure.com/IdentityDivision/_apis/wit/workItems/3859999" },
+                            { rel: "ArtifactLink", url: "vstfs:///Git/PullRequestId/77f0161c-4567-4cec-a336-29ca6d5459d9%2fdad996e9-1c8b-4403-8efd-462caaa962e1%2f30290" },
+                        ],
+                    }],
+                }), { status: 200 });
+            }
+            if (u.includes("workitems?ids=3859999")) {
+                return new Response(JSON.stringify({
+                    value: [{
+                        id: 3859999,
+                        fields: {
+                            "System.Title": "FRX Restore Screen (SCREEN-3)",
+                            "System.WorkItemType": "Product Backlog Item",
+                            "System.State": "Committed",
+                            "System.Description": "Requirements source: https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18420437",
+                        },
+                        relations: [],
+                    }],
+                }), { status: 200 });
+            }
+            if (u.includes("/pullrequests/30290")) {
+                return new Response(JSON.stringify({
+                    title: "[Android] Backup and Restore UI/UX Improvements - Engineering Design",
+                    status: "active",
+                    isDraft: false,
+                    sourceRefName: "refs/heads/sf/design",
+                    repository: { name: "AuthLibrariesApiReview", project: { name: "DevEx" } },
+                    createdBy: { displayName: "Shahzaib Jameel", uniqueName: "shjameel@microsoft.com" },
+                }), { status: 200 });
+            }
+            return new Response("not found", { status: 404 });
+        }) as typeof globalThis.fetch;
+
+        const fakeJwt = `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify({ name: "Shahzaib Jameel", upn: "shjameel@microsoft.com" })).toString("base64url")}.sig`;
+        assert.deepEqual(decodeUserFromJwt(fakeJwt), { name: "Shahzaib Jameel", email: "shjameel@microsoft.com" });
+
+        const [state] = await inspectFeaturesBatchLive(cfg, [3774178], { adoToken: "tok", fetchFn: mockFetch });
+        assert.equal(state.designPrs.length, 1);
+        assert.equal(state.designPrs[0].prNumber, 30290);
+        assert.equal(state.designPrs[0].createdBy, "Shahzaib Jameel");
+        assert.equal(state.designPrs[0].createdByEmail, "shjameel@microsoft.com");
+        assert.equal(
+            state.designPrs[0].url,
+            "https://dev.azure.com/IdentityDivision/DevEx/_git/AuthLibrariesApiReview/pullrequest/30290",
+        );
+        assert.equal(
+            state.children[0].adoUrl,
+            "https://dev.azure.com/IdentityDivision/Engineering/_workitems/edit/3859999",
+        );
+        // Requirements PR cited only in PBI description prose must NOT be treated as a code PR
+        assert.equal(state.children[0].linkedPrs.length, 0);
+        assert.equal(state.openCodePrs.length, 0);
+        assert.equal(state.stage, "ready-to-code");
+        assert.match(state.nextCommand, /\/sf-code pbiId:3859999/);
     });
 });
 

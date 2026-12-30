@@ -4,8 +4,13 @@
 export type WorkflowKind = "sf-design" | "sf-plan" | "sf-code" | "sf-watch" | "sf-retire";
 export type RunStatus = "running" | "paused" | "completed" | "failed" | "cancelled";
 export type NavSection = "home" | "features" | "analytics" | "worktrees";
-export type FeatureFilter = "active" | "local" | "all" | "done";
+export type FeatureFilter = "mine" | "team" | "local" | "done";
 export type ThemeMode = "dark" | "light";
+
+export interface CurrentUserIdentity {
+    name: string | null;
+    email: string | null;
+}
 
 export interface RunUsageSummary {
     sessionId: string | null;
@@ -121,14 +126,18 @@ export interface LinkedPrInfo {
     state: string;
     isDraft: boolean;
     title: string;
+    createdBy?: string | null;
+    createdByEmail?: string | null;
 }
 
 export interface ChildPbiLiveState {
     id: number;
     title: string;
     state: string;
+    adoUrl?: string;
     repository: string | null;
     assignedTo: string | null;
+    assignedToEmail?: string | null;
     predecessorIds: number[];
     linkedPrs: LinkedPrInfo[];
     isDone: boolean;
@@ -144,7 +153,9 @@ export interface FeatureLiveState {
     adoUrl: string;
     areaPath: string;
     iterationPath: string;
+    changedDate?: string;
     assignedTo: string | null;
+    assignedToEmail?: string | null;
     tags: string[];
     stage: "needs-design" | "design-in-review" | "needs-plan" | "ready-to-code" | "watching-prs" | "complete";
     designPrs: LinkedPrInfo[];
@@ -160,6 +171,8 @@ export interface FeaturesResponse {
     error: string | null;
     cached: boolean;
     refreshing?: boolean;
+    currentUser?: CurrentUserIdentity;
+    pinnedIds?: number[];
 }
 
 export interface StageAnalytics {
@@ -272,6 +285,7 @@ export interface HealthResponse {
     dbPath: string;
     adoOrgUrl: string;
     adoProject: string;
+    currentUser?: CurrentUserIdentity;
     workflows: WorkflowKind[];
     qaEnabled: boolean;
     uiMode?: string;

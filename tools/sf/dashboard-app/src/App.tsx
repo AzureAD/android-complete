@@ -6,6 +6,7 @@ import {
     askQa,
     getAnalytics,
     getFeatures,
+    getHealth,
     getQaEntries,
     getRunArtifact,
     getRunDetail,
@@ -25,6 +26,7 @@ import { SplitHandle } from "./components/SplitHandle";
 import { Titlebar } from "./components/Titlebar";
 import { Toast } from "./components/Toast";
 import type {
+    CurrentUserIdentity,
     EnrichedRunSummary,
     FeatureFilter,
     FeatureGroupSummary,
@@ -76,7 +78,9 @@ export function App() {
     const [sidebarOpen, setSidebarOpen] = useState(true);
     const [sidebarWidth, setSidebarWidth] = useState(() => readSavedNumber("sf:sidebar-width", 316, 240, 460));
     const [qaWidth, setQaWidth] = useState(() => readSavedNumber("sf:qa-width", 430, 340, 640));
-    const [featureFilter, setFeatureFilter] = useState<FeatureFilter>("active");
+    const [featureFilter, setFeatureFilter] = useState<FeatureFilter>("mine");
+    const [currentUser, setCurrentUser] = useState<CurrentUserIdentity | null>(null);
+    const [pinnedIds, setPinnedIds] = useState<number[]>([]);
 
     // Team Features & Local Runs
     const [features, setFeatures] = useState<FeatureLiveState[]>([]);
@@ -119,10 +123,11 @@ export function App() {
     const [qaLoading, setQaLoading] = useState(false);
     const [qaError, setQaError] = useState("");
 
-    // Unified features (ADO + local merged by AB#)
+    // Unified features (ADO + local merged by AB# with automatic Mine detection)
+    const pinnedIdSet = useMemo(() => new Set<number>(pinnedIds), [pinnedIds]);
     const unifiedFeatures = useMemo(
-        () => buildUnifiedFeatures(features, featureGroups, runs),
-        [features, featureGroups, runs],
+        () => buildUnifiedFeatures(features, featureGroups, runs, currentUser, pinnedIdSet),
+        [features, featureGroups, runs, currentUser, pinnedIdSet],
     );
 
     const activeUnified = useMemo(
@@ -285,6 +290,12 @@ export function App() {
             setFeatures(res.features);
             setFeatureError(res.error);
             setFeaturesRefreshing(Boolean(res.refreshing));
+            if (res.currentUser && (res.currentUser.name || res.currentUser.email)) {
+                setCurrentUser(res.currentUser);
+            }
+            if (Array.isArray(res.pinnedIds)) {
+                setPinnedIds(res.pinnedIds);
+            }
         } catch (err) {
             setFeatureError(err instanceof Error ? err.message : String(err));
             setFeaturesRefreshing(false);
@@ -293,6 +304,13 @@ export function App() {
 
     // Initial parallel paint burst
     useEffect(() => {
+        void getHealth()
+            .then((h) => {
+                if (h.currentUser && (h.currentUser.name || h.currentUser.email)) {
+                    setCurrentUser(h.currentUser);
+                }
+            })
+            .catch(() => {});
         void loadLocalWorkspace();
         void loadTeamFeatures({ fast: true });
     }, [loadLocalWorkspace, loadTeamFeatures]);
@@ -455,8 +473,9 @@ export function App() {
                         (a, b) => b.featureId - a.featureId,
                     ),
                 );
+                setPinnedIds((prev) => (prev.includes(feature.featureId) ? prev : [...prev, feature.featureId]));
                 if (feature.stage === "complete") {
-                    setFeatureFilter("all");
+                    setFeatureFilter("done");
                 }
                 setSelectedFeatureKey(`ado:${feature.featureId}`);
                 setSelectedStageTab("overview");

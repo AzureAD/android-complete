@@ -45,14 +45,15 @@ export function Sidebar({
     const q = searchText.trim().toLowerCase();
 
     const filterCounts: Record<FeatureFilter, number> = {
-        active: unifiedFeatures.filter((f) => !f.isComplete).length,
+        mine: unifiedFeatures.filter((f) => !f.isComplete && f.isMine).length,
+        team: unifiedFeatures.filter((f) => !f.isComplete).length,
         local: unifiedFeatures.filter((f) => f.hasLocal).length,
-        all: unifiedFeatures.length,
         done: unifiedFeatures.filter((f) => f.isComplete).length,
     };
 
     const visibleFeatures = unifiedFeatures.filter((f) => {
-        if (featureFilter === "active" && f.isComplete) return false;
+        if (featureFilter === "mine" && (f.isComplete || !f.isMine)) return false;
+        if (featureFilter === "team" && f.isComplete) return false;
         if (featureFilter === "local" && !f.hasLocal) return false;
         if (featureFilter === "done" && !f.isComplete) return false;
         if (!q) return true;
@@ -72,16 +73,16 @@ export function Sidebar({
 
     const navItems: Array<{ id: NavSection; label: string; count?: number; icon: typeof Home }> = [
         { id: "home", label: "Home", icon: Home },
-        { id: "features", label: "Features", count: filterCounts.active, icon: Layers },
+        { id: "features", label: "Features", count: filterCounts.mine || filterCounts.team, icon: Layers },
         { id: "analytics", label: "Analytics", count: totalRuns, icon: BarChart3 },
         { id: "worktrees", label: "Worktrees", count: worktreesCount, icon: FolderGit2 },
     ];
 
-    const filterTabs: Array<{ id: FeatureFilter; label: string }> = [
-        { id: "active", label: "Active" },
-        { id: "local", label: "Local" },
-        { id: "all", label: "All" },
-        { id: "done", label: "Done" },
+    const filterTabs: Array<{ id: FeatureFilter; label: string; title: string }> = [
+        { id: "mine", label: "Mine", title: "Features assigned to you, with your PRs, pinned, or run locally" },
+        { id: "team", label: "Team", title: "All active Software Factory features across the team" },
+        { id: "local", label: "Local", title: "Features with local v2 workflow runs & transcripts on this machine" },
+        { id: "done", label: "Done", title: "Completed features" },
     ];
 
     return (
@@ -142,6 +143,7 @@ export function Sidebar({
                             <button
                                 key={t.id}
                                 type="button"
+                                title={t.title}
                                 onClick={() => onSelectFilter(t.id)}
                                 className={`rounded-md px-1.5 py-1 text-center text-xs font-medium transition cursor-pointer ${
                                     active
@@ -211,7 +213,9 @@ export function Sidebar({
                     <div className="px-3 py-8 text-center text-[13px] text-slate-400">
                         {featuresRefreshing
                             ? "Syncing ADO features..."
-                            : "No features match this filter. Try switching to All or pinning an ADO Feature #."}
+                            : featureFilter === "mine"
+                              ? "No features matched Mine yet. Switch to Team or pin an ADO Feature #."
+                              : "No features match this filter. Try Team or pin an ADO Feature #."}
                     </div>
                 ) : (
                     visibleFeatures.map((f) => {

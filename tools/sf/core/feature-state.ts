@@ -28,13 +28,17 @@ export interface LinkedPrInfo {
     state: string;
     isDraft: boolean;
     title: string;
+    createdBy?: string | null;
+    createdByEmail?: string | null;
 }
 
 export interface ChildPbiState {
     id: number;
     title: string;
     state: string;
+    adoUrl: string;
     assignedTo: string | null;
+    assignedToEmail?: string | null;
     predecessorIds: number[];
     repository: string | null;
     linkedPrs: LinkedPrInfo[];
@@ -51,7 +55,9 @@ export interface FeatureLiveState {
     adoUrl: string;
     areaPath: string;
     iterationPath: string;
+    changedDate?: string;
     assignedTo: string | null;
+    assignedToEmail?: string | null;
     tags: string[];
     stage: DerivedFeatureStage;
     designPrs: LinkedPrInfo[];
@@ -69,24 +75,54 @@ export function isWorkItemDone(state: string): boolean {
 }
 
 /**
- * Extract PR URLs from ADO work item relations (Hyperlinks and ArtifactLinks) and text.
+ * Decode an ADO native Git Pull Request ArtifactLink:
+ *   `vstfs:///Git/PullRequestId/<projectId>%2F<repoId>%2F<prId>`
+ * into a parseable ADO PR URL under `adoOrgUrl`.
  */
-export function extractPrUrlsFromRelations(relations: readonly AdoRelation[], fallbackText = ""): string[] {
+export function decodeAdoPrArtifactLink(vstfsUrl: string, adoOrgUrl: string): string | null {
+    const match = vstfsUrl.match(/^vstfs:\/\/\/Git\/PullRequestId\/(.+)$/i);
+    if (!match || !adoOrgUrl.trim()) return null;
+    let decoded: string;
+    try {
+        decoded = decodeURIComponent(match[1]);
+    } catch {
+        return null;
+    }
+    const parts = decoded.split("/").filter(Boolean);
+    if (parts.length !== 3) return null;
+    const [projectId, repoId, prId] = parts;
+    if (!/^\d+$/.test(prId)) return null;
+    const orgBase = adoOrgUrl.trim().replace(/\/+$/, "");
+    return `${orgBase}/${encodeURIComponent(projectId)}/_git/${encodeURIComponent(repoId)}/pullrequest/${prId}`;
+}
+
+/**
+ * Extract PR URLs from ADO work item relations (Hyperlinks and Git PR ArtifactLinks)
+ * and optional fallback text.
+ */
+export function extractPrUrlsFromRelations(
+    relations: readonly AdoRelation[],
+    fallbackText = "",
+    adoOrgUrl = "",
+): string[] {
     const urls = new Set<string>();
     const urlPattern = /https?:\/\/(?:github\.com|msft\.ghe\.com|dev\.azure\.com|[a-z0-9-]+\.visualstudio\.com)\/[^\s"'<>)]+(?:\/pull\/\d+|\/pullrequest\/\d+)/gi;
 
     for (const rel of relations) {
-        if (rel.rel === "Hyperlink" && rel.url) {
+        if (!rel.url) continue;
+        if (rel.rel === "Hyperlink") {
             const matches = rel.url.match(urlPattern);
             for (const m of matches ?? []) urls.add(m);
+        } else if (rel.rel === "ArtifactLink") {
+            const decoded = decodeAdoPrArtifactLink(rel.url, adoOrgUrl);
+            if (decoded) urls.add(decoded);
         }
-        // ADO git pull request ArtifactLink format:
-        // vstfs:///Git/PullRequestId/<projectId>%2F<repoId>%2F<prId>
-        // (Resolved via comments/hyperlinks when available; direct URLs caught above.)
     }
 
-    for (const m of fallbackText.match(urlPattern) ?? []) {
-        urls.add(m);
+    if (fallbackText) {
+        for (const m of fallbackText.match(urlPattern) ?? []) {
+            urls.add(m);
+        }
     }
 
     return [...urls];
@@ -145,6 +181,8 @@ export function deriveFeatureState(params: {
         doneById.set(child.workItem.id, isWorkItemDone(child.workItem.state));
     }
 
+    const adoBase = (params.adoBaseUrl || "https://dev.azure.com/IdentityDivision/Engineering").replace(/\/+$/, "");
+
     const children: ChildPbiState[] = params.children.map(({ workItem, linkedPrs }) => {
         const isDone = isWorkItemDone(workItem.state);
         const hasOpenPr = linkedPrs.some((p) => isPrOpen(p.state));
@@ -154,7 +192,9 @@ export function deriveFeatureState(params: {
             id: workItem.id,
             title: workItem.title,
             state: workItem.state,
+            adoUrl: `${adoBase}/_workitems/edit/${workItem.id}`,
             assignedTo: workItem.assignedTo,
+            ...(workItem.assignedToEmail ? { assignedToEmail: workItem.assignedToEmail } : {}),
             predecessorIds: workItem.predecessorIds,
             repository: inferRepoTag(workItem),
             linkedPrs,
@@ -214,8 +254,6 @@ export function deriveFeatureState(params: {
         summary = `Remaining PBIs have unresolved predecessors; inspect AB#${firstOpen.id}.`;
     }
 
-    const adoBase = (params.adoBaseUrl || "https://dev.azure.com/IdentityDivision/Engineering").replace(/\/+$/, "");
-
     return {
         featureId: feature.id,
         title: feature.title,
@@ -225,7 +263,9 @@ export function deriveFeatureState(params: {
         adoUrl: `${adoBase}/_workitems/edit/${feature.id}`,
         areaPath: feature.areaPath,
         iterationPath: feature.iterationPath,
+        ...(feature.changedDate ? { changedDate: feature.changedDate } : {}),
         assignedTo: feature.assignedTo,
+        ...(feature.assignedToEmail ? { assignedToEmail: feature.assignedToEmail } : {}),
         tags: feature.tags,
         stage,
         designPrs,
@@ -255,12 +295,14 @@ async function resolvePrInfo(
             const basic = await fetchAdoPrBasicRest(parsed, restContext);
             if (basic) {
                 return {
-                    url: parsed.url,
+                    url: basic.canonicalUrl,
                     prNumber: parsed.prNumber,
-                    repoSlug: parsed.slug,
+                    repoSlug: basic.canonicalSlug,
                     state: basic.state,
                     isDraft: basic.isDraft,
                     title: basic.title,
+                    ...(basic.createdBy ? { createdBy: basic.createdBy } : {}),
+                    ...(basic.createdByEmail ? { createdByEmail: basic.createdByEmail } : {}),
                 };
             }
         } catch {
@@ -341,6 +383,7 @@ export async function inspectFeatureLive(
     const featurePrUrls = extractPrUrlsFromRelations(
         feature.relations,
         `${feature.description}\n${feature.acceptanceCriteria}`,
+        config.adoOrgUrl,
     );
 
     const featurePrs = (
@@ -350,7 +393,9 @@ export async function inspectFeatureLive(
 
     const children = await Promise.all(
         childItems.map(async (wi) => {
-            const urls = extractPrUrlsFromRelations(wi.relations, `${wi.description}\n${wi.acceptanceCriteria}`);
+            // Child PBI code PRs come strictly from work-item relations (Hyperlink / ArtifactLink),
+            // never from description prose (which routinely cites requirements or prior-art PRs).
+            const urls = extractPrUrlsFromRelations(wi.relations, "", config.adoOrgUrl);
             const prs = (
                 await Promise.all(urls.map((u) => resolvePrInfo(config, u, fetchPrSnapshotFn, runner, restContext)))
             ).filter((x): x is LinkedPrInfo => x !== null && !isDesignDocPr(x));
@@ -392,12 +437,14 @@ async function resolvePrInfoFast(
             const basic = await fetchAdoPrBasicRest(parsed, restContext);
             if (basic) {
                 return {
-                    url: parsed.url,
+                    url: basic.canonicalUrl,
                     prNumber: parsed.prNumber,
-                    repoSlug: parsed.slug,
+                    repoSlug: basic.canonicalSlug,
                     state: basic.state,
                     isDraft: basic.isDraft,
                     title: basic.title,
+                    ...(basic.createdBy ? { createdBy: basic.createdBy } : {}),
+                    ...(basic.createdByEmail ? { createdByEmail: basic.createdByEmail } : {}),
                 };
             }
         } catch {
@@ -521,13 +568,14 @@ export async function inspectFeaturesBatchLive(
     };
 
     for (const f of featureMap.values()) {
-        const urls = extractPrUrlsFromRelations(f.relations, `${f.description}\n${f.acceptanceCriteria}`);
+        const urls = extractPrUrlsFromRelations(f.relations, `${f.description}\n${f.acceptanceCriteria}`, config.adoOrgUrl);
         featureUrlMap.set(f.id, urls);
         const fDone = isWorkItemDone(f.state);
         for (const u of urls) recordUrl(u, fDone);
     }
     for (const c of childMap.values()) {
-        const urls = extractPrUrlsFromRelations(c.relations, `${c.description}\n${c.acceptanceCriteria}`);
+        // Child PBI code PRs come strictly from work-item relations, never prose citations.
+        const urls = extractPrUrlsFromRelations(c.relations, "", config.adoOrgUrl);
         childUrlMap.set(c.id, urls);
         const cDone = isWorkItemDone(c.state);
         for (const u of urls) recordUrl(u, cDone);
@@ -562,5 +610,10 @@ export async function inspectFeaturesBatchLive(
         results.push(deriveFeatureState({ feature, designPrs, children, adoBaseUrl }));
     }
 
-    return results.sort((a, b) => b.featureId - a.featureId);
+    return results.sort((a, b) => {
+        const da = a.changedDate ?? "";
+        const db = b.changedDate ?? "";
+        if (da !== db) return db.localeCompare(da);
+        return b.featureId - a.featureId;
+    });
 }

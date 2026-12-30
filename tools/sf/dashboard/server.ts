@@ -3,9 +3,10 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { listTaggedFeatureIdsRest, type FetchLike } from "../core/ado-rest.ts";
+import { getCachedAdoUser, listTaggedFeatureIdsRest, type AdoUserIdentity, type FetchLike } from "../core/ado-rest.ts";
 import { loadConfig, type SfConfig } from "../core/config.ts";
 import { runCommand, type ExecRunner } from "../core/exec.ts";
 import { inspectFeatureLive, inspectFeaturesBatchLive, type FeatureLiveState } from "../core/feature-state.ts";
@@ -627,6 +628,29 @@ export async function startDashboardServer(
     const sseClients = new Set<http.ServerResponse>();
     const pinnedFeatureIds = new Set<number>(store.listPinnedFeatureIds());
 
+    // Resolve signed-in user identity (Entra JWT when warm, plus fast zero-spawn ~/.gitconfig fallback)
+    const fallbackGitUser: AdoUserIdentity = (() => {
+        try {
+            const gitconfigPath = path.join(os.homedir(), ".gitconfig");
+            if (!existsSync(gitconfigPath)) return { name: null, email: null };
+            const raw = readFileSync(gitconfigPath, "utf8");
+            const userSec = raw.match(/\[user\]([\s\S]*?)(?:\r?\n\[|$)/i)?.[1] ?? "";
+            const name = userSec.match(/^\s*name\s*=\s*(.+?)\s*$/im)?.[1]?.replace(/^["']|["']$/g, "").trim() || null;
+            const email = userSec.match(/^\s*email\s*=\s*(.+?)\s*$/im)?.[1]?.replace(/^["']|["']$/g, "").trim() || null;
+            return { name, email };
+        } catch {
+            return { name: null, email: null };
+        }
+    })();
+
+    const resolveCurrentUser = (): AdoUserIdentity => {
+        const adoUser = getCachedAdoUser();
+        return {
+            name: adoUser.name || fallbackGitUser.name,
+            email: adoUser.email || fallbackGitUser.email,
+        };
+    };
+
     const broadcastSse = (event: string, data: Record<string, unknown>) => {
         const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
         for (const client of sseClients) {
@@ -898,6 +922,7 @@ export async function startDashboardServer(
                     adoOrgUrl: config.adoOrgUrl,
                     adoProject: config.adoProject,
                     adoAreaPath: config.adoAreaPath,
+                    currentUser: resolveCurrentUser(),
                     workflows: ["sf-design", "sf-plan", "sf-code", "sf-watch", "sf-retire"],
                     qaEnabled: true,
                 });
@@ -1025,7 +1050,11 @@ export async function startDashboardServer(
                     .map((s) => Number(s.trim()))
                     .filter((n) => Number.isSafeInteger(n) && n > 0);
                 const result = await loadTeamFeatures(refresh, extraIds, fastMode);
-                sendJson(res, 200, result);
+                sendJson(res, 200, {
+                    ...result,
+                    currentUser: resolveCurrentUser(),
+                    pinnedIds: [...pinnedFeatureIds],
+                });
                 return;
             }
 

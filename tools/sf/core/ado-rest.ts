@@ -21,12 +21,44 @@ interface RawAdoWorkItem {
     relations?: Array<{ rel?: string; url?: string; attributes?: Record<string, unknown> }>;
 }
 
+export interface AdoUserIdentity {
+    name: string | null;
+    email: string | null;
+}
+
 let cachedToken: CachedToken | null = null;
 let inFlightTokenPromise: Promise<string | null> | null = null;
 
 export function clearAdoTokenCache(): void {
     cachedToken = null;
     inFlightTokenPromise = null;
+}
+
+/**
+ * Decode display name and UPN/email directly from an Entra JWT access token (0ms, no network).
+ */
+export function decodeUserFromJwt(token: string | null | undefined): AdoUserIdentity {
+    if (!token) return { name: null, email: null };
+    const parts = token.split(".");
+    if (parts.length < 2) return { name: null, email: null };
+    try {
+        const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as {
+            name?: string;
+            upn?: string;
+            unique_name?: string;
+            preferred_username?: string;
+        };
+        const name = typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : null;
+        const rawEmail = payload.upn || payload.unique_name || payload.preferred_username || "";
+        const email = typeof rawEmail === "string" && rawEmail.trim() ? rawEmail.trim() : null;
+        return { name, email };
+    } catch {
+        return { name: null, email: null };
+    }
+}
+
+export function getCachedAdoUser(): AdoUserIdentity {
+    return decodeUserFromJwt(cachedToken?.token);
 }
 
 function stripHtml(html: string): string {
@@ -50,6 +82,7 @@ export function normalizeAdoWorkItem(data: RawAdoWorkItem): AdoWorkItem {
     const assignedTo = typeof assigned === "string"
         ? assigned
         : assigned?.displayName || assigned?.uniqueName || null;
+    const assignedToEmail = typeof assigned === "object" && assigned?.uniqueName ? assigned.uniqueName : null;
 
     let parentId: number | null = null;
     const childIds: number[] = [];
@@ -78,10 +111,12 @@ export function normalizeAdoWorkItem(data: RawAdoWorkItem): AdoWorkItem {
         type: String(fields["System.WorkItemType"] ?? ""),
         state: String(fields["System.State"] ?? ""),
         assignedTo,
+        ...(assignedToEmail ? { assignedToEmail } : {}),
         description: stripHtml(String(fields["System.Description"] ?? "")),
         acceptanceCriteria: stripHtml(String(fields["Microsoft.VSTS.Common.AcceptanceCriteria"] ?? "")),
         areaPath: String(fields["System.AreaPath"] ?? ""),
         iterationPath: String(fields["System.IterationPath"] ?? ""),
+        ...(fields["System.ChangedDate"] ? { changedDate: String(fields["System.ChangedDate"]) } : {}),
         tags,
         parentId,
         childIds,
@@ -264,11 +299,25 @@ export async function listTaggedFeatureIdsRest(
 
 /**
  * Fast direct-REST metadata fetch for an Azure DevOps Pull Request (~200ms vs ~4s via az CLI).
+ * Also returns canonical `projectName`, `repoName`, `canonicalSlug`, and `canonicalUrl` so
+ * GUID-based `vstfs:///Git/PullRequestId/...` links resolve to real clickable PR URLs.
  */
 export async function fetchAdoPrBasicRest(
     parsed: ParsedPrUrl,
     deps: { token?: string; runner?: ExecRunner; fetchFn?: FetchLike } = {},
-): Promise<{ title: string; state: string; isDraft: boolean; headBranch: string; headSha: string } | null> {
+): Promise<{
+    title: string;
+    state: string;
+    isDraft: boolean;
+    headBranch: string;
+    headSha: string;
+    projectName: string;
+    repoName: string;
+    canonicalSlug: string;
+    canonicalUrl: string;
+    createdBy: string | null;
+    createdByEmail: string | null;
+} | null> {
     if (parsed.provider !== "ado" || !parsed.project) return null;
     const token = deps.token ?? (await getAdoAccessToken(deps.runner));
     if (!token) return null;
@@ -282,7 +331,14 @@ export async function fetchAdoPrBasicRest(
         isDraft?: boolean;
         sourceRefName?: string;
         lastMergeSourceCommit?: { commitId?: string };
+        repository?: { name?: string; project?: { name?: string } };
+        createdBy?: { displayName?: string; uniqueName?: string };
     }>(url, token, deps.fetchFn);
+
+    const projectName = pr.repository?.project?.name || parsed.project;
+    const repoName = pr.repository?.name || parsed.repoName;
+    const canonicalSlug = `${parsed.org}/${projectName}/${repoName}`;
+    const canonicalUrl = `https://dev.azure.com/${encodeURIComponent(parsed.org)}/${encodeURIComponent(projectName)}/_git/${encodeURIComponent(repoName)}/pullrequest/${parsed.prNumber}`;
 
     return {
         title: pr.title ?? "",
@@ -290,5 +346,11 @@ export async function fetchAdoPrBasicRest(
         isDraft: Boolean(pr.isDraft),
         headBranch: (pr.sourceRefName ?? "").replace(/^refs\/heads\//, ""),
         headSha: pr.lastMergeSourceCommit?.commitId ?? "",
+        projectName,
+        repoName,
+        canonicalSlug,
+        canonicalUrl,
+        createdBy: pr.createdBy?.displayName || null,
+        createdByEmail: pr.createdBy?.uniqueName || null,
     };
 }

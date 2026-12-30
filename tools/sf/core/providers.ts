@@ -28,10 +28,12 @@ export interface AdoWorkItem {
     type: string;
     state: string;
     assignedTo: string | null;
+    assignedToEmail?: string | null;
     description: string;
     acceptanceCriteria: string;
     areaPath: string;
     iterationPath: string;
+    changedDate?: string;
     tags: string[];
     parentId: number | null;
     childIds: number[];

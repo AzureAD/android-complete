@@ -2,10 +2,13 @@
 // Licensed under the MIT License.
 
 import {
+    ArrowRight,
     CheckCircle2,
     Circle,
     Clock,
+    Code2,
     ExternalLink,
+    FolderOpen,
     GitPullRequest,
     Layers,
     PlayCircle,
@@ -13,8 +16,8 @@ import {
     User,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { openExternalUrl } from "../api";
-import { Badge, CopyButton, EmptyState } from "../components/Badges";
+import { openExternalUrl, openPathInVsCode, revealLocalPath } from "../api";
+import { Badge, CopyButton, EmptyState, StatusBadge, VerdictBadge } from "../components/Badges";
 import { MarkdownView } from "../components/MarkdownView";
 import { PipelineRail, type FeatureStageTab } from "../components/PipelineRail";
 import type {
@@ -42,12 +45,16 @@ function defaultOverviewTab(feature: UnifiedFeature): OverviewSubTab {
     return "pbis";
 }
 
-function defaultStageTab(feature: UnifiedFeature): FeatureStageTab {
-    // If purely local, jump straight to its latest local workflow stage;
-    // If ADO or hybrid, open Overview (or latest active run if running/paused/failed)
-    if (!feature.ado && feature.localGroup) {
-        return feature.localGroup.latestWorkflow;
+function adoWorkItemUrl(baseAdoUrl: string | undefined, workItemId: number): string {
+    if (baseAdoUrl) {
+        const idx = baseAdoUrl.indexOf("/_workitems/edit/");
+        if (idx > 0) return `${baseAdoUrl.slice(0, idx)}/_workitems/edit/${workItemId}`;
     }
+    return `https://dev.azure.com/IdentityDivision/Engineering/_workitems/edit/${workItemId}`;
+}
+
+function defaultStageTab(feature: UnifiedFeature): FeatureStageTab {
+    // Consistently open Overview for every feature unless a local run is actively running, paused, or failed.
     if (
         feature.localGroup &&
         (feature.localGroup.status === "running" ||
@@ -140,9 +147,15 @@ export function UnifiedFeatureView({
                 <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                         {feature.featureId ? (
-                            <Badge tone="indigo" className="font-mono">
-                                AB#{feature.featureId}
-                            </Badge>
+                            <button
+                                type="button"
+                                onClick={() => openExternalUrl(ado?.adoUrl || adoWorkItemUrl(undefined, feature.featureId!))}
+                                title={`Open Feature AB#${feature.featureId} in Azure DevOps`}
+                                className="inline-flex items-center gap-1 rounded-md border border-indigo-400/25 bg-indigo-500/15 px-2.5 py-0.5 font-mono text-xs font-medium text-indigo-300 transition hover:border-indigo-400/50 hover:bg-indigo-500/25 cursor-pointer"
+                            >
+                                <span>AB#{feature.featureId}</span>
+                                <ExternalLink className="h-3 w-3 opacity-80" />
+                            </button>
                         ) : (
                             <Badge tone="violet">Local Feature</Badge>
                         )}
@@ -214,9 +227,9 @@ export function UnifiedFeatureView({
                 </div>
             </div>
 
-            {/* Slim Connected Pipeline Rail (reclaims ~220px vs old bulky boxes) */}
+            {/* Slim Connected Pipeline Rail — always includes Overview consistently for every feature */}
             <PipelineRail
-                showOverview={Boolean(ado)}
+                showOverview={true}
                 activeTab={stageTab}
                 onSelect={(next) => {
                     onSelectStageTab(next);
@@ -231,6 +244,119 @@ export function UnifiedFeatureView({
                 stages={feature.stages}
                 ado={ado}
             />
+
+            {/* OVERVIEW MODE (Local-only Feature Summary when no ADO Feature is linked) */}
+            {!isStageMode && !ado && (
+                <div className="space-y-4">
+                    <div className="sf-card flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3.5">
+                        <div className="min-w-0 flex-1 space-y-1">
+                            <div className="text-[13.5px] font-medium text-slate-100">
+                                Local-only Software Factory feature (not linked to an ADO Feature yet)
+                            </div>
+                            <div className="text-xs text-slate-400">
+                                {plural(feature.runs.length, "run")} · {plural(feature.totalSubagents, "specialist")} ·{" "}
+                                {formatDuration(feature.totalDurationMs)}
+                                {feature.totalCredits > 0 ? ` · ${formatCredits(feature.totalCredits)}` : ""}
+                            </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            {(() => {
+                                const isDesktop = Boolean(window.sfDesktop?.isElectron);
+                                const codeRun = feature.stages["sf-code"][0] || feature.stages["sf-retire"][0];
+                                const wt = codeRun?.branch ? worktrees.find((w) => w.branch === codeRun.branch) : undefined;
+                                const latestArtifactDir = feature.runs[0]?.artifactDir;
+                                return (
+                                    <>
+                                        {isDesktop && wt && (
+                                            <button
+                                                type="button"
+                                                onClick={() =>
+                                                    void openPathInVsCode(wt.path).then((ok) =>
+                                                        onToast(ok ? "Opened worktree in VS Code" : "VS Code CLI (`code`) not found"),
+                                                    )
+                                                }
+                                                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.09] cursor-pointer"
+                                            >
+                                                <Code2 className="h-4 w-4 text-indigo-300" />
+                                                <span>Open Worktree in VS Code</span>
+                                            </button>
+                                        )}
+                                        {isDesktop && latestArtifactDir && (
+                                            <button
+                                                type="button"
+                                                onClick={() => void revealLocalPath(latestArtifactDir)}
+                                                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.09] cursor-pointer"
+                                            >
+                                                <FolderOpen className="h-4 w-4 text-slate-400" />
+                                                <span>Artifacts</span>
+                                            </button>
+                                        )}
+                                    </>
+                                );
+                            })()}
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+                        {(feature.stages["sf-retire"].length > 0 ? [RETIRE_STAGE_META, STAGE_ORDER[3]] : STAGE_ORDER).map((s) => {
+                            const list = feature.stages[s.wf] || [];
+                            const latest = list[0];
+                            const m = latest?.inferredMetrics || latest?.metrics || {};
+                            const stageCredits = list.reduce((acc, r) => acc + (r.usage?.totalCredits || 0), 0);
+                            const stageMs = list.reduce((acc, r) => acc + (r.durationMs || 0), 0);
+                            return (
+                                <button
+                                    key={s.wf}
+                                    type="button"
+                                    onClick={() => {
+                                        onSelectStageTab(s.wf);
+                                        if (latest) {
+                                            onSelectRunId(latest.id);
+                                            onEnsureRun(latest.id);
+                                        }
+                                    }}
+                                    className="sf-card flex flex-col justify-between gap-3 rounded-xl p-4 text-left transition hover:border-indigo-400/40 cursor-pointer"
+                                >
+                                    <div className="flex items-start justify-between gap-2">
+                                        <div className="space-y-1">
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-[15px] font-semibold text-white">{s.title}</span>
+                                                {latest ? <StatusBadge status={latest.status} /> : <Badge tone="slate">Not run</Badge>}
+                                                {typeof m.verdict === "string" && <VerdictBadge verdict={m.verdict} />}
+                                            </div>
+                                            <p className="line-clamp-2 text-xs text-slate-400">
+                                                {latest?.summary || `Run ${s.cmd} in Copilot Chat when ready.`}
+                                            </p>
+                                        </div>
+                                        <ArrowRight className="h-4 w-4 shrink-0 text-slate-500" />
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 tabular-nums">
+                                        <span className="font-mono text-indigo-300">{s.wf}</span>
+                                        {list.length > 0 && (
+                                            <>
+                                                <span>·</span>
+                                                <span>{plural(list.length, "run")}</span>
+                                            </>
+                                        )}
+                                        {stageMs > 0 && (
+                                            <>
+                                                <span>·</span>
+                                                <span>{formatDuration(stageMs)}</span>
+                                            </>
+                                        )}
+                                        {stageCredits > 0 && (
+                                            <>
+                                                <span>·</span>
+                                                <span className="font-mono text-indigo-300">{formatCredits(stageCredits)}</span>
+                                            </>
+                                        )}
+                                    </div>
+                                </button>
+                            );
+                        })}
+                    </div>
+                </div>
+            )}
 
             {/* OVERVIEW MODE (ADO Feature Summary + Smart Tabs) */}
             {!isStageMode && ado && (
@@ -381,9 +507,15 @@ export function UnifiedFeatureView({
                                         <div className="space-y-2">
                                             <div className="flex flex-wrap items-center justify-between gap-2">
                                                 <div className="flex flex-wrap items-center gap-1.5">
-                                                    <Badge tone="indigo" className="font-mono">
-                                                        AB#{child.id}
-                                                    </Badge>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => openExternalUrl(child.adoUrl || adoWorkItemUrl(ado.adoUrl, child.id))}
+                                                        title={`Open PBI AB#${child.id} in Azure DevOps`}
+                                                        className="inline-flex items-center gap-1 rounded-md border border-indigo-400/25 bg-indigo-500/15 px-2.5 py-0.5 font-mono text-xs font-medium text-indigo-300 transition hover:border-indigo-400/50 hover:bg-indigo-500/25 cursor-pointer"
+                                                    >
+                                                        <span>AB#{child.id}</span>
+                                                        <ExternalLink className="h-3 w-3 opacity-80" />
+                                                    </button>
                                                     {child.repository && <Badge tone="cyan">{child.repository}</Badge>}
                                                     {child.isDone ? (
                                                         <Badge tone="emerald">
@@ -402,20 +534,29 @@ export function UnifiedFeatureView({
                                                 <span className="text-xs text-slate-400">{child.state}</span>
                                             </div>
 
-                                            <div className="text-[15px] font-semibold leading-snug text-white">
+                                            <button
+                                                type="button"
+                                                onClick={() => openExternalUrl(child.adoUrl || adoWorkItemUrl(ado.adoUrl, child.id))}
+                                                title={`Open PBI AB#${child.id} in Azure DevOps`}
+                                                className="text-left text-[15px] font-semibold leading-snug text-white transition hover:text-indigo-200 cursor-pointer"
+                                            >
                                                 {child.title}
-                                            </div>
+                                            </button>
 
                                             {child.predecessorIds.length > 0 && (
-                                                <div className="text-xs text-slate-400">
-                                                    Depends on:{" "}
+                                                <div className="flex flex-wrap items-center gap-1 text-xs text-slate-400">
+                                                    <span>Depends on:</span>
                                                     {child.predecessorIds.map((pid) => (
-                                                        <code
+                                                        <button
                                                             key={pid}
-                                                            className="mr-1 rounded bg-white/[0.07] px-1.5 py-0.5 text-xs text-indigo-300"
+                                                            type="button"
+                                                            onClick={() => openExternalUrl(adoWorkItemUrl(ado.adoUrl, pid))}
+                                                            title={`Open predecessor AB#${pid} in Azure DevOps`}
+                                                            className="inline-flex items-center gap-1 rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-xs text-indigo-300 transition hover:bg-indigo-500/20 cursor-pointer"
                                                         >
-                                                            AB#{pid}
-                                                        </code>
+                                                            <span>AB#{pid}</span>
+                                                            <ExternalLink className="h-2.5 w-2.5 opacity-75" />
+                                                        </button>
                                                     ))}
                                                 </div>
                                             )}

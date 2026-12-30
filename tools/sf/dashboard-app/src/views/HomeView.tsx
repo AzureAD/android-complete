@@ -226,32 +226,47 @@ export function HomeView({
                         </div>
                     ) : (
                         <div className="divide-y divide-white/[0.06]">
-                            {readyPbis.slice(0, 6).map(({ feature, pbi }) => (
-                                <div key={pbi.id} className="flex items-center justify-between gap-3 px-5 py-3.5 hover:bg-white/[0.025]">
-                                    <button
-                                        type="button"
-                                        onClick={() => onOpenFeature(`ado:${feature.featureId}`)}
-                                        className="min-w-0 flex-1 text-left cursor-pointer"
-                                    >
-                                        <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className="font-mono text-xs font-medium text-indigo-300">AB#{pbi.id}</span>
-                                            {pbi.repository && <Badge tone="cyan">{pbi.repository}</Badge>}
+                            {readyPbis.slice(0, 6).map(({ feature, pbi }) => {
+                                const pbiAdoUrl =
+                                    pbi.adoUrl ||
+                                    `${feature.adoUrl.replace(/\/_workitems\/edit\/\d+$/, "")}/_workitems/edit/${pbi.id}`;
+                                return (
+                                    <div key={pbi.id} className="flex items-center justify-between gap-3 px-5 py-3.5 hover:bg-white/[0.025]">
+                                        <div className="min-w-0 flex-1">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => openExternalUrl(pbiAdoUrl)}
+                                                    title={`Open PBI AB#${pbi.id} in Azure DevOps`}
+                                                    className="inline-flex items-center gap-1 rounded border border-indigo-400/25 bg-indigo-500/12 px-1.5 py-0.5 font-mono text-xs font-medium text-indigo-300 transition hover:border-indigo-400/50 hover:bg-indigo-500/22 cursor-pointer"
+                                                >
+                                                    <span>AB#{pbi.id}</span>
+                                                    <ExternalLink className="h-3 w-3 opacity-80" />
+                                                </button>
+                                                {pbi.repository && <Badge tone="cyan">{pbi.repository}</Badge>}
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => onOpenFeature(`ado:${feature.featureId}`)}
+                                                className="mt-1 block w-full text-left cursor-pointer"
+                                            >
+                                                <div className="truncate text-[13.5px] font-medium text-slate-100 hover:text-indigo-200">
+                                                    {pbi.title}
+                                                </div>
+                                                <div className="mt-0.5 truncate text-xs text-slate-400">
+                                                    Feature AB#{feature.featureId} · {feature.title}
+                                                </div>
+                                            </button>
                                         </div>
-                                        <div className="mt-1 truncate text-[13.5px] font-medium text-slate-100">
-                                            {pbi.title}
-                                        </div>
-                                        <div className="mt-0.5 truncate text-xs text-slate-400">
-                                            Feature AB#{feature.featureId} · {feature.title}
-                                        </div>
-                                    </button>
-                                    <CopyButton
-                                        text={`/sf-code pbiId:${pbi.id}`}
-                                        label="/sf-code"
-                                        onCopied={onToast}
-                                        className="shrink-0 py-1.5 px-2.5 text-xs"
-                                    />
-                                </div>
-                            ))}
+                                        <CopyButton
+                                            text={`/sf-code pbiId:${pbi.id}`}
+                                            label="/sf-code"
+                                            onCopied={onToast}
+                                            className="shrink-0 py-1.5 px-2.5 text-xs"
+                                        />
+                                    </div>
+                                );
+                            })}
                         </div>
                     )}
                 </section>

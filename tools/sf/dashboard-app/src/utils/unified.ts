@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import type {
+    CurrentUserIdentity,
     EnrichedRunSummary,
     FeatureGroupSummary,
     FeatureLiveState,
@@ -24,10 +25,52 @@ export interface UnifiedFeature {
     activeRunStatus: RunStatus | null;
     isComplete: boolean;
     hasLocal: boolean;
+    isMine: boolean;
     totalCredits: number;
     totalDurationMs: number;
     totalSubagents: number;
     sortKey: string;
+}
+
+function personMatchesUser(
+    name: string | null | undefined,
+    email: string | null | undefined,
+    user: CurrentUserIdentity | null | undefined,
+): boolean {
+    if (!user || (!user.name && !user.email)) return false;
+    const uEmail = (user.email || "").trim().toLowerCase();
+    const uName = (user.name || "").trim().toLowerCase();
+    const uAlias = uEmail.includes("@") ? uEmail.split("@")[0] : "";
+    const pEmail = (email || "").trim().toLowerCase();
+    const pName = (name || "").trim().toLowerCase();
+
+    if (uEmail && pEmail && uEmail === pEmail) return true;
+    if (uEmail && pName && pName.includes(uEmail)) return true;
+    if (uName && pName) {
+        if (uName === pName) return true;
+        // Handle git config short first name (e.g. "Shahzaib") paired with matching email domain/prefix
+        const uParts = uName.split(/\s+/).filter(Boolean);
+        const pParts = pName.split(/\s+/).filter(Boolean);
+        if (uParts.length === 1 && pParts[0] === uParts[0] && uAlias && (pEmail.includes(uParts[0]) || uAlias.includes(pParts[0]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function isFeatureMine(
+    ado: FeatureLiveState,
+    hasLocal: boolean,
+    user: CurrentUserIdentity | null | undefined,
+    pinnedIds: ReadonlySet<number>,
+): boolean {
+    if (hasLocal) return true;
+    if (pinnedIds.has(ado.featureId)) return true;
+    if (personMatchesUser(ado.assignedTo, ado.assignedToEmail, user)) return true;
+    if (ado.children.some((c) => personMatchesUser(c.assignedTo, c.assignedToEmail, user))) return true;
+    if (ado.designPrs.some((p) => personMatchesUser(p.createdBy, p.createdByEmail, user))) return true;
+    if (ado.openCodePrs.some((p) => personMatchesUser(p.createdBy, p.createdByEmail, user))) return true;
+    return false;
 }
 
 function emptyStages(): Record<WorkflowKind, EnrichedRunSummary[]> {
@@ -82,6 +125,8 @@ export function buildUnifiedFeatures(
     adoFeatures: readonly FeatureLiveState[],
     featureGroups: readonly FeatureGroupSummary[],
     allRuns: readonly EnrichedRunSummary[],
+    currentUser: CurrentUserIdentity | null = null,
+    pinnedIds: ReadonlySet<number> = new Set(),
 ): UnifiedFeature[] {
     const groupByAdoId = new Map<number, FeatureGroupSummary>();
     const localOnlyGroups: FeatureGroupSummary[] = [];
@@ -119,6 +164,16 @@ export function buildUnifiedFeatures(
             : null;
         const st = runningOrAttention ? localStatusInfo(runningOrAttention) : adoStageInfo(f.stage);
 
+        const hasLivePrs = f.designPrs.length > 0 || f.openCodePrs.length > 0;
+        const priority = runningOrAttention
+            ? "0"
+            : grp || hasLivePrs
+              ? "1"
+              : f.stage === "complete"
+                ? "3"
+                : "2";
+        const recency = grp?.updatedAt || f.changedDate || String(f.featureId).padStart(12, "0");
+
         unified.push({
             id: `ado:${f.featureId}`,
             kind: grp ? "hybrid" : "ado",
@@ -134,13 +189,11 @@ export function buildUnifiedFeatures(
             activeRunStatus: grp?.status ?? null,
             isComplete: f.stage === "complete" && !runningOrAttention,
             hasLocal: Boolean(grp),
+            isMine: isFeatureMine(f, Boolean(grp), currentUser, pinnedIds),
             totalCredits: grp?.totalCredits ?? 0,
             totalDurationMs: grp?.totalDurationMs ?? 0,
             totalSubagents: grp?.totalSubagents ?? 0,
-            // Sort active/local runs near top, then newest ADO IDs
-            sortKey: `${runningOrAttention ? "0" : grp ? "1" : f.stage === "complete" ? "3" : "2"}:${
-                grp ? grp.updatedAt : String(f.featureId).padStart(12, "0")
-            }`,
+            sortKey: `${priority}:${recency}`,
         });
     }
 
@@ -165,8 +218,9 @@ export function buildUnifiedFeatures(
             statusLabel: st.label,
             statusTone: st.tone,
             activeRunStatus: g.status,
-            isComplete: false, // Local features stay visible in Active & Local views
+            isComplete: false, // Local features stay visible in Mine, Team, & Local views
             hasLocal: true,
+            isMine: true,
             totalCredits: g.totalCredits,
             totalDurationMs: g.totalDurationMs,
             totalSubagents: g.totalSubagents,
