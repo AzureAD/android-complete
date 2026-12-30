@@ -9,14 +9,25 @@
 2. Inspect applicable repository instructions, README/CONTRIBUTING guidance,
    templates, indexes/navigation, metadata requirements, and validation commands.
 3. Use the [Android Auth content map](android-auth-content-map.md) for starting
-   points. Search product names, aliases, symptom/error wording, and related TSG
-   links. Read the candidate pages and nearby parent/index pages, not just snippets.
-4. Follow migration notices and redirects. Distinguish support-facing Support
-   Wiki content from engineering EngHub and legacy IdentityWiki material; one
-   site's authoring redirect does not establish another site's publishing policy.
+   points and **search both** `Supportability/AzureAD` and
+   `IdentityDivision/IdentityWiki` read-only for product names, aliases,
+   symptom/error wording, and related TSG links to avoid drift. Read the
+   candidate pages and nearby parent/index pages, not just snippets.
+4. Follow migration notices and redirects — noting that the IDWiki → EngHub
+   migration banner on `IdentityWiki.wiki` pages points to the **EngHub view of
+   the exact same `IdentityWiki.wiki` Git repository** (auto-synced from
+   `wikiMaster` every 4 hours), so do not ask for an EngHub Edit/source link.
+   Distinguish CSS-facing Support Wiki content (`Supportability/AzureAD`) from
+   internal Engineering Wiki / EngHub material
+   (`IdentityDivision/IdentityWiki` → `eng.ms`); one site's authoring redirect
+   does not establish another site's publishing policy.
 5. Prefer updating a canonical guide. For a new guide, verify its destination
-   and any required navigation/index entry from repository evidence. Explain the
-   chosen path and update-vs-create decision before editing.
+   and any required navigation/index or `.order` entry from repository
+   evidence. For **any new Engineering Wiki / EngHub document**, place it under
+   `/IdentityWiki/Teams/DevEx-Android/` (e.g.,
+   `/IdentityWiki/Teams/DevEx-Android/Troubleshooting-Guides/...`) regardless
+   of product, and use its EngHub (`eng.ms`) URL for reader-facing links.
+   Explain the chosen path(s) and update-vs-create decision before editing.
 
 If there are competing plausible canonical targets, resolve the ambiguity with
 the engineer or owner before repository edits. Search failure or missing access
@@ -49,6 +60,19 @@ evidence already provided in the current request or conversation.
 
 ## Build an evidence-backed draft
 
+- **Avoid duplicating content across wikis — split by audience and cross-link:**
+  - Put **deeper technical reasoning** (root-cause internals, architecture,
+    code/flight pointers, internal Kusto queries, and OCE runbooks) in the
+    **Engineering Wiki** (`IdentityDivision/IdentityWiki`).
+  - Put **actionable, customer-safe CSS troubleshooting steps** (log-error
+    lookup tables, safe mitigations, and IcM deflection) in the **Support
+    Wiki** (`Supportability/AzureAD`).
+  - Cross-link the companion pages to each other rather than maintaining two
+    copies, and include an explicit note on the link that **support engineers
+    should follow the steps in the Support Wiki if in doubt**.
+  - Never copy internal-only engineering details (internal Kusto queries,
+    source-code internals, flight names/overrides, or unredacted IcM links)
+    into the Support Wiki.
 - Read current approved references and relevant source across affected modules.
   Record source links/revisions and supported versions in working notes or the
   PR where appropriate; do not bury the support guide in code-level detail.
@@ -84,6 +108,30 @@ Use the bundled template only when no target-specific template supersedes it.
 Aim for a short actionable guide, not an arbitrary word count at the expense of
 essential diagnostic branches.
 
+## Tone and phrasing
+
+Write in a constructive, collaborative, solution-oriented tone aimed at helping
+support engineers resolve cases quickly:
+
+- **Lead with what to do**, not what to avoid. Frame prerequisites and
+  escalation boundaries as helpful next steps rather than scolding or defensive
+  "don't" rules (reserve strict warnings for destructive actions or privacy
+  constraints).
+- **Keep deflection helpful.** When a case should not be escalated to PG, state
+  the clear alternative path (what to check, which team owns it, or what to
+  share with the customer) rather than stopping at "do not file an IcM."
+- **Use plain, direct language.** Prefer concise active voice over blame-y or
+  jargon-heavy phrasing.
+
+Examples:
+- *Prefer:* "Before recording a repro video, enable **Screen capture** in
+  Authenticator Settings and restart the app so the flow is clearly visible."
+  *Avoid:* "Do not submit videos where the screen is blacked out."
+- *Prefer:* "For isolated single-device OEM/Keystore failures, share the device
+  troubleshooting steps below instead of escalating to PG. Escalate when you
+  see multi-user or multi-device impact with logs attached."
+  *Avoid:* "Do not escalate single-device issues to PG—this is not our bug."
+
 ## Protect evidence
 
 Keep actual tenant/user/device identifiers, correlation IDs, customer logs,
@@ -104,10 +152,14 @@ Check all of the following:
 
 - Canonical target, repository template/metadata, terminology, and navigation
   agree with current repository guidance and nearby documents.
-- Headings, tables, code fences, relative paths/anchors, and required index
-  entries are valid. Resolve cross-page links against live wiki metadata and
-  verify the destination and anchor. For checkout-based work, run applicable
-  existing documentation lint/link/build checks.
+- Headings, tables, code fences, relative paths/anchors, and required index or
+  `.order` entries are valid. For new pages in `IdentityWiki.wiki`, verify
+  hyphen-encoded filenames (no spaces) so ADO Wiki does not flag them as
+  non-conformant. Resolve cross-page and cross-wiki links against live wiki
+  metadata and verify the destination, anchor, and the "follow the Support Wiki
+  if in doubt" note when linking between Support Wiki and Engineering Wiki. For
+  checkout-based work, run applicable existing documentation lint/link/build
+  checks.
 - Sources support each diagnostic or remediation claim, with scope/version
   caveats and unresolved SME questions called out.
 - Steps state expected outcomes and escalation requirements, including missing
