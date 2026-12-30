@@ -89,7 +89,7 @@ highest-value CSS deflection TSG candidates.
    | where IncidentId in ((preWindowOwned | project IncidentId)) and ModifiedDate between (startTime .. endTime)
    | join kind=inner preWindowOwned on IncidentId
    | where OwningContactAlias !~ alias or Status != PreStatus
-   | summarize TouchedAt = max(ModifiedDate) by IncidentId;
+   | summarize TouchedAt = min(ModifiedDate) by IncidentId;
    let byMitigated = Incidents
    | where MitigateDate between (startTime .. endTime)
    | where MitigatedBy =~ alias
@@ -125,7 +125,15 @@ highest-value CSS deflection TSG candidates.
    avoids pulling in older IcMs merely updated by someone else during the shift.
    `byPreWindowTransition` catches carryover IcMs already owned by the OCE
    entering the shift whose owner or status changed during the shift — e.g., a
-   transfer away without a comment.)*
+   transfer away without a comment. It uses the first qualifying transition so
+   later receiving-team updates do not advance the OCE's touch time; the final
+   union still takes the latest independently verified scoped touch.)*
+
+   **Coverage limit:** Both queries intentionally use an owner/team-scoped
+   90-day pre-window lookback. A carryover whose last scoped snapshot is older
+   than that can be missed when its only in-window update transfers it away.
+   Always disclose this limit under **Not verified**, even when Kusto preflight
+   succeeds; successful access does not establish complete shift coverage.
 
    For a **team-queue audit** instead of a single OCE, use this complete
    team-mode query (which retains `OwningTeamId` in `currentState` so
@@ -153,7 +161,7 @@ highest-value CSS deflection TSG candidates.
    | where IncidentId in ((preWindowOwned | project IncidentId)) and ModifiedDate between (startTime .. endTime)
    | join kind=inner preWindowOwned on IncidentId
    | where OwningTeamId != teamId or Status != PreStatus
-   | summarize TouchedAt = max(ModifiedDate) by IncidentId;
+   | summarize TouchedAt = min(ModifiedDate) by IncidentId;
    let touched = union byTeamInWindow, byPreWindowTransition
    | summarize TouchedAt = max(TouchedAt) by IncidentId;
    let currentState = Incidents
@@ -185,7 +193,8 @@ highest-value CSS deflection TSG candidates.
 
 **Note on CRI redaction:** `IcmDataWarehouse` redacts `IncidentDescriptions.Text`
 (`** REDACTED **`) on customer-reported incidents (CRIs). Use `IcmDataWarehouse`
-to discover the complete `IncidentId` list (including transfers), then call
+to discover candidate `IncidentId`s (including transfers within the documented
+coverage limits), then call
 `icm-get_incident_discussion_entries` (sequentially or in small batches of 2–3
 to avoid resetting the `icm` MCP session) to read the actual discussions. An
 incident title or summary alone is not enough.
@@ -296,7 +305,10 @@ Return a concise, scannable report with:
    override if something actually deserves a TSG.
 4. **Not verified:** Any wiki access gap (e.g., `Supportability/AzureAD` not
    checked due to missing `az` auth), unread IcM discussion, or unconfirmed
-   claim.
+   claim. For discovery-based audits, always include the 90-day pre-window
+   owner/team lookback limit: carryovers with older scoped snapshots can be
+   missed if their only in-window update transfers them away, even when Kusto
+   preflight succeeds. Explicit-ID audits skip discovery and this lookback limit.
 5. **Next step:** State explicitly that **no drafts or remote changes were
    made**, and prompt: *"Reply with the item number(s) you'd like to draft
    (e.g., `Draft #1 and #3`) to generate PR previews."*

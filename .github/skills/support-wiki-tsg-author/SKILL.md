@@ -81,10 +81,12 @@ then verify the live destination(s).
    Ask once upfront for the **on-call alias in scope** and **shift time period**
    if not already supplied (audit-only — never ask for shift scope during
    single-IcM drafting in step 3), run the quick read-only **preflight check**
-   (Kusto `IcmDataWarehouse`, IcM MCP, Support Wiki, EngHub), then pull all IcMs
+   (Kusto `IcmDataWarehouse`, IcM MCP, Support Wiki, EngHub), then discover IcMs
    the OCE (or team queue) touched over the shift window — including
    **transferred-away and reassigned IcMs** via `IcmDataWarehouse`
-   (`icmcluster.kusto.windows.net`) — read their discussions, compare verified
+   (`icmcluster.kusto.windows.net`), disclosing the 90-day pre-window
+   owner/team lookback coverage limit even when preflight succeeds — read their
+   discussions, compare verified
    root causes, mitigations, and **IcM intake / pre-IcM filing checklist
    misses** (e.g., unusable screen recordings without Screen Capture enabled,
    missing logs/Incident IDs, missing MDM/device context) against canonical
