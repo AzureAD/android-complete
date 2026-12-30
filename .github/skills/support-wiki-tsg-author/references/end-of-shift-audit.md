@@ -72,6 +72,19 @@ highest-value CSS deflection TSG candidates.
    | where ModifiedDate between (startTime .. endTime)
    | where OwningContactAlias =~ alias
    | summarize TouchedAt = max(ModifiedDate) by IncidentId;
+   let preCandidates = Incidents
+   | where ModifiedDate between (startTime - 90d .. startTime)
+   | where OwningContactAlias =~ alias
+   | distinct IncidentId;
+   let preWindowOwned = Incidents
+   | where IncidentId in (preCandidates) and ModifiedDate < startTime
+   | summarize arg_max(ModifiedDate, PreOwner = OwningContactAlias, PreStatus = Status) by IncidentId
+   | where PreOwner =~ alias;
+   let byPreWindowTransition = Incidents
+   | where IncidentId in ((preWindowOwned | project IncidentId)) and ModifiedDate between (startTime .. endTime)
+   | join kind=inner preWindowOwned on IncidentId
+   | where OwningContactAlias !~ alias or Status != PreStatus
+   | summarize TouchedAt = max(ModifiedDate) by IncidentId;
    let byMitigated = Incidents
    | where MitigateDate between (startTime .. endTime)
    | where MitigatedBy =~ alias
@@ -84,7 +97,7 @@ highest-value CSS deflection TSG candidates.
    | where Date between (startTime .. endTime)
    | where ChangedBy =~ alias
    | summarize TouchedAt = max(Date) by IncidentId;
-   let touched = union byOwnership, byMitigated, byResolved, byComment
+   let touched = union byOwnership, byPreWindowTransition, byMitigated, byResolved, byComment
    | summarize TouchedAt = max(TouchedAt) by IncidentId;
    let currentState = Incidents
    | where IncidentId in (touched)
@@ -101,23 +114,43 @@ highest-value CSS deflection TSG candidates.
    | order by TouchedAt desc
    ```
 
-   *(Why `MitigatedBy` and `ResolvedBy` are split out: `Incidents` is an
-   append-only snapshot table where those fields remain populated on later
-   snapshots, so bounding them by `MitigateDate`/`ResolveDate` avoids pulling
-   in older IcMs merely updated by someone else during the shift.)*
+   *(Why `MitigatedBy`/`ResolvedBy` and `byPreWindowTransition` are split out:
+   `Incidents` is an append-only snapshot table where `MitigatedBy`/`ResolvedBy`
+   persist on later snapshots, so bounding them by `MitigateDate`/`ResolveDate`
+   avoids pulling in older IcMs merely updated by someone else during the shift.
+   `byPreWindowTransition` catches carryover IcMs already owned by the OCE
+   entering the shift whose owner or status changed during the shift — e.g., a
+   transfer away without a comment.)*
 
    For a **team-queue audit** instead of a single OCE, use this complete
    team-mode query (which retains `OwningTeamId` in `currentState` so
-   still-owned team incidents are not misclassified as transferred):
+   still-owned team incidents are not misclassified as transferred, and catches
+   pre-window carryover incidents whose team or status changed during the
+   shift):
 
    ```kql
    let teamId = <numeric-team-id>; // long
    let startTime = ago(7d);        // or datetime(2026-12-15T00:00:00Z)
    let endTime = now();            // or datetime(2026-12-22T23:59:59Z)
-   let touched = Incidents
+   let byTeamInWindow = Incidents
    | where ModifiedDate between (startTime .. endTime)
    | where OwningTeamId == teamId
    | summarize TouchedAt = max(ModifiedDate) by IncidentId;
+   let preCandidates = Incidents
+   | where ModifiedDate between (startTime - 90d .. startTime)
+   | where OwningTeamId == teamId
+   | distinct IncidentId;
+   let preWindowOwned = Incidents
+   | where IncidentId in (preCandidates) and ModifiedDate < startTime
+   | summarize arg_max(ModifiedDate, PreTeamId = OwningTeamId, PreStatus = Status) by IncidentId
+   | where PreTeamId == teamId;
+   let byPreWindowTransition = Incidents
+   | where IncidentId in ((preWindowOwned | project IncidentId)) and ModifiedDate between (startTime .. endTime)
+   | join kind=inner preWindowOwned on IncidentId
+   | where OwningTeamId != teamId or Status != PreStatus
+   | summarize TouchedAt = max(ModifiedDate) by IncidentId;
+   let touched = union byTeamInWindow, byPreWindowTransition
+   | summarize TouchedAt = max(TouchedAt) by IncidentId;
    let currentState = Incidents
    | where IncidentId in (touched)
    | summarize arg_max(ModifiedDate, OwningTeamId, OwningTeamName, OwningContactAlias, Status, IsNoise, Title, IncidentType) by IncidentId;
@@ -201,14 +234,17 @@ distinguishing **verified drift** from **suspected drift**:
 - **Flights / kill-switches:** Check any flight names mentioned on the page
   against `CommonFlight` / `BrokerFlight` (or the relevant flight enum).
   Distinguish three states:
-  - **Retired / removed** (no longer in code) → **verified drift**.
+  - **Removed from local HEAD** → **suspected drift** until removal is verified
+    for the page's supported customer releases (older shipped versions may still
+    read the flight).
   - **Default-enabled** (compile-time default is `true`, still present in code)
     → **suspected drift only**, because Broker's
     `EcsFlightsProvider.getBooleanValue()` reads cached ECS values before
     falling back to compile-time defaults, so default-enabled flights remain
     overridable at runtime.
-  - **Fully rolled out** → only verified once confirmed against effective ECS
-    configuration, not compile-time defaults alone.
+  - **Fully rolled out / retired across supported versions** → **verified
+    drift** only once confirmed against effective ECS configuration and
+    applicable released versions, not local source alone.
 - **Workarounds & bug fixes:** Local source (`HEAD`) does not establish which
   fixes have shipped to the supported customer releases covered by the guide.
   Treat a local fix as **suspected drift** until verified against applicable
@@ -228,7 +264,7 @@ Classify each IcM, cluster, or staleness finding into one of six dispositions:
 | **Support Wiki IcM intake / filing checklist edit** | OCE had to request missing/unusable artifacts or clarify basic prerequisites before investigating (e.g., enabling Authenticator **Screen Capture** before recording a repro video, capturing Incident ID before deleting accounts, providing MDM mode/OS patch level) | Pre-IcM checklist / `Recommendations from PG before IcM` / `ICM Path` / log-collection section in `Supportability/AzureAD` (e.g., `Microsoft-Authenticator-App.md`, `OneAuth-MSAL/Android.md`, or `Device-Registration-and-Authentication-on-Android.md`) |
 | **EngHub edit** | Missing internal Kusto query, flight/code pointer, architecture nuance, or OCE runbook — or outdated engineering doc | Existing `IdentityWiki.wiki` page, or **new doc under `/IdentityWiki/Teams/DevEx-Android/` regardless of product** |
 | **Both (split, no duplication)** | Actionable CSS triage/deflection or intake checklist belongs in Support Wiki while deeper technical reasoning/Kusto belongs in EngHub | Both wikis, cross-linked with *"Support engineers should follow the steps in the Support Wiki if in doubt."* |
-| **Stale / drift cleanup** | Touched page references a retired/removed flight or mismatched log/setting label (**verified drift**), or a default-enabled flight / local-only fix (**suspected drift** — verify effective ECS config and released versions before removing guidance) | Affected canonical page in `Supportability/AzureAD` and/or `IdentityWiki.wiki` |
+| **Stale / drift cleanup** | Touched page has a confirmed mismatch against supported releases/ECS or broken paths (**verified drift**), or references a locally removed/default-enabled flight or local-only fix (**suspected drift** — verify effective ECS config and supported customer releases before removing guidance) | Affected canonical page in `Supportability/AzureAD` and/or `IdentityWiki.wiki` |
 | **Skip (no TSG change)** | One-off product bug already fixed, transient infra blip, unverified hypothesis with no validated mitigation, or already accurately documented | None (list briefly under Skipped) |
 
 Rank recommendations by **Priority**:
