@@ -17,9 +17,10 @@ preview (Stages 1–4).
 
 ## 1. Confirm on-call alias and shift time period
 
-Unless the caller already provided **both** in their prompt (or explicitly
-requested a team-queue audit or explicit IcM ID list), ask **once** upfront in
-a single short prompt for:
+Unless the caller already provided **both** an alias/team queue **and** a shift
+time period in their prompt — or supplied an **explicit IcM ID list** (which
+skips both this prompt and Step 3 discovery) — ask **once** upfront in a single
+short prompt for:
 
 - **On-call alias in scope** (e.g., `melissaahn`, or an owning team queue if
   auditing the whole team — pre-fill/suggest the current user's alias if known
@@ -51,6 +52,10 @@ remediation and either continue in degraded mode (disclosing what couldn't be
 verified) or stop if both Kusto and IcM MCP are unreachable.
 
 ## 3. Pull and filter shift IcMs (including transferred-away & reassigned IcMs)
+
+**Explicit IcM ID list:** If the caller supplied an explicit list of IcM IDs,
+skip discovery below and audit **only** those IDs — go straight to Step 4 after
+preflight.
 
 **Important:** `icm-search_incidents` only returns IcMs *currently* assigned to
 the OCE or team, so it misses transferred-away IcMs — which are often the
