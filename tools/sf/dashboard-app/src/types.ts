@@ -175,6 +175,39 @@ export interface FeaturesResponse {
     pinnedIds?: number[];
 }
 
+export type PrLifecyclePhase =
+    | "ci-running"
+    | "ci-failed"
+    | "ci-infra-flake"
+    | "human-comments"
+    | "bot-comments"
+    | "merge-conflict"
+    | "awaiting-approval"
+    | "approved-ready-to-merge"
+    | "merged"
+    | "closed";
+
+export interface PrLifecycleItem {
+    prUrl: string;
+    featureId: string | null;
+    pbiId: string | null;
+    repo: string | null;
+    phase: PrLifecyclePhase;
+    fingerprint: string;
+    headSha: string | null;
+    summary: string | null;
+    payload: {
+        prNumber?: number;
+        readyToMerge?: boolean;
+        humanThreadCount?: number;
+        botThreadCount?: number;
+        humanAuthors?: string[];
+        approvedBy?: string[];
+        failedPrChecks?: string[];
+    };
+    updatedAt: string;
+}
+
 export interface StageAnalytics {
     workflow: WorkflowKind;
     runs: number;

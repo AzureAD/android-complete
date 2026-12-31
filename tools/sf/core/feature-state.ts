@@ -178,13 +178,17 @@ export function deriveFeatureState(params: {
     const { feature, designPrs } = params;
     const doneById = new Map<number, boolean>();
     for (const child of params.children) {
-        doneById.set(child.workItem.id, isWorkItemDone(child.workItem.state));
+        const hasMergedPrOnly =
+            child.linkedPrs.length > 0 &&
+            child.linkedPrs.some((p) => isPrMerged(p.state)) &&
+            !child.linkedPrs.some((p) => isPrOpen(p.state));
+        doneById.set(child.workItem.id, isWorkItemDone(child.workItem.state) || hasMergedPrOnly);
     }
 
     const adoBase = (params.adoBaseUrl || "https://dev.azure.com/IdentityDivision/Engineering").replace(/\/+$/, "");
 
     const children: ChildPbiState[] = params.children.map(({ workItem, linkedPrs }) => {
-        const isDone = isWorkItemDone(workItem.state);
+        const isDone = doneById.get(workItem.id) ?? isWorkItemDone(workItem.state);
         const hasOpenPr = linkedPrs.some((p) => isPrOpen(p.state));
         const allPrereqsDone = workItem.predecessorIds.every((predId) => doneById.get(predId) !== false);
         const isReady = !isDone && !hasOpenPr && allPrereqsDone;

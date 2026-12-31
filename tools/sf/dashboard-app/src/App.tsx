@@ -7,6 +7,7 @@ import {
     getAnalytics,
     getFeatures,
     getHealth,
+    getPrLifecycles,
     getQaEntries,
     getRunArtifact,
     getRunDetail,
@@ -33,6 +34,7 @@ import type {
     FeatureLiveState,
     ManagedWorktreeSummary,
     NavSection,
+    PrLifecycleItem,
     QaMessageEntry,
     QaPinnedContext,
     RunDetailResponse,
@@ -103,10 +105,11 @@ export function App() {
     const [transcriptByRun, setTranscriptByRun] = useState<Record<string, RunTranscriptResponse>>({});
     const [transcriptLoadingRunId, setTranscriptLoadingRunId] = useState<string | null>(null);
 
-    // Analytics & Worktrees
+    // Analytics, Worktrees & PR Lifecycle states
     const [analytics, setAnalytics] = useState<WorkspaceAnalytics | null>(null);
     const [worktreesDir, setWorktreesDir] = useState("");
     const [worktrees, setWorktrees] = useState<ManagedWorktreeSummary[]>([]);
+    const [prLifecycles, setPrLifecycles] = useState<Record<string, PrLifecycleItem>>({});
 
     // Command Palette, Q&A Drawer, Toast
     const [paletteOpen, setPaletteOpen] = useState(false);
@@ -243,11 +246,17 @@ export function App() {
     );
 
     const loadLocalWorkspace = useCallback(async () => {
-        const [runsRes, anaRes, wtRes] = await Promise.allSettled([
+        const [runsRes, anaRes, wtRes, lcRes] = await Promise.allSettled([
             getRuns(100),
             getAnalytics(),
             getWorktrees(),
+            getPrLifecycles(),
         ]);
+        if (lcRes.status === "fulfilled") {
+            const byUrl: Record<string, PrLifecycleItem> = {};
+            for (const item of lcRes.value.lifecycles) byUrl[item.prUrl] = item;
+            setPrLifecycles(byUrl);
+        }
         if (runsRes.status === "fulfilled") {
             const { runs: nextRuns, featureGroups: nextGroups } = runsRes.value;
             // Fire native OS notifications when a running workflow reaches completed, paused, or failed!
@@ -421,6 +430,35 @@ export function App() {
         });
         es.addEventListener("features", () => {
             void loadTeamFeatures();
+        });
+        es.addEventListener("pr-lifecycle", (ev) => {
+            void getPrLifecycles()
+                .then((res) => {
+                    const byUrl: Record<string, PrLifecycleItem> = {};
+                    for (const item of res.lifecycles) byUrl[item.prUrl] = item;
+                    setPrLifecycles(byUrl);
+                })
+                .catch(() => {});
+            try {
+                const payload = JSON.parse((ev as MessageEvent).data) as {
+                    phase?: string;
+                    summary?: string;
+                    prNumber?: number;
+                };
+                if (payload.phase && payload.summary) {
+                    const heading =
+                        payload.phase === "approved-ready-to-merge"
+                            ? `PR !${payload.prNumber ?? ""} approved and ready to merge`
+                            : payload.phase === "human-comments"
+                              ? `New human review comment on PR !${payload.prNumber ?? ""}`
+                              : payload.phase === "merged"
+                                ? `PR !${payload.prNumber ?? ""} merged`
+                                : `PR !${payload.prNumber ?? ""} update (${payload.phase})`;
+                    notifyDesktop({ title: heading.trim(), body: payload.summary });
+                }
+            } catch {
+                // ignore
+            }
         });
         es.addEventListener("qa", (ev) => {
             try {
@@ -607,6 +645,7 @@ export function App() {
                             transcriptByRun={transcriptByRun}
                             transcriptLoadingRunId={transcriptLoadingRunId}
                             worktrees={worktrees}
+                            prLifecycles={prLifecycles}
                             onEnsureRun={ensureRunLoaded}
                             onEnsureTranscript={ensureTranscriptLoaded}
                             onAsk={handleOpenQa}

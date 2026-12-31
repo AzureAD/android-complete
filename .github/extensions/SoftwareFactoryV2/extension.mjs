@@ -24,6 +24,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
 } else {
     const { loadConfig } = await import("../../../tools/sf/core/config.ts");
     const { inspectFeatureLive } = await import("../../../tools/sf/core/feature-state.ts");
+    const { evaluateFeaturePulse } = await import("../../../tools/sf/core/pr-lifecycle.ts");
     const { RunStore } = await import("../../../tools/sf/core/store.ts");
     const { readWorkflowRunTerminalState } = await import("../../../tools/sf/dashboard/transcripts.ts");
     const { SF_DESIGN_META, runSfDesign } = await import("../../../tools/sf/workflows/sf-design.ts");
@@ -63,14 +64,24 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
     const commands = [
         {
             name: "sf",
-            description: "Inspect live ADO Feature state (Design PR, child PBIs, code PRs) and drive the next Software Factory v2 workflow.",
+            description: "Inspect live ADO Feature state, continue the next workflow, or enable full-lifecycle PR + next-PBI Autopilot (`/sf <featureId> autopilot`).",
             handler: async (context) => {
                 await session.send({
                     prompt:
                         `The user invoked /sf with arguments:\n${context.args || "(none)"}\n\n` +
-                        "Call `sf_feature` with the ADO Feature ID (and `sf_status` for local runs) to inspect live external state across ADO, AuthLibrariesApiReview, and code PRs. " +
-                        "Summarize the derived stage (`needs-design`, `design-in-review`, `needs-plan`, `ready-to-code`, `watching-prs`, or `complete`) and recommend or launch the exact next native Dynamic Workflow (`sf-design`, `sf-plan`, `sf-code`, `sf-watch`, or `sf-retire` for mechanical flight retirements). " +
-                        "Works cleanly for teammate handoffs with zero local lock state.",
+                        "Determine intent from the arguments:\n" +
+                        "1. If the user asked for **`autopilot off`** / stop autopilot: clear this session's automation via `save_session_automation({ clear: true })` and confirm.\n" +
+                        "2. If the user asked for **`autopilot`** (e.g., `/sf 3774178 autopilot`): first call `sf_feature_pulse` for that `featureId`, then attach a native Copilot App session automation via `save_session_automation` " +
+                        "(default `interval: \"cron\"`, `cron_expression: \"*/20 8-19 * * 1-5\"` unless the user specified another cadence) whose durable prompt instructs each wake to:\n" +
+                        "   - Call `sf_feature_pulse({ featureId })`.\n" +
+                        "   - If `recommendedAction.kind === \"noop\"`: reply in one short line and stop.\n" +
+                        "   - If `recommendedAction.kind === \"run-watch\"`: run `sf-watch` via `run_dynamic_workflow` with `{ prUrl, featureId, pbiId, waitForCi: true }` (tactical human/bot comments are fixed & replied to; human design/scope questions escalate without guessing).\n" +
+                        "   - If `recommendedAction.kind === \"notify-ready-to-merge\"`: highlight clearly that the PR is approved with green CI and ready for the user's manual merge (NEVER auto-merge).\n" +
+                        "   - If `recommendedAction.kind === \"escalate-to-owner\"`: summarize the non-PR CI flake or human question and wait for the owner.\n" +
+                        "   - If `recommendedAction.kind === \"start-next-pbi\"`: automatically launch `sf-code` via `run_dynamic_workflow` with `{ featureId, pbiId, repository, publishMode: \"draft\" }` so the next unblocked PBI opens as a Draft PR.\n" +
+                        "   - If `recommendedAction.kind === \"feature-complete\"`: report completion and clear the schedule via `save_session_automation({ clear: true })`.\n" +
+                        "   Also act immediately on the initial pulse result right now if it is not `noop`!\n" +
+                        "3. Otherwise: call `sf_feature` (and `sf_feature_pulse` / `sf_status` as needed) to inspect live external state across ADO, AuthLibrariesApiReview, and code PRs, summarize the derived stage, and recommend or launch the exact next native Dynamic Workflow (`sf-design`, `sf-plan`, `sf-code`, `sf-watch`, or `sf-retire`).",
                 });
             },
         },
@@ -255,6 +266,42 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                     }
                     const state = await inspectFeatureLive(getConfig(), id);
                     return JSON.stringify(state, null, 2);
+                },
+            },
+            {
+                name: "sf_feature_pulse",
+                description:
+                    "Zero-credit deterministic full-lifecycle PR + PBI check for a Feature. Detects new human/bot PR comments, CI failures/flakes, reviewer approvals ready for merge, merged PRs, and newly unblocked next PBIs, returning one deterministic recommendedAction for `/sf <id> autopilot`.",
+                parameters: {
+                    type: "object",
+                    required: ["featureId"],
+                    properties: {
+                        featureId: { type: "integer", description: "Numeric ADO Feature work item ID." },
+                        markHandledPrUrl: { type: "string", description: "Optional PR URL whose current fingerprint should be marked handled before evaluating." },
+                        markHandledFingerprint: { type: "string", description: "Optional fingerprint paired with markHandledPrUrl." },
+                    },
+                    additionalProperties: false,
+                },
+                skipPermission: true,
+                handler: async (args) => {
+                    const id = Number(args?.featureId);
+                    if (!Number.isSafeInteger(id) || id <= 0) {
+                        throw new Error("sf_feature_pulse requires a positive integer featureId.");
+                    }
+                    const cfg = getConfig();
+                    const store = new RunStore(cfg.dbPath);
+                    try {
+                        if (typeof args?.markHandledPrUrl === "string" && args.markHandledPrUrl.trim()) {
+                            store.markPrLifecycleHandled(
+                                args.markHandledPrUrl.trim(),
+                                typeof args?.markHandledFingerprint === "string" ? args.markHandledFingerprint : undefined,
+                            );
+                        }
+                        const pulse = await evaluateFeaturePulse(cfg, store, id);
+                        return JSON.stringify(pulse, null, 2);
+                    } finally {
+                        store.close();
+                    }
                 },
             },
         ],

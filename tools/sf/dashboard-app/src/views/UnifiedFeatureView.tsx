@@ -22,6 +22,7 @@ import { MarkdownView } from "../components/MarkdownView";
 import { PipelineRail, type FeatureStageTab } from "../components/PipelineRail";
 import type {
     ManagedWorktreeSummary,
+    PrLifecycleItem,
     QaPinnedContext,
     RunDetailResponse,
     RunTranscriptResponse,
@@ -78,6 +79,7 @@ export function UnifiedFeatureView({
     transcriptByRun,
     transcriptLoadingRunId,
     worktrees,
+    prLifecycles,
     onEnsureRun,
     onEnsureTranscript,
     onAsk,
@@ -94,6 +96,7 @@ export function UnifiedFeatureView({
     transcriptByRun: Record<string, RunTranscriptResponse>;
     transcriptLoadingRunId: string | null;
     worktrees: ManagedWorktreeSummary[];
+    prLifecycles?: Record<string, PrLifecycleItem>;
     onEnsureRun: (runId: string) => void;
     onEnsureTranscript: (runId: string, agentId?: string | null) => void;
     onAsk: (pinned: QaPinnedContext | null, runId?: string) => void;
@@ -370,12 +373,21 @@ export function UnifiedFeatureView({
                             </div>
                             <div className="truncate pl-6 font-mono text-xs text-slate-400">{ado.nextCommand}</div>
                         </div>
-                        <CopyButton
-                            text={ado.nextCommand}
-                            label="Copy Chat Command"
-                            onCopied={onToast}
-                            className="border-indigo-400/40 bg-indigo-500/20 text-white hover:bg-indigo-500/30"
-                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                            <CopyButton
+                                text={ado.nextCommand}
+                                label="Copy Chat Command"
+                                onCopied={onToast}
+                                className="border-indigo-400/40 bg-indigo-500/20 text-white hover:bg-indigo-500/30"
+                            />
+                            {ado.stage !== "complete" && (
+                                <CopyButton
+                                    text={`/sf ${ado.featureId} autopilot`}
+                                    label="Copy Autopilot"
+                                    onCopied={onToast}
+                                />
+                            )}
+                        </div>
                     </div>
 
                     {/* Visual Lifecycle Checklist when feature has no PRs/PBIs yet — no empty 0/0/0/0 boxes! */}
@@ -563,24 +575,58 @@ export function UnifiedFeatureView({
 
                                             {child.linkedPrs.length > 0 && (
                                                 <div className="space-y-1.5 pt-1">
-                                                    {child.linkedPrs.map((pr) => (
-                                                        <button
-                                                            key={pr.url}
-                                                            type="button"
-                                                            onClick={() => openExternalUrl(pr.url)}
-                                                            className="flex w-full items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-black/20 px-3 py-2 text-left text-xs text-sky-300 transition hover:border-sky-400/40 hover:bg-sky-500/10 cursor-pointer"
-                                                        >
-                                                            <span className="flex min-w-0 items-center gap-2 truncate">
-                                                                <GitPullRequest className="h-4 w-4 shrink-0" />
-                                                                <span className="truncate font-mono text-xs">
-                                                                    {pr.repoSlug}#{pr.prNumber}
+                                                    {child.linkedPrs.map((pr) => {
+                                                        const lc = prLifecycles?.[pr.url];
+                                                        const lcPill = (() => {
+                                                            if (!lc) return null;
+                                                            switch (lc.phase) {
+                                                                case "approved-ready-to-merge":
+                                                                    return <Badge tone="emerald">Approved · Ready to merge</Badge>;
+                                                                case "human-comments":
+                                                                    return (
+                                                                        <Badge tone="amber">
+                                                                            {lc.payload.humanThreadCount || 1} human comment
+                                                                            {(lc.payload.humanThreadCount || 1) === 1 ? "" : "s"}
+                                                                        </Badge>
+                                                                    );
+                                                                case "bot-comments":
+                                                                    return <Badge tone="amber">Bot review feedback</Badge>;
+                                                                case "ci-failed":
+                                                                case "merge-conflict":
+                                                                    return <Badge tone="rose">{lc.phase === "merge-conflict" ? "Merge conflict" : "CI failed"}</Badge>;
+                                                                case "ci-running":
+                                                                    return <Badge tone="cyan">CI running</Badge>;
+                                                                case "ci-infra-flake":
+                                                                    return <Badge tone="amber">CI infra flake</Badge>;
+                                                                case "merged":
+                                                                    return <Badge tone="emerald">Merged</Badge>;
+                                                                default:
+                                                                    return null;
+                                                            }
+                                                        })();
+                                                        return (
+                                                            <button
+                                                                key={pr.url}
+                                                                type="button"
+                                                                onClick={() => openExternalUrl(pr.url)}
+                                                                title={lc?.summary || pr.title || pr.url}
+                                                                className="flex w-full items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-black/20 px-3 py-2 text-left text-xs text-sky-300 transition hover:border-sky-400/40 hover:bg-sky-500/10 cursor-pointer"
+                                                            >
+                                                                <span className="flex min-w-0 items-center gap-2 truncate">
+                                                                    <GitPullRequest className="h-4 w-4 shrink-0" />
+                                                                    <span className="truncate font-mono text-xs">
+                                                                        {pr.repoSlug}#{pr.prNumber}
+                                                                    </span>
                                                                 </span>
-                                                            </span>
-                                                            <Badge tone={pr.state === "completed" || pr.state === "MERGED" ? "emerald" : "cyan"}>
-                                                                {pr.isDraft ? "Draft" : pr.state}
-                                                            </Badge>
-                                                        </button>
-                                                    ))}
+                                                                <span className="flex shrink-0 items-center gap-1.5">
+                                                                    {lcPill}
+                                                                    <Badge tone={pr.state === "completed" || pr.state === "MERGED" ? "emerald" : "cyan"}>
+                                                                        {pr.isDraft ? "Draft" : pr.state}
+                                                                    </Badge>
+                                                                </span>
+                                                            </button>
+                                                        );
+                                                    })}
                                                 </div>
                                             )}
                                         </div>

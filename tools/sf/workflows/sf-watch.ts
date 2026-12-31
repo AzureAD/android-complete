@@ -9,7 +9,8 @@ import {
     type SfConfig,
 } from "../core/config.ts";
 import { runCommand, runOrThrow, type ExecRunner } from "../core/exec.ts";
-import { fetchPrSnapshot, parsePrUrl, resolvePrReviewThread, type PrSnapshot } from "../core/providers.ts";
+import { derivePrLifecycle } from "../core/pr-lifecycle.ts";
+import { fetchPrSnapshot, isLikelyBotAuthor, parsePrUrl, resolvePrReviewThread, type PrSnapshot } from "../core/providers.ts";
 import { RunStore } from "../core/store.ts";
 import { runLocalVerification } from "../core/verify.ts";
 import { commitSnapshot, ensurePrWorktree, inspectDiff } from "../core/worktree.ts";
@@ -29,6 +30,8 @@ import {
 
 export interface SfWatchArgs {
     prUrl: string;
+    featureId?: number | string;
+    pbiId?: number | string;
     repository?: string;
     maxIterations?: number;
     waitForCi?: boolean;
@@ -85,6 +88,8 @@ export const SF_WATCH_META = Object.freeze({
         required: ["prUrl"],
         properties: {
             prUrl: { type: "string", description: "Full GitHub, GHE, or Azure DevOps PR URL." },
+            featureId: { type: ["integer", "string"], description: "Optional ADO Feature ID to associate with this watch run." },
+            pbiId: { type: ["integer", "string"], description: "Optional ADO PBI ID to associate with this watch run." },
             repository: { type: "string", description: "Optional repository alias if not auto-matched from the URL." },
             maxIterations: { type: "integer", description: "Maximum observe/repair iterations (default: 6, max: 10). CI-wait polls do not consume repair iterations." },
             waitForCi: { type: "boolean", description: "Wait deterministically (0 AI credits) when CI build checks are still in progress (default: true)." },
@@ -126,7 +131,10 @@ function buildObserverPrompt(snapshot: PrSnapshot, iteration: number): string {
         : "(no checks reported yet)";
     const threadsText = snapshot.unresolvedThreads.length > 0
         ? snapshot.unresolvedThreads
-            .map((t) => `- [threadId=${t.id}] ${t.author} on ${t.filePath ?? "PR"}${t.line ? `:${t.line}` : ""}: ${t.body}`)
+            .map((t) => {
+                const kind = (t.isBot ?? isLikelyBotAuthor(t.author)) ? "BOT" : "HUMAN";
+                return `- [${kind}] [threadId=${t.id}] ${t.author} on ${t.filePath ?? "PR"}${t.line ? `:${t.line}` : ""}: ${t.body}`;
+            })
             .join("\n")
         : "(none)";
 
@@ -137,9 +145,9 @@ function buildObserverPrompt(snapshot: PrSnapshot, iteration: number): string {
         "",
         "Verdict rules:",
         "- `ready`: all checks passing, no merge conflicts, zero unresolved actionable review threads.",
-        "- `repair`: concrete tactical fix needed in PR code (compile/test/detekt/lint/coverage failure caused by PR code, actionable inline review comment, or merge conflict). Never assign edits to `.pipelines/**`, `.github/workflows/**`, or `detekt*.yml`.",
+        "- `repair`: concrete tactical fix needed in PR code (compile/test/detekt/lint/coverage failure caused by PR code, actionable `[BOT]` or `[HUMAN]` tactical code/test/bug/concurrency/lint review comment, or merge conflict). Never assign edits to `.pipelines/**`, `.github/workflows/**`, or `detekt*.yml`.",
         "- `waiting-for-ci`: checks are still queued/in-progress and there are no actionable failures or unresolved actionable review threads yet.",
-        "- `needs-owner-decision`: reviewer asks for an architectural/product scope change, PR is closed/merged, human approval/policy is the only blocker, OR CI failed solely due to non-PR infra/base-branch issues (for example `Base branch coverage report` failing on a stale target branch or intermittent ADO `TestManagement` REST timeouts with zero PR code errors).",
+        "- `needs-owner-decision`: a `[HUMAN]` reviewer asks a question, raises an architectural/design/product scope concern, or requests a trade-off decision (NEVER guess or edit code for design questions — include a concise suggested reply for the PR owner in `summary`); OR the PR is closed/merged; OR human approval/policy is the only blocker; OR CI failed solely due to non-PR infra/base-branch issues (for example `Base branch coverage report` failing on a stale target branch or intermittent ADO `TestManagement` REST timeouts with zero PR code errors).",
         "",
         `PR: ${snapshot.parsed.url}`,
         `Title: ${snapshot.title}`,
@@ -262,10 +270,42 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
     const resolveThreads = ctx.args.resolveThreads ?? true;
     const guard = new RunawayGuard(1);
 
+    const featureIdStr = ctx.args.featureId !== undefined && String(ctx.args.featureId).trim()
+        ? String(ctx.args.featureId).trim()
+        : null;
+    const pbiIdStr = ctx.args.pbiId !== undefined && String(ctx.args.pbiId).trim()
+        ? String(ctx.args.pbiId).trim()
+        : null;
+
     tracker.update({
         prUrl: parsed.url,
+        featureId: featureIdStr,
+        pbiId: pbiIdStr,
         repo: repo?.alias ?? null,
     });
+
+    const recordLifecycleState = (snap: PrSnapshot, markHandled: boolean) => {
+        if (!store) return;
+        try {
+            const lc = derivePrLifecycle(snap);
+            store.upsertPrLifecycle({
+                prUrl: parsed.url,
+                featureId: featureIdStr,
+                pbiId: pbiIdStr,
+                repo: repo?.alias ?? null,
+                phase: lc.phase,
+                fingerprint: lc.fingerprint,
+                headSha: lc.headSha,
+                summary: lc.summary,
+                payload: lc as unknown as Record<string, unknown>,
+            });
+            if (markHandled) {
+                store.markPrLifecycleHandled(parsed.url, lc.fingerprint);
+            }
+        } catch {
+            // Never fail a healthy watch run on SQLite bookkeeping contention.
+        }
+    };
 
     let lastHeadSha = "";
     let iterations = 0;
@@ -341,6 +381,7 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
             tracker.log(`Iteration ${iter}: verdict=${classification.verdict} (${classification.repairKind}) — ${classification.summary}`);
 
             if (classification.verdict === "ready" || classification.verdict === "needs-owner-decision") {
+                recordLifecycleState(snapshot, true);
                 tracker.update({ status: "completed", summary: classification.summary, metrics: { verdict: classification.verdict, repairsApplied } });
                 return {
                     verdict: classification.verdict,

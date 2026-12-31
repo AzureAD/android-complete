@@ -66,11 +66,20 @@ export interface PrCheckStatus {
     diagnosticExcerpt?: string;
 }
 
+export interface PrApprovalSummary {
+    decision: "approved" | "changes-requested" | "review-required" | "unknown";
+    approvedBy: string[];
+    changesRequestedBy: string[];
+    requiredApprovalsMet: boolean;
+}
+
 export interface PrReviewThread {
     id: string;
     filePath: string | null;
     line: number | null;
     author: string;
+    isBot?: boolean;
+    lastUpdatedAt?: string | null;
     body: string;
     isResolved: boolean;
 }
@@ -87,6 +96,7 @@ export interface PrSnapshot {
     checks: PrCheckStatus[];
     unresolvedThreads: PrReviewThread[];
     changedFiles: string[];
+    approval?: PrApprovalSummary;
 }
 
 export interface PublishPrResult {
@@ -475,6 +485,17 @@ const ADVISORY_BOT_BANNER_PATTERNS = [
     /^##\s*AI review intelligence\b/im,
     /^\*\*Automated PR Review Summary\*\*/im,
 ];
+
+const LIKELY_BOT_AUTHOR_RE =
+    /(?:\[bot\]$|^(?:copilot|github-actions|dependabot|renovate|one build service|authapp pr reviewer|microsoft-github-policy-service)\b|\b(?:build service|pr reviewer|automation bot)\b)/i;
+
+/**
+ * Heuristic check identifying automated reviewer/service accounts vs. human teammates.
+ */
+export function isLikelyBotAuthor(authorName: string, isContainer = false): boolean {
+    if (isContainer) return true;
+    return LIKELY_BOT_AUTHOR_RE.test((authorName || "").trim());
+}
 
 /**
  * Returns true for PR-level automated summary banners (never inline code review comments
@@ -921,6 +942,7 @@ export async function fetchPrSnapshot(
             mergeStatus?: string;
             lastMergeSourceCommit?: { commitId?: string };
             repository?: { id?: string; project?: { id?: string } };
+            reviewers?: Array<{ displayName?: string; uniqueName?: string; vote?: number; isContainer?: boolean }>;
         };
 
         let projectId = pr.repository?.project?.id;
@@ -949,24 +971,36 @@ export async function fetchPrSnapshot(
                     id: number;
                     status?: string;
                     isDeleted?: boolean;
+                    lastUpdatedDate?: string;
                     threadContext?: { filePath?: string; rightFileStart?: { line?: number } };
-                    comments?: Array<{ commentType?: string; content?: string; author?: { displayName?: string } }>;
+                    comments?: Array<{
+                        commentType?: string;
+                        content?: string;
+                        publishedDate?: string;
+                        lastUpdatedDate?: string;
+                        author?: { displayName?: string; isContainer?: boolean };
+                    }>;
                 }>;
             };
             for (const thread of threadPayload.value ?? []) {
                 if (thread.isDeleted) continue;
                 const status = (thread.status ?? "").toLowerCase();
                 if (status !== "active" && status !== "pending") continue;
-                const firstHumanOrBot = (thread.comments ?? []).find((c) => c.commentType !== "system" && c.content?.trim());
+                const nonSystemComments = (thread.comments ?? []).filter((c) => c.commentType !== "system" && c.content?.trim());
+                const firstHumanOrBot = nonSystemComments[0];
                 if (!firstHumanOrBot) continue;
+                const latestComment = nonSystemComments[nonSystemComments.length - 1];
                 const filePath = thread.threadContext?.filePath?.replace(/^\//, "") ?? null;
                 const body = (firstHumanOrBot.content ?? "").slice(0, 1500);
                 if (isAdvisoryBotSummaryThread({ filePath, body })) continue;
+                const authorName = firstHumanOrBot.author?.displayName ?? "reviewer";
                 unresolvedThreads.push({
                     id: String(thread.id),
                     filePath,
                     line: thread.threadContext?.rightFileStart?.line ?? null,
-                    author: firstHumanOrBot.author?.displayName ?? "reviewer",
+                    author: authorName,
+                    isBot: isLikelyBotAuthor(authorName, Boolean(firstHumanOrBot.author?.isContainer)),
+                    lastUpdatedAt: latestComment?.lastUpdatedDate || latestComment?.publishedDate || thread.lastUpdatedDate || null,
                     body,
                     isResolved: false,
                 });
@@ -1019,6 +1053,33 @@ export async function fetchPrSnapshot(
             }),
         );
 
+        const approvedBy: string[] = [];
+        const changesRequestedBy: string[] = [];
+        for (const rev of pr.reviewers ?? []) {
+            if (rev.isContainer) continue;
+            const name = rev.displayName || rev.uniqueName || "reviewer";
+            const vote = typeof rev.vote === "number" ? rev.vote : 0;
+            if (vote >= 5) approvedBy.push(name);
+            else if (vote <= -5) changesRequestedBy.push(name);
+        }
+        const reviewerPolicies = checks.filter((c) =>
+            /^(?:required reviewers|minimum number of reviewers)$/i.test(c.name.trim()),
+        );
+        const requiredApprovalsMet = reviewerPolicies.length > 0
+            ? reviewerPolicies.every((p) => p.status.toLowerCase() === "approved")
+            : approvedBy.length > 0 && changesRequestedBy.length === 0;
+        const approval: PrApprovalSummary = {
+            decision:
+                changesRequestedBy.length > 0
+                    ? "changes-requested"
+                    : requiredApprovalsMet && (approvedBy.length > 0 || reviewerPolicies.length > 0)
+                        ? "approved"
+                        : "review-required",
+            approvedBy,
+            changesRequestedBy,
+            requiredApprovalsMet,
+        };
+
         return {
             parsed,
             title: pr.title ?? "",
@@ -1031,6 +1092,7 @@ export async function fetchPrSnapshot(
             checks,
             unresolvedThreads,
             changedFiles: [],
+            approval,
         };
     }
 
@@ -1044,7 +1106,7 @@ export async function fetchPrSnapshot(
         [
             "pr", "view", String(parsed.prNumber),
             "--repo", `${parsed.hostname}/${parsed.slug}`,
-            "--json", "title,state,isDraft,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup,files",
+            "--json", "title,state,isDraft,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,reviews,statusCheckRollup,files",
         ],
         { env: ghEnv, timeoutMs: 30_000 },
         runner,
@@ -1058,6 +1120,8 @@ export async function fetchPrSnapshot(
         baseRefName: string;
         mergeable: string;
         mergeStateStatus?: string;
+        reviewDecision?: string;
+        reviews?: Array<{ author?: { login?: string }; state?: string }>;
         statusCheckRollup?: Array<{ name?: string; context?: string; status?: string; state?: string; conclusion?: string; detailsUrl?: string }>;
         files?: Array<{ path: string }>;
     };
@@ -1071,7 +1135,7 @@ export async function fetchPrSnapshot(
 
     // Fetch unresolved inline review threads via GraphQL
     const [owner, repoName] = parsed.slug.split("/");
-    const gqlQuery = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50){nodes{id isResolved path line comments(first:3){nodes{author{login} body}}}}}}}`;
+    const gqlQuery = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50){nodes{id isResolved path line comments(last:5){nodes{author{login} body updatedAt}}}}}}}`;
     const gqlRes = await runner(
         "gh",
         [
@@ -1097,7 +1161,7 @@ export async function fetchPrSnapshot(
                                 isResolved: boolean;
                                 path: string | null;
                                 line: number | null;
-                                comments?: { nodes?: Array<{ author?: { login?: string }; body?: string }> };
+                                comments?: { nodes?: Array<{ author?: { login?: string }; body?: string; updatedAt?: string }> };
                             }>;
                         };
                     };
@@ -1106,18 +1170,47 @@ export async function fetchPrSnapshot(
         };
         for (const node of gql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []) {
             if (node.isResolved) continue;
-            const first = node.comments?.nodes?.[0];
+            const nodes = node.comments?.nodes ?? [];
+            const first = nodes[0];
             if (!first?.body?.trim()) continue;
+            const latest = nodes[nodes.length - 1];
+            const authorLogin = first.author?.login ?? "reviewer";
             unresolvedThreads.push({
                 id: node.id,
                 filePath: node.path,
                 line: node.line,
-                author: first.author?.login ?? "reviewer",
+                author: authorLogin,
+                isBot: isLikelyBotAuthor(authorLogin),
+                lastUpdatedAt: latest?.updatedAt ?? null,
                 body: first.body.slice(0, 1500),
                 isResolved: false,
             });
         }
     }
+
+    const latestReviewByUser = new Map<string, string>();
+    for (const r of pr.reviews ?? []) {
+        const login = r.author?.login?.trim();
+        const st = (r.state ?? "").toUpperCase();
+        if (!login || (st !== "APPROVED" && st !== "CHANGES_REQUESTED" && st !== "DISMISSED")) continue;
+        latestReviewByUser.set(login, st);
+    }
+    const ghApprovedBy = [...latestReviewByUser.entries()].filter(([, st]) => st === "APPROVED").map(([u]) => u);
+    const ghChangesRequestedBy = [...latestReviewByUser.entries()].filter(([, st]) => st === "CHANGES_REQUESTED").map(([u]) => u);
+    const rd = (pr.reviewDecision ?? "").toUpperCase();
+    const ghApproval: PrApprovalSummary = {
+        decision:
+            rd === "CHANGES_REQUESTED" || ghChangesRequestedBy.length > 0
+                ? "changes-requested"
+                : rd === "APPROVED" || (rd === "" && ghApprovedBy.length > 0 && ghChangesRequestedBy.length === 0)
+                    ? "approved"
+                    : rd === "REVIEW_REQUIRED"
+                        ? "review-required"
+                        : "unknown",
+        approvedBy: ghApprovedBy,
+        changesRequestedBy: ghChangesRequestedBy,
+        requiredApprovalsMet: rd === "APPROVED" || (rd === "" && ghApprovedBy.length > 0 && ghChangesRequestedBy.length === 0),
+    };
 
     return {
         parsed,
@@ -1131,6 +1224,7 @@ export async function fetchPrSnapshot(
         checks,
         unresolvedThreads,
         changedFiles: (pr.files ?? []).map((f) => f.path),
+        approval: ghApproval,
     };
 }
 

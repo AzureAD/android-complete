@@ -19,7 +19,7 @@ Lightweight, Dynamic-Workflow-native Software Factory for Android Auth (`common`
 
 | Command | Dynamic Workflow | Purpose |
 |---|---|---|
-| `/sf <feature-id>` | *(coordinator)* | Inspect live ADO Feature + linked Design PR + child PBIs + code PRs (zero-lock teammate handoff) and drive the next workflow. |
+| `/sf <feature-id>` | *(coordinator)* | Inspect live ADO Feature + linked Design PR + child PBIs + code PRs (zero-lock teammate handoff) and drive the next workflow. Add `autopilot` (`/sf <id> autopilot`) to attach a native session automation calling `sf_feature_pulse` for full PR-to-next-PBI lifecycle tracking (`autopilot off` to stop). |
 | `/sf-design` | `sf-design` | Research repos -> write plain `design.md` + `review-brief.md` -> independent review with surgical edits -> open `AuthLibrariesApiReview` PR linked on the ADO Feature. |
 | `/sf-plan` | `sf-plan` | Read *any* design (file, `AuthLibrariesApiReview` PR, or ADO Feature) -> vertical PBI slicing + deterministic DAG validation -> independent review -> gated ADO child PBI creation. |
 | `/sf-code` | `sf-code` | Implement a PBI, bug fix, or spec in `.factory/worktrees/<repo>/...`, run local Gradle verification first, pass independent review, and open a PR (or pause / stay `local-only`). |
@@ -50,10 +50,10 @@ node tools\sf\cli.ts clean-worktrees --force    # remove managed worktrees
 
 **Dashboard highlights:**
 - **Home Overview:** Runs needing attention, unblocked Ready-to-Code PBIs with 1-click `/sf-code` copy, active PRs, and recent local runs.
-- **Unified Features:** Merges live ADO features (tagged `software-factory` under `Engineering\Auth Client`) and local runs by `AB#` ID, with `Active | Local | All | Done` filters and inline `AB#` pinning.
+- **Unified Features:** Merges live ADO features (tagged `software-factory` under `Engineering\Auth Client`) and local runs by `AB#` ID, with `Mine | Team | Local | Done` filters, live PR lifecycle pills (`Approved · Ready to merge`, `human comments`, `CI running`, `Merged`), and inline `AB#` pinning.
 - **Stage Explorers:** Sticky-TOC Design reader, interactive SVG Plan Dependency DAG, collapsible Code Diff viewer, independent Review Rounds, and split-pane **Agent Transcripts** with per-specialist AI credit attribution.
 - **Read-Only Ask Copilot Q&A:** Docked Q&A drawer scoped to the active feature, run, PBI, or review round.
-- **Desktop features:** Frameless Dark Slate & Soft Light themes, Focus Reader mode (`[`), resizable split panes, native OS run notifications, and **Open in VS Code / Artifacts Folder** buttons.
+- **Desktop features:** Frameless Dark Slate & Soft Light themes, Focus Reader mode (`[`), resizable split panes, 0-credit background PR lifecycle polling + native OS notifications (human comments, approval ready to merge, merged PRs), and **Open in VS Code / Artifacts Folder** buttons.
 
 ## Configuration, Area Paths & Role-Pinned Models
 

@@ -122,6 +122,65 @@ interface RawQaRow {
     completed_at: string | null;
 }
 
+export interface PrLifecycleRecord {
+    prUrl: string;
+    featureId: string | null;
+    pbiId: string | null;
+    repo: string | null;
+    phase: string;
+    fingerprint: string;
+    lastHandledFingerprint: string | null;
+    lastNotifiedPhase: string | null;
+    lastNotifiedHeadSha: string | null;
+    headSha: string | null;
+    summary: string | null;
+    payload: Record<string, unknown>;
+    updatedAt: string;
+}
+
+interface RawPrLifecycleRow {
+    pr_url: string;
+    feature_id: string | null;
+    pbi_id: string | null;
+    repo: string | null;
+    phase: string;
+    fingerprint: string;
+    last_handled_fingerprint: string | null;
+    last_notified_phase: string | null;
+    last_notified_head_sha: string | null;
+    head_sha: string | null;
+    summary: string | null;
+    payload_json: string;
+    updated_at: string;
+}
+
+function toPrLifecycleRecord(row: RawPrLifecycleRow): PrLifecycleRecord {
+    let payload: Record<string, unknown> = {};
+    try {
+        const parsed = JSON.parse(row.payload_json) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            payload = parsed as Record<string, unknown>;
+        }
+    } catch {
+        // keep empty
+    }
+    return {
+        prUrl: row.pr_url,
+        featureId: row.feature_id,
+        pbiId: row.pbi_id,
+        repo: row.repo,
+        phase: row.phase,
+        fingerprint: row.fingerprint,
+        lastHandledFingerprint: row.last_handled_fingerprint,
+        lastNotifiedPhase: row.last_notified_phase,
+        lastNotifiedHeadSha: row.last_notified_head_sha,
+        headSha: row.head_sha,
+        summary: row.summary,
+        payload,
+        updatedAt: row.updated_at,
+    };
+}
+
 interface RawEventRow {
     id: number;
     run_id: string;
@@ -259,6 +318,23 @@ export class RunStore {
                 payload_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS pr_lifecycle (
+                pr_url TEXT PRIMARY KEY,
+                feature_id TEXT,
+                pbi_id TEXT,
+                repo TEXT,
+                phase TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                last_handled_fingerprint TEXT,
+                last_notified_phase TEXT,
+                last_notified_head_sha TEXT,
+                head_sha TEXT,
+                summary TEXT,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pr_lifecycle_feature ON pr_lifecycle(feature_id, updated_at DESC);
         `);
 
         // Migrate existing sf.sqlite databases cleanly.
@@ -523,6 +599,87 @@ export class RunStore {
     listPinnedFeatureIds(): number[] {
         const rows = this.db.prepare("SELECT feature_id FROM feature_cache WHERE pinned = 1").all() as Array<{ feature_id: number }>;
         return rows.map((r) => r.feature_id);
+    }
+
+    getPrLifecycle(prUrl: string): PrLifecycleRecord | null {
+        const row = this.db.prepare("SELECT * FROM pr_lifecycle WHERE pr_url = ?").get(prUrl) as RawPrLifecycleRow | undefined;
+        return row ? toPrLifecycleRecord(row) : null;
+    }
+
+    listPrLifecycles(featureId?: string | number | null, limit = 100): PrLifecycleRecord[] {
+        const bounded = Math.max(1, Math.min(limit, 250));
+        if (featureId !== undefined && featureId !== null && String(featureId).trim()) {
+            const rows = this.db.prepare(
+                "SELECT * FROM pr_lifecycle WHERE feature_id = ? ORDER BY updated_at DESC LIMIT ?",
+            ).all(String(featureId).trim(), bounded) as unknown as RawPrLifecycleRow[];
+            return rows.map(toPrLifecycleRecord);
+        }
+        const rows = this.db.prepare(
+            "SELECT * FROM pr_lifecycle ORDER BY updated_at DESC LIMIT ?",
+        ).all(bounded) as unknown as RawPrLifecycleRow[];
+        return rows.map(toPrLifecycleRecord);
+    }
+
+    upsertPrLifecycle(input: {
+        prUrl: string;
+        featureId?: string | null;
+        pbiId?: string | null;
+        repo?: string | null;
+        phase: string;
+        fingerprint: string;
+        headSha?: string | null;
+        summary?: string | null;
+        payload: Record<string, unknown>;
+    }): PrLifecycleRecord {
+        const now = new Date().toISOString();
+        const existing = this.getPrLifecycle(input.prUrl);
+        this.db.prepare(`
+            INSERT INTO pr_lifecycle (
+                pr_url, feature_id, pbi_id, repo, phase, fingerprint,
+                last_handled_fingerprint, last_notified_phase, last_notified_head_sha,
+                head_sha, summary, payload_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(pr_url) DO UPDATE SET
+                feature_id = COALESCE(excluded.feature_id, pr_lifecycle.feature_id),
+                pbi_id = COALESCE(excluded.pbi_id, pr_lifecycle.pbi_id),
+                repo = COALESCE(excluded.repo, pr_lifecycle.repo),
+                phase = excluded.phase,
+                fingerprint = excluded.fingerprint,
+                head_sha = excluded.head_sha,
+                summary = excluded.summary,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at
+        `).run(
+            input.prUrl,
+            input.featureId ?? existing?.featureId ?? null,
+            input.pbiId ?? existing?.pbiId ?? null,
+            input.repo ?? existing?.repo ?? null,
+            input.phase,
+            input.fingerprint,
+            existing?.lastHandledFingerprint ?? null,
+            existing?.lastNotifiedPhase ?? null,
+            existing?.lastNotifiedHeadSha ?? null,
+            input.headSha ?? null,
+            input.summary ?? null,
+            JSON.stringify(input.payload),
+            now,
+        );
+        return this.getPrLifecycle(input.prUrl)!;
+    }
+
+    markPrLifecycleHandled(prUrl: string, fingerprint?: string): void {
+        const existing = this.getPrLifecycle(prUrl);
+        if (!existing) return;
+        const fp = fingerprint || existing.fingerprint;
+        this.db.prepare(
+            "UPDATE pr_lifecycle SET last_handled_fingerprint = ?, updated_at = ? WHERE pr_url = ?",
+        ).run(fp, new Date().toISOString(), prUrl);
+    }
+
+    markPrLifecycleNotified(prUrl: string, phase: string, headSha?: string | null): void {
+        this.db.prepare(
+            "UPDATE pr_lifecycle SET last_notified_phase = ?, last_notified_head_sha = ?, updated_at = ? WHERE pr_url = ?",
+        ).run(phase, headSha ?? null, new Date().toISOString(), prUrl);
     }
 
     close(): void {

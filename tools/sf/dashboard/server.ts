@@ -10,7 +10,9 @@ import { getCachedAdoUser, listTaggedFeatureIdsRest, type AdoUserIdentity, type 
 import { loadConfig, type SfConfig } from "../core/config.ts";
 import { runCommand, type ExecRunner } from "../core/exec.ts";
 import { inspectFeatureLive, inspectFeaturesBatchLive, type FeatureLiveState } from "../core/feature-state.ts";
-import { RunStore, type RunRecord, type RunStatus, type WorkflowKind } from "../core/store.ts";
+import { derivePrLifecycle } from "../core/pr-lifecycle.ts";
+import { fetchPrSnapshot } from "../core/providers.ts";
+import { RunStore, type PrLifecycleRecord, type RunRecord, type RunStatus, type WorkflowKind } from "../core/store.ts";
 import { extractLineageRunIds } from "../workflows/helpers.ts";
 import { DashboardQaService, type QaPinnedContext } from "./qa.ts";
 import {
@@ -62,6 +64,8 @@ export interface DashboardServerDeps {
     fetchFn?: FetchLike;
     inspectFeatureLiveFn?: typeof inspectFeatureLive;
     listTaggedFeatureIdsFn?: typeof listTaggedFeatureIdsRest;
+    fetchPrSnapshotFn?: typeof fetchPrSnapshot;
+    prPollIntervalMs?: number;
     sessionStateRoot?: string;
 }
 
@@ -630,6 +634,7 @@ export async function startDashboardServer(
     const runner = deps.runner ?? runCommand;
     const inspectFeatureLiveFn = deps.inspectFeatureLiveFn ?? inspectFeatureLive;
     const listTaggedFeatureIdsFn = deps.listTaggedFeatureIdsFn ?? listTaggedFeatureIdsRest;
+    const fetchPrSnapshotFn = deps.fetchPrSnapshotFn ?? fetchPrSnapshot;
 
     const sseClients = new Set<http.ServerResponse>();
     const pinnedFeatureIds = new Set<number>(store.listPinnedFeatureIds());
@@ -847,6 +852,116 @@ export async function startDashboardServer(
         }
     }, 25_000);
     heartbeatTimer.unref();
+
+    // Zero-credit background PR lifecycle poller: detects new human comments, CI failures,
+    // reviewer approvals ready for merge, and merged PRs without spending any AI credits.
+    const NOTIFY_PHASES = new Set([
+        "human-comments",
+        "ci-failed",
+        "merge-conflict",
+        "approved-ready-to-merge",
+        "merged",
+    ]);
+    let inFlightPrPoll: Promise<Array<{ prUrl: string; featureId: string | null; phase: string; previousPhase: string | null; summary: string }>> | null = null;
+
+    async function pollPrLifecyclesNow(
+        filterFeatureId?: string,
+    ): Promise<Array<{ prUrl: string; featureId: string | null; phase: string; previousPhase: string | null; summary: string }>> {
+        if (closed) return [];
+        if (inFlightPrPoll && !filterFeatureId) return inFlightPrPoll;
+
+        const runPoll = async () => {
+            const targets = new Map<string, { featureId: string | null; pbiId: string | null; repo: string | null }>();
+            const cachedFeatures = featureCache?.features ?? [];
+            for (const f of cachedFeatures) {
+                const fid = String(f.featureId);
+                if (filterFeatureId && fid !== filterFeatureId) continue;
+                for (const child of f.children) {
+                    for (const pr of child.linkedPrs) {
+                        const st = (pr.state || "").toLowerCase();
+                        if (st === "open" || st === "active") {
+                            targets.set(pr.url, { featureId: fid, pbiId: String(child.id), repo: child.repository });
+                        }
+                    }
+                }
+            }
+            for (const row of store.listPrLifecycles(filterFeatureId, 50)) {
+                if (row.phase !== "merged" && row.phase !== "closed" && !targets.has(row.prUrl)) {
+                    targets.set(row.prUrl, { featureId: row.featureId, pbiId: row.pbiId, repo: row.repo });
+                }
+            }
+
+            const entries = [...targets.entries()].slice(0, 15);
+            const transitions: Array<{ prUrl: string; featureId: string | null; phase: string; previousPhase: string | null; summary: string }> = [];
+
+            await Promise.all(
+                entries.map(async ([prUrl, meta]) => {
+                    if (closed) return;
+                    try {
+                        const prev = store.getPrLifecycle(prUrl);
+                        const snap = await fetchPrSnapshotFn(config, prUrl, runner);
+                        if (closed) return;
+                        const lc = derivePrLifecycle(snap);
+                        store.upsertPrLifecycle({
+                            prUrl,
+                            featureId: meta.featureId,
+                            pbiId: meta.pbiId,
+                            repo: meta.repo,
+                            phase: lc.phase,
+                            fingerprint: lc.fingerprint,
+                            headSha: lc.headSha,
+                            summary: lc.summary,
+                            payload: lc as unknown as Record<string, unknown>,
+                        });
+                        const changed = !prev || prev.fingerprint !== lc.fingerprint;
+                        if (changed && NOTIFY_PHASES.has(lc.phase)) {
+                            const transition = {
+                                prUrl,
+                                featureId: meta.featureId,
+                                pbiId: meta.pbiId,
+                                repo: meta.repo,
+                                phase: lc.phase,
+                                previousPhase: prev?.phase ?? null,
+                                summary: lc.summary,
+                                prNumber: lc.prNumber,
+                                title: lc.title,
+                                approvedBy: lc.approvedBy,
+                                humanAuthors: lc.humanAuthors,
+                            };
+                            transitions.push(transition);
+                            broadcastSse("pr-lifecycle", transition);
+                        }
+                    } catch {
+                        // Best-effort per PR; keep polling other PRs.
+                    }
+                }),
+            );
+            return transitions;
+        };
+
+        const p = runPoll();
+        if (!filterFeatureId) {
+            inFlightPrPoll = p;
+            p.finally(() => {
+                if (inFlightPrPoll === p) inFlightPrPoll = null;
+            });
+        }
+        return p;
+    }
+
+    const envPollMs = Number(process.env.SF_PR_POLL_INTERVAL_MS);
+    const prPollIntervalMs = deps.prPollIntervalMs !== undefined
+        ? deps.prPollIntervalMs
+        : ownsStore
+            ? (Number.isFinite(envPollMs) && envPollMs >= 0 ? envPollMs : 5 * 60_000)
+            : 0;
+    let prLifecycleTimer: ReturnType<typeof setInterval> | null = null;
+    if (prPollIntervalMs > 0) {
+        prLifecycleTimer = setInterval(() => {
+            if (!closed) void pollPrLifecyclesNow();
+        }, Math.max(5_000, prPollIntervalMs));
+        prLifecycleTimer.unref();
+    }
 
     const server = http.createServer(async (req, res) => {
         try {
@@ -1108,6 +1223,15 @@ export async function startDashboardServer(
                 return;
             }
 
+            if (pathname === "/api/lifecycle") {
+                const featureId = parsedUrl.searchParams.get("featureId") || undefined;
+                const refresh = parsedUrl.searchParams.get("refresh") === "1";
+                const transitions = refresh ? await pollPrLifecyclesNow(featureId) : [];
+                const lifecycles: PrLifecycleRecord[] = store.listPrLifecycles(featureId, 100);
+                sendJson(res, 200, { lifecycles, transitions });
+                return;
+            }
+
             if (pathname === "/api/worktrees") {
                 const worktrees = await listManagedWorktrees(config, runner);
                 sendJson(res, 200, { worktreesDir: config.worktreesDir, worktrees });
@@ -1164,6 +1288,10 @@ export async function startDashboardServer(
             }
             clearInterval(pollTimer);
             clearInterval(heartbeatTimer);
+            if (prLifecycleTimer) {
+                clearInterval(prLifecycleTimer);
+                prLifecycleTimer = null;
+            }
             for (const client of sseClients) {
                 try {
                     client.end();

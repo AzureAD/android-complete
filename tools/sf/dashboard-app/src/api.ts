@@ -8,6 +8,7 @@ import type {
     FeaturesResponse,
     HealthResponse,
     ManagedWorktreeSummary,
+    PrLifecycleItem,
     QaMessageEntry,
     QaPinnedContext,
     RunDetailResponse,
@@ -64,6 +65,16 @@ export function getAnalytics(): Promise<WorkspaceAnalytics> {
 
 export function getWorktrees(): Promise<{ worktreesDir: string; worktrees: ManagedWorktreeSummary[] }> {
     return fetchJson("/api/worktrees");
+}
+
+export function getPrLifecycles(opts: { featureId?: number; refresh?: boolean } = {}): Promise<{
+    lifecycles: PrLifecycleItem[];
+}> {
+    const params = new URLSearchParams();
+    if (opts.featureId) params.set("featureId", String(opts.featureId));
+    if (opts.refresh) params.set("refresh", "1");
+    const qs = params.toString();
+    return fetchJson(`/api/lifecycle${qs ? `?${qs}` : ""}`);
 }
 
 export function getQaEntries(scopeKey: string): Promise<{ scopeKey: string; entries: QaMessageEntry[] }> {
