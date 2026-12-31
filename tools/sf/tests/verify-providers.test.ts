@@ -209,6 +209,7 @@ describe("providers helpers", () => {
         assert.equal(stripHtml("<p>Hello<br/>World</p><script"), "Hello\nWorld");
         assert.equal(stripHtml("&amp;lt;b&amp;gt;safe&amp;lt;/b&amp;gt;"), "&lt;b&gt;safe&lt;/b&gt;");
         assert.equal(stripHtml("<li>One &amp; Two</li><li>Three&nbsp;Four</li>"), "- One & Two\n- Three Four");
+        assert.equal(stripHtml("if a < b and c > d"), "if a < b and c > d");
     });
 });
 

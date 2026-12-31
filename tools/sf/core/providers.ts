@@ -173,24 +173,51 @@ const HTML_ENTITY_MAP: Readonly<Record<string, string>> = Object.freeze({
 });
 
 /**
- * Convert ADO HTML work-item descriptions to plain text without incomplete tag stripping
- * or double-unescaping HTML entities.
+ * Convert ADO HTML work-item descriptions to plain text using a linear character-by-character
+ * tag scanner (zero tag-stripping regexes) and single-pass HTML entity decoding.
  */
 export function stripHtml(html: string): string {
-    let text = String(html ?? "")
-        .replace(/<br\s*\/?>/gi, "\n")
-        .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
-        .replace(/<li[^>]*>/gi, "- ");
+    const src = String(html ?? "");
+    const parts: string[] = [];
+    let i = 0;
 
-    // Repeatedly strip innermost HTML tags until fixed point so nested constructs like `<<script>script>` cannot survive.
-    let prev: string;
-    do {
-        prev = text;
-        text = text.replace(/<[^<>]*>/g, "").replace(/<\/?[a-zA-Z!][^>]*$/g, "");
-    } while (text !== prev);
+    while (i < src.length) {
+        if (src[i] === "<" && i + 1 < src.length && /[a-zA-Z/!?<]/.test(src[i + 1])) {
+            let depth = 1;
+            let j = i + 1;
+            while (j < src.length && depth > 0) {
+                if (src[j] === "<") depth++;
+                else if (src[j] === ">") depth--;
+                j++;
+            }
+            if (depth === 0) {
+                const rawTag = src.slice(i + 1, j - 1).trim();
+                const tagName = rawTag.replace(/\s.*$/, "").replace(/\/$/, "").toLowerCase();
+                if (
+                    tagName === "br" ||
+                    tagName === "/p" ||
+                    tagName === "/div" ||
+                    tagName === "/li" ||
+                    tagName === "/tr" ||
+                    /^\/h[1-6]$/.test(tagName)
+                ) {
+                    parts.push("\n");
+                } else if (tagName === "li") {
+                    parts.push("- ");
+                }
+                i = j;
+                continue;
+            }
+            // Unclosed tag fragment (e.g., trailing `<script`) — stop scanning safely.
+            break;
+        }
+        parts.push(src[i]);
+        i++;
+    }
 
     // Single-pass entity decode prevents double-unescaping (e.g., `&amp;lt;` -> `&lt;`, never `<`).
-    return text
+    return parts
+        .join("")
         .replace(/&(?:nbsp|lt|gt|quot|#39|amp);/gi, (match) => HTML_ENTITY_MAP[match.toLowerCase()] ?? match)
         .replace(/\n{3,}/g, "\n\n")
         .trim();
