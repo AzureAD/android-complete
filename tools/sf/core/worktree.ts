@@ -199,12 +199,14 @@ export async function ensureWorktree(options: {
     repoRoot: string;
     worktreesDir: string;
     branch: string;
+    baseBranch?: string;
     worktreeSlug?: string;
     fetchRemote?: boolean;
     runner?: ExecRunner;
 }): Promise<WorktreeInfo> {
     const runner = options.runner ?? runCommand;
     const { repo, repoRoot, branch } = options;
+    const effectiveBaseBranch = options.baseBranch?.trim() || repo.baseBranch;
     if (!existsSync(repoRoot)) {
         throw new Error(`Repository checkout not found at ${repoRoot}.`);
     }
@@ -215,7 +217,7 @@ export async function ensureWorktree(options: {
 
     const { baseRef, baseSha } = await resolveStartRef(
         repoRoot,
-        repo.baseBranch,
+        effectiveBaseBranch,
         options.fetchRemote ?? true,
         runner,
     );
@@ -303,23 +305,25 @@ export async function ensurePrWorktree(options: {
     repoRoot: string;
     worktreesDir: string;
     headBranch: string;
+    baseBranch?: string;
     prNumber: number;
     runner?: ExecRunner;
 }): Promise<WorktreeInfo> {
     const runner = options.runner ?? runCommand;
     const { repo, repoRoot, headBranch, prNumber } = options;
+    const effectiveBaseBranch = options.baseBranch?.trim() || repo.baseBranch;
     if (!existsSync(repoRoot)) {
         throw new Error(`Repository checkout not found at ${repoRoot}.`);
     }
 
-    await gitOrThrow(repoRoot, ["fetch", "origin", headBranch, repo.baseBranch, "--quiet"], runner);
-    const baseShaRes = await git(repoRoot, ["rev-parse", "--verify", "--quiet", `origin/${repo.baseBranch}`], runner);
+    await gitOrThrow(repoRoot, ["fetch", "origin", headBranch, effectiveBaseBranch, "--quiet"], runner);
+    const baseShaRes = await git(repoRoot, ["rev-parse", "--verify", "--quiet", `origin/${effectiveBaseBranch}`], runner);
     const baseTipSha = baseShaRes.exitCode === 0 && baseShaRes.stdout.trim() ? baseShaRes.stdout.trim() : "HEAD";
     // Compute merge-base so upstream commits on origin/<baseBranch> after PR creation
     // never show up as PR edits or trigger false-positive protected-path blocks.
     const baseSha = await resolveMergeBase(
         repoRoot,
-        `origin/${repo.baseBranch}`,
+        `origin/${effectiveBaseBranch}`,
         `origin/${headBranch}`,
         baseTipSha,
         runner,
@@ -341,7 +345,7 @@ export async function ensurePrWorktree(options: {
             repoRoot,
             worktreePath,
             branch: headBranch,
-            baseRef: `origin/${repo.baseBranch}`,
+            baseRef: `origin/${effectiveBaseBranch}`,
             baseSha,
             reused: true,
         };
@@ -358,7 +362,7 @@ export async function ensurePrWorktree(options: {
                 repoRoot,
                 worktreePath: sameBranch.path,
                 branch: headBranch,
-                baseRef: `origin/${repo.baseBranch}`,
+                baseRef: `origin/${effectiveBaseBranch}`,
                 baseSha,
                 reused: true,
             };
@@ -373,7 +377,7 @@ export async function ensurePrWorktree(options: {
             repoRoot,
             worktreePath,
             branch: localBranch,
-            baseRef: `origin/${repo.baseBranch}`,
+            baseRef: `origin/${effectiveBaseBranch}`,
             baseSha,
             reused: false,
         };
@@ -391,7 +395,7 @@ export async function ensurePrWorktree(options: {
         repoRoot,
         worktreePath,
         branch: headBranch,
-        baseRef: `origin/${repo.baseBranch}`,
+        baseRef: `origin/${effectiveBaseBranch}`,
         baseSha,
         reused: false,
     };
@@ -578,6 +582,120 @@ export async function commitSnapshot(
     const sha = (await gitOrThrow(worktreePath, ["rev-parse", "HEAD"], runner, retryDelays)).stdout.trim();
 
     return { committed: true, sha, changedFiles: finalStaged };
+}
+
+export interface RebaseStackedResult {
+    status: "rebased" | "conflict";
+    worktreePath: string;
+    branch: string;
+    headSha: string;
+    newBaseSha: string;
+    oldBaseSha: string;
+    conflictFiles: string[];
+    diagnostics: string;
+}
+
+/**
+ * Squash-merge-safe rebase of a stacked child PR branch onto `origin/<newBaseBranch>` inside
+ * an isolated worktree using `git rebase --onto origin/<newBaseBranch> <oldBaseCommit> HEAD`.
+ * Replays only the child PR's own commits so squash-merging the parent PR never produces duplicate commits.
+ * Aborts cleanly on conflict and reports the conflicting files so the caller can escalate or resolve safely.
+ */
+export async function rebaseStackedPrBranch(options: {
+    repo: RepoConfig;
+    repoRoot: string;
+    worktreesDir: string;
+    headBranch: string;
+    oldBaseBranch: string;
+    newBaseBranch: string;
+    oldBaseSha?: string;
+    prNumber: number;
+    runner?: ExecRunner;
+}): Promise<RebaseStackedResult> {
+    const runner = options.runner ?? runCommand;
+    const { repo, repoRoot, worktreesDir, headBranch, oldBaseBranch, newBaseBranch, prNumber } = options;
+
+    // Fetch target + head branches; fetch oldBaseBranch best-effort (may already be deleted after PR merge!).
+    await gitOrThrow(repoRoot, ["fetch", "origin", headBranch, newBaseBranch, "--quiet"], runner);
+    if (oldBaseBranch && oldBaseBranch !== newBaseBranch) {
+        await git(repoRoot, ["fetch", "origin", oldBaseBranch, "--quiet"], runner);
+    }
+
+    const wt = await ensurePrWorktree({
+        repo,
+        repoRoot,
+        worktreesDir,
+        headBranch,
+        baseBranch: newBaseBranch,
+        prNumber,
+        runner,
+    });
+
+    const newBaseSha = (await gitOrThrow(wt.worktreePath, ["rev-parse", `origin/${newBaseBranch}`], runner)).stdout.trim();
+
+    // Determine exact fork point of the child branch off the old parent branch so squash-merge
+    // commits from parent PR are NOT replayed.
+    let oldBaseCommit = "";
+    if (options.oldBaseSha?.trim()) {
+        const valid = await git(wt.worktreePath, ["cat-file", "-e", `${options.oldBaseSha.trim()}^{commit}`], runner);
+        if (valid.exitCode === 0) {
+            const mb = await git(wt.worktreePath, ["merge-base", options.oldBaseSha.trim(), "HEAD"], runner);
+            if (mb.exitCode === 0 && mb.stdout.trim()) oldBaseCommit = mb.stdout.trim();
+        }
+    }
+    if (!oldBaseCommit && oldBaseBranch) {
+        for (const candidate of [`origin/${oldBaseBranch}`, oldBaseBranch]) {
+            const check = await git(wt.worktreePath, ["rev-parse", "--verify", "--quiet", candidate], runner);
+            if (check.exitCode === 0 && check.stdout.trim()) {
+                const mb = await git(wt.worktreePath, ["merge-base", candidate, "HEAD"], runner);
+                if (mb.exitCode === 0 && mb.stdout.trim()) {
+                    oldBaseCommit = mb.stdout.trim();
+                    break;
+                }
+            }
+        }
+    }
+    if (!oldBaseCommit) {
+        oldBaseCommit = await resolveMergeBase(wt.worktreePath, newBaseSha, "HEAD", newBaseSha, runner);
+    }
+
+    const rebaseRes = await git(
+        wt.worktreePath,
+        ["rebase", "--onto", newBaseSha, oldBaseCommit, "HEAD"],
+        runner,
+    );
+
+    if (rebaseRes.exitCode !== 0) {
+        const unmerged = await git(wt.worktreePath, ["diff", "--name-only", "--diff-filter=U"], runner);
+        const conflictFiles = unmerged.stdout
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+        await git(wt.worktreePath, ["rebase", "--abort"], runner);
+        const headSha = (await gitOrThrow(wt.worktreePath, ["rev-parse", "HEAD"], runner)).stdout.trim();
+        return {
+            status: "conflict",
+            worktreePath: wt.worktreePath,
+            branch: wt.branch,
+            headSha,
+            newBaseSha,
+            oldBaseSha: oldBaseCommit,
+            conflictFiles,
+            diagnostics: `${rebaseRes.stdout}\n${rebaseRes.stderr}`.trim().slice(-2000),
+        };
+    }
+
+    const headSha = (await gitOrThrow(wt.worktreePath, ["rev-parse", "HEAD"], runner)).stdout.trim();
+    return {
+        status: "rebased",
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        headSha,
+        newBaseSha,
+        oldBaseSha: oldBaseCommit,
+        conflictFiles: [],
+        diagnostics: "",
+    };
 }
 
 export async function removeWorktree(

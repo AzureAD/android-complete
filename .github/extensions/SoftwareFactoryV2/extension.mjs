@@ -25,6 +25,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
     const { loadConfig } = await import("../../../tools/sf/core/config.ts");
     const { inspectFeatureLive } = await import("../../../tools/sf/core/feature-state.ts");
     const { evaluateFeaturePulse } = await import("../../../tools/sf/core/pr-lifecycle.ts");
+    const { executeRestackPr } = await import("../../../tools/sf/core/pr-stack.ts");
     const { RunStore } = await import("../../../tools/sf/core/store.ts");
     const { readWorkflowRunTerminalState } = await import("../../../tools/sf/dashboard/transcripts.ts");
     const { SF_DESIGN_META, runSfDesign } = await import("../../../tools/sf/workflows/sf-design.ts");
@@ -64,24 +65,27 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
     const commands = [
         {
             name: "sf",
-            description: "Inspect live ADO Feature state, continue the next workflow, or enable full-lifecycle PR + next-PBI Autopilot (`/sf <featureId> autopilot`).",
+            description: "Inspect live ADO Feature state, build stacked PRs (`/sf <id> stack`), restack (`/sf <id> restack`), or run full-lifecycle Autopilot (`/sf <id> autopilot [--stack]`).",
             handler: async (context) => {
                 await session.send({
                     prompt:
                         `The user invoked /sf with arguments:\n${context.args || "(none)"}\n\n` +
                         "Determine intent from the arguments:\n" +
-                        "1. If the user asked for **`autopilot off`** / stop autopilot: clear this session's automation via `save_session_automation({ clear: true })` and confirm.\n" +
-                        "2. If the user asked for **`autopilot`** (e.g., `/sf 3774178 autopilot`): first call `sf_feature_pulse` for that `featureId`, then attach a native Copilot App session automation via `save_session_automation` " +
+                        "1. **`autopilot off`** / stop autopilot: clear this session's automation via `save_session_automation({ clear: true })` and confirm.\n" +
+                        "2. **`restack`** (e.g., `/sf 3774178 restack`): call `sf_feature_pulse({ featureId })`, inspect `stackPlan.restackCandidates`, and call `sf_restack_pr` on each stacked PR (rebasing onto parent or default base, running local verification, pushing `--force-with-lease`, and retargeting + marking Ready when targeting the default base).\n" +
+                        "3. **`stack`** (e.g., `/sf 3774178 stack`): call `sf_feature_pulse({ featureId, stackMode: true })` to enable stacked-PR mode for this feature. Launch `sf-code` for the next `stackPlan.stackReadyPbis` item passing `baseBranch`, `stackedOnPrUrl`, `stackedOnPbiId`, `stackPosition`, `stackTotal`, and `publishMode: \"draft\"` (stacking same-repo linear PBIs including pre-mortem Draft PRs, while leaving cross-repo deps for merge). Offer to turn on `/sf <featureId> autopilot --stack` so subsequent layers and post-merge restacking happen automatically.\n" +
+                        "4. **`autopilot`** (e.g., `/sf 3774178 autopilot` or `/sf 3774178 autopilot --stack`): call `sf_feature_pulse({ featureId, ...(stackRequested ? { stackMode: true } : {}) })`, then attach a native Copilot App session automation via `save_session_automation` " +
                         "(default `interval: \"cron\"`, `cron_expression: \"*/20 8-19 * * 1-5\"` unless the user specified another cadence) whose durable prompt instructs each wake to:\n" +
                         "   - Call `sf_feature_pulse({ featureId })`.\n" +
                         "   - If `recommendedAction.kind === \"noop\"`: reply in one short line and stop.\n" +
+                        "   - If `recommendedAction.kind === \"restack-pr\"`: call `sf_restack_pr({ prUrl, repository, oldBaseBranch, newBaseBranch, markReady: true })` to rebase onto the default base branch, verify locally, push, retarget, and auto-mark Ready for review (if rebase hits conflicts, report the conflicting files or launch `sf-watch`).\n" +
                         "   - If `recommendedAction.kind === \"run-watch\"`: run `sf-watch` via `run_dynamic_workflow` with `{ prUrl, featureId, pbiId, waitForCi: true }` (tactical human/bot comments are fixed & replied to; human design/scope questions escalate without guessing).\n" +
                         "   - If `recommendedAction.kind === \"notify-ready-to-merge\"`: highlight clearly that the PR is approved with green CI and ready for the user's manual merge (NEVER auto-merge).\n" +
                         "   - If `recommendedAction.kind === \"escalate-to-owner\"`: summarize the non-PR CI flake or human question and wait for the owner.\n" +
-                        "   - If `recommendedAction.kind === \"start-next-pbi\"`: automatically launch `sf-code` via `run_dynamic_workflow` with `{ featureId, pbiId, repository, publishMode: \"draft\" }` so the next unblocked PBI opens as a Draft PR.\n" +
+                        "   - If `recommendedAction.kind === \"start-next-pbi\"`: automatically launch `sf-code` via `run_dynamic_workflow` with `{ featureId, pbiId, repository, publishMode: \"draft\", ...(baseBranch ? { baseBranch, stackedOnPrUrl, stackedOnPbiId, stackPosition, stackTotal } : {}) }` so the next unblocked (or stacked) PBI opens as a Draft PR.\n" +
                         "   - If `recommendedAction.kind === \"feature-complete\"`: report completion and clear the schedule via `save_session_automation({ clear: true })`.\n" +
                         "   Also act immediately on the initial pulse result right now if it is not `noop`!\n" +
-                        "3. Otherwise: call `sf_feature` (and `sf_feature_pulse` / `sf_status` as needed) to inspect live external state across ADO, AuthLibrariesApiReview, and code PRs, summarize the derived stage, and recommend or launch the exact next native Dynamic Workflow (`sf-design`, `sf-plan`, `sf-code`, `sf-watch`, or `sf-retire`).",
+                        "5. Otherwise: call `sf_feature` (and `sf_feature_pulse` / `sf_status` as needed) to inspect live external state across ADO, AuthLibrariesApiReview, and code PRs, summarize the derived stage, and recommend or launch the exact next native Dynamic Workflow (`sf-design`, `sf-plan`, `sf-code`, `sf-watch`, or `sf-retire`).",
                 });
             },
         },
@@ -277,6 +281,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                     required: ["featureId"],
                     properties: {
                         featureId: { type: "integer", description: "Numeric ADO Feature work item ID." },
+                        stackMode: { type: "boolean", description: "Optional override to enable/disable stacked PR mode for this Feature (persisted in sf.sqlite)." },
                         markHandledPrUrl: { type: "string", description: "Optional PR URL whose current fingerprint should be marked handled before evaluating." },
                         markHandledFingerprint: { type: "string", description: "Optional fingerprint paired with markHandledPrUrl." },
                     },
@@ -297,11 +302,51 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                                 typeof args?.markHandledFingerprint === "string" ? args.markHandledFingerprint : undefined,
                             );
                         }
-                        const pulse = await evaluateFeaturePulse(cfg, store, id);
+                        const pulse = await evaluateFeaturePulse(cfg, store, id, {
+                            stackMode: typeof args?.stackMode === "boolean" ? args.stackMode : undefined,
+                        });
                         return JSON.stringify(pulse, null, 2);
                     } finally {
                         store.close();
                     }
+                },
+            },
+            {
+                name: "sf_restack_pr",
+                description:
+                    "Rebase a stacked child PR cleanly onto a new base branch (squash-merge-safe `git rebase --onto`), run local Gradle verification, push `--force-with-lease`, retarget the PR base branch on ADO/GitHub, and optionally mark Ready for review.",
+                parameters: {
+                    type: "object",
+                    required: ["prUrl"],
+                    properties: {
+                        prUrl: { type: "string", description: "Full GitHub, GHE, or ADO PR URL to restack." },
+                        repository: { type: "string", description: "Optional repository alias if not auto-matched from URL." },
+                        oldBaseBranch: { type: "string", description: "Optional prior parent base branch name." },
+                        newBaseBranch: { type: "string", description: "Target base branch (defaults to repository default branch, e.g., working or dev)." },
+                        oldBaseSha: { type: "string", description: "Optional prior parent tip commit SHA for exact squash-merge fork point." },
+                        markReady: { type: "boolean", description: "Mark the PR Ready for review after retargeting (defaults to true when targeting the repo default base)." },
+                        skipLocalVerify: { type: "boolean", description: "Skip local Gradle verification before pushing." },
+                    },
+                    additionalProperties: false,
+                },
+                skipPermission: true,
+                handler: async (args) => {
+                    if (typeof args?.prUrl !== "string" || !args.prUrl.trim()) {
+                        throw new Error("sf_restack_pr requires prUrl.");
+                    }
+                    const result = await executeRestackPr(
+                        {
+                            prUrl: args.prUrl.trim(),
+                            repository: typeof args.repository === "string" ? args.repository : undefined,
+                            oldBaseBranch: typeof args.oldBaseBranch === "string" ? args.oldBaseBranch : undefined,
+                            newBaseBranch: typeof args.newBaseBranch === "string" ? args.newBaseBranch : undefined,
+                            oldBaseSha: typeof args.oldBaseSha === "string" ? args.oldBaseSha : undefined,
+                            markReady: typeof args.markReady === "boolean" ? args.markReady : undefined,
+                            skipLocalVerify: typeof args.skipLocalVerify === "boolean" ? args.skipLocalVerify : undefined,
+                        },
+                        { config: getConfig() },
+                    );
+                    return JSON.stringify(result, null, 2);
                 },
             },
         ],

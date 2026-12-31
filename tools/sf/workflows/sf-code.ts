@@ -53,6 +53,11 @@ export interface SfCodeArgs {
     specPath?: string;
     prompt?: string;
     branch?: string;
+    baseBranch?: string;
+    stackedOnPrUrl?: string;
+    stackedOnPbiId?: number | string;
+    stackPosition?: number;
+    stackTotal?: number;
     verifyTasks?: string[];
     testFilter?: string;
     skipLocalVerify?: boolean;
@@ -142,6 +147,26 @@ export const SF_CODE_META = Object.freeze({
             branch: {
                 type: "string",
                 description: "Optional git branch name for the isolated worktree.",
+            },
+            baseBranch: {
+                type: "string",
+                description: "Optional base branch to fork from and target (e.g., parent PR branch for stacked PRs; defaults to repo baseBranch).",
+            },
+            stackedOnPrUrl: {
+                type: "string",
+                description: "Optional parent PR URL when opening a stacked PR (adds a stack banner to the PR description).",
+            },
+            stackedOnPbiId: {
+                type: ["integer", "string"],
+                description: "Optional parent PBI ID for the stack banner.",
+            },
+            stackPosition: {
+                type: "integer",
+                description: "Optional 1-based position in the PR stack (e.g., 2).",
+            },
+            stackTotal: {
+                type: "integer",
+                description: "Optional total PR count in the stack (e.g., 3).",
             },
             verifyTasks: {
                 type: "array",
@@ -407,7 +432,12 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
         writeRunArtifact(runDir, "task.md", `# ${task.title}\n\n${task.specification}\n`);
 
         // Phase 2: Prepare Isolated Worktree (100% replay-safe)
-        tracker.phase("Prepare Worktree", `Preparing isolated worktree on branch ${task.branch}.`);
+        const targetBaseBranch = ctx.args.baseBranch?.trim() || repo.baseBranch;
+        const isStackedPr = targetBaseBranch.toLowerCase() !== repo.baseBranch.toLowerCase();
+        tracker.phase(
+            "Prepare Worktree",
+            `Preparing isolated worktree on branch ${task.branch}${isStackedPr ? ` (stacked on ${targetBaseBranch})` : ""}.`,
+        );
         const worktree = await ctx.step<WorktreeInfo>("prepare-worktree", async () => {
             const repoRoot = resolveRepoRoot(config, repo);
             return ensureWorktreeFn({
@@ -415,6 +445,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
                 repoRoot,
                 worktreesDir: config.worktreesDir,
                 branch: task.branch,
+                baseBranch: targetBaseBranch,
                 runner: deps.runner,
             });
         });
@@ -617,6 +648,17 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
         );
 
         const reviewVerdict = finalReview?.verdict ?? "REVISE";
+        const stackedParentPbiId = parseOptionalInt(ctx.args.stackedOnPbiId);
+        const stackContext = isStackedPr || ctx.args.stackedOnPrUrl?.trim()
+            ? {
+                parentPrUrl: ctx.args.stackedOnPrUrl?.trim() || `branch \`${targetBaseBranch}\``,
+                parentPbiId: stackedParentPbiId,
+                parentBranch: targetBaseBranch,
+                repoDefaultBase: repo.baseBranch,
+                position: ctx.args.stackPosition,
+                total: ctx.args.stackTotal,
+            }
+            : null;
         const prBody = formatPrBody({
             summary: lastBuild?.summary || task.title,
             workItemId: task.workItemId,
@@ -626,6 +668,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
             repo,
             adoOrgUrl: config.adoOrgUrl,
             adoProject: config.adoProject,
+            stackContext,
         });
         writeRunArtifact(runDir, "pr-preview.md", `# ${task.title}\n\n${prBody}`);
 
@@ -699,9 +742,10 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
                 {
                     worktreePath: worktree.worktreePath,
                     branch: worktree.branch,
+                    targetBranch: targetBaseBranch,
                     title: task.title,
                     body: prBody,
-                    draft: publishMode === "draft",
+                    draft: isStackedPr ? publishMode !== "ready" : publishMode === "draft",
                     workItemId: task.workItemId,
                 },
                 deps.runner,

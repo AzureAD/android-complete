@@ -295,6 +295,7 @@ export async function fetchAdoPrBasicRest(
     state: string;
     isDraft: boolean;
     headBranch: string;
+    baseBranch: string;
     headSha: string;
     projectName: string;
     repoName: string;
@@ -315,6 +316,7 @@ export async function fetchAdoPrBasicRest(
         status?: string;
         isDraft?: boolean;
         sourceRefName?: string;
+        targetRefName?: string;
         lastMergeSourceCommit?: { commitId?: string };
         repository?: { name?: string; project?: { name?: string } };
         createdBy?: { displayName?: string; uniqueName?: string };
@@ -330,6 +332,7 @@ export async function fetchAdoPrBasicRest(
         state: pr.status ?? "active",
         isDraft: Boolean(pr.isDraft),
         headBranch: (pr.sourceRefName ?? "").replace(/^refs\/heads\//, ""),
+        baseBranch: (pr.targetRefName ?? "").replace(/^refs\/heads\//, ""),
         headSha: pr.lastMergeSourceCommit?.commitId ?? "",
         projectName,
         repoName,

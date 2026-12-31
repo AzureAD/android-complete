@@ -335,6 +335,12 @@ export class RunStore {
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_pr_lifecycle_feature ON pr_lifecycle(feature_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS feature_prefs (
+                feature_id TEXT PRIMARY KEY,
+                stack_mode INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
         `);
 
         // Migrate existing sf.sqlite databases cleanly.
@@ -680,6 +686,24 @@ export class RunStore {
         this.db.prepare(
             "UPDATE pr_lifecycle SET last_notified_phase = ?, last_notified_head_sha = ?, updated_at = ? WHERE pr_url = ?",
         ).run(phase, headSha ?? null, new Date().toISOString(), prUrl);
+    }
+
+    getFeatureStackMode(featureId: string | number): boolean {
+        const row = this.db
+            .prepare("SELECT stack_mode FROM feature_prefs WHERE feature_id = ?")
+            .get(String(featureId).trim()) as { stack_mode?: number } | undefined;
+        return Boolean(row?.stack_mode);
+    }
+
+    setFeatureStackMode(featureId: string | number, enabled: boolean): void {
+        const now = new Date().toISOString();
+        this.db.prepare(`
+            INSERT INTO feature_prefs (feature_id, stack_mode, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(feature_id) DO UPDATE SET
+                stack_mode = excluded.stack_mode,
+                updated_at = excluded.updated_at
+        `).run(String(featureId).trim(), enabled ? 1 : 0, now);
     }
 
     close(): void {

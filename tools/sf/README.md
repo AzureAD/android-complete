@@ -19,7 +19,7 @@ Lightweight, Dynamic-Workflow-native Software Factory for Android Auth (`common`
 
 | Command | Dynamic Workflow | Purpose |
 |---|---|---|
-| `/sf <feature-id>` | *(coordinator)* | Inspect live ADO Feature + linked Design PR + child PBIs + code PRs (zero-lock teammate handoff) and drive the next workflow. Add `autopilot` (`/sf <id> autopilot`) to attach a native session automation calling `sf_feature_pulse` for full PR-to-next-PBI lifecycle tracking (`autopilot off` to stop). |
+| `/sf <feature-id>` | *(coordinator)* | Inspect live ADO Feature + linked Design PR + child PBIs + code PRs (zero-lock teammate handoff) and drive the next workflow. Supports `stack` (open stacked Draft PRs across same-repo PBIs), `restack` (rebase & retarget stacked PRs), and `autopilot [--stack]` (full PR-to-next-PBI lifecycle tracking via `sf_feature_pulse` + `sf_restack_pr`; `autopilot off` to stop). |
 | `/sf-design` | `sf-design` | Research repos -> write plain `design.md` + `review-brief.md` -> independent review with surgical edits -> open `AuthLibrariesApiReview` PR linked on the ADO Feature. |
 | `/sf-plan` | `sf-plan` | Read *any* design (file, `AuthLibrariesApiReview` PR, or ADO Feature) -> vertical PBI slicing + deterministic DAG validation -> independent review -> gated ADO child PBI creation. |
 | `/sf-code` | `sf-code` | Implement a PBI, bug fix, or spec in `.factory/worktrees/<repo>/...`, run local Gradle verification first, pass independent review, and open a PR (or pause / stay `local-only`). |

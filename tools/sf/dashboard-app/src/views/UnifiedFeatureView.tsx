@@ -380,6 +380,13 @@ export function UnifiedFeatureView({
                                 onCopied={onToast}
                                 className="border-indigo-400/40 bg-indigo-500/20 text-white hover:bg-indigo-500/30"
                             />
+                            {ado.stage !== "complete" && ado.children.filter((c) => !c.isDone).length >= 2 && (
+                                <CopyButton
+                                    text={`/sf ${ado.featureId} autopilot --stack`}
+                                    label="Copy Stacked Autopilot"
+                                    onCopied={onToast}
+                                />
+                            )}
                             {ado.stage !== "complete" && (
                                 <CopyButton
                                     text={`/sf ${ado.featureId} autopilot`}
@@ -619,6 +626,9 @@ export function UnifiedFeatureView({
                                                                     </span>
                                                                 </span>
                                                                 <span className="flex shrink-0 items-center gap-1.5">
+                                                                    {pr.baseBranch && !/^(working|dev|main|master)$/i.test(pr.baseBranch) && (
+                                                                        <Badge tone="violet">Stacked</Badge>
+                                                                    )}
                                                                     {lcPill}
                                                                     <Badge tone={pr.state === "completed" || pr.state === "MERGED" ? "emerald" : "cyan"}>
                                                                         {pr.isDraft ? "Draft" : pr.state}

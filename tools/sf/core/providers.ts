@@ -515,11 +515,21 @@ function extractAdoOrgName(orgUrl: string): string {
     return clean;
 }
 
+export interface PrStackBannerContext {
+    parentPrUrl: string;
+    parentPbiId?: number | null;
+    parentBranch: string;
+    repoDefaultBase: string;
+    position?: number;
+    total?: number;
+}
+
 /**
  * Format PR description honoring repository conventions:
  * - For Common/GitHub PRs, put `Fixes AB#<id>` on its own line with NO trailing punctuation.
  * - For cross-org ADO PRs (e.g., Authenticator in `msazure/One` linking an `IdentityDivision/Engineering` PBI),
  *   include `WiClose: https://<org>.visualstudio.com/<project>/_workitems/edit/<id>` per `authenticator/AGENTS.md`.
+ * - For stacked PRs, adds a clear stack banner below the work-item linkage lines.
  */
 export function formatPrBody(options: {
     summary: string;
@@ -530,6 +540,7 @@ export function formatPrBody(options: {
     repo?: RepoConfig;
     adoOrgUrl?: string;
     adoProject?: string;
+    stackContext?: PrStackBannerContext | null;
 }): string {
     const lines: string[] = [];
     if (options.workItemId) {
@@ -543,6 +554,16 @@ export function formatPrBody(options: {
             );
         }
         lines.push(`Fixes AB#${options.workItemId}`, "");
+    }
+    if (options.stackContext) {
+        const sc = options.stackContext;
+        const posLabel = sc.position && sc.total ? ` (${sc.position}/${sc.total})` : "";
+        const parentRef = sc.parentPbiId ? `${sc.parentPrUrl} (AB#${sc.parentPbiId})` : sc.parentPrUrl;
+        lines.push(
+            `> **Stacked PR${posLabel}** · Depends on ${parentRef} · Base: \`${sc.parentBranch}\``,
+            `> Full CI policies run automatically once the parent PR merges and this PR is rebased & retargeted to \`${sc.repoDefaultBase}\`.`,
+            "",
+        );
     }
     lines.push("## Summary", options.summary.trim(), "");
     if (options.testsAdded && options.testsAdded.length > 0) {
@@ -673,6 +694,7 @@ export async function publishPr(
     options: {
         worktreePath: string;
         branch: string;
+        targetBranch?: string;
         title: string;
         body: string;
         draft: boolean;
@@ -681,6 +703,7 @@ export async function publishPr(
     },
     runner: ExecRunner = runCommand,
 ): Promise<PublishPrResult> {
+    const targetBranch = options.targetBranch?.trim() || repo.baseBranch;
     await runOrThrow("git", ["push", "-u", "origin", options.branch], { cwd: options.worktreePath, timeoutMs: 120_000 }, runner);
     const headSha = (await runOrThrow("git", ["rev-parse", "HEAD"], { cwd: options.worktreePath }, runner)).stdout.trim();
 
@@ -707,7 +730,7 @@ export async function publishPr(
         const token = await fetchAdoBearerToken(runner);
         const payload: Record<string, unknown> = {
             sourceRefName: `refs/heads/${options.branch}`,
-            targetRefName: `refs/heads/${repo.baseBranch}`,
+            targetRefName: `refs/heads/${targetBranch}`,
             title: options.title,
             description: truncateAdoPrDescription(options.body),
             isDraft: Boolean(options.draft),
@@ -762,7 +785,7 @@ export async function publishPr(
     const args = [
         "pr", "create",
         "--repo", `${repo.hostname}/${repo.slug}`,
-        "--base", repo.baseBranch,
+        "--base", targetBranch,
         "--head", options.branch,
         "--title", options.title,
         "--body", options.body,
@@ -1298,4 +1321,73 @@ export async function resolvePrReviewThread(
         { env: ghEnv, timeoutMs: 30_000 },
     );
     return res.exitCode === 0;
+}
+
+/**
+ * Retarget an existing PR's base branch (e.g., when a stacked parent PR merges into `working`/`dev`)
+ * and optionally mark it ready for review (`isDraft: false` / `gh pr ready`).
+ */
+export async function retargetPr(
+    config: SfConfig,
+    parsed: ParsedPrUrl,
+    options: { targetBranch: string; markReady?: boolean },
+    runner: ExecRunner = runCommand,
+    fetchFn: typeof globalThis.fetch = globalThis.fetch,
+): Promise<boolean> {
+    const targetBranch = options.targetBranch.trim().replace(/^refs\/heads\//, "");
+    if (!targetBranch) return false;
+
+    if (parsed.provider === "ado") {
+        const orgUrl = `https://dev.azure.com/${parsed.org}`;
+        const token = await fetchAdoBearerToken(runner);
+        const url =
+            `${orgUrl}/${encodeURIComponent(parsed.project)}/_apis/git/repositories/${encodeURIComponent(parsed.repoName)}` +
+            `/pullRequests/${parsed.prNumber}?api-version=7.1`;
+        const body: Record<string, unknown> = {
+            targetRefName: `refs/heads/${targetBranch}`,
+        };
+        if (options.markReady) {
+            body.isDraft = false;
+        }
+        const resp = await fetchFn(url, {
+            method: "PATCH",
+            headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/json",
+                Accept: "application/json",
+            },
+            body: JSON.stringify(body),
+        });
+        return resp.ok;
+    }
+
+    const repoMatch = Object.values(config.repositories).find(
+        (r) => r.slug.toLowerCase() === parsed.slug.toLowerCase(),
+    );
+    const ghEnv = repoMatch
+        ? await resolveGhEnv(config, repoMatch, runner)
+        : buildGhEnv(parsed.hostname);
+
+    const editRes = await runner(
+        "gh",
+        [
+            "pr", "edit", String(parsed.prNumber),
+            "--repo", `${parsed.hostname}/${parsed.slug}`,
+            "--base", targetBranch,
+        ],
+        { env: ghEnv, timeoutMs: 30_000 },
+    );
+    if (editRes.exitCode !== 0) return false;
+
+    if (options.markReady) {
+        await runner(
+            "gh",
+            [
+                "pr", "ready", String(parsed.prNumber),
+                "--repo", `${parsed.hostname}/${parsed.slug}`,
+            ],
+            { env: ghEnv, timeoutMs: 30_000 },
+        );
+    }
+    return true;
 }

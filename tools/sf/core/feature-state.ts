@@ -28,6 +28,8 @@ export interface LinkedPrInfo {
     state: string;
     isDraft: boolean;
     title: string;
+    headBranch?: string;
+    baseBranch?: string;
     createdBy?: string | null;
     createdByEmail?: string | null;
 }
@@ -305,6 +307,8 @@ async function resolvePrInfo(
                     state: basic.state,
                     isDraft: basic.isDraft,
                     title: basic.title,
+                    ...(basic.headBranch ? { headBranch: basic.headBranch } : {}),
+                    ...(basic.baseBranch ? { baseBranch: basic.baseBranch } : {}),
                     ...(basic.createdBy ? { createdBy: basic.createdBy } : {}),
                     ...(basic.createdByEmail ? { createdByEmail: basic.createdByEmail } : {}),
                 };
@@ -322,6 +326,8 @@ async function resolvePrInfo(
             state: snap.state,
             isDraft: snap.isDraft,
             title: snap.title,
+            ...(snap.headBranch ? { headBranch: snap.headBranch } : {}),
+            ...(snap.baseBranch ? { baseBranch: snap.baseBranch } : {}),
         };
     } catch {
         return {

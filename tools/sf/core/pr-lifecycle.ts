@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import type { SfConfig } from "./config.ts";
 import { runCommand, type ExecRunner } from "./exec.ts";
 import { inspectFeatureLive, type ChildPbiState, type FeatureLiveState } from "./feature-state.ts";
+import { planFeatureStack, type FeatureStackPlan } from "./pr-stack.ts";
 import {
     fetchPrSnapshot,
     isLikelyBotAuthor,
@@ -92,10 +93,27 @@ export type FeaturePulseAction =
         reason: string;
     }
     | {
+        kind: "restack-pr";
+        prUrl: string;
+        pbiId: number | null;
+        repo: string;
+        headBranch: string;
+        oldBaseBranch: string;
+        newBaseBranch: string;
+        markReady: boolean;
+        reason: string;
+        command: string;
+    }
+    | {
         kind: "start-next-pbi";
         pbiId: number;
         pbiTitle: string;
         repository: string | null;
+        baseBranch?: string;
+        stackedOnPrUrl?: string | null;
+        stackedOnPbiId?: number | null;
+        stackPosition?: number;
+        stackTotal?: number;
         publishMode: "draft";
         mergedPrUrls: string[];
         reason: string;
@@ -115,10 +133,12 @@ export interface FeaturePulseResult {
     featureId: number;
     title: string;
     stage: FeatureLiveState["stage"];
+    stackMode: boolean;
     checkedAt: string;
     prs: PrPulseEntry[];
     newlyMergedPrUrls: string[];
     readyPbis: Array<{ id: number; title: string; repository: string | null }>;
+    stackPlan: FeatureStackPlan;
     recommendedAction: FeaturePulseAction;
 }
 
@@ -314,6 +334,7 @@ export async function evaluateFeaturePulse(
     featureId: number,
     deps: {
         runner?: ExecRunner;
+        stackMode?: boolean;
         inspectFeatureLiveFn?: typeof inspectFeatureLive;
         fetchPrSnapshotFn?: typeof fetchPrSnapshot;
     } = {},
@@ -322,6 +343,13 @@ export async function evaluateFeaturePulse(
     const inspectFeatureLiveFn = deps.inspectFeatureLiveFn ?? inspectFeatureLive;
     const fetchPrSnapshotFn = deps.fetchPrSnapshotFn ?? fetchPrSnapshot;
     const checkedAt = new Date().toISOString();
+
+    if (typeof deps.stackMode === "boolean") {
+        store.setFeatureStackMode(featureId, deps.stackMode);
+    }
+    const stackMode = typeof deps.stackMode === "boolean"
+        ? deps.stackMode
+        : store.getFeatureStackMode(featureId);
 
     const feature = await inspectFeatureLiveFn(config, featureId, { runner });
 
@@ -350,10 +378,12 @@ export async function evaluateFeaturePulse(
 
     const prs: PrPulseEntry[] = [];
     const newlyMergedPrUrls: string[] = [];
+    const liveSnapshotsByUrl = new Map<string, PrSnapshot>();
 
     for (const [prUrl, meta] of prTargets.entries()) {
         try {
             const snap = await fetchPrSnapshotFn(config, prUrl, runner);
+            liveSnapshotsByUrl.set(prUrl, snap);
             const lifecycle = derivePrLifecycle(snap);
             const prev = prevByUrl.get(prUrl) ?? null;
             const changed = !prev || prev.fingerprint !== lifecycle.fingerprint;
@@ -389,26 +419,67 @@ export async function evaluateFeaturePulse(
         }
     }
 
+    const stackPlan = planFeatureStack(feature, config, liveSnapshotsByUrl);
+    const stackedOpenUrls = new Set(stackPlan.restackCandidates.map((c) => c.prUrl));
+
+    const makeResult = (recommendedAction: FeaturePulseAction): FeaturePulseResult => ({
+        featureId,
+        title: feature.title,
+        stage: feature.stage,
+        stackMode,
+        checkedAt,
+        prs,
+        newlyMergedPrUrls,
+        readyPbis: feature.readyPbis.map((p) => ({ id: p.id, title: p.title, repository: p.repository })),
+        stackPlan,
+        recommendedAction,
+    });
+
     // Active runs in sf.sqlite for this feature prevent duplicate concurrent sf-watch / sf-code launches.
     const activeRuns = store
         .listRuns({ featureId: String(featureId), status: "running", limit: 20 });
     const activeWatchUrls = new Set(activeRuns.filter((r) => r.workflow === "sf-watch" && r.prUrl).map((r) => r.prUrl!));
     const activeCodePbiIds = new Set(activeRuns.filter((r) => r.workflow === "sf-code" && r.pbiId).map((r) => Number(r.pbiId)));
 
-    // 1. Actionable PR needing tactical watch/repair (new human/bot comments, PR CI failure, merge conflict)
-    const actionablePr = prs.find(
-        (entry) =>
-            entry.unhandled &&
-            !activeWatchUrls.has(entry.prUrl) &&
-            (entry.lifecycle.phase === "human-comments" ||
-                entry.lifecycle.phase === "bot-comments" ||
-                entry.lifecycle.phase === "ci-failed" ||
-                entry.lifecycle.phase === "merge-conflict"),
-    );
+    // 0. Stacked PR whose parent PR merged -> rebase onto default base, retarget & mark Ready for Review!
+    const needsRestack = stackPlan.restackCandidates.find((c) => c.kind === "needs-restack-to-default");
+    if (needsRestack) {
+        return makeResult({
+            kind: "restack-pr",
+            prUrl: needsRestack.prUrl,
+            pbiId: needsRestack.pbiId,
+            repo: needsRestack.repo,
+            headBranch: needsRestack.headBranch,
+            oldBaseBranch: needsRestack.oldBaseBranch,
+            newBaseBranch: needsRestack.newBaseBranch,
+            markReady: needsRestack.markReady,
+            reason: needsRestack.reason,
+            command: `sf_restack_pr(prUrl: "${needsRestack.prUrl}", newBaseBranch: "${needsRestack.newBaseBranch}", markReady: true)`,
+        });
+    }
+
+    // 1. Actionable PR needing tactical watch/repair (prefer root/default-base PRs first;
+    // still respond to human comments on stacked child PRs).
+    const isActionablePhase = (p: PrLifecyclePhase): boolean =>
+        p === "human-comments" || p === "bot-comments" || p === "ci-failed" || p === "merge-conflict";
+    const actionablePr =
+        prs.find(
+            (entry) =>
+                entry.unhandled &&
+                !activeWatchUrls.has(entry.prUrl) &&
+                !stackedOpenUrls.has(entry.prUrl) &&
+                isActionablePhase(entry.lifecycle.phase),
+        ) ??
+        prs.find(
+            (entry) =>
+                entry.unhandled &&
+                !activeWatchUrls.has(entry.prUrl) &&
+                entry.lifecycle.phase === "human-comments",
+        );
 
     if (actionablePr) {
         const hasHuman = actionablePr.lifecycle.humanThreadCount > 0;
-        const recommendedAction: FeaturePulseAction = {
+        return makeResult({
             kind: "run-watch",
             prUrl: actionablePr.prUrl,
             pbiId: actionablePr.pbiId,
@@ -419,21 +490,12 @@ export async function evaluateFeaturePulse(
             fingerprint: actionablePr.lifecycle.fingerprint,
             reason: actionablePr.lifecycle.summary,
             command: `/sf-watch prUrl:${actionablePr.prUrl}`,
-        };
-        return {
-            featureId,
-            title: feature.title,
-            stage: feature.stage,
-            checkedAt,
-            prs,
-            newlyMergedPrUrls,
-            readyPbis: feature.readyPbis.map((p) => ({ id: p.id, title: p.title, repository: p.repository })),
-            recommendedAction,
-        };
+        });
     }
 
-    // 2. Newly approved & ready for human merge (notify once per head SHA!)
+    // 2. Newly approved & ready for human merge (default-base PRs only — never merge a stacked PR into its parent!)
     const readyMergePr = prs.find((entry) => {
+        if (stackedOpenUrls.has(entry.prUrl)) return false;
         if (entry.lifecycle.phase !== "approved-ready-to-merge") return false;
         const prev = prevByUrl.get(entry.prUrl);
         return !(
@@ -449,71 +511,79 @@ export async function evaluateFeaturePulse(
             "approved-ready-to-merge",
             readyMergePr.lifecycle.headSha,
         );
-        return {
-            featureId,
-            title: feature.title,
-            stage: feature.stage,
-            checkedAt,
-            prs,
-            newlyMergedPrUrls,
-            readyPbis: feature.readyPbis.map((p) => ({ id: p.id, title: p.title, repository: p.repository })),
-            recommendedAction: {
-                kind: "notify-ready-to-merge",
-                prUrl: readyMergePr.prUrl,
-                pbiId: readyMergePr.pbiId,
-                repo: readyMergePr.repo,
-                approvedBy: readyMergePr.lifecycle.approvedBy,
-                headSha: readyMergePr.lifecycle.headSha,
-                reason: readyMergePr.lifecycle.summary,
-            },
-        };
+        return makeResult({
+            kind: "notify-ready-to-merge",
+            prUrl: readyMergePr.prUrl,
+            pbiId: readyMergePr.pbiId,
+            repo: readyMergePr.repo,
+            approvedBy: readyMergePr.lifecycle.approvedBy,
+            headSha: readyMergePr.lifecycle.headSha,
+            reason: readyMergePr.lifecycle.summary,
+        });
     }
 
     // 3. Non-PR CI infra flake / base-branch failure (escalate once per fingerprint)
-    const infraFlakePr = prs.find((entry) => entry.unhandled && entry.lifecycle.phase === "ci-infra-flake");
+    const infraFlakePr = prs.find(
+        (entry) => !stackedOpenUrls.has(entry.prUrl) && entry.unhandled && entry.lifecycle.phase === "ci-infra-flake",
+    );
     if (infraFlakePr) {
         store.markPrLifecycleHandled(infraFlakePr.prUrl, infraFlakePr.lifecycle.fingerprint);
-        return {
-            featureId,
-            title: feature.title,
-            stage: feature.stage,
-            checkedAt,
-            prs,
-            newlyMergedPrUrls,
-            readyPbis: feature.readyPbis.map((p) => ({ id: p.id, title: p.title, repository: p.repository })),
-            recommendedAction: {
-                kind: "escalate-to-owner",
-                prUrl: infraFlakePr.prUrl,
-                pbiId: infraFlakePr.pbiId,
-                repo: infraFlakePr.repo,
-                phase: infraFlakePr.lifecycle.phase,
-                fingerprint: infraFlakePr.lifecycle.fingerprint,
-                reason: infraFlakePr.lifecycle.summary,
-            },
-        };
+        return makeResult({
+            kind: "escalate-to-owner",
+            prUrl: infraFlakePr.prUrl,
+            pbiId: infraFlakePr.pbiId,
+            repo: infraFlakePr.repo,
+            phase: infraFlakePr.lifecycle.phase,
+            fingerprint: infraFlakePr.lifecycle.fingerprint,
+            reason: infraFlakePr.lifecycle.summary,
+        });
     }
 
-    // 4. Advance automatically to the next dependency-ready PBI (opens Draft PR!)
-    const eligibleReadyPbis = feature.readyPbis
-        .filter((p) => !activeCodePbiIds.has(p.id))
-        .sort((a, b) => Number(isPremortemPbi(a)) - Number(isPremortemPbi(b)));
-
-    if (eligibleReadyPbis.length > 0) {
-        const nextPbi = eligibleReadyPbis[0];
-        const repoArg = nextPbi.repository ? ` repository:${nextPbi.repository}` : "";
-        const mergedNote =
-            newlyMergedPrUrls.length > 0
-                ? `Predecessor PR merged (${newlyMergedPrUrls.join(", ")}); `
+    // 4. Advance automatically to the next PBI:
+    //    - In stackMode: start same-repo child PBIs immediately once their predecessor PR is open (stacked Draft PR!).
+    //    - In sequential mode: start once predecessor PRs are merged (standard `feature.readyPbis`).
+    if (stackMode) {
+        const nextStacked = stackPlan.stackReadyPbis.find((p) => !activeCodePbiIds.has(p.pbiId));
+        if (nextStacked) {
+            const isStacked = Boolean(nextStacked.stackedOnPrUrl);
+            const stackNote = isStacked
+                ? `Stacked (${nextStacked.stackPosition}/${nextStacked.stackTotal}) on ${nextStacked.stackedOnPrUrl} (base \`${nextStacked.baseBranch}\`) — `
                 : "";
-        return {
-            featureId,
-            title: feature.title,
-            stage: feature.stage,
-            checkedAt,
-            prs,
-            newlyMergedPrUrls,
-            readyPbis: feature.readyPbis.map((p) => ({ id: p.id, title: p.title, repository: p.repository })),
-            recommendedAction: {
+            const cmdParts = [
+                `/sf-code featureId:${featureId} pbiId:${nextStacked.pbiId} repository:${nextStacked.repository} publishMode:draft`,
+            ];
+            if (isStacked) {
+                cmdParts.push(`baseBranch:${nextStacked.baseBranch}`, `stackedOnPrUrl:${nextStacked.stackedOnPrUrl}`);
+            }
+            return makeResult({
+                kind: "start-next-pbi",
+                pbiId: nextStacked.pbiId,
+                pbiTitle: nextStacked.pbiTitle,
+                repository: nextStacked.repository,
+                baseBranch: nextStacked.baseBranch,
+                stackedOnPrUrl: nextStacked.stackedOnPrUrl,
+                stackedOnPbiId: nextStacked.stackedOnPbiId,
+                stackPosition: nextStacked.stackPosition,
+                stackTotal: nextStacked.stackTotal,
+                publishMode: "draft",
+                mergedPrUrls: newlyMergedPrUrls,
+                reason: `${stackNote}PBI AB#${nextStacked.pbiId} ("${nextStacked.pbiTitle}") is ready to code as a Draft PR.`,
+                command: cmdParts.join(" "),
+            });
+        }
+    } else {
+        const eligibleReadyPbis = feature.readyPbis
+            .filter((p) => !activeCodePbiIds.has(p.id))
+            .sort((a, b) => Number(isPremortemPbi(a)) - Number(isPremortemPbi(b)));
+
+        if (eligibleReadyPbis.length > 0) {
+            const nextPbi = eligibleReadyPbis[0];
+            const repoArg = nextPbi.repository ? ` repository:${nextPbi.repository}` : "";
+            const mergedNote =
+                newlyMergedPrUrls.length > 0
+                    ? `Predecessor PR merged (${newlyMergedPrUrls.join(", ")}); `
+                    : "";
+            return makeResult({
                 kind: "start-next-pbi",
                 pbiId: nextPbi.id,
                 pbiTitle: nextPbi.title,
@@ -522,42 +592,24 @@ export async function evaluateFeaturePulse(
                 mergedPrUrls: newlyMergedPrUrls,
                 reason: `${mergedNote}PBI AB#${nextPbi.id} ("${nextPbi.title}") is unblocked and ready to implement as a Draft PR.`,
                 command: `/sf-code featureId:${featureId} pbiId:${nextPbi.id}${repoArg} publishMode:draft`,
-            },
-        };
+            });
+        }
     }
 
     // 5. All PBIs complete -> clear automation cleanly!
     if (feature.stage === "complete") {
-        return {
-            featureId,
-            title: feature.title,
-            stage: feature.stage,
-            checkedAt,
-            prs,
-            newlyMergedPrUrls,
-            readyPbis: [],
-            recommendedAction: {
-                kind: "feature-complete",
-                reason: `All ${feature.children.length} child PBI(s) under Feature AB#${featureId} are completed/merged.`,
-                clearAutomation: true,
-            },
-        };
+        return makeResult({
+            kind: "feature-complete",
+            reason: `All ${feature.children.length} child PBI(s) under Feature AB#${featureId} are completed/merged.`,
+            clearAutomation: true,
+        });
     }
 
     const waitReason = prs.length > 0
         ? prs.map((p) => `!${p.lifecycle.prNumber}: ${p.lifecycle.summary}`).join(" | ")
         : feature.summary;
-    return {
-        featureId,
-        title: feature.title,
-        stage: feature.stage,
-        checkedAt,
-        prs,
-        newlyMergedPrUrls,
-        readyPbis: feature.readyPbis.map((p) => ({ id: p.id, title: p.title, repository: p.repository })),
-        recommendedAction: {
-            kind: "noop",
-            reason: waitReason,
-        },
-    };
+    return makeResult({
+        kind: "noop",
+        reason: waitReason,
+    });
 }

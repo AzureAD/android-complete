@@ -126,6 +126,8 @@ export interface LinkedPrInfo {
     state: string;
     isDraft: boolean;
     title: string;
+    headBranch?: string;
+    baseBranch?: string;
     createdBy?: string | null;
     createdByEmail?: string | null;
 }
