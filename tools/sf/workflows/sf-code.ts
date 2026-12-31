@@ -24,6 +24,7 @@ import {
     commitSnapshot,
     ensureWorktree,
     inspectDiff,
+    pinSubmoduleCommit,
     sanitizeSlug,
     type DiffReport,
     type WorktreeInfo,
@@ -58,6 +59,10 @@ export interface SfCodeArgs {
     stackedOnPbiId?: number | string;
     stackPosition?: number;
     stackTotal?: number;
+    submodulePinPath?: string;
+    submodulePinSha?: string;
+    submodulePinBranch?: string;
+    submoduleUpstreamRepo?: string;
     verifyTasks?: string[];
     testFilter?: string;
     skipLocalVerify?: boolean;
@@ -103,6 +108,7 @@ export interface SfCodeDeps {
     findExistingPrsFn?: typeof findExistingPrs;
     publishPrFn?: typeof publishPr;
     ensureWorktreeFn?: typeof ensureWorktree;
+    pinSubmoduleCommitFn?: typeof pinSubmoduleCommit;
     inspectDiffFn?: typeof inspectDiff;
     commitSnapshotFn?: typeof commitSnapshot;
     runLocalVerificationFn?: typeof runLocalVerification;
@@ -167,6 +173,22 @@ export const SF_CODE_META = Object.freeze({
             stackTotal: {
                 type: "integer",
                 description: "Optional total PR count in the stack (e.g., 3).",
+            },
+            submodulePinPath: {
+                type: "string",
+                description: "Optional submodule path to pin to an upstream PR commit (e.g., \"common\" for cross-repo broker/msal/adal stacking).",
+            },
+            submodulePinSha: {
+                type: "string",
+                description: "Optional upstream PR head commit SHA to pin the submodule to.",
+            },
+            submodulePinBranch: {
+                type: "string",
+                description: "Optional upstream PR branch name to fetch the submodule commit from.",
+            },
+            submoduleUpstreamRepo: {
+                type: "string",
+                description: "Optional upstream repository alias (e.g., \"common\").",
             },
             verifyTasks: {
                 type: "array",
@@ -339,6 +361,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
     const findExistingPrsFn = deps.findExistingPrsFn ?? findExistingPrs;
     const publishPrFn = deps.publishPrFn ?? publishPr;
     const ensureWorktreeFn = deps.ensureWorktreeFn ?? ensureWorktree;
+    const pinSubmoduleCommitFn = deps.pinSubmoduleCommitFn ?? pinSubmoduleCommit;
     const inspectDiffFn = deps.inspectDiffFn ?? inspectDiff;
     const commitSnapshotFn = deps.commitSnapshotFn ?? commitSnapshot;
     const runLocalVerificationFn = deps.runLocalVerificationFn ?? runLocalVerification;
@@ -452,6 +475,25 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
         tracker.update({ worktreePath: worktree.worktreePath });
         tracker.log(`Worktree ready at ${worktree.worktreePath} (base ${worktree.baseSha.slice(0, 8)}, reused=${worktree.reused}).`);
 
+        // Optional cross-repo submodule pin (e.g., broker/msal/adal pinning `common` to an open common PR commit).
+        const submodulePinPath = ctx.args.submodulePinPath?.trim() || "";
+        const allowSubmodulePaths = submodulePinPath ? [submodulePinPath] : undefined;
+        let pinnedSubmoduleSha = ctx.args.submodulePinSha?.trim() || "";
+        if (submodulePinPath && (pinnedSubmoduleSha || ctx.args.submodulePinBranch?.trim())) {
+            const pinRes = await ctx.step("pin-submodule", async () =>
+                pinSubmoduleCommitFn({
+                    repoRoot: worktree.repoRoot,
+                    worktreePath: worktree.worktreePath,
+                    submodulePath: submodulePinPath,
+                    commitSha: pinnedSubmoduleSha || undefined,
+                    branch: ctx.args.submodulePinBranch?.trim() || undefined,
+                    runner: deps.runner,
+                }),
+            );
+            pinnedSubmoduleSha = pinRes.pinnedSha;
+            tracker.log(`Pinned submodule \`${submodulePinPath}\` to ${pinRes.pinnedSha.slice(0, 10)} (prev=${pinRes.previousSha?.slice(0, 10) ?? "none"}).`);
+        }
+
         // Phase 3: Build & Deterministic Local Verification (up to 2 local verify-fix iterations)
         tracker.phase("Build & Verify", "Running code-builder inside isolated worktree.");
         let lastBuild: BuildSummaryOutput | null = null;
@@ -468,6 +510,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
             return ctx.step(stepKey, async () => {
                 const diff = await inspectDiffFn(worktree.worktreePath, worktree.baseSha, {
                     allowPipelineEdits: ctx.args.allowPipelineEdits,
+                    allowSubmodulePaths,
                     runner: deps.runner,
                 });
                 const ver = ctx.args.skipLocalVerify
@@ -557,6 +600,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
         let currentCommit = await ctx.step("snapshot-build", async () =>
             commitSnapshotFn(worktree.worktreePath, `${task.title}`, {
                 allowPipelineEdits: ctx.args.allowPipelineEdits,
+                allowSubmodulePaths,
                 runner: deps.runner,
             }),
         );
@@ -635,6 +679,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
             currentCommit = await ctx.step(`snapshot-review-fix-${round}`, async () =>
                 commitSnapshotFn(worktree.worktreePath, `Address review round ${round} findings`, {
                     allowPipelineEdits: ctx.args.allowPipelineEdits,
+                    allowSubmodulePaths,
                     runner: deps.runner,
                 }),
             );
@@ -643,13 +688,19 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
         const finalDiff = await ctx.step<DiffReport>("diff-final", async () =>
             inspectDiffFn(worktree.worktreePath, worktree.baseSha, {
                 allowPipelineEdits: ctx.args.allowPipelineEdits,
+                allowSubmodulePaths,
                 runner: deps.runner,
             }),
         );
 
         const reviewVerdict = finalReview?.verdict ?? "REVISE";
         const stackedParentPbiId = parseOptionalInt(ctx.args.stackedOnPbiId);
-        const stackContext = isStackedPr || ctx.args.stackedOnPrUrl?.trim()
+        const isCrossRepoSubmoduleStacked = Boolean(submodulePinPath && pinnedSubmoduleSha);
+        const upstreamAlias = ctx.args.submoduleUpstreamRepo?.trim() || "common";
+        const upstreamDefaultBase = (() => {
+            try { return resolveRepoConfig(config, upstreamAlias).baseBranch; } catch { return "dev"; }
+        })();
+        const stackContext = isStackedPr || isCrossRepoSubmoduleStacked || ctx.args.stackedOnPrUrl?.trim()
             ? {
                 parentPrUrl: ctx.args.stackedOnPrUrl?.trim() || `branch \`${targetBaseBranch}\``,
                 parentPbiId: stackedParentPbiId,
@@ -657,6 +708,15 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
                 repoDefaultBase: repo.baseBranch,
                 position: ctx.args.stackPosition,
                 total: ctx.args.stackTotal,
+                submodulePin: isCrossRepoSubmoduleStacked
+                    ? {
+                        path: submodulePinPath,
+                        commitSha: pinnedSubmoduleSha,
+                        upstreamRepo: upstreamAlias,
+                        upstreamDefaultBase,
+                        upstreamBranch: ctx.args.submodulePinBranch?.trim() || undefined,
+                    }
+                    : null,
             }
             : null;
         const prBody = formatPrBody({
@@ -745,7 +805,11 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
                     targetBranch: targetBaseBranch,
                     title: task.title,
                     body: prBody,
-                    draft: isStackedPr ? publishMode !== "ready" : publishMode === "draft",
+                    draft: isCrossRepoSubmoduleStacked
+                        ? true
+                        : isStackedPr
+                            ? publishMode !== "ready"
+                            : publishMode === "draft",
                     workItemId: task.workItemId,
                 },
                 deps.runner,

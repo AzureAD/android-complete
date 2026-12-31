@@ -412,16 +412,24 @@ function isLocalProperties(filePath: string): boolean {
 export async function inspectDiff(
     worktreePath: string,
     baseSha: string,
-    options: { allowPipelineEdits?: boolean; maxPatchBytes?: number; runner?: ExecRunner } = {},
+    options: {
+        allowPipelineEdits?: boolean;
+        allowSubmodulePaths?: readonly string[];
+        maxPatchBytes?: number;
+        runner?: ExecRunner;
+    } = {},
 ): Promise<DiffReport> {
     const runner = options.runner ?? runCommand;
     const maxPatchBytes = options.maxPatchBytes ?? 80_000;
+    const allowedSubs = new Set(
+        (options.allowSubmodulePaths ?? []).map((p) => p.replace(/\\/g, "/").replace(/\/+$/, "")),
+    );
 
     const headSha = (await gitOrThrow(worktreePath, ["rev-parse", "HEAD"], runner)).stdout.trim();
     // Always diff from the merge-base with HEAD so upstream commits on the base branch
     // never appear as PR changes or false-positive protected-file violations.
     const effectiveBase = await resolveMergeBase(worktreePath, baseSha, "HEAD", baseSha, runner);
-    const submodulePaths = readSubmodulePaths(worktreePath);
+    const submodulePaths = readSubmodulePaths(worktreePath).filter((p) => !allowedSubs.has(p));
 
     const committedRes = await git(worktreePath, ["diff", "--name-only", `${effectiveBase}..HEAD`], runner);
     const committedFiles = committedRes.exitCode === 0
@@ -523,29 +531,40 @@ function normalizeNewTextFilesToLf(worktreePath: string, addedFiles: readonly st
 export async function commitSnapshot(
     worktreePath: string,
     message: string,
-    options: { allowPipelineEdits?: boolean; runner?: ExecRunner; lockRetryDelaysMs?: readonly number[] } = {},
+    options: {
+        allowPipelineEdits?: boolean;
+        allowSubmodulePaths?: readonly string[];
+        runner?: ExecRunner;
+        lockRetryDelaysMs?: readonly number[];
+    } = {},
 ): Promise<CommitResult> {
     const runner = options.runner ?? runCommand;
     const retryDelays = options.lockRetryDelaysMs ?? DEFAULT_LOCK_RETRY_DELAYS_MS;
+    const allowedSubs = new Set(
+        (options.allowSubmodulePaths ?? []).map((p) => p.replace(/\\/g, "/").replace(/\/+$/, "")),
+    );
 
     await gitOrThrow(worktreePath, ["add", "-A"], runner, retryDelays);
 
-    // Explicitly unstage any local.properties files or submodule pointers/noise if staged.
+    // Explicitly unstage any local.properties files or unintended submodule pointers/noise if staged.
     const stagedRes = await gitOrThrow(worktreePath, ["diff", "--cached", "--name-only"], runner, retryDelays);
     const staged = stagedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    const submodulePaths = readSubmodulePaths(worktreePath);
+    const submodulePaths = readSubmodulePaths(worktreePath).filter((p) => !allowedSubs.has(p));
     const stagedGitlinks = new Set<string>();
     const cachedRawRes = await git(worktreePath, ["diff", "--cached", "--raw"], runner, retryDelays);
     if (cachedRawRes.exitCode === 0) {
         for (const line of cachedRawRes.stdout.split(/\r?\n/)) {
             if (line.startsWith(":160000 ") || line.includes(" 160000 ")) {
                 const tab = line.indexOf("\t");
-                if (tab >= 0) stagedGitlinks.add(line.slice(tab + 1).trim().replace(/\\/g, "/"));
+                if (tab >= 0) {
+                    const subPath = line.slice(tab + 1).trim().replace(/\\/g, "/").replace(/\/+$/, "");
+                    if (!allowedSubs.has(subPath)) stagedGitlinks.add(subPath);
+                }
             }
         }
     }
     const excludedStaged = staged.filter((p) => {
-        const norm = p.replace(/\\/g, "/");
+        const norm = p.replace(/\\/g, "/").replace(/\/+$/, "");
         return isLocalProperties(norm) || isSubmodulePath(norm, submodulePaths) || stagedGitlinks.has(norm);
     });
     for (const ex of excludedStaged) {
@@ -695,6 +714,93 @@ export async function rebaseStackedPrBranch(options: {
         oldBaseSha: oldBaseCommit,
         conflictFiles: [],
         diagnostics: "",
+    };
+}
+
+export interface PinSubmoduleResult {
+    submodulePath: string;
+    previousSha: string | null;
+    pinnedSha: string;
+    changed: boolean;
+}
+
+/**
+ * Read the committed 160000 gitlink SHA for a submodule path at HEAD in `worktreePath`.
+ */
+export async function readSubmodulePointer(
+    worktreePath: string,
+    submodulePath: string,
+    runner: ExecRunner = runCommand,
+): Promise<string | null> {
+    const norm = submodulePath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const res = await git(worktreePath, ["ls-tree", "HEAD", "--", norm], runner);
+    if (res.exitCode !== 0) return null;
+    const match = res.stdout.match(/^160000\s+commit\s+([0-9a-f]{40})\t/m);
+    return match ? match[1] : null;
+}
+
+/**
+ * Initialize a submodule inside an isolated worktree (using `--reference` against the local
+ * primary checkout for fast ~1s setup) and pin it to either a specific commit SHA (unmerged
+ * upstream PR) or the latest `origin/<targetBranch>` (post-merge bump to `dev`).
+ */
+export async function pinSubmoduleCommit(options: {
+    repoRoot: string;
+    worktreePath: string;
+    submodulePath: string;
+    commitSha?: string;
+    branch?: string;
+    targetBranch?: string;
+    runner?: ExecRunner;
+}): Promise<PinSubmoduleResult> {
+    const runner = options.runner ?? runCommand;
+    const normPath = options.submodulePath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const previousSha = await readSubmodulePointer(options.worktreePath, normPath, runner);
+
+    const refCandidate = path.join(options.repoRoot, normPath);
+    const updateArgs = ["submodule", "update", "--init"];
+    if (existsSync(path.join(refCandidate, ".git"))) {
+        updateArgs.push("--reference", refCandidate);
+    }
+    updateArgs.push("--", normPath);
+    await gitOrThrow(options.worktreePath, updateArgs, runner);
+
+    const subDir = path.join(options.worktreePath, normPath);
+    let targetRef = "";
+    if (options.commitSha?.trim()) {
+        const sha = options.commitSha.trim();
+        // Fetch by branch name when available (required by hosts that disallow bare-SHA fetch),
+        // then fall back to bare SHA fetch or full origin fetch.
+        const fetchedBranch = options.branch?.trim()
+            ? await git(subDir, ["fetch", "origin", options.branch.trim(), "--quiet"], runner)
+            : { exitCode: 1 };
+        if (fetchedBranch.exitCode !== 0) {
+            const fetchedSha = await git(subDir, ["fetch", "origin", sha, "--quiet"], runner);
+            if (fetchedSha.exitCode !== 0) {
+                await gitOrThrow(subDir, ["fetch", "origin", "--quiet"], runner);
+            }
+        }
+        targetRef = sha;
+    } else if (options.targetBranch?.trim()) {
+        const tb = options.targetBranch.trim();
+        await gitOrThrow(subDir, ["fetch", "origin", tb, "--quiet"], runner);
+        targetRef = `origin/${tb}`;
+    } else if (options.branch?.trim()) {
+        const b = options.branch.trim();
+        await gitOrThrow(subDir, ["fetch", "origin", b, "--quiet"], runner);
+        targetRef = `origin/${b}`;
+    } else {
+        throw new Error("pinSubmoduleCommit requires one of `commitSha`, `targetBranch`, or `branch`.");
+    }
+
+    await gitOrThrow(subDir, ["checkout", "--detach", targetRef], runner);
+    const pinnedSha = (await gitOrThrow(subDir, ["rev-parse", "HEAD"], runner)).stdout.trim();
+
+    return {
+        submodulePath: normPath,
+        previousSha,
+        pinnedSha,
+        changed: previousSha !== pinnedSha,
     };
 }
 

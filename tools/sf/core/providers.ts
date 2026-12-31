@@ -522,6 +522,13 @@ export interface PrStackBannerContext {
     repoDefaultBase: string;
     position?: number;
     total?: number;
+    submodulePin?: {
+        path: string;
+        commitSha: string;
+        upstreamRepo: string;
+        upstreamDefaultBase: string;
+        upstreamBranch?: string;
+    } | null;
 }
 
 /**
@@ -529,7 +536,7 @@ export interface PrStackBannerContext {
  * - For Common/GitHub PRs, put `Fixes AB#<id>` on its own line with NO trailing punctuation.
  * - For cross-org ADO PRs (e.g., Authenticator in `msazure/One` linking an `IdentityDivision/Engineering` PBI),
  *   include `WiClose: https://<org>.visualstudio.com/<project>/_workitems/edit/<id>` per `authenticator/AGENTS.md`.
- * - For stacked PRs, adds a clear stack banner below the work-item linkage lines.
+ * - For stacked PRs (same-repo or cross-repo submodule pins), adds a clear stack/merge-order banner below work-item links.
  */
 export function formatPrBody(options: {
     summary: string;
@@ -557,13 +564,25 @@ export function formatPrBody(options: {
     }
     if (options.stackContext) {
         const sc = options.stackContext;
-        const posLabel = sc.position && sc.total ? ` (${sc.position}/${sc.total})` : "";
         const parentRef = sc.parentPbiId ? `${sc.parentPrUrl} (AB#${sc.parentPbiId})` : sc.parentPrUrl;
-        lines.push(
-            `> **Stacked PR${posLabel}** · Depends on ${parentRef} · Base: \`${sc.parentBranch}\``,
-            `> Full CI policies run automatically once the parent PR merges and this PR is rebased & retargeted to \`${sc.repoDefaultBase}\`.`,
-            "",
-        );
+        if (sc.submodulePin) {
+            const sp = sc.submodulePin;
+            const shaShort = sp.commitSha ? sp.commitSha.slice(0, 10) : "PR head";
+            const branchNote = sp.upstreamBranch ? ` (\`${sp.upstreamBranch}\`)` : "";
+            lines.push(
+                `> **Cross-Repo Stacked PR (DO NOT MERGE BEFORE UPSTREAM)** · Depends on ${parentRef}`,
+                `> Submodule \`${sp.path}\` is temporarily pinned to unmerged \`${sp.upstreamRepo}\` PR commit \`${shaShort}\`${branchNote}.`,
+                `> Once ${sc.parentPrUrl} merges into \`${sp.upstreamRepo}/${sp.upstreamDefaultBase}\`, Factory will bump \`${sp.path}\` to \`origin/${sp.upstreamDefaultBase}\`, re-run CI, and mark this PR ready for review.`,
+                "",
+            );
+        } else {
+            const posLabel = sc.position && sc.total ? ` (${sc.position}/${sc.total})` : "";
+            lines.push(
+                `> **Stacked PR${posLabel}** · Depends on ${parentRef} · Base: \`${sc.parentBranch}\``,
+                `> Full CI policies run automatically once the parent PR merges and this PR is rebased & retargeted to \`${sc.repoDefaultBase}\`.`,
+                "",
+            );
+        }
     }
     lines.push("## Summary", options.summary.trim(), "");
     if (options.testsAdded && options.testsAdded.length > 0) {
@@ -1390,4 +1409,49 @@ export async function retargetPr(
         );
     }
     return true;
+}
+
+/**
+ * Mark an existing Draft PR Ready for review without changing its target branch.
+ */
+export async function markPrReady(
+    config: SfConfig,
+    parsed: ParsedPrUrl,
+    runner: ExecRunner = runCommand,
+    fetchFn: typeof globalThis.fetch = globalThis.fetch,
+): Promise<boolean> {
+    if (parsed.provider === "ado") {
+        const orgUrl = `https://dev.azure.com/${parsed.org}`;
+        const token = await fetchAdoBearerToken(runner);
+        const url =
+            `${orgUrl}/${encodeURIComponent(parsed.project)}/_apis/git/repositories/${encodeURIComponent(parsed.repoName)}` +
+            `/pullRequests/${parsed.prNumber}?api-version=7.1`;
+        const resp = await fetchFn(url, {
+            method: "PATCH",
+            headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/json",
+                Accept: "application/json",
+            },
+            body: JSON.stringify({ isDraft: false }),
+        });
+        return resp.ok;
+    }
+
+    const repoMatch = Object.values(config.repositories).find(
+        (r) => r.slug.toLowerCase() === parsed.slug.toLowerCase(),
+    );
+    const ghEnv = repoMatch
+        ? await resolveGhEnv(config, repoMatch, runner)
+        : buildGhEnv(parsed.hostname);
+
+    const res = await runner(
+        "gh",
+        [
+            "pr", "ready", String(parsed.prNumber),
+            "--repo", `${parsed.hostname}/${parsed.slug}`,
+        ],
+        { env: ghEnv, timeoutMs: 30_000 },
+    );
+    return res.exitCode === 0;
 }

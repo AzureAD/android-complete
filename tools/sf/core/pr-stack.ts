@@ -12,12 +12,56 @@ import { runCommand, runOrThrow, type ExecRunner } from "./exec.ts";
 import type { ChildPbiState, FeatureLiveState, LinkedPrInfo } from "./feature-state.ts";
 import {
     fetchPrSnapshot,
+    markPrReady,
     parsePrUrl,
     retargetPr,
     type PrSnapshot,
 } from "./providers.ts";
 import { runLocalVerification, type VerificationResult } from "./verify.ts";
-import { inspectDiff, rebaseStackedPrBranch } from "./worktree.ts";
+import {
+    commitSnapshot,
+    ensurePrWorktree,
+    inspectDiff,
+    pinSubmoduleCommit,
+    rebaseStackedPrBranch,
+} from "./worktree.ts";
+
+/**
+ * Verified git-submodule consumer relationships in android-complete.
+ * Only these cross-repo pairs support parallel submodule-pinned stacked PRs;
+ * Maven-consumed dependencies (e.g., broker -> authenticator) remain wait-for-merge.
+ */
+export const SUBMODULE_CONSUMER_EDGES: ReadonlyArray<{
+    upstreamRepo: string;
+    downstreamRepo: string;
+    submodulePath: string;
+}> = Object.freeze([
+    { upstreamRepo: "common", downstreamRepo: "broker", submodulePath: "common" },
+    { upstreamRepo: "common", downstreamRepo: "msal", submodulePath: "common" },
+    { upstreamRepo: "common", downstreamRepo: "adal", submodulePath: "common" },
+]);
+
+export function findSubmoduleEdge(
+    upstreamRepo: string | null | undefined,
+    downstreamRepo: string | null | undefined,
+): { upstreamRepo: string; downstreamRepo: string; submodulePath: string } | null {
+    if (!upstreamRepo || !downstreamRepo) return null;
+    const up = upstreamRepo.trim().toLowerCase();
+    const down = downstreamRepo.trim().toLowerCase();
+    return (
+        SUBMODULE_CONSUMER_EDGES.find(
+            (e) => e.upstreamRepo === up && e.downstreamRepo === down,
+        ) ?? null
+    );
+}
+
+export interface SubmodulePinSpec {
+    path: string;
+    upstreamRepo: string;
+    upstreamDefaultBase: string;
+    upstreamBranch: string;
+    commitSha: string;
+}
 
 export interface StackReadyPbi {
     pbiId: number;
@@ -30,6 +74,39 @@ export interface StackReadyPbi {
     stackPosition: number;
     stackTotal: number;
     isPremortem: boolean;
+    submodulePin?: SubmodulePinSpec | null;
+}
+
+export interface SubmoduleSyncCandidate {
+    kind: "needs-submodule-bump-to-default" | "waiting-upstream-merge";
+    prUrl: string;
+    prNumber: number;
+    pbiId: number | null;
+    repo: string;
+    headBranch: string;
+    submodulePath: string;
+    upstreamRepo: string;
+    upstreamDefaultBase: string;
+    upstreamPrUrl: string | null;
+    upstreamPbiId: number | null;
+    markReady: boolean;
+    reason: string;
+}
+
+export interface SubmoduleSyncResult {
+    status: "synced" | "already-up-to-date" | "verify-failed" | "mark-ready-failed";
+    prUrl: string;
+    repository: string;
+    headBranch: string;
+    headSha: string;
+    submodulePath: string;
+    previousSubmoduleSha: string | null;
+    pinnedSubmoduleSha: string;
+    markedReady: boolean;
+    worktreePath: string;
+    verification: VerificationResult | null;
+    diagnostics: string;
+    summary: string;
 }
 
 export interface StackBlockedPbi {
@@ -58,6 +135,7 @@ export interface FeatureStackPlan {
     stackReadyPbis: StackReadyPbi[];
     blockedPbis: StackBlockedPbi[];
     restackCandidates: RestackCandidate[];
+    submoduleSyncCandidates: SubmoduleSyncCandidate[];
 }
 
 export interface RestackPrResult {
@@ -174,7 +252,7 @@ export function planFeatureStack(
             pr: open,
             headBranch: snap?.headBranch || open.headBranch || "",
             baseBranch: snap?.baseBranch || open.baseBranch || "",
-            headSha: snap?.headSha,
+            headSha: snap?.headSha || open.headSha,
         };
     };
 
@@ -201,8 +279,11 @@ export function planFeatureStack(
     const stackReadyPbis: StackReadyPbi[] = [];
     const blockedPbis: StackBlockedPbi[] = [];
     const restackCandidates: RestackCandidate[] = [];
+    const submoduleSyncCandidates: SubmoduleSyncCandidate[] = [];
 
-    // 1. Inspect existing open PRs to find stacked PRs needing rebase+retarget (parent merged) or on-demand sync.
+    // 1. Inspect existing open PRs to find:
+    //    (a) same-repo stacked PRs needing rebase+retarget or on-demand sync, and
+    //    (b) cross-repo submodule-stacked PRs waiting on upstream merge or ready to bump submodule to `dev`.
     const openPrByHeadBranch = new Map<string, { child: ChildPbiState; pr: LinkedPrInfo; headSha?: string }>();
     for (const child of feature.children) {
         const info = openPrForChild(child);
@@ -217,10 +298,56 @@ export function planFeatureStack(
 
     for (const child of feature.children) {
         const info = openPrForChild(child);
-        if (!info || !info.headBranch || !info.baseBranch) continue;
+        if (!info || !info.headBranch) continue;
         const repo = resolveRepoForPrOrPbi(config, child.repository, info.pr.url);
         if (!repo) continue;
-        if (info.baseBranch.toLowerCase() === repo.baseBranch.toLowerCase()) continue;
+
+        // Check cross-repo submodule dependency (e.g., broker/msal/adal PR depending on common PBI)
+        for (const predId of immediateParents.get(child.id) ?? []) {
+            const pred = childById.get(predId);
+            if (!pred) continue;
+            const edge = findSubmoduleEdge(pred.repository, repo.alias);
+            if (!edge) continue;
+            const upstreamRepoCfg = resolveRepoForPrOrPbi(config, edge.upstreamRepo);
+            const upstreamDefaultBase = upstreamRepoCfg?.baseBranch ?? "dev";
+            const predOpen = openPrForChild(pred);
+            if (predOpen) {
+                submoduleSyncCandidates.push({
+                    kind: "waiting-upstream-merge",
+                    prUrl: info.pr.url,
+                    prNumber: info.pr.prNumber,
+                    pbiId: child.id,
+                    repo: repo.alias,
+                    headBranch: info.headBranch,
+                    submodulePath: edge.submodulePath,
+                    upstreamRepo: edge.upstreamRepo,
+                    upstreamDefaultBase,
+                    upstreamPrUrl: predOpen.pr.url,
+                    upstreamPbiId: pred.id,
+                    markReady: false,
+                    reason: `Waiting for upstream ${edge.upstreamRepo} PR !${predOpen.pr.prNumber} (AB#${pred.id}) to merge before bumping \`${edge.submodulePath}\` submodule to \`${upstreamDefaultBase}\` and merging.`,
+                });
+            } else if (pred.isDone) {
+                const mergedPredPr = pred.linkedPrs.find((p) => !isOpenPrState(p.state));
+                submoduleSyncCandidates.push({
+                    kind: "needs-submodule-bump-to-default",
+                    prUrl: info.pr.url,
+                    prNumber: info.pr.prNumber,
+                    pbiId: child.id,
+                    repo: repo.alias,
+                    headBranch: info.headBranch,
+                    submodulePath: edge.submodulePath,
+                    upstreamRepo: edge.upstreamRepo,
+                    upstreamDefaultBase,
+                    upstreamPrUrl: mergedPredPr?.url ?? null,
+                    upstreamPbiId: pred.id,
+                    markReady: true,
+                    reason: `Upstream ${edge.upstreamRepo} (AB#${pred.id}) merged; bump \`${edge.submodulePath}\` submodule in PR !${info.pr.prNumber} to \`origin/${upstreamDefaultBase}\`, verify locally, push, and mark Ready for review.`,
+                });
+            }
+        }
+
+        if (!info.baseBranch || info.baseBranch.toLowerCase() === repo.baseBranch.toLowerCase()) continue;
 
         const parentOpen = openPrByHeadBranch.get(`${repo.alias}::${info.baseBranch}`);
         if (!parentOpen) {
@@ -300,17 +427,70 @@ export function planFeatureStack(
         }
 
         const parent = unresolvedPreds[0];
-        if (!repo || !parent.repository || parent.repository.toLowerCase() !== repo.alias.toLowerCase()) {
+        const parentOpen = openPrForChild(parent);
+        if (!repo || !parent.repository) {
             blockedPbis.push({
                 pbiId: child.id,
                 pbiTitle: child.title,
                 repository: child.repository,
-                reason: `Cross-repo dependency on AB#${parent.id} (${parent.repository ?? "unknown"} -> ${child.repository ?? "unknown"}); waiting for upstream repo PR to merge.`,
+                reason: `Missing repository tag on AB#${child.id} or predecessor AB#${parent.id}.`,
             });
             continue;
         }
 
-        const parentOpen = openPrForChild(parent);
+        const isSameRepo = parent.repository.toLowerCase() === repo.alias.toLowerCase();
+        if (!isSameRepo) {
+            const subEdge = findSubmoduleEdge(parent.repository, repo.alias);
+            if (!subEdge) {
+                blockedPbis.push({
+                    pbiId: child.id,
+                    pbiTitle: child.title,
+                    repository: repo.alias,
+                    reason: `Cross-repo dependency on AB#${parent.id} (${parent.repository} -> ${repo.alias}, no git submodule link); waiting for upstream repo PR to merge.`,
+                });
+                continue;
+            }
+            if (!parentOpen) {
+                blockedPbis.push({
+                    pbiId: child.id,
+                    pbiTitle: child.title,
+                    repository: repo.alias,
+                    reason: `Waiting for upstream ${parent.repository} PBI AB#${parent.id} to open its PR before pinning \`${subEdge.submodulePath}\` submodule.`,
+                });
+                continue;
+            }
+            if (!parentOpen.headSha && !parentOpen.headBranch) {
+                blockedPbis.push({
+                    pbiId: child.id,
+                    pbiTitle: child.title,
+                    repository: repo.alias,
+                    reason: `Upstream ${parent.repository} PR !${parentOpen.pr.prNumber} commit SHA / branch could not be resolved yet.`,
+                });
+                continue;
+            }
+            const upstreamRepoCfg = resolveRepoForPrOrPbi(config, subEdge.upstreamRepo);
+            stackReadyPbis.push({
+                pbiId: child.id,
+                pbiTitle: child.title,
+                repository: repo.alias,
+                baseBranch: repo.baseBranch,
+                repoDefaultBase: repo.baseBranch,
+                stackedOnPrUrl: parentOpen.pr.url,
+                stackedOnPbiId: parent.id,
+                stackPosition: 2,
+                stackTotal: 2,
+                isPremortem: isPremortemTitle(child.title),
+                submodulePin: {
+                    path: subEdge.submodulePath,
+                    upstreamRepo: subEdge.upstreamRepo,
+                    upstreamDefaultBase: upstreamRepoCfg?.baseBranch ?? "dev",
+                    upstreamBranch: parentOpen.headBranch,
+                    commitSha: parentOpen.headSha ?? "",
+                },
+            });
+            continue;
+        }
+
         if (!parentOpen) {
             blockedPbis.push({
                 pbiId: child.id,
@@ -341,6 +521,7 @@ export function planFeatureStack(
             stackPosition: sameRepoDepth(child.id),
             stackTotal: Math.max(sameRepoDepth(child.id), maxChainByRepo.get(repo.alias) ?? 2),
             isPremortem: isPremortemTitle(child.title),
+            submodulePin: null,
         });
     }
 
@@ -354,6 +535,7 @@ export function planFeatureStack(
         stackReadyPbis,
         blockedPbis,
         restackCandidates,
+        submoduleSyncCandidates,
     };
 }
 
@@ -513,6 +695,218 @@ export async function executeRestackPr(
         summary:
             `Rebased PR !${parsed.prNumber} (\`${rebase.headSha.slice(0, 8)}\`) onto \`${newBaseBranch}\`` +
             (needsTargetChange ? `, retargeted base from \`${oldBaseBranch}\` -> \`${newBaseBranch}\`` : "") +
+            (markedReady ? ", and marked Ready for review." : "."),
+    };
+}
+
+/**
+ * Deterministic post-merge (or on-demand) submodule sync for a downstream Broker/MSAL/ADAL PR:
+ * 1. Checks out the downstream PR branch in an isolated worktree.
+ * 2. Updates `<submodulePath>` (e.g., `common`) to latest `origin/<upstreamBranch>` (default: `dev`)
+ *    or a specific `commitSha` (for re-pinning to an updated open upstream PR).
+ * 3. Runs local Gradle verification; on `code-error` (API drift from upstream review), returns
+ *    `status: "verify-failed"` with diagnostics + `worktreePath` so Autopilot launches `sf-watch` to adapt call sites.
+ * 4. Commits the updated submodule pointer (`allowSubmodulePaths`), pushes a normal forward commit
+ *    (no force-push needed), and marks the PR Ready for review when bumping to the upstream default branch.
+ */
+export async function executeSubmoduleSync(
+    options: {
+        prUrl: string;
+        repository?: string;
+        submodulePath?: string;
+        upstreamRepo?: string;
+        upstreamTargetBranch?: string;
+        commitSha?: string;
+        upstreamPrUrl?: string;
+        markReady?: boolean;
+        skipLocalVerify?: boolean;
+    },
+    deps: {
+        config?: SfConfig;
+        runner?: ExecRunner;
+        fetchFn?: typeof globalThis.fetch;
+        fetchPrSnapshotFn?: typeof fetchPrSnapshot;
+        ensurePrWorktreeFn?: typeof ensurePrWorktree;
+        pinSubmoduleCommitFn?: typeof pinSubmoduleCommit;
+        inspectDiffFn?: typeof inspectDiff;
+        runLocalVerificationFn?: typeof runLocalVerification;
+        commitSnapshotFn?: typeof commitSnapshot;
+        markPrReadyFn?: typeof markPrReady;
+    } = {},
+): Promise<SubmoduleSyncResult> {
+    const config = deps.config ?? loadConfig();
+    const runner = deps.runner ?? runCommand;
+    const fetchPrSnapshotFn = deps.fetchPrSnapshotFn ?? fetchPrSnapshot;
+    const ensurePrWorktreeFn = deps.ensurePrWorktreeFn ?? ensurePrWorktree;
+    const pinFn = deps.pinSubmoduleCommitFn ?? pinSubmoduleCommit;
+    const inspectDiffFn = deps.inspectDiffFn ?? inspectDiff;
+    const verifyFn = deps.runLocalVerificationFn ?? runLocalVerification;
+    const commitFn = deps.commitSnapshotFn ?? commitSnapshot;
+    const markReadyFn = deps.markPrReadyFn ?? markPrReady;
+
+    const parsed = parsePrUrl(options.prUrl);
+    const snap = await fetchPrSnapshotFn(config, parsed.url, runner);
+    const repo = resolveRepoForPrOrPbi(config, options.repository, parsed.url);
+    if (!repo) {
+        throw new Error(`Could not resolve repository config for PR ${parsed.url}.`);
+    }
+
+    const upstreamAlias = options.upstreamRepo?.trim() || "common";
+    const upstreamCfg = resolveRepoForPrOrPbi(config, upstreamAlias);
+    const submodulePath = options.submodulePath?.trim() || findSubmoduleEdge(upstreamAlias, repo.alias)?.submodulePath || "common";
+    const upstreamTargetBranch = options.upstreamTargetBranch?.trim() || upstreamCfg?.baseBranch || "dev";
+    const isBumpingToDefault = !options.commitSha?.trim();
+    const shouldMarkReady = options.markReady ?? isBumpingToDefault;
+
+    const repoRoot = resolveRepoRoot(config, repo);
+    const wt = await ensurePrWorktreeFn({
+        repo,
+        repoRoot,
+        worktreesDir: config.worktreesDir,
+        headBranch: snap.headBranch,
+        baseBranch: snap.baseBranch || repo.baseBranch,
+        prNumber: parsed.prNumber,
+        runner,
+    });
+
+    const pinned = await pinFn({
+        repoRoot,
+        worktreePath: wt.worktreePath,
+        submodulePath,
+        commitSha: options.commitSha?.trim() || undefined,
+        targetBranch: isBumpingToDefault ? upstreamTargetBranch : undefined,
+        runner,
+    });
+
+    if (!pinned.changed) {
+        let markedReady = false;
+        if (shouldMarkReady && snap.isDraft) {
+            const ok = await markReadyFn(config, parsed, runner, deps.fetchFn);
+            if (!ok) {
+                return {
+                    status: "mark-ready-failed",
+                    prUrl: parsed.url,
+                    repository: repo.alias,
+                    headBranch: snap.headBranch,
+                    headSha: snap.headSha,
+                    submodulePath,
+                    previousSubmoduleSha: pinned.previousSha,
+                    pinnedSubmoduleSha: pinned.pinnedSha,
+                    markedReady: false,
+                    worktreePath: wt.worktreePath,
+                    verification: null,
+                    diagnostics: "",
+                    summary: `Submodule \`${submodulePath}\` is already at \`${pinned.pinnedSha.slice(0, 8)}\`, but marking PR !${parsed.prNumber} Ready failed.`,
+                };
+            }
+            markedReady = true;
+        }
+        return {
+            status: "already-up-to-date",
+            prUrl: parsed.url,
+            repository: repo.alias,
+            headBranch: snap.headBranch,
+            headSha: snap.headSha,
+            submodulePath,
+            previousSubmoduleSha: pinned.previousSha,
+            pinnedSubmoduleSha: pinned.pinnedSha,
+            markedReady,
+            worktreePath: wt.worktreePath,
+            verification: null,
+            diagnostics: "",
+            summary:
+                `Submodule \`${submodulePath}\` in PR !${parsed.prNumber} is already at \`${pinned.pinnedSha.slice(0, 8)}\`` +
+                (markedReady ? " and PR was marked Ready for review." : "."),
+        };
+    }
+
+    let verification: VerificationResult | null = null;
+    if (!options.skipLocalVerify) {
+        const diff = await inspectDiffFn(wt.worktreePath, wt.baseSha, {
+            allowSubmodulePaths: [submodulePath],
+            runner,
+        });
+        verification = await verifyFn({
+            repo,
+            worktreePath: wt.worktreePath,
+            changedFiles: diff.changedFiles,
+            runner,
+        });
+        if (verification.outcome === "code-error") {
+            return {
+                status: "verify-failed",
+                prUrl: parsed.url,
+                repository: repo.alias,
+                headBranch: snap.headBranch,
+                headSha: snap.headSha,
+                submodulePath,
+                previousSubmoduleSha: pinned.previousSha,
+                pinnedSubmoduleSha: pinned.pinnedSha,
+                markedReady: false,
+                worktreePath: wt.worktreePath,
+                verification,
+                diagnostics: verification.diagnostics,
+                summary:
+                    `Updated \`${submodulePath}\` submodule to \`${pinned.pinnedSha.slice(0, 8)}\`, but local verification failed (${verification.summary}). ` +
+                    `Upstream API may have changed during review; run sf-watch to adapt ${repo.alias} call sites.`,
+            };
+        }
+    }
+
+    const refLabel = isBumpingToDefault ? `${upstreamAlias}/${upstreamTargetBranch}` : `${upstreamAlias} PR`;
+    const upstreamNote = options.upstreamPrUrl ? ` (${options.upstreamPrUrl})` : "";
+    const commitRes = await commitFn(
+        wt.worktreePath,
+        `Update ${submodulePath} submodule to ${refLabel} (${pinned.pinnedSha.slice(0, 8)})${upstreamNote}`,
+        { allowSubmodulePaths: [submodulePath], runner },
+    );
+
+    await runOrThrow(
+        "git",
+        ["push", "origin", `HEAD:refs/heads/${snap.headBranch}`],
+        { cwd: wt.worktreePath, timeoutMs: 120_000 },
+        runner,
+    );
+
+    let markedReady = false;
+    if (shouldMarkReady && snap.isDraft) {
+        const ok = await markReadyFn(config, parsed, runner, deps.fetchFn);
+        if (!ok) {
+            return {
+                status: "mark-ready-failed",
+                prUrl: parsed.url,
+                repository: repo.alias,
+                headBranch: snap.headBranch,
+                headSha: commitRes.sha,
+                submodulePath,
+                previousSubmoduleSha: pinned.previousSha,
+                pinnedSubmoduleSha: pinned.pinnedSha,
+                markedReady: false,
+                worktreePath: wt.worktreePath,
+                verification,
+                diagnostics: "",
+                summary: `Pushed \`${submodulePath}\` submodule update (\`${commitRes.sha.slice(0, 8)}\`), but marking PR !${parsed.prNumber} Ready failed.`,
+            };
+        }
+        markedReady = true;
+    }
+
+    return {
+        status: "synced",
+        prUrl: parsed.url,
+        repository: repo.alias,
+        headBranch: snap.headBranch,
+        headSha: commitRes.sha,
+        submodulePath,
+        previousSubmoduleSha: pinned.previousSha,
+        pinnedSubmoduleSha: pinned.pinnedSha,
+        markedReady,
+        worktreePath: wt.worktreePath,
+        verification,
+        diagnostics: "",
+        summary:
+            `Updated \`${submodulePath}\` submodule in PR !${parsed.prNumber} to \`${pinned.pinnedSha.slice(0, 8)}\` (${refLabel}), ` +
+            `pushed commit \`${commitRes.sha.slice(0, 8)}\`` +
             (markedReady ? ", and marked Ready for review." : "."),
     };
 }

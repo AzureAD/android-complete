@@ -25,7 +25,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
     const { loadConfig } = await import("../../../tools/sf/core/config.ts");
     const { inspectFeatureLive } = await import("../../../tools/sf/core/feature-state.ts");
     const { evaluateFeaturePulse } = await import("../../../tools/sf/core/pr-lifecycle.ts");
-    const { executeRestackPr } = await import("../../../tools/sf/core/pr-stack.ts");
+    const { executeRestackPr, executeSubmoduleSync } = await import("../../../tools/sf/core/pr-stack.ts");
     const { RunStore } = await import("../../../tools/sf/core/store.ts");
     const { readWorkflowRunTerminalState } = await import("../../../tools/sf/dashboard/transcripts.ts");
     const { SF_DESIGN_META, runSfDesign } = await import("../../../tools/sf/workflows/sf-design.ts");
@@ -72,17 +72,18 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                         `The user invoked /sf with arguments:\n${context.args || "(none)"}\n\n` +
                         "Determine intent from the arguments:\n" +
                         "1. **`autopilot off`** / stop autopilot: clear this session's automation via `save_session_automation({ clear: true })` and confirm.\n" +
-                        "2. **`restack`** (e.g., `/sf 3774178 restack`): call `sf_feature_pulse({ featureId })`, inspect `stackPlan.restackCandidates`, and call `sf_restack_pr` on each stacked PR (rebasing onto parent or default base, running local verification, pushing `--force-with-lease`, and retargeting + marking Ready when targeting the default base).\n" +
-                        "3. **`stack`** (e.g., `/sf 3774178 stack`): call `sf_feature_pulse({ featureId, stackMode: true })` to enable stacked-PR mode for this feature. Launch `sf-code` for the next `stackPlan.stackReadyPbis` item passing `baseBranch`, `stackedOnPrUrl`, `stackedOnPbiId`, `stackPosition`, `stackTotal`, and `publishMode: \"draft\"` (stacking same-repo linear PBIs including pre-mortem Draft PRs, while leaving cross-repo deps for merge). Offer to turn on `/sf <featureId> autopilot --stack` so subsequent layers and post-merge restacking happen automatically.\n" +
+                        "2. **`restack`** (e.g., `/sf 3774178 restack`): call `sf_feature_pulse({ featureId })`, inspect `stackPlan.restackCandidates` (calling `sf_restack_pr`) AND `stackPlan.submoduleSyncCandidates` (calling `sf_sync_submodule` for any `needs-submodule-bump-to-default` PRs).\n" +
+                        "3. **`stack`** (e.g., `/sf 3774178 stack`): call `sf_feature_pulse({ featureId, stackMode: true })` to enable stacked-PR mode for this feature. Launch `sf-code` for the next `stackPlan.stackReadyPbis` item passing `baseBranch`, `stackedOnPrUrl`, `stackedOnPbiId`, `stackPosition`, `stackTotal`, `publishMode: \"draft\"`, and (for cross-repo `common` -> `broker`/`msal`/`adal` submodule stacks) `submodulePinPath`, `submodulePinSha`, `submodulePinBranch`, `submoduleUpstreamRepo`. Offer to turn on `/sf <featureId> autopilot --stack` so subsequent layers, post-merge restacking, and post-merge `common/dev` submodule bumps happen automatically.\n" +
                         "4. **`autopilot`** (e.g., `/sf 3774178 autopilot` or `/sf 3774178 autopilot --stack`): call `sf_feature_pulse({ featureId, ...(stackRequested ? { stackMode: true } : {}) })`, then attach a native Copilot App session automation via `save_session_automation` " +
                         "(default `interval: \"cron\"`, `cron_expression: \"*/20 8-19 * * 1-5\"` unless the user specified another cadence) whose durable prompt instructs each wake to:\n" +
                         "   - Call `sf_feature_pulse({ featureId })`.\n" +
                         "   - If `recommendedAction.kind === \"noop\"`: reply in one short line and stop.\n" +
                         "   - If `recommendedAction.kind === \"restack-pr\"`: call `sf_restack_pr({ prUrl, repository, oldBaseBranch, newBaseBranch, markReady: true })` to rebase onto the default base branch, verify locally, push, retarget, and auto-mark Ready for review (if rebase hits conflicts, report the conflicting files or launch `sf-watch`).\n" +
+                        "   - If `recommendedAction.kind === \"sync-submodule\"`: call `sf_sync_submodule({ prUrl, repository, submodulePath, upstreamRepo, upstreamTargetBranch: upstreamDefaultBase, upstreamPrUrl, markReady: true })` to bump the submodule to merged `origin/dev`, verify locally, push a forward commit, and auto-mark Ready. If `status === \"verify-failed\"` (API drift from upstream review), automatically launch `sf-watch` on `prUrl` so `code-builder` adapts the downstream call sites.\n" +
                         "   - If `recommendedAction.kind === \"run-watch\"`: run `sf-watch` via `run_dynamic_workflow` with `{ prUrl, featureId, pbiId, waitForCi: true }` (tactical human/bot comments are fixed & replied to; human design/scope questions escalate without guessing).\n" +
                         "   - If `recommendedAction.kind === \"notify-ready-to-merge\"`: highlight clearly that the PR is approved with green CI and ready for the user's manual merge (NEVER auto-merge).\n" +
                         "   - If `recommendedAction.kind === \"escalate-to-owner\"`: summarize the non-PR CI flake or human question and wait for the owner.\n" +
-                        "   - If `recommendedAction.kind === \"start-next-pbi\"`: automatically launch `sf-code` via `run_dynamic_workflow` with `{ featureId, pbiId, repository, publishMode: \"draft\", ...(baseBranch ? { baseBranch, stackedOnPrUrl, stackedOnPbiId, stackPosition, stackTotal } : {}) }` so the next unblocked (or stacked) PBI opens as a Draft PR.\n" +
+                        "   - If `recommendedAction.kind === \"start-next-pbi\"`: automatically launch `sf-code` via `run_dynamic_workflow` with `{ featureId, pbiId, repository, publishMode: \"draft\", ...(baseBranch ? { baseBranch, stackedOnPrUrl, stackedOnPbiId, stackPosition, stackTotal } : {}), ...(submodulePinPath ? { submodulePinPath, submodulePinSha, submodulePinBranch, submoduleUpstreamRepo } : {}) }` so the next unblocked (or stacked / submodule-pinned) PBI opens as a Draft PR.\n" +
                         "   - If `recommendedAction.kind === \"feature-complete\"`: report completion and clear the schedule via `save_session_automation({ clear: true })`.\n" +
                         "   Also act immediately on the initial pulse result right now if it is not `noop`!\n" +
                         "5. Otherwise: call `sf_feature` (and `sf_feature_pulse` / `sf_status` as needed) to inspect live external state across ADO, AuthLibrariesApiReview, and code PRs, summarize the derived stage, and recommend or launch the exact next native Dynamic Workflow (`sf-design`, `sf-plan`, `sf-code`, `sf-watch`, or `sf-retire`).",
@@ -346,6 +347,60 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                         },
                         { config: getConfig() },
                     );
+                    return JSON.stringify(result, null, 2);
+                },
+            },
+            {
+                name: "sf_sync_submodule",
+                description:
+                    "Update a downstream Broker/MSAL/ADAL PR's `common` git submodule pointer (e.g., to latest merged `origin/dev` once the upstream `common` PR merges), verify locally, push a forward commit, and mark the PR Ready for review.",
+                parameters: {
+                    type: "object",
+                    required: ["prUrl"],
+                    properties: {
+                        prUrl: { type: "string", description: "Full GitHub/GHE PR URL of the downstream repo (broker/msal/adal)." },
+                        repository: { type: "string", description: "Optional repository alias if not auto-matched from URL." },
+                        submodulePath: { type: "string", description: "Submodule path inside the downstream repo (default: \"common\")." },
+                        upstreamRepo: { type: "string", description: "Upstream repository alias (default: \"common\")." },
+                        upstreamTargetBranch: { type: "string", description: "Upstream branch to bump to after merge (default: \"dev\")." },
+                        commitSha: { type: "string", description: "Optional specific upstream commit SHA (for re-pinning to an updated open upstream PR instead of default branch)." },
+                        upstreamPrUrl: { type: "string", description: "Optional upstream PR URL for the commit message." },
+                        markReady: { type: "boolean", description: "Mark the downstream PR Ready for review after pushing (defaults to true when bumping to upstream default branch)." },
+                        skipLocalVerify: { type: "boolean", description: "Skip local Gradle verification before pushing." },
+                    },
+                    additionalProperties: false,
+                },
+                skipPermission: true,
+                handler: async (args) => {
+                    if (typeof args?.prUrl !== "string" || !args.prUrl.trim()) {
+                        throw new Error("sf_sync_submodule requires prUrl.");
+                    }
+                    const cfg = getConfig();
+                    const result = await executeSubmoduleSync(
+                        {
+                            prUrl: args.prUrl.trim(),
+                            repository: typeof args.repository === "string" ? args.repository : undefined,
+                            submodulePath: typeof args.submodulePath === "string" ? args.submodulePath : undefined,
+                            upstreamRepo: typeof args.upstreamRepo === "string" ? args.upstreamRepo : undefined,
+                            upstreamTargetBranch: typeof args.upstreamTargetBranch === "string" ? args.upstreamTargetBranch : undefined,
+                            commitSha: typeof args.commitSha === "string" ? args.commitSha : undefined,
+                            upstreamPrUrl: typeof args.upstreamPrUrl === "string" ? args.upstreamPrUrl : undefined,
+                            markReady: typeof args.markReady === "boolean" ? args.markReady : undefined,
+                            skipLocalVerify: typeof args.skipLocalVerify === "boolean" ? args.skipLocalVerify : undefined,
+                        },
+                        { config: cfg },
+                    );
+                    if (
+                        (result.status === "synced" || result.status === "already-up-to-date") &&
+                        !args.commitSha
+                    ) {
+                        const store = new RunStore(cfg.dbPath);
+                        try {
+                            store.markPrSubmoduleSynced(result.prUrl, result.pinnedSubmoduleSha);
+                        } finally {
+                            store.close();
+                        }
+                    }
                     return JSON.stringify(result, null, 2);
                 },
             },

@@ -132,6 +132,7 @@ export interface PrLifecycleRecord {
     lastHandledFingerprint: string | null;
     lastNotifiedPhase: string | null;
     lastNotifiedHeadSha: string | null;
+    submoduleSyncedSha: string | null;
     headSha: string | null;
     summary: string | null;
     payload: Record<string, unknown>;
@@ -148,6 +149,7 @@ interface RawPrLifecycleRow {
     last_handled_fingerprint: string | null;
     last_notified_phase: string | null;
     last_notified_head_sha: string | null;
+    submodule_synced_sha?: string | null;
     head_sha: string | null;
     summary: string | null;
     payload_json: string;
@@ -174,6 +176,7 @@ function toPrLifecycleRecord(row: RawPrLifecycleRow): PrLifecycleRecord {
         lastHandledFingerprint: row.last_handled_fingerprint,
         lastNotifiedPhase: row.last_notified_phase,
         lastNotifiedHeadSha: row.last_notified_head_sha,
+        submoduleSyncedSha: row.submodule_synced_sha ?? null,
         headSha: row.head_sha,
         summary: row.summary,
         payload,
@@ -350,6 +353,10 @@ export class RunStore {
         }
         if (!cols.some((c) => c.name === "session_id")) {
             this.db.exec("ALTER TABLE runs ADD COLUMN session_id TEXT;");
+        }
+        const lcCols = this.db.prepare("PRAGMA table_info(pr_lifecycle)").all() as Array<{ name: string }>;
+        if (!lcCols.some((c) => c.name === "submodule_synced_sha")) {
+            this.db.exec("ALTER TABLE pr_lifecycle ADD COLUMN submodule_synced_sha TEXT;");
         }
     }
 
@@ -686,6 +693,21 @@ export class RunStore {
         this.db.prepare(
             "UPDATE pr_lifecycle SET last_notified_phase = ?, last_notified_head_sha = ?, updated_at = ? WHERE pr_url = ?",
         ).run(phase, headSha ?? null, new Date().toISOString(), prUrl);
+    }
+
+    markPrSubmoduleSynced(prUrl: string, syncedSha: string): void {
+        const now = new Date().toISOString();
+        const existing = this.getPrLifecycle(prUrl);
+        if (existing) {
+            this.db.prepare(
+                "UPDATE pr_lifecycle SET submodule_synced_sha = ?, updated_at = ? WHERE pr_url = ?",
+            ).run(syncedSha, now, prUrl);
+        } else {
+            this.db.prepare(`
+                INSERT INTO pr_lifecycle (pr_url, phase, fingerprint, submodule_synced_sha, payload_json, updated_at)
+                VALUES (?, 'awaiting-approval', ?, ?, '{}', ?)
+            `).run(prUrl, syncedSha.slice(0, 16), syncedSha, now);
+        }
     }
 
     getFeatureStackMode(featureId: string | number): boolean {

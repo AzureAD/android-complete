@@ -13,6 +13,7 @@ import { evaluateFeaturePulse } from "../core/pr-lifecycle.ts";
 import {
     computeTransitiveImmediateParents,
     executeRestackPr,
+    executeSubmoduleSync,
     planFeatureStack,
 } from "../core/pr-stack.ts";
 import {
@@ -23,7 +24,12 @@ import {
     type PrSnapshot,
 } from "../core/providers.ts";
 import { RunStore } from "../core/store.ts";
-import { rebaseStackedPrBranch } from "../core/worktree.ts";
+import {
+    commitSnapshot,
+    pinSubmoduleCommit,
+    readSubmodulePointer,
+    rebaseStackedPrBranch,
+} from "../core/worktree.ts";
 import type { WorkflowCtx } from "../workflows/helpers.ts";
 import { runSfCode, type SfCodeArgs } from "../workflows/sf-code.ts";
 
@@ -505,6 +511,331 @@ describe("Stacked PRs: DAG planning, squash-merge rebase, retargeting, and Autop
             assert.equal(pushedForce, true);
             assert.deepEqual(retargetCalledWith, { targetBranch: "working", markReady: true });
             assert.equal(restackRes.markedReady, true);
+        } finally {
+            store.close();
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("pins real git common submodule to unmerged PR commit, respects allowSubmodulePaths, and bumps to dev after merge", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-submod-git-"));
+        const commonBare = path.join(tmp, "common.git");
+        const commonWork = path.join(tmp, "common-work");
+        const brokerBare = path.join(tmp, "broker.git");
+        const brokerWork = path.join(tmp, "broker");
+        mkdirSync(commonBare, { recursive: true });
+        mkdirSync(brokerBare, { recursive: true });
+
+        const gitEnv = { ...process.env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "protocol.file.allow", GIT_CONFIG_VALUE_0: "always" };
+        const runGit = (cwd: string, args: string[]) =>
+            execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8", stdio: "pipe" }).trim();
+
+        try {
+            // Setup bare common repo with initial dev commit
+            runGit(commonBare, ["init", "--bare", "-b", "dev"]);
+            runGit(tmp, ["clone", commonBare, commonWork]);
+            runGit(commonWork, ["config", "user.email", "sf@example.com"]);
+            runGit(commonWork, ["config", "user.name", "SF Test"]);
+            writeFileSync(path.join(commonWork, "Api.kt"), "object Api { fun v1() = 1 }\n", "utf8");
+            runGit(commonWork, ["add", "Api.kt"]);
+            runGit(commonWork, ["commit", "-m", "common initial"]);
+            const baseCommonSha = runGit(commonWork, ["rev-parse", "HEAD"]);
+            runGit(commonWork, ["push", "-u", "origin", "dev"]);
+
+            // Setup bare broker repo with `common` submodule pointing at baseCommonSha
+            runGit(brokerBare, ["init", "--bare", "-b", "dev"]);
+            runGit(tmp, ["clone", brokerBare, brokerWork]);
+            runGit(brokerWork, ["config", "user.email", "sf@example.com"]);
+            runGit(brokerWork, ["config", "user.name", "SF Test"]);
+            runGit(brokerWork, ["submodule", "add", commonBare, "common"]);
+            writeFileSync(path.join(brokerWork, "Broker.kt"), "class Broker\n", "utf8");
+            runGit(brokerWork, ["add", "-A"]);
+            runGit(brokerWork, ["commit", "-m", "broker initial with common submodule"]);
+            runGit(brokerWork, ["push", "-u", "origin", "dev"]);
+
+            // Create unmerged PR branch in common
+            runGit(commonWork, ["checkout", "-b", "sf/pbi-common"]);
+            writeFileSync(path.join(commonWork, "Api.kt"), "object Api { fun v1() = 1; fun v2() = 2 }\n", "utf8");
+            runGit(commonWork, ["add", "Api.kt"]);
+            runGit(commonWork, ["commit", "-m", "Add Api.v2"]);
+            const prCommonSha = runGit(commonWork, ["rev-parse", "HEAD"]);
+            runGit(commonWork, ["push", "-u", "origin", "sf/pbi-common"]);
+
+            // Create an isolated worktree of broker on a new PR branch
+            const wtPath = path.join(tmp, "wt-broker");
+            runGit(brokerWork, ["worktree", "add", "-b", "sf/pbi-broker", wtPath, "origin/dev"]);
+
+            const runnerWithFileAllow = async (cmd: string, args: readonly string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
+                const { runCommand } = await import("../core/exec.ts");
+                return runCommand(cmd, args, { ...opts, env: { ...(opts.env ?? process.env), ...gitEnv } });
+            };
+
+            // Pin common submodule in broker worktree to unmerged PR commit `prCommonSha`
+            const pin1 = await pinSubmoduleCommit({
+                repoRoot: brokerWork,
+                worktreePath: wtPath,
+                submodulePath: "common",
+                commitSha: prCommonSha,
+                branch: "sf/pbi-common",
+                runner: runnerWithFileAllow,
+            });
+            assert.equal(pin1.previousSha, baseCommonSha);
+            assert.equal(pin1.pinnedSha, prCommonSha);
+            assert.equal(pin1.changed, true);
+
+            // Without allowSubmodulePaths, commitSnapshot must NOT commit the submodule bump
+            const blockedCommit = await commitSnapshot(wtPath, "Should skip submodule", { runner: runnerWithFileAllow });
+            assert.equal(blockedCommit.committed, false);
+
+            // With allowSubmodulePaths: ["common"], commitSnapshot commits the exact 160000 gitlink!
+            const allowedCommit = await commitSnapshot(wtPath, "Pin common to PR commit", {
+                allowSubmodulePaths: ["common"],
+                runner: runnerWithFileAllow,
+            });
+            assert.equal(allowedCommit.committed, true);
+            assert.deepEqual(allowedCommit.changedFiles, ["common"]);
+            assert.equal(await readSubmodulePointer(wtPath, "common", runnerWithFileAllow), prCommonSha);
+
+            // Now merge common PR into common/dev (squash commit!) and bump broker's common submodule to origin/dev
+            runGit(commonWork, ["checkout", "dev"]);
+            runGit(commonWork, ["merge", "--squash", "sf/pbi-common"]);
+            runGit(commonWork, ["commit", "-m", "Merged common PR"]);
+            const mergedDevSha = runGit(commonWork, ["rev-parse", "HEAD"]);
+            runGit(commonWork, ["push", "origin", "dev"]);
+
+            const pin2 = await pinSubmoduleCommit({
+                repoRoot: brokerWork,
+                worktreePath: wtPath,
+                submodulePath: "common",
+                targetBranch: "dev",
+                runner: runnerWithFileAllow,
+            });
+            assert.equal(pin2.previousSha, prCommonSha);
+            assert.equal(pin2.pinnedSha, mergedDevSha);
+            assert.equal(pin2.changed, true);
+
+            const bumpCommit = await commitSnapshot(wtPath, "Update common submodule to dev", {
+                allowSubmodulePaths: ["common"],
+                runner: runnerWithFileAllow,
+            });
+            assert.equal(bumpCommit.committed, true);
+            assert.equal(await readSubmodulePointer(wtPath, "common", runnerWithFileAllow), mergedDevSha);
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("drives cross-repo common -> broker submodule stacking, blocks premature broker merge, and auto-bumps to dev on common merge", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-xrepo-sub-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+        const store = new RunStore(":memory:");
+
+        const commonPrUrl = "https://github.com/AzureAD/microsoft-authentication-library-common-for-android/pull/3410";
+        const brokerPrUrl = "https://msft.ghe.com/security/ad-accounts-for-android/pull/430";
+        let commonPrState = "OPEN";
+        let brokerPrOpen = false;
+        let brokerPrDraft = true;
+        let brokerApproved = false;
+
+        const buildFeat = (): FeatureLiveState =>
+            deriveFeatureState({
+                feature: makeWi({ id: 3900001, type: "Feature", title: "IPC Retry Telemetry", parentId: null }),
+                designPrs: [],
+                children: [
+                    {
+                        workItem: makeWi({ id: 3900010, title: "Emit IPC retry count in common", tags: ["repo:common"], state: "Active" }),
+                        linkedPrs: [{
+                            url: commonPrUrl,
+                            prNumber: 3410,
+                            repoSlug: "AzureAD/microsoft-authentication-library-common-for-android",
+                            state: commonPrState,
+                            isDraft: false,
+                            title: "Emit IPC retry count",
+                            headBranch: "sf/pbi-3900010",
+                            baseBranch: "dev",
+                            headSha: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+                        }],
+                    },
+                    {
+                        workItem: makeWi({ id: 3900011, title: "Allowlist attribute in broker4j", tags: ["repo:broker"], predecessorIds: [3900010] }),
+                        linkedPrs: brokerPrOpen
+                            ? [{
+                                url: brokerPrUrl,
+                                prNumber: 430,
+                                repoSlug: "security/ad-accounts-for-android",
+                                state: "OPEN",
+                                isDraft: brokerPrDraft,
+                                title: "Allowlist attribute in broker4j",
+                                headBranch: "sf/pbi-3900011",
+                                baseBranch: "dev",
+                                headSha: "bbbb2222",
+                            }]
+                            : [],
+                    },
+                ],
+            });
+
+        const pulseDeps = {
+            inspectFeatureLiveFn: async () => buildFeat(),
+            fetchPrSnapshotFn: async (_cfg: typeof config, url: string) =>
+                url === commonPrUrl
+                    ? makePrSnap({
+                        parsed: parsePrUrl(commonPrUrl),
+                        state: commonPrState,
+                        isDraft: false,
+                        headBranch: "sf/pbi-3900010",
+                        baseBranch: "dev",
+                        headSha: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+                    })
+                    : makePrSnap({
+                        parsed: parsePrUrl(brokerPrUrl),
+                        state: "OPEN",
+                        isDraft: brokerPrDraft,
+                        headBranch: "sf/pbi-3900011",
+                        baseBranch: "dev",
+                        headSha: "bbbb2222",
+                        approval: {
+                            decision: brokerApproved ? "approved" : "review-required",
+                            approvedBy: brokerApproved ? ["Fadi"] : [],
+                            changesRequestedBy: [],
+                            requiredApprovalsMet: brokerApproved,
+                        },
+                    }),
+        };
+
+        try {
+            // 1. Common PR is open -> stackMode immediately unblocks Broker PBI with submodulePin!
+            const p1 = await evaluateFeaturePulse(config, store, 3900001, { ...pulseDeps, stackMode: true });
+            assert.equal(p1.recommendedAction.kind, "start-next-pbi");
+            assert.equal(p1.recommendedAction.pbiId, 3900011);
+            assert.equal(p1.recommendedAction.repository, "broker");
+            assert.equal(p1.recommendedAction.submodulePinPath, "common");
+            assert.equal(p1.recommendedAction.submodulePinSha, "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111");
+            assert.equal(p1.recommendedAction.submoduleUpstreamRepo, "common");
+
+            // 2. Verify DO NOT MERGE BEFORE UPSTREAM banner in formatPrBody
+            const bannerBody = formatPrBody({
+                summary: "Allowlist attribute.",
+                workItemId: 3900011,
+                verificationSummary: "Passed.",
+                reviewSummary: "GO",
+                repo: config.repositories.broker,
+                stackContext: {
+                    parentPrUrl: commonPrUrl,
+                    parentPbiId: 3900010,
+                    parentBranch: "dev",
+                    repoDefaultBase: "dev",
+                    submodulePin: {
+                        path: "common",
+                        commitSha: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+                        upstreamRepo: "common",
+                        upstreamDefaultBase: "dev",
+                        upstreamBranch: "sf/pbi-3900010",
+                    },
+                },
+            });
+            assert.match(bannerBody, /Cross-Repo Stacked PR \(DO NOT MERGE BEFORE UPSTREAM\)/);
+            assert.match(bannerBody, /aaaa1111aa/);
+
+            // 3. Merge-order safety: even if Broker PR is non-draft & approved while Common PR is still OPEN,
+            //    Autopilot MUST NOT emit notify-ready-to-merge for Broker!
+            brokerPrOpen = true;
+            brokerPrDraft = false;
+            brokerApproved = true;
+            const p2 = await evaluateFeaturePulse(config, store, 3900001, pulseDeps);
+            assert.equal(p2.recommendedAction.kind, "noop");
+
+            // 4. Common PR merges -> Autopilot immediately emits `sync-submodule` with `markReady: true`!
+            brokerPrDraft = true;
+            brokerApproved = false;
+            commonPrState = "MERGED";
+            const p3 = await evaluateFeaturePulse(config, store, 3900001, pulseDeps);
+            assert.equal(p3.recommendedAction.kind, "sync-submodule");
+            assert.equal(p3.recommendedAction.prUrl, brokerPrUrl);
+            assert.equal(p3.recommendedAction.submodulePath, "common");
+            assert.equal(p3.recommendedAction.upstreamDefaultBase, "dev");
+            assert.equal(p3.recommendedAction.markReady, true);
+
+            // 5. executeSubmoduleSync on API drift -> returns verify-failed without pushing (so Autopilot triggers sf-watch!)
+            let pushedOnDrift = false;
+            const driftRes = await executeSubmoduleSync(
+                { prUrl: brokerPrUrl, repository: "broker", submodulePath: "common", upstreamTargetBranch: "dev" },
+                {
+                    config,
+                    runner: async (cmd, args) => {
+                        if (cmd === "git" && args[0] === "push") pushedOnDrift = true;
+                        return { stdout: "", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 };
+                    },
+                    fetchPrSnapshotFn: pulseDeps.fetchPrSnapshotFn,
+                    ensurePrWorktreeFn: async () => ({
+                        repoAlias: "broker", repoRoot: tmp, worktreePath: tmp,
+                        branch: "sf/pbi-3900011", baseRef: "origin/dev", baseSha: "0000", reused: true,
+                    }),
+                    pinSubmoduleCommitFn: async () => ({
+                        submodulePath: "common", previousSha: "aaaa1111", pinnedSha: "cccc3333", changed: true,
+                    }),
+                    inspectDiffFn: async () => ({
+                        baseSha: "0000", headSha: "bbbb2222", changedFiles: ["common"], uncommittedFiles: [],
+                        protectedViolations: [], submoduleChanges: ["common"], diffStat: "", diffPatch: "", patchTruncated: false,
+                    }),
+                    runLocalVerificationFn: async () => ({
+                        outcome: "code-error", command: "gradlew", tasks: [":broker4j:test"],
+                        exitCode: 1, durationMs: 100, summary: "Compile failed",
+                        diagnostics: "Unresolved reference: oldMethodName",
+                    }),
+                },
+            );
+            assert.equal(driftRes.status, "verify-failed");
+            assert.equal(pushedOnDrift, false);
+            assert.match(driftRes.diagnostics, /oldMethodName/);
+
+            // 6. executeSubmoduleSync on green verify -> commits, pushes forward (NO force push!), and calls markPrReady!
+            let pushArgs: string[] = [];
+            let markedReadyCalled = false;
+            const okRes = await executeSubmoduleSync(
+                { prUrl: brokerPrUrl, repository: "broker", submodulePath: "common", upstreamTargetBranch: "dev", markReady: true },
+                {
+                    config,
+                    runner: async (cmd, args) => {
+                        if (cmd === "git" && args[0] === "push") pushArgs = [...args];
+                        return { stdout: "", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 };
+                    },
+                    fetchPrSnapshotFn: pulseDeps.fetchPrSnapshotFn,
+                    ensurePrWorktreeFn: async () => ({
+                        repoAlias: "broker", repoRoot: tmp, worktreePath: tmp,
+                        branch: "sf/pbi-3900011", baseRef: "origin/dev", baseSha: "0000", reused: true,
+                    }),
+                    pinSubmoduleCommitFn: async () => ({
+                        submodulePath: "common", previousSha: "aaaa1111", pinnedSha: "cccc3333", changed: true,
+                    }),
+                    inspectDiffFn: async () => ({
+                        baseSha: "0000", headSha: "bbbb2222", changedFiles: ["common"], uncommittedFiles: [],
+                        protectedViolations: [], submoduleChanges: ["common"], diffStat: "", diffPatch: "", patchTruncated: false,
+                    }),
+                    runLocalVerificationFn: async () => ({
+                        outcome: "passed", command: "gradlew", tasks: [":broker4j:test"],
+                        exitCode: 0, durationMs: 100, summary: "Passed", diagnostics: "",
+                    }),
+                    commitSnapshotFn: async (_wt, _msg, opts) => {
+                        assert.deepEqual(opts?.allowSubmodulePaths, ["common"]);
+                        return { committed: true, sha: "dddd4444", changedFiles: ["common"] };
+                    },
+                    markPrReadyFn: async () => {
+                        markedReadyCalled = true;
+                        return true;
+                    },
+                },
+            );
+            assert.equal(okRes.status, "synced");
+            assert.equal(okRes.markedReady, true);
+            assert.equal(markedReadyCalled, true);
+            assert.equal(pushArgs.includes("--force-with-lease"), false);
+            assert.ok(pushArgs.includes("HEAD:refs/heads/sf/pbi-3900011"));
+
+            // Once marked synced in store, next pulse will NOT loop on sync-submodule!
+            store.markPrSubmoduleSynced(brokerPrUrl, okRes.pinnedSubmoduleSha);
+            const p4 = await evaluateFeaturePulse(config, store, 3900001, pulseDeps);
+            assert.notEqual(p4.recommendedAction.kind, "sync-submodule");
         } finally {
             store.close();
             rmSync(tmp, { recursive: true, force: true });

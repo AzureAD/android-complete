@@ -105,6 +105,20 @@ export type FeaturePulseAction =
         command: string;
     }
     | {
+        kind: "sync-submodule";
+        prUrl: string;
+        pbiId: number | null;
+        repo: string;
+        headBranch: string;
+        submodulePath: string;
+        upstreamRepo: string;
+        upstreamDefaultBase: string;
+        upstreamPrUrl: string | null;
+        markReady: boolean;
+        reason: string;
+        command: string;
+    }
+    | {
         kind: "start-next-pbi";
         pbiId: number;
         pbiTitle: string;
@@ -114,6 +128,10 @@ export type FeaturePulseAction =
         stackedOnPbiId?: number | null;
         stackPosition?: number;
         stackTotal?: number;
+        submodulePinPath?: string;
+        submodulePinSha?: string;
+        submodulePinBranch?: string;
+        submoduleUpstreamRepo?: string;
         publishMode: "draft";
         mergedPrUrls: string[];
         reason: string;
@@ -421,6 +439,11 @@ export async function evaluateFeaturePulse(
 
     const stackPlan = planFeatureStack(feature, config, liveSnapshotsByUrl);
     const stackedOpenUrls = new Set(stackPlan.restackCandidates.map((c) => c.prUrl));
+    const waitingUpstreamSubmoduleUrls = new Set(
+        stackPlan.submoduleSyncCandidates
+            .filter((c) => c.kind === "waiting-upstream-merge")
+            .map((c) => c.prUrl),
+    );
 
     const makeResult = (recommendedAction: FeaturePulseAction): FeaturePulseResult => ({
         featureId,
@@ -441,7 +464,7 @@ export async function evaluateFeaturePulse(
     const activeWatchUrls = new Set(activeRuns.filter((r) => r.workflow === "sf-watch" && r.prUrl).map((r) => r.prUrl!));
     const activeCodePbiIds = new Set(activeRuns.filter((r) => r.workflow === "sf-code" && r.pbiId).map((r) => Number(r.pbiId)));
 
-    // 0. Stacked PR whose parent PR merged -> rebase onto default base, retarget & mark Ready for Review!
+    // 0a. Same-repo stacked PR whose parent PR merged -> rebase onto default base, retarget & mark Ready!
     const needsRestack = stackPlan.restackCandidates.find((c) => c.kind === "needs-restack-to-default");
     if (needsRestack) {
         return makeResult({
@@ -455,6 +478,29 @@ export async function evaluateFeaturePulse(
             markReady: needsRestack.markReady,
             reason: needsRestack.reason,
             command: `sf_restack_pr(prUrl: "${needsRestack.prUrl}", newBaseBranch: "${needsRestack.newBaseBranch}", markReady: true)`,
+        });
+    }
+
+    // 0b. Cross-repo submodule-stacked PR whose upstream PR (e.g., common) merged -> bump submodule to origin/dev & mark Ready!
+    const needsSubmoduleBump = stackPlan.submoduleSyncCandidates.find((c) => {
+        if (c.kind !== "needs-submodule-bump-to-default") return false;
+        const prev = prevByUrl.get(c.prUrl);
+        return !prev?.submoduleSyncedSha;
+    });
+    if (needsSubmoduleBump) {
+        return makeResult({
+            kind: "sync-submodule",
+            prUrl: needsSubmoduleBump.prUrl,
+            pbiId: needsSubmoduleBump.pbiId,
+            repo: needsSubmoduleBump.repo,
+            headBranch: needsSubmoduleBump.headBranch,
+            submodulePath: needsSubmoduleBump.submodulePath,
+            upstreamRepo: needsSubmoduleBump.upstreamRepo,
+            upstreamDefaultBase: needsSubmoduleBump.upstreamDefaultBase,
+            upstreamPrUrl: needsSubmoduleBump.upstreamPrUrl,
+            markReady: needsSubmoduleBump.markReady,
+            reason: needsSubmoduleBump.reason,
+            command: `sf_sync_submodule(prUrl: "${needsSubmoduleBump.prUrl}", submodulePath: "${needsSubmoduleBump.submodulePath}", upstreamTargetBranch: "${needsSubmoduleBump.upstreamDefaultBase}", markReady: true)`,
         });
     }
 
@@ -493,9 +539,9 @@ export async function evaluateFeaturePulse(
         });
     }
 
-    // 2. Newly approved & ready for human merge (default-base PRs only — never merge a stacked PR into its parent!)
+    // 2. Newly approved & ready for human merge (default-base PRs whose upstream submodule PR is already merged!)
     const readyMergePr = prs.find((entry) => {
-        if (stackedOpenUrls.has(entry.prUrl)) return false;
+        if (stackedOpenUrls.has(entry.prUrl) || waitingUpstreamSubmoduleUrls.has(entry.prUrl)) return false;
         if (entry.lifecycle.phase !== "approved-ready-to-merge") return false;
         const prev = prevByUrl.get(entry.prUrl);
         return !(
@@ -545,15 +591,26 @@ export async function evaluateFeaturePulse(
     if (stackMode) {
         const nextStacked = stackPlan.stackReadyPbis.find((p) => !activeCodePbiIds.has(p.pbiId));
         if (nextStacked) {
-            const isStacked = Boolean(nextStacked.stackedOnPrUrl);
-            const stackNote = isStacked
-                ? `Stacked (${nextStacked.stackPosition}/${nextStacked.stackTotal}) on ${nextStacked.stackedOnPrUrl} (base \`${nextStacked.baseBranch}\`) — `
-                : "";
+            const subPin = nextStacked.submodulePin ?? null;
+            const isSameRepoStacked = Boolean(nextStacked.stackedOnPrUrl && !subPin);
+            const stackNote = subPin
+                ? `Cross-repo submodule stack (pin \`${subPin.path}\` to ${subPin.upstreamRepo} PR commit \`${(subPin.commitSha || subPin.upstreamBranch).slice(0, 10)}\`) — `
+                : isSameRepoStacked
+                    ? `Stacked (${nextStacked.stackPosition}/${nextStacked.stackTotal}) on ${nextStacked.stackedOnPrUrl} (base \`${nextStacked.baseBranch}\`) — `
+                    : "";
             const cmdParts = [
                 `/sf-code featureId:${featureId} pbiId:${nextStacked.pbiId} repository:${nextStacked.repository} publishMode:draft`,
             ];
-            if (isStacked) {
+            if (isSameRepoStacked) {
                 cmdParts.push(`baseBranch:${nextStacked.baseBranch}`, `stackedOnPrUrl:${nextStacked.stackedOnPrUrl}`);
+            } else if (subPin) {
+                cmdParts.push(
+                    `stackedOnPrUrl:${nextStacked.stackedOnPrUrl}`,
+                    `submodulePinPath:${subPin.path}`,
+                    ...(subPin.commitSha ? [`submodulePinSha:${subPin.commitSha}`] : []),
+                    ...(subPin.upstreamBranch ? [`submodulePinBranch:${subPin.upstreamBranch}`] : []),
+                    `submoduleUpstreamRepo:${subPin.upstreamRepo}`,
+                );
             }
             return makeResult({
                 kind: "start-next-pbi",
@@ -565,6 +622,14 @@ export async function evaluateFeaturePulse(
                 stackedOnPbiId: nextStacked.stackedOnPbiId,
                 stackPosition: nextStacked.stackPosition,
                 stackTotal: nextStacked.stackTotal,
+                ...(subPin
+                    ? {
+                        submodulePinPath: subPin.path,
+                        submodulePinSha: subPin.commitSha,
+                        submodulePinBranch: subPin.upstreamBranch,
+                        submoduleUpstreamRepo: subPin.upstreamRepo,
+                    }
+                    : {}),
                 publishMode: "draft",
                 mergedPrUrls: newlyMergedPrUrls,
                 reason: `${stackNote}PBI AB#${nextStacked.pbiId} ("${nextStacked.pbiTitle}") is ready to code as a Draft PR.`,

@@ -30,6 +30,7 @@ export interface LinkedPrInfo {
     title: string;
     headBranch?: string;
     baseBranch?: string;
+    headSha?: string;
     createdBy?: string | null;
     createdByEmail?: string | null;
 }
@@ -309,6 +310,7 @@ async function resolvePrInfo(
                     title: basic.title,
                     ...(basic.headBranch ? { headBranch: basic.headBranch } : {}),
                     ...(basic.baseBranch ? { baseBranch: basic.baseBranch } : {}),
+                    ...(basic.headSha ? { headSha: basic.headSha } : {}),
                     ...(basic.createdBy ? { createdBy: basic.createdBy } : {}),
                     ...(basic.createdByEmail ? { createdByEmail: basic.createdByEmail } : {}),
                 };
@@ -328,6 +330,7 @@ async function resolvePrInfo(
             title: snap.title,
             ...(snap.headBranch ? { headBranch: snap.headBranch } : {}),
             ...(snap.baseBranch ? { baseBranch: snap.baseBranch } : {}),
+            ...(snap.headSha ? { headSha: snap.headSha } : {}),
         };
     } catch {
         return {
