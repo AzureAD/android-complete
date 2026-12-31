@@ -554,3 +554,59 @@ export function readRunTranscript(
         return { runId, sessionId, available: false, agents: [], selectedAgentId: null, transcript: [], totalCredits: 0 };
     }
 }
+
+export interface WorkflowRunTerminalState {
+    status: "completed" | "failed" | "cancelled" | "paused";
+    error: string | null;
+    completedAtIso: string | null;
+}
+
+/**
+ * Inspect Copilot's `session.db` `workflow_runs` table for an authoritative terminal/paused status.
+ * Used to self-heal stale `"running"` rows in `sf.sqlite` after host timeouts or crashes.
+ */
+export function readWorkflowRunTerminalState(
+    runId: string,
+    knownSessionId?: string | null,
+    rootDir?: string,
+): WorkflowRunTerminalState | null {
+    const sessionId = resolveSessionIdForRun(runId, knownSessionId, rootDir, { allowDiskScan: false });
+    if (!sessionId) return null;
+    const dbPath = path.join(sessionStateRoot(rootDir), sessionId, "session.db");
+    if (!existsSync(dbPath)) return null;
+
+    let db: DatabaseSync | null = null;
+    try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        db.exec("PRAGMA busy_timeout = 50;");
+        const hasTable = db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_runs'")
+            .get();
+        if (!hasTable) return null;
+        const row = db
+            .prepare("SELECT status, error, completed_at_ms FROM workflow_runs WHERE run_id = ?")
+            .get(runId) as { status?: string; error?: string | null; completed_at_ms?: number | null } | undefined;
+        if (!row?.status) return null;
+        const raw = row.status.toLowerCase();
+        const completedAtIso = typeof row.completed_at_ms === "number" && row.completed_at_ms > 0
+            ? new Date(row.completed_at_ms).toISOString()
+            : null;
+        if (raw === "error" || raw === "failed" || raw === "timed_out" || raw === "timeout") {
+            return { status: "failed", error: row.error ?? `Workflow terminated (${row.status}).`, completedAtIso };
+        }
+        if (raw === "cancelled" || raw === "canceled" || raw === "aborted") {
+            return { status: "cancelled", error: row.error ?? "Workflow cancelled.", completedAtIso };
+        }
+        if (raw === "completed") {
+            return { status: "completed", error: null, completedAtIso };
+        }
+        if (raw === "paused") {
+            return { status: "paused", error: null, completedAtIso: null };
+        }
+        return null;
+    } catch {
+        return null;
+    } finally {
+        try { db?.close(); } catch { /* ignore */ }
+    }
+}

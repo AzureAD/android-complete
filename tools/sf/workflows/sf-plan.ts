@@ -418,6 +418,7 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
     const planPath = path.join(runDir, "plan.md");
     const pbisJsonPath = path.join(runDir, "pbis.json");
     const lessons = ctx.args.useLessons === false ? "" : loadAndroidAuthLessons(config.workspaceRoot);
+    let pausedForHuman = false;
 
     try {
         // Phase 1: Resolve Design (local file, AuthLibrariesApiReview PR, or auto-discovered from ADO Feature)
@@ -686,7 +687,9 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
                 status: "paused",
                 summary: `Plan passed review (GO, ${plan.pbis.length} PBIs). Inspect ${pbisJsonPath} and resume run ${ctx.runId} to create ADO child PBIs under AB#${input.featureId}.`,
             });
+            pausedForHuman = true;
             await ctx.pause("approve-backlog");
+            pausedForHuman = false;
             tracker.update({ status: "running" });
         }
 
@@ -772,8 +775,9 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
         };
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (!(error instanceof Error && error.name === "AbortError")) {
-            tracker.update({ status: "failed", error: message });
+        if (!pausedForHuman) {
+            const isAbort = error instanceof Error && error.name === "AbortError";
+            tracker.update({ status: isAbort ? "cancelled" : "failed", error: message });
         }
         throw error;
     } finally {

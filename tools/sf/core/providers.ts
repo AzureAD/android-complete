@@ -412,9 +412,36 @@ export async function postFeatureStatusNote(
     }
 }
 
+const ADO_RESOURCE_ID = "499b84ac-1321-427f-aa17-267ca6975798";
+
+async function fetchAdoBearerToken(runner: ExecRunner): Promise<string> {
+    const res = await runOrThrow(
+        AZ_CMD,
+        ["account", "get-access-token", "--resource", ADO_RESOURCE_ID, "--query", "accessToken", "-o", "tsv"],
+        { timeoutMs: 20_000 },
+        runner,
+    );
+    const token = res.stdout.trim();
+    if (!token) {
+        throw new Error("Azure CLI returned an empty Azure DevOps access token. Run `az login` and retry.");
+    }
+    return token;
+}
+
+function extractAdoOrgName(orgUrl: string): string {
+    const clean = orgUrl.trim().replace(/\/+$/, "");
+    const devMatch = clean.match(/^https?:\/\/dev\.azure\.com\/([^/]+)/i);
+    if (devMatch) return devMatch[1];
+    const vsMatch = clean.match(/^https?:\/\/([^.]+)\.visualstudio\.com/i);
+    if (vsMatch) return vsMatch[1];
+    return clean;
+}
+
 /**
  * Format PR description honoring repository conventions:
  * - For Common/GitHub PRs, put `Fixes AB#<id>` on its own line with NO trailing punctuation.
+ * - For cross-org ADO PRs (e.g., Authenticator in `msazure/One` linking an `IdentityDivision/Engineering` PBI),
+ *   include `WiClose: https://<org>.visualstudio.com/<project>/_workitems/edit/<id>` per `authenticator/AGENTS.md`.
  */
 export function formatPrBody(options: {
     summary: string;
@@ -422,9 +449,21 @@ export function formatPrBody(options: {
     verificationSummary: string;
     reviewSummary: string;
     testsAdded?: readonly { file: string; coverage: string }[];
+    repo?: RepoConfig;
+    adoOrgUrl?: string;
+    adoProject?: string;
 }): string {
     const lines: string[] = [];
     if (options.workItemId) {
+        const wiOrg = extractAdoOrgName(options.adoOrgUrl ?? "https://dev.azure.com/IdentityDivision");
+        const wiProject = options.adoProject ?? "Engineering";
+        const prOrg = options.repo?.provider === "ado" ? options.repo.slug.split("/")[0] ?? "" : "";
+        if (options.repo?.provider === "ado" && prOrg && prOrg.toLowerCase() !== wiOrg.toLowerCase()) {
+            lines.push(
+                `WiClose: https://${wiOrg.toLowerCase()}.visualstudio.com/${encodeURIComponent(wiProject)}/_workitems/edit/${options.workItemId}`,
+                "",
+            );
+        }
         lines.push(`Fixes AB#${options.workItemId}`, "");
     }
     lines.push("## Summary", options.summary.trim(), "");
@@ -560,6 +599,7 @@ export async function publishPr(
         body: string;
         draft: boolean;
         workItemId?: number | null;
+        fetchFn?: typeof globalThis.fetch;
     },
     runner: ExecRunner = runCommand,
 ): Promise<PublishPrResult> {
@@ -579,24 +619,58 @@ export async function publishPr(
 
     if (repo.provider === "ado") {
         const { orgUrl, project, repoName } = splitAdoSlug(repo.slug);
-        const args = [
-            "repos", "pr", "create",
-            "--org", orgUrl,
-            "--project", project,
-            "--repository", repoName,
-            "--source-branch", options.branch,
-            "--target-branch", repo.baseBranch,
-            "--title", options.title,
-            "--description", options.body,
-            "--draft", options.draft ? "true" : "false",
-            "--output", "json",
-        ];
-        if (options.workItemId) {
-            args.push("--work-items", String(options.workItemId));
+        const prOrg = extractAdoOrgName(orgUrl);
+        const wiOrg = extractAdoOrgName(config.adoOrgUrl);
+        const isSameAdoOrg = prOrg.toLowerCase() === wiOrg.toLowerCase();
+
+        // Create ADO PRs over REST JSON instead of `az.cmd repos pr create --description`
+        // so multi-line markdown descriptions are never truncated on Windows and cross-org
+        // work items are never passed to the wrong ADO org.
+        const token = await fetchAdoBearerToken(runner);
+        const payload: Record<string, unknown> = {
+            sourceRefName: `refs/heads/${options.branch}`,
+            targetRefName: `refs/heads/${repo.baseBranch}`,
+            title: options.title,
+            description: options.body,
+            isDraft: Boolean(options.draft),
+        };
+        if (options.workItemId && isSameAdoOrg) {
+            payload.workItemRefs = [{ id: String(options.workItemId) }];
         }
-        const res = await runOrThrow(AZ_CMD, args, { timeoutMs: 60_000 }, runner);
-        const created = JSON.parse(res.stdout) as { pullRequestId: number };
+
+        const apiUrl = `${orgUrl}/${encodeURIComponent(project)}/_apis/git/repositories/${encodeURIComponent(repoName)}/pullrequests?api-version=7.1`;
+        const fetchImpl = options.fetchFn ?? globalThis.fetch;
+        const resp = await fetchImpl(apiUrl, {
+            method: "POST",
+            headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/json",
+                Accept: "application/json",
+            },
+            body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+            const errBody = await resp.text().catch(() => "");
+            throw new Error(`ADO PR creation failed (HTTP ${resp.status}): ${errBody.slice(0, 500)}`);
+        }
+        const created = (await resp.json()) as { pullRequestId: number };
         const prUrl = `${orgUrl}/${project}/_git/${repoName}/pullrequest/${created.pullRequestId}`;
+
+        // For cross-org PRs (e.g., Authenticator in msazure/One -> PBI in IdentityDivision/Engineering),
+        // attach the PR hyperlink to the work item in IdentityDivision best-effort.
+        if (options.workItemId && !isSameAdoOrg) {
+            try {
+                await postFeatureStatusNote(
+                    config,
+                    options.workItemId,
+                    { hyperlinkUrl: prUrl },
+                    runner,
+                );
+            } catch {
+                // Best-effort cross-org hyperlink; WiClose in PR description remains authoritative.
+            }
+        }
+
         return {
             url: prUrl,
             number: created.pullRequestId,
@@ -843,4 +917,76 @@ export async function fetchPrSnapshot(
         unresolvedThreads,
         changedFiles: (pr.files ?? []).map((f) => f.path),
     };
+}
+
+/**
+ * Post a reply referencing the repair commit and resolve/mark fixed an addressed inline PR review thread.
+ * Supports Azure DevOps (REST API) and GitHub / GitHub Enterprise (GraphQL via `gh`).
+ */
+export async function resolvePrReviewThread(
+    config: SfConfig,
+    parsed: ParsedPrUrl,
+    threadId: string,
+    replyBody: string,
+    runner: ExecRunner = runCommand,
+    fetchFn: typeof globalThis.fetch = globalThis.fetch,
+): Promise<boolean> {
+    const cleanId = threadId.trim();
+    if (!cleanId) return false;
+
+    if (parsed.provider === "ado") {
+        const orgUrl = `https://dev.azure.com/${parsed.org}`;
+        const token = await fetchAdoBearerToken(runner);
+        const headers = {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+        };
+        const baseThreadUrl =
+            `${orgUrl}/${encodeURIComponent(parsed.project)}/_apis/git/repositories/${encodeURIComponent(parsed.repoName)}` +
+            `/pullRequests/${parsed.prNumber}/threads/${encodeURIComponent(cleanId)}`;
+
+        const replyResp = await fetchFn(`${baseThreadUrl}/comments?api-version=7.1`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                content: replyBody,
+                parentCommentId: 1,
+                commentType: 1,
+            }),
+        });
+        if (!replyResp.ok) return false;
+
+        const patchResp = await fetchFn(`${baseThreadUrl}?api-version=7.1`, {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({ status: "fixed" }),
+        });
+        return patchResp.ok;
+    }
+
+    const repoMatch = Object.values(config.repositories).find(
+        (r) => r.slug.toLowerCase() === parsed.slug.toLowerCase(),
+    );
+    const ghEnv = repoMatch
+        ? await resolveGhEnv(config, repoMatch, runner)
+        : buildGhEnv(parsed.hostname);
+
+    const mutation =
+        `mutation($threadId:ID!,$body:String!){` +
+        `addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId,body:$body}){comment{id}} ` +
+        `resolveReviewThread(input:{threadId:$threadId}){thread{isResolved}}` +
+        `}`;
+    const res = await runner(
+        "gh",
+        [
+            "api", "graphql",
+            "--hostname", parsed.hostname,
+            "-f", `query=${mutation}`,
+            "-F", `threadId=${cleanId}`,
+            "-F", `body=${replyBody}`,
+        ],
+        { env: ghEnv, timeoutMs: 30_000 },
+    );
+    return res.exitCode === 0;
 }

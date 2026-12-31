@@ -267,6 +267,89 @@ async function resolveVstsCredentials(
     return { systemAccessToken };
 }
 
+const GRADLE_TEST_TASK_RE = /:(?:test[^:]*|[^:]*UnitTest)$/i;
+const MAX_AUTO_TEST_CLASSES = 25;
+
+export interface SmartVerifyPlan {
+    tasks: string[];
+    testFiltersByTask: Record<string, string[]>;
+}
+
+/**
+ * Derive a targeted local verification plan from changed files:
+ * - For Authenticator, adds `:app:lintProductionDebug` when `res/` files change
+ *   and `:app:compileProductionDebugAndroidTestKotlin` when `src/androidTest/` files change.
+ * - Auto-scopes `--tests <FQN>` on matching Gradle unit-test tasks when changed/added
+ *   `*Test.(kt|java)` files exist on disk, avoiding 12-minute full-suite timeouts.
+ */
+export function deriveSmartVerifyPlan(options: {
+    repo: RepoConfig;
+    worktreePath: string;
+    changedFiles?: readonly string[];
+    explicitTasks?: readonly string[];
+    explicitTestFilter?: string;
+}): SmartVerifyPlan {
+    const hasExplicitTasks = Boolean(options.explicitTasks && options.explicitTasks.length > 0);
+    const tasks = [...(hasExplicitTasks ? options.explicitTasks! : options.repo.defaultVerifyTasks)];
+    const testFiltersByTask: Record<string, string[]> = {};
+    const changed = (options.changedFiles ?? []).map((f) => f.replace(/\\/g, "/"));
+
+    if (!hasExplicitTasks && changed.length > 0 && options.repo.alias === "authenticator") {
+        const hasResChange = changed.some((f) => /(^|\/)res\//i.test(f));
+        if (hasResChange && !tasks.includes(":app:lintProductionDebug")) {
+            tasks.push(":app:lintProductionDebug");
+        }
+        const hasAndroidTestChange = changed.some((f) => /(^|\/)src\/androidTest\//i.test(f));
+        if (hasAndroidTestChange && !tasks.includes(":app:compileProductionDebugAndroidTestKotlin")) {
+            tasks.push(":app:compileProductionDebugAndroidTestKotlin");
+        }
+    }
+
+    const explicitFilter = options.explicitTestFilter?.trim();
+    if (explicitFilter) {
+        const testTasks = tasks.filter((t) => GRADLE_TEST_TASK_RE.test(t));
+        if (testTasks.length > 0) {
+            for (const t of testTasks) {
+                testFiltersByTask[t] = [explicitFilter];
+            }
+        }
+        return { tasks, testFiltersByTask };
+    }
+
+    if (changed.length > 0) {
+        const gradlePrefix = options.repo.gradleDir
+            ? `${options.repo.gradleDir.replace(/\\/g, "/").replace(/\/+$/, "")}/`
+            : "";
+
+        for (const task of tasks) {
+            if (!GRADLE_TEST_TASK_RE.test(task)) continue;
+            const parts = task.split(":").filter(Boolean);
+            const modulePath = parts.length >= 2 ? parts.slice(0, -1).join("/") : "";
+            const fqns: string[] = [];
+            for (const rel of changed) {
+                const underGradle = gradlePrefix && rel.toLowerCase().startsWith(gradlePrefix.toLowerCase())
+                    ? rel.slice(gradlePrefix.length)
+                    : rel;
+                const match = underGradle.match(/^(?:(.+?)\/)?src\/test\/(?:java|kotlin)\/(.+)\.(?:kt|java)$/i);
+                if (!match) continue;
+                const fileModule = (match[1] ?? "").replace(/\/+$/, "");
+                if (modulePath && fileModule.toLowerCase() !== modulePath.toLowerCase()) continue;
+                const fqn = match[2].replace(/\//g, ".");
+                const simpleName = fqn.split(".").pop() ?? "";
+                if (!/Tests?$/i.test(simpleName)) continue;
+                // Skip deleted test files so Gradle never fails with "No tests found for given includes".
+                if (!existsSync(path.join(options.worktreePath, rel))) continue;
+                if (!fqns.includes(fqn)) fqns.push(fqn);
+            }
+            if (fqns.length > 0 && fqns.length <= MAX_AUTO_TEST_CLASSES) {
+                testFiltersByTask[task] = fqns;
+            }
+        }
+    }
+
+    return { tasks, testFiltersByTask };
+}
+
 /**
  * Run deterministic local Gradle verification inside the isolated worktree.
  * Single bounded attempt (default 12 min) with automatic `--offline` retry on auth/network
@@ -276,6 +359,7 @@ export async function runLocalVerification(options: {
     repo: RepoConfig;
     worktreePath: string;
     tasks?: readonly string[];
+    changedFiles?: readonly string[];
     testFilter?: string;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -284,7 +368,14 @@ export async function runLocalVerification(options: {
     runner?: ExecRunner;
 }): Promise<VerificationResult> {
     const runner = options.runner ?? runCommand;
-    const tasks = [...(options.tasks && options.tasks.length > 0 ? options.tasks : options.repo.defaultVerifyTasks)];
+    const plan = deriveSmartVerifyPlan({
+        repo: options.repo,
+        worktreePath: options.worktreePath,
+        changedFiles: options.changedFiles,
+        explicitTasks: options.tasks,
+        explicitTestFilter: options.testFilter,
+    });
+    const tasks = plan.tasks;
     if (tasks.length === 0) {
         return {
             outcome: "skipped",
@@ -332,8 +423,17 @@ export async function runLocalVerification(options: {
         env.SYSTEM_ACCESSTOKEN = creds.systemAccessToken;
     }
 
-    const args = [...tasks];
-    if (options.testFilter?.trim()) {
+    // Place each `--tests` immediately after its owning test task so Gradle applies it only to that task.
+    const args: string[] = [];
+    let attachedAnyFilter = false;
+    for (const task of tasks) {
+        args.push(task);
+        for (const filter of plan.testFiltersByTask[task] ?? []) {
+            args.push("--tests", filter);
+            attachedAnyFilter = true;
+        }
+    }
+    if (!attachedAnyFilter && options.testFilter?.trim()) {
         args.push("--tests", options.testFilter.trim());
     }
     args.push(

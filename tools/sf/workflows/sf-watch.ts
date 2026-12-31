@@ -9,7 +9,7 @@ import {
     type SfConfig,
 } from "../core/config.ts";
 import { runCommand, runOrThrow, type ExecRunner } from "../core/exec.ts";
-import { fetchPrSnapshot, parsePrUrl, type PrSnapshot } from "../core/providers.ts";
+import { fetchPrSnapshot, parsePrUrl, resolvePrReviewThread, type PrSnapshot } from "../core/providers.ts";
 import { RunStore } from "../core/store.ts";
 import { runLocalVerification } from "../core/verify.ts";
 import { commitSnapshot, ensurePrWorktree, inspectDiff } from "../core/worktree.ts";
@@ -33,7 +33,9 @@ export interface SfWatchArgs {
     maxIterations?: number;
     waitForCi?: boolean;
     pollIntervalSeconds?: number;
+    maxCiWaitMinutes?: number;
     pushRepairs?: boolean;
+    resolveThreads?: boolean;
     verifyTasks?: string[];
     skipLocalVerify?: boolean;
     allowPipelineEdits?: boolean;
@@ -47,6 +49,7 @@ export interface SfWatchResult {
     headSha: string;
     iterations: number;
     repairsApplied: number;
+    threadsResolved?: number;
     artifactDir: string;
     summary: string;
 }
@@ -56,6 +59,7 @@ export interface SfWatchDeps {
     store?: RunStore | null;
     runner?: ExecRunner;
     fetchPrSnapshotFn?: typeof fetchPrSnapshot;
+    resolvePrReviewThreadFn?: typeof resolvePrReviewThread;
     ensurePrWorktreeFn?: typeof ensurePrWorktree;
     inspectDiffFn?: typeof inspectDiff;
     commitSnapshotFn?: typeof commitSnapshot;
@@ -71,6 +75,7 @@ export const SF_WATCH_META = Object.freeze({
         "and hand off cleanly when ready for human merge.",
     phases: [
         { title: "Fetch Snapshot" },
+        { title: "Wait for CI" },
         { title: "Classify" },
         { title: "Repair & Verify" },
         { title: "Push & Re-check" },
@@ -81,10 +86,12 @@ export const SF_WATCH_META = Object.freeze({
         properties: {
             prUrl: { type: "string", description: "Full GitHub, GHE, or Azure DevOps PR URL." },
             repository: { type: "string", description: "Optional repository alias if not auto-matched from the URL." },
-            maxIterations: { type: "integer", description: "Maximum observe/repair iterations (default: 6, max: 10)." },
-            waitForCi: { type: "boolean", description: "Wait between iterations when CI build checks are still in progress (default: true)." },
+            maxIterations: { type: "integer", description: "Maximum observe/repair iterations (default: 6, max: 10). CI-wait polls do not consume repair iterations." },
+            waitForCi: { type: "boolean", description: "Wait deterministically (0 AI credits) when CI build checks are still in progress (default: true)." },
             pollIntervalSeconds: { type: "integer", description: "Seconds to wait between CI polls when waitForCi is true (default: 180)." },
+            maxCiWaitMinutes: { type: "integer", description: "Maximum total minutes to wait for in-progress CI builds before returning waiting-for-ci (default: 60, max: 120)." },
             pushRepairs: { type: "boolean", description: "Push verified repair commits to the PR branch (default: true)." },
+            resolveThreads: { type: "boolean", description: "Reply with the repair commit SHA and resolve addressed inline review threads after push (default: true)." },
             verifyTasks: { type: "array", items: { type: "string" }, description: "Optional local Gradle verification tasks." },
             skipLocalVerify: { type: "boolean", description: "Skip local Gradle verification after repair." },
             allowPipelineEdits: { type: "boolean", description: "Allow editing CI/lint configs (default: false)." },
@@ -103,13 +110,14 @@ function buildObserverPrompt(snapshot: PrSnapshot, iteration: number): string {
         : "(no checks reported yet)";
     const threadsText = snapshot.unresolvedThreads.length > 0
         ? snapshot.unresolvedThreads
-            .map((t) => `- [${t.id}] ${t.author} on ${t.filePath ?? "PR"}${t.line ? `:${t.line}` : ""}: ${t.body}`)
+            .map((t) => `- [threadId=${t.id}] ${t.author} on ${t.filePath ?? "PR"}${t.line ? `:${t.line}` : ""}: ${t.body}`)
             .join("\n")
         : "(none)";
 
     return [
         `Classify pull request snapshot (iteration ${iteration}) in a SINGLE turn directly from the DATA below.`,
         "Do NOT run broad repo searches. Return structured JSON with `verdict`, `repairKind`, `summary`, and `findings`.",
+        "For every finding derived from an inline review thread, copy its exact `threadId` from `[threadId=...]` below into `findings[].threadId` (use empty string `\"\"` for CI or non-thread findings).",
         "",
         "Verdict rules:",
         "- `ready`: all checks passing, no merge conflicts, zero unresolved actionable review threads.",
@@ -220,6 +228,7 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
     const tracker = new RunTracker(ctx, "sf-watch", store, runDir);
 
     const fetchPrSnapshotFn = deps.fetchPrSnapshotFn ?? fetchPrSnapshot;
+    const resolvePrReviewThreadFn = deps.resolvePrReviewThreadFn ?? resolvePrReviewThread;
     const ensurePrWorktreeFn = deps.ensurePrWorktreeFn ?? ensurePrWorktree;
     const inspectDiffFn = deps.inspectDiffFn ?? inspectDiff;
     const commitSnapshotFn = deps.commitSnapshotFn ?? commitSnapshot;
@@ -232,7 +241,9 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
     const maxIterations = Math.max(1, Math.min(ctx.args.maxIterations ?? 6, 10));
     const waitForCi = ctx.args.waitForCi ?? true;
     const pollDelayMs = Math.max(15, Math.min(ctx.args.pollIntervalSeconds ?? 180, 600)) * 1000;
+    const maxCiWaitMs = Math.max(1, Math.min(ctx.args.maxCiWaitMinutes ?? 60, 120)) * 60_000;
     const pushRepairs = ctx.args.pushRepairs ?? true;
+    const resolveThreads = ctx.args.resolveThreads ?? true;
     const guard = new RunawayGuard(1);
 
     tracker.update({
@@ -243,17 +254,55 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
     let lastHeadSha = "";
     let iterations = 0;
     let repairsApplied = 0;
+    let threadsResolved = 0;
+    let pollSeq = 0;
+    let ciWaitElapsedMs = 0;
 
     try {
-        for (let iter = 1; iter <= maxIterations; iter++) {
-            iterations = iter;
-            tracker.phase("Fetch Snapshot", `Fetching live PR snapshot (iteration ${iter}/${maxIterations}).`);
-            const snapshot = await ctx.step<PrSnapshot>(`snapshot-${iter}`, async () =>
+        while (iterations < maxIterations) {
+            pollSeq++;
+            tracker.phase("Fetch Snapshot", `Fetching live PR snapshot (poll ${pollSeq}, iteration ${iterations + 1}/${maxIterations}).`);
+            const snapshot = await ctx.step<PrSnapshot>(`snapshot-${pollSeq}`, async () =>
                 fetchPrSnapshotFn(config, parsed.url, runner),
             );
             lastHeadSha = snapshot.headSha;
             tracker.update({ branch: snapshot.headBranch });
 
+            // Deterministic zero-credit CI-wait short-circuit: while an automated CI build is still running
+            // with no failures and no merge conflicts on an active PR, sleep without invoking `pr-observer`
+            // and without consuming a repair iteration.
+            const isClosedPr = /^(closed|merged|abandoned|completed)$/i.test(snapshot.state || "");
+            const hasMergeConflict = /conflict/i.test(snapshot.mergeable || "");
+            if (waitForCi && !isClosedPr && !hasMergeConflict && hasInProgressBuildCheck(snapshot)) {
+                if (ciWaitElapsedMs >= maxCiWaitMs) {
+                    const msg = `CI build checks are still running after waiting ${Math.round(ciWaitElapsedMs / 60_000)} min at ${snapshot.headSha.slice(0, 8)}.`;
+                    tracker.update({ status: "completed", summary: msg });
+                    return {
+                        verdict: "waiting-for-ci",
+                        runId: ctx.runId,
+                        prUrl: parsed.url,
+                        repository: repo?.alias ?? null,
+                        headSha: lastHeadSha,
+                        iterations,
+                        repairsApplied,
+                        threadsResolved,
+                        artifactDir: runDir,
+                        summary: msg,
+                    };
+                }
+                tracker.phase(
+                    "Wait for CI",
+                    `CI build in progress at ${snapshot.headSha.slice(0, 8)}; waiting ${Math.round(pollDelayMs / 1000)}s (0 AI credits, ${Math.round(ciWaitElapsedMs / 60_000)}/${Math.round(maxCiWaitMs / 60_000)} min elapsed).`,
+                );
+                await ctx.step(`wait-ci-${pollSeq}`, async () => {
+                    await sleepFn(pollDelayMs, ctx.signal);
+                    return true;
+                }, { volatile: true });
+                ciWaitElapsedMs += pollDelayMs;
+                continue;
+            }
+
+            const iter = ++iterations;
             tracker.phase("Classify", `Classifying PR #${parsed.prNumber} at ${snapshot.headSha.slice(0, 8)}.`);
             const classification = await ctx.agent<ObserverVerdictOutput>(
                 buildObserverPrompt(snapshot, iter),
@@ -285,13 +334,14 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
                     headSha: lastHeadSha,
                     iterations,
                     repairsApplied,
+                    threadsResolved,
                     artifactDir: runDir,
                     summary: classification.summary,
                 };
             }
 
             if (classification.verdict === "waiting-for-ci") {
-                if (!waitForCi || iter >= maxIterations) {
+                if (!waitForCi || ciWaitElapsedMs >= maxCiWaitMs) {
                     tracker.update({ status: "completed", summary: classification.summary });
                     return {
                         verdict: "waiting-for-ci",
@@ -301,15 +351,19 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
                         headSha: lastHeadSha,
                         iterations,
                         repairsApplied,
+                        threadsResolved,
                         artifactDir: runDir,
                         summary: classification.summary,
                     };
                 }
-                tracker.log(`CI still running; waiting ${Math.round(pollDelayMs / 1000)}s before re-checking.`);
-                await ctx.step(`wait-${iter}`, async () => {
+                // Do not burn a repair iteration when waiting on non-build CI checks (e.g. AI PR Review).
+                iterations--;
+                tracker.phase("Wait for CI", `CI still running; waiting ${Math.round(pollDelayMs / 1000)}s before re-checking.`);
+                await ctx.step(`wait-${pollSeq}`, async () => {
                     await sleepFn(pollDelayMs, ctx.signal);
                     return true;
                 }, { volatile: true });
+                ciWaitElapsedMs += pollDelayMs;
                 continue;
             }
 
@@ -318,16 +372,19 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
             if (
                 classification.repairKind === "review-comment" &&
                 waitForCi &&
-                iter < maxIterations &&
+                ciWaitElapsedMs < maxCiWaitMs &&
                 hasInProgressBuildCheck(snapshot)
             ) {
-                tracker.log(
+                iterations--;
+                tracker.phase(
+                    "Wait for CI",
                     `Actionable review comments found, but CI build is still in progress; waiting ${Math.round(pollDelayMs / 1000)}s so review and CI fixes land in one commit.`,
                 );
-                await ctx.step(`wait-ci-before-repair-${iter}`, async () => {
+                await ctx.step(`wait-ci-before-repair-${pollSeq}`, async () => {
                     await sleepFn(pollDelayMs, ctx.signal);
                     return true;
                 }, { volatile: true });
+                ciWaitElapsedMs += pollDelayMs;
                 continue;
             }
 
@@ -432,6 +489,7 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
                             repo,
                             worktreePath: worktree.worktreePath,
                             tasks: ctx.args.verifyTasks,
+                            changedFiles: diff.changedFiles,
                             signal: ctx.signal,
                             runner,
                         });
@@ -545,6 +603,38 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
                 return true;
             });
             tracker.log(`Pushed repair commit ${commitRes.sha.slice(0, 8)} to ${snapshot.headBranch}.`);
+
+            // Reply with the repair commit SHA and mark addressed inline review threads fixed/resolved
+            // so the next poll doesn't re-flag them and ADO `Comment requirements` passes.
+            if (resolveThreads) {
+                const validThreadIds = new Set(snapshot.unresolvedThreads.map((t) => t.id));
+                const addressedThreadIds = [
+                    ...new Set(
+                        classification.findings
+                            .map((f) => (f.threadId || "").trim())
+                            .filter((id) => Boolean(id) && validThreadIds.has(id)),
+                    ),
+                ];
+                if (addressedThreadIds.length > 0) {
+                    const resolvedCount = await ctx.step<number>(`resolve-threads-${iter}`, async () => {
+                        let count = 0;
+                        const reply = `Addressed in commit \`${commitRes.sha.slice(0, 10)}\`: ${repairOut.summary}`;
+                        for (const tid of addressedThreadIds) {
+                            try {
+                                const ok = await resolvePrReviewThreadFn(config, parsed, tid, reply, runner);
+                                if (ok) count++;
+                            } catch {
+                                // Best-effort per thread; never fail a pushed repair over thread API hiccups.
+                            }
+                        }
+                        return count;
+                    });
+                    threadsResolved += resolvedCount;
+                    tracker.log(`Replied to and resolved ${resolvedCount}/${addressedThreadIds.length} review thread(s).`);
+                }
+            }
+            // Reset CI wait budget for the newly pushed commit so fresh CI gets a full window.
+            ciWaitElapsedMs = 0;
         }
 
         const msg = `Reached maxIterations (${maxIterations}) after ${repairsApplied} repair(s) on ${parsed.url}.`;
@@ -557,14 +647,15 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
             headSha: lastHeadSha,
             iterations,
             repairsApplied,
+            threadsResolved,
             artifactDir: runDir,
             summary: msg,
         };
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (!(error instanceof Error && error.name === "AbortError")) {
-            tracker.update({ status: "failed", error: message });
-        }
+        const isAbort = error instanceof Error && error.name === "AbortError";
+        // sf-watch never calls ctx.pause(); any AbortError is a real timeout or user cancellation.
+        tracker.update({ status: isAbort ? "cancelled" : "failed", error: message });
         throw error;
     } finally {
         if (ownsStore) store?.close();

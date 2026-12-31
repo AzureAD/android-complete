@@ -148,6 +148,47 @@ async function resolveStartRef(
     throw new Error(`Could not resolve base ref "${baseBranch}" in ${repoRoot}.`);
 }
 
+async function resolveMergeBase(
+    worktreePath: string,
+    baseRefOrSha: string,
+    headRef: string,
+    fallbackSha: string,
+    runner: ExecRunner,
+    retryDelays: readonly number[] = DEFAULT_LOCK_RETRY_DELAYS_MS,
+): Promise<string> {
+    const res = await git(worktreePath, ["merge-base", baseRefOrSha, headRef], runner, retryDelays);
+    return res.exitCode === 0 && res.stdout.trim() ? res.stdout.trim() : fallbackSha;
+}
+
+/**
+ * Parse submodule relative paths from `.gitmodules` (0ms, no subprocess spawn).
+ */
+export function readSubmodulePaths(worktreePath: string): string[] {
+    const gitmodulesPath = path.join(worktreePath, ".gitmodules");
+    if (!existsSync(gitmodulesPath)) return [];
+    try {
+        const text = readFileSync(gitmodulesPath, "utf8");
+        const paths: string[] = [];
+        for (const line of text.split(/\r?\n/)) {
+            const match = line.match(/^\s*path\s*=\s*(.+?)\s*$/);
+            if (!match) continue;
+            const normalized = match[1].replace(/\\/g, "/").replace(/\/+$/, "");
+            if (normalized) paths.push(normalized);
+        }
+        return [...new Set(paths)];
+    } catch {
+        return [];
+    }
+}
+
+function isSubmodulePath(filePath: string, submodulePaths: readonly string[]): boolean {
+    const norm = filePath.replace(/\\/g, "/").replace(/\/+$/, "");
+    for (const sub of submodulePaths) {
+        if (norm === sub || norm.startsWith(`${sub}/`)) return true;
+    }
+    return false;
+}
+
 /**
  * Idempotently create or reuse an isolated git worktree under `.factory/worktrees/<repo>/<slug>`.
  * Never modifies the user's primary repository checkout.
@@ -209,13 +250,14 @@ export async function ensureWorktree(options: {
         const managedRoot = path.resolve(options.worktreesDir).toLowerCase();
         if (sameBranch.path.toLowerCase().startsWith(managedRoot) && existsSync(sameBranch.path)) {
             copyLocalPropertiesIfPresent(repoRoot, sameBranch.path, repo.gradleDir);
+            const effectiveBaseSha = await resolveMergeBase(sameBranch.path, baseRef, "HEAD", baseSha, runner);
             return {
                 repoAlias: repo.alias,
                 repoRoot,
                 worktreePath: sameBranch.path,
                 branch,
                 baseRef,
-                baseSha,
+                baseSha: effectiveBaseSha,
                 reused: true,
             };
         }
@@ -239,6 +281,7 @@ export async function ensureWorktree(options: {
     }
 
     copyLocalPropertiesIfPresent(repoRoot, worktreePath, repo.gradleDir);
+    const effectiveBaseSha = await resolveMergeBase(worktreePath, baseRef, "HEAD", baseSha, runner);
 
     return {
         repoAlias: repo.alias,
@@ -246,7 +289,7 @@ export async function ensureWorktree(options: {
         worktreePath,
         branch,
         baseRef,
-        baseSha,
+        baseSha: effectiveBaseSha,
         reused: false,
     };
 }
@@ -271,7 +314,16 @@ export async function ensurePrWorktree(options: {
 
     await gitOrThrow(repoRoot, ["fetch", "origin", headBranch, repo.baseBranch, "--quiet"], runner);
     const baseShaRes = await git(repoRoot, ["rev-parse", "--verify", "--quiet", `origin/${repo.baseBranch}`], runner);
-    const baseSha = baseShaRes.exitCode === 0 && baseShaRes.stdout.trim() ? baseShaRes.stdout.trim() : "HEAD";
+    const baseTipSha = baseShaRes.exitCode === 0 && baseShaRes.stdout.trim() ? baseShaRes.stdout.trim() : "HEAD";
+    // Compute merge-base so upstream commits on origin/<baseBranch> after PR creation
+    // never show up as PR edits or trigger false-positive protected-path blocks.
+    const baseSha = await resolveMergeBase(
+        repoRoot,
+        `origin/${repo.baseBranch}`,
+        `origin/${headBranch}`,
+        baseTipSha,
+        runner,
+    );
 
     const worktreePath = path.resolve(options.worktreesDir, repo.alias, `pr-${prNumber}`);
     mkdirSync(path.dirname(worktreePath), { recursive: true });
@@ -362,8 +414,12 @@ export async function inspectDiff(
     const maxPatchBytes = options.maxPatchBytes ?? 80_000;
 
     const headSha = (await gitOrThrow(worktreePath, ["rev-parse", "HEAD"], runner)).stdout.trim();
+    // Always diff from the merge-base with HEAD so upstream commits on the base branch
+    // never appear as PR changes or false-positive protected-file violations.
+    const effectiveBase = await resolveMergeBase(worktreePath, baseSha, "HEAD", baseSha, runner);
+    const submodulePaths = readSubmodulePaths(worktreePath);
 
-    const committedRes = await git(worktreePath, ["diff", "--name-only", `${baseSha}..HEAD`], runner);
+    const committedRes = await git(worktreePath, ["diff", "--name-only", `${effectiveBase}..HEAD`], runner);
     const committedFiles = committedRes.exitCode === 0
         ? committedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
         : [];
@@ -378,8 +434,9 @@ export async function inspectDiff(
         if (file.startsWith("\"") && file.endsWith("\"")) {
             file = file.slice(1, -1);
         }
-        if (file && !isLocalProperties(file)) {
-            uncommittedFiles.push(file.replace(/\\/g, "/"));
+        const normalized = file.replace(/\\/g, "/");
+        if (normalized && !isLocalProperties(normalized) && !isSubmodulePath(normalized, submodulePaths)) {
+            uncommittedFiles.push(normalized);
         }
     }
 
@@ -395,7 +452,7 @@ export async function inspectDiff(
         return isProtectedPath(file);
     });
 
-    const rawRes = await git(worktreePath, ["diff", "--raw", baseSha], runner);
+    const rawRes = await git(worktreePath, ["diff", "--raw", effectiveBase], runner);
     const submoduleChanges: string[] = [];
     if (rawRes.exitCode === 0) {
         for (const line of rawRes.stdout.split(/\r?\n/)) {
@@ -407,14 +464,14 @@ export async function inspectDiff(
         }
     }
 
-    const statRes = await git(worktreePath, ["diff", "--stat", baseSha], runner);
-    const patchRes = await git(worktreePath, ["diff", baseSha], runner);
+    const statRes = await git(worktreePath, ["diff", "--stat", effectiveBase], runner);
+    const patchRes = await git(worktreePath, ["diff", effectiveBase], runner);
     const fullPatch = patchRes.exitCode === 0 ? patchRes.stdout : "";
     const patchTruncated = fullPatch.length > maxPatchBytes;
     const diffPatch = patchTruncated ? fullPatch.slice(0, maxPatchBytes) + "\n... [diff truncated]" : fullPatch;
 
     return {
-        baseSha,
+        baseSha: effectiveBase,
         headSha,
         changedFiles,
         uncommittedFiles,
@@ -469,12 +526,26 @@ export async function commitSnapshot(
 
     await gitOrThrow(worktreePath, ["add", "-A"], runner, retryDelays);
 
-    // Explicitly unstage any local.properties files if somehow untracked/staged.
+    // Explicitly unstage any local.properties files or submodule pointers/noise if staged.
     const stagedRes = await gitOrThrow(worktreePath, ["diff", "--cached", "--name-only"], runner, retryDelays);
     const staged = stagedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    const localProps = staged.filter(isLocalProperties);
-    for (const lp of localProps) {
-        await git(worktreePath, ["reset", "HEAD", "--", lp], runner, retryDelays);
+    const submodulePaths = readSubmodulePaths(worktreePath);
+    const stagedGitlinks = new Set<string>();
+    const cachedRawRes = await git(worktreePath, ["diff", "--cached", "--raw"], runner, retryDelays);
+    if (cachedRawRes.exitCode === 0) {
+        for (const line of cachedRawRes.stdout.split(/\r?\n/)) {
+            if (line.startsWith(":160000 ") || line.includes(" 160000 ")) {
+                const tab = line.indexOf("\t");
+                if (tab >= 0) stagedGitlinks.add(line.slice(tab + 1).trim().replace(/\\/g, "/"));
+            }
+        }
+    }
+    const excludedStaged = staged.filter((p) => {
+        const norm = p.replace(/\\/g, "/");
+        return isLocalProperties(norm) || isSubmodulePath(norm, submodulePaths) || stagedGitlinks.has(norm);
+    });
+    for (const ex of excludedStaged) {
+        await git(worktreePath, ["reset", "HEAD", "--", ex], runner, retryDelays);
     }
 
     // Normalize newly added text files from CRLF to LF before committing (keeps `git diff --check` clean on Windows).

@@ -63,6 +63,7 @@ export interface ObserverFinding {
     file: string;
     issue: string;
     action: string;
+    threadId?: string;
 }
 
 export interface ObserverVerdictOutput {
@@ -147,12 +148,13 @@ export const OBSERVER_VERDICT_SCHEMA = Object.freeze({
             items: {
                 type: "object",
                 additionalProperties: false,
-                required: ["source", "file", "issue", "action"],
+                required: ["source", "file", "issue", "action", "threadId"],
                 properties: {
                     source: { type: "string", description: "CI check name or reviewer login." },
                     file: { type: "string", description: "Affected file path or empty string." },
                     issue: { type: "string" },
                     action: { type: "string" },
+                    threadId: { type: "string", description: "Exact review thread ID from snapshot if from an inline review comment, else empty string." },
                 },
             },
         },

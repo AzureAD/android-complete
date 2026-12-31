@@ -6,11 +6,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import type { RepoConfig } from "../core/config.ts";
+import { loadConfig, type RepoConfig } from "../core/config.ts";
 import { buildGhEnv } from "../core/exec.ts";
-import { formatPrBody, parsePrUrl, stripHtml } from "../core/providers.ts";
+import { formatPrBody, parsePrUrl, publishPr, resolvePrReviewThread, stripHtml } from "../core/providers.ts";
 import {
     classifyVerificationResult,
+    deriveSmartVerifyPlan,
     readGradlePropertiesVstsCreds,
     readJdkMajorVersion,
     resolveJavaHome,
@@ -212,6 +213,72 @@ describe("verify classifier", () => {
             rmSync(tmp, { recursive: true, force: true });
         }
     });
+
+    it("derives targeted --tests filters and adds Lint / AndroidTest compile for Authenticator diffs", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-smart-verify-"));
+        const pfDir = path.join(tmp, "PhoneFactor");
+        const testRel = "PhoneFactor/app/src/test/java/com/microsoft/authenticator/features/frx/FrxRestoreAccountsFragmentTest.kt";
+        const helperRel = "PhoneFactor/app/src/test/java/com/microsoft/authenticator/features/frx/FakeFrxHelper.kt";
+        const deletedTestRel = "PhoneFactor/app/src/test/java/com/microsoft/authenticator/features/frx/DeletedOldTest.kt";
+        mkdirSync(path.dirname(path.join(tmp, testRel)), { recursive: true });
+        writeFileSync(path.join(tmp, testRel), "class FrxRestoreAccountsFragmentTest\n", "utf8");
+        writeFileSync(path.join(tmp, helperRel), "class FakeFrxHelper\n", "utf8");
+        const wrapper = path.join(pfDir, process.platform === "win32" ? "gradlew.bat" : "gradlew");
+        writeFileSync(wrapper, "echo ok\n", "utf8");
+
+        const authRepo: RepoConfig = {
+            alias: "authenticator",
+            localPath: "authenticator",
+            gradleDir: "PhoneFactor",
+            provider: "ado",
+            hostname: "dev.azure.com",
+            slug: "msazure/One/AD-MFA-phonefactor-phoneApp-android",
+            baseBranch: "working",
+            defaultVerifyTasks: [":app:detektCheck", ":app:testProductionDebugUnitTest"],
+            skillGuides: [],
+        };
+
+        try {
+            const changedFiles = [
+                testRel,
+                helperRel,
+                deletedTestRel,
+                "PhoneFactor/app/src/main/res/drawable/ic_frx_restore_bell.xml",
+                "PhoneFactor/app/src/androidTest/java/com/microsoft/authenticator/features/frx/FrxScreenTest.kt",
+            ];
+            const plan = deriveSmartVerifyPlan({ repo: authRepo, worktreePath: tmp, changedFiles });
+            assert.deepEqual(plan.tasks, [
+                ":app:detektCheck",
+                ":app:testProductionDebugUnitTest",
+                ":app:lintProductionDebug",
+                ":app:compileProductionDebugAndroidTestKotlin",
+            ]);
+            assert.deepEqual(plan.testFiltersByTask[":app:testProductionDebugUnitTest"], [
+                "com.microsoft.authenticator.features.frx.FrxRestoreAccountsFragmentTest",
+            ]);
+
+            let capturedArgs: string[] = [];
+            const res = await runLocalVerification({
+                repo: authRepo,
+                worktreePath: tmp,
+                changedFiles,
+                env: { SYSTEM_ACCESSTOKEN: "tok" },
+                runner: async (_cmd, args) => {
+                    capturedArgs = [...args];
+                    return { stdout: "BUILD SUCCESSFUL", stderr: "", exitCode: 0, timedOut: false, durationMs: 80 };
+                },
+            });
+            assert.equal(res.outcome, "passed");
+            const testIdx = capturedArgs.indexOf(":app:testProductionDebugUnitTest");
+            assert.ok(testIdx >= 0);
+            assert.equal(capturedArgs[testIdx + 1], "--tests");
+            assert.equal(capturedArgs[testIdx + 2], "com.microsoft.authenticator.features.frx.FrxRestoreAccountsFragmentTest");
+            assert.ok(capturedArgs.includes(":app:lintProductionDebug"));
+            assert.ok(capturedArgs.includes(":app:compileProductionDebugAndroidTestKotlin"));
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
 });
 
 describe("extractTitleFromMarkdown", () => {
@@ -250,14 +317,154 @@ describe("providers helpers", () => {
         assert.throws(() => parsePrUrl("https://example.com/not-a-pr"));
     });
 
-    it("formats Fixes AB#<id> on its own line with no trailing punctuation", () => {
-        const body = formatPrBody({
+    it("formats Fixes AB#<id> and adds WiClose for cross-org ADO PRs", () => {
+        const ghBody = formatPrBody({
             summary: "Fix ordering.",
             workItemId: 3859763,
             verificationSummary: "Passed.",
             reviewSummary: "GO",
         });
-        assert.equal(body.split("\n")[0], "Fixes AB#3859763");
+        assert.equal(ghBody.split("\n")[0], "Fixes AB#3859763");
+
+        const authRepo: RepoConfig = {
+            alias: "authenticator",
+            localPath: "authenticator",
+            provider: "ado",
+            hostname: "dev.azure.com",
+            slug: "msazure/One/AD-MFA-phonefactor-phoneApp-android",
+            baseBranch: "working",
+            defaultVerifyTasks: [],
+            skillGuides: [],
+        };
+        const crossOrgBody = formatPrBody({
+            summary: "FRX Restore Screen.",
+            workItemId: 3859999,
+            verificationSummary: "Passed.",
+            reviewSummary: "GO",
+            repo: authRepo,
+            adoOrgUrl: "https://dev.azure.com/IdentityDivision",
+            adoProject: "Engineering",
+        });
+        assert.equal(
+            crossOrgBody.split("\n")[0],
+            "WiClose: https://identitydivision.visualstudio.com/Engineering/_workitems/edit/3859999",
+        );
+        assert.ok(crossOrgBody.includes("\nFixes AB#3859999\n"));
+    });
+
+    it("publishes ADO PRs via REST JSON without cross-org workItemRefs and attaches IdentityDivision hyperlink", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-ado-pr-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+        const authRepo = config.repositories.authenticator;
+        const fetchCalls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+        const azCommands: string[][] = [];
+
+        try {
+            const multiLineBody = "WiClose: https://identitydivision.visualstudio.com/Engineering/_workitems/edit/3859999\n\n## Summary\nLine 1\nLine 2";
+            const res = await publishPr(
+                config,
+                authRepo,
+                {
+                    worktreePath: tmp,
+                    branch: "sf/pbi-3859999",
+                    title: "FRX Restore Screen",
+                    body: multiLineBody,
+                    draft: true,
+                    workItemId: 3859999,
+                    fetchFn: async (input, init) => {
+                        fetchCalls.push({
+                            url: String(input),
+                            method: init?.method ?? "GET",
+                            body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+                        });
+                        return new Response(JSON.stringify({ pullRequestId: 18499999 }), {
+                            status: 201,
+                            headers: { "Content-Type": "application/json" },
+                        });
+                    },
+                },
+                async (cmd, args) => {
+                    if (cmd === "git" && args[0] === "rev-parse") {
+                        return { stdout: "abc123456789\n", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 };
+                    }
+                    if (cmd === "git") {
+                        return { stdout: "", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 };
+                    }
+                    azCommands.push([...args]);
+                    if (args[0] === "repos" && args[1] === "pr" && args[2] === "list") {
+                        return { stdout: "[]", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 };
+                    }
+                    if (args[0] === "account") {
+                        return { stdout: "eyJ-bearer\n", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 };
+                    }
+                    return { stdout: "{}", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 };
+                },
+            );
+
+            assert.equal(res.created, true);
+            assert.equal(res.number, 18499999);
+            assert.equal(fetchCalls.length, 1);
+            assert.equal(fetchCalls[0].method, "POST");
+            assert.match(fetchCalls[0].url, /msazure\/One\/_apis\/git\/repositories\/AD-MFA-phonefactor-phoneApp-android\/pullrequests\?api-version=7\.1$/);
+            assert.equal(fetchCalls[0].body.description, multiLineBody);
+            assert.equal(fetchCalls[0].body.isDraft, true);
+            assert.equal("workItemRefs" in fetchCalls[0].body, false);
+            assert.ok(
+                azCommands.some((a) => a.includes("relation") && a.includes("--relation-type") && a.includes("hyperlink")),
+                "Expected cross-org hyperlink relation to be added on IdentityDivision PBI",
+            );
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("replies to and resolves addressed PR review threads on ADO and GitHub", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-thread-res-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+
+        try {
+            const adoRequests: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+            const adoParsed = parsePrUrl("https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18494411");
+            const adoOk = await resolvePrReviewThread(
+                config,
+                adoParsed,
+                "278704871",
+                "Addressed in commit `3eb0f05832`.",
+                async () => ({ stdout: "eyJ-tok\n", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 }),
+                async (input, init) => {
+                    adoRequests.push({
+                        url: String(input),
+                        method: init?.method ?? "GET",
+                        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+                    });
+                    return new Response("{}", { status: 200 });
+                },
+            );
+            assert.equal(adoOk, true);
+            assert.equal(adoRequests.length, 2);
+            assert.equal(adoRequests[0].method, "POST");
+            assert.match(adoRequests[0].url, /threads\/278704871\/comments\?api-version=7\.1$/);
+            assert.equal(adoRequests[1].method, "PATCH");
+            assert.equal(adoRequests[1].body.status, "fixed");
+
+            const ghParsed = parsePrUrl("https://github.com/AzureAD/microsoft-authentication-library-common-for-android/pull/3399");
+            let ghArgs: string[] = [];
+            const ghOk = await resolvePrReviewThread(
+                config,
+                ghParsed,
+                "PRRT_kwDO1234",
+                "Addressed in commit `abc123`.",
+                async (cmd, args) => {
+                    if (cmd === "gh" && args[0] === "api") ghArgs = [...args];
+                    return { stdout: "{}", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 };
+                },
+            );
+            assert.equal(ghOk, true);
+            assert.ok(ghArgs.includes("graphql"));
+            assert.ok(ghArgs.includes("threadId=PRRT_kwDO1234"));
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
     });
 
     it("strips GH_TOKEN when targeting msft.ghe.com so keyring auth works", () => {

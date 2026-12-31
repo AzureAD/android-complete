@@ -496,6 +496,7 @@ export async function runSfRetire(
     const tracker = new RunTracker(ctx, "sf-retire", store, runDir);
     const warnings: string[] = [];
     const lessons = ctx.args.useLessons === false ? "" : loadAndroidAuthLessons(config.workspaceRoot);
+    let pausedForHuman = false;
 
     try {
         // Phase 1: Resolve Flight Target
@@ -652,7 +653,9 @@ export async function runSfRetire(
         if (requireApproval) {
             tracker.phase("Approve Retirement Note", `Waiting for human approval of ${notePath}.`);
             tracker.update({ status: "paused", summary: `Review ${notePath} and resume to remove flight(s).` });
+            pausedForHuman = true;
             await ctx.pause("approve-retirement-note");
+            pausedForHuman = false;
             tracker.update({ status: "running" });
         }
 
@@ -735,6 +738,7 @@ export async function runSfRetire(
                             repo,
                             worktreePath: worktree.worktreePath,
                             tasks: ctx.args.verifyTasks,
+                            changedFiles: diff.changedFiles,
                             testFilter: ctx.args.testFilter,
                             signal: ctx.signal,
                             runner: deps.runner,
@@ -921,6 +925,8 @@ export async function runSfRetire(
                 reviewSummary: `Independent code review passed (GO) in ${rounds} round(s).`,
                 workItemId: linkWorkItemId,
                 repo,
+                adoOrgUrl: config.adoOrgUrl,
+                adoProject: config.adoProject,
             });
 
             writeRunArtifact(runDir, planQueue.length === 1 ? "pr-preview.md" : `pr-preview-${repo.alias}.md`, `# ${prTitle}\n\n${prBody}\n`);
@@ -949,7 +955,9 @@ export async function runSfRetire(
 
             if (publishMode === "pause") {
                 tracker.update({ status: "paused", summary: `Ready to publish PR for ${repo.alias}; resume to push.` });
+                pausedForHuman = true;
                 await ctx.pause(`publish-pr:${repo.alias}`);
+                pausedForHuman = false;
                 tracker.update({ status: "running" });
             }
 
@@ -1053,9 +1061,9 @@ export async function runSfRetire(
         };
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        const currentStatus = store?.getRun(ctx.runId)?.status;
-        if (!(error instanceof Error && error.name === "AbortError") && currentStatus !== "paused") {
-            tracker.update({ status: "failed", error: message });
+        if (!pausedForHuman) {
+            const isAbort = error instanceof Error && error.name === "AbortError";
+            tracker.update({ status: isAbort ? "cancelled" : "failed", error: message });
         }
         throw error;
     } finally {

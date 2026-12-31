@@ -686,4 +686,60 @@ describe("Team Dashboard server", () => {
             rmSync(tmp, { recursive: true, force: true });
         }
     });
+
+    it("reconciles stale running rows in sf.sqlite against Copilot session.db workflow_runs terminal state", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-reconcile-"));
+        const sessionsRoot = path.join(tmp, "session-state");
+        const sessionId = "sess-timeout-1";
+        const sessionDir = path.join(sessionsRoot, sessionId);
+        mkdirSync(sessionDir, { recursive: true });
+
+        const sdb = new DatabaseSync(path.join(sessionDir, "session.db"));
+        sdb.exec(`
+            CREATE TABLE workflow_runs (
+                run_id TEXT PRIMARY KEY,
+                root_run_id TEXT,
+                status TEXT,
+                error TEXT,
+                completed_at_ms INTEGER
+            );
+        `);
+        sdb.prepare(
+            "INSERT INTO workflow_runs (run_id, root_run_id, status, error, completed_at_ms) VALUES (?, ?, ?, ?, ?)",
+        ).run("zombie-run-1", "zombie-run-1", "error", "Workflow limit timeoutSeconds=7200.0 was reached", Date.now());
+        sdb.close();
+
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+        const store = new RunStore(":memory:");
+        store.upsertRun({
+            id: "zombie-run-1",
+            workflow: "sf-watch",
+            status: "running",
+            phase: "Repair & Verify",
+            repo: "authenticator",
+            sessionId,
+        });
+
+        const handle = await startDashboardServer(
+            { port: 0, host: "127.0.0.1" },
+            { config, store, sessionStateRoot: sessionsRoot },
+        );
+        try {
+            const runsRes = (await (await fetch(`${handle.url}/api/runs`)).json()) as {
+                runs: Array<{ id: string; status: string; error: string | null }>;
+            };
+            assert.equal(runsRes.runs.length, 1);
+            assert.equal(runsRes.runs[0].status, "failed");
+            assert.match(runsRes.runs[0].error ?? "", /timeoutSeconds=7200/);
+
+            // Persisted back to sf.sqlite so subsequent reads stay clean
+            const persisted = store.getRun("zombie-run-1");
+            assert.equal(persisted?.status, "failed");
+            assert.ok(persisted?.finishedAt);
+        } finally {
+            await handle.close();
+            store.close();
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
 });

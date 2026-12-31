@@ -431,12 +431,13 @@ describe("sf-watch workflow", () => {
         }
     });
 
-    it("waits for in-progress CI build checks before repairing review-only comments", async () => {
+    it("polls in-progress CI deterministically (0 AI credits) without burning repair iterations, then repairs and resolves addressed threads", async () => {
         const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-watch-wait-ci-"));
         const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
         const store = new RunStore(":memory:");
         let snapCount = 0;
         let sleepCalls = 0;
+        const resolvedThreads: Array<{ threadId: string; reply: string }> = [];
 
         try {
             const runningSnap: PrSnapshot = {
@@ -445,12 +446,18 @@ describe("sf-watch workflow", () => {
                     { name: "AndroidBuild-PR-Checks", status: "running", conclusion: "running" },
                     { name: "AI PR Review", status: "running", conclusion: "running" },
                 ],
+                unresolvedThreads: [
+                    { id: "278704871", filePath: "Foo.kt", line: 12, author: "AI Reviewer", body: "Move off Main", isResolved: false },
+                ],
             };
             const failedSnap: PrSnapshot = {
                 ...makeSnapshot("sha11111111"),
                 checks: [
                     { name: "AndroidBuild-PR-Checks", status: "completed", conclusion: "failed" },
-                    { name: "AI PR Review", status: "running", conclusion: "running" },
+                    { name: "AI PR Review", status: "completed", conclusion: "approved" },
+                ],
+                unresolvedThreads: [
+                    { id: "278704871", filePath: "Foo.kt", line: 12, author: "AI Reviewer", body: "Move off Main", isResolved: false },
                 ],
             };
             assert.equal(hasInProgressBuildCheck(runningSnap), true);
@@ -458,28 +465,30 @@ describe("sf-watch workflow", () => {
 
             const harness = createReplayHarness<SfWatchArgs>(
                 "watch-wait-ci",
-                { prUrl: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18440151" },
+                {
+                    prUrl: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18440151",
+                    maxIterations: 2,
+                    pollIntervalSeconds: 60,
+                    maxCiWaitMinutes: 10,
+                },
                 (label) => {
+                    // Notice: the 2 running CI polls NEVER invoked pr-observer, so classify:1 runs on failedSnap!
                     if (label.startsWith("sf-watch:classify:1:")) {
-                        return {
-                            verdict: "repair",
-                            repairKind: "review-comment",
-                            summary: "AI reviewer commented while CI is still running.",
-                            findings: [{ source: "copilot", file: "Foo.kt", issue: "Unused var", action: "Remove var" }],
-                        };
-                    }
-                    if (label.startsWith("sf-watch:classify:2:")) {
                         return {
                             verdict: "repair",
                             repairKind: "mixed",
                             summary: "CI lint failed and AI reviewer commented; fix both together.",
-                            findings: [{ source: "ci", file: "drawable/bg.xml", issue: "MissingDefaultResource", action: "Move to res/drawable" }],
+                            findings: [
+                                { source: "ci", file: "drawable/bg.xml", issue: "MissingDefaultResource", action: "Move to res/drawable", threadId: "" },
+                                { source: "AI Reviewer", file: "Foo.kt", issue: "DB lookup on Main", action: "Move to IO", threadId: "278704871" },
+                                { source: "AI Reviewer", file: "Foo.kt", issue: "Hallucinated ID", action: "Ignore", threadId: "999999999" },
+                            ],
                         };
                     }
-                    if (label.startsWith("sf-watch:repair:2:")) {
+                    if (label.startsWith("sf-watch:repair:1:")) {
                         return { status: "completed", summary: "Fixed both review comment and lint error", blocker: "", testsAdded: [], verificationNote: "" };
                     }
-                    if (label.startsWith("sf-watch:classify:3:")) {
+                    if (label.startsWith("sf-watch:classify:2:")) {
                         return { verdict: "ready", repairKind: "none", summary: "All checks green.", findings: [] };
                     }
                     throw new Error(`Unexpected label: ${label}`);
@@ -491,10 +500,14 @@ describe("sf-watch workflow", () => {
                 store,
                 runner: async () => ({ stdout: "", stderr: "", exitCode: 0, timedOut: false, durationMs: 10 }),
                 sleepFn: async () => { sleepCalls++; },
+                resolvePrReviewThreadFn: async (_cfg, _parsed, threadId, reply) => {
+                    resolvedThreads.push({ threadId, reply });
+                    return true;
+                },
                 fetchPrSnapshotFn: async () => {
                     snapCount++;
-                    if (snapCount === 1) return runningSnap;
-                    if (snapCount === 2) return failedSnap;
+                    if (snapCount <= 2) return runningSnap;
+                    if (snapCount === 3) return failedSnap;
                     return { ...makeSnapshot("sha22222222"), checks: [{ name: "AndroidBuild-PR-Checks", status: "completed", conclusion: "succeeded" }] };
                 },
                 ensurePrWorktreeFn: async () => fakeWorktree(tmp),
@@ -504,9 +517,51 @@ describe("sf-watch workflow", () => {
             });
 
             assert.equal(res.verdict, "ready");
-            assert.equal(sleepCalls, 1);
+            assert.equal(sleepCalls, 2);
             assert.equal(res.repairsApplied, 1);
+            assert.equal(res.threadsResolved, 1);
+            assert.equal(resolvedThreads.length, 1);
+            assert.equal(resolvedThreads[0].threadId, "278704871");
+            assert.match(resolvedThreads[0].reply, /sha2222222/);
+            // Only 2 classify calls (1 failed + 1 ready), 0 during the 2 CI-wait polls!
+            assert.equal(harness.agentInvocations.filter((l) => l.startsWith("sf-watch:classify:")).length, 2);
             assert.equal(harness.agentInvocations.filter((l) => l.startsWith("sf-watch:repair:")).length, 1);
+        } finally {
+            store.close();
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("marks sf-watch run cancelled in RunStore on AbortError instead of leaving it stuck running", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-watch-abort-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+        const store = new RunStore(":memory:");
+
+        try {
+            const harness = createReplayHarness<SfWatchArgs>(
+                "watch-abort-1",
+                { prUrl: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18440151" },
+                () => {
+                    const err = new Error("Workflow limit timeoutSeconds=7200.0 was reached");
+                    err.name = "AbortError";
+                    throw err;
+                },
+            );
+
+            await assert.rejects(
+                () =>
+                    runSfWatch(harness.makeCtx(), {
+                        config,
+                        store,
+                        fetchPrSnapshotFn: async () => makeSnapshot("sha11111111"),
+                    }),
+                /timeoutSeconds=7200/,
+            );
+
+            const rec = store.getRun("watch-abort-1");
+            assert.equal(rec?.status, "cancelled");
+            assert.match(rec?.error ?? "", /timeoutSeconds=7200/);
+            assert.ok(rec?.finishedAt);
         } finally {
             store.close();
             rmSync(tmp, { recursive: true, force: true });

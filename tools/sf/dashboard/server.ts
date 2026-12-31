@@ -13,7 +13,13 @@ import { inspectFeatureLive, inspectFeaturesBatchLive, type FeatureLiveState } f
 import { RunStore, type RunRecord, type RunStatus, type WorkflowKind } from "../core/store.ts";
 import { extractLineageRunIds } from "../workflows/helpers.ts";
 import { DashboardQaService, type QaPinnedContext } from "./qa.ts";
-import { readRunTranscript, readRunUsageSummary, resolveSessionIdForRun, type RunUsageSummary } from "./transcripts.ts";
+import {
+    readRunTranscript,
+    readRunUsageSummary,
+    readWorkflowRunTerminalState,
+    resolveSessionIdForRun,
+    type RunUsageSummary,
+} from "./transcripts.ts";
 
 export interface EnrichedRunSummary extends RunRecord {
     durationMs: number;
@@ -931,8 +937,31 @@ export async function startDashboardServer(
                 return;
             }
 
+            const reconcileStaleRunningRuns = (runs: RunRecord[]): RunRecord[] => {
+                return runs.map((r) => {
+                    if (r.status !== "running") return r;
+                    const terminal = readWorkflowRunTerminalState(r.id, r.sessionId, deps.sessionStateRoot);
+                    if (!terminal) return r;
+                    try {
+                        return store.upsertRun({
+                            id: r.id,
+                            workflow: r.workflow,
+                            status: terminal.status,
+                            ...(terminal.error ? { error: terminal.error } : {}),
+                        });
+                    } catch {
+                        return {
+                            ...r,
+                            status: terminal.status,
+                            error: terminal.error ?? r.error,
+                            finishedAt: terminal.completedAtIso ?? r.finishedAt,
+                        };
+                    }
+                });
+            };
+
             if (pathname === "/api/analytics") {
-                const runs = store.listRuns({ limit: 500 });
+                const runs = reconcileStaleRunningRuns(store.listRuns({ limit: 500 }));
                 sendJson(res, 200, computeWorkspaceAnalytics(runs, deps.sessionStateRoot));
                 return;
             }
@@ -951,7 +980,7 @@ export async function startDashboardServer(
                 sendJson(res, 200, {
                     schemaVersion: 1,
                     generatedAt: new Date().toISOString(),
-                    runs: store.listRuns({ limit: 100 }),
+                    runs: reconcileStaleRunningRuns(store.listRuns({ limit: 100 })),
                 });
                 return;
             }
@@ -970,7 +999,7 @@ export async function startDashboardServer(
 
             if (pathname === "/api/local-features") {
                 const limit = Number(parsedUrl.searchParams.get("limit") || "200") || 200;
-                const runs = store.listRuns({ limit }).map(enrichRunSummary);
+                const runs = reconcileStaleRunningRuns(store.listRuns({ limit })).map(enrichRunSummary);
                 sendJson(res, 200, { featureGroups: groupRunsIntoFeatures(runs) });
                 return;
             }
@@ -980,7 +1009,7 @@ export async function startDashboardServer(
                 const status = (parsedUrl.searchParams.get("status") || undefined) as RunStatus | undefined;
                 const featureId = parsedUrl.searchParams.get("featureId") || undefined;
                 const limit = Number(parsedUrl.searchParams.get("limit") || "50") || 50;
-                const rawRuns = store.listRuns({ workflow, status, featureId, limit });
+                const rawRuns = reconcileStaleRunningRuns(store.listRuns({ workflow, status, featureId, limit }));
                 triggerSessionBackfillIfNeeded(rawRuns);
                 const runs = rawRuns.map(enrichRunSummary);
                 const featureGroups = groupRunsIntoFeatures(runs);

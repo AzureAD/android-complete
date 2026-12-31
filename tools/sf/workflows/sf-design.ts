@@ -286,6 +286,7 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
     const designPath = path.join(runDir, "design.md");
     const briefPath = path.join(runDir, "review-brief.md");
     const lessons = ctx.args.useLessons === false ? "" : loadAndroidAuthLessons(config.workspaceRoot);
+    let pausedForHuman = false;
 
     try {
         // Phase 1: Resolve Requirements
@@ -502,7 +503,9 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
                 status: "paused",
                 summary: `Design passed review (GO). Inspect ${designPath} and ${briefPath}, then resume run ${ctx.runId} to open the AuthLibrariesApiReview PR.`,
             });
+            pausedForHuman = true;
             await ctx.pause("approve-design-pr");
+            pausedForHuman = false;
             tracker.update({ status: "running" });
         }
 
@@ -593,8 +596,9 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
         };
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (!(error instanceof Error && error.name === "AbortError")) {
-            tracker.update({ status: "failed", error: message });
+        if (!pausedForHuman) {
+            const isAbort = error instanceof Error && error.name === "AbortError";
+            tracker.update({ status: isAbort ? "cancelled" : "failed", error: message });
         }
         throw error;
     } finally {

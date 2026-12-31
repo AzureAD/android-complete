@@ -158,4 +158,57 @@ describe("worktree manager", () => {
             rmSync(tmp, { recursive: true, force: true });
         }
     });
+
+    it("diffs against merge-base when base branch advances and excludes dirty submodule paths", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-wt-mb-"));
+        const repoRoot = path.join(tmp, "repo");
+        mkdirSync(repoRoot, { recursive: true });
+        initTempGitRepo(repoRoot);
+
+        try {
+            // Create PR branch from initial dev commit and make a normal Kotlin change
+            execFileSync("git", ["checkout", "-b", "sf/pbi-3859999"], { cwd: repoRoot, stdio: "pipe" });
+            writeFileSync(path.join(repoRoot, "Screen.kt"), "class Screen\n", "utf8");
+            execFileSync("git", ["add", "Screen.kt"], { cwd: repoRoot, stdio: "pipe" });
+            execFileSync("git", ["commit", "-m", "Add Screen"], { cwd: repoRoot, stdio: "pipe" });
+
+            // Advance base branch `dev` with upstream edits to protected CI/lint config files
+            execFileSync("git", ["checkout", "dev"], { cwd: repoRoot, stdio: "pipe" });
+            mkdirSync(path.join(repoRoot, ".pipelines"), { recursive: true });
+            writeFileSync(path.join(repoRoot, ".pipelines", "AndroidPR.yml"), "trigger: none\n", "utf8");
+            writeFileSync(path.join(repoRoot, "detekt-app-baseline.yml"), "baseline: []\n", "utf8");
+            execFileSync("git", ["add", "-A"], { cwd: repoRoot, stdio: "pipe" });
+            execFileSync("git", ["commit", "-m", "Upstream pipeline & detekt baseline update"], { cwd: repoRoot, stdio: "pipe" });
+            const movedDevTip = execFileSync("git", ["rev-parse", "dev"], { cwd: repoRoot, encoding: "utf8" }).trim();
+
+            // Switch back to PR branch; add a .gitmodules entry & dirty submodule dir (like PhoneFactor/WalletLibrary)
+            execFileSync("git", ["checkout", "sf/pbi-3859999"], { cwd: repoRoot, stdio: "pipe" });
+            writeFileSync(
+                path.join(repoRoot, ".gitmodules"),
+                "[submodule \"PhoneFactor/WalletLibrary\"]\n\tpath = PhoneFactor/WalletLibrary\n\turl = https://example.com/wallet.git\n",
+                "utf8",
+            );
+            execFileSync("git", ["add", ".gitmodules"], { cwd: repoRoot, stdio: "pipe" });
+            execFileSync("git", ["commit", "-m", "Declare submodule"], { cwd: repoRoot, stdio: "pipe" });
+            mkdirSync(path.join(repoRoot, "PhoneFactor", "WalletLibrary"), { recursive: true });
+            writeFileSync(path.join(repoRoot, "PhoneFactor", "WalletLibrary", "dirty.txt"), "noise\n", "utf8");
+            writeFileSync(path.join(repoRoot, "Screen.kt"), "class Screen { val ok = true }\n", "utf8");
+
+            // Even if caller passes the advanced `dev` tip SHA, inspectDiff uses merge-base so upstream
+            // `.pipelines/AndroidPR.yml` & `detekt-app-baseline.yml` are NOT flagged as protectedViolations,
+            // and dirty submodule files are ignored.
+            const diff = await inspectDiff(repoRoot, movedDevTip);
+            assert.deepEqual(diff.protectedViolations, []);
+            assert.ok(diff.changedFiles.includes("Screen.kt"));
+            assert.equal(diff.changedFiles.some((f) => f.includes(".pipelines/")), false);
+            assert.equal(diff.changedFiles.some((f) => f.includes("WalletLibrary")), false);
+
+            // commitSnapshot must exclude PhoneFactor/WalletLibrary and only commit Screen.kt
+            const committed = await commitSnapshot(repoRoot, "Update Screen");
+            assert.equal(committed.committed, true);
+            assert.deepEqual(committed.changedFiles, ["Screen.kt"]);
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
 });

@@ -320,6 +320,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
 
     const warnings: string[] = [];
     const lessons = ctx.args.useLessons === false ? "" : loadAndroidAuthLessons(config.workspaceRoot);
+    let pausedForHuman = false;
 
     try {
         // Phase 1: Resolve Task (journaled so replays never re-hit ADO)
@@ -451,6 +452,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
                         repo,
                         worktreePath: worktree.worktreePath,
                         tasks: ctx.args.verifyTasks,
+                        changedFiles: diff.changedFiles,
                         testFilter: ctx.args.testFilter,
                         signal: ctx.signal,
                         runner: deps.runner,
@@ -621,6 +623,9 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
             verificationSummary: verification.summary,
             reviewSummary: finalReview ? `${finalReview.verdict} (round ${reviewRounds}): ${finalReview.summary}` : "Not reviewed",
             testsAdded: lastBuild?.testsAdded,
+            repo,
+            adoOrgUrl: config.adoOrgUrl,
+            adoProject: config.adoProject,
         });
         writeRunArtifact(runDir, "pr-preview.md", `# ${task.title}\n\n${prBody}`);
 
@@ -681,7 +686,9 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
                 status: "paused",
                 summary: `Review passed (GO). Ready to push ${worktree.branch} and open PR. Resume run ${ctx.runId} to publish.`,
             });
+            pausedForHuman = true;
             await ctx.pause("approve-publish");
+            pausedForHuman = false;
             tracker.update({ status: "running" });
         }
 
@@ -722,9 +729,10 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
         };
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        // Do not mark a deliberate ctx.pause() AbortError as failed.
-        if (!(error instanceof Error && error.name === "AbortError")) {
-            tracker.update({ status: "failed", error: message });
+        // Only preserve "paused" when we deliberately entered ctx.pause(); genuine timeouts/aborts mark cancelled.
+        if (!pausedForHuman) {
+            const isAbort = error instanceof Error && error.name === "AbortError";
+            tracker.update({ status: isAbort ? "cancelled" : "failed", error: message });
         }
         throw error;
     } finally {

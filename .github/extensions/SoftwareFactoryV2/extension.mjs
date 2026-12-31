@@ -25,6 +25,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
     const { loadConfig } = await import("../../../tools/sf/core/config.ts");
     const { inspectFeatureLive } = await import("../../../tools/sf/core/feature-state.ts");
     const { RunStore } = await import("../../../tools/sf/core/store.ts");
+    const { readWorkflowRunTerminalState } = await import("../../../tools/sf/dashboard/transcripts.ts");
     const { SF_DESIGN_META, runSfDesign } = await import("../../../tools/sf/workflows/sf-design.ts");
     const { SF_PLAN_META, runSfPlan } = await import("../../../tools/sf/workflows/sf-plan.ts");
     const { SF_CODE_META, runSfCode } = await import("../../../tools/sf/workflows/sf-code.ts");
@@ -199,9 +200,24 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                 handler: (args = {}) => {
                     const cfg = getConfig();
                     const store = new RunStore(cfg.dbPath);
+                    const reconcile = (r) => {
+                        if (!r || r.status !== "running") return r;
+                        const term = readWorkflowRunTerminalState(r.id, r.sessionId);
+                        if (!term) return r;
+                        try {
+                            return store.upsertRun({
+                                id: r.id,
+                                workflow: r.workflow,
+                                status: term.status,
+                                ...(term.error ? { error: term.error } : {}),
+                            });
+                        } catch {
+                            return { ...r, status: term.status, error: term.error ?? r.error };
+                        }
+                    };
                     try {
                         if (typeof args.runId === "string" && args.runId.trim()) {
-                            const run = store.getRun(args.runId.trim());
+                            const run = reconcile(store.getRun(args.runId.trim()));
                             return JSON.stringify({
                                 ready: true,
                                 run,
@@ -213,7 +229,7 @@ if (Number(process.versions.node.split(".")[0]) < 24) {
                             ready: true,
                             workflows: [SF_DESIGN_META.name, SF_PLAN_META.name, SF_CODE_META.name, SF_WATCH_META.name, SF_RETIRE_META.name],
                             dbPath: cfg.dbPath,
-                            runs: store.listRuns({ limit }),
+                            runs: store.listRuns({ limit }).map(reconcile),
                         });
                     } finally {
                         store.close();
