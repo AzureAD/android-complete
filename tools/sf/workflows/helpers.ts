@@ -586,6 +586,7 @@ export class RunTracker {
     private readonly workflow: WorkflowKind;
     private readonly ctx: WorkflowCtx<unknown>;
     private currentPhase = "Starting";
+    private readonly recordedEvents = new Set<string>();
 
     constructor(ctx: WorkflowCtx<unknown>, workflow: WorkflowKind, store: RunStore | null, artifactDir: string) {
         this.ctx = ctx;
@@ -593,6 +594,9 @@ export class RunTracker {
         this.runId = ctx.runId;
         this.store = store;
         this.safe(() => {
+            for (const ev of this.store?.listEvents(this.runId, 200) ?? []) {
+                this.recordedEvents.add(`${ev.phase}\u0000${ev.message}`);
+            }
             this.store?.upsertRun({
                 id: this.runId,
                 workflow: this.workflow,
@@ -604,19 +608,26 @@ export class RunTracker {
         });
     }
 
+    private appendUniqueEvent(phase: string, message: string): void {
+        const key = `${phase}\u0000${message}`;
+        if (this.recordedEvents.has(key)) return;
+        this.recordedEvents.add(key);
+        this.store?.appendEvent(this.runId, phase, message);
+    }
+
     phase(title: string, message?: string): void {
         this.currentPhase = title;
         this.ctx.phase(title);
         if (message) this.ctx.log(message);
         this.safe(() => {
-            this.store?.appendEvent(this.runId, title, message ?? `Entered phase: ${title}`);
+            this.appendUniqueEvent(title, message ?? `Entered phase: ${title}`);
         });
     }
 
     log(message: string): void {
         this.ctx.log(message);
         this.safe(() => {
-            this.store?.appendEvent(this.runId, this.currentPhase, message);
+            this.appendUniqueEvent(this.currentPhase, message);
         });
     }
 

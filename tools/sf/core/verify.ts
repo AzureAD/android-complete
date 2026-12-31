@@ -207,15 +207,42 @@ export function readGradlePropertiesVstsCreds(gradlePropsPath?: string): { usern
     }
 }
 
+async function fetchAzAdoBearerToken(
+    env: NodeJS.ProcessEnv,
+    runner: ExecRunner,
+): Promise<string | undefined> {
+    const azCmd = process.platform === "win32" ? "az.cmd" : "az";
+    const res = await runner(
+        azCmd,
+        ["account", "get-access-token", "--resource", "499b84ac-1321-427f-aa17-267ca6975798", "--query", "accessToken", "-o", "tsv"],
+        { env, timeoutMs: 20_000 },
+    );
+    return res.exitCode === 0 && res.stdout.trim() ? res.stdout.trim() : undefined;
+}
+
 async function resolveVstsCredentials(
     env: NodeJS.ProcessEnv,
     runner: ExecRunner,
     gradlePropsPath?: string,
-): Promise<{ username?: string; token?: string }> {
+    needsSystemAccessToken = false,
+): Promise<{ username?: string; token?: string; systemAccessToken?: string }> {
+    let systemAccessToken = env.SYSTEM_ACCESSTOKEN?.trim() || undefined;
+    const ensureBearer = async () => {
+        if (!systemAccessToken) {
+            systemAccessToken = await fetchAzAdoBearerToken(env, runner);
+        }
+        return systemAccessToken;
+    };
+
+    if (needsSystemAccessToken) {
+        await ensureBearer();
+    }
+
     if (env.ENV_VSTS_MVN_CRED_ACCESSTOKEN?.trim()) {
         return {
             username: env.ENV_VSTS_MVN_CRED_USERNAME?.trim() || "vsts",
             token: env.ENV_VSTS_MVN_CRED_ACCESSTOKEN.trim(),
+            systemAccessToken,
         };
     }
 
@@ -225,22 +252,19 @@ async function resolveVstsCredentials(
         return {
             username: fromProps.username || env.ENV_VSTS_MVN_CRED_USERNAME?.trim() || "vsts",
             token: fromProps.token,
+            systemAccessToken,
         };
     }
 
-    const azCmd = process.platform === "win32" ? "az.cmd" : "az";
-    const res = await runner(
-        azCmd,
-        ["account", "get-access-token", "--resource", "499b84ac-1321-427f-aa17-267ca6975798", "--query", "accessToken", "-o", "tsv"],
-        { env, timeoutMs: 20_000 },
-    );
-    if (res.exitCode === 0 && res.stdout.trim()) {
+    const bearer = await ensureBearer();
+    if (bearer) {
         return {
             username: env.ENV_VSTS_MVN_CRED_USERNAME?.trim() || "vsts",
-            token: res.stdout.trim(),
+            token: bearer,
+            systemAccessToken: bearer,
         };
     }
-    return {};
+    return { systemAccessToken };
 }
 
 /**
@@ -296,10 +320,16 @@ export async function runLocalVerification(options: {
         env.PATH = `${path.join(javaHome, "bin")}${path.delimiter}${env.PATH ?? ""}`;
     }
 
-    const creds = await resolveVstsCredentials(env, runner, options.gradlePropertiesPath);
+    const needsSystemAccessToken =
+        options.repo.alias === "authenticator" || options.repo.provider === "ado";
+    const creds = await resolveVstsCredentials(env, runner, options.gradlePropertiesPath, needsSystemAccessToken);
     if (creds.token) {
         env.ENV_VSTS_MVN_CRED_USERNAME = creds.username || "vsts";
         env.ENV_VSTS_MVN_CRED_ACCESSTOKEN = creds.token;
+    }
+    // Authenticator's PhoneFactor/settings.gradle & build.gradle authenticate AuthApp feeds via SYSTEM_ACCESSTOKEN.
+    if (creds.systemAccessToken && !env.SYSTEM_ACCESSTOKEN?.trim()) {
+        env.SYSTEM_ACCESSTOKEN = creds.systemAccessToken;
     }
 
     const args = [...tasks];

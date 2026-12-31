@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -11,9 +11,9 @@ import type { PrSnapshot } from "../core/providers.ts";
 import { RunStore } from "../core/store.ts";
 import type { VerificationResult } from "../core/verify.ts";
 import type { DiffReport, WorktreeInfo } from "../core/worktree.ts";
-import type { WorkflowAgentOptions, WorkflowCtx } from "../workflows/helpers.ts";
+import { RunTracker, type WorkflowAgentOptions, type WorkflowCtx } from "../workflows/helpers.ts";
 import { runSfCode, type SfCodeArgs } from "../workflows/sf-code.ts";
-import { runSfWatch, type SfWatchArgs } from "../workflows/sf-watch.ts";
+import { hasInProgressBuildCheck, runSfWatch, type SfWatchArgs } from "../workflows/sf-watch.ts";
 
 class PauseAbortError extends Error {
     constructor(key: string) {
@@ -428,6 +428,207 @@ describe("sf-watch workflow", () => {
         } finally {
             store.close();
             rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("waits for in-progress CI build checks before repairing review-only comments", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-watch-wait-ci-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+        const store = new RunStore(":memory:");
+        let snapCount = 0;
+        let sleepCalls = 0;
+
+        try {
+            const runningSnap: PrSnapshot = {
+                ...makeSnapshot("sha11111111"),
+                checks: [
+                    { name: "AndroidBuild-PR-Checks", status: "running", conclusion: "running" },
+                    { name: "AI PR Review", status: "running", conclusion: "running" },
+                ],
+            };
+            const failedSnap: PrSnapshot = {
+                ...makeSnapshot("sha11111111"),
+                checks: [
+                    { name: "AndroidBuild-PR-Checks", status: "completed", conclusion: "failed" },
+                    { name: "AI PR Review", status: "running", conclusion: "running" },
+                ],
+            };
+            assert.equal(hasInProgressBuildCheck(runningSnap), true);
+            assert.equal(hasInProgressBuildCheck(failedSnap), false);
+
+            const harness = createReplayHarness<SfWatchArgs>(
+                "watch-wait-ci",
+                { prUrl: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18440151" },
+                (label) => {
+                    if (label.startsWith("sf-watch:classify:1:")) {
+                        return {
+                            verdict: "repair",
+                            repairKind: "review-comment",
+                            summary: "AI reviewer commented while CI is still running.",
+                            findings: [{ source: "copilot", file: "Foo.kt", issue: "Unused var", action: "Remove var" }],
+                        };
+                    }
+                    if (label.startsWith("sf-watch:classify:2:")) {
+                        return {
+                            verdict: "repair",
+                            repairKind: "mixed",
+                            summary: "CI lint failed and AI reviewer commented; fix both together.",
+                            findings: [{ source: "ci", file: "drawable/bg.xml", issue: "MissingDefaultResource", action: "Move to res/drawable" }],
+                        };
+                    }
+                    if (label.startsWith("sf-watch:repair:2:")) {
+                        return { status: "completed", summary: "Fixed both review comment and lint error", blocker: "", testsAdded: [], verificationNote: "" };
+                    }
+                    if (label.startsWith("sf-watch:classify:3:")) {
+                        return { verdict: "ready", repairKind: "none", summary: "All checks green.", findings: [] };
+                    }
+                    throw new Error(`Unexpected label: ${label}`);
+                },
+            );
+
+            const res = await runSfWatch(harness.makeCtx(), {
+                config,
+                store,
+                runner: async () => ({ stdout: "", stderr: "", exitCode: 0, timedOut: false, durationMs: 10 }),
+                sleepFn: async () => { sleepCalls++; },
+                fetchPrSnapshotFn: async () => {
+                    snapCount++;
+                    if (snapCount === 1) return runningSnap;
+                    if (snapCount === 2) return failedSnap;
+                    return { ...makeSnapshot("sha22222222"), checks: [{ name: "AndroidBuild-PR-Checks", status: "completed", conclusion: "succeeded" }] };
+                },
+                ensurePrWorktreeFn: async () => fakeWorktree(tmp),
+                inspectDiffFn: async () => fakeDiff(),
+                runLocalVerificationFn: async () => passedVerify,
+                commitSnapshotFn: async () => ({ committed: true, sha: "sha22222222", changedFiles: ["Foo.kt"] }),
+            });
+
+            assert.equal(res.verdict, "ready");
+            assert.equal(sleepCalls, 1);
+            assert.equal(res.repairsApplied, 1);
+            assert.equal(harness.agentInvocations.filter((l) => l.startsWith("sf-watch:repair:")).length, 1);
+        } finally {
+            store.close();
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("retries repair when local verification hits code-error and persists diagnostics on repeated failure", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-watch-vfix-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+        const store = new RunStore(":memory:");
+        const repairPrompts: string[] = [];
+        let verifyAttempt = 0;
+
+        try {
+            // Case 1: Detekt fails on attempt 0, succeeds on attempt 1 after feeding diagnostics back
+            const harness1 = createReplayHarness<SfWatchArgs>(
+                "watch-vfix-ok",
+                { prUrl: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18440151", waitForCi: false },
+                (label, prompt) => {
+                    if (label.startsWith("sf-watch:classify:1:")) {
+                        return { verdict: "repair", repairKind: "ci-failure", summary: "Fix test", findings: [] };
+                    }
+                    if (label.startsWith("sf-watch:repair:") || label.startsWith("sf-watch:repair-fix:")) {
+                        repairPrompts.push(prompt);
+                        return { status: "completed", summary: "Applied fix", blocker: "", testsAdded: [], verificationNote: "" };
+                    }
+                    return { verdict: "ready", repairKind: "none", summary: "Green", findings: [] };
+                },
+            );
+
+            let snaps1 = 0;
+            const res1 = await runSfWatch(harness1.makeCtx(), {
+                config,
+                store,
+                runner: async () => ({ stdout: "", stderr: "", exitCode: 0, timedOut: false, durationMs: 10 }),
+                fetchPrSnapshotFn: async () => makeSnapshot(++snaps1 === 1 ? "sha11111111" : "sha22222222"),
+                ensurePrWorktreeFn: async () => fakeWorktree(tmp),
+                inspectDiffFn: async () => fakeDiff(),
+                runLocalVerificationFn: async () => {
+                    verifyAttempt++;
+                    if (verifyAttempt === 1) {
+                        return {
+                            outcome: "code-error",
+                            command: "gradlew detekt",
+                            tasks: [":app:detekt"],
+                            exitCode: 1,
+                            durationMs: 200,
+                            summary: "Detekt failed",
+                            diagnostics: "LongMethod - 62/60 - [renderAccountList] at Foo.kt:120",
+                        };
+                    }
+                    return passedVerify;
+                },
+                commitSnapshotFn: async () => ({ committed: true, sha: "sha22222222", changedFiles: ["Foo.kt"] }),
+            });
+
+            assert.equal(res1.verdict, "ready");
+            assert.equal(res1.repairsApplied, 1);
+            assert.equal(repairPrompts.length, 2);
+            assert.match(repairPrompts[1], /LongMethod - 62\/60/);
+
+            // Case 2: Both verify attempts fail -> persists verify-repair-1.log & watch-1.md diagnostics
+            const harness2 = createReplayHarness<SfWatchArgs>(
+                "watch-vfix-fail",
+                { prUrl: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18440151", waitForCi: false },
+                (label) => {
+                    if (label.startsWith("sf-watch:classify:")) {
+                        return { verdict: "repair", repairKind: "ci-failure", summary: "Fix test", findings: [] };
+                    }
+                    return { status: "completed", summary: "Tried fix", blocker: "", testsAdded: [], verificationNote: "" };
+                },
+            );
+            const res2 = await runSfWatch(harness2.makeCtx(), {
+                config,
+                store,
+                fetchPrSnapshotFn: async () => makeSnapshot("sha11111111"),
+                ensurePrWorktreeFn: async () => fakeWorktree(tmp),
+                inspectDiffFn: async () => fakeDiff(),
+                runLocalVerificationFn: async () => ({
+                    outcome: "code-error",
+                    command: "gradlew detekt",
+                    tasks: [":app:detekt"],
+                    exitCode: 1,
+                    durationMs: 200,
+                    summary: "Detekt still failing",
+                    diagnostics: "CyclomaticComplexMethod at Foo.kt:200",
+                }),
+            });
+
+            assert.equal(res2.verdict, "needs-owner-decision");
+            assert.match(res2.summary, /verify-repair-1\.log/);
+            const logFile = path.join(res2.artifactDir, "verify-repair-1.log");
+            assert.equal(existsSync(logFile), true);
+            assert.match(readFileSync(logFile, "utf8"), /CyclomaticComplexMethod/);
+        } finally {
+            store.close();
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("RunTracker deduplicates identical replay events when reopened on the same runId", () => {
+        const store = new RunStore(":memory:");
+        const harness = createReplayHarness("run-dedup", {}, () => ({}));
+        try {
+            const t1 = new RunTracker(harness.makeCtx(), "sf-code", store, os.tmpdir());
+            t1.phase("worktree", "Preparing worktree...");
+            t1.log("Snapshot committed");
+            // Simulate workflow replay constructing a fresh RunTracker for the same runId
+            const t2 = new RunTracker(harness.makeCtx(), "sf-code", store, os.tmpdir());
+            t2.phase("worktree", "Preparing worktree...");
+            t2.log("Snapshot committed");
+            t2.phase("pr", "Opening PR...");
+
+            const events = store.listEvents("run-dedup");
+            assert.equal(events.length, 3);
+            assert.deepEqual(events.map((e) => e.message), [
+                "Preparing worktree...",
+                "Snapshot committed",
+                "Opening PR...",
+            ]);
+        } finally {
+            store.close();
         }
     });
 });

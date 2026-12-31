@@ -146,6 +146,72 @@ describe("verify classifier", () => {
             rmSync(tmp, { recursive: true, force: true });
         }
     });
+
+    it("injects Azure CLI SYSTEM_ACCESSTOKEN for authenticator Gradle feeds without overwriting explicit overrides", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-auth-token-"));
+        const props = path.join(tmp, "gradle.properties");
+        writeFileSync(props, "vstsUsername=myuser\nvstsMavenAccessToken=pat-123\n", "utf8");
+        const pfDir = path.join(tmp, "PhoneFactor");
+        mkdirSync(pfDir, { recursive: true });
+        const wrapper = path.join(pfDir, process.platform === "win32" ? "gradlew.bat" : "gradlew");
+        writeFileSync(wrapper, "echo ok\n", "utf8");
+
+        const authRepo: RepoConfig = {
+            alias: "authenticator",
+            localPath: "authenticator",
+            gradleDir: "PhoneFactor",
+            provider: "ado",
+            hostname: "dev.azure.com",
+            slug: "msazure/One/_git/AD-MFA-phonefactor-phoneApp-android",
+            baseBranch: "working",
+            defaultVerifyTasks: [":app:testProductionDebugUnitTest"],
+            skillGuides: [],
+        };
+
+        try {
+            let capturedGradleEnv: Record<string, string | undefined> | undefined;
+            let azCalls = 0;
+            const res = await runLocalVerification({
+                repo: authRepo,
+                worktreePath: tmp,
+                gradlePropertiesPath: props,
+                env: {},
+                runner: async (cmd, args, opts) => {
+                    if ((cmd === "az" || cmd === "az.cmd") && args[0] === "account") {
+                        azCalls++;
+                        return { stdout: "eyJ-fresh-ado-bearer\n", stderr: "", exitCode: 0, timedOut: false, durationMs: 20 };
+                    }
+                    capturedGradleEnv = opts.env;
+                    return { stdout: "BUILD SUCCESSFUL", stderr: "", exitCode: 0, timedOut: false, durationMs: 100 };
+                },
+            });
+
+            assert.equal(res.outcome, "passed");
+            assert.equal(azCalls, 1);
+            assert.equal(capturedGradleEnv?.SYSTEM_ACCESSTOKEN, "eyJ-fresh-ado-bearer");
+            assert.equal(capturedGradleEnv?.ENV_VSTS_MVN_CRED_ACCESSTOKEN, "pat-123");
+
+            // Explicit SYSTEM_ACCESSTOKEN in caller env must be preserved without spawning az.
+            let azCallsExplicit = 0;
+            let capturedExplicit: string | undefined;
+            const res2 = await runLocalVerification({
+                repo: authRepo,
+                worktreePath: tmp,
+                gradlePropertiesPath: props,
+                env: { SYSTEM_ACCESSTOKEN: "caller-token" },
+                runner: async (cmd, _args, opts) => {
+                    if (cmd === "az" || cmd === "az.cmd") azCallsExplicit++;
+                    capturedExplicit = opts.env?.SYSTEM_ACCESSTOKEN;
+                    return { stdout: "BUILD SUCCESSFUL", stderr: "", exitCode: 0, timedOut: false, durationMs: 100 };
+                },
+            });
+            assert.equal(res2.outcome, "passed");
+            assert.equal(azCallsExplicit, 0);
+            assert.equal(capturedExplicit, "caller-token");
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
 });
 
 describe("extractTitleFromMarkdown", () => {

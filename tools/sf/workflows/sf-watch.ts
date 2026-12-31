@@ -81,9 +81,9 @@ export const SF_WATCH_META = Object.freeze({
         properties: {
             prUrl: { type: "string", description: "Full GitHub, GHE, or Azure DevOps PR URL." },
             repository: { type: "string", description: "Optional repository alias if not auto-matched from the URL." },
-            maxIterations: { type: "integer", description: "Maximum observe/repair iterations (default: 3, max: 6)." },
-            waitForCi: { type: "boolean", description: "Wait between iterations when CI checks are still in progress (default: false)." },
-            pollIntervalSeconds: { type: "integer", description: "Seconds to wait between CI polls when waitForCi is true (default: 120)." },
+            maxIterations: { type: "integer", description: "Maximum observe/repair iterations (default: 6, max: 10)." },
+            waitForCi: { type: "boolean", description: "Wait between iterations when CI build checks are still in progress (default: true)." },
+            pollIntervalSeconds: { type: "integer", description: "Seconds to wait between CI polls when waitForCi is true (default: 180)." },
             pushRepairs: { type: "boolean", description: "Push verified repair commits to the PR branch (default: true)." },
             verifyTasks: { type: "array", items: { type: "string" }, description: "Optional local Gradle verification tasks." },
             skipLocalVerify: { type: "boolean", description: "Skip local Gradle verification after repair." },
@@ -131,12 +131,38 @@ function buildObserverPrompt(snapshot: PrSnapshot, iteration: number): string {
     ].join("\n");
 }
 
+const NON_BUILD_POLICY_RE =
+    /^(required reviewers|minimum number of reviewers|comment requirements|require a merge strategy|proof of presence|status|ai pr review)$/i;
+
+/**
+ * Returns true when at least one automated CI build check is still running/queued
+ * and no automated CI build check has failed yet. Used to avoid repairing review comments
+ * mid-build and triggering two back-to-back CI runs when CI also surfaces lint/test errors.
+ */
+export function hasInProgressBuildCheck(snapshot: PrSnapshot): boolean {
+    let anyBuildRunning = false;
+    for (const check of snapshot.checks) {
+        const name = (check.name || "").trim();
+        if (!name || NON_BUILD_POLICY_RE.test(name)) continue;
+        const st = (check.status || "").toLowerCase();
+        const conc = (check.conclusion || "").toLowerCase();
+        if (conc === "failure" || conc === "failed" || conc === "rejected" || conc === "cancelled" || conc === "timed_out") {
+            return false;
+        }
+        if (st === "running" || st === "in_progress" || st === "queued" || st === "pending" || conc === "running" || conc === "queued") {
+            anyBuildRunning = true;
+        }
+    }
+    return anyBuildRunning;
+}
+
 function buildRepairPrompt(params: {
     snapshot: PrSnapshot;
     repo: RepoConfig;
     worktreePath: string;
     classification: ObserverVerdictOutput;
     iteration: number;
+    verifyFeedback?: string;
 }): string {
     const findingsText = params.classification.findings
         .map((f) => `- [${f.source}] ${f.file || "general"}: ${f.issue} -> ${f.action}`)
@@ -147,6 +173,7 @@ function buildRepairPrompt(params: {
         "## Rules",
         `- ONLY edit files inside \`${params.worktreePath}\`. Never touch the primary repo checkout.`,
         "- Fix the underlying source/test code. NEVER modify `.pipelines/**`, `azure-pipelines/**`, `.github/workflows/**`, `detekt*.yml`, `checkstyle*.xml`, or `local.properties`.",
+        "- Keep methods and classes within Detekt/Checkstyle limits (e.g., extract small private helpers rather than growing existing methods past 60 lines).",
         "- Do NOT run `git commit` or `git push` — the workflow verifies, commits, and pushes deterministically.",
         "",
         `PR: ${params.snapshot.parsed.url} (${params.snapshot.title})`,
@@ -155,6 +182,16 @@ function buildRepairPrompt(params: {
         "",
         "## Actionable Findings",
         findingsText || params.classification.summary,
+        ...(params.verifyFeedback
+            ? [
+                "",
+                "## Fix Local Verification Failures From Previous Repair Attempt",
+                "Local Gradle/Detekt verification failed after your previous edit. Fix every error below without reverting valid PR repairs:",
+                "```",
+                params.verifyFeedback.slice(-6000),
+                "```",
+            ]
+            : []),
         "",
         "Return the structured JSON build summary once edits are complete.",
     ].join("\n");
@@ -192,7 +229,9 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
 
     const parsed = parsePrUrl(ctx.args.prUrl);
     const repo = matchRepoForPr(config, parsed.url, ctx.args.repository);
-    const maxIterations = Math.max(1, Math.min(ctx.args.maxIterations ?? 3, 6));
+    const maxIterations = Math.max(1, Math.min(ctx.args.maxIterations ?? 6, 10));
+    const waitForCi = ctx.args.waitForCi ?? true;
+    const pollDelayMs = Math.max(15, Math.min(ctx.args.pollIntervalSeconds ?? 180, 600)) * 1000;
     const pushRepairs = ctx.args.pushRepairs ?? true;
     const guard = new RunawayGuard(1);
 
@@ -252,7 +291,7 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
             }
 
             if (classification.verdict === "waiting-for-ci") {
-                if (!ctx.args.waitForCi || iter >= maxIterations) {
+                if (!waitForCi || iter >= maxIterations) {
                     tracker.update({ status: "completed", summary: classification.summary });
                     return {
                         verdict: "waiting-for-ci",
@@ -266,10 +305,27 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
                         summary: classification.summary,
                     };
                 }
-                const delayMs = Math.max(15, Math.min(ctx.args.pollIntervalSeconds ?? 120, 600)) * 1000;
-                tracker.log(`CI still running; waiting ${Math.round(delayMs / 1000)}s before re-checking.`);
+                tracker.log(`CI still running; waiting ${Math.round(pollDelayMs / 1000)}s before re-checking.`);
                 await ctx.step(`wait-${iter}`, async () => {
-                    await sleepFn(delayMs, ctx.signal);
+                    await sleepFn(pollDelayMs, ctx.signal);
+                    return true;
+                }, { volatile: true });
+                continue;
+            }
+
+            // If review comments arrived while an automated CI build is still running (and hasn't failed yet),
+            // wait for CI to finish so review fixes and any CI lint/test failures land in one single commit.
+            if (
+                classification.repairKind === "review-comment" &&
+                waitForCi &&
+                iter < maxIterations &&
+                hasInProgressBuildCheck(snapshot)
+            ) {
+                tracker.log(
+                    `Actionable review comments found, but CI build is still in progress; waiting ${Math.round(pollDelayMs / 1000)}s so review and CI fixes land in one commit.`,
+                );
+                await ctx.step(`wait-ci-before-repair-${iter}`, async () => {
+                    await sleepFn(pollDelayMs, ctx.signal);
                     return true;
                 }, { volatile: true });
                 continue;
@@ -322,72 +378,105 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
             );
             tracker.update({ worktreePath: worktree.worktreePath });
 
-            const repairOut = await ctx.agent<BuildSummaryOutput>(
-                buildRepairPrompt({
-                    snapshot,
-                    repo,
-                    worktreePath: worktree.worktreePath,
-                    classification,
-                    iteration: iter,
-                }),
-                roleAgentOptions(config, "builder", {
-                    agent: "code-builder",
-                    label: `sf-watch:repair:${iter}:${snapshot.headSha.slice(0, 8)}`,
-                    schema: BUILD_SUMMARY_SCHEMA,
-                    timeoutSeconds: 1800,
-                }),
-            );
-            if (!repairOut || repairOut.status === "blocked") {
-                const msg = `Repair blocked on iteration ${iter}: ${repairOut?.blocker || "no output from code-builder"}`;
-                tracker.update({ status: "completed", summary: msg });
-                return {
-                    verdict: "needs-owner-decision",
-                    runId: ctx.runId,
-                    prUrl: parsed.url,
-                    repository: repo.alias,
-                    headSha: lastHeadSha,
-                    iterations,
-                    repairsApplied,
-                    artifactDir: runDir,
-                    summary: msg,
-                };
-            }
+            // Repair + deterministic local verify-fix loop (up to 2 attempts on code-error, matching sf-code)
+            let repairOut: BuildSummaryOutput | null = null;
+            let verifyCheck: {
+                diff: Awaited<ReturnType<typeof inspectDiff>>;
+                verification: { outcome: string; summary: string; diagnostics: string };
+            } | null = null;
 
-            const verifyCheck = await ctx.step(`verify-repair-${iter}`, async () => {
-                const diff = await inspectDiffFn(worktree.worktreePath, worktree.baseSha, {
-                    allowPipelineEdits: ctx.args.allowPipelineEdits,
-                    runner,
-                });
-                const ver = ctx.args.skipLocalVerify
-                    ? { outcome: "skipped" as const, summary: "Local verify skipped.", diagnostics: "" }
-                    : await runLocalVerificationFn({
+            for (let attempt = 0; attempt < 2; attempt++) {
+                const verifyFeedback = attempt === 0 ? undefined : verifyCheck?.verification.diagnostics;
+                repairOut = await ctx.agent<BuildSummaryOutput>(
+                    buildRepairPrompt({
+                        snapshot,
                         repo,
                         worktreePath: worktree.worktreePath,
-                        tasks: ctx.args.verifyTasks,
-                        signal: ctx.signal,
+                        classification,
+                        iteration: iter,
+                        verifyFeedback,
+                    }),
+                    roleAgentOptions(config, "builder", {
+                        agent: "code-builder",
+                        label: attempt === 0
+                            ? `sf-watch:repair:${iter}:${snapshot.headSha.slice(0, 8)}`
+                            : `sf-watch:repair-fix:${iter}:${attempt}:${snapshot.headSha.slice(0, 8)}`,
+                        schema: BUILD_SUMMARY_SCHEMA,
+                        timeoutSeconds: 1800,
+                    }),
+                );
+                if (!repairOut || repairOut.status === "blocked") {
+                    const msg = `Repair blocked on iteration ${iter}: ${repairOut?.blocker || "no output from code-builder"}`;
+                    tracker.update({ status: "completed", summary: msg });
+                    return {
+                        verdict: "needs-owner-decision",
+                        runId: ctx.runId,
+                        prUrl: parsed.url,
+                        repository: repo.alias,
+                        headSha: lastHeadSha,
+                        iterations,
+                        repairsApplied,
+                        artifactDir: runDir,
+                        summary: msg,
+                    };
+                }
+
+                verifyCheck = await ctx.step(`verify-repair-${iter}-${attempt}`, async () => {
+                    const diff = await inspectDiffFn(worktree.worktreePath, worktree.baseSha, {
+                        allowPipelineEdits: ctx.args.allowPipelineEdits,
                         runner,
                     });
-                return { diff, verification: ver };
-            });
+                    const ver = ctx.args.skipLocalVerify
+                        ? { outcome: "skipped" as const, summary: "Local verify skipped.", diagnostics: "" }
+                        : await runLocalVerificationFn({
+                            repo,
+                            worktreePath: worktree.worktreePath,
+                            tasks: ctx.args.verifyTasks,
+                            signal: ctx.signal,
+                            runner,
+                        });
+                    return { diff, verification: ver };
+                });
 
-            if (verifyCheck.diff.protectedViolations.length > 0) {
-                const msg = `Blocked repair push: protected CI/lint config files were modified (${verifyCheck.diff.protectedViolations.join(", ")}).`;
-                tracker.update({ status: "completed", summary: msg });
-                return {
-                    verdict: "needs-owner-decision",
-                    runId: ctx.runId,
-                    prUrl: parsed.url,
-                    repository: repo.alias,
-                    headSha: lastHeadSha,
-                    iterations,
-                    repairsApplied,
-                    artifactDir: runDir,
-                    summary: msg,
-                };
+                if (verifyCheck.diff.protectedViolations.length > 0) {
+                    const msg = `Blocked repair push: protected CI/lint config files were modified (${verifyCheck.diff.protectedViolations.join(", ")}).`;
+                    tracker.update({ status: "completed", summary: msg });
+                    return {
+                        verdict: "needs-owner-decision",
+                        runId: ctx.runId,
+                        prUrl: parsed.url,
+                        repository: repo.alias,
+                        headSha: lastHeadSha,
+                        iterations,
+                        repairsApplied,
+                        artifactDir: runDir,
+                        summary: msg,
+                    };
+                }
+
+                if (verifyCheck.verification.outcome !== "code-error") {
+                    break;
+                }
+                if (attempt === 0) {
+                    tracker.log(`Repair verification hit code-error on iteration ${iter}; feeding diagnostics back to code-builder for retry.`);
+                }
             }
 
-            if (verifyCheck.verification.outcome === "code-error") {
-                const msg = `Local verification failed after repair on iteration ${iter}; leaving worktree unpushed at ${worktree.worktreePath} for review.`;
+            if (!repairOut || !verifyCheck || verifyCheck.verification.outcome === "code-error") {
+                const diag = verifyCheck?.verification.diagnostics || "";
+                const logPath = diag
+                    ? writeRunArtifact(runDir, `verify-repair-${iter}.log`, diag)
+                    : null;
+                if (diag) {
+                    writeRunArtifact(
+                        runDir,
+                        `watch-${iter}.md`,
+                        `# PR Watch Iteration ${iter}\n\n- **PR:** ${parsed.url}\n- **Head SHA:** \`${snapshot.headSha}\`\n- **Verdict:** \`repair\` (${classification.repairKind})\n\n${classification.summary}\n\n## Local Verification Failure After Repair\n\`\`\`\n${diag.slice(-4000)}\n\`\`\`\n`,
+                    );
+                }
+                const msg =
+                    `Local verification failed after repair retry on iteration ${iter}; leaving worktree unpushed at ${worktree.worktreePath} for review.` +
+                    (logPath ? ` Diagnostics saved to ${logPath}.` : "");
                 tracker.update({ status: "completed", summary: msg });
                 return {
                     verdict: "needs-owner-decision",

@@ -44,12 +44,46 @@ export function sanitizeSlug(input: string, maxLen = 48): string {
     return cleaned || "task";
 }
 
-async function git(cwd: string, args: readonly string[], runner: ExecRunner = runCommand) {
-    return runner("git", args, { cwd, timeoutMs: 120_000 });
+const DEFAULT_LOCK_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000];
+
+export function isGitIndexLockError(stderr: string): boolean {
+    return /index\.lock['"]?:\s*File exists|Unable to create '.*index\.lock'|Another git process seems to be running/i.test(stderr);
 }
 
-async function gitOrThrow(cwd: string, args: readonly string[], runner: ExecRunner = runCommand) {
-    return runOrThrow("git", args, { cwd, timeoutMs: 120_000 }, runner);
+async function git(
+    cwd: string,
+    args: readonly string[],
+    runner: ExecRunner = runCommand,
+    retryDelaysMs: readonly number[] = DEFAULT_LOCK_RETRY_DELAYS_MS,
+) {
+    let res = await runner("git", args, { cwd, timeoutMs: 120_000 });
+    for (const delayMs of retryDelaysMs) {
+        if (res.exitCode === 0 || !isGitIndexLockError(res.stderr)) break;
+        await new Promise((r) => setTimeout(r, delayMs));
+        res = await runner("git", args, { cwd, timeoutMs: 120_000 });
+    }
+    return res;
+}
+
+async function gitOrThrow(
+    cwd: string,
+    args: readonly string[],
+    runner: ExecRunner = runCommand,
+    retryDelaysMs: readonly number[] = DEFAULT_LOCK_RETRY_DELAYS_MS,
+) {
+    let attempt = 0;
+    while (true) {
+        try {
+            return await runOrThrow("git", args, { cwd, timeoutMs: 120_000 }, runner);
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (attempt >= retryDelaysMs.length || !isGitIndexLockError(msg)) {
+                throw err;
+            }
+            const delayMs = retryDelaysMs[attempt++];
+            await new Promise((r) => setTimeout(r, delayMs));
+        }
+    }
 }
 
 interface PorcelainWorktree {
@@ -428,35 +462,36 @@ function normalizeNewTextFilesToLf(worktreePath: string, addedFiles: readonly st
 export async function commitSnapshot(
     worktreePath: string,
     message: string,
-    options: { allowPipelineEdits?: boolean; runner?: ExecRunner } = {},
+    options: { allowPipelineEdits?: boolean; runner?: ExecRunner; lockRetryDelaysMs?: readonly number[] } = {},
 ): Promise<CommitResult> {
     const runner = options.runner ?? runCommand;
+    const retryDelays = options.lockRetryDelaysMs ?? DEFAULT_LOCK_RETRY_DELAYS_MS;
 
-    await gitOrThrow(worktreePath, ["add", "-A"], runner);
+    await gitOrThrow(worktreePath, ["add", "-A"], runner, retryDelays);
 
     // Explicitly unstage any local.properties files if somehow untracked/staged.
-    const stagedRes = await gitOrThrow(worktreePath, ["diff", "--cached", "--name-only"], runner);
+    const stagedRes = await gitOrThrow(worktreePath, ["diff", "--cached", "--name-only"], runner, retryDelays);
     const staged = stagedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const localProps = staged.filter(isLocalProperties);
     for (const lp of localProps) {
-        await git(worktreePath, ["reset", "HEAD", "--", lp], runner);
+        await git(worktreePath, ["reset", "HEAD", "--", lp], runner, retryDelays);
     }
 
     // Normalize newly added text files from CRLF to LF before committing (keeps `git diff --check` clean on Windows).
-    const addedRes = await git(worktreePath, ["diff", "--cached", "--diff-filter=A", "--name-only"], runner);
+    const addedRes = await git(worktreePath, ["diff", "--cached", "--diff-filter=A", "--name-only"], runner, retryDelays);
     if (addedRes.exitCode === 0 && addedRes.stdout.trim()) {
         const added = addedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
         const fixed = normalizeNewTextFilesToLf(worktreePath, added);
         if (fixed.length > 0) {
-            await gitOrThrow(worktreePath, ["add", "--", ...fixed], runner);
+            await gitOrThrow(worktreePath, ["add", "--", ...fixed], runner, retryDelays);
         }
     }
 
-    const finalStagedRes = await gitOrThrow(worktreePath, ["diff", "--cached", "--name-only"], runner);
+    const finalStagedRes = await gitOrThrow(worktreePath, ["diff", "--cached", "--name-only"], runner, retryDelays);
     const finalStaged = finalStagedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 
     if (finalStaged.length === 0) {
-        const sha = (await gitOrThrow(worktreePath, ["rev-parse", "HEAD"], runner)).stdout.trim();
+        const sha = (await gitOrThrow(worktreePath, ["rev-parse", "HEAD"], runner, retryDelays)).stdout.trim();
         return { committed: false, sha, changedFiles: [] };
     }
 
@@ -468,8 +503,8 @@ export async function commitSnapshot(
     }
 
     const fullMessage = `${message.trim()}\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>`;
-    await gitOrThrow(worktreePath, ["commit", "-m", fullMessage], runner);
-    const sha = (await gitOrThrow(worktreePath, ["rev-parse", "HEAD"], runner)).stdout.trim();
+    await gitOrThrow(worktreePath, ["commit", "-m", fullMessage], runner, retryDelays);
+    const sha = (await gitOrThrow(worktreePath, ["rev-parse", "HEAD"], runner, retryDelays)).stdout.trim();
 
     return { committed: true, sha, changedFiles: finalStaged };
 }

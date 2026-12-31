@@ -102,4 +102,60 @@ describe("worktree manager", () => {
             rmSync(tmp, { recursive: true, force: true });
         }
     });
+
+    it("retries commitSnapshot automatically on transient git index.lock contention", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-wt-lock-"));
+        const repoRoot = path.join(tmp, "repo");
+        mkdirSync(repoRoot, { recursive: true });
+        initTempGitRepo(repoRoot);
+
+        try {
+            writeFileSync(path.join(repoRoot, "Change.kt"), "class Change\n", "utf8");
+            let addAttempts = 0;
+            let commitAttempts = 0;
+
+            const result = await commitSnapshot(repoRoot, "Retry index.lock test", {
+                lockRetryDelaysMs: [1, 1, 1],
+                runner: async (cmd, args, opts) => {
+                    if (args[0] === "add" && args[1] === "-A") {
+                        addAttempts++;
+                        if (addAttempts <= 2) {
+                            return {
+                                stdout: "",
+                                stderr: "fatal: Unable to create 'C:/tmp/.git/index.lock': File exists.",
+                                exitCode: 128,
+                                timedOut: false,
+                                durationMs: 5,
+                            };
+                        }
+                    }
+                    if (args[0] === "commit") {
+                        commitAttempts++;
+                        if (commitAttempts === 1) {
+                            return {
+                                stdout: "",
+                                stderr: "fatal: Unable to create 'C:/tmp/.git/index.lock': File exists.",
+                                exitCode: 128,
+                                timedOut: false,
+                                durationMs: 5,
+                            };
+                        }
+                    }
+                    const out = execFileSync(cmd, [...args], {
+                        cwd: opts.cwd,
+                        encoding: "utf8",
+                        stdio: ["ignore", "pipe", "pipe"],
+                    });
+                    return { stdout: out, stderr: "", exitCode: 0, timedOut: false, durationMs: 5 };
+                },
+            });
+
+            assert.equal(result.committed, true);
+            assert.deepEqual(result.changedFiles, ["Change.kt"]);
+            assert.equal(addAttempts, 3);
+            assert.equal(commitAttempts, 2);
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
 });

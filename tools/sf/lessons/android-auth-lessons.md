@@ -14,7 +14,8 @@ Verified repository invariants for `common`, `msal`, `broker`, `adal`, and `auth
 - **Logging & Privacy**: Always use the custom `Logger` class (never `android.util.Log`), declare a per-method `methodTag` (`"$TAG:methodName"` / `TAG + ":methodName"`), and never log PII, tokens, UPNs, or secrets.
 
 ## Build, ABI & Repository Rules
-- **Authenticator specifics**: Gradle root is `authenticator/PhoneFactor/` (base branch `working`). Authenticator PRs enforce a zero-drop aggregate JVM JaCoCo LINE coverage gate (`compare_coverage.py`); Android-test compilation alone does not satisfy it.
+- **Authenticator specifics**: Gradle root is `authenticator/PhoneFactor/` (base branch `working`). Authenticator enforces strict Detekt `build.maxIssues=0` (`LongMethod` < 60 code lines, `ComplexMethod` < 15, `TooManyFunctions` < 15 non-private/non-overridden functions) and a zero-drop aggregate JVM JaCoCo LINE coverage gate (`compare_coverage.py`); Android-test compilation alone does not satisfy it.
+- **Android light/dark drawable resources**: Always place default/light-mode drawables in base `res/drawable/` and dark-mode overrides in `res/drawable-night/`. Never place light drawables in `res/drawable-notnight/` without a base `res/drawable/` resource (triggers `MissingDefaultResource` failures in `lintReport`).
 - **Mixed Java/Kotlin + Lombok**: In `common4j` and `broker4j`, `compileKotlin` runs before Lombok; declare explicit Java getters/setters when calling Lombok-annotated Java classes from Kotlin in the same module.
 - **Java/Kotlin ABI**: Preserve binary and source ABI (`@JvmOverloads`, `@JvmStatic`, no breaking removals on public/IPC contracts, especially `OneAuthSharedFunctions` and broker IPC bundles).
 - **PR validation**: Put `Fixes AB#<id>` on its own line with NO trailing punctuation (Common's AB# validation treats an adjacent period as part of the ID).
