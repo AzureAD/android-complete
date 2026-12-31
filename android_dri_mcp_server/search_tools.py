@@ -469,6 +469,12 @@ async def post_icm_discussion(
         logger.warning("post_icm_discussion: access denied for incident=%s", incident_id)
         return _incident_access_denied(incident_id)
 
+    user_ctx = get_user_context()
+    logger.info(
+        "post_icm_discussion: posting to incident=%s on behalf of user=%s",
+        incident_id, user_ctx.email if user_ctx else "(unknown)",
+    )
+
     if len(text) > _POST_DISCUSSION_MAX_LENGTH:
         text = text[:_POST_DISCUSSION_MAX_LENGTH] + "\n\n[Truncated — exceeded character limit]"
 

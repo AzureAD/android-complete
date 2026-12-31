@@ -16,6 +16,7 @@ Two auth modes, selected by the ``ICM_USE_CERTIFICATE`` env var:
 import base64
 import logging
 import os
+import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
@@ -36,6 +37,12 @@ _KEYVAULT_URI = "https://msalandroidamlkeyvault.vault.azure.net/"
 _CERT_NAME = "DRICopilotOAuthCertificate"
 # Token audience/scope for MSI-based /api/user auth.
 _ICM_AUDIENCE = os.environ.get("ICM_TOKEN_SCOPE", "api://icmapi-prod")
+_INCIDENT_ID_PATTERN = re.compile(r"[0-9]+")
+
+
+def is_valid_incident_id(incident_id) -> bool:
+    """IcM incident IDs are numeric; reject anything else before building a request URI."""
+    return isinstance(incident_id, str) and _INCIDENT_ID_PATTERN.fullmatch(incident_id) is not None
 
 
 def _use_certificate() -> bool:
@@ -169,8 +176,8 @@ class IcmODataClient:
         Returns:
             A dict with 'success' (bool) and 'message' or 'error'.
         """
-        if not incident_id or not incident_id.strip():
-            return {"success": False, "error": "incident_id is required"}
+        if not is_valid_incident_id(incident_id):
+            return {"success": False, "error": "incident_id must be a numeric IcM incident ID"}
         if not text or not text.strip():
             return {"success": False, "error": "text is required"}
 
@@ -190,13 +197,15 @@ class IcmODataClient:
             else:
                 error_text = resp.text[:500] if resp.text else "(empty)"
                 logger.error("ICM OData POST failed: status=%d body=%s", resp.status_code, error_text)
-                return {"success": False, "error": f"HTTP {resp.status_code}: {error_text}"}
+                return {"success": False, "error": f"IcM request failed (HTTP {resp.status_code})"}
         except Exception as e:
             logger.error("ICM OData post_discussion_entry(%s) failed: %s", incident_id, e)
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": "IcM request failed"}
 
     def get_incident(self, incident_id: str) -> Optional[dict]:
         """Fetch incident data by ID. Returns None on failure."""
+        if not is_valid_incident_id(incident_id):
+            return None
         uri = f"{_ICM_ENDPOINT}{self._api_prefix}/incidents({incident_id})"
         try:
             logger.info("ICM OData calling %s", uri)
@@ -212,6 +221,8 @@ class IcmODataClient:
 
     def get_incident_discussion(self, incident_id: str) -> Optional[dict]:
         """Fetch discussion/description entries for an incident."""
+        if not is_valid_incident_id(incident_id):
+            return None
         uri = f"{_ICM_ENDPOINT}{self._api_prefix}/incidents({incident_id})/DescriptionEntries?/$inlinecount=allpages"
         try:
             resp = self._request(uri)
@@ -223,6 +234,8 @@ class IcmODataClient:
 
     def get_incident_rca(self, incident_id: str) -> Optional[dict]:
         """Fetch root cause analysis for an incident."""
+        if not is_valid_incident_id(incident_id):
+            return None
         uri = f"{_ICM_ENDPOINT}{self._api_prefix}/incidents({incident_id})/RootCause"
         try:
             resp = self._request(uri)
