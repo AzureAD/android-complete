@@ -161,6 +161,22 @@ def _hybrid_search_icm(
     return results
 
 
+def _incident_access_allowed(incident_id: str) -> bool:
+    """Apply the caller's per-incident authorization before any incident read or write."""
+    user_ctx = get_user_context()
+    return check_incident_access(
+        incident_id,
+        user_ctx.email if user_ctx else None,
+        user_ctx.kusto_token if user_ctx else None,
+    )
+
+
+def _incident_access_denied(incident_id: str) -> str:
+    return json.dumps({
+        "error": f"Access denied: incident {incident_id} is restricted and you are not authorized to view it."
+    })
+
+
 # ── MCP Tools ────────────────────────────────────────────────────────────
 
 async def search_tsgs(
@@ -189,6 +205,9 @@ async def search_tsgs(
 
     # Fetch live incident context if requested
     if incident_id:
+        if not _incident_access_allowed(incident_id):
+            logger.warning("search_tsgs: access denied for incident=%s", incident_id)
+            return _incident_access_denied(incident_id)
         live = _fetch_live_incident(incident_id)
         if live:
             response["current_incident"] = live
@@ -445,6 +464,10 @@ async def post_icm_discussion(
         text: The discussion entry text to post. Keep under 2500 chars.
     """
     logger.info("post_icm_discussion: incident_id=%s, text_len=%d", incident_id, len(text))
+
+    if not _incident_access_allowed(incident_id):
+        logger.warning("post_icm_discussion: access denied for incident=%s", incident_id)
+        return _incident_access_denied(incident_id)
 
     if len(text) > _POST_DISCUSSION_MAX_LENGTH:
         text = text[:_POST_DISCUSSION_MAX_LENGTH] + "\n\n[Truncated — exceeded character limit]"
