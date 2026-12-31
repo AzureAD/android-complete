@@ -106,7 +106,23 @@ export const SF_WATCH_META = Object.freeze({
 
 function buildObserverPrompt(snapshot: PrSnapshot, iteration: number): string {
     const checksText = snapshot.checks.length > 0
-        ? snapshot.checks.map((c) => `- ${c.name}: status=${c.status} conclusion=${c.conclusion}${c.url ? ` (${c.url})` : ""}`).join("\n")
+        ? snapshot.checks
+            .map((c) => {
+                const parts = [
+                    `- ${c.name}: status=${c.status} conclusion=${c.conclusion}` +
+                    (c.buildResult ? ` buildResult=${c.buildResult}` : "") +
+                    (c.buildId ? ` buildId=${c.buildId}` : "") +
+                    (c.url ? ` (${c.url})` : ""),
+                ];
+                if (c.failedJobs && c.failedJobs.length > 0) {
+                    parts.push(`  failedJobs: ${c.failedJobs.join(", ")}`);
+                }
+                if (c.diagnosticExcerpt) {
+                    parts.push(`  diagnostics:\n    ${c.diagnosticExcerpt.split("\n").join("\n    ")}`);
+                }
+                return parts.join("\n");
+            })
+            .join("\n")
         : "(no checks reported yet)";
     const threadsText = snapshot.unresolvedThreads.length > 0
         ? snapshot.unresolvedThreads
@@ -121,9 +137,9 @@ function buildObserverPrompt(snapshot: PrSnapshot, iteration: number): string {
         "",
         "Verdict rules:",
         "- `ready`: all checks passing, no merge conflicts, zero unresolved actionable review threads.",
-        "- `repair`: concrete tactical fix needed (compile/test/detekt/lint CI failure, actionable inline review comment, or merge conflict). Never assign edits to `.pipelines/**`, `.github/workflows/**`, or `detekt*.yml`.",
+        "- `repair`: concrete tactical fix needed in PR code (compile/test/detekt/lint/coverage failure caused by PR code, actionable inline review comment, or merge conflict). Never assign edits to `.pipelines/**`, `.github/workflows/**`, or `detekt*.yml`.",
         "- `waiting-for-ci`: checks are still queued/in-progress and there are no actionable failures or unresolved actionable review threads yet.",
-        "- `needs-owner-decision`: reviewer asks for an architectural/product scope change, PR is closed/merged, or human approval/policy is the only blocker.",
+        "- `needs-owner-decision`: reviewer asks for an architectural/product scope change, PR is closed/merged, human approval/policy is the only blocker, OR CI failed solely due to non-PR infra/base-branch issues (for example `Base branch coverage report` failing on a stale target branch or intermittent ADO `TestManagement` REST timeouts with zero PR code errors).",
         "",
         `PR: ${snapshot.parsed.url}`,
         `Title: ${snapshot.title}`,

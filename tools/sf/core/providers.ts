@@ -60,6 +60,10 @@ export interface PrCheckStatus {
     status: string;
     conclusion: string;
     url?: string;
+    buildId?: number;
+    buildResult?: string;
+    failedJobs?: string[];
+    diagnosticExcerpt?: string;
 }
 
 export interface PrReviewThread {
@@ -428,6 +432,59 @@ async function fetchAdoBearerToken(runner: ExecRunner): Promise<string> {
     return token;
 }
 
+const ADO_PR_DESCRIPTION_MAX_CHARS = 3900;
+const ADO_PR_TRUNCATION_NOTE = "\n\n...(truncated to fit Azure DevOps 4,000-character PR description limit)";
+
+/**
+ * Enforce Azure DevOps's 4,000-character PR description ceiling while preserving
+ * leading `WiClose:` / `Fixes AB#` / `Related ADO Feature:` linkage lines intact.
+ */
+export function truncateAdoPrDescription(body: string, maxChars = ADO_PR_DESCRIPTION_MAX_CHARS): string {
+    if (body.length <= maxChars) return body;
+    const lines = body.split("\n");
+    const headerLines: string[] = [];
+    let idx = 0;
+    while (idx < lines.length) {
+        const trimmed = lines[idx].trim();
+        if (
+            trimmed === "" ||
+            /^WiClose:\s+/i.test(trimmed) ||
+            /^(?:Fixes|Relates to)\s+AB#\d+/i.test(trimmed) ||
+            /^Related ADO Feature:/i.test(trimmed)
+        ) {
+            headerLines.push(lines[idx]);
+            idx++;
+        } else {
+            break;
+        }
+    }
+    const header = headerLines.join("\n");
+    const rest = lines.slice(idx).join("\n");
+    const budget = Math.max(0, maxChars - ADO_PR_TRUNCATION_NOTE.length);
+    if (header.length >= budget) {
+        return header.slice(0, budget).trimEnd() + ADO_PR_TRUNCATION_NOTE;
+    }
+    const restBudget = budget - header.length - (header ? 1 : 0);
+    const trimmedRest = rest.slice(0, Math.max(0, restBudget)).trimEnd();
+    return (header ? `${header}\n${trimmedRest}` : trimmedRest).trimEnd() + ADO_PR_TRUNCATION_NOTE;
+}
+
+const ADVISORY_BOT_BANNER_PATTERNS = [
+    /<!--\s*authapp-review-intelligence:/i,
+    /^##\s*(?:🤖\s*)?AuthApp PR Reviewer\b/im,
+    /^##\s*AI review intelligence\b/im,
+    /^\*\*Automated PR Review Summary\*\*/im,
+];
+
+/**
+ * Returns true for PR-level automated summary banners (never inline code review comments
+ * and never human PR-level comments) that otherwise pollute active thread counts across pushes.
+ */
+export function isAdvisoryBotSummaryThread(thread: { filePath: string | null; body: string }): boolean {
+    if (thread.filePath) return false;
+    return ADVISORY_BOT_BANNER_PATTERNS.some((re) => re.test(thread.body));
+}
+
 function extractAdoOrgName(orgUrl: string): string {
     const clean = orgUrl.trim().replace(/\/+$/, "");
     const devMatch = clean.match(/^https?:\/\/dev\.azure\.com\/([^/]+)/i);
@@ -631,7 +688,7 @@ export async function publishPr(
             sourceRefName: `refs/heads/${options.branch}`,
             targetRefName: `refs/heads/${repo.baseBranch}`,
             title: options.title,
-            description: options.body,
+            description: truncateAdoPrDescription(options.body),
             isDraft: Boolean(options.draft),
         };
         if (options.workItemId && isSameAdoOrg) {
@@ -711,14 +768,128 @@ export async function publishPr(
     };
 }
 
+interface AdoTimelineRecord {
+    id?: string;
+    parentId?: string | null;
+    type?: string;
+    name?: string;
+    state?: string;
+    result?: string;
+    issues?: Array<{ type?: string; message?: string }>;
+    log?: { url?: string };
+}
+
+async function fetchAdoBuildDiagnostics(
+    orgUrl: string,
+    project: string,
+    buildId: number,
+    headers: Record<string, string>,
+    fetchFn: typeof globalThis.fetch,
+): Promise<{ buildResult?: string; failedJobs: string[]; diagnosticExcerpt?: string; webUrl?: string }> {
+    const encodedProject = encodeURIComponent(project);
+    const buildUrl = `${orgUrl}/${encodedProject}/_apis/build/builds/${buildId}?api-version=7.1`;
+    const timelineUrl = `${orgUrl}/${encodedProject}/_apis/build/builds/${buildId}/timeline?api-version=7.1`;
+
+    try {
+        const [buildResp, tlResp] = await Promise.all([
+            fetchFn(buildUrl, { headers }),
+            fetchFn(timelineUrl, { headers }),
+        ]);
+
+        let buildResult: string | undefined;
+        let webUrl: string | undefined;
+        if (buildResp.ok) {
+            const b = (await buildResp.json()) as {
+                result?: string;
+                status?: string;
+                _links?: { web?: { href?: string } };
+            };
+            buildResult = b.result || b.status;
+            webUrl = b._links?.web?.href;
+        }
+
+        const failedJobs: string[] = [];
+        const issueLines: string[] = [];
+        let firstFailedTaskLogUrl: string | undefined;
+
+        if (tlResp.ok) {
+            const tl = (await tlResp.json()) as { records?: AdoTimelineRecord[] };
+            const records = tl.records ?? [];
+            const jobNameById = new Map<string, string>();
+            for (const r of records) {
+                if (r.type === "Job" && r.id && r.name) {
+                    jobNameById.set(r.id, r.name);
+                }
+            }
+
+            const isBadResult = (res?: string): boolean => {
+                const low = (res ?? "").toLowerCase();
+                return low === "failed" || low === "succeededwithissues" || low === "canceled" || low === "cancelled";
+            };
+
+            for (const r of records) {
+                if (r.type === "Job" && isBadResult(r.result) && r.name) {
+                    failedJobs.push(`${r.name} (${r.result})`);
+                }
+            }
+
+            for (const r of records) {
+                if (!isBadResult(r.result)) continue;
+                if (r.type !== "Task" && r.type !== "Job") continue;
+                const jobName = r.type === "Job" ? r.name : (r.parentId ? jobNameById.get(r.parentId) : undefined);
+                const prefix = jobName && jobName !== r.name ? `[${jobName} / ${r.name}]` : `[${r.name ?? r.type}]`;
+                const errs = (r.issues ?? [])
+                    .filter((i) => (i.type ?? "").toLowerCase() === "error" && i.message?.trim())
+                    .map((i) => i.message!.trim().replace(/\s+/g, " "));
+                if (errs.length > 0) {
+                    for (const msg of errs.slice(0, 4)) {
+                        issueLines.push(`${prefix} ${msg.slice(0, 320)}`);
+                    }
+                } else if (r.type === "Task") {
+                    issueLines.push(`${prefix} finished with result=${r.result}`);
+                }
+                if (!firstFailedTaskLogUrl && r.type === "Task" && r.log?.url) {
+                    firstFailedTaskLogUrl = r.log.url;
+                }
+            }
+        }
+
+        let excerpt = issueLines.join("\n").slice(0, 1400);
+        if (excerpt.length < 200 && firstFailedTaskLogUrl) {
+            try {
+                const logResp = await fetchFn(firstFailedTaskLogUrl, { headers: { Authorization: headers.Authorization } });
+                if (logResp.ok) {
+                    const logText = await logResp.text();
+                    const tail = logText.split(/\r?\n/).slice(-35).join("\n").trim();
+                    if (tail) {
+                        excerpt = `${excerpt ? `${excerpt}\n` : ""}${tail.slice(-1200)}`.slice(0, 1800);
+                    }
+                }
+            } catch {
+                // Best-effort task log tail.
+            }
+        }
+
+        return {
+            buildResult,
+            failedJobs,
+            diagnosticExcerpt: excerpt || undefined,
+            webUrl,
+        };
+    } catch {
+        return { failedJobs: [] };
+    }
+}
+
 /**
- * Fetch a live PR snapshot (status, head SHA, mergeability, CI checks, unresolved review threads)
- * for any GitHub, GHE, or ADO pull request URL.
+ * Fetch a live PR snapshot (status, head SHA, mergeability, CI checks with ADO build diagnostics,
+ * and actionable unresolved review threads) for any GitHub, GHE, or ADO pull request URL.
  */
 export async function fetchPrSnapshot(
     config: SfConfig,
     prUrl: string,
     runner: ExecRunner = runCommand,
+    fetchFn: typeof globalThis.fetch = globalThis.fetch,
 ): Promise<PrSnapshot> {
     const parsed = parsePrUrl(prUrl);
     const repoMatch = Object.values(config.repositories).find(
@@ -727,13 +898,21 @@ export async function fetchPrSnapshot(
 
     if (parsed.provider === "ado") {
         const orgUrl = `https://dev.azure.com/${parsed.org}`;
-        const prRes = await runOrThrow(
-            AZ_CMD,
-            ["repos", "pr", "show", "--id", String(parsed.prNumber), "--org", orgUrl, "--output", "json"],
-            { timeoutMs: 30_000 },
-            runner,
-        );
-        const pr = JSON.parse(prRes.stdout) as {
+        const token = await fetchAdoBearerToken(runner);
+        const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+        };
+        const encProj = encodeURIComponent(parsed.project);
+        const encRepo = encodeURIComponent(parsed.repoName);
+        const prBaseUrl = `${orgUrl}/${encProj}/_apis/git/repositories/${encRepo}/pullRequests/${parsed.prNumber}`;
+
+        const prResp = await fetchFn(`${prBaseUrl}?api-version=7.1`, { headers });
+        if (!prResp.ok) {
+            const errText = await prResp.text().catch(() => "");
+            throw new Error(`Failed to fetch ADO PR #${parsed.prNumber} (HTTP ${prResp.status}): ${errText.slice(0, 300)}`);
+        }
+        const pr = (await prResp.json()) as {
             title?: string;
             status?: string;
             isDraft?: boolean;
@@ -741,26 +920,31 @@ export async function fetchPrSnapshot(
             targetRefName?: string;
             mergeStatus?: string;
             lastMergeSourceCommit?: { commitId?: string };
-            repository?: { id?: string };
+            repository?: { id?: string; project?: { id?: string } };
         };
 
-        const threadsRes = await runner(
-            AZ_CMD,
-            [
-                "devops", "invoke",
-                "--org", orgUrl,
-                "--area", "git",
-                "--resource", "pullRequestThreads",
-                "--route-parameters", `project=${parsed.project}`, `repositoryId=${parsed.repoName}`, `pullRequestId=${parsed.prNumber}`,
-                "--api-version", "7.1",
-                "--output", "json",
-            ],
-            { timeoutMs: 30_000 },
-        );
+        let projectId = pr.repository?.project?.id;
+        if (!projectId) {
+            const projResp = await fetchFn(`${orgUrl}/_apis/projects/${encProj}?api-version=7.1`, { headers }).catch(() => null);
+            if (projResp?.ok) {
+                const projData = (await projResp.json()) as { id?: string };
+                projectId = projData.id;
+            }
+        }
+
+        const [threadsResp, policiesResp] = await Promise.all([
+            fetchFn(`${prBaseUrl}/threads?api-version=7.1`, { headers }).catch(() => null),
+            projectId
+                ? fetchFn(
+                    `${orgUrl}/${encProj}/_apis/policy/evaluations?artifactId=${encodeURIComponent(`vstfs:///CodeReview/CodeReviewId/${projectId}/${parsed.prNumber}`)}&api-version=7.1-preview.1`,
+                    { headers },
+                ).catch(() => null)
+                : Promise.resolve(null),
+        ]);
 
         const unresolvedThreads: PrReviewThread[] = [];
-        if (threadsRes.exitCode === 0 && threadsRes.stdout.trim()) {
-            const threadPayload = JSON.parse(threadsRes.stdout) as {
+        if (threadsResp?.ok) {
+            const threadPayload = (await threadsResp.json()) as {
                 value?: Array<{
                     id: number;
                     status?: string;
@@ -775,34 +959,65 @@ export async function fetchPrSnapshot(
                 if (status !== "active" && status !== "pending") continue;
                 const firstHumanOrBot = (thread.comments ?? []).find((c) => c.commentType !== "system" && c.content?.trim());
                 if (!firstHumanOrBot) continue;
+                const filePath = thread.threadContext?.filePath?.replace(/^\//, "") ?? null;
+                const body = (firstHumanOrBot.content ?? "").slice(0, 1500);
+                if (isAdvisoryBotSummaryThread({ filePath, body })) continue;
                 unresolvedThreads.push({
                     id: String(thread.id),
-                    filePath: thread.threadContext?.filePath?.replace(/^\//, "") ?? null,
+                    filePath,
                     line: thread.threadContext?.rightFileStart?.line ?? null,
                     author: firstHumanOrBot.author?.displayName ?? "reviewer",
-                    body: (firstHumanOrBot.content ?? "").slice(0, 1500),
+                    body,
                     isResolved: false,
                 });
             }
         }
 
-        const policiesRes = await runner(
-            AZ_CMD,
-            ["repos", "pr", "policy", "list", "--id", String(parsed.prNumber), "--org", orgUrl, "--output", "json"],
-            { timeoutMs: 30_000 },
-        );
         const checks: PrCheckStatus[] = [];
-        if (policiesRes.exitCode === 0 && policiesRes.stdout.trim()) {
-            const policies = JSON.parse(policiesRes.stdout) as Array<{
-                status?: string;
-                configuration?: { type?: { displayName?: string }; settings?: { displayName?: string } };
-            }>;
-            for (const p of policies) {
+        if (policiesResp?.ok) {
+            const evalPayload = (await policiesResp.json()) as {
+                value?: Array<{
+                    status?: string;
+                    context?: { buildId?: number; isExpired?: boolean };
+                    configuration?: {
+                        isEnabled?: boolean;
+                        type?: { displayName?: string };
+                        settings?: { displayName?: string };
+                    };
+                }>;
+            };
+            for (const p of evalPayload.value ?? []) {
+                if (p.configuration?.isEnabled === false) continue;
                 const name = p.configuration?.settings?.displayName || p.configuration?.type?.displayName || "policy";
                 const status = String(p.status ?? "unknown");
-                checks.push({ name, status, conclusion: status });
+                const buildId = typeof p.context?.buildId === "number" && p.context.buildId > 0 ? p.context.buildId : undefined;
+                checks.push({
+                    name,
+                    status,
+                    conclusion: status,
+                    ...(buildId ? { buildId, url: `${orgUrl}/${parsed.project}/_build/results?buildId=${buildId}` } : {}),
+                });
             }
         }
+
+        // Enrich failed/rejected build policies (up to 3) with exact build result, failed job names, and error lines.
+        const failedBuildChecks = checks
+            .filter((c) => {
+                if (!c.buildId) return false;
+                const low = c.conclusion.toLowerCase();
+                return low === "rejected" || low === "failed" || low === "failure" || low === "broken";
+            })
+            .slice(0, 3);
+
+        await Promise.all(
+            failedBuildChecks.map(async (check) => {
+                const diag = await fetchAdoBuildDiagnostics(orgUrl, parsed.project, check.buildId!, headers, fetchFn);
+                if (diag.buildResult) check.buildResult = diag.buildResult;
+                if (diag.failedJobs.length > 0) check.failedJobs = diag.failedJobs;
+                if (diag.diagnosticExcerpt) check.diagnosticExcerpt = diag.diagnosticExcerpt;
+                if (diag.webUrl) check.url = diag.webUrl;
+            }),
+        );
 
         return {
             parsed,

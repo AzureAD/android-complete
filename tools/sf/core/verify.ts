@@ -303,6 +303,19 @@ export function deriveSmartVerifyPlan(options: {
         if (hasAndroidTestChange && !tasks.includes(":app:compileProductionDebugAndroidTestKotlin")) {
             tasks.push(":app:compileProductionDebugAndroidTestKotlin");
         }
+        const hasScenarioValidationTrigger = changed.some(
+            (f) =>
+                /(^|\/)ScenarioValidation\//i.test(f) ||
+                /(^|\/)(?:EntraAddAccount|FirstMfa|DeviceRegistration|PasskeyRegistration)[^/]*\.(?:kt|java)$/i.test(f),
+        );
+        const scenarioDir = path.join(options.worktreePath, options.repo.gradleDir ?? "", "ScenarioValidation");
+        if (
+            hasScenarioValidationTrigger &&
+            existsSync(scenarioDir) &&
+            !tasks.includes(":ScenarioValidation:appScenarioTest")
+        ) {
+            tasks.push(":ScenarioValidation:appScenarioTest");
+        }
     }
 
     const explicitFilter = options.explicitTestFilter?.trim();

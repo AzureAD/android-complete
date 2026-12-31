@@ -380,6 +380,154 @@ describe("sf-design workflow", () => {
             rmSync(tmp, { recursive: true, force: true });
         }
     });
+
+    it("revises an existing AuthLibrariesApiReview Design PR in-place without opening a duplicate PR", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-design-revise-pr-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+        const store = new RunStore(":memory:");
+        const prWtDir = path.join(tmp, ".factory", "worktrees", "design-docs", "pr-30074");
+        const existingFolder = "[Android] Passkey 1st MFA Registration";
+        mkdirSync(path.join(prWtDir, existingFolder), { recursive: true });
+        writeFileSync(
+            path.join(prWtDir, existingFolder, "detailed-design.md"),
+            "# Original Detailed Design\n\nInitial Passkey-only flow.\n".repeat(4),
+            "utf8",
+        );
+        writeFileSync(
+            path.join(prWtDir, existingFolder, "human-design-review-brief.md"),
+            "# Original Brief\n\nInitial brief.\n",
+            "utf8",
+        );
+
+        let authorPromptCaptured = "";
+        let publishPrCalled = false;
+        let pushedRef = "";
+
+        try {
+            const harness = createReplayHarness<SfDesignArgs>(
+                "design-revise-pr-1",
+                {
+                    featureId: 3755243,
+                    designPrUrl: "https://dev.azure.com/IdentityDivision/DevEx/_git/AuthLibrariesApiReview/pullrequest/30074",
+                    revisionNotes: "Switch to post-Policy DR -> Passkey -> Push -> PSI flow.",
+                    publishMode: "draft",
+                },
+                (label, prompt) => {
+                    const runDir = path.join(config.runsDir, "design-revise-pr-1");
+                    if (label === "sf-design:research") {
+                        assert.match(prompt, /353908/);
+                        assert.match(prompt, /post-Policy DR/);
+                        return "# Updated Evidence\nVerified `EntraAddAccountViewModel.kt`.";
+                    }
+                    if (label === "sf-design:author") {
+                        authorPromptCaptured = prompt;
+                        // Verify existing PR files were seeded into runDir before authoring!
+                        const seeded = readFileSync(path.join(runDir, "design.md"), "utf8");
+                        assert.match(seeded, /Original Detailed Design/);
+                        writeFileSync(
+                            path.join(runDir, "design.md"),
+                            seeded + "\n## Revised Flow\nPolicy -> DR -> Passkey -> Push -> PSI.\n",
+                            "utf8",
+                        );
+                        writeFileSync(
+                            path.join(runDir, "review-brief.md"),
+                            "# Revised Brief\n\nUpdated for Policy -> DR -> Passkey -> Push -> PSI.\n",
+                            "utf8",
+                        );
+                        return {
+                            title: "Passkey 1st MFA Registration",
+                            summary: "Revised to post-Policy DR flow.",
+                            targetRepos: [{ alias: "authenticator" }],
+                            featureFlags: [],
+                            openDecisions: [],
+                        };
+                    }
+                    if (label === "sf-design:review:1") {
+                        return { verdict: "GO", summary: "Revision clean.", findings: [] };
+                    }
+                    throw new Error(`Unexpected label: ${label}`);
+                },
+            );
+
+            const res = await runSfDesign(harness.makeCtx(), {
+                config,
+                store,
+                runner: async (cmd, args) => {
+                    if (cmd === "git" && args[0] === "push") pushedRef = args[2] ?? "";
+                    return { stdout: "", stderr: "", exitCode: 0, timedOut: false, durationMs: 10 };
+                },
+                fetchWorkItemFn: async () => makeWi({ id: 3755243, type: "Feature", title: "Passkey 1st MFA Registration" }),
+                fetchPrSnapshotFn: async () => ({
+                    parsed: {
+                        provider: "ado",
+                        hostname: "dev.azure.com",
+                        slug: "IdentityDivision/DevEx/AuthLibrariesApiReview",
+                        org: "IdentityDivision",
+                        project: "DevEx",
+                        repoName: "AuthLibrariesApiReview",
+                        prNumber: 30074,
+                        url: "https://dev.azure.com/IdentityDivision/DevEx/_git/AuthLibrariesApiReview/pullrequest/30074",
+                    },
+                    title: "[Design] Passkey 1st MFA Registration",
+                    state: "active",
+                    isDraft: false,
+                    headBranch: "users/shjameel/design-3755243",
+                    headSha: "aaa11111",
+                    baseBranch: "dev",
+                    mergeable: "succeeded",
+                    checks: [],
+                    unresolvedThreads: [
+                        { id: "353908", filePath: `${existingFolder}/detailed-design.md`, line: 67, author: "Suresh", body: "Clarify blank UPN sovereign behavior.", isResolved: false },
+                    ],
+                    changedFiles: [],
+                }),
+                ensurePrWorktreeFn: async () => ({
+                    repoAlias: "design-docs",
+                    repoRoot: path.join(tmp, "design-docs"),
+                    worktreePath: prWtDir,
+                    branch: "users/shjameel/design-3755243",
+                    baseRef: "origin/dev",
+                    baseSha: "00000000",
+                    reused: true,
+                }),
+                inspectDiffFn: async () => ({
+                    baseSha: "00000000",
+                    headSha: "aaa11111",
+                    changedFiles: [
+                        `${existingFolder}/detailed-design.md`,
+                        `${existingFolder}/human-design-review-brief.md`,
+                    ],
+                    uncommittedFiles: [],
+                    protectedViolations: [],
+                    submoduleChanges: [],
+                    diffStat: "",
+                    diffPatch: "",
+                    patchTruncated: false,
+                }),
+                commitSnapshotFn: async () => ({ committed: true, sha: "bbb22222", changedFiles: [`${existingFolder}/detailed-design.md`] }),
+                publishPrFn: async () => {
+                    publishPrCalled = true;
+                    throw new Error("Should not create a duplicate PR when revising an existing designPrUrl");
+                },
+                postFeatureStatusNoteFn: async () => {},
+            });
+
+            assert.equal(res.status, "published");
+            assert.equal(publishPrCalled, false);
+            assert.equal(res.pr?.created, false);
+            assert.equal(res.pr?.number, 30074);
+            assert.equal(pushedRef, "HEAD:refs/heads/users/shjameel/design-3755243");
+            assert.match(authorPromptCaptured, /surgical in-place updates/i);
+            // Preserves original `detailed-design.md` filename in the existing PR folder!
+            assert.match(
+                readFileSync(path.join(prWtDir, existingFolder, "detailed-design.md"), "utf8"),
+                /Policy -> DR -> Passkey -> Push -> PSI/,
+            );
+        } finally {
+            store.close();
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
 });
 
 describe("sf-plan workflow", () => {

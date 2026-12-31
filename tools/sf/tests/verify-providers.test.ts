@@ -8,7 +8,16 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { loadConfig, type RepoConfig } from "../core/config.ts";
 import { buildGhEnv } from "../core/exec.ts";
-import { formatPrBody, parsePrUrl, publishPr, resolvePrReviewThread, stripHtml } from "../core/providers.ts";
+import {
+    fetchPrSnapshot,
+    formatPrBody,
+    isAdvisoryBotSummaryThread,
+    parsePrUrl,
+    publishPr,
+    resolvePrReviewThread,
+    stripHtml,
+    truncateAdoPrDescription,
+} from "../core/providers.ts";
 import {
     classifyVerificationResult,
     deriveSmartVerifyPlan,
@@ -221,6 +230,7 @@ describe("verify classifier", () => {
         const helperRel = "PhoneFactor/app/src/test/java/com/microsoft/authenticator/features/frx/FakeFrxHelper.kt";
         const deletedTestRel = "PhoneFactor/app/src/test/java/com/microsoft/authenticator/features/frx/DeletedOldTest.kt";
         mkdirSync(path.dirname(path.join(tmp, testRel)), { recursive: true });
+        mkdirSync(path.join(pfDir, "ScenarioValidation"), { recursive: true });
         writeFileSync(path.join(tmp, testRel), "class FrxRestoreAccountsFragmentTest\n", "utf8");
         writeFileSync(path.join(tmp, helperRel), "class FakeFrxHelper\n", "utf8");
         const wrapper = path.join(pfDir, process.platform === "win32" ? "gradlew.bat" : "gradlew");
@@ -243,6 +253,7 @@ describe("verify classifier", () => {
                 testRel,
                 helperRel,
                 deletedTestRel,
+                "PhoneFactor/app/src/main/java/com/microsoft/authenticator/registration/aad/EntraAddAccountViewModel.kt",
                 "PhoneFactor/app/src/main/res/drawable/ic_frx_restore_bell.xml",
                 "PhoneFactor/app/src/androidTest/java/com/microsoft/authenticator/features/frx/FrxScreenTest.kt",
             ];
@@ -252,6 +263,7 @@ describe("verify classifier", () => {
                 ":app:testProductionDebugUnitTest",
                 ":app:lintProductionDebug",
                 ":app:compileProductionDebugAndroidTestKotlin",
+                ":ScenarioValidation:appScenarioTest",
             ]);
             assert.deepEqual(plan.testFiltersByTask[":app:testProductionDebugUnitTest"], [
                 "com.microsoft.authenticator.features.frx.FrxRestoreAccountsFragmentTest",
@@ -462,6 +474,144 @@ describe("providers helpers", () => {
             assert.equal(ghOk, true);
             assert.ok(ghArgs.includes("graphql"));
             assert.ok(ghArgs.includes("threadId=PRRT_kwDO1234"));
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("caps ADO PR descriptions below 4,000 chars while preserving WiClose and Fixes AB# headers", () => {
+        const shortBody = "Fixes AB#123\n\n## Summary\nShort.";
+        assert.equal(truncateAdoPrDescription(shortBody), shortBody);
+
+        const longBody =
+            "WiClose: https://identitydivision.visualstudio.com/Engineering/_workitems/edit/3859763\n\n" +
+            "Fixes AB#3859763\n\n" +
+            "## Summary\n" +
+            "Detail line.\n".repeat(450);
+        assert.ok(longBody.length > 5000);
+        const capped = truncateAdoPrDescription(longBody);
+        assert.ok(capped.length <= 3900, `Expected <= 3900 chars, got ${capped.length}`);
+        assert.ok(capped.startsWith("WiClose: https://identitydivision.visualstudio.com/Engineering/_workitems/edit/3859763\n\nFixes AB#3859763"));
+        assert.match(capped, /4,000-character PR description limit/);
+    });
+
+    it("enriches ADO PR snapshots with failed build timeline diagnostics and filters advisory bot summary banners", async () => {
+        assert.equal(
+            isAdvisoryBotSummaryThread({ filePath: null, body: "<!-- authapp-review-intelligence:v1 -->\n## AI review intelligence (advisory)" }),
+            true,
+        );
+        assert.equal(
+            isAdvisoryBotSummaryThread({ filePath: null, body: "## 🤖 AuthApp PR Reviewer — automated review\n4 retained finding group(s)." }),
+            true,
+        );
+        assert.equal(
+            isAdvisoryBotSummaryThread({ filePath: "App.kt", body: "## 🤖 AuthApp PR Reviewer — inline finding" }),
+            false,
+        );
+        assert.equal(
+            isAdvisoryBotSummaryThread({ filePath: null, body: "Hey can we split the flight rollout section?" }),
+            false,
+        );
+
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-ado-snap-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+
+        try {
+            const snap = await fetchPrSnapshot(
+                config,
+                "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18440151",
+                async () => ({ stdout: "eyJ-tok\n", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 }),
+                async (input) => {
+                    const url = String(input);
+                    if (url.includes("/pullRequests/18440151?")) {
+                        return new Response(JSON.stringify({
+                            title: "Passkey DR Prerequisite",
+                            status: "active",
+                            isDraft: false,
+                            sourceRefName: "refs/heads/sf/pbi-3859763",
+                            targetRefName: "refs/heads/working",
+                            mergeStatus: "succeeded",
+                            lastMergeSourceCommit: { commitId: "70d409eee7" },
+                            repository: { id: "repo-guid", project: { id: "proj-guid" } },
+                        }), { status: 200 });
+                    }
+                    if (url.includes("/threads?")) {
+                        return new Response(JSON.stringify({
+                            value: [
+                                {
+                                    id: 101,
+                                    status: "active",
+                                    comments: [{ commentType: "text", author: { displayName: "One Build Service" }, content: "<!-- authapp-review-intelligence:v1 -->\n## AI review intelligence (advisory)" }],
+                                },
+                                {
+                                    id: 102,
+                                    status: "active",
+                                    comments: [{ commentType: "text", author: { displayName: "One Build Service" }, content: "## 🤖 AuthApp PR Reviewer — automated review\n4 retained finding group(s)." }],
+                                },
+                                {
+                                    id: 103,
+                                    status: "active",
+                                    comments: [{ commentType: "text", author: { displayName: "Siddhi Jain" }, content: "Please check overlapping scopes." }],
+                                },
+                                {
+                                    id: 104,
+                                    status: "active",
+                                    threadContext: { filePath: "/PhoneFactor/app/src/main/java/AppLockManager.kt", rightFileStart: { line: 42 } },
+                                    comments: [{ commentType: "text", author: { displayName: "Siddhi Jain" }, content: "Preserve outer signInStarted." }],
+                                },
+                            ],
+                        }), { status: 200 });
+                    }
+                    if (url.includes("/policy/evaluations?")) {
+                        return new Response(JSON.stringify({
+                            value: [
+                                {
+                                    status: "rejected",
+                                    context: { buildId: 199055318 },
+                                    configuration: { isEnabled: true, settings: { displayName: "AndroidBuild-PR-Checks" } },
+                                },
+                                {
+                                    status: "approved",
+                                    context: { buildId: 199055333 },
+                                    configuration: { isEnabled: true, settings: { displayName: "AI PR Review" } },
+                                },
+                            ],
+                        }), { status: 200 });
+                    }
+                    if (url.includes("/builds/199055318?")) {
+                        return new Response(JSON.stringify({
+                            status: "completed",
+                            result: "partiallySucceeded",
+                            _links: { web: { href: "https://dev.azure.com/msazure/One/_build/results?buildId=199055318" } },
+                        }), { status: 200 });
+                    }
+                    if (url.includes("/builds/199055318/timeline?")) {
+                        return new Response(JSON.stringify({
+                            records: [
+                                { id: "job-1", type: "Job", name: "Base branch coverage report", result: "failed" },
+                                {
+                                    id: "task-1",
+                                    parentId: "job-1",
+                                    type: "Task",
+                                    name: "gradlew unitTestReport -Pcoverage",
+                                    result: "failed",
+                                    issues: [{ type: "error", message: "Intermittent failure calling GetTestRunSummaryAsync: Run summary is not available" }],
+                                },
+                            ],
+                        }), { status: 200 });
+                    }
+                    return new Response("{}", { status: 404 });
+                },
+            );
+
+            assert.equal(snap.headSha, "70d409eee7");
+            // Advisory bot summary threads 101 & 102 filtered out; human PR comment 103 + inline thread 104 kept!
+            assert.deepEqual(snap.unresolvedThreads.map((t) => t.id), ["103", "104"]);
+            const buildCheck = snap.checks.find((c) => c.name === "AndroidBuild-PR-Checks");
+            assert.equal(buildCheck?.buildId, 199055318);
+            assert.equal(buildCheck?.buildResult, "partiallySucceeded");
+            assert.deepEqual(buildCheck?.failedJobs, ["Base branch coverage report (failed)"]);
+            assert.match(buildCheck?.diagnosticExcerpt ?? "", /GetTestRunSummaryAsync/);
         } finally {
             rmSync(tmp, { recursive: true, force: true });
         }

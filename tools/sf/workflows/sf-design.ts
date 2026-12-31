@@ -9,15 +9,16 @@ import {
     resolveRepoRoot,
     type SfConfig,
 } from "../core/config.ts";
-import type { ExecRunner } from "../core/exec.ts";
+import { runCommand, runOrThrow, type ExecRunner } from "../core/exec.ts";
 import {
+    fetchPrSnapshot,
     fetchWorkItem,
     postFeatureStatusNote,
     publishPr,
     type PublishPrResult,
 } from "../core/providers.ts";
 import { RunStore } from "../core/store.ts";
-import { commitSnapshot, ensureWorktree, sanitizeSlug } from "../core/worktree.ts";
+import { commitSnapshot, ensurePrWorktree, ensureWorktree, inspectDiff, sanitizeSlug } from "../core/worktree.ts";
 import {
     DESIGN_META_SCHEMA,
     ensureRunDir,
@@ -39,11 +40,23 @@ export interface SfDesignArgs {
     featureId?: number | string;
     requirementsPath?: string;
     prompt?: string;
+    designPrUrl?: string;
+    revisionNotes?: string;
     repositories?: string[];
     designDirName?: string;
     publishMode?: DesignPublishMode;
     maxReviewRounds?: number;
     useLessons?: boolean;
+}
+
+export interface ExistingDesignPrContext {
+    url: string;
+    number: number;
+    headBranch: string;
+    designFileName: string;
+    briefFileName: string;
+    seededDesign: boolean;
+    seededBrief: boolean;
 }
 
 export interface ResolvedDesignInput {
@@ -52,6 +65,7 @@ export interface ResolvedDesignInput {
     requirements: string;
     targetRepos: string[];
     designDirName: string;
+    existingDesignPr?: ExistingDesignPrContext | null;
 }
 
 export interface SfDesignResult {
@@ -76,9 +90,12 @@ export interface SfDesignDeps {
     store?: RunStore | null;
     runner?: ExecRunner;
     fetchWorkItemFn?: typeof fetchWorkItem;
+    fetchPrSnapshotFn?: typeof fetchPrSnapshot;
     postFeatureStatusNoteFn?: typeof postFeatureStatusNote;
     publishPrFn?: typeof publishPr;
     ensureWorktreeFn?: typeof ensureWorktree;
+    ensurePrWorktreeFn?: typeof ensurePrWorktree;
+    inspectDiffFn?: typeof inspectDiff;
     commitSnapshotFn?: typeof commitSnapshot;
 }
 
@@ -109,6 +126,14 @@ export const SF_DESIGN_META = Object.freeze({
             prompt: {
                 type: "string",
                 description: "Direct requirements text or supplemental design guidance.",
+            },
+            designPrUrl: {
+                type: "string",
+                description: "Optional existing AuthLibrariesApiReview Design PR URL to revise in-place instead of opening a duplicate PR.",
+            },
+            revisionNotes: {
+                type: "string",
+                description: "Optional requirement pivot or reviewer-feedback notes when revising an existing Design PR.",
             },
             repositories: {
                 type: "array",
@@ -191,18 +216,22 @@ function buildAuthorPrompt(params: {
     revisionRound?: number;
     reviewMarkdown?: string;
 }): string {
-    const isRevision = Boolean(params.revisionRound && params.reviewMarkdown);
+    const isReviewRevision = Boolean(params.revisionRound && params.reviewMarkdown);
+    const isPrRevision = !isReviewRevision && Boolean(params.input.existingDesignPr?.seededDesign);
+    const isInPlaceEdit = isReviewRevision || isPrRevision;
     const lines = [
-        isRevision
+        isReviewRevision
             ? `Revise the engineering design and review brief to resolve every blocking finding from Independent Review round ${params.revisionRound}.`
-            : "Author a complete, grounded, implementation-ready engineering design document and a concise paired human review brief.",
+            : isPrRevision
+                ? `Revise the existing engineering design from Design PR ${params.input.existingDesignPr!.url} in place to incorporate the updated requirements, revision notes, and open PR review comments below.`
+                : "Author a complete, grounded, implementation-ready engineering design document and a concise paired human review brief.",
         "",
         "## File Output Rules (Plain Markdown on Disk)",
         `- Detailed design path: \`${params.designPath}\``,
         `- Human review brief (~1-2 pages) path: \`${params.briefPath}\``,
         `- Research evidence path (read directly): \`${params.evidencePath}\``,
-        isRevision
-            ? "- Use native `edit` to apply **surgical in-place updates** to `design.md` and `review-brief.md` so all passing sections remain intact."
+        isInPlaceEdit
+            ? "- Use native `edit` to apply **surgical in-place updates** to `design.md` and `review-brief.md` (creating a missing brief with `create` only if needed) so unaffected passing sections remain intact."
             : "- Use native `create` to write BOTH `design.md` and `review-brief.md` directly as plain Markdown files.",
         "- Do NOT embed Markdown inside your JSON reply. Return ONLY the small structured metadata JSON matching the schema.",
         "",
@@ -221,7 +250,7 @@ function buildAuthorPrompt(params: {
     if (params.lessons) {
         lines.push("", "## Offline Android Auth Lessons", params.lessons);
     }
-    if (isRevision && params.reviewMarkdown) {
+    if (isReviewRevision && params.reviewMarkdown) {
         lines.push("", `## Independent Review Round ${params.revisionRound} Findings`, params.reviewMarkdown);
     }
     return lines.filter((l) => l !== undefined).join("\n");
@@ -277,10 +306,14 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
     const tracker = new RunTracker(ctx, "sf-design", store, runDir);
 
     const fetchWorkItemFn = deps.fetchWorkItemFn ?? fetchWorkItem;
+    const fetchPrSnapshotFn = deps.fetchPrSnapshotFn ?? fetchPrSnapshot;
     const postFeatureStatusNoteFn = deps.postFeatureStatusNoteFn ?? postFeatureStatusNote;
     const publishPrFn = deps.publishPrFn ?? publishPr;
     const ensureWorktreeFn = deps.ensureWorktreeFn ?? ensureWorktree;
+    const ensurePrWorktreeFn = deps.ensurePrWorktreeFn ?? ensurePrWorktree;
+    const inspectDiffFn = deps.inspectDiffFn ?? inspectDiff;
     const commitSnapshotFn = deps.commitSnapshotFn ?? commitSnapshot;
+    const runner = deps.runner ?? runCommand;
 
     const evidencePath = path.join(runDir, "evidence.md");
     const designPath = path.join(runDir, "design.md");
@@ -290,17 +323,86 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
 
     try {
         // Phase 1: Resolve Requirements
-        tracker.phase("Resolve Requirements", "Loading requirements from ADO Feature / file / prompt.");
+        tracker.phase("Resolve Requirements", "Loading requirements from ADO Feature / file / prompt / existing Design PR.");
         const input = await ctx.step<ResolvedDesignInput>("resolve-requirements", async () => {
             const featureId = parseOptionalInt(ctx.args.featureId);
             let title = "";
             const parts: string[] = [];
+            let existingDesignPr: ExistingDesignPrContext | null = null;
+            let inferredDirFromPr: string | null = null;
 
             if (featureId) {
-                const wi = await fetchWorkItemFn(config, featureId, deps.runner);
+                const wi = await fetchWorkItemFn(config, featureId, runner);
                 title = wi.title || `Feature ${featureId}`;
                 if (wi.description) parts.push(`### ADO Feature Description (AB#${featureId})\n${wi.description}`);
                 if (wi.acceptanceCriteria) parts.push(`### Acceptance Criteria\n${wi.acceptanceCriteria}`);
+            }
+
+            if (ctx.args.designPrUrl?.trim()) {
+                const snap = await fetchPrSnapshotFn(config, ctx.args.designPrUrl.trim(), runner);
+                if (!title && snap.title) {
+                    title = snap.title.replace(/^\[Design\]\s*/i, "").trim();
+                }
+                const designDocsRepo = resolveRepoConfig(config, "design-docs");
+                const prWt = await ensurePrWorktreeFn({
+                    repo: designDocsRepo,
+                    repoRoot: resolveRepoRoot(config, designDocsRepo),
+                    worktreesDir: config.worktreesDir,
+                    headBranch: snap.headBranch,
+                    prNumber: snap.parsed.prNumber,
+                    runner,
+                });
+                const prDiff = await inspectDiffFn(prWt.worktreePath, prWt.baseSha, { runner });
+                const mdFiles = prDiff.changedFiles
+                    .map((f) => f.replace(/\\/g, "/"))
+                    .filter((f) => /\.md$/i.test(f));
+                const briefRel = mdFiles.find((f) => /review-brief\.md$/i.test(f));
+                const designRel =
+                    mdFiles.find((f) => /(?:^|\/)(?:detailed-)?design\.md$/i.test(f)) ??
+                    mdFiles.find((f) => f !== briefRel);
+
+                const candidateRel = designRel || briefRel;
+                if (candidateRel) {
+                    const dir = path.posix.dirname(candidateRel);
+                    if (dir && dir !== ".") inferredDirFromPr = dir;
+                }
+
+                let seededDesign = false;
+                let seededBrief = false;
+                if (designRel) {
+                    const src = path.join(prWt.worktreePath, designRel);
+                    if (existsSync(src)) {
+                        copyFileSync(src, designPath);
+                        seededDesign = true;
+                    }
+                }
+                if (briefRel) {
+                    const src = path.join(prWt.worktreePath, briefRel);
+                    if (existsSync(src)) {
+                        copyFileSync(src, briefPath);
+                        seededBrief = true;
+                    }
+                }
+
+                existingDesignPr = {
+                    url: snap.parsed.url,
+                    number: snap.parsed.prNumber,
+                    headBranch: snap.headBranch,
+                    designFileName: designRel ? path.posix.basename(designRel) : "design.md",
+                    briefFileName: briefRel ? path.posix.basename(briefRel) : "human-design-review-brief.md",
+                    seededDesign,
+                    seededBrief,
+                };
+
+                parts.push(
+                    `### Existing Design PR Being Revised In-Place\n- PR: ${snap.parsed.url} (branch \`${snap.headBranch}\`)\n- Files: \`${existingDesignPr.designFileName}\`, \`${existingDesignPr.briefFileName}\``,
+                );
+                if (snap.unresolvedThreads.length > 0) {
+                    const threadList = snap.unresolvedThreads
+                        .map((t) => `- [${t.id}] ${t.author} on ${t.filePath ?? "PR"}${t.line ? `:${t.line}` : ""}: ${t.body}`)
+                        .join("\n");
+                    parts.push(`### Open Reviewer Comments on Existing Design PR\n${threadList}`);
+                }
             }
 
             if (ctx.args.requirementsPath?.trim()) {
@@ -311,6 +413,10 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
                 parts.push(`### Requirements Document (${ctx.args.requirementsPath})\n${text}`);
             }
 
+            if (ctx.args.revisionNotes?.trim()) {
+                parts.push(`### Requested Design Revisions\n${ctx.args.revisionNotes.trim()}`);
+            }
+
             if (ctx.args.prompt?.trim()) {
                 if (!title) title = extractTitleFromMarkdown(ctx.args.prompt, ctx.args.prompt.trim().split(/\r?\n/)[0].slice(0, 80));
                 parts.push(`### Additional Guidance\n${ctx.args.prompt.trim()}`);
@@ -318,11 +424,11 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
             if (!title) title = "Feature Design";
 
             if (parts.length === 0) {
-                throw new Error("sf-design requires at least one of `featureId`, `requirementsPath`, or `prompt`.");
+                throw new Error("sf-design requires at least one of `featureId`, `requirementsPath`, `designPrUrl`, or `prompt`.");
             }
 
             const targetRepos = (ctx.args.repositories ?? []).map((r) => resolveRepoConfig(config, r).alias);
-            const designDirName = ctx.args.designDirName?.trim() || sanitizeDesignFolderName(title);
+            const designDirName = ctx.args.designDirName?.trim() || inferredDirFromPr || sanitizeDesignFolderName(title);
 
             return {
                 featureId,
@@ -330,6 +436,7 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
                 requirements: parts.join("\n\n"),
                 targetRepos,
                 designDirName,
+                existingDesignPr,
             };
         });
 
@@ -510,17 +617,55 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
         }
 
         const designDocsRepo = resolveRepoConfig(config, "design-docs");
-        const branch = input.featureId
-            ? `sf/design-${input.featureId}-${sanitizeSlug(input.title, 28)}`
-            : `sf/design-${sanitizeSlug(input.title, 34)}-${ctx.runId.slice(0, 6)}`;
+        const existingPr = input.existingDesignPr ?? null;
+        const branch = existingPr
+            ? existingPr.headBranch
+            : input.featureId
+                ? `sf/design-${input.featureId}-${sanitizeSlug(input.title, 28)}`
+                : `sf/design-${sanitizeSlug(input.title, 34)}-${ctx.runId.slice(0, 6)}`;
 
         const pr = await ctx.step<PublishPrResult>("publish-design-pr", async () => {
+            if (existingPr) {
+                const wt = await ensurePrWorktreeFn({
+                    repo: designDocsRepo,
+                    repoRoot: resolveRepoRoot(config, designDocsRepo),
+                    worktreesDir: config.worktreesDir,
+                    headBranch: existingPr.headBranch,
+                    prNumber: existingPr.number,
+                    runner,
+                });
+                const targetFolder = path.join(wt.worktreePath, input.designDirName);
+                mkdirSync(targetFolder, { recursive: true });
+                copyFileSync(designPath, path.join(targetFolder, existingPr.designFileName));
+                if (existsSync(briefPath)) {
+                    copyFileSync(briefPath, path.join(targetFolder, existingPr.briefFileName));
+                }
+                const committed = await commitSnapshotFn(
+                    wt.worktreePath,
+                    `Revise design: ${meta.title || input.title}`,
+                    { runner },
+                );
+                await runOrThrow(
+                    "git",
+                    ["push", "origin", `HEAD:refs/heads/${existingPr.headBranch}`],
+                    { cwd: wt.worktreePath, timeoutMs: 120_000 },
+                    runner,
+                );
+                return {
+                    url: existingPr.url,
+                    number: existingPr.number,
+                    branch: existingPr.headBranch,
+                    headSha: committed.sha,
+                    created: false,
+                };
+            }
+
             const wt = await ensureWorktreeFn({
                 repo: designDocsRepo,
                 repoRoot: resolveRepoRoot(config, designDocsRepo),
                 worktreesDir: config.worktreesDir,
                 branch,
-                runner: deps.runner,
+                runner,
             });
             const targetFolder = path.join(wt.worktreePath, input.designDirName);
             mkdirSync(targetFolder, { recursive: true });
@@ -529,7 +674,7 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
                 copyFileSync(briefPath, path.join(targetFolder, "human-design-review-brief.md"));
             }
             await commitSnapshotFn(wt.worktreePath, `Add design: ${meta.title || input.title}`, {
-                runner: deps.runner,
+                runner,
             });
             const prBody = [
                 input.featureId ? `Related ADO Feature: #${input.featureId}` : "",
@@ -554,7 +699,7 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
                     draft: publishMode === "draft",
                     workItemId: input.featureId,
                 },
-                deps.runner,
+                runner,
             );
         });
 
@@ -565,17 +710,17 @@ export async function runSfDesign(ctx: WorkflowCtx<SfDesignArgs>, deps: SfDesign
                     config,
                     input.featureId!,
                     {
-                        comment: `Software Factory v2 opened Design PR: ${pr.url} (folder: ${input.designDirName}, review: GO in ${reviewRounds} round(s)).`,
+                        comment: `Software Factory v2 ${pr.created ? "opened" : "updated"} Design PR: ${pr.url} (folder: ${input.designDirName}, review: GO in ${reviewRounds} round(s)).`,
                         addTag: "software-factory",
                         hyperlinkUrl: pr.url,
                     },
-                    deps.runner,
+                    runner,
                 );
                 return true;
             });
         }
 
-        const summary = `Published Design PR ${pr.url} (${input.designDirName}, review GO in ${reviewRounds} round(s)).`;
+        const summary = `${pr.created ? "Published" : "Updated"} Design PR ${pr.url} (${input.designDirName}, review GO in ${reviewRounds} round(s)).`;
         tracker.update({ status: "completed", branch, prUrl: pr.url, summary, metrics: designMetrics });
 
         return {
