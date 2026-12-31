@@ -14,8 +14,12 @@ Modes:
 Exit codes: 0 = READY / COMPLETE, 2 = BLOCKED / INCOMPLETE (asks listed), 1 = unreadable input.
 """
 import argparse
+import hashlib
 import json
+import re
+import stat
 import sys
+from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -86,13 +90,94 @@ def claim_ids(packet, asks):
     return ids
 
 
-def check_readiness(packet):
+def numeric_id(value):
+    if type(value) in (int, str) and re.fullmatch(r"[1-9][0-9]*", str(value)):
+        return str(value)
+    return None
+
+
+def bundle_reference(shift_path, icm_id):
+    relative = Path("_intake", icm_id, "bundle.zip")
+    bundle = shift_path / relative
+    if bundle.resolve() != bundle:
+        return None
+    try:
+        info = bundle.stat()
+    except FileNotFoundError:
+        return None
+    return relative.as_posix() if stat.S_ISREG(info.st_mode) and info.st_size > 0 else None
+
+
+def case_identity(packet):
+    identity = {key: numeric_id(get(packet, f"case.{key}")) for key in ("icm_id", "msrc_case_id")}
+    patterns = {"msrc_case_guid": r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+                "msrc_submission_id": r"[a-z0-9-]{1,40}"}
+    for key, pattern in patterns.items():
+        value = get(packet, f"case.{key}")
+        if value is not None and (not isinstance(value, str) or not re.fullmatch(pattern, value, re.I | re.ASCII)):
+            return None
+        identity[key] = value.lower() if value is not None else None
+    return identity
+
+
+def materials_ok(bundle, identity):
+    """True when check_materials.py passed for exactly this bundle file."""
+    if not identity or not identity["icm_id"] or not identity["msrc_case_id"]:
+        return False
+    receipt = bundle.parent / "materials.json"
+    materials = bundle.parent / "materials"
+    try:
+        if receipt.resolve() != receipt or materials.resolve() != materials or not materials.is_dir():
+            return False
+        result = json.loads(receipt.read_text(encoding="utf-8"))
+        if (not isinstance(result, dict) or result.get("status") != "MATERIALS_OK"
+                or result.get("case") != identity or not isinstance(result.get("manifest"), dict)
+                or not result["manifest"]):
+            return False
+        if result.get("bundle_sha256") != file_sha256(bundle):
+            return False
+        remaining = dict(result["manifest"])
+        pending = [materials]
+        while pending:
+            for path in pending.pop().iterdir():
+                if path.is_symlink() or path.resolve() != path:
+                    return False
+                if path.is_dir():
+                    pending.append(path)
+                elif not path.is_file() or remaining.pop(path.relative_to(materials).as_posix(), None) != file_sha256(path):
+                    return False
+        return not remaining
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def file_sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def check_readiness(packet, *, packet_path=None):
     asks, warnings = [], []
     if packet.get("schema_version") != SCHEMA_VERSION:
         asks.append(f"schema_version must be {SCHEMA_VERSION}")
     for path, ask in READINESS_FIELDS:
         if missing(get(packet, path)):
             asks.append(f"{path}: {ask}")
+
+    if get(packet, "intake.source") == "icm-mcp":
+        if numeric_id(get(packet, "case.msrc_case_id")) is None:
+            asks.append("case.msrc_case_id: ask the MSRC case owner to verify MsrcCaseDetails.CaseNumber")
+        icm_id = numeric_id(get(packet, "case.icm_id"))
+        bundle_ref = (
+            bundle_reference(packet_path.parent.parent, icm_id)
+            if icm_id and packet_path and packet_path.parent.name == "packets" else None
+        )
+        if not bundle_ref or get(packet, "submission.bundle_ref") != bundle_ref:
+            asks.append("submission.bundle_ref: on-call engineer supplies the approved private "
+                        "_intake/<icm-id>/bundle.zip and records its shift-relative reference")
+        elif not materials_ok(packet_path.parent.parent / bundle_ref, case_identity(packet)):
+            asks.append("submission.materials: rerun check_materials.py to verify this case, the bundle bytes, "
+                        "and the extracted files")
 
     track = get(packet, "product.track")
     if track and (not isinstance(track, str) or track not in TRACKS):
@@ -238,7 +323,14 @@ def main():
         print("ERROR: packet must be a JSON object", file=sys.stderr)
         return 1
 
-    asks, warnings = (check_closure if args.closure else check_readiness)(packet)
+    try:
+        if args.closure:
+            asks, warnings = check_closure(packet)
+        else:
+            asks, warnings = check_readiness(packet, packet_path=Path(args.packet).resolve(strict=True))
+    except OSError as err:
+        print(f"ERROR: cannot check private bundle handoff: {err}", file=sys.stderr)
+        return 1
     if args.closure:
         status = "COMPLETE" if not asks else "INCOMPLETE"
     else:

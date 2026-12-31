@@ -70,6 +70,7 @@ entry point above does not produce a verdict and uses its own input/privacy chec
 
 ```powershell
 python .github/skills/vuln-triage-reporter/scripts/preflight.py
+#   --root <path>  android-complete checkout (default: found automatically, incl. from a worktree)
 #   --skip-fetch   offline / no network checks
 #   --ests <path>  identity-service checkout (default %ESTS_ROOT% or C:\src\ESTS-Main)
 #   --json         machine-readable
@@ -89,9 +90,16 @@ The investigation greps **real source**. The app/broker code lives in **git-igno
 - `broker/AADAuthenticator/`, `broker/broker4j/` — broker app + library
 - `common`, `msal`, `adal` must also be populated.
 
-**Work from the main `android-complete` checkout (e.g. `C:\src\android-complete`), NOT a worktree** —
-worktrees created for skill edits typically lack the submodules. If those folders are missing/empty, the
-user must run `git droidSetup` / `git submodule update --init --recursive` **before** any triage.
+**A fresh worktree does not need its own module clones for read-only inspection.** `preflight.py` uses `--root` or
+`$VULN_TRIAGE_SOURCE_ROOT` if supplied. Otherwise it starts with the checkout containing the working
+directory, then the checkout containing this skill. For either, if it's a linked worktree without the
+modules, preflight also checks its **main checkout**. Finally it checks `C:\src\android-complete`.
+Each required module must be its own Git checkout with the tracked source present. When preflight
+falls back to the main checkout, it announces that choice up front and lists each module's path,
+branch and commit. It uses cached refs rather than fetching in that checkout. If the user asked to
+stay within the worktree, ask before running preflight or reading source outside it. Never edit the
+main checkout; use a separate worktree or clone for each owning module when applying approved fixes.
+If there is no complete checkout, stop and ask for a populated `--root`.
 
 > **Why it's a hard gate:** a grep against a missing module returns nothing, and "no results" reads as
 > "the sink isn't there" — silently down-classifying a real finding.
@@ -211,8 +219,8 @@ This cuts both ways — never claim "safe" *or* "exploitable" about a boundary y
 
 0. **Satisfy the Requirements hard gate FIRST.** Before any discovery/investigation/reporting, run
    `python scripts/preflight.py` and verify the environment per the **"Requirements — verify BEFORE any
-   work"** section: full `android-complete` checkout **with submodules**, on the **main checkout not a
-   worktree**; **ESTS source present and current**; **every repo current AND on the correct remote**;
+   work"** section: full `android-complete` checkout **with submodules** (found automatically, wherever it
+   lives; from a worktree session, its main checkout); **ESTS source present and current**; **every repo current AND on the correct remote**;
    IcM MCP + `codebase-researcher` available; writable private workspace. If any item FAILs, **stop and
    tell the user what to fix** — do not begin work in a partial or stale environment. A missing submodule
    silently turns a real sink into a false "no sink"; a **stale or retired remote** silently turns a
@@ -603,8 +611,11 @@ When the engineer asks for **one-go** on a single MSRC IcM, the run replaces the
 machine-checked gates and ends in exactly one terminal state: **fix**, **no-fix**, **duplicate** or
 **blocked**.
 
-1. Build the case packet and run `scripts/check_case_packet.py`. BLOCKED = stop with its asks, in one
-   message ([references/case-packet.md](references/case-packet.md)).
+1. Assemble the initial packet with the [read-only IcM intake](references/case-packet.md#read-only-icm-intake)
+   and run `scripts/check_materials.py` on it: no investigation starts until the bundle is proven to
+   be this case's and readable. Add only independently verified readiness inputs. Run
+   `scripts/check_case_packet.py` on the resulting packet; BLOCKED = stop with its outstanding asks in
+   one message.
 2. Run Steps 1.5 → 4 as usual, recording the outcome per claim. Similarity to a past case is a lead;
    a duplicate needs the same root cause proven on current code.
 3. For **fix**, follow Step 4.6/4.7 under the pre-declared fix policy in
@@ -682,11 +693,13 @@ blocked by Conditional Access in an embedded browser, and the `android-dri-searc
 returns `Access denied: incident is restricted`. **Do not burn the run trying to route around this.**
 The reliable path is the engineer-supplied case file:
 
-> **IcM → the MSRC tab → download the case** → hand the agent the `.zip` path. It contains the
-> researcher's write-up (e.g. `CAND-00N.md` + `README.txt`) with the sink citations and attacker model.
+> **IcM → the MSRC tab → download the case** to `<shift dir>/_intake/<id>/bundle.zip`
+> (private workspace, never the repo). For the standard bundle, run `scripts/check_materials.py`
+> against the case packet before treating the extracted text as validated.
 
-Extract it into `<shift dir>/_intake/icm-<id>/` (private workspace, never the repo) and triage from there.
-Note the researcher's citations are **decompiled** line numbers — always relocate them in real source.
+An alternate package without `SubmissionData.txt` does not pass standard intake. Ask the on-call
+engineer to verify and provide the standard bundle; do not rename a different package to bypass the gate.
+Treat line numbers in decompiled reports as references, not source citations.
 
 ### Step 0 — Scope the shift & resolve IDs
 **Resolve the shift folder first** (deterministic — don't hand-name it):
@@ -783,8 +796,10 @@ tells you what was actually *demonstrated* versus asserted. Cross-check every ke
 against the codebase: filed reports routinely cite identifiers that **do not exist in our tree**, and that
 mismatch is citable evidence.
 
-> 🛑 Never install or run the PoC APK; extract to a scratch dir outside the repo and workspace, and delete
-> it at the end of the run. Never copy bundle contents or payloads into the repo or a report.
+> 🛑 Never install or run the PoC APK. `scripts/check_materials.py` keeps compiled binaries inside the
+> ZIP and extracts only non-executable files to the private `_intake/` folder; if you extract by hand,
+> use a scratch dir outside the repo and workspace and delete it at the end of the run. Never copy
+> bundle contents or payloads into the repo or a report.
 > Full procedure (including the ZipCrypto/`Expand-Archive` failure and the evidence-quality checklist):
 > [references/msrc-bundle-intake.md](references/msrc-bundle-intake.md).
 

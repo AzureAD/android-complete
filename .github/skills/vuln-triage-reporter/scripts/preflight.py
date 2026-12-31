@@ -25,7 +25,10 @@ Usage
     python preflight.py                      # check everything, human-readable
     python preflight.py --json               # machine-readable
     python preflight.py --fix-remotes        # offer the exact commands to repair drift
-    python preflight.py --root C:\\src\\android-complete --ests C:\\src\\ESTS-Main
+    python preflight.py --root D:\\repos\\android-complete --ests C:\\src\\ESTS-Main
+
+The checkout is found automatically (see resolve_root): any location works, and so does a session in a
+git worktree, whose main checkout is used when the worktree itself lacks the modules.
 
 Exit codes: 0 = all PASS · 1 = at least one FAIL (do not begin the investigation).
 """
@@ -43,12 +46,13 @@ from urllib.parse import urlparse
 
 # Modules that must be populated for a source-grep investigation to mean anything.
 REQUIRED_SUBMODULES = [
-    ("authenticator/PhoneFactor", "Microsoft Authenticator app + MSA SDK"),
-    ("broker/AADAuthenticator", "broker app code"),
-    ("broker/broker4j", "broker library"),
-    ("common", "common / common4j shared library"),
-    ("msal", "MSAL library"),
-    ("adal", "ADAL library"),
+    ("authenticator", "PhoneFactor/app/src/main"),
+    ("broker", "AADAuthenticator/src/main"),
+    ("broker", "broker4j/src/main"),
+    ("common", "common/src/main"),
+    ("common", "common4j/src/main"),
+    ("msal", "msal/src/main"),
+    ("adal", "adal/src/main"),
 ]
 
 # Expected remote host fragments per module. A module whose remote does not contain the expected
@@ -117,20 +121,93 @@ class Report:
                     print(f"         fix: {line}")
 
 
+def module_source_present(root: Path, module: str, source: str) -> bool:
+    checkout = root / module
+    try:
+        if not (checkout / source).is_dir() or checkout.resolve() != checkout:
+            return False
+        rc, top, _ = run(["git", "-C", str(checkout), "rev-parse", "--show-toplevel"])
+        if rc != 0 or Path(top).resolve() != checkout:
+            return False
+        rc, files, _ = run(["git", "-C", str(checkout), "ls-files", "-z", "--", source])
+        return rc == 0 and any(
+            Path(name).suffix in (".java", ".kt")
+            and (checkout / name).is_file()
+            and (checkout / name).resolve() == checkout / name
+            for name in files.split("\0")
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
 def check_submodules(root: Path, rep: Report):
-    for rel, desc in REQUIRED_SUBMODULES:
-        p = root / rel
-        populated = p.is_dir() and any(p.iterdir()) if p.is_dir() else False
-        if populated:
-            rep.add("PASS", f"submodule populated: {rel}")
+    for module, source in REQUIRED_SUBMODULES:
+        if module_source_present(root, module, source):
+            rep.add("PASS", f"module source present: {module}/{source}")
         else:
             rep.add(
                 "FAIL",
-                f"submodule MISSING/EMPTY: {rel}  ({desc})",
-                "A grep against a missing module returns nothing, which reads as 'sink not present'\n"
-                "and silently down-classifies a real finding.",
-                "git droidSetup    (or: git submodule update --init --recursive)",
+                f"module checkout or tracked source missing: {module}/{source}",
+                "Each module must be an independent Git checkout with its required source present.",
+                "Point --root at a complete checkout or ask the owner to provision the missing modules.",
             )
+
+
+DEFAULT_ROOT = Path(r"C:\src\android-complete")
+
+
+def populated(root: Path) -> bool:
+    return all(module_source_present(root, module, source) for module, source in REQUIRED_SUBMODULES)
+
+
+def checkout_roots(start: Path):
+    """The checkout containing `start`, then (for a git worktree) its main checkout."""
+    rc, top, _ = run(["git", "-C", str(start), "rev-parse", "--show-toplevel"])
+    if rc != 0 or not top:
+        return []
+    top_path = Path(top).resolve()
+    for parent in top_path.parents:
+        if ((parent / ".git").exists() and (parent / "settings.gradle").is_file()
+                and (parent / ".github" / "skills" / "vuln-triage-reporter" / "SKILL.md").is_file()):
+            top_path = parent
+            break
+    roots = [top_path]
+    rc, common, _ = run(["git", "-C", str(top_path), "rev-parse", "--git-common-dir"])
+    if rc == 0 and common:
+        common_dir = Path(common) if Path(common).is_absolute() else top_path / common
+        if common_dir.name == ".git":
+            main = common_dir.resolve().parent
+            if main not in roots:
+                roots.append(main)
+    return roots
+
+
+def resolve_root(explicit=None, starts=None):
+    """Pick the android-complete checkout to investigate and say how it was chosen.
+
+    Order: --root, $VULN_TRIAGE_SOURCE_ROOT, the checkout containing the working directory or this
+    skill (or, from a worktree, its main checkout) when its modules are populated, then the default.
+    """
+    if explicit:
+        return Path(explicit).resolve(), "--root"
+    env = os.environ.get("VULN_TRIAGE_SOURCE_ROOT")
+    if env:
+        return Path(env).resolve(), "$VULN_TRIAGE_SOURCE_ROOT"
+    candidates = {}
+    locations = starts if starts is not None else (Path.cwd(), Path(__file__).resolve().parent)
+    for location_index, start in enumerate(locations):
+        source = "skill's" if location_index else "current"
+        for root_index, root in enumerate(checkout_roots(start)):
+            reason = f"main checkout of the {source} worktree" if root_index else f"{source} checkout"
+            candidates.setdefault(root, reason)
+    for root, reason in candidates.items():
+        if populated(root):
+            return root, f"found automatically: {reason}"
+    if populated(DEFAULT_ROOT):
+        return DEFAULT_ROOT, "default location"
+    if candidates:
+        return next(reversed(candidates)), "found automatically: modules missing"
+    return DEFAULT_ROOT, "default location"
 
 
 def check_worktree(root: Path, rep: Report):
@@ -138,15 +215,19 @@ def check_worktree(root: Path, rep: Report):
     if rc != 0:
         rep.add("FAIL", "android-complete is not a git repo", out)
         return
-    if out.strip() != ".git":
+    if out.strip() == ".git":
+        rep.add("PASS", "on the main checkout (not a worktree)")
+    elif populated(root):
+        rep.add("PASS", "on a git worktree with every module populated")
+    else:
+        mains = [r for r in checkout_roots(root)[1:] if populated(r)]
         rep.add(
             "FAIL",
-            "running from a git WORKTREE, not the main checkout",
-            f"git-dir = {out}\nWorktrees typically lack the submodules.",
-            "cd to the main checkout (e.g. C:\\src\\android-complete)",
+            "on a git WORKTREE without the modules",
+            f"git-dir = {out}\nWorktrees normally lack the git-ignored module checkouts.",
+            f'rerun with --root "{mains[0]}" (its main checkout)' if mains
+            else "rerun with --root <your main android-complete checkout>",
         )
-    else:
-        rep.add("PASS", "on the main checkout (not a worktree)")
 
 
 def check_remotes(root: Path, rep: Report, fix_mode: bool):
@@ -199,7 +280,7 @@ def _normalize_repo_slug(path: str) -> str:
     return slug
 
 
-def check_freshness(root: Path, rep: Report):
+def check_freshness(root: Path, rep: Report, *, fetch=True):
     """Fetch and report how far behind each module is.
 
     A successful fetch is NOT proof of currency — see the module docstring. We therefore also report
@@ -211,7 +292,8 @@ def check_freshness(root: Path, rep: Report):
         mod = root / module
         if not (mod / ".git").exists():
             continue
-        run(["git", "-C", str(mod), "fetch", "origin", "--prune"])
+        if fetch:
+            run(["git", "-C", str(mod), "fetch", "origin", "--prune"])
         rc, branch, _ = run(["git", "-C", str(mod), "rev-parse", "--abbrev-ref", "HEAD"])
         if rc != 0:
             continue
@@ -360,7 +442,7 @@ def check_ests(ests: Path | None, rep: Report):
         rep.add("PASS", f"ESTS present and current ({ests}, branch={branch})")
 
 
-def check_app_freshness(root: Path, rep: Report):
+def check_app_freshness(root: Path, rep: Report, *, fetch=True):
     """The Authenticator app checkout is only verified as 'populated' elsewhere — but MSRC cases are
     filed against the APP, and its gradle.properties is what pins the shipping broker/common versions.
     A stale app checkout silently answers the release-exposure question wrong."""
@@ -373,7 +455,8 @@ def check_app_freshness(root: Path, rep: Report):
     if rc != 0 or not top:
         return
     app = Path(top.strip())
-    run(["git", "-C", str(app), "fetch", "origin", "--prune"])
+    if fetch:
+        run(["git", "-C", str(app), "fetch", "origin", "--prune"])
     rc, branch, _ = run(["git", "-C", str(app), "rev-parse", "--abbrev-ref", "HEAD"])
     if rc != 0 or not branch:
         return
@@ -403,9 +486,30 @@ def check_workspace(rep: Report):
         rep.add("FAIL", f"workspace not writable: {ws}", str(exc))
 
 
+def describe_main_checkout(root, rep, *, stream):
+    title = f"Module source is being read from the main checkout: {root}"
+    print(title, file=stream, flush=True)
+    evidence = []
+    for module in dict.fromkeys(module for module, _ in REQUIRED_SUBMODULES):
+        checkout = root / module
+        branch_rc, branch, _ = run(["git", "-C", str(checkout), "rev-parse", "--abbrev-ref", "HEAD"])
+        head_rc, head, _ = run(["git", "-C", str(checkout), "rev-parse", "HEAD"])
+        if branch_rc or head_rc:
+            rep.add("FAIL", f"could not identify module checkout: {checkout}")
+            continue
+        detail = f"{checkout} | branch={branch if branch != 'HEAD' else '(detached)'} | commit={head}"
+        print(f"  {detail}", file=stream, flush=True)
+        evidence.append(detail)
+    rep.add("WARN", title, "\n".join(evidence) + "\nFreshness uses cached refs; preflight does not fetch here.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Preflight gate for vuln-triage-reporter.")
-    ap.add_argument("--root", default=r"C:\src\android-complete")
+    ap.add_argument(
+        "--root",
+        help="android-complete checkout (default: $VULN_TRIAGE_SOURCE_ROOT, else found from the working "
+        "directory or a worktree's main checkout, else C:\\src\\android-complete)",
+    )
     ap.add_argument(
         "--ests",
         default=os.environ.get("ESTS_ROOT", r"C:\src\ESTS-Main"),
@@ -416,21 +520,27 @@ def main():
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
-    root = Path(args.root)
+    root, how = resolve_root(args.root)
     ests = Path(args.ests) if args.ests else None
     rep = Report()
 
     if not root.exists():
-        print(f"FAIL: android-complete not found at {root}")
+        print(f"FAIL: android-complete not found at {root} ({how}).\n"
+              "Pass --root <your android-complete checkout> or set VULN_TRIAGE_SOURCE_ROOT.")
         return 1
+    rep.add("PASS", f"source root: {root} ({how})")
+    main_fallback = how.startswith("found automatically: main checkout")
+    if main_fallback:
+        describe_main_checkout(root, rep, stream=sys.stderr if args.json else sys.stdout)
 
     check_worktree(root, rep)
     check_submodules(root, rep)
-    check_remotes(root, rep, args.fix_remotes)
-    check_nested_submodules(root, rep)
-    if not args.skip_fetch:
-        check_freshness(root, rep)
-        check_app_freshness(root, rep)
+    if not rep.failed:
+        check_remotes(root, rep, args.fix_remotes)
+        check_nested_submodules(root, rep)
+        if not rep.failed and not args.skip_fetch:
+            check_freshness(root, rep, fetch=not main_fallback)
+            check_app_freshness(root, rep, fetch=not main_fallback)
     check_ests(ests, rep)
     check_workspace(rep)
 

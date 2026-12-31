@@ -197,7 +197,10 @@ $env:ENV_VSTS_MVN_CRED_ACCESSTOKEN= (Select-String -Path $gp -Pattern '^vstsMave
   offline cache. **Never print the token.**
 - Use the **`local`** flavor (`:common:testLocalDebugUnitTest`): it builds `:common4j` from in-tree source via
   `localApi(project(":common4j"))`, so an edit to a `common4j` flight constant compiles without publishing.
-- The real source checkout is the **main checkout** (`C:\src\android-complete\common`), *not* a skill worktree.
+- Treat module checkouts identified by preflight's main-checkout fallback as read-only. Make and
+  validate approved edits in a dedicated worktree or clone of the owning module, not in the main
+  checkout or the skill worktree. Provision an isolated integration checkout if the build needs
+  local sources from several modules.
 - Confirm your new tests actually ran by parsing the results XML
   (`common/build/test-results/testLocalDebugUnitTest/TEST-*.<TestClass>.xml`) — a JUnit4 test method missing
   `@Test` silently never runs (we found a pre-existing orphan test this way).
