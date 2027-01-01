@@ -209,12 +209,14 @@ export function parseUnifiedDiff(patch: string): DiffFileBlock[] {
     let current: DiffFileBlock | null = null;
     let oldNum = 0;
     let newNum = 0;
+    let inHunk = false;
 
     for (const line of rawLines) {
         const diffStart = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
         if (diffStart) {
             current = { path: diffStart[2], additions: 0, deletions: 0, lines: [] };
             files.push(current);
+            inHunk = false;
             continue;
         }
         if (!current) {
@@ -227,8 +229,16 @@ export function parseUnifiedDiff(patch: string): DiffFileBlock[] {
                 oldNum = Number(m[1]);
                 newNum = Number(m[2]);
             }
+            inHunk = true;
             current.lines.push({ kind: "hunk", text: line });
-        } else if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("index ") || line.startsWith("new file") || line.startsWith("deleted file")) {
+        } else if (
+            !inHunk &&
+            (line.startsWith("+++") ||
+                line.startsWith("---") ||
+                line.startsWith("index ") ||
+                line.startsWith("new file") ||
+                line.startsWith("deleted file"))
+        ) {
             current.lines.push({ kind: "meta", text: line });
         } else if (line.startsWith("+")) {
             current.additions++;

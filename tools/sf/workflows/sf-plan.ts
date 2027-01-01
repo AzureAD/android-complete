@@ -693,14 +693,16 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
             tracker.update({ status: "running" });
         }
 
-        const createdPbis = await ctx.step<Array<{ localId: string; adoId: number; title: string; url: string }>>(
-            "create-ado-backlog",
-            async () => {
-                const ordered = topoSortPbis(plan.pbis);
-                const localToAdo = new Map<string, number>();
-                const results: Array<{ localId: string; adoId: number; title: string; url: string }> = [];
+        // Create each PBI, dependency link, and summary note in its own journaled ctx.step so a
+        // partial failure mid-creation replays cleanly without creating duplicate ADO work items.
+        const ordered = topoSortPbis(plan.pbis);
+        const localToAdo = new Map<string, number>();
+        const createdPbis: Array<{ localId: string; adoId: number; title: string; url: string }> = [];
 
-                for (const pbi of ordered) {
+        for (const pbi of ordered) {
+            const entry = await ctx.step<{ localId: string; adoId: number; title: string; url: string }>(
+                `create-ado-pbi-${pbi.localId}`,
+                async () => {
                     const { descriptionHtml, acceptanceCriteriaHtml } = formatPbiHtml(pbi, input.designSource);
                     const tags = ["software-factory", `repo:${pbi.repository}`];
                     if (pbi.isPremortem) tags.push("premortem");
@@ -718,42 +720,47 @@ export async function runSfPlan(ctx: WorkflowCtx<SfPlanArgs>, deps: SfPlanDeps =
                         },
                         deps.runner,
                     );
-                    localToAdo.set(pbi.localId, created.id);
-                    results.push({
+                    return {
                         localId: pbi.localId,
                         adoId: created.id,
                         title: created.title,
                         url: created.url,
+                    };
+                },
+            );
+            localToAdo.set(pbi.localId, entry.adoId);
+            createdPbis.push(entry);
+        }
+
+        // Wire predecessor dependencies in ADO (one journaled step per edge)
+        for (const pbi of ordered) {
+            const dependentAdoId = localToAdo.get(pbi.localId);
+            if (!dependentAdoId) continue;
+            for (const dep of pbi.dependsOn) {
+                const prereqAdoId = localToAdo.get(dep.id);
+                if (prereqAdoId) {
+                    await ctx.step(`wire-ado-dep-${pbi.localId}-${dep.id}`, async () => {
+                        await addWorkItemDependencyFn(config, dependentAdoId, prereqAdoId, deps.runner);
+                        return true;
                     });
                 }
+            }
+        }
 
-                // Wire predecessor dependencies in ADO
-                for (const pbi of ordered) {
-                    const dependentAdoId = localToAdo.get(pbi.localId);
-                    if (!dependentAdoId) continue;
-                    for (const dep of pbi.dependsOn) {
-                        const prereqAdoId = localToAdo.get(dep.id);
-                        if (prereqAdoId) {
-                            await addWorkItemDependencyFn(config, dependentAdoId, prereqAdoId, deps.runner);
-                        }
-                    }
-                }
-
-                // Post clean human-readable summary comment on parent Feature
-                const listText = results.map((r) => `${r.localId}: #${r.adoId} (${r.title})`).join("; ");
-                await postFeatureStatusNoteFn(
-                    config,
-                    input.featureId!,
-                    {
-                        comment: `Software Factory v2 created ${results.length} child PBI(s): ${listText}`,
-                        addTag: "software-factory",
-                    },
-                    deps.runner,
-                );
-
-                return results;
-            },
-        );
+        // Post clean human-readable summary comment on parent Feature
+        await ctx.step("note-feature-backlog", async () => {
+            const listText = createdPbis.map((r) => `${r.localId}: #${r.adoId} (${r.title})`).join("; ");
+            await postFeatureStatusNoteFn(
+                config,
+                input.featureId!,
+                {
+                    comment: `Software Factory v2 created ${createdPbis.length} child PBI(s): ${listText}`,
+                    addTag: "software-factory",
+                },
+                deps.runner,
+            );
+            return true;
+        });
 
         const summary = `Created ${createdPbis.length} ADO child PBI(s) under AB#${input.featureId}: ${createdPbis.map((p) => `#${p.adoId}`).join(", ")}.`;
         tracker.update({ status: "completed", summary, metrics: planMetrics });

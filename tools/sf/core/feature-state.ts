@@ -67,6 +67,7 @@ export interface FeatureLiveState {
     children: ChildPbiState[];
     readyPbis: ChildPbiState[];
     openCodePrs: LinkedPrInfo[];
+    resolvedExternalPredecessors?: Record<number, boolean>;
     nextCommand: string;
     summary: string;
 }
@@ -152,7 +153,8 @@ function isDesignDocPr(pr: LinkedPrInfo): boolean {
 
 function isPrOpen(state: string): boolean {
     const s = state.trim().toLowerCase();
-    return s === "open" || s === "active";
+    // Treat unreadable/unknown PR states as still in-flight (fail closed) until a terminal state is verified.
+    return s === "open" || s === "active" || s === "unknown" || s === "";
 }
 
 function isPrMerged(state: string): boolean {
@@ -268,6 +270,10 @@ export function deriveFeatureState(params: {
         summary = `Remaining PBIs have unresolved predecessors; inspect AB#${firstOpen.id}.`;
     }
 
+    const resolvedExternalPredecessors = params.externalPredecessorDoneById && params.externalPredecessorDoneById.size > 0
+        ? Object.fromEntries(params.externalPredecessorDoneById.entries())
+        : undefined;
+
     return {
         featureId: feature.id,
         title: feature.title,
@@ -286,6 +292,7 @@ export function deriveFeatureState(params: {
         children,
         readyPbis,
         openCodePrs,
+        ...(resolvedExternalPredecessors ? { resolvedExternalPredecessors } : {}),
         nextCommand,
         summary,
     };
@@ -585,12 +592,16 @@ export async function inspectFeaturesBatchLive(
         ? await fetchWorkItemsBatchRest(config, allChildIds, restContext)
         : new Map<number, AdoWorkItem>();
 
-    // Resolve any external predecessors (work items belonging to another Feature) in one extra batch call;
-    // unreadable/missing IDs remain absent so deriveFeatureState fails closed.
+    // Seed predecessor completion states from ALL child items loaded in this batch (so cross-Feature
+    // predecessors between two batched Features are visible to each Feature's deriveFeatureState),
+    // then batch-fetch any remaining external predecessors outside the batch.
+    const externalPredecessorDoneById = new Map<number, boolean>();
+    for (const [id, wi] of childMap.entries()) {
+        externalPredecessorDoneById.set(id, isWorkItemDone(wi.state));
+    }
     const externalPredIds = [...new Set(
         [...childMap.values()].flatMap((w) => w.predecessorIds).filter((pid) => !childMap.has(pid)),
     )];
-    const externalPredecessorDoneById = new Map<number, boolean>();
     if (externalPredIds.length > 0) {
         try {
             const extMap = await fetchWorkItemsBatchRest(config, externalPredIds, restContext);

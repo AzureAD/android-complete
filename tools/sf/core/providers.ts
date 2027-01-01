@@ -1195,38 +1195,42 @@ export async function fetchPrSnapshot(
         url: c.detailsUrl,
     }));
 
-    // Fetch unresolved inline review threads via GraphQL
+    // Fetch ALL unresolved inline review threads via paginated GraphQL (fail closed on error or truncation)
     const [owner, repoName] = parsed.slug.split("/");
-    const gqlQuery = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50){nodes{id isResolved path line comments(last:5){nodes{author{login} body updatedAt}}}}}}}`;
-    const gqlRes = await runner(
-        "gh",
-        [
+    const gqlQuery = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50,after:$cursor){pageInfo{hasNextPage endCursor} nodes{id isResolved path line comments(last:5){nodes{author{login} body updatedAt}}}}}}}`;
+
+    const unresolvedThreads: PrReviewThread[] = [];
+    const MAX_THREAD_PAGES = 20;
+    let cursor: string | null = null;
+    let hasMorePages = true;
+
+    for (let page = 0; page < MAX_THREAD_PAGES && hasMorePages; page++) {
+        const gqlArgs = [
             "api", "graphql",
             "--hostname", parsed.hostname,
             "-f", `query=${gqlQuery}`,
             "-F", `owner=${owner}`,
             "-F", `name=${repoName}`,
             "-F", `number=${parsed.prNumber}`,
-        ],
-        { env: ghEnv, timeoutMs: 30_000 },
-    );
+        ];
+        if (cursor) {
+            gqlArgs.push("-F", `cursor=${cursor}`);
+        }
+        const gqlRes = await runner("gh", gqlArgs, { env: ghEnv, timeoutMs: 30_000 });
 
-    // Fail closed when GraphQL review-thread lookup fails so unread review comments
-    // are never reported as zero unresolved threads on an approved PR.
-    if (gqlRes.exitCode !== 0 || !gqlRes.stdout.trim()) {
-        throw new Error(
-            `Failed to fetch GitHub PR #${parsed.prNumber} review threads (exit ${gqlRes.exitCode}): ${(gqlRes.stderr || "empty GraphQL response").slice(0, 300)}`,
-        );
-    }
+        if (gqlRes.exitCode !== 0 || !gqlRes.stdout.trim()) {
+            throw new Error(
+                `Failed to fetch GitHub PR #${parsed.prNumber} review threads (exit ${gqlRes.exitCode}): ${(gqlRes.stderr || "empty GraphQL response").slice(0, 300)}`,
+            );
+        }
 
-    const unresolvedThreads: PrReviewThread[] = [];
-    {
         const gql = JSON.parse(gqlRes.stdout) as {
             errors?: Array<{ message?: string }>;
             data?: {
                 repository?: {
                     pullRequest?: {
                         reviewThreads?: {
+                            pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
                             nodes?: Array<{
                                 id: string;
                                 isResolved: boolean;
@@ -1244,10 +1248,11 @@ export async function fetchPrSnapshot(
                 `GitHub GraphQL review-thread query failed for PR #${parsed.prNumber}: ${gql.errors.map((e) => e.message || "error").join("; ")}`,
             );
         }
-        if (!gql.data?.repository?.pullRequest?.reviewThreads) {
+        const conn = gql.data?.repository?.pullRequest?.reviewThreads;
+        if (!conn) {
             throw new Error(`Incomplete GraphQL review-thread payload for PR #${parsed.prNumber}.`);
         }
-        for (const node of gql.data.repository.pullRequest.reviewThreads.nodes ?? []) {
+        for (const node of conn.nodes ?? []) {
             if (node.isResolved) continue;
             const nodes = node.comments?.nodes ?? [];
             const first = nodes[0];
@@ -1265,6 +1270,16 @@ export async function fetchPrSnapshot(
                 isResolved: false,
             });
         }
+
+        hasMorePages = Boolean(conn.pageInfo?.hasNextPage);
+        cursor = conn.pageInfo?.endCursor ?? null;
+        if (hasMorePages && !cursor) {
+            throw new Error(`GitHub review-thread pagination for PR #${parsed.prNumber} reported hasNextPage without endCursor.`);
+        }
+    }
+
+    if (hasMorePages) {
+        throw new Error(`GitHub PR #${parsed.prNumber} exceeded ${MAX_THREAD_PAGES} review-thread pages; refusing truncated snapshot.`);
     }
 
     const latestReviewByUser = new Map<string, string>();
@@ -1436,7 +1451,7 @@ export async function retargetPr(
     if (editRes.exitCode !== 0) return false;
 
     if (options.markReady) {
-        await runner(
+        const readyRes = await runner(
             "gh",
             [
                 "pr", "ready", String(parsed.prNumber),
@@ -1444,6 +1459,7 @@ export async function retargetPr(
             ],
             { env: ghEnv, timeoutMs: 30_000 },
         );
+        return readyRes.exitCode === 0;
     }
     return true;
 }

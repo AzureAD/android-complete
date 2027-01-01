@@ -15,7 +15,7 @@ import {
     Loader2,
     Sparkles,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { openExternalUrl, openPathInVsCode, revealLocalPath } from "../api";
 import { Badge, CopyButton, EmptyState, StatusBadge, VerdictBadge } from "../components/Badges";
 import { DiffViewer } from "../components/DiffViewer";
@@ -161,13 +161,24 @@ export function RunExplorer({
         setSubTab(defaultTab);
     }, [run.id, defaultTab]);
 
-    const hasTranscript = Boolean(transcript && transcript.runId === run.id);
+    const selectedAgentIdRef = useRef<string | null>(null);
+    selectedAgentIdRef.current = transcript && transcript.runId === run.id ? transcript.selectedAgentId : null;
 
+    // Fetch transcript when opening the tab AND whenever run updates arrive (SSE/refresh),
+    // preserving the selected specialist without triggering infinite effect loops.
     useEffect(() => {
-        if (subTab === "transcripts" && !hasTranscript) {
-            onEnsureTranscript(run.id);
-        }
-    }, [subTab, run.id, hasTranscript, onEnsureTranscript]);
+        if (subTab !== "transcripts") return;
+        onEnsureTranscript(run.id, selectedAgentIdRef.current);
+    }, [subTab, run.id, run.updatedAt, run.status, onEnsureTranscript]);
+
+    // While viewing an actively running workflow's transcripts, poll every 4s for live specialist output.
+    useEffect(() => {
+        if (subTab !== "transcripts" || run.status !== "running") return;
+        const timer = window.setInterval(() => {
+            onEnsureTranscript(run.id, selectedAgentIdRef.current);
+        }, 4000);
+        return () => window.clearInterval(timer);
+    }, [subTab, run.id, run.status, onEnsureTranscript]);
 
     if (loadingDetail && !detail) {
         return (

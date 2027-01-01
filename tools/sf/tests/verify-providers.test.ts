@@ -640,6 +640,61 @@ describe("providers helpers", () => {
                 /review threads \(HTTP 503\)/i,
             );
 
+            // GitHub GraphQL review-thread pagination: must fetch page 2 so thread #51+ is never missed!
+            let gqlPageCalls = 0;
+            const ghPaginated = await fetchPrSnapshot(
+                config,
+                "https://github.com/AzureAD/microsoft-authentication-library-common-for-android/pull/3399",
+                async (_cmd, args) => {
+                    if (args[0] === "pr" && args[1] === "view") {
+                        return {
+                            stdout: JSON.stringify({
+                                title: "Paginated PR", state: "OPEN", isDraft: false,
+                                headRefName: "a", headRefOid: "sha", baseRefName: "dev",
+                                mergeable: "MERGEABLE", reviewDecision: "APPROVED", statusCheckRollup: [], files: [],
+                            }),
+                            stderr: "", exitCode: 0, timedOut: false, durationMs: 5,
+                        };
+                    }
+                    gqlPageCalls++;
+                    if (gqlPageCalls === 1) {
+                        return {
+                            stdout: JSON.stringify({
+                                data: {
+                                    repository: {
+                                        pullRequest: {
+                                            reviewThreads: {
+                                                pageInfo: { hasNextPage: true, endCursor: "cursor-p1" },
+                                                nodes: [{ id: "PRRT_resolved_1", isResolved: true, path: "A.kt", line: 1, comments: { nodes: [{ author: { login: "alice" }, body: "old" }] } }],
+                                            },
+                                        },
+                                    },
+                                },
+                            }),
+                            stderr: "", exitCode: 0, timedOut: false, durationMs: 5,
+                        };
+                    }
+                    assert.ok(args.includes("cursor=cursor-p1"));
+                    return {
+                        stdout: JSON.stringify({
+                            data: {
+                                repository: {
+                                    pullRequest: {
+                                        reviewThreads: {
+                                            pageInfo: { hasNextPage: false, endCursor: null },
+                                            nodes: [{ id: "PRRT_page2_51", isResolved: false, path: "B.kt", line: 9, comments: { nodes: [{ author: { login: "bob" }, body: "Please fix null check" }] } }],
+                                        },
+                                    },
+                                },
+                            },
+                        }),
+                        stderr: "", exitCode: 0, timedOut: false, durationMs: 5,
+                    };
+                },
+            );
+            assert.equal(gqlPageCalls, 2);
+            assert.deepEqual(ghPaginated.unresolvedThreads.map((t) => t.id), ["PRRT_page2_51"]);
+
             // Fail closed when GitHub GraphQL review-thread read fails
             await assert.rejects(
                 () =>

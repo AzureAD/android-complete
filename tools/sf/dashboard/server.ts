@@ -129,10 +129,16 @@ function readPublicAsset(relPath: string): { content: Buffer; contentType: strin
     return readFromDir(FALLBACK_PUBLIC_DIR, relPath);
 }
 
+function isAllowedLoopbackHost(req: http.IncomingMessage): boolean {
+    const rawHost = req.headers.host;
+    if (!rawHost) return false;
+    return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(rawHost.trim());
+}
+
 function isAllowedLoopbackOrigin(req: http.IncomingMessage): boolean {
     const origin = req.headers.origin;
     if (!origin) return true; // Same-origin/CLI/curl requests omit Origin
-    return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+    return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(origin);
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -997,6 +1003,10 @@ export async function startDashboardServer(
 
     const server = http.createServer(async (req, res) => {
         try {
+            if (!isAllowedLoopbackHost(req) || !isAllowedLoopbackOrigin(req)) {
+                sendJson(res, 403, { error: "Forbidden host or cross-origin request." });
+                return;
+            }
             const method = req.method ?? "GET";
             const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
             const pathname = parsedUrl.pathname;

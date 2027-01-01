@@ -154,7 +154,13 @@ export interface RestackPrResult {
 
 function isOpenPrState(state: string): boolean {
     const s = (state || "").trim().toLowerCase();
-    return s === "open" || s === "active";
+    // Keep unreadable/unknown PR states in-flight (fail closed) until a terminal state is verified.
+    return s === "open" || s === "active" || s === "unknown" || s === "";
+}
+
+function isMergedPrState(state: string): boolean {
+    const s = (state || "").trim().toLowerCase();
+    return s === "merged" || s === "completed";
 }
 
 function isPremortemTitle(title: string): boolean {
@@ -350,21 +356,7 @@ export function planFeatureStack(
         if (!info.baseBranch || info.baseBranch.toLowerCase() === repo.baseBranch.toLowerCase()) continue;
 
         const parentOpen = openPrByHeadBranch.get(`${repo.alias}::${info.baseBranch}`);
-        if (!parentOpen) {
-            // Parent PR is no longer open (merged!) -> rebase onto origin/<repo.baseBranch>, retarget & undraft!
-            restackCandidates.push({
-                kind: "needs-restack-to-default",
-                prUrl: info.pr.url,
-                prNumber: info.pr.prNumber,
-                pbiId: child.id,
-                repo: repo.alias,
-                headBranch: info.headBranch,
-                oldBaseBranch: info.baseBranch,
-                newBaseBranch: repo.baseBranch,
-                markReady: true,
-                reason: `Parent branch \`${info.baseBranch}\` merged; rebase PR !${info.pr.prNumber} onto \`${repo.baseBranch}\`, retarget, and mark ready for review.`,
-            });
-        } else {
+        if (parentOpen) {
             restackCandidates.push({
                 kind: "sync-with-open-parent",
                 prUrl: info.pr.url,
@@ -378,16 +370,61 @@ export function planFeatureStack(
                 markReady: false,
                 reason: `Stacked on open PR !${parentOpen.pr.prNumber} (\`${info.baseBranch}\`); available for on-demand /sf ${feature.featureId} restack.`,
             });
+            continue;
+        }
+
+        // Only recommend automatic rebase + retarget to default base when a KNOWN immediate same-repo
+        // predecessor PBI has a CONFIRMED merged PR matching `info.baseBranch`. Never force-push/retarget
+        // PRs targeting release branches, external branches, or abandoned parent PRs!
+        const confirmedMergedParent = (immediateParents.get(child.id) ?? [])
+            .map((pid) => childById.get(pid))
+            .filter((p): p is ChildPbiState => Boolean(p && p.repository?.toLowerCase() === repo.alias.toLowerCase()))
+            .some((pred) =>
+                pred.linkedPrs.some((p) => {
+                    if (!isMergedPrState(p.state)) return false;
+                    const snap = liveSnapshotsByUrl.get(p.url);
+                    const predHead = (snap?.headBranch || p.headBranch || "").toLowerCase();
+                    return Boolean(predHead) && predHead === info.baseBranch.toLowerCase();
+                }),
+            );
+        if (confirmedMergedParent) {
+            restackCandidates.push({
+                kind: "needs-restack-to-default",
+                prUrl: info.pr.url,
+                prNumber: info.pr.prNumber,
+                pbiId: child.id,
+                repo: repo.alias,
+                headBranch: info.headBranch,
+                oldBaseBranch: info.baseBranch,
+                newBaseBranch: repo.baseBranch,
+                markReady: true,
+                reason: `Confirmed parent branch \`${info.baseBranch}\` merged; rebase PR !${info.pr.prNumber} onto \`${repo.baseBranch}\`, retarget, and mark ready for review.`,
+            });
         }
     }
 
     // 2. Determine which non-done PBIs without an open PR can start right now (root or stacked).
+    const externalDoneMap = feature.resolvedExternalPredecessors ?? {};
     for (const child of feature.children) {
         if (child.isDone) continue;
         if (openPrForChild(child)) continue;
 
         const repo = resolveRepoForPrOrPbi(config, child.repository);
-        const unresolvedPreds = (immediateParents.get(child.id) ?? [])
+        const rawImmediate = immediateParents.get(child.id) ?? [];
+        // Preserve external predecessors (not in this Feature's children) fail-closed!
+        const unresolvedExternalIds = rawImmediate.filter(
+            (pid) => !childById.has(pid) && externalDoneMap[pid] !== true,
+        );
+        if (unresolvedExternalIds.length > 0) {
+            blockedPbis.push({
+                pbiId: child.id,
+                pbiTitle: child.title,
+                repository: child.repository,
+                reason: `External predecessor(s) ${unresolvedExternalIds.map((id) => `AB#${id}`).join(", ")} are unfinished or unreadable; waiting for upstream completion.`,
+            });
+            continue;
+        }
+        const unresolvedPreds = rawImmediate
             .map((pid) => childById.get(pid))
             .filter((p): p is ChildPbiState => Boolean(p && !p.isDone));
 

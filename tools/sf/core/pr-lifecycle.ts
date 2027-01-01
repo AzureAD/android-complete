@@ -203,7 +203,9 @@ function isCheckFailed(c: PrCheckStatus): boolean {
         conc === "broken" ||
         conc === "cancelled" ||
         conc === "canceled" ||
-        conc === "timed_out"
+        conc === "timed_out" ||
+        conc === "action_required" ||
+        conc === "startup_failure"
     );
 }
 

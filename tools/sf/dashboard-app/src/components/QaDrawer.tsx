@@ -19,7 +19,7 @@ interface QaDrawerProps {
     error: string;
     onClose: () => void;
     onClearPinned: () => void;
-    onAsk: (question: string) => Promise<void>;
+    onAsk: (question: string) => Promise<boolean>;
     onReset: () => Promise<void>;
     onToast: (msg: string) => void;
 }
@@ -74,20 +74,22 @@ export function QaDrawer({
         }
     }, [entries.length, open]);
 
+    const hasRunning = entries.some((e) => e.status === "running");
+
     const handleSubmit = async (e?: FormEvent) => {
         e?.preventDefault();
         const q = question.trim();
-        if (!q || submitting) return;
+        if (!q || submitting || hasRunning) return;
         setSubmitting(true);
-        setQuestion("");
         try {
-            await onAsk(q);
+            const accepted = await onAsk(q);
+            if (accepted) {
+                setQuestion("");
+            }
         } finally {
             setSubmitting(false);
         }
     };
-
-    const hasPending = entries.some((e) => e.status === "running");
 
     if (!open) return null;
 
@@ -154,8 +156,9 @@ export function QaDrawer({
                                 <button
                                     key={prompt}
                                     type="button"
+                                    disabled={submitting || hasRunning}
                                     onClick={() => void onAsk(prompt)}
-                                    className="block w-full rounded-xl border border-white/[0.09] bg-white/[0.03] px-3.5 py-2.5 text-left text-[13.5px] text-slate-200 transition hover:border-indigo-400/45 hover:bg-indigo-500/12 hover:text-white cursor-pointer"
+                                    className="block w-full rounded-xl border border-white/[0.09] bg-white/[0.03] px-3.5 py-2.5 text-left text-[13.5px] text-slate-200 transition hover:border-indigo-400/45 hover:bg-indigo-500/12 hover:text-white disabled:opacity-50 cursor-pointer"
                                 >
                                     {prompt}
                                 </button>
@@ -242,12 +245,12 @@ export function QaDrawer({
                                 void handleSubmit();
                             }
                         }}
-                        placeholder={hasPending ? "Wait for current answer or type next..." : "Ask about this scope... (Enter to send)"}
+                        placeholder={hasRunning ? "Copilot is answering the current question..." : "Ask about this scope... (Enter to send)"}
                         className="min-h-[48px] max-h-36 flex-1 resize-none rounded-xl border border-white/12 bg-[#111520] px-3.5 py-2.5 text-[13.5px] text-slate-100 placeholder:text-slate-400 focus:border-indigo-400/55 focus:outline-none"
                     />
                     <button
                         type="submit"
-                        disabled={!question.trim() || submitting}
+                        disabled={!question.trim() || submitting || hasRunning}
                         className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl bg-indigo-500 text-white shadow-[0_0_20px_rgba(99,102,241,0.35)] transition hover:bg-indigo-400 disabled:opacity-40 cursor-pointer"
                         aria-label="Send question"
                     >

@@ -498,8 +498,12 @@ export function App() {
     const handleRefreshAll = useCallback(() => {
         void loadLocalWorkspace();
         void loadTeamFeatures({ refresh: true });
+        if (selectedRunId) {
+            void ensureRunLoaded(selectedRunId);
+            void ensureTranscriptLoaded(selectedRunId, transcriptByRun[selectedRunId]?.selectedAgentId);
+        }
         showToast("Refreshing live ADO & workspace state");
-    }, [loadLocalWorkspace, loadTeamFeatures, showToast]);
+    }, [loadLocalWorkspace, loadTeamFeatures, selectedRunId, ensureRunLoaded, ensureTranscriptLoaded, transcriptByRun, showToast]);
 
     const handlePinFeature = useCallback(
         async (featureId: number) => {
@@ -535,7 +539,7 @@ export function App() {
     }, []);
 
     const handleAskQa = useCallback(
-        async (question: string) => {
+        async (question: string): Promise<boolean> => {
             setQaError("");
             try {
                 const res = await askQa({
@@ -547,8 +551,10 @@ export function App() {
                 });
                 setQaEntries(res.entries);
                 setQaPinned(null);
+                return true;
             } catch (err) {
                 setQaError(err instanceof Error ? err.message : String(err));
+                return false;
             }
         },
         [qaScope, qaPinned],

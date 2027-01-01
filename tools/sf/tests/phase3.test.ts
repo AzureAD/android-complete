@@ -26,7 +26,7 @@ import {
     startDashboardServer,
     type EnrichedRunSummary,
 } from "../dashboard/server.ts";
-import { renderMarkdown } from "../dashboard-app/src/utils/markdown.ts";
+import { parseUnifiedDiff, renderMarkdown } from "../dashboard-app/src/utils/markdown.ts";
 
 describe("ado-rest fast client", () => {
     it("fetches batched work items, WIQL tagged features, and PR metadata over direct REST", async () => {
@@ -758,7 +758,23 @@ describe("Team Dashboard server", () => {
         assert.match(html, /const x = 1;/);
         assert.match(html, /val y = 2/);
 
-        // Background fast=1 refresh rejection must be caught cleanly while preserving stale cache
+        // parseUnifiedDiff must treat +++counter; / ---counter; inside hunks as real adds/dels, NOT metadata!
+        const parsedDiff = parseUnifiedDiff(
+            "diff --git a/Counter.kt b/Counter.kt\n" +
+            "--- a/Counter.kt\n" +
+            "+++ b/Counter.kt\n" +
+            "@@ -1,2 +1,2 @@\n" +
+            "---counter;\n" +
+            "+++counter;\n",
+        );
+        assert.equal(parsedDiff.length, 1);
+        assert.equal(parsedDiff[0].additions, 1);
+        assert.equal(parsedDiff[0].deletions, 1);
+        assert.ok(parsedDiff[0].lines.some((l) => l.kind === "add" && l.text === "+++counter;"));
+        assert.ok(parsedDiff[0].lines.some((l) => l.kind === "del" && l.text === "---counter;"));
+
+        // Background fast=1 refresh rejection must be caught cleanly while preserving stale cache,
+        // and non-loopback Host headers must be rejected with 403 (DNS-rebinding protection).
         const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-bg-err-"));
         const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
         const staleFeature: FeatureLiveState = {
@@ -778,6 +794,21 @@ describe("Team Dashboard server", () => {
             },
         );
         try {
+            // DNS-rebinding Host header test via node:http (fetch disallows overriding Host)
+            const httpMod = await import("node:http");
+            const rebindStatus = await new Promise<number>((resolve, reject) => {
+                const req = httpMod.request(
+                    { host: "127.0.0.1", port: handle.port, path: "/api/health", headers: { Host: "evil.attacker.com" } },
+                    (resp) => {
+                        resp.resume();
+                        resolve(resp.statusCode ?? 0);
+                    },
+                );
+                req.on("error", reject);
+                req.end();
+            });
+            assert.equal(rebindStatus, 403);
+
             const res = (await (await fetch(`${handle.url}/api/features?fast=1`)).json()) as { features: FeatureLiveState[] };
             assert.equal(res.features.length, 1);
             await new Promise((r) => setTimeout(r, 60));

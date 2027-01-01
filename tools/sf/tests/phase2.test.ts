@@ -212,6 +212,22 @@ describe("deriveFeatureState (zero-lock teammate handoff)", () => {
         });
         assert.equal(unblocked.readyPbis.length, 1);
         assert.equal(unblocked.children[0].isReady, true);
+
+        // Unknown PR state stays in-flight (never allows duplicate implementation or premature completion)
+        const unknownPrState = deriveFeatureState({
+            feature,
+            designPrs: [],
+            children: [{
+                workItem: makeWi({ id: 3859764, title: "Has unknown PR" }),
+                linkedPrs: [
+                    { url: "https://github.com/a/b/pull/1", prNumber: 1, repoSlug: "a/b", state: "completed", isDraft: false, title: "Old" },
+                    { url: "https://github.com/a/b/pull/2", prNumber: 2, repoSlug: "a/b", state: "unknown", isDraft: false, title: "Unreadable" },
+                ],
+            }],
+        });
+        assert.equal(unknownPrState.children[0].isDone, false);
+        assert.equal(unknownPrState.children[0].isReady, false);
+        assert.equal(unknownPrState.stage, "watching-prs");
     });
 });
 

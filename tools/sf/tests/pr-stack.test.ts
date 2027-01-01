@@ -153,6 +153,63 @@ describe("Stacked PRs: DAG planning, squash-merge rebase, retargeting, and Autop
             assert.equal(plan.restackCandidates.length, 1);
             assert.equal(plan.restackCandidates[0].kind, "sync-with-open-parent");
             assert.equal(plan.restackCandidates[0].prNumber, 18495000);
+
+            // Safety checks:
+            // (a) PR targeting an unrelated release branch or abandoned parent MUST NOT trigger needs-restack-to-default!
+            // (b) PBI depending on an unfinished external predecessor in another Feature MUST stay blocked (never root!).
+            const guardedFeature = deriveFeatureState({
+                feature: makeWi({ id: 3774179, type: "Feature", title: "Release Guard", parentId: null }),
+                designPrs: [],
+                children: [
+                    {
+                        workItem: makeWi({ id: 3860100, title: "Abandoned parent", state: "Active" }),
+                        linkedPrs: [{
+                            url: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18496001",
+                            prNumber: 18496001,
+                            repoSlug: "msazure/One/AD-MFA-phonefactor-phoneApp-android",
+                            state: "abandoned",
+                            isDraft: false,
+                            title: "Abandoned",
+                            headBranch: "sf/pbi-3860100",
+                            baseBranch: "working",
+                        }],
+                    },
+                    {
+                        workItem: makeWi({ id: 3860101, title: "Child on abandoned parent", predecessorIds: [3860100] }),
+                        linkedPrs: [{
+                            url: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18496002",
+                            prNumber: 18496002,
+                            repoSlug: "msazure/One/AD-MFA-phonefactor-phoneApp-android",
+                            state: "active",
+                            isDraft: true,
+                            title: "Child",
+                            headBranch: "sf/pbi-3860101",
+                            baseBranch: "sf/pbi-3860100",
+                        }],
+                    },
+                    {
+                        workItem: makeWi({ id: 3860102, title: "Hotfix on release branch" }),
+                        linkedPrs: [{
+                            url: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18496003",
+                            prNumber: 18496003,
+                            repoSlug: "msazure/One/AD-MFA-phonefactor-phoneApp-android",
+                            state: "active",
+                            isDraft: false,
+                            title: "Release Hotfix",
+                            headBranch: "sf/hotfix",
+                            baseBranch: "releases/2026-12",
+                        }],
+                    },
+                    {
+                        workItem: makeWi({ id: 3860103, title: "Blocked on external feature item", predecessorIds: [888888] }),
+                        linkedPrs: [],
+                    },
+                ],
+            });
+            const guardedPlan = planFeatureStack(guardedFeature, config);
+            assert.equal(guardedPlan.restackCandidates.filter((c) => c.kind === "needs-restack-to-default").length, 0);
+            assert.equal(guardedPlan.stackReadyPbis.some((p) => p.pbiId === 3860103), false);
+            assert.ok(guardedPlan.blockedPbis.some((b) => b.pbiId === 3860103 && /External predecessor/i.test(b.reason)));
         } finally {
             rmSync(tmp, { recursive: true, force: true });
         }
@@ -304,6 +361,21 @@ describe("Stacked PRs: DAG planning, squash-merge rebase, retargeting, and Autop
             assert.equal(ghOk, true);
             assert.ok(ghCalls.some((a) => a[0] === "pr" && a[1] === "edit" && a.includes("--base") && a.includes("dev")));
             assert.ok(ghCalls.some((a) => a[0] === "pr" && a[1] === "ready"));
+
+            // Failed `gh pr ready` must propagate false instead of reporting markedReady=true!
+            const ghReadyFail = await retargetPr(
+                config,
+                parsePrUrl("https://github.com/AzureAD/microsoft-authentication-library-common-for-android/pull/3400"),
+                { targetBranch: "dev", markReady: true },
+                async (_cmd, args) => ({
+                    stdout: "",
+                    stderr: args[1] === "ready" ? "permission denied" : "",
+                    exitCode: args[1] === "ready" ? 1 : 0,
+                    timedOut: false,
+                    durationMs: 5,
+                }),
+            );
+            assert.equal(ghReadyFail, false);
         } finally {
             rmSync(tmp, { recursive: true, force: true });
         }

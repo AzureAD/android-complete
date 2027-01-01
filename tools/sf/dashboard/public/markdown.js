@@ -152,13 +152,19 @@ export function renderUnifiedDiff(patchText) {
         let newLn = 0;
         const rows = [];
 
+        let inHunk = false;
         for (let i = 1; i < lines.length; i++) {
             const l = lines[i];
-            if (l.startsWith("+++") || l.startsWith("---") || l.startsWith("index ") || l.startsWith("new file") || l.startsWith("deleted file")) continue;
             if (l.startsWith("@@")) {
+                inHunk = true;
                 const hm = l.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
                 if (hm) { oldLn = Number(hm[1]); newLn = Number(hm[2]); }
                 rows.push(`<tr class="diff-tr-hunk"><td class="diff-ln">…</td><td class="diff-ln">…</td><td>${esc(l)}</td></tr>`);
+            } else if (
+                !inHunk &&
+                (l.startsWith("+++") || l.startsWith("---") || l.startsWith("index ") || l.startsWith("new file") || l.startsWith("deleted file"))
+            ) {
+                continue;
             } else if (l.startsWith("+")) {
                 adds++; totalAdds++;
                 rows.push(`<tr class="diff-tr-add"><td class="diff-ln"></td><td class="diff-ln">${newLn++}</td><td>${esc(l)}</td></tr>`);

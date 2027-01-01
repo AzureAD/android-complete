@@ -129,6 +129,23 @@ describe("PR lifecycle state machine & Feature Autopilot pulse", () => {
         assert.equal(lcApproved.phase, "approved-ready-to-merge");
         assert.equal(lcApproved.readyToMerge, true);
 
+        // GitHub action_required & startup_failure conclusions MUST block merge readiness!
+        for (const blockingConc of ["action_required", "startup_failure"]) {
+            const lcBlocking = derivePrLifecycle(
+                makePrSnap({
+                    checks: [{ name: "Security Gate", status: "COMPLETED", conclusion: blockingConc }],
+                    approval: {
+                        decision: "approved",
+                        approvedBy: ["Siddhi Jain"],
+                        changesRequestedBy: [],
+                        requiredApprovalsMet: true,
+                    },
+                }),
+            );
+            assert.equal(lcBlocking.phase, "ci-failed", `Expected ci-failed for ${blockingConc}`);
+            assert.equal(lcBlocking.readyToMerge, false);
+        }
+
         // Draft PR with approval still waits (not ready to merge while draft)
         const lcDraftApproved = derivePrLifecycle(
             makePrSnap({
