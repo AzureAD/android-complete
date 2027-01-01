@@ -19,12 +19,14 @@ import { decodeAdoPrArtifactLink, inspectFeaturesBatchLive, type FeatureLiveStat
 import { parsePrUrl } from "../core/providers.ts";
 import { RunStore } from "../core/store.ts";
 import {
+    computeWorkspaceAnalytics,
     groupRunsIntoFeatures,
     normalizeFeatureTitle,
     readSafeRunArtifact,
     startDashboardServer,
     type EnrichedRunSummary,
 } from "../dashboard/server.ts";
+import { renderMarkdown } from "../dashboard-app/src/utils/markdown.ts";
 
 describe("ado-rest fast client", () => {
     it("fetches batched work items, WIQL tagged features, and PR metadata over direct REST", async () => {
@@ -736,6 +738,52 @@ describe("Team Dashboard server", () => {
             const persisted = store.getRun("zombie-run-1");
             assert.equal(persisted?.status, "failed");
             assert.ok(persisted?.finishedAt);
+        } finally {
+            await handle.close();
+            store.close();
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    it("counts only 1-round GO runs in firstPassRatePct, handles fast=1 refresh errors safely, and renders 4-backtick / metadata fences without hanging", async () => {
+        const store = new RunStore(":memory:");
+        store.upsertRun({ id: "r-go", workflow: "sf-code", status: "completed", metrics: { reviewRounds: 1, verdict: "GO" } });
+        store.upsertRun({ id: "r-revise", workflow: "sf-code", status: "completed", metrics: { reviewRounds: 1, verdict: "REVISE" } });
+        const analytics = computeWorkspaceAnalytics(store.listRuns({ limit: 10 }));
+        const codeStage = analytics.stages.find((s) => s.workflow === "sf-code");
+        assert.equal(codeStage?.firstPassRatePct, 50);
+
+        // 4-backtick fences and metadata fences must render cleanly without infinite loops
+        const html = renderMarkdown("````ts title=\"demo.ts\"\nconst x = 1;\n````\n\n```kotlin linenums\nval y = 2\n```\n");
+        assert.match(html, /const x = 1;/);
+        assert.match(html, /val y = 2/);
+
+        // Background fast=1 refresh rejection must be caught cleanly while preserving stale cache
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-bg-err-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+        const staleFeature: FeatureLiveState = {
+            featureId: 2001, title: "Cached Feature", state: "Active", description: "", acceptanceCriteria: "",
+            adoUrl: "https://dev.azure.com/IdentityDivision/Engineering/_workitems/edit/2001",
+            areaPath: "Engineering\\Auth Client", iterationPath: "", assignedTo: null, tags: ["software-factory"],
+            stage: "needs-design", designPrs: [], children: [], readyPbis: [], openCodePrs: [],
+            nextCommand: "/sf-design featureId:2001", summary: "Cached",
+        };
+        store.saveCachedFeatures([staleFeature], new Set([2001]));
+        const handle = await startDashboardServer(
+            { port: 0, host: "127.0.0.1" },
+            {
+                config,
+                store,
+                listTaggedFeatureIdsFn: async () => { throw new Error("Simulated ADO 503"); },
+            },
+        );
+        try {
+            const res = (await (await fetch(`${handle.url}/api/features?fast=1`)).json()) as { features: FeatureLiveState[] };
+            assert.equal(res.features.length, 1);
+            await new Promise((r) => setTimeout(r, 60));
+            // Server stays alive and serves stale cached feature after background error
+            const res2 = (await (await fetch(`${handle.url}/api/features?fast=1`)).json()) as { features: FeatureLiveState[] };
+            assert.equal(res2.features.length, 1);
         } finally {
             await handle.close();
             store.close();

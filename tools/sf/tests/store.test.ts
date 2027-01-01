@@ -62,4 +62,20 @@ describe("RunStore", () => {
             rmSync(tmp, { recursive: true, force: true });
         }
     });
+
+    it("returns the newest bounded QA messages in chronological order", () => {
+        const store = new RunStore(":memory:");
+        try {
+            for (let i = 1; i <= 5; i++) {
+                store.createQaMessage({ id: `qa-${i}`, scopeKey: "feature:1", question: `Question ${i}` });
+            }
+            const latestTwo = store.listQaMessages("feature:1", 2);
+            assert.deepEqual(
+                latestTwo.map((m) => m.id),
+                ["qa-4", "qa-5"],
+            );
+        } finally {
+            store.close();
+        }
+    });
 });

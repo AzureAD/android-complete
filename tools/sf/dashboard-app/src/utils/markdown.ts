@@ -68,17 +68,22 @@ export function renderMarkdownWithToc(md: string): { html: string; headings: Toc
     const headings: TocHeading[] = [];
     const seenSlugs = new Map<string, number>();
 
+    const CODE_FENCE_OPEN_RE = /^(`{3,})([^\n`]*)$/;
     let i = 0;
     while (i < lines.length) {
         const line = lines[i];
 
-        // Fenced code block
-        const fence = line.match(/^```([a-zA-Z0-9_-]*)\s*$/);
+        // Fenced code block (supports 3+ backticks and optional metadata info strings)
+        const fence = line.match(CODE_FENCE_OPEN_RE);
         if (fence) {
-            const lang = fence[1] || "";
+            const openTicks = fence[1];
+            const rawInfo = (fence[2] || "").trim();
+            const langMatch = rawInfo.match(/^([a-zA-Z0-9_-]+)/);
+            const lang = langMatch ? langMatch[1] : "";
+            const closeFenceRe = new RegExp(`^\\\`{${openTicks.length},}\\s*$`);
             const buf: string[] = [];
             i++;
-            while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+            while (i < lines.length && !closeFenceRe.test(lines[i])) {
                 buf.push(lines[i]);
                 i++;
             }
@@ -168,18 +173,22 @@ export function renderMarkdownWithToc(md: string): { html: string; headings: Toc
             continue;
         }
 
-        // Paragraph
+        // Paragraph (uses exact same fence predicate + guaranteed progress guard)
         const pBuf: string[] = [];
         while (
             i < lines.length &&
             lines[i].trim() !== "" &&
-            !/^```/.test(lines[i]) &&
+            !CODE_FENCE_OPEN_RE.test(lines[i]) &&
             !/^#{1,4}\s/.test(lines[i]) &&
             !/^\s*[-*+]\s+/.test(lines[i]) &&
             !/^\s*\d+\.\s+/.test(lines[i]) &&
             !/^\s*>\s?/.test(lines[i]) &&
             !/^\s*([-*_])\1\1+\s*$/.test(lines[i])
         ) {
+            pBuf.push(lines[i]);
+            i++;
+        }
+        if (pBuf.length === 0 && i < lines.length) {
             pBuf.push(lines[i]);
             i++;
         }

@@ -87,7 +87,7 @@ export function QaDrawer({
         }
     };
 
-    const hasPending = entries.some((e) => e.status === "pending");
+    const hasPending = entries.some((e) => e.status === "running");
 
     if (!open) return null;
 
@@ -173,7 +173,7 @@ export function QaDrawer({
 
                         {/* Assistant Answer */}
                         <div className="sf-card-subtle rounded-xl p-4">
-                            {entry.status === "pending" ? (
+                            {entry.status === "running" ? (
                                 <div className="flex items-center gap-2 text-[13.5px] text-indigo-200">
                                     <Loader2 className="h-4 w-4 animate-spin" />
                                     <span>Copilot is reading artifacts and workspace files...</span>
@@ -187,7 +187,7 @@ export function QaDrawer({
                                     <MarkdownView markdown={entry.answer || "_No response returned._"} className="text-[14px]" />
                                     <div className="mt-3 flex items-center justify-between border-t border-white/[0.07] pt-2.5 text-xs text-slate-400 tabular-nums">
                                         <span>
-                                            {entry.durationMs ? `Answered in ${formatDuration(entry.durationMs)}` : "Answered"}
+                                            {entry.elapsedMs ? `Answered in ${formatDuration(entry.elapsedMs)}` : "Answered"}
                                         </span>
                                         {entry.answer && (
                                             <CopyButton

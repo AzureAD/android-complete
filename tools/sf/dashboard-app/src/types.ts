@@ -302,15 +302,17 @@ export interface QaPinnedContext {
 }
 
 export interface QaMessageEntry {
-    id: number;
+    id: string;
     scopeKey: string;
+    contextKind?: string | null;
+    contextTitle?: string | null;
     question: string;
     answer: string | null;
-    status: "pending" | "answered" | "failed";
+    status: "running" | "completed" | "failed";
     error: string | null;
-    durationMs: number | null;
+    elapsedMs: number | null;
     createdAt: string;
-    updatedAt: string;
+    completedAt: string | null;
 }
 
 export interface HealthResponse {

@@ -387,27 +387,31 @@ export async function postFeatureStatusNote(
     config: SfConfig,
     workItemId: number,
     options: {
-        comment: string;
+        comment?: string;
         addTag?: string;
         hyperlinkUrl?: string;
         hyperlinkComment?: string;
     },
     runner: ExecRunner = runCommand,
 ): Promise<void> {
-    const updateArgs = [
-        "boards", "work-item", "update",
-        "--org", config.adoOrgUrl,
-        "--id", String(workItemId),
-        "--discussion", options.comment,
-        "--output", "json",
-    ];
-
-    if (options.addTag) {
-        const current = await fetchWorkItem(config, workItemId, runner);
-        const merged = new Set([...current.tags, options.addTag]);
-        updateArgs.push("--fields", `System.Tags=${[...merged].join("; ")}`);
+    const trimmedComment = options.comment?.trim();
+    if (trimmedComment || options.addTag) {
+        const updateArgs = [
+            "boards", "work-item", "update",
+            "--org", config.adoOrgUrl,
+            "--id", String(workItemId),
+            "--output", "json",
+        ];
+        if (trimmedComment) {
+            updateArgs.push("--discussion", trimmedComment);
+        }
+        if (options.addTag) {
+            const current = await fetchWorkItem(config, workItemId, runner);
+            const merged = new Set([...current.tags, options.addTag]);
+            updateArgs.push("--fields", `System.Tags=${[...merged].join("; ")}`);
+        }
+        await runOrThrow(AZ_CMD, updateArgs, { timeoutMs: 30_000 }, runner);
     }
-    await runOrThrow(AZ_CMD, updateArgs, { timeoutMs: 30_000 }, runner);
 
     if (options.hyperlinkUrl) {
         // Best-effort hyperlink attachment (ignore if identical link already exists).
@@ -783,7 +787,10 @@ export async function publishPr(
                 await postFeatureStatusNote(
                     config,
                     options.workItemId,
-                    { hyperlinkUrl: prUrl },
+                    {
+                        comment: `Software Factory v2 opened cross-org PR (${repo.alias}): ${prUrl}`,
+                        hyperlinkUrl: prUrl,
+                    },
                     runner,
                 );
             } catch {
@@ -996,18 +1003,31 @@ export async function fetchPrSnapshot(
             }
         }
 
+        if (!projectId) {
+            throw new Error(`Failed to resolve ADO project ID for PR #${parsed.prNumber}; refusing incomplete snapshot.`);
+        }
+
         const [threadsResp, policiesResp] = await Promise.all([
-            fetchFn(`${prBaseUrl}/threads?api-version=7.1`, { headers }).catch(() => null),
-            projectId
-                ? fetchFn(
-                    `${orgUrl}/${encProj}/_apis/policy/evaluations?artifactId=${encodeURIComponent(`vstfs:///CodeReview/CodeReviewId/${projectId}/${parsed.prNumber}`)}&api-version=7.1-preview.1`,
-                    { headers },
-                ).catch(() => null)
-                : Promise.resolve(null),
+            fetchFn(`${prBaseUrl}/threads?api-version=7.1`, { headers }),
+            fetchFn(
+                `${orgUrl}/${encProj}/_apis/policy/evaluations?artifactId=${encodeURIComponent(`vstfs:///CodeReview/CodeReviewId/${projectId}/${parsed.prNumber}`)}&api-version=7.1-preview.1`,
+                { headers },
+            ),
         ]);
 
+        // Fail closed when required thread or policy endpoints fail so unknown state never becomes
+        // "0 open comments / green CI / approved-ready-to-merge".
+        if (!threadsResp.ok) {
+            const errText = await threadsResp.text().catch(() => "");
+            throw new Error(`Failed to fetch ADO PR #${parsed.prNumber} review threads (HTTP ${threadsResp.status}): ${errText.slice(0, 300)}`);
+        }
+        if (!policiesResp.ok) {
+            const errText = await policiesResp.text().catch(() => "");
+            throw new Error(`Failed to fetch ADO PR #${parsed.prNumber} policy evaluations (HTTP ${policiesResp.status}): ${errText.slice(0, 300)}`);
+        }
+
         const unresolvedThreads: PrReviewThread[] = [];
-        if (threadsResp?.ok) {
+        {
             const threadPayload = (await threadsResp.json()) as {
                 value?: Array<{
                     id: number;
@@ -1050,7 +1070,7 @@ export async function fetchPrSnapshot(
         }
 
         const checks: PrCheckStatus[] = [];
-        if (policiesResp?.ok) {
+        {
             const evalPayload = (await policiesResp.json()) as {
                 value?: Array<{
                     status?: string;
@@ -1191,9 +1211,18 @@ export async function fetchPrSnapshot(
         { env: ghEnv, timeoutMs: 30_000 },
     );
 
+    // Fail closed when GraphQL review-thread lookup fails so unread review comments
+    // are never reported as zero unresolved threads on an approved PR.
+    if (gqlRes.exitCode !== 0 || !gqlRes.stdout.trim()) {
+        throw new Error(
+            `Failed to fetch GitHub PR #${parsed.prNumber} review threads (exit ${gqlRes.exitCode}): ${(gqlRes.stderr || "empty GraphQL response").slice(0, 300)}`,
+        );
+    }
+
     const unresolvedThreads: PrReviewThread[] = [];
-    if (gqlRes.exitCode === 0 && gqlRes.stdout.trim()) {
+    {
         const gql = JSON.parse(gqlRes.stdout) as {
+            errors?: Array<{ message?: string }>;
             data?: {
                 repository?: {
                     pullRequest?: {
@@ -1210,7 +1239,15 @@ export async function fetchPrSnapshot(
                 };
             };
         };
-        for (const node of gql.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []) {
+        if (gql.errors && gql.errors.length > 0) {
+            throw new Error(
+                `GitHub GraphQL review-thread query failed for PR #${parsed.prNumber}: ${gql.errors.map((e) => e.message || "error").join("; ")}`,
+            );
+        }
+        if (!gql.data?.repository?.pullRequest?.reviewThreads) {
+            throw new Error(`Incomplete GraphQL review-thread payload for PR #${parsed.prNumber}.`);
+        }
+        for (const node of gql.data.repository.pullRequest.reviewThreads.nodes ?? []) {
             if (node.isResolved) continue;
             const nodes = node.comments?.nodes ?? [];
             const first = nodes[0];

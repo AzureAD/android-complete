@@ -155,10 +155,11 @@ export async function getAdoAccessToken(
     })();
 
     if (runner === runCommand && env === process.env) {
-        inFlightTokenPromise = fetchPromise.finally(() => {
-            if (inFlightTokenPromise === fetchPromise) inFlightTokenPromise = null;
+        const tracked = fetchPromise.finally(() => {
+            if (inFlightTokenPromise === tracked) inFlightTokenPromise = null;
         });
-        return inFlightTokenPromise;
+        inFlightTokenPromise = tracked;
+        return tracked;
     }
     return fetchPromise;
 }

@@ -422,6 +422,10 @@ describe("providers helpers", () => {
             assert.equal(fetchCalls[0].body.isDraft, true);
             assert.equal("workItemRefs" in fetchCalls[0].body, false);
             assert.ok(
+                azCommands.some((a) => a.includes("update") && a.includes("--discussion") && a.some((arg) => /18499999/.test(arg))),
+                "Expected non-empty --discussion comment when posting cross-org status note",
+            );
+            assert.ok(
                 azCommands.some((a) => a.includes("relation") && a.includes("--relation-type") && a.includes("hyperlink")),
                 "Expected cross-org hyperlink relation to be added on IdentityDivision PBI",
             );
@@ -612,6 +616,52 @@ describe("providers helpers", () => {
             assert.equal(buildCheck?.buildResult, "partiallySucceeded");
             assert.deepEqual(buildCheck?.failedJobs, ["Base branch coverage report (failed)"]);
             assert.match(buildCheck?.diagnosticExcerpt ?? "", /GetTestRunSummaryAsync/);
+
+            // Fail closed when ADO threads or policies endpoints fail (never return empty threads / green CI!)
+            await assert.rejects(
+                () =>
+                    fetchPrSnapshot(
+                        config,
+                        "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18440151",
+                        async () => ({ stdout: "eyJ-tok\n", stderr: "", exitCode: 0, timedOut: false, durationMs: 5 }),
+                        async (input) => {
+                            const url = String(input);
+                            if (url.includes("/pullRequests/18440151?")) {
+                                return new Response(JSON.stringify({
+                                    title: "PR", status: "active", isDraft: false,
+                                    sourceRefName: "refs/heads/a", targetRefName: "refs/heads/working",
+                                    repository: { id: "r", project: { id: "p" } },
+                                }), { status: 200 });
+                            }
+                            if (url.includes("/threads?")) return new Response("err", { status: 503 });
+                            return new Response(JSON.stringify({ value: [] }), { status: 200 });
+                        },
+                    ),
+                /review threads \(HTTP 503\)/i,
+            );
+
+            // Fail closed when GitHub GraphQL review-thread read fails
+            await assert.rejects(
+                () =>
+                    fetchPrSnapshot(
+                        config,
+                        "https://github.com/AzureAD/microsoft-authentication-library-common-for-android/pull/3399",
+                        async (_cmd, args) => {
+                            if (args[0] === "pr" && args[1] === "view") {
+                                return {
+                                    stdout: JSON.stringify({
+                                        title: "PR", state: "OPEN", isDraft: false,
+                                        headRefName: "a", headRefOid: "sha", baseRefName: "dev",
+                                        mergeable: "MERGEABLE", reviewDecision: "APPROVED", statusCheckRollup: [], files: [],
+                                    }),
+                                    stderr: "", exitCode: 0, timedOut: false, durationMs: 5,
+                                };
+                            }
+                            return { stdout: "", stderr: "GraphQL rate limit", exitCode: 1, timedOut: false, durationMs: 5 };
+                        },
+                    ),
+                /review threads/i,
+            );
         } finally {
             rmSync(tmp, { recursive: true, force: true });
         }

@@ -1101,6 +1101,7 @@ document.addEventListener("submit", async (ev) => {
         const input = document.getElementById("qa-input");
         const q = input?.value || "";
         if (input) input.value = "";
+        state.qa.draft = "";
         await submitQaQuestion(q);
     }
 });

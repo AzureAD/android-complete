@@ -732,7 +732,7 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
         });
         writeRunArtifact(runDir, "pr-preview.md", `# ${task.title}\n\n${prBody}`);
 
-        // Phase 5: Publish PR (gated on GO + publishMode)
+        // Phase 5: Publish PR (gated on local verification + GO + publishMode)
         const codeMetrics = {
             reviewRounds,
             verdict: reviewVerdict,
@@ -741,6 +741,26 @@ export async function runSfCode(ctx: WorkflowCtx<SfCodeArgs>, deps: SfCodeDeps =
             ...(lineageRunIds.length > 0 ? { lineageRunIds } : {}),
         };
         const publishMode: PublishMode = ctx.args.publishMode ?? "draft";
+        if (verification.outcome === "code-error") {
+            const summary = `Blocked PR publication: local verification still has code/test/lint failures (${verification.summary}). Changes remain on branch ${worktree.branch} at ${worktree.worktreePath}.`;
+            tracker.update({ status: "failed", summary, error: verification.diagnostics.slice(-1000) || verification.summary, metrics: codeMetrics });
+            return {
+                status: "blocked",
+                runId: ctx.runId,
+                repository: repo.alias,
+                branch: worktree.branch,
+                worktreePath: worktree.worktreePath,
+                headSha: currentCommit.sha,
+                changedFiles: finalDiff.changedFiles,
+                verification,
+                reviewVerdict,
+                reviewRounds,
+                pr: null,
+                artifactDir: runDir,
+                warnings,
+                summary,
+            };
+        }
         if (reviewVerdict !== "GO") {
             const summary = `Stopped after ${reviewRounds} review round(s) with verdict REVISE. Changes remain on branch ${worktree.branch} at ${worktree.worktreePath}.`;
             tracker.update({ status: "completed", summary, metrics: codeMetrics });

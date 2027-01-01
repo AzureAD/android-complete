@@ -270,16 +270,24 @@ describe("sf-retire mechanical flight-retirement fast-path", () => {
                 }),
                 findExistingPrsFn: async () => [],
                 ensureWorktreeFn: async ({ branch }) => ({
+                    repoAlias: "broker",
+                    repoRoot: path.join(tmp, "broker"),
                     worktreePath: path.join(tmp, "wt-broker"),
                     branch,
+                    baseRef: "origin/dev",
                     baseSha: "1111111111111111111111111111111111111111",
                     reused: false,
                 }),
                 inspectDiffFn: async () => ({
+                    baseSha: "1111111111111111111111111111111111111111",
+                    headSha: "2222222222222222222222222222222222222222",
                     changedFiles: ["AADAuthenticator/src/main/java/BrokerFlight.kt"],
-                    protectedHits: [],
-                    patch: "diff --git a/BrokerFlight.kt b/BrokerFlight.kt\n-ENABLE_RESTORE_MSA\n",
-                    stat: "1 file changed",
+                    uncommittedFiles: [],
+                    protectedViolations: [],
+                    submoduleChanges: [],
+                    diffPatch: "diff --git a/BrokerFlight.kt b/BrokerFlight.kt\n-ENABLE_RESTORE_MSA\n",
+                    diffStat: "1 file changed",
+                    patchTruncated: false,
                 }),
                 runLocalVerificationFn: async () => ({
                     outcome: "passed",
@@ -289,13 +297,23 @@ describe("sf-retire mechanical flight-retirement fast-path", () => {
                     summary: "Local verification passed.",
                     diagnostics: "",
                 }),
-                commitSnapshotFn: async () => "2222222222222222222222222222222222222222",
-                publishPrFn: async (p) => {
+                commitSnapshotFn: async () => ({
+                    committed: true,
+                    sha: "2222222222222222222222222222222222222222",
+                    changedFiles: ["AADAuthenticator/src/main/java/BrokerFlight.kt"],
+                }),
+                publishPrFn: async (_c, _repo, p) => {
                     publishedBodies.push(p.body);
-                    return { url: "https://msft.ghe.com/security/ad-accounts-for-android/pull/999", prNumber: 999, created: true };
+                    return {
+                        url: "https://msft.ghe.com/security/ad-accounts-for-android/pull/999",
+                        number: 999,
+                        branch: p.branch,
+                        headSha: "2222222222222222222222222222222222222222",
+                        created: true,
+                    };
                 },
                 postFeatureStatusNoteFn: async (_c, _id, note) => {
-                    adoNotes.push(note.comment);
+                    adoNotes.push(note.comment ?? "");
                 },
             });
         };
@@ -311,7 +329,7 @@ describe("sf-retire mechanical flight-retirement fast-path", () => {
             const res = await runOnce();
             assert.equal(res.status, "published");
             assert.equal(res.outcomes.length, 1);
-            assert.equal(res.outcomes[0].pr?.prNumber, 999);
+            assert.equal(res.outcomes[0].pr?.number, 999);
             assert.equal(harness.agentCalls.filter((c) => c === "sf-retire:note").length, 1);
             assert.match(publishedBodies[0], /^Fixes AB#3855999$/m);
             assert.equal(adoNotes.length, 1);
@@ -378,13 +396,26 @@ describe("sf-retire mechanical flight-retirement fast-path", () => {
                 findExistingPrsFn: async () => [],
                 ensureWorktreeFn: async ({ repo, branch }) => {
                     touchedRepos.push(repo.alias);
-                    return { worktreePath: path.join(tmp, `wt-${repo.alias}`), branch, baseSha: "aaaa", reused: false };
+                    return {
+                        repoAlias: repo.alias,
+                        repoRoot: path.join(tmp, repo.alias),
+                        worktreePath: path.join(tmp, `wt-${repo.alias}`),
+                        branch,
+                        baseRef: "origin/dev",
+                        baseSha: "aaaa",
+                        reused: false,
+                    };
                 },
                 inspectDiffFn: async () => ({
+                    baseSha: "aaaa",
+                    headSha: "bbbb",
                     changedFiles: ["AADAuthenticator/src/main/java/CacheController.kt"],
-                    protectedHits: [],
-                    patch: "diff --git a/CacheController.kt b/CacheController.kt\n-if (ENABLE_SHARED_CACHE_V2)\n",
-                    stat: "1 file changed",
+                    uncommittedFiles: [],
+                    protectedViolations: [],
+                    submoduleChanges: [],
+                    diffPatch: "diff --git a/CacheController.kt b/CacheController.kt\n-if (ENABLE_SHARED_CACHE_V2)\n",
+                    diffStat: "1 file changed",
+                    patchTruncated: false,
                 }),
                 runLocalVerificationFn: async () => ({
                     outcome: "passed",
@@ -394,10 +425,20 @@ describe("sf-retire mechanical flight-retirement fast-path", () => {
                     summary: "Passed.",
                     diagnostics: "",
                 }),
-                commitSnapshotFn: async () => "bbbb",
-                publishPrFn: async (p) => {
+                commitSnapshotFn: async () => ({
+                    committed: true,
+                    sha: "bbbb",
+                    changedFiles: ["AADAuthenticator/src/main/java/CacheController.kt"],
+                }),
+                publishPrFn: async (_c, _repo, p) => {
                     publishedBodies.push(p.body);
-                    return { url: "https://msft.ghe.com/security/ad-accounts-for-android/pull/1001", prNumber: 1001, created: true };
+                    return {
+                        url: "https://msft.ghe.com/security/ad-accounts-for-android/pull/1001",
+                        number: 1001,
+                        branch: p.branch,
+                        headSha: "bbbb",
+                        created: true,
+                    };
                 },
                 postFeatureStatusNoteFn: async () => {},
             });

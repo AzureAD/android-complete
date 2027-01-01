@@ -98,6 +98,16 @@ export function renderQaDrawer(qaState) {
     }
 
     const drawerEl = document.getElementById("qa-drawer");
+    // Capture unsent composer draft, focus, and caret selection before rerendering so SSE updates never wipe user typing.
+    const prevInput = document.getElementById("qa-input");
+    const wasFocused = Boolean(prevInput && document.activeElement === prevInput);
+    const prevSelStart = wasFocused ? prevInput.selectionStart : null;
+    const prevSelEnd = wasFocused ? prevInput.selectionEnd : null;
+    if (prevInput) {
+        qaState.draft = prevInput.value;
+    }
+    const draftValue = typeof qaState.draft === "string" ? qaState.draft : "";
+
     drawerEl.classList.toggle("open", open);
     drawerEl.setAttribute("aria-hidden", open ? "false" : "true");
     document.getElementById("app").classList.toggle("qa-open", open);
@@ -132,6 +142,20 @@ export function renderQaDrawer(qaState) {
             </div>
         </form>
     `;
+
+    const nextInput = document.getElementById("qa-input");
+    if (nextInput) {
+        nextInput.value = draftValue;
+        nextInput.addEventListener("input", () => {
+            qaState.draft = nextInput.value;
+        });
+        if (wasFocused && !nextInput.disabled) {
+            nextInput.focus();
+            if (typeof prevSelStart === "number" && typeof prevSelEnd === "number") {
+                nextInput.setSelectionRange(prevSelStart, prevSelEnd);
+            }
+        }
+    }
 
     const threadBody = document.getElementById("qa-thread-body");
     if (threadBody && entries.length > 0) threadBody.scrollTop = threadBody.scrollHeight;

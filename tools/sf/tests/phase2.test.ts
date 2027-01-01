@@ -189,6 +189,30 @@ describe("deriveFeatureState (zero-lock teammate handoff)", () => {
         });
         assert.equal(s6.stage, "complete");
     });
+
+    it("fails closed when an external predecessor work item is missing/unreadable and unblocks when resolved done", () => {
+        const feature = makeWi({ id: 3755243, type: "Feature", title: "Passkey 1st MFA" });
+        const pbi = makeWi({ id: 3859763, title: "Depends on external item", predecessorIds: [999999] });
+
+        // Unknown external predecessor -> MUST NOT be marked ready
+        const blocked = deriveFeatureState({
+            feature,
+            designPrs: [],
+            children: [{ workItem: pbi, linkedPrs: [] }],
+        });
+        assert.equal(blocked.readyPbis.length, 0);
+        assert.equal(blocked.children[0].isReady, false);
+
+        // External predecessor resolved as Done -> unblocks cleanly
+        const unblocked = deriveFeatureState({
+            feature,
+            designPrs: [],
+            children: [{ workItem: pbi, linkedPrs: [] }],
+            externalPredecessorDoneById: new Map([[999999, true]]),
+        });
+        assert.equal(unblocked.readyPbis.length, 1);
+        assert.equal(unblocked.children[0].isReady, true);
+    });
 });
 
 describe("validatePlanGraph & topoSortPbis", () => {

@@ -33,11 +33,21 @@ function isSafeExternalUrl(raw) {
 }
 
 function isLocalDashboardUrl(raw) {
+    if (!activeOrigin) return false;
     try {
         const parsed = new URL(String(raw));
-        if (activeOrigin && parsed.origin === activeOrigin) return true;
-        return (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
-            (parsed.protocol === "http:" || parsed.protocol === "https:");
+        return parsed.origin === activeOrigin;
+    } catch {
+        return false;
+    }
+}
+
+function isAuthorizedIpcSender(event) {
+    if (!activeOrigin) return false;
+    const url = event?.senderFrame?.url || event?.sender?.getURL?.() || "";
+    if (!url) return false;
+    try {
+        return new URL(url).origin === activeOrigin;
     } catch {
         return false;
     }
@@ -201,21 +211,80 @@ function isSafeLocalPath(raw) {
     return resolved;
 }
 
-function openInVsCode(targetPath) {
+function findWindowsVsCodeExe() {
+    const candidates = [
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "Microsoft VS Code", "Code.exe"),
+        process.env.ProgramFiles && path.join(process.env.ProgramFiles, "Microsoft VS Code", "Code.exe"),
+        process.env["ProgramFiles(x86)"] && path.join(process.env["ProgramFiles(x86)"], "Microsoft VS Code", "Code.exe"),
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+}
+
+function spawnDetachedChecked(cmd, args, stdinPayload) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = (ok) => {
+            if (!settled) {
+                settled = true;
+                resolve(ok);
+            }
+        };
+        try {
+            const child = spawn(cmd, args, {
+                detached: stdinPayload === undefined,
+                stdio: stdinPayload !== undefined ? ["pipe", "ignore", "ignore"] : "ignore",
+                windowsHide: true,
+                shell: false,
+            });
+            child.once("error", () => done(false));
+            child.once("spawn", () => {
+                if (stdinPayload !== undefined && child.stdin) {
+                    try {
+                        child.stdin.end(stdinPayload);
+                    } catch {
+                        // ignore pipe write race
+                    }
+                }
+                try { child.unref(); } catch { /* ignore */ }
+                done(true);
+            });
+        } catch {
+            done(false);
+        }
+    });
+}
+
+async function openInVsCode(targetPath) {
     const resolved = isSafeLocalPath(targetPath);
     if (!resolved) return false;
-    const cmd = process.platform === "win32" ? "code.cmd" : "code";
-    try {
-        const child = spawn(cmd, [resolved], {
-            detached: true,
-            stdio: "ignore",
-            windowsHide: true,
-        });
-        child.unref();
-        return true;
-    } catch {
-        return false;
+    if (process.platform !== "win32") {
+        return spawnDetachedChecked("code", [resolved]);
     }
+    const exe = findWindowsVsCodeExe();
+    if (exe) {
+        return spawnDetachedChecked(exe, [resolved]);
+    }
+    // Fallback for custom PATH installations: invoke code.cmd via PowerShell JSON-stdin (shell: false).
+    const dispatchScript =
+        "$p = [Console]::In.ReadToEnd() | ConvertFrom-Json; " +
+        "$c = Get-Command code.cmd -ErrorAction SilentlyContinue; " +
+        "if (-not $c) { exit 1 }; " +
+        "Start-Process -FilePath $c.Source -ArgumentList @($p.target) -WindowStyle Hidden";
+    const payload = JSON.stringify({ target: resolved });
+    const okPwsh = await spawnDetachedChecked(
+        "pwsh",
+        ["-NoProfile", "-NonInteractive", "-Command", dispatchScript],
+        payload,
+    );
+    if (okPwsh) return true;
+    return spawnDetachedChecked(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", dispatchScript],
+        payload,
+    );
 }
 
 function loadAppIcon() {
@@ -344,14 +413,16 @@ if (!app.requestSingleInstanceLock()) {
         }
     });
 
-    ipcMain.handle("sf:open-external", (_event, url) => {
+    ipcMain.handle("sf:open-external", (event, url) => {
+        if (!isAuthorizedIpcSender(event)) return undefined;
         if (isSafeExternalUrl(url)) {
             return shell.openExternal(url);
         }
         return undefined;
     });
 
-    ipcMain.handle("sf:reveal-path", (_event, targetPath) => {
+    ipcMain.handle("sf:reveal-path", (event, targetPath) => {
+        if (!isAuthorizedIpcSender(event)) return false;
         const resolved = isSafeLocalPath(targetPath);
         if (!resolved) return false;
         try {
@@ -367,11 +438,13 @@ if (!app.requestSingleInstanceLock()) {
         }
     });
 
-    ipcMain.handle("sf:open-in-vscode", (_event, targetPath) => {
+    ipcMain.handle("sf:open-in-vscode", (event, targetPath) => {
+        if (!isAuthorizedIpcSender(event)) return false;
         return openInVsCode(targetPath);
     });
 
-    ipcMain.handle("sf:set-theme", (_event, theme) => {
+    ipcMain.handle("sf:set-theme", (event, theme) => {
+        if (!isAuthorizedIpcSender(event)) return;
         if (!mainWindow || mainWindow.isDestroyed()) return;
         const isLight = theme === "light";
         mainWindow.setBackgroundColor(isLight ? "#f4f6fa" : "#0d1017");
@@ -384,7 +457,8 @@ if (!app.requestSingleInstanceLock()) {
         }
     });
 
-    ipcMain.handle("sf:notify", (_event, payload) => {
+    ipcMain.handle("sf:notify", (event, payload) => {
+        if (!isAuthorizedIpcSender(event)) return false;
         if (!Notification.isSupported()) return false;
         const title = String(payload?.title || "Software Factory v2").slice(0, 120);
         const body = String(payload?.body || "").slice(0, 260);

@@ -176,10 +176,16 @@ export function deriveFeatureState(params: {
     feature: AdoWorkItem;
     designPrs: LinkedPrInfo[];
     children: Array<{ workItem: AdoWorkItem; linkedPrs: LinkedPrInfo[] }>;
+    externalPredecessorDoneById?: ReadonlyMap<number, boolean>;
     adoBaseUrl?: string;
 }): FeatureLiveState {
     const { feature, designPrs } = params;
     const doneById = new Map<number, boolean>();
+    if (params.externalPredecessorDoneById) {
+        for (const [id, done] of params.externalPredecessorDoneById.entries()) {
+            doneById.set(id, done);
+        }
+    }
     for (const child of params.children) {
         const hasMergedPrOnly =
             child.linkedPrs.length > 0 &&
@@ -193,7 +199,8 @@ export function deriveFeatureState(params: {
     const children: ChildPbiState[] = params.children.map(({ workItem, linkedPrs }) => {
         const isDone = doneById.get(workItem.id) ?? isWorkItemDone(workItem.state);
         const hasOpenPr = linkedPrs.some((p) => isPrOpen(p.state));
-        const allPrereqsDone = workItem.predecessorIds.every((predId) => doneById.get(predId) !== false);
+        // Fail closed: any unknown or unreadable external predecessor blocks readiness.
+        const allPrereqsDone = workItem.predecessorIds.every((predId) => doneById.get(predId) === true);
         const isReady = !isDone && !hasOpenPr && allPrereqsDone;
         return {
             id: workItem.id,
@@ -416,10 +423,36 @@ export async function inspectFeatureLive(
         }),
     );
 
+    const childIdSet = new Set(childItems.map((w) => w.id));
+    const externalPredIds = [...new Set(
+        childItems.flatMap((w) => w.predecessorIds).filter((pid) => !childIdSet.has(pid)),
+    )];
+    const externalPredecessorDoneById = new Map<number, boolean>();
+    if (externalPredIds.length > 0) {
+        if (restContext) {
+            try {
+                const extMap = await fetchWorkItemsBatchRest(config, externalPredIds, restContext);
+                for (const [id, wi] of extMap.entries()) {
+                    externalPredecessorDoneById.set(id, isWorkItemDone(wi.state));
+                }
+            } catch {
+                // Leave unreadable external predecessors unset so deriveFeatureState fails closed.
+            }
+        } else {
+            const settled = await Promise.allSettled(externalPredIds.map((id) => fetchWorkItemFn(config, id, runner)));
+            for (const res of settled) {
+                if (res.status === "fulfilled") {
+                    externalPredecessorDoneById.set(res.value.id, isWorkItemDone(res.value.state));
+                }
+            }
+        }
+    }
+
     return deriveFeatureState({
         feature,
         designPrs,
         children,
+        externalPredecessorDoneById,
         adoBaseUrl: `${config.adoOrgUrl.replace(/\/+$/, "")}/${config.adoProject}`,
     });
 }
@@ -552,6 +585,23 @@ export async function inspectFeaturesBatchLive(
         ? await fetchWorkItemsBatchRest(config, allChildIds, restContext)
         : new Map<number, AdoWorkItem>();
 
+    // Resolve any external predecessors (work items belonging to another Feature) in one extra batch call;
+    // unreadable/missing IDs remain absent so deriveFeatureState fails closed.
+    const externalPredIds = [...new Set(
+        [...childMap.values()].flatMap((w) => w.predecessorIds).filter((pid) => !childMap.has(pid)),
+    )];
+    const externalPredecessorDoneById = new Map<number, boolean>();
+    if (externalPredIds.length > 0) {
+        try {
+            const extMap = await fetchWorkItemsBatchRest(config, externalPredIds, restContext);
+            for (const [id, wi] of extMap.entries()) {
+                externalPredecessorDoneById.set(id, isWorkItemDone(wi.state));
+            }
+        } catch {
+            // Fail closed when external predecessors cannot be loaded.
+        }
+    }
+
     // Collect PR URLs; skip remote lookups for already-Done work items so completed features don't spawn gh/ADO calls.
     const activePrUrls = new Set<string>();
     const prInfoMap = new Map<string, LinkedPrInfo>();
@@ -620,7 +670,7 @@ export async function inspectFeaturesBatchLive(
                     .filter((p): p is LinkedPrInfo => Boolean(p) && !isDesignDocPr(p)),
             }));
 
-        results.push(deriveFeatureState({ feature, designPrs, children, adoBaseUrl }));
+        results.push(deriveFeatureState({ feature, designPrs, children, externalPredecessorDoneById, adoBaseUrl }));
     }
 
     return results.sort((a, b) => {

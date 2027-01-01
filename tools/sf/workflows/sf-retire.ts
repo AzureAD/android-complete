@@ -440,9 +440,9 @@ function buildRetireReviewPrompt(params: {
     round: number;
 }): string {
     const { noteMarkdown, repo, role, worktreePath, diff, verification, round } = params;
-    const diffSnippet = diff.patch.length > 60_000
-        ? `${diff.patch.slice(0, 60_000)}\n\n... [diff truncated at 60KB; inspect remaining files in ${worktreePath}]`
-        : diff.patch;
+    const diffSnippet = diff.diffPatch.length > 60_000
+        ? `${diff.diffPatch.slice(0, 60_000)}\n\n... [diff truncated at 60KB; inspect remaining files in ${worktreePath}]`
+        : diff.diffPatch;
 
     return [
         `You are performing **Independent Read-Only Code Review (Round ${round})** for a Mechanical Flight Retirement in \`${repo.alias}\` (${role}).`,
@@ -756,10 +756,15 @@ export async function runSfRetire(
                 diagnostics: "",
             };
             let diff: DiffReport = {
+                baseSha: worktree.baseSha,
+                headSha: worktree.baseSha,
                 changedFiles: [],
-                protectedHits: [],
-                patch: "",
-                stat: "",
+                uncommittedFiles: [],
+                protectedViolations: [],
+                submoduleChanges: [],
+                diffStat: "",
+                diffPatch: "",
+                patchTruncated: false,
             };
 
             for (let attempt = 0; attempt < 2; attempt++) {
@@ -789,12 +794,19 @@ export async function runSfRetire(
                 if (verification.outcome !== "code-error") break;
             }
 
-            if (lastBuild?.status === "blocked" || diff.protectedHits.length > 0 || diff.changedFiles.length === 0) {
+            if (
+                lastBuild?.status === "blocked" ||
+                diff.protectedViolations.length > 0 ||
+                diff.changedFiles.length === 0 ||
+                verification.outcome === "code-error"
+            ) {
                 const reason = lastBuild?.status === "blocked"
                     ? `Builder blocked: ${lastBuild.blocker || lastBuild.summary}`
-                    : diff.protectedHits.length > 0
-                        ? `Protected path(s) modified: ${diff.protectedHits.join(", ")}`
-                        : `No file changes detected in ${repo.alias}.`;
+                    : diff.protectedViolations.length > 0
+                        ? `Protected path(s) modified: ${diff.protectedViolations.join(", ")}`
+                        : verification.outcome === "code-error"
+                            ? `Local verification failed (${verification.summary}); refusing to publish broken retirement changes in ${repo.alias}.`
+                            : `No file changes detected in ${repo.alias}.`;
                 warnings.push(reason);
                 outcomes.push({
                     repository: repo.alias,
@@ -820,7 +832,7 @@ export async function runSfRetire(
                 rounds = round;
                 totalReviewRounds++;
                 const diffFileName = planQueue.length === 1 ? `diff-r${round}.patch` : `diff-${repo.alias}-r${round}.patch`;
-                writeRunArtifact(runDir, diffFileName, diff.patch);
+                writeRunArtifact(runDir, diffFileName, diff.diffPatch);
 
                 const verdict = await ctx.agent<ReviewVerdictOutput>(
                     buildRetireReviewPrompt({
@@ -909,6 +921,27 @@ export async function runSfRetire(
                 continue;
             }
 
+            if (verification.outcome === "code-error" || diff.protectedViolations.length > 0) {
+                const reason = diff.protectedViolations.length > 0
+                    ? `Protected path(s) modified after review revision: ${diff.protectedViolations.join(", ")}`
+                    : `Local verification failed after review revision (${verification.summary}); refusing to publish PR in ${repo.alias}.`;
+                warnings.push(reason);
+                outcomes.push({
+                    repository: repo.alias,
+                    role,
+                    branch,
+                    worktreePath: worktree.worktreePath,
+                    headSha: worktree.baseSha,
+                    changedFiles: diff.changedFiles,
+                    verification,
+                    reviewVerdict,
+                    reviewRounds: rounds,
+                    pr: null,
+                    status: "blocked",
+                });
+                continue;
+            }
+
             // Phase 5: Commit & Publish Retirement PR
             tracker.phase("Publish Retirement PR", `Committing and publishing flight retirement for ${repo.alias}.`);
 
@@ -931,10 +964,14 @@ export async function runSfRetire(
 
             writeRunArtifact(runDir, planQueue.length === 1 ? "pr-preview.md" : `pr-preview-${repo.alias}.md`, `# ${prTitle}\n\n${prBody}\n`);
 
-            const headSha = await ctx.step(`commit:${repo.alias}`, async () => {
+            const commitRes = await ctx.step(`commit:${repo.alias}`, async () => {
                 const msg = `${prTitle}${linkWorkItemId ? `\n\nFixes AB#${linkWorkItemId}` : ""}`;
-                return commitSnapshotFn(worktree.worktreePath, msg, deps.runner);
+                return commitSnapshotFn(worktree.worktreePath, msg, {
+                    allowPipelineEdits: ctx.args.allowPipelineEdits,
+                    runner: deps.runner,
+                });
             });
+            const headSha = commitRes.sha;
 
             if (publishMode === "local-only") {
                 outcomes.push({
@@ -962,16 +999,19 @@ export async function runSfRetire(
             }
 
             const pr = await ctx.step(`publish:${repo.alias}`, () =>
-                publishPrFn({
+                publishPrFn(
                     config,
                     repo,
-                    worktreePath: worktree.worktreePath,
-                    branch,
-                    title: prTitle,
-                    body: prBody,
-                    draft: publishMode === "draft",
-                    runner: deps.runner,
-                }),
+                    {
+                        worktreePath: worktree.worktreePath,
+                        branch,
+                        title: prTitle,
+                        body: prBody,
+                        draft: publishMode === "draft",
+                        workItemId: linkWorkItemId,
+                    },
+                    deps.runner,
+                ),
             );
 
             if (target.featureId) {

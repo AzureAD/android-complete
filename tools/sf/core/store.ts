@@ -554,9 +554,16 @@ export class RunStore {
 
     listQaMessages(scopeKey: string, limit = 50): QaMessage[] {
         const bounded = Math.max(1, Math.min(limit, 200));
-        const rows = this.db.prepare(
-            "SELECT * FROM qa_messages WHERE scope_key = ? ORDER BY created_at ASC LIMIT ?",
-        ).all(scopeKey, bounded) as unknown as RawQaRow[];
+        // Select the newest bounded window, then return it in chronological order.
+        const rows = this.db.prepare(`
+            SELECT * FROM (
+                SELECT rowid AS _rid, * FROM qa_messages
+                WHERE scope_key = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+            )
+            ORDER BY created_at ASC, _rid ASC
+        `).all(scopeKey, bounded) as unknown as RawQaRow[];
         return rows.map(toQaMessage);
     }
 

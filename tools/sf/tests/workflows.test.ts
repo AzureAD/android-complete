@@ -278,6 +278,55 @@ describe("sf-code workflow", () => {
             rmSync(tmp, { recursive: true, force: true });
         }
     });
+
+    it("refuses to publish a PR when local verification still fails with code-error even if AI review returns GO", async () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-code-block-ver-"));
+        const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });
+        const store = new RunStore(":memory:");
+        let publishCalled = false;
+
+        try {
+            const harness = createReplayHarness<SfCodeArgs>(
+                "run-block-ver",
+                { repository: "common", prompt: "Fix bug", publishMode: "draft" },
+                (label) => {
+                    if (label.startsWith("sf-code:review:")) {
+                        return { verdict: "GO", summary: "Looks fine statically.", findings: [] };
+                    }
+                    return { status: "completed", summary: "Edited code", blocker: "", testsAdded: [], verificationNote: "" };
+                },
+            );
+
+            const res = await runSfCode(harness.makeCtx(), {
+                config,
+                store,
+                findExistingPrsFn: async () => [],
+                ensureWorktreeFn: async () => fakeWorktree(tmp),
+                inspectDiffFn: async () => fakeDiff(),
+                runLocalVerificationFn: async () => ({
+                    outcome: "code-error",
+                    command: "gradlew test",
+                    tasks: [":common4j:test"],
+                    exitCode: 1,
+                    durationMs: 200,
+                    summary: "Unit test failed",
+                    diagnostics: "AssertionError at FooTest.kt:42",
+                }),
+                commitSnapshotFn: async () => ({ committed: true, sha: "eeee", changedFiles: ["Foo.kt"] }),
+                publishPrFn: async () => {
+                    publishCalled = true;
+                    throw new Error("Must not publish PR while verification is code-error");
+                },
+            });
+
+            assert.equal(res.status, "blocked");
+            assert.equal(publishCalled, false);
+            assert.equal(res.pr, null);
+        } finally {
+            store.close();
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
 });
 
 describe("sf-watch workflow", () => {

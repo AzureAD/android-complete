@@ -490,8 +490,10 @@ export function computeWorkspaceAnalytics(runs: readonly RunRecord[], sessionSta
         const subagentCount = subset.reduce((sum, r) => sum + (usageByRunId.get(r.id)?.subagentCount ?? 0), 0);
         const completed = subset.filter((r) => r.status === "completed").length;
         const failed = subset.filter((r) => r.status === "failed").length;
-        const rounds = subset.map((r) => r.metrics?.reviewRounds).filter((n): n is number => typeof n === "number" && n > 0);
-        const firstPass = rounds.filter((n) => n === 1).length;
+        const reviewedRuns = subset.filter((r) => typeof r.metrics?.reviewRounds === "number" && r.metrics.reviewRounds > 0);
+        const firstPass = reviewedRuns.filter(
+            (r) => r.metrics?.reviewRounds === 1 && String(r.metrics?.verdict ?? "").toUpperCase() === "GO",
+        ).length;
         return {
             workflow: wf,
             runs: subset.length,
@@ -501,7 +503,7 @@ export function computeWorkspaceAnalytics(runs: readonly RunRecord[], sessionSta
             totalCredits,
             subagentCount,
             avgDurationMs: subset.length > 0 ? Math.round(totalDurationMs / subset.length) : 0,
-            firstPassRatePct: rounds.length > 0 ? Math.round((firstPass / rounds.length) * 100) : null,
+            firstPassRatePct: reviewedRuns.length > 0 ? Math.round((firstPass / reviewedRuns.length) * 100) : null,
         };
     });
 
@@ -707,14 +709,44 @@ export async function startDashboardServer(
         // and stream fresh ADO data via SSE `features` event as soon as the 2-call batch finishes.
         if (fastMode && !forceRefresh && extraIds.length === 0) {
             if (!inFlightFeaturesRefresh) {
-                inFlightFeaturesRefresh = fetchAndPersistFeatures()
+                const bgRefresh = fetchAndPersistFeatures()
                     .then((res) => {
-                        broadcastSse("features", { count: res.features.length, ts: new Date().toISOString() });
+                        if (!closed) {
+                            broadcastSse("features", {
+                                count: res.features.length,
+                                error: res.error,
+                                ts: new Date().toISOString(),
+                            });
+                        }
                         return res;
                     })
+                    .catch((err) => {
+                        const errMsg = err instanceof Error ? err.message : String(err);
+                        console.error("[sf-dashboard] Background feature refresh failed:", errMsg);
+                        const stale = {
+                            features: featureCache?.features ?? [],
+                            error: errMsg,
+                            cached: Boolean(featureCache && featureCache.features.length > 0),
+                            refreshing: false,
+                        };
+                        if (featureCache) {
+                            featureCache = { ...featureCache, error: errMsg };
+                        }
+                        if (!closed) {
+                            broadcastSse("features", {
+                                count: stale.features.length,
+                                error: errMsg,
+                                ts: new Date().toISOString(),
+                            });
+                        }
+                        return stale;
+                    })
                     .finally(() => {
-                        inFlightFeaturesRefresh = null;
+                        if (inFlightFeaturesRefresh === bgRefresh) {
+                            inFlightFeaturesRefresh = null;
+                        }
                     });
+                inFlightFeaturesRefresh = bgRefresh;
             }
             return {
                 features: featureCache?.features ?? [],
