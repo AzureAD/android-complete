@@ -270,12 +270,49 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
     const resolveThreads = ctx.args.resolveThreads ?? true;
     const guard = new RunawayGuard(1);
 
-    const featureIdStr = ctx.args.featureId !== undefined && String(ctx.args.featureId).trim()
+    let featureIdStr = ctx.args.featureId !== undefined && String(ctx.args.featureId).trim()
         ? String(ctx.args.featureId).trim()
         : null;
-    const pbiIdStr = ctx.args.pbiId !== undefined && String(ctx.args.pbiId).trim()
+    let pbiIdStr = ctx.args.pbiId !== undefined && String(ctx.args.pbiId).trim()
         ? String(ctx.args.pbiId).trim()
         : null;
+
+    // Auto-inherit featureId & pbiId from prior sf.sqlite runs/pr_lifecycle or sf/pbi-<id> branch name
+    // so standalone `/sf-watch prUrl:...` runs attach cleanly to their owning Feature in the Dashboard.
+    const inferFeatureLinkage = (headBranch?: string | null): void => {
+        if (!pbiIdStr && headBranch) {
+            const m = headBranch.match(/(?:^|\/)pbi-(\d+)\b/i);
+            if (m) pbiIdStr = m[1];
+        }
+        if (!store || (featureIdStr && pbiIdStr)) return;
+        try {
+            const lc = store.getPrLifecycle(parsed.url);
+            if (lc) {
+                if (!featureIdStr && lc.featureId) featureIdStr = lc.featureId;
+                if (!pbiIdStr && lc.pbiId) pbiIdStr = lc.pbiId;
+            }
+            if (!featureIdStr || !pbiIdStr) {
+                const normPr = parsed.url.replace(/\/+$/, "").toLowerCase();
+                const normBranch = (headBranch ?? "").trim().toLowerCase();
+                const recent = store.listRuns({ limit: 80 });
+                const match = recent.find((r) => {
+                    if (r.id === ctx.runId) return false;
+                    if (!r.featureId && !r.pbiId) return false;
+                    if (r.prUrl && r.prUrl.replace(/\/+$/, "").toLowerCase() === normPr) return true;
+                    if (normBranch && r.branch && r.branch.trim().toLowerCase() === normBranch) return true;
+                    if (pbiIdStr && r.pbiId && r.pbiId.trim() === pbiIdStr) return true;
+                    return false;
+                });
+                if (match) {
+                    if (!featureIdStr && match.featureId) featureIdStr = match.featureId;
+                    if (!pbiIdStr && match.pbiId) pbiIdStr = match.pbiId;
+                }
+            }
+        } catch {
+            // Best-effort linkage lookup.
+        }
+    };
+    inferFeatureLinkage(null);
 
     tracker.update({
         prUrl: parsed.url,
@@ -322,7 +359,12 @@ export async function runSfWatch(ctx: WorkflowCtx<SfWatchArgs>, deps: SfWatchDep
                 fetchPrSnapshotFn(config, parsed.url, runner),
             );
             lastHeadSha = snapshot.headSha;
-            tracker.update({ branch: snapshot.headBranch });
+            inferFeatureLinkage(snapshot.headBranch);
+            tracker.update({
+                branch: snapshot.headBranch,
+                ...(featureIdStr ? { featureId: featureIdStr } : {}),
+                ...(pbiIdStr ? { pbiId: pbiIdStr } : {}),
+            });
 
             // Deterministic zero-credit CI-wait short-circuit: while an automated CI build is still running
             // with no failures and no merge conflicts on an active PR, sleep without invoking `pr-observer`

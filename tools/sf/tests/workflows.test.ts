@@ -401,6 +401,33 @@ describe("sf-watch workflow", () => {
             assert.equal(res.verdict, "ready");
             assert.equal(res.repairsApplied, 1);
             assert.equal(res.iterations, 2);
+
+            // Verify sf-watch auto-inherits featureId & pbiId from prior sf-code run on matching sf/pbi-<id> branch!
+            store.upsertRun({
+                id: "prior-code-3859999",
+                workflow: "sf-code",
+                status: "completed",
+                featureId: "3774178",
+                pbiId: "3859999",
+                repo: "authenticator",
+                branch: "sf/pbi-3859999-backup-restore",
+            });
+            const hInherit = createReplayHarness<SfWatchArgs>(
+                "watch-inherit-1",
+                { prUrl: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18494411", waitForCi: false },
+                () => ({ verdict: "ready", repairKind: "none", summary: "Green", findings: [] }),
+            );
+            await runSfWatch(hInherit.makeCtx(), {
+                config,
+                store,
+                fetchPrSnapshotFn: async () => ({
+                    ...makeSnapshot("sha99999999"),
+                    headBranch: "sf/pbi-3859999-backup-restore",
+                }),
+            });
+            const savedWatch = store.getRun("watch-inherit-1");
+            assert.equal(savedWatch?.featureId, "3774178");
+            assert.equal(savedWatch?.pbiId, "3859999");
         } finally {
             store.close();
             rmSync(tmp, { recursive: true, force: true });

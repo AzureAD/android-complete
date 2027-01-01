@@ -144,10 +144,105 @@ export function buildUnifiedFeatures(
     const consumedGroupKeys = new Set<string>();
     const unified: UnifiedFeature[] = [];
 
-    // 1. All ADO features (enriched with any matching local feature group)
+    const normUrl = (u: string | null | undefined): string => (u || "").trim().replace(/\/+$/, "").toLowerCase();
+    const pbiFromBranch = (b: string | null | undefined): number | null => {
+        const m = (b || "").trim().match(/(?:^|\/)pbi-(\d+)\b/i);
+        return m ? Number(m[1]) : null;
+    };
+
+    const mergeFeatureGroups = (matched: FeatureGroupSummary[]): FeatureGroupSummary | null => {
+        if (matched.length === 0) return null;
+        if (matched.length === 1) return matched[0];
+        const stages = emptyStages();
+        const runIds: string[] = [];
+        const repoSet = new Set<string>();
+        let totalDurationMs = 0;
+        let totalCredits = 0;
+        let totalSubagents = 0;
+        let startedAt = matched[0].startedAt;
+        let updatedAt = matched[0].updatedAt;
+        const wfPriority: WorkflowKind[] = ["sf-watch", "sf-code", "sf-retire", "sf-plan", "sf-design"];
+
+        for (const g of matched) {
+            for (const wf of wfPriority) {
+                stages[wf].push(...(g.stages[wf] || []));
+            }
+            for (const id of g.runIds) {
+                if (!runIds.includes(id)) runIds.push(id);
+            }
+            for (const repo of g.repos) repoSet.add(repo);
+            totalDurationMs += g.totalDurationMs;
+            totalCredits += g.totalCredits;
+            totalSubagents += g.totalSubagents;
+            if (g.startedAt < startedAt) startedAt = g.startedAt;
+            if (g.updatedAt > updatedAt) updatedAt = g.updatedAt;
+        }
+        for (const wf of wfPriority) {
+            stages[wf].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+        }
+
+        const primary = matched[0];
+        const status: RunStatus = matched.some((g) => g.status === "running")
+            ? "running"
+            : matched.some((g) => g.status === "failed")
+              ? "failed"
+              : matched.some((g) => g.status === "paused")
+                ? "paused"
+                : primary.status;
+        const latestWorkflow: WorkflowKind =
+            wfPriority.find((wf) => stages[wf].length > 0) || primary.latestWorkflow;
+
+        return {
+            ...primary,
+            repos: [...repoSet].sort(),
+            status,
+            latestWorkflow,
+            runCount: runIds.length,
+            totalDurationMs,
+            totalCredits: Math.round(totalCredits * 100) / 100,
+            totalSubagents,
+            startedAt,
+            updatedAt,
+            runIds,
+            stages,
+        };
+    };
+
+    // 1. All ADO features (enriched with any matching local feature group — by Feature ID, PR URL, or child PBI ID)
     for (const f of adoFeatures) {
-        const grp = groupByAdoId.get(f.featureId) || null;
-        if (grp) consumedGroupKeys.add(grp.key);
+        const matchedGroups: FeatureGroupSummary[] = [];
+        const directGrp = groupByAdoId.get(f.featureId) || null;
+        if (directGrp) {
+            matchedGroups.push(directGrp);
+            consumedGroupKeys.add(directGrp.key);
+        }
+
+        // Also absorb local-only groups (e.g., standalone /sf-watch runs on a teammate's PR) whose
+        // PR URL or PBI ID matches this ADO Feature's PRs or child PBIs.
+        const featurePrUrls = new Set<string>();
+        for (const p of f.designPrs) featurePrUrls.add(normUrl(p.url));
+        for (const p of f.openCodePrs) featurePrUrls.add(normUrl(p.url));
+        const childPbiIds = new Set<number>();
+        for (const c of f.children) {
+            childPbiIds.add(c.id);
+            for (const p of c.linkedPrs) featurePrUrls.add(normUrl(p.url));
+        }
+
+        for (const lg of localOnlyGroups) {
+            if (consumedGroupKeys.has(lg.key)) continue;
+            const lgRuns = lg.runIds.map((id) => runsById.get(id)).filter((r): r is EnrichedRunSummary => Boolean(r));
+            const matchesFeature = lgRuns.some((r) => {
+                if (r.prUrl && featurePrUrls.has(normUrl(r.prUrl))) return true;
+                const pid = r.pbiId ? Number(r.pbiId) : pbiFromBranch(r.branch);
+                return Boolean(pid && childPbiIds.has(pid));
+            });
+            if (matchesFeature) {
+                matchedGroups.push(lg);
+                consumedGroupKeys.add(lg.key);
+            }
+        }
+
+        const grp = mergeFeatureGroups(matchedGroups);
 
         const stages = grp ? grp.stages : emptyStages();
         const runs = grp

@@ -652,6 +652,44 @@ describe("Team Dashboard server", () => {
         assert.equal(local.stages["sf-watch"].length, 0);
         assert.equal(local.latestWorkflow, "sf-code");
 
+        // Also verify standalone sf-watch runs (without featureId) merge into their owning sf-code Feature
+        // via shared branch / pbiId / prUrl instead of creating a duplicate "PR Watch" card!
+        const watchAttachedGroups = groupRunsIntoFeatures([
+            mkRun({
+                id: "code-3859999",
+                workflow: "sf-code",
+                featureId: "3774178",
+                pbiId: "3859999",
+                repo: "authenticator",
+                branch: "sf/pbi-3859999-android-backup-and-restore-u",
+                displayTitle: "[Android] Backup and Restore UI/UX Improvements",
+            }),
+            mkRun({
+                id: "watch-18494411-a",
+                workflow: "sf-watch",
+                featureId: null,
+                pbiId: null,
+                repo: "authenticator",
+                branch: "sf/pbi-3859999-android-backup-and-restore-u",
+                prUrl: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18494411",
+                displayTitle: "PR Watch · 18494411",
+            }),
+            mkRun({
+                id: "watch-18494411-b",
+                workflow: "sf-watch",
+                featureId: null,
+                pbiId: null,
+                repo: "authenticator",
+                branch: null,
+                prUrl: "https://dev.azure.com/msazure/One/_git/AD-MFA-phonefactor-phoneApp-android/pullrequest/18494411",
+                displayTitle: "PR Watch · 18494411",
+            }),
+        ]);
+        assert.equal(watchAttachedGroups.length, 1);
+        assert.equal(watchAttachedGroups[0].featureId, "3774178");
+        assert.equal(watchAttachedGroups[0].stages["sf-code"].length, 1);
+        assert.equal(watchAttachedGroups[0].stages["sf-watch"].length, 2);
+
         // Also verify /api/runs and /api/local-features group artifacts live on disk
         const tmp = mkdtempSync(path.join(os.tmpdir(), "sf-grp-"));
         const config = loadConfig(tmp, { ...process.env, SF_HOME: tmp });

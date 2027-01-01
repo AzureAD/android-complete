@@ -341,6 +341,44 @@ export function groupRunsIntoFeatures(runs: readonly EnrichedRunSummary[]): Feat
         }
     });
 
+    // Pass 2b: shared PR URL, PBI ID (explicit or sf/pbi-<id> branch), or non-default repo+branch
+    // (automatically attaches standalone sf-watch runs to their parent sf-code / ADO Feature group!)
+    const normalizePrKey = (u: string | null | undefined): string =>
+        (u ?? "").trim().replace(/\/+$/, "").toLowerCase();
+    const extractBranchPbiId = (branch: string | null | undefined): string | null => {
+        const m = (branch ?? "").trim().match(/(?:^|\/)pbi-(\d+)\b/i);
+        return m ? m[1] : null;
+    };
+    const isDefaultBranch = (b: string): boolean => /^(?:dev|working|main|master)$/i.test(b);
+
+    const byPrUrl = new Map<string, number>();
+    const byPbiId = new Map<string, number>();
+    const byRepoBranch = new Map<string, number>();
+
+    runs.forEach((r, i) => {
+        const prKey = normalizePrKey(r.prUrl);
+        if (prKey) {
+            const prev = byPrUrl.get(prKey);
+            if (prev !== undefined) union(prev, i);
+            else byPrUrl.set(prKey, i);
+        }
+
+        const pbiKey = r.pbiId?.trim() || extractBranchPbiId(r.branch);
+        if (pbiKey) {
+            const prev = byPbiId.get(pbiKey);
+            if (prev !== undefined) union(prev, i);
+            else byPbiId.set(pbiKey, i);
+        }
+
+        const branch = r.branch?.trim();
+        if (branch && !isDefaultBranch(branch)) {
+            const rbKey = `${(r.repo ?? "").trim().toLowerCase()}::${branch.toLowerCase()}`;
+            const prev = byRepoBranch.get(rbKey);
+            if (prev !== undefined) union(prev, i);
+            else byRepoBranch.set(rbKey, i);
+        }
+    });
+
     // Pass 3: normalized title fallback for local-only runs with >= 3 meaningful tokens
     const byNormTitle = new Map<string, number>();
     runs.forEach((r, i) => {
